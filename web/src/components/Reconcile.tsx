@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { api, short, type HistoryEntry, type ThreadSummary } from '../api'
 import { useNow } from '../now'
 import { keys, message } from '../query'
-import { ago } from '../time'
+import { ago, agoWithSuffix } from '../time'
 import { toolOf } from '../transcript'
 import { Button, Dot, EmptyState, Icon, Input, KeyValue, Skeleton, buttonClass, cx, toast } from '../ui'
 import { Mock } from './Mock'
@@ -107,7 +107,7 @@ export function Reconcile() {
               {short(found.thread)}
             </span>{' '}
             is kept. Nothing from this machine was lost: its work now continues in a recovery thread forked from the server’s
-            version, made <span data-volatile>{ago(found.time_ms, now)}</span> ago.
+            version, made <span data-volatile>{agoWithSuffix(found.time_ms, now)}</span>.
           </p>
         </div>
         <div className="grid gap-4 md:grid-cols-2">
