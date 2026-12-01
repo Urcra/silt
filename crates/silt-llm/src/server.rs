@@ -60,6 +60,21 @@ pub fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// Whether the endpoint is both the loaded server and this launch's server.
+async fn server_is_ready(client: &reqwest::Client, url: &str, key: &str) -> bool {
+    let health = client.get(format!("{url}/health")).timeout(Duration::from_secs(2)).send().await;
+    if !health.is_ok_and(|response| response.status().is_success()) {
+        return false;
+    }
+    client
+        .get(format!("{url}/v1/models"))
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
 /// The devices `program` can use.
 pub async fn list_devices(program: &Path) -> Result<Vec<Device>, LlmError> {
     let mut command = Command::new(program);
@@ -82,8 +97,8 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts `program` and waits until it answers `/health`, which it does
-    /// only once the model is loaded.
+    /// Starts `program` and waits until the model is loaded and this launch's
+    /// key authenticates against its API.
     pub async fn start(program: &Path, launch: &Launch, within: Duration) -> Result<Self, LlmError> {
         silt_os::write_private(&launch.key_file, launch.key.as_bytes())
             .map_err(|error| LlmError::Start(format!("could not keep the server's key: {error}")))?;
@@ -104,8 +119,7 @@ impl Server {
             if let Ok(Some(status)) = server.child.try_wait() {
                 return Err(LlmError::Start(format!("llama-server exited ({status}): {}", server.last_lines())));
             }
-            let health = client.get(format!("{}/health", server.url())).timeout(Duration::from_secs(2)).send().await;
-            if health.is_ok_and(|response| response.status().is_success()) {
+            if server_is_ready(&client, &server.url(), &server.key).await {
                 return Ok(server);
             }
             if started.elapsed() > within {
@@ -157,6 +171,40 @@ fn keep_lines(stream: Option<impl AsyncRead + Unpin + Send + 'static>, log: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::routing::get;
+    use tokio::task::JoinHandle;
+
+    #[derive(Clone)]
+    struct ReadinessState {
+        health: StatusCode,
+        models: StatusCode,
+        key: String,
+    }
+
+    async fn readiness_health(State(state): State<ReadinessState>) -> StatusCode {
+        state.health
+    }
+
+    async fn readiness_models(State(state): State<ReadinessState>, headers: HeaderMap) -> StatusCode {
+        let bearer = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
+        if bearer == Some(&format!("Bearer {}", state.key)) { state.models } else { StatusCode::UNAUTHORIZED }
+    }
+
+    async fn readiness_server(health: StatusCode, models: StatusCode, key: &str) -> (String, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind readiness server");
+        let address = listener.local_addr().expect("readiness address");
+        let app = Router::new()
+            .route("/health", get(readiness_health))
+            .route("/v1/models", get(readiness_models))
+            .with_state(ReadinessState { health, models, key: key.to_owned() });
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve readiness server");
+        });
+        (format!("http://{address}"), task)
+    }
 
     #[test]
     fn the_chosen_server_wins_then_the_paths() {
@@ -184,5 +232,36 @@ mod tests {
             args.join(" "),
             "-m /m/model.gguf --jinja -ngl 999 --host 127.0.0.1 -c 32768 --port 18431 --api-key-file /run/key --cache-type-k q8_0"
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_rejects_a_competing_public_health_server() {
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let (url, task) = readiness_server(StatusCode::OK, StatusCode::NOT_FOUND, "launch-key").await;
+
+        assert!(!server_is_ready(&client, &url, "launch-key").await);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_the_launch_key_on_the_model_endpoint() {
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let (url, task) = readiness_server(StatusCode::OK, StatusCode::OK, "launch-key").await;
+
+        assert!(!server_is_ready(&client, &url, "another-key").await);
+        assert!(server_is_ready(&client, &url, "launch-key").await);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_still_waits_for_model_health() {
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let (url, task) = readiness_server(StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK, "launch-key").await;
+
+        assert!(!server_is_ready(&client, &url, "launch-key").await);
+
+        task.abort();
     }
 }
