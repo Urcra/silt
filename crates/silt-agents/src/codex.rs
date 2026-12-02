@@ -143,16 +143,26 @@ pub fn plan_restore(
     session: &CheckedSession,
     now_ms: i64,
 ) -> Restore {
-    let path = existing.unwrap_or_else(|| {
+    let new_path = |id: &str| {
         let stamp = crate::time::file_stamp(now_ms);
-        home.join("sessions")
-            .join(&stamp[..4])
-            .join(&stamp[5..7])
-            .join(&stamp[8..10])
-            .join(format!("rollout-{stamp}-{}.jsonl", session.id))
-    });
+        home.join("sessions").join(&stamp[..4]).join(&stamp[5..7]).join(&stamp[8..10]).join(format!("rollout-{stamp}-{id}.jsonl"))
+    };
+    let path = existing.unwrap_or_else(|| new_path(&session.id));
     let rewrites = Rewrites::new(session, None, &cwd.to_string_lossy(), &root.to_string_lossy());
-    Restore { transcript: path.clone(), writes: vec![Write::Transcript { path, lines: rewrites.lines(&session.main) }] }
+    let mut restore =
+        Restore { transcript: path.clone(), writes: vec![Write::Transcript { path, lines: rewrites.lines(&session.main) }] };
+    // Resolve every child's existing path before applying the plan, just as
+    // for the parent: Codex may already have that path indexed by thread id.
+    let existing_children = if session.subagents.is_empty() { Vec::new() } else { rollouts(home) };
+    for (id, lines) in &session.subagents {
+        let path = existing_children
+            .iter()
+            .find(|path| rollout_id(path).as_deref() == Some(id.as_str()))
+            .cloned()
+            .unwrap_or_else(|| new_path(id));
+        restore.writes.push(Write::Transcript { path, lines: rewrites.lines(lines) });
+    }
+    restore
 }
 
 /// The rollout of session `id` in the Codex home `home`.
@@ -174,7 +184,9 @@ fn parent_of(meta: &Value) -> Option<&str> {
 }
 
 /// The rollouts of the subagents `transcript`'s session spawned, by their
-/// thread id: those from its day on whose `session_meta` names it.
+/// thread id: those from its original start on whose `session_meta` names it,
+/// allowing a prior day for native local-time filenames. A restored parent's
+/// filename may be newer than an existing child's.
 pub fn subagent_rollouts(transcript: &Path) -> Vec<(String, PathBuf)> {
     let Some(id) = rollout_id(transcript) else {
         return Vec::new();
@@ -188,10 +200,23 @@ pub fn subagent_rollouts(transcript: &Path) -> Vec<(String, PathBuf)> {
     let (Some(home), [day, month, year]) = (transcript.ancestors().nth(5), day.as_slice()) else {
         return Vec::new();
     };
-    let mut found: Vec<(String, PathBuf)> = rollouts_from(home, &[year, month, day])
+    let named_start = started_name(transcript);
+    let recorded_start = session_meta(transcript)
+        .and_then(|meta| meta.get("timestamp").and_then(Value::as_str).and_then(crate::time::parse_timestamp))
+        .filter(|started| format!("rollout-{}", crate::time::file_stamp(*started)) < named_start)
+        .map(|started| crate::time::file_stamp(started.saturating_sub(24 * 60 * 60 * 1000)));
+    // Restoring a parent dates a new file now, but does not change when the
+    // session originally started. Its older children can remain in place.
+    // Metadata is UTC while native filenames use local time: as in
+    // rollouts_since, include the prior day for both directory and name bounds.
+    let (from, start) = match &recorded_start {
+        Some(stamp) => ([&stamp[..4], &stamp[5..7], &stamp[8..10]], format!("rollout-{stamp}")),
+        None => ([year.as_str(), month.as_str(), day.as_str()], named_start),
+    };
+    let mut found: Vec<(String, PathBuf)> = rollouts_from(home, &from)
         .into_iter()
-        // A rollout's name starts with when it started, and a subagent starts after its parent.
-        .filter(|path| path != transcript && started_name(path) >= started_name(transcript))
+        // A subagent starts after its parent's original start, not its restoration.
+        .filter(|path| path != transcript && started_name(path) >= start)
         .filter_map(|path| {
             let child = rollout_id(&path).filter(|child| crate::is_safe_id(child))?;
             (parent_of(&session_meta(&path)?)? == id).then_some((child, path))
