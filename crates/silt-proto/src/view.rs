@@ -85,6 +85,11 @@ pub struct ThreadSummary {
     /// it to start again with; none from a server.
     #[serde(default)]
     pub agent_settings: Option<KeptSettings>,
+    /// It added computer use, which its agent gets at its next start when
+    /// its workspace's rules allow it (ADR 0161); a server never runs
+    /// agents, so it says no.
+    #[serde(default)]
+    pub computer: bool,
 }
 
 /// The settings a thread's agent ran with, such as its model.
@@ -650,6 +655,10 @@ pub struct StoredMedia {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previews: Vec<PreviewView>,
+    /// A computer's screenshot kept only on the machine that took it, by
+    /// name, while it isn't here to show (ADR 0161).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_on: Option<String>,
 }
 
 impl StoredMedia {

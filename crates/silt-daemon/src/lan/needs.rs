@@ -142,6 +142,9 @@ impl Request {
             | Self::Update { .. }
             | Self::Plugins { .. }
             | Self::PluginActivity { .. }
+            | Self::Computer { .. }
+            | Self::ComputerFrame { .. }
+            | Self::HostDesktop { .. }
             | Self::LanPush { .. } => Read,
             Self::AcpAnswer { .. } | Self::AcpReply { .. } | Self::ApprovalAnswer { .. } | Self::EscalationAnswer { .. } => {
                 AnswerPermissions
@@ -162,7 +165,11 @@ impl Request {
             | Self::SaveEditedVersion { .. } => SendPrompts,
             // What a sandbox hands over, Docker's root included, is this machine's to give.
             Self::AgentSandbox { .. } => Machine,
-            Self::AcpStart { options, .. } if options.sandbox.is_some() => Machine,
+            // As is a desktop for the agent, which can reach the person's own.
+            Self::AgentComputer { .. } => Machine,
+            // Only the machine's own UI lets an agent drive its screen.
+            Self::HostAnswer { .. } => Machine,
+            Self::AcpStart { options, .. } if options.sandbox.is_some() || options.computer == Some(true) => Machine,
             Self::AcpStart { .. }
             | Self::AcpStop { .. }
             | Self::AcpStopTask { .. }
@@ -175,7 +182,9 @@ impl Request {
             | Self::AcpSignInCancel { .. }
             | Self::Resume { .. }
             | Self::CloudStart { .. }
-            | Self::CloudSend { .. } => RunAgents,
+            | Self::CloudSend { .. }
+            | Self::ComputerControl { .. }
+            | Self::ComputerInput { .. } => RunAgents,
             Self::MrShow { .. }
             | Self::MrSeen { .. }
             | Self::FileAt { .. }
@@ -259,6 +268,7 @@ impl Request {
             | Self::SetProjectDesignSystem { .. }
             | Self::PluginTools { .. }
             | Self::PluginCall { .. }
+            | Self::ComputerCall { .. }
             | Self::PluginWait { .. }
             | Self::PluginTurn { .. }
             | Self::PluginRemove { .. }

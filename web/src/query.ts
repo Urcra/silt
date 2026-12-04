@@ -44,7 +44,10 @@ export const keys = {
   approvals: (thread: string) => ['approvals', thread] as const,
   allApprovals: ['approvals'] as const,
   access: (thread: string) => ['approvals', 'access', thread] as const,
+  /** Under approvals, so the bus's word for them refetches it too. */
+  hostDesktop: (thread: string) => ['approvals', 'host-desktop', thread] as const,
   sandboxChoice: (thread: string) => ['sandbox-choice', thread] as const,
+  computerChoice: (thread: string) => ['computer-choice', thread] as const,
   plugins: ['plugins'] as const,
   // Apart from `plugins`, so a change to one doesn't ask every repository again.
   pluginUpdates: ['pluginUpdates'] as const,
@@ -60,6 +63,7 @@ export const keys = {
   designSystem: (where: object) => ['design-systems', 'system', where] as const,
   designAsset: (where: object, path: string) => ['design-systems', 'asset', where, path] as const,
   threadDesign: (id: string) => ['thread', id, 'design-system'] as const,
+  computer: (id: string) => ['thread', id, 'computer'] as const,
   artifactSettings: ['artifact-settings'] as const,
   memory: ['memory'] as const,
   memorySettings: ['memory-settings'] as const,

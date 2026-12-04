@@ -116,6 +116,9 @@ pub struct AgentRunRecord {
     /// The thread's own choice of Silt's sandbox, as JSON; its workspace's
     /// when unset (ADR 0140).
     pub sandbox: Option<String>,
+    /// Whether the thread added computer use, which its workspace's rules
+    /// may allow but never turn on by themselves (ADR 0161).
+    pub computer: bool,
     pub updated_ms: i64,
 }
 
@@ -486,6 +489,8 @@ pub struct RunToken {
     pub workspace: String,
     /// The project it runs in, where it was known.
     pub project: Option<String>,
+    /// In Silt's sandbox, so never on the person's own desktop (ADR 0161).
+    pub sandboxed: bool,
 }
 
 /// The local database and blob store.
@@ -1047,15 +1052,18 @@ impl Store {
         thread: ThreadId,
         workspace: &str,
         project: Option<&str>,
+        sandboxed: bool,
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let thread = id_bytes(thread.0);
         sqlx::query!(
-            "INSERT OR REPLACE INTO run_tokens (hash, thread_id, workspace, project, created_ms) VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO run_tokens (hash, thread_id, workspace, project, sandboxed, created_ms)
+             VALUES (?, ?, ?, ?, ?, ?)",
             hash,
             thread,
             workspace,
             project,
+            sandboxed,
             now_ms
         )
         .execute(&self.pool)
@@ -1103,11 +1111,16 @@ impl Store {
 
     /// The thread and workspace a run token was made for.
     pub async fn run_token(&self, hash: &[u8]) -> Result<Option<RunToken>, StoreError> {
-        sqlx::query!("SELECT thread_id, workspace, project FROM run_tokens WHERE hash = ?", hash)
+        sqlx::query!("SELECT thread_id, workspace, project, sandboxed FROM run_tokens WHERE hash = ?", hash)
             .fetch_optional(&self.pool)
             .await?
             .map(|row| {
-                Ok(RunToken { thread: ThreadId(id_from(&row.thread_id)?), workspace: row.workspace, project: row.project })
+                Ok(RunToken {
+                    thread: ThreadId(id_from(&row.thread_id)?),
+                    workspace: row.workspace,
+                    project: row.project,
+                    sandboxed: row.sandboxed != 0,
+                })
             })
             .transpose()
     }
@@ -1560,10 +1573,11 @@ impl Store {
     }
 
     pub async fn agent_runs(&self) -> Result<HashMap<ThreadId, AgentRunRecord>, StoreError> {
-        let rows =
-            sqlx::query!("SELECT thread_id, agent, state, error, preset, mode, settings, sandbox, updated_ms FROM agent_runs")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query!(
+            "SELECT thread_id, agent, state, error, preset, mode, settings, sandbox, computer, updated_ms FROM agent_runs"
+        )
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
             .map(|row| {
                 let record = AgentRunRecord {
@@ -1575,6 +1589,7 @@ impl Store {
                     settings: serde_json::from_str(&row.settings)
                         .map_err(|_| StoreError::Corrupt { what: "an agent run's settings" })?,
                     sandbox: row.sandbox,
+                    computer: row.computer != 0,
                     updated_ms: row.updated_ms,
                 };
                 Ok((ThreadId(id_from(&row.thread_id)?), record))
@@ -1586,11 +1601,11 @@ impl Store {
         let thread = id_bytes(thread.0);
         let settings = serde_json::to_string(&run.settings).unwrap_or_else(|_| "{}".to_owned());
         sqlx::query!(
-            "INSERT INTO agent_runs (thread_id, agent, state, error, preset, mode, settings, sandbox, updated_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO agent_runs (thread_id, agent, state, error, preset, mode, settings, sandbox, computer, updated_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (thread_id) DO UPDATE SET agent = excluded.agent, state = excluded.state, error = excluded.error,
                  preset = excluded.preset, mode = excluded.mode, settings = excluded.settings, sandbox = excluded.sandbox,
-                 updated_ms = excluded.updated_ms",
+                 computer = excluded.computer, updated_ms = excluded.updated_ms",
             thread,
             run.agent,
             run.state,
@@ -1599,6 +1614,7 @@ impl Store {
             run.mode,
             settings,
             run.sandbox,
+            run.computer,
             run.updated_ms,
         )
         .execute(&self.pool)

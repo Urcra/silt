@@ -38,6 +38,9 @@ pub(crate) struct AcpRun {
     /// What its sandbox reaches and the run's token, when it runs in Silt's
     /// sandbox, for starting it again the same way (ADR 0093).
     pub(crate) sandbox: Option<(silt_workspace::Reach, String, String)>,
+    /// Whether its thread had added computer use when it started, which it
+    /// keeps until it starts again (ADR 0161).
+    pub(crate) computer: bool,
     /// The folders granted to it that its sandbox was started with
     /// (ADR 0102).
     pub(crate) folders: std::collections::BTreeMap<String, bool>,
@@ -75,6 +78,9 @@ pub(crate) struct AcpRun {
     error: Option<String>,
     /// Each running tool call's output so far, to tell browsers what's new.
     tool_output: HashMap<String, String>,
+    /// The images the last update of each running call that gave any gave,
+    /// kept with its result when it ends.
+    tool_images: HashMap<String, Vec<silt_acp::ToolImage>>,
     /// What to tell the agent once the turn being cancelled for it ends,
     /// with the files it came with.
     steering: Option<(String, Given)>,
@@ -367,6 +373,32 @@ pub(crate) fn question_asked(question: &Question) -> crate::protocol::QuestionAs
 }
 
 /// The tool call id a question is recorded under.
+/// Why a thread can't add computer use in `workspace` (ADR 0161).
+fn computer_off(workspace: &str) -> String {
+    format!(
+        "computer use is off in {workspace}'s rules; an owner of the workspace can allow it in Settings › Workspaces, or with `silt workspace policy {workspace} --computer virtual`"
+    )
+}
+
+/// What tells `local` it has a computer (ADR 0161): the format the rules
+/// chose, else `auto` for its model's own, which only it can tell, the
+/// daemon's socket its calls go to outside a sandbox, and whether it may
+/// ask for the person's desktop.
+pub(crate) fn local_computer_env(
+    chosen: Option<silt_workspace::ComputerProfile>,
+    most: silt_workspace::Desktop,
+    socket: &Path,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("SILT_COMPUTER".to_owned(), chosen.map_or("auto", silt_workspace::ComputerProfile::as_str).to_owned()),
+        ("SILT_COMPUTER_SOCKET".to_owned(), socket.to_string_lossy().into_owned()),
+    ];
+    if most == silt_workspace::Desktop::Host {
+        env.push(("SILT_COMPUTER_HOST".to_owned(), "1".to_owned()));
+    }
+    env
+}
+
 fn question_call(id: u64) -> String {
     format!("question-{id}")
 }
@@ -728,6 +760,11 @@ impl Core {
         });
         let (allowed, reach) =
             self.check_acp_start(&workspace, &info, asked, chosen, options.mode.as_deref(), on_local_model, sandbox)?;
+        if options.computer == Some(true)
+            && !silt_workspace::ComputerRules::of(&self.effective_policy(&workspace)).allows_adding()
+        {
+            return Err(CoreError::Invalid(computer_off(&workspace.name)));
+        }
         if allowed != asked {
             options.preset = allowed;
         }
@@ -824,9 +861,21 @@ impl Core {
             None => None,
         };
         let project = self.threads.get(&thread).map(|record| record.repo.clone());
-        let token = self.mint_run_token(thread, &workspace.id, project.as_deref()).await?;
+        let token = self.mint_run_token(thread, &workspace.id, project.as_deref(), reach.is_some()).await?;
         let run_token = token.clone();
-        let started_as = RunStart { agent: &info.id, token: &token, workspace: &workspace, local_model: local_model.as_ref() };
+        let policy = self.workspace_policy(workspace.id.as_str());
+        if let Some(computer) = options.computer {
+            self.set_computer(thread, computer).await?;
+        }
+        let added = self.computer_added(thread);
+        let computer = crate::workspaces::computer_profile(crate::workspaces::acp_computer(
+            policy.as_ref(),
+            &info.id,
+            reach.is_some(),
+            added,
+        ));
+        let started_as =
+            RunStart { agent: &info.id, token: &token, workspace: &workspace, local_model: local_model.as_ref(), computer };
         let start = self.agent_start(thread, &checkout, load.as_ref().map(|(_, native)| native.clone()), started_as).await?;
         let presents_plans =
             silt_acp::presents_plans(&info.id) || read_seen(&self.data_dir).get(&info.id).is_some_and(|seen| seen.presents_plans);
@@ -852,6 +901,7 @@ impl Core {
                 info,
                 last_said: String::new(),
                 sandbox: kept,
+                computer: added,
                 folders,
                 token: run_token,
                 workspace: workspace.id.clone(),
@@ -874,6 +924,7 @@ impl Core {
                 context: None,
                 error: None,
                 tool_output: HashMap::new(),
+                tool_images: HashMap::new(),
                 steering: None,
                 steers: false,
                 steered: Vec::new(),
@@ -939,6 +990,11 @@ impl Core {
         }
         if run.agent == registry::LOCAL_AGENT {
             env.extend(self.local_env(run.token).await?);
+            if let Some((_, most)) = run.computer {
+                let policy = self.workspace_policy(run.workspace.id.as_str()).unwrap_or_default();
+                let socket = crate::paths::socket_path_in(&self.data_dir);
+                env.extend(local_computer_env(silt_workspace::ComputerRules::of(&policy).profile, most, &socket));
+            }
         }
         Ok(Start {
             program: String::new(),
@@ -957,6 +1013,11 @@ impl Core {
                     "--token".into(),
                     run.token.to_owned(),
                 ],
+                env: mcp_env(&self.data_dir),
+            }),
+            computer: run.computer.map(|computer| silt_acp::McpStart {
+                command: silt_exe(),
+                args: crate::workspaces::computer_args(&thread.to_string(), computer, run.token),
                 env: mcp_env(&self.data_dir),
             }),
             load,
@@ -1120,7 +1181,7 @@ impl Core {
         }
         for question in asked {
             let said = own_answer(&question, text);
-            self.record_acp(thread, &acp::tool_result(&question_call(question.id), "completed", Some(&said))).await?;
+            self.record_acp(thread, &acp::tool_result(&question_call(question.id), "completed", Some(&said), &[])).await?;
         }
         self.agent_changed(thread).await;
         Ok("steering")
@@ -1303,8 +1364,7 @@ impl Core {
         inline: impl Fn(&Attachment) -> bool,
     ) -> Result<Files, CoreError> {
         let Given { mut sent, uploaded } = attachments;
-        let session = self.acp.get(&thread).and_then(|run| run.session.clone());
-        let reference = session.and_then(|id| self.session_mut(&id).map(|session| session.reference()));
+        let reference = self.run_session(thread);
         let taken = self.take_uploads(thread, reference, uploaded).await?;
         sent.extend(taken.read);
         let mut attached = self.record_attachments(thread, &sent).await?;
@@ -1415,6 +1475,7 @@ impl Core {
             mode: stored.and_then(|stored| stored.mode.clone()),
             settings: stored.map(|stored| stored.settings.clone()).unwrap_or_default(),
             sandbox: stored.and_then(|stored| stored.sandbox.clone()),
+            computer: stored.is_some_and(|stored| stored.computer),
             updated_ms: crate::core::now_ms(),
         };
         let unchanged = stored
@@ -1454,8 +1515,10 @@ impl Core {
         let title = run.tool_said.get(&permission.tool_call_id).map_or(permission.title.as_str(), |(title, _)| title.as_str());
         let silt = crate::presets::silt_tool(title).or_else(|| crate::presets::silt_tool(&permission.title));
         let asks = silt == Some("silt_ask");
+        let computer = crate::presets::computer_tool(title).or_else(|| crate::presets::computer_tool(&permission.title));
         let kind = silt
             .and_then(crate::presets::silt_tool_kind)
+            .or_else(|| computer.map(crate::presets::computer_tool_kind))
             .map(str::to_owned)
             .or_else(|| permission.tool_kind.clone())
             .or_else(|| run.tool_kinds.get(&permission.tool_call_id).cloned());
@@ -1514,7 +1577,7 @@ impl Core {
         run.questions.retain(|asked| asked.id != id);
         send(run, Command::AnswerQuestion { id, answers });
         let result = said.unwrap_or_else(|| "The question was declined.".to_owned());
-        self.record_acp(thread, &acp::tool_result(&question_call(id), "completed", Some(&result))).await?;
+        self.record_acp(thread, &acp::tool_result(&question_call(id), "completed", Some(&result), &[])).await?;
         self.agent_changed(thread).await;
         Ok("ok")
     }
@@ -1523,7 +1586,7 @@ impl Core {
     async fn questions_dropped(&mut self, thread: ThreadId) -> Result<(), CoreError> {
         let dropped = std::mem::take(&mut self.acp.get_mut(&thread).expect("caller checked").questions);
         for question in dropped {
-            let line = acp::tool_result(&question_call(question.id), "completed", Some("The question went unanswered."));
+            let line = acp::tool_result(&question_call(question.id), "completed", Some("The question went unanswered."), &[]);
             self.record_acp(thread, &line).await?;
         }
         Ok(())
@@ -1589,6 +1652,24 @@ impl Core {
         self.keep_choice(thread, |record| record.sandbox = json).await?;
         self.announce_agent(thread);
         Ok("set")
+    }
+
+    /// Keeps whether the thread has computer use for its agent's next start
+    /// (ADR 0161). Its workspace's rules say whether it may; a running agent
+    /// keeps the tools it started with.
+    pub(crate) async fn set_computer(&mut self, thread: ThreadId, added: bool) -> Result<&'static str, CoreError> {
+        let family =
+            self.threads.get(&thread).map(|record| record.family).ok_or_else(|| CoreError::Invalid("no such thread".into()))?;
+        let workspace = self.family_workspace(family);
+        if added && !silt_workspace::ComputerRules::of(&self.effective_policy(&workspace)).allows_adding() {
+            return Err(CoreError::Invalid(computer_off(&workspace.name)));
+        }
+        if self.computer_added(thread) != added {
+            self.keep_choice(thread, |record| record.computer = added).await?;
+        }
+        self.announce_agent(thread);
+        self.announce(crate::protocol::BusEvent::Threads);
+        Ok(if added { "added" } else { "removed" })
     }
 
     /// Switches the running agent to `mode` and keeps it for the thread's
@@ -1678,6 +1759,7 @@ impl Core {
             mode: None,
             settings: std::collections::BTreeMap::new(),
             sandbox: None,
+            computer: false,
             updated_ms: 0,
         });
         choose(&mut record);
@@ -1826,6 +1908,7 @@ impl Core {
             suggestion: run.suggestion.clone(),
             stoppable: run.background.values().map(|task| task.call.clone()).collect(),
             sandbox: run.sandbox.as_ref().map(|(reach, _, _)| reach.clone()),
+            computer: run.computer,
             auto_check: self.auto_check_view(thread),
             checking: run.auto.checking(),
             escalations: run.auto.escalations(),
@@ -2196,7 +2279,8 @@ impl Core {
                 self.flush_acp(thread).await?;
                 self.record_acp(thread, &acp::tool_call(&id, &title, &kind, input.as_ref())).await?;
             }
-            Update::ToolUpdate { id, status, output, title, input, task } => {
+            Update::ToolUpdate { id, status, output, title, input, task, images } => {
+                let images = run.images_of(&id, images, matches!(status.as_deref(), Some("completed" | "failed")));
                 if let Some((said_title, said_input)) = run.tool_said.get(&id).cloned() {
                     let title = title.unwrap_or_else(|| said_title.clone());
                     let input = input.or_else(|| said_input.clone());
@@ -2218,7 +2302,9 @@ impl Core {
                     run.tool_output.remove(&id);
                     run.calls_running.remove(&id);
                     self.flush_acp(thread).await?;
-                    self.record_acp(thread, &acp::tool_result(&id, status, output.as_deref())).await?;
+                    let session = self.run_session(thread);
+                    let images = self.keep_tool_images(thread, session, images).await?;
+                    self.record_acp(thread, &acp::tool_result(&id, status, output.as_deref(), &images)).await?;
                 }
                 if let Some(news) = task {
                     let run = self.acp.get_mut(&thread).expect("caller checked");
@@ -2497,7 +2583,9 @@ impl Core {
                 self.flush_within(thread).await?;
                 self.record_acp(thread, &acp::within(&acp::tool_call(&id, &title, &kind, input.as_ref()), &parent)).await?;
             }
-            Update::ToolUpdate { id, status, output, title, input, task } => {
+            Update::ToolUpdate { id, status, output, title, input, task, images } => {
+                let ended = matches!(status.as_deref(), Some("completed" | "failed"));
+                let images = self.acp.get_mut(&thread).expect("caller checked").images_of(&id, images, ended);
                 self.flush_within(thread).await?;
                 if let Some(title) = title {
                     let kind = self.acp[&thread].tool_kinds.get(&id).cloned().unwrap_or_default();
@@ -2505,7 +2593,9 @@ impl Core {
                     self.record_acp(thread, &acp::within(&record, &parent)).await?;
                 }
                 if let Some(status @ ("completed" | "failed")) = status.as_deref() {
-                    let record = acp::tool_result(&id, status, output.as_deref());
+                    let session = self.run_session(thread);
+                    let images = self.keep_tool_images(thread, session, images).await?;
+                    let record = acp::tool_result(&id, status, output.as_deref(), &images);
                     self.record_acp(thread, &acp::within(&record, &parent)).await?;
                 }
                 if let Some(news) = task {
@@ -2614,6 +2704,13 @@ impl Core {
 
     /// Keeps each file beside the session, as text redacted like the rest of
     /// the conversation, and answers with the names it's kept under.
+    /// The session the thread's agent records to, which files kept with it
+    /// are attached to.
+    fn run_session(&mut self, thread: ThreadId) -> Option<silt_log::SessionRef> {
+        let id = self.acp.get(&thread).and_then(|run| run.session.clone())?;
+        self.session_mut(&id).map(|session| session.reference())
+    }
+
     async fn record_attachments(&mut self, thread: ThreadId, attachments: &[Attachment]) -> Result<Vec<String>, CoreError> {
         let Some(id) = self.acp.get(&thread).and_then(|run| run.session.clone()) else {
             return Ok(Vec::new());
@@ -2802,6 +2899,22 @@ pub(crate) fn attachment_name(hash: &str, name: &str) -> String {
 }
 
 impl AcpRun {
+    /// The images to keep with call `id`'s result: those of the update that
+    /// ended it, else of the last update that gave any. Until it ends,
+    /// they're held here and none are given.
+    fn images_of(&mut self, id: &str, given: Vec<silt_acp::ToolImage>, ended: bool) -> Vec<silt_acp::ToolImage> {
+        let held = if ended { self.tool_images.remove(id) } else { None };
+        match (given.is_empty(), ended) {
+            (false, true) => given,
+            (true, true) => held.unwrap_or_default(),
+            (false, false) => {
+                self.tool_images.insert(id.to_owned(), given);
+                Vec::new()
+            }
+            (true, false) => Vec::new(),
+        }
+    }
+
     /// Stops the agent. One still starting stops when it comes up and finds
     /// its run gone.
     pub(crate) fn stop(self) {
@@ -3011,6 +3124,7 @@ async fn ask_agent(info: &AgentInfo, data_dir: &Path, mut ending: tokio::sync::w
         env: registry::agent_environment(&info.id, data_dir).into_iter().chain(env).collect(),
         cwd,
         mcp: None,
+        computer: None,
         load: None,
         sign_in_first: None,
         memory: None,
@@ -3289,6 +3403,9 @@ struct RunStart<'a> {
     token: &'a str,
     workspace: &'a silt_workspace::Workspace,
     local_model: Option<&'a silt_llm::Installed>,
+    /// The computer tools' format, when its rules give it them, and the
+    /// most it may reach (ADR 0161).
+    computer: Option<(silt_workspace::ComputerProfile, silt_workspace::Desktop)>,
 }
 
 /// Silt's sandbox for an ACP agent's run (ADR 0093).
@@ -3414,6 +3531,20 @@ mod tests {
     use silt_types::{ActorId, FamilyId};
 
     use super::*;
+
+    #[test]
+    fn local_is_told_its_computers_format_or_to_choose_its_models() {
+        use silt_workspace::{ComputerProfile, Desktop};
+        let env = |chosen, most| {
+            let env = local_computer_env(chosen, most, Path::new("/d/daemon.sock"));
+            env.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>()
+        };
+        assert_eq!(env(None, Desktop::Virtual), ["SILT_COMPUTER=auto", "SILT_COMPUTER_SOCKET=/d/daemon.sock"]);
+        assert_eq!(
+            env(Some(ComputerProfile::Claude), Desktop::Host),
+            ["SILT_COMPUTER=claude", "SILT_COMPUTER_SOCKET=/d/daemon.sock", "SILT_COMPUTER_HOST=1"]
+        );
+    }
 
     #[test]
     fn claude_in_a_managed_checkout_keeps_its_clones_memory() {
@@ -3718,6 +3849,7 @@ mod tests {
             mode: None,
             settings: Default::default(),
             sandbox: None,
+            computer: false,
             updated_ms: 1,
         };
         store.put_agent_run(thread, &run("working")).await.expect("saves");

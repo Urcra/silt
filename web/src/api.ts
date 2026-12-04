@@ -92,6 +92,8 @@ import type {
   AccessView,
   ApprovalView,
   GrantScope,
+  HostDesktopView,
+  HostGrant,
   Installed,
   PluginView,
   PluginActivity,
@@ -107,6 +109,9 @@ import type {
   BlobState,
   WaitingFile,
   HandoffView,
+  ComputerView,
+  ComputerControl,
+  ComputerInput,
   StorageView,
   StorageKept,
   Eviction,
@@ -515,6 +520,11 @@ export const api = {
   handoff: (id: string) => request<HandoffView>('GET', `${thread(id)}/handoff`),
   handOff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff`),
   stopHandoff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff/stop`),
+  /** The thread's virtual desktop (ADR 0161); a daemon's only. */
+  computer: (id: string) => request<ComputerView>('GET', `${thread(id)}/computer`),
+  computerFrame: (id: string) => requestBlob(`${thread(id)}/computer/frame`),
+  computerControl: (id: string, control: ComputerControl) => request<string>('POST', `${thread(id)}/computer`, { control }),
+  computerInput: (id: string, input: ComputerInput) => request<string>('POST', `${thread(id)}/computer/input`, input),
   fileAt: (id: string, path: string, at?: string) =>
     request<FileAt>('GET', `${thread(id)}/files/at?path=${encodeURIComponent(path)}${at ? `&at=${encodeURIComponent(at)}` : ''}`),
   graph: (query: GraphQuery) => {
@@ -701,6 +711,10 @@ export const api = {
   answerApproval: (id: number, approve: boolean, hash: string, grant: GrantScope | null = null) =>
     request<string>('POST', `/api/approvals/${id}`, { approve, hash, grant }),
   revokeGrant: (id: number) => request<string>('DELETE', `/api/grants/${id}`),
+  hostDesktop: (thread?: string) =>
+    request<HostDesktopView>('GET', thread ? `/api/host-desktop?thread=${encodeURIComponent(thread)}` : '/api/host-desktop'),
+  /** Grants a card's apps to its run, each with the hash the card showed, or refuses with none. */
+  answerHostAsk: (id: number, grant: HostGrant[]) => request<string>('POST', `/api/host-desktop/asks/${id}`, { grant }),
   access: (thread: string) => request<AccessView>('GET', `/api/threads/${encodeURIComponent(thread)}/access`),
   unfolder: (thread: string, path: string) =>
     request<string>('DELETE', `/api/threads/${encodeURIComponent(thread)}/folders`, { path }),
@@ -751,11 +765,25 @@ export const api = {
   signInCode: (id: string, code: string) => request<string>('POST', `${thread(id)}/agent/sign-in/code`, { code }),
   cancelSignIn: (id: string) => request<string>('POST', `${thread(id)}/agent/sign-in/cancel`),
   stopAgent: (id: string) => request<string>('POST', `${thread(id)}/agent/stop`),
+  /**
+   * Stops the thread's agent and starts `agent` in its place once it has stopped, resuming its session: the daemon's
+   * stop only asks the agent to end, and a start while it still runs is refused.
+   */
+  restartAgent: async (id: string, agent: string, options: Partial<StartOptions> = {}) => {
+    await api.stopAgent(id)
+    for (let tries = 0; tries < 100; tries++) {
+      const state = (await api.live(id)).agent?.state
+      if (!state || state === 'stopped' || state === 'error') break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    return api.startAgent(agent, { thread: id }, options)
+  },
   steer: (id: string, text: string, attachments: PromptAttachment[] = []) =>
     request<string>('POST', `${thread(id)}/agent/steer`, { text, attachments: sentFiles(attachments) }),
   setPreset: (id: string, preset: Preset) => request<string>('POST', `${thread(id)}/agent/preset`, { preset }),
   /** The thread's own choice of Silt's sandbox from its agent's next start, or null for its workspace's (ADR 0140). */
   setSandbox: (id: string, sandbox: SandboxChoice | null) => request<string>('POST', `${thread(id)}/agent/sandbox`, { sandbox }),
+  setComputer: (id: string, added: boolean) => request<string>('POST', `${thread(id)}/agent/computer`, { added }),
   queue: (id: string) => request<Queued[]>('GET', `${thread(id)}/queue`),
   enqueue: (id: string, text: string) => request<number>('POST', `${thread(id)}/queue`, { text }),
   editQueued: (id: string, item: number, text: string) => request<string>('PUT', `${thread(id)}/queue/${item}`, { text }),

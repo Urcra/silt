@@ -432,7 +432,7 @@ fn task(subagent: &str, call: &str, status: TaskStatus, summary: Option<String>)
 /// the session's instructions, and the global skills, which add the given
 /// ones. Its conversations still land in the real one.
 fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
-    let real = gemini_dir().ok_or(AgentError::NoHome)?;
+    let real = plan.given("HOME").map(|home| home.join(".gemini")).or_else(gemini_dir).ok_or(AgentError::NoHome)?;
     fs::create_dir_all(app_dir(&real))?;
     fs::create_dir_all(real.join("config"))?;
     let overlay = plan.scratch.join("antigravity-gemini");
@@ -449,7 +449,9 @@ fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
         .unwrap_or_else(|| json!({}));
     let listed = servers.as_object_mut().expect("checked above").entry("mcpServers").or_insert_with(|| json!({}));
     if let Some(listed) = listed.as_object_mut() {
-        listed.insert("silt".into(), json!({"command": plan.mcp.command.to_string_lossy(), "args": plan.mcp.args}));
+        for (name, server) in plan.servers() {
+            listed.insert(name.into(), json!({"command": server.command.to_string_lossy(), "args": server.args}));
+        }
     }
     fs::write(overlay.join("config/mcp_config.json"), servers.to_string())?;
     let mut rules = fs::read_to_string(real.join("GEMINI.md")).unwrap_or_default();

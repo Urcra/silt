@@ -8,6 +8,7 @@ Run an agent CLI (claude, codex, qudiks, gemini, agy, opencode, copilot) with Si
 
 - `<AGENT>`
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt chat`
@@ -24,6 +25,7 @@ Start a chat: an agent CLI in a new folder of its own rather than a project, rec
 Run Claude Code with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt codex`
@@ -31,6 +33,7 @@ Run Claude Code with Silt recording the session and every file edit
 Run Codex with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt qudiks`
@@ -38,6 +41,7 @@ Run Codex with Silt recording the session and every file edit
 Run Qudiks, the Codex fork for GitHub Copilot and local endpoints, with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt gemini`
@@ -45,6 +49,7 @@ Run Qudiks, the Codex fork for GitHub Copilot and local endpoints, with Silt rec
 Run Gemini CLI with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt agy`
@@ -52,6 +57,7 @@ Run Gemini CLI with Silt recording the session and every file edit
 Run Antigravity CLI with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt opencode`
@@ -59,6 +65,7 @@ Run Antigravity CLI with Silt recording the session and every file edit
 Run OpenCode with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt copilot`
@@ -66,6 +73,7 @@ Run OpenCode with Silt recording the session and every file edit
 Run GitHub Copilot CLI with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
+- `--computer`: Give the new thread computer use, when its workspace's rules allow it
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt track`
@@ -226,7 +234,7 @@ Show which servers this machine syncs with
 
 ## `silt thread`
 
-Delete, restore or purge a thread
+Delete, restore, purge or share a thread, or add computer use to it
 
 ### `silt thread delete`
 
@@ -263,6 +271,13 @@ Let someone edit a thread of yours with you, or stop it with --remove
 
 - `<THREAD>`
 - `<USER>`
+- `--remove`
+
+### `silt thread computer`
+
+Give a thread's agent the computer tools from its next start, or take them away with --remove
+
+- `<THREAD>`
 - `--remove`
 
 ### `silt thread link`
@@ -375,6 +390,10 @@ Set the org's policy for agents started in its projects on members' machines (ow
 - `--plugin-rule <PLUGIN_RULE>`: An org's rule on a plugin's action, as `<id>:<action>[:<field>=<pattern>]=ask|never`; give it again for each
 - `--refuse-opaque`: No plugin call may have an effect Silt can't check, such as TCP, SSH or a local MCP server's
 - `--refuse-reach`: No plugin may widen an agent's sandbox, as Folders does
+- `--computer <COMPUTER>`: The most computer use members may turn on: off, virtual (a sandboxed desktop per thread) or host (their own desktop too)
+- `--computer-profile <COMPUTER_PROFILE>`: The computer-use format agents get on members' machines: auto, claude, openai, gemini or agnostic
+- `--refuse-computer-builtin`: Members may not let agent CLIs use their own computer use
+- `--refuse-screenshot-sync`: Screenshots always stay on the machine that took them
 
 ## `silt team`
 
@@ -548,6 +567,10 @@ Change a workspace's rules; those its org sets apply as well
 - `--ssh-agent <SSH_AGENT>`: Its sandboxes get your SSH agent, which signs as you anywhere: on or off
 - `--refuse <REFUSE>`: What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent; or `none`
 - `--nested <NESTED>`: Agents' own sandboxes may run inside Silt's: on or off
+- `--computer <COMPUTER>`: The desktop its agents may drive: off, virtual (one per thread, sandboxed) or host (your own too, app by app)
+- `--computer-profile <COMPUTER_PROFILE>`: The computer-use format agents get: auto (each model's own), claude, openai, gemini or agnostic
+- `--computer-builtin <COMPUTER_BUILTIN>`: Agent CLIs use their own computer use instead of Silt's, on your desktop and unsandboxed only: on or off
+- `--computer-sync-screenshots <COMPUTER_SYNC_SCREENSHOTS>`: Screenshots sync like other images rather than staying on their machine: on or off
 
 ### `silt workspace env`
 
@@ -1076,6 +1099,8 @@ Serve Silt's history tools to an agent over MCP on stdio
 - `--checkout <CHECKOUT>`: The checkout whose skills to offer; defaults to the current directory
 - `--token <TOKEN>`: The run's token, which limits answers to its workspace
 - `--ui`: A person watches the run in the web UI: offer the tools that show them images and artifacts
+- `--computer <PROFILE>`: Serve the computer tools instead, in this format: claude, openai, gemini, agnostic, qwen or qwen-pixels
+- `--host`: With --computer: the run may ask for the person's own desktop too
 
 ### `silt sample-tools`
 

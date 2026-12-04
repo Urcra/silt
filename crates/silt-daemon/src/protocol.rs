@@ -997,6 +997,44 @@ pub enum Request {
     /// The tools of the plugins on in the run's workspace (ADR 0093); only
     /// inside [`Request::Scoped`].
     PluginTools,
+    /// Runs a computer tool's call on the run's desktop, in `profile`'s
+    /// format, answering with an MCP `tools/call` result (ADR 0161); only
+    /// inside [`Request::Scoped`].
+    ComputerCall {
+        profile: String,
+        tool: String,
+        arguments: serde_json::Value,
+    },
+    /// The thread's virtual desktop, for its Computer panel (ADR 0161).
+    Computer {
+        thread: String,
+    },
+    /// What the thread's desktop shows now, as a PNG.
+    ComputerFrame {
+        thread: String,
+    },
+    /// The person starts the thread's desktop, takes it over, hands it
+    /// back, or stops it.
+    ComputerControl {
+        thread: String,
+        control: ComputerControl,
+    },
+    /// The person's own desktop: the cards asking for it, and who drives it,
+    /// the thread's or every thread's.
+    HostDesktop {
+        thread: Option<String>,
+    },
+    /// The person's answer to a card asking for their desktop: the apps
+    /// they grant, or none to refuse.
+    HostAnswer {
+        id: u64,
+        grant: Vec<HostGrant>,
+    },
+    /// The person's mouse or keys on the thread's desktop, while they have it.
+    ComputerInput {
+        thread: String,
+        input: ComputerInput,
+    },
     /// Calls a plugin's tool for the run; only inside [`Request::Scoped`].
     PluginCall {
         tool: String,
@@ -1373,6 +1411,12 @@ pub enum Request {
     AgentSandbox {
         thread: String,
         sandbox: Option<silt_workspace::SandboxChoice>,
+    },
+    /// Adds computer use to the thread, or removes it, from its agent's
+    /// next start, when its workspace's rules allow it (ADR 0161).
+    AgentComputer {
+        thread: String,
+        added: bool,
     },
     /// Interrupts the agent's turn to tell it `text`, with files.
     AcpSteer {
@@ -1778,6 +1822,156 @@ pub struct MemoryProject {
     pub name: String,
     pub clone: PathBuf,
     pub count: MemoryCount,
+}
+
+/// A thread's virtual desktop (ADR 0161).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ComputerView {
+    /// Whether the thread has computer use: it added it, and its
+    /// workspace allows it (ADR 0161).
+    pub allowed: bool,
+    pub state: DesktopState,
+    /// Why it didn't start, when it [`DesktopState::Failed`].
+    pub error: Option<String>,
+    /// Whether the person has control, so the agent's input is refused.
+    pub taken_over: bool,
+    pub width: u32,
+    pub height: u32,
+    /// The format the workspace's rules choose; none for the agent's own.
+    pub profile: Option<silt_workspace::ComputerProfile>,
+    /// What the desktop's programs reach.
+    pub network: silt_workspace::Network,
+    /// Whether its screenshots sync as other images do, not only kept here.
+    pub sync_screenshots: bool,
+}
+
+/// Where a thread's desktop is: it starts on the agent's first computer
+/// call, or when the person starts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum DesktopState {
+    Off,
+    Starting,
+    Running,
+    Failed,
+}
+
+/// The person's own desktop (ADR 0161): the agents asking for it, and the
+/// run driving it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostDesktopView {
+    pub asks: Vec<HostAskView>,
+    pub driving: Option<HostDrivingView>,
+}
+
+/// An agent asks to drive apps on the person's desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostAskView {
+    pub id: u64,
+    pub thread: String,
+    /// The agent's name, such as Claude.
+    pub agent: String,
+    /// What the agent says it will do.
+    pub why: Option<String>,
+    /// The apps open now, and those it asked for: asked first, then the
+    /// rest, then those never allowed.
+    pub apps: Vec<HostAppChoice>,
+    pub created_ms: i64,
+}
+
+/// An app the person may grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostAppChoice {
+    /// Its window class, such as `Firefox`.
+    pub class: String,
+    /// Its windows' titles now; none when it isn't open.
+    pub windows: Vec<String>,
+    /// The agent asked for it.
+    pub asked: bool,
+    /// A terminal or Silt, which no agent drives.
+    pub never: bool,
+    /// The hash of granting it to this run, which granting sends back.
+    pub hash: Option<String>,
+}
+
+/// One app the person grants, with the hash its card showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostGrant {
+    pub app: String,
+    pub hash: String,
+}
+
+/// The run driving the person's desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostDrivingView {
+    pub thread: String,
+    pub apps: Vec<String>,
+}
+
+/// What the person does with a thread's desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ComputerControl {
+    /// Starts it before the agent's first call, or again after it failed.
+    Start,
+    /// Takes control: the agent's input waits until it's handed back.
+    TakeOver,
+    ReturnControl,
+    /// Stops the desktop and everything on it; the next call starts it again.
+    Stop,
+}
+
+/// One of the person's inputs on the desktop, at a point of its screen's
+/// pixels as the frame shows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ComputerInput {
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Press {
+        x: f64,
+        y: f64,
+        button: PointerButton,
+    },
+    Release {
+        x: f64,
+        y: f64,
+        button: PointerButton,
+    },
+    /// Wheel notches: positive `dy` down, positive `dx` right.
+    Wheel {
+        x: f64,
+        y: f64,
+        dx: i32,
+        dy: i32,
+    },
+    /// A `+`-joined combination, such as `ctrl+s` or `Enter`.
+    Keys {
+        keys: String,
+    },
+    Text {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
 }
 
 /// What agents remember in one place: a project, or everywhere.
@@ -2687,6 +2881,9 @@ pub struct LiveState {
     /// workspace's rules when unset (ADR 0140).
     #[serde(default)]
     pub sandbox: Option<silt_workspace::SandboxChoice>,
+    /// Whether the thread added computer use, for its next start (ADR 0161).
+    #[serde(default)]
+    pub computer: bool,
 }
 
 pub use silt_workspace::Preset;
@@ -2738,6 +2935,10 @@ pub struct AgentStatus {
     /// What Silt's sandbox lets it reach, when it runs in one (ADR 0093).
     #[serde(default)]
     pub sandbox: Option<silt_workspace::Reach>,
+    /// Whether its thread had added computer use when it started, which it
+    /// keeps until it starts again (ADR 0161).
+    #[serde(default)]
+    pub computer: bool,
     /// Who checks its commands on Auto, for an agent without an auto mode of
     /// its own (ADR 0132).
     #[serde(default)]
@@ -2842,6 +3043,9 @@ pub struct StartOptions {
     /// what it chose before, else its workspace's rules, when unset
     /// (ADR 0140).
     pub sandbox: Option<silt_workspace::SandboxChoice>,
+    /// Whether the thread has computer use, kept for its later runs; what
+    /// it chose before, else none, when unset (ADR 0161).
+    pub computer: Option<bool>,
 }
 
 /// What an asked agent is to do (ADR 0120).
@@ -3478,6 +3682,16 @@ mod tests {
             MemoryCount::decl(&config),
             MemoryProject::decl(&config),
             MemoryView::decl(&config),
+            ComputerView::decl(&config),
+            ComputerControl::decl(&config),
+            HostDesktopView::decl(&config),
+            HostAskView::decl(&config),
+            HostAppChoice::decl(&config),
+            HostGrant::decl(&config),
+            HostDrivingView::decl(&config),
+            DesktopState::decl(&config),
+            ComputerInput::decl(&config),
+            PointerButton::decl(&config),
             MemoryStoreView::decl(&config),
             MemoryEntryView::decl(&config),
             MemoryThread::decl(&config),
@@ -3598,6 +3812,8 @@ mod tests {
             silt_workspace::AgentDefaults::decl(&config),
             silt_workspace::Policy::decl(&config),
             silt_workspace::Network::decl(&config),
+            silt_workspace::Computer::decl(&config),
+            silt_workspace::ComputerProfile::decl(&config),
             silt_workspace::Backend::decl(&config),
             silt_workspace::Devices::decl(&config),
             silt_workspace::Extra::decl(&config),

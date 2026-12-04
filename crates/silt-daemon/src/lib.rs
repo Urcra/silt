@@ -12,6 +12,12 @@ pub mod chats;
 pub mod client;
 mod cloud;
 mod comments;
+#[cfg(target_os = "linux")]
+pub mod computer;
+pub mod computer_calls;
+pub mod computer_host;
+#[cfg(target_os = "linux")]
+mod computer_wayland;
 mod connectors;
 mod control;
 mod copilot_memory;
@@ -72,6 +78,7 @@ mod room_mux;
 mod rooms;
 mod sample;
 pub mod sandbox;
+mod screenshots;
 mod server;
 mod sessions;
 mod spool;

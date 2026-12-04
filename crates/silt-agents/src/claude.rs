@@ -439,6 +439,16 @@ impl Agent for ClaudeCode {
         )
     }
 
+    /// A research preview: macOS only, and not with `-p`
+    /// (code.claude.com/docs/en/computer-use).
+    fn own_computer(&self, args: &[String]) -> Option<crate::OwnComputer> {
+        crate::flag_in(args, &["-p", "--print"], &[]).is_none().then_some(crate::OwnComputer {
+            name: "the computer-use MCP server",
+            systems: &["macos"],
+            turn_on: "run /mcp, select computer-use and choose Enable",
+        })
+    }
+
     fn sandbox_support(&self) -> crate::SandboxSupport {
         crate::SandboxSupport::Isolate
     }
@@ -462,12 +472,16 @@ impl Agent for ClaudeCode {
                 prompt = Some(text.clone());
             }
         }
-        let mcp = json!({
-            "mcpServers": { "silt": { "command": plan.mcp.command.to_string_lossy(), "args": plan.mcp.args } }
-        });
+        let servers: serde_json::Map<String, Value> = plan
+            .servers()
+            .map(|(name, server)| (name.to_owned(), json!({ "command": server.command.to_string_lossy(), "args": server.args })))
+            .collect();
+        let mcp = json!({ "mcpServers": servers });
         launch.arg("--mcp-config").arg(mcp.to_string());
         let hooks = hook_settings(&plan.hook_command, cfg!(windows).then_some(plan.hook_program.as_path()));
-        launch.arg("--settings").arg(with_memory(&locked_settings(&hooks, &plan.locks), plan.memory.as_deref()));
+        let settings = locked_settings(&hooks, &plan.locks);
+        let settings = if plan.own_computer { settings } else { without_own_computer(&settings) };
+        launch.arg("--settings").arg(with_memory(&settings, plan.memory.as_deref()));
         if let Some(instructions) = &plan.instructions {
             launch.arg("--append-system-prompt").arg(instructions);
         }
@@ -793,6 +807,18 @@ fn message_entries(role: &str, content: Option<Value>) -> Vec<Entry> {
 /// An image block's picture, when it carries its bytes rather than a link.
 pub(crate) fn image(block: &serde_json::Map<String, Value>) -> Option<Entry> {
     let source = block.get("source")?;
+    if source.get("type")?.as_str()? == crate::screenshot::SOURCE {
+        let kept: crate::screenshot::Kept = serde_json::from_value(source.clone()).ok()?;
+        let stored = silt_proto::view::StoredMedia {
+            blob: kept.blob,
+            size: kept.size,
+            width: kept.width,
+            height: kept.height,
+            kept_on: Some(kept.machine),
+            ..Default::default()
+        };
+        return Some(Entry::Image { media_type: kept.media_type, data: String::new(), stored: Some(stored) });
+    }
     (source.get("type")?.as_str()? == "base64").then_some(())?;
     Some(Entry::Image {
         media_type: source.get("media_type")?.as_str()?.to_owned(),
@@ -881,6 +907,19 @@ pub fn locked_settings(settings: &str, locks: &crate::Locks) -> String {
             })
             .collect();
         settings["permissions"]["deny"] = json!(rules);
+    }
+    settings.to_string()
+}
+
+/// `settings` denying the built-in `computer-use` server's tools, which a
+/// bare server name matches (code.claude.com/docs/en/permissions), so a run
+/// not given it can't use it though the person enabled it in `/mcp`.
+pub fn without_own_computer(settings: &str) -> String {
+    let mut settings: Value = serde_json::from_str(settings).unwrap_or_else(|_| json!({}));
+    let deny = &mut settings["permissions"]["deny"];
+    match deny.as_array_mut() {
+        Some(rules) => rules.push(json!("mcp__computer-use")),
+        None => *deny = json!(["mcp__computer-use"]),
     }
     settings.to_string()
 }

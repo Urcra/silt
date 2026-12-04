@@ -261,7 +261,7 @@ impl Core {
 
     /// The id and name of `thread`'s agent: the one Silt runs, else the one
     /// recording there.
-    fn agent_in(&self, thread: ThreadId) -> (String, String) {
+    pub(crate) fn agent_in(&self, thread: ThreadId) -> (String, String) {
         if let Some(run) = self.acp.get(&thread) {
             return (run.info.id.clone(), run.info.name.clone());
         }
@@ -272,7 +272,7 @@ impl Core {
     }
 
     /// Where `thread`'s agent works on this machine.
-    fn checkout_of(&self, thread: ThreadId) -> Option<PathBuf> {
+    pub(crate) fn checkout_of(&self, thread: ThreadId) -> Option<PathBuf> {
         if let Some(run) = self.acp.get(&thread) {
             return Some(run.checkout.clone());
         }
