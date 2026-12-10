@@ -125,6 +125,7 @@ impl Core {
         if self.records_seen == written {
             return Ok(());
         }
+        self.kept_stats.clear();
         self.clones = self
             .store
             .clones()
