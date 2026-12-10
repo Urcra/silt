@@ -107,7 +107,7 @@ export function serverLine(view: WorkspaceView): string {
   const server = view.workspace.server
   if (!server) return 'this machine only'
   const host = server.url.replace(/^\w+:\/\//, '').replace(/\/.*$/, '')
-  return server.org ? `${server.org} on ${host}` : host
+  return view.org_policy ? `${view.org_policy.org} on ${host}` : host
 }
 
 /** The preset a mode answers as, as the daemon maps it (ADR 0048): `undefined` for one it doesn't know. */

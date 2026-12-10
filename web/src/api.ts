@@ -613,8 +613,8 @@ export const api = {
   projects: () => request<Project[]>('GET', '/api/projects'),
   // Orgs, devices and notification settings are each server's own: the
   // chosen workspace's server answers (ADR 0032).
-  orgs: (server: string | null = askedServer()) => request<OrgInfo[]>('GET', `/api/orgs${onServer(server)}`),
-  orgChange: (change: OrgChange) => request<string>('POST', `/api/orgs/change${onServer(askedServer())}`, change),
+  org: (server: string | null = askedServer()) => request<OrgInfo>('GET', `/api/org${onServer(server)}`),
+  orgChange: (change: OrgChange) => request<string>('POST', `/api/org/change${onServer(askedServer())}`, change),
   devices: () => request<DeviceView[]>('GET', `/api/devices${onServer(askedServer())}`),
   pairPhone: () => request<PhonePairing>('POST', `/api/pair${onServer(askedServer())}`),
   links: (id: string) => request<ThreadLink[]>('GET', `${thread(id)}/links`),

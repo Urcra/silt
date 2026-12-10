@@ -8,7 +8,7 @@ function work(org: boolean): WorkspaceView {
     workspace: {
       id: 'work',
       name: 'Work',
-      server: { url: 'https://silt.acme.dev', org: 'acme' },
+      server: { url: 'https://silt.acme.dev' },
       rules: [],
       defaults: {},
       env: {},

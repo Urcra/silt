@@ -71,7 +71,7 @@ machine alice
 thread=$("$silt" log | awk 'NR == 1 { print $1 }')
 "$silt" thread share "$thread" bob > /dev/null
 # New threads of this project start with the plain agent; setting that
-# takes an org owner or a server admin.
+# takes an admin of the org.
 "$silt" server user admin alice --data "$work/server" > /dev/null
 "$silt" project set --agent plain > /dev/null
 "$silt" server user admin alice --revoke --data "$work/server" > /dev/null

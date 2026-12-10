@@ -110,9 +110,9 @@ async function shoot(page: Page, name: string, height = 720) {
 test("workspaces keep work and personal apart, with the org's rules on work (ADR 0065)", async ({ page }) => {
   // acme on the work server, whose policy caps what agents do and keeps its projects there.
   execFileSync(SILT, ['server', 'user', 'admin', 'ada', '--data', join(fixture.dir, 'work')])
-  ada(['org', 'create', 'acme'])
-  ada(['org', 'policy', 'acme', '--agents', 'copilot', '--max-preset', 'ask_before_commands', '--home-locked'])
-  ada(['workspace', 'new', 'Work', '--server', fixture.work, '--org', 'acme', '--folder', join(fixture.dir, 'ada', 'app')])
+  ada(['org', 'name', 'acme'])
+  ada(['org', 'policy', '--agents', 'copilot', '--max-preset', 'ask_before_commands', '--home-locked'])
+  ada(['workspace', 'new', 'Work', '--server', fixture.work, '--folder', join(fixture.dir, 'ada', 'app')])
   ada(['workspace', 'new', 'Personal', '--server', fixture.oss, '--folder', join(fixture.dir, 'ada', 'tools'), '--default'])
   ada(['workspace', 'remove', 'default'])
   ada(['workspace', 'policy', 'Work', '--hide-other-workspaces', 'on'])
@@ -145,7 +145,7 @@ test("workspaces keep work and personal apart, with the org's rules on work (ADR
   await expect(page.getByRole('region', { name: 'Personal projects' })).toContainText('tools')
   await shoot(page, '4-projects')
 
-  await page.getByRole('link', { name: 'Orgs', exact: true }).click()
+  await page.getByRole('link', { name: 'Org', exact: true }).click()
   await expect(page.getByRole('region', { name: "acme's policy" })).toContainText(
     'GitHub Copilot only · at most Ask before commands · home locked',
   )

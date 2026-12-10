@@ -191,7 +191,7 @@ export function WorkspacesSettings() {
                 aria-label="server"
                 disabled={locked}
                 value={workspace.server?.url ?? ''}
-                onChange={(event) => change({ server: event.target.value ? { url: event.target.value, org: null } : null })}
+                onChange={(event) => change({ server: event.target.value ? { url: event.target.value } : null })}
               >
                 <option value="">This machine only</option>
                 {servers.map((server) => (
@@ -200,23 +200,13 @@ export function WorkspacesSettings() {
                   </option>
                 ))}
               </Select>
-              {workspace.server && (
-                <Input
-                  aria-label="org"
-                  placeholder="org (optional)"
-                  disabled={locked}
-                  value={workspace.server.org ?? ''}
-                  onChange={(event) => change({ server: { url: workspace.server!.url, org: event.target.value.trim() || null } })}
-                  className="w-40 text-xs"
-                />
-              )}
             </span>
             <span className={SUB}>
               {locked
                 ? `${org!.org} keeps its projects on ${serverName(org!.server)}: no other server, and not this machine only.`
-                : workspace.server?.org
-                  ? `${workspace.server.org}'s policy on that server applies here too.`
-                  : 'Naming an org there applies its policy here too.'}
+                : workspace.server
+                  ? `${org ? `${org.org}'s` : "The server's org"} policy applies here too.`
+                  : 'Threads stay on this machine.'}
             </span>
           </span>
         </div>

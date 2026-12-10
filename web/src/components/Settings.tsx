@@ -35,7 +35,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       ...(hosted() ? [] : [{ id: 'plugins', label: 'Plugins' }]),
       ...(hosted() ? [] : [{ id: 'auto', label: 'Auto' }]),
       { id: 'projects', label: 'Projects' },
-      { id: 'orgs', label: 'Orgs' },
+      { id: 'orgs', label: 'Org' },
       ...(hosted() ? [] : [{ id: 'design-systems', label: 'Design systems' }]),
     ],
   },
