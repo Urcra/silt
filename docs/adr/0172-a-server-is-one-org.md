@@ -12,7 +12,7 @@ Orgs came with accounts (ADR 0013) and were left alone while capture, sync and t
 - **Binding to an org means syncing to it.** Nothing lets a company set rules for its people's agents without also receiving their threads. Nothing on the server limits what members push.
 - **One cap on presets.** A company that lets agents act freely inside Silt's sandbox, but not outside it, can't say so.
 - **Running an org takes the host.** Invites, accounts and passwords are `silt server` commands on the server's host. Only members, teams and the policy are in the web UI.
-- **Teams were never decided for this.** They only narrow who sees a project's threads, which matters only once threads sync.
+- **Teams narrow who sees a project's threads.** That matters only once threads sync, which most companies don't need first.
 
 What companies need first is narrower: rules for the agents their people run, kept in force on every member's machine, with the company choosing what, if anything, reaches its server.
 
