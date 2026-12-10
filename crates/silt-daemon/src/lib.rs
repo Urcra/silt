@@ -67,6 +67,7 @@ pub mod plugins;
 mod presets;
 mod projects;
 pub mod protocol;
+mod pulse;
 mod queue;
 mod record;
 mod recorder;

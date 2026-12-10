@@ -324,7 +324,7 @@ impl Machine {
 
     /// The end of this machine's daemon log, to show why a command failed.
     pub fn daemon_log(&self) -> String {
-        let log = fs::read_to_string(self.silt_home.join("daemon.log")).unwrap_or_default();
+        let log = fs::read_to_string(self.silt_home.join("logs").join("daemon.jsonl")).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         lines[lines.len().saturating_sub(40)..].join("\n")
     }

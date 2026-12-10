@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request as HttpRequest, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request as HttpRequest, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
@@ -131,7 +131,9 @@ pub(crate) async fn start(
         room_peers: Arc::default(),
         room_mux: Arc::default(),
     };
-    let api = api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate));
+    let api = api_routes()
+        .layer(middleware::from_fn_with_state(web.clone(), authenticate))
+        .layer(middleware::from_fn(time_request));
     let app = api
         .route("/api/exchange", post(exchange))
         // An artifact's frame has an opaque origin and no token; this serves
@@ -399,6 +401,26 @@ fn api_routes() -> Router<Web> {
 #[derive(Deserialize)]
 struct Exchange {
     code: String,
+}
+
+/// A page's request this slow is logged: someone waited for it.
+const SLOW_REQUEST: Duration = Duration::from_secs(2);
+
+/// Logs a request by its route, never its path or query: those carry ids
+/// and, for the event bus, the token.
+async fn time_request(request: HttpRequest, next: Next) -> HttpResponse {
+    let began = Instant::now();
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |route| route.as_str().to_owned());
+    let response = next.run(request).await;
+    let took = began.elapsed();
+    let status = response.status().as_u16();
+    if took >= SLOW_REQUEST {
+        tracing::warn!(%method, route, status, ms = took.as_millis(), "a page's request was slow to answer");
+    } else {
+        tracing::debug!(%method, route, status, ms = took.as_millis(), "answered a page's request");
+    }
+    response
 }
 
 /// Trades a one-time code from `silt open` for the token.

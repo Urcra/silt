@@ -5,6 +5,7 @@ mod commands;
 mod credential;
 mod design;
 mod desktop;
+mod logs;
 mod mcp;
 mod model;
 mod plugin;
@@ -511,6 +512,19 @@ enum DaemonCommand {
     /// they fit the budget in storage.json. The daemon does it every few
     /// hours by itself.
     Evict,
+    /// Show the daemon's log: its last run, as text to read
+    Logs {
+        /// How many of its last runs to show
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+        /// The lines as stored, a JSON object each, for a program to read
+        #[arg(long)]
+        json: bool,
+        /// Print where the log's files are instead, oldest first, to attach
+        /// them to a report
+        #[arg(long)]
+        path: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1247,6 +1261,7 @@ fn run() -> Result<(), Exn<CliError>> {
             DaemonCommand::Status => commands::daemon_status(),
             DaemonCommand::Compact => commands::daemon_compact(),
             DaemonCommand::Evict => commands::daemon_evict(),
+            DaemonCommand::Logs { runs, json, path } => commands::daemon_logs(runs, json, path),
         },
         Command::Mcp { thread, checkout, token, ui } => mcp::serve(&thread, checkout, token, ui),
         Command::SampleTools { file } => mcp::serve_page_tools(&file),

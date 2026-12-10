@@ -89,6 +89,9 @@ impl Core {
     pub(crate) async fn keep_memory(&mut self) {
         if self.resident {
             self.unload_unused().await;
+            let held = self.families.loaded_ids();
+            let bytes = held.iter().map(|family| self.families.size(family).unwrap_or_default()).sum();
+            self.pulse.memory(held.len(), bytes, self.kept.budget);
         }
         let unreadable: Vec<FamilyId> =
             self.families.iter_loaded().filter(|(_, family)| family.files_unreadable()).map(|(id, _)| *id).collect();

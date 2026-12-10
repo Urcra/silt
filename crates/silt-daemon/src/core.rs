@@ -254,6 +254,8 @@ pub struct Core {
     /// deltas aren't projected, as there's no local clone to read git
     /// blobs from; each held only while in use (ADR 0116).
     pub(crate) families: crate::families::Families,
+    /// What this side tells its log of where its time goes (ADR 0173).
+    pub(crate) pulse: crate::pulse::Pulse,
     pub(crate) threads: HashMap<ThreadId, ThreadRecord>,
     pub(crate) checkouts: BTreeMap<CheckoutId, Checkout>,
     pub(crate) sessions: Vec<Session>,
@@ -680,7 +682,10 @@ impl Core {
         role: Option<crate::sides::Role>,
     ) -> Result<Self, CoreError> {
         let shares_log = role.is_some();
-        let mut core = Self::open(store, actor, data_dir, events, Some(front), role).await?;
+        let pulse = role.as_ref().map_or_else(|| crate::pulse::Pulse::new(None), |role| role.pulse.clone());
+        let mut steps = pulse.begin("load", "open");
+        let mut core = Self::open(store, actor, data_dir, events, Some(front), role, pulse).await?;
+        steps.then("clones");
         // What's done once for the daemon is the agent's side's, which
         // loads first.
         let (agents, files) = (core.is_agents(), core.is_files());
@@ -712,11 +717,14 @@ impl Core {
             .into_iter()
             .filter(|(_, path)| path.join(".git").exists() || silt_git::is_recorded_folder(path))
             .collect();
+        steps.then("homes");
         core.homes =
             core.store.family_homes().await?.into_iter().map(|(family, home)| (family, Home::from_stored(home))).collect();
         core.project_homes =
             core.store.project_homes().await?.into_iter().map(|(repo, home)| (repo, Home::from_stored(home))).collect();
+        steps.then("workspaces");
         core.load_workspaces().await?;
+        steps.then("repairs");
         if agents {
             core.install_org_plugins();
             core.repair_checkouts_taken_for_clones().await;
@@ -724,6 +732,7 @@ impl Core {
             core.remember_clones_threads_ran_in().await;
             core.share_workspace_homes();
         }
+        steps.then("family_clones");
         let families: HashSet<FamilyId> = core.threads.values().map(|thread| thread.family).collect();
         // Each family's clone is its first thread's found on disk. Most
         // families share a few clones, and finding one takes a millisecond
@@ -741,6 +750,7 @@ impl Core {
                 clones.insert(thread.family, clone.clone());
             }
         }
+        steps.then("syncs");
         for family_id in families.iter().copied() {
             core.families.know(family_id, clones.remove(&family_id));
             if agents {
@@ -749,6 +759,7 @@ impl Core {
                 core.syncs.insert(family_id, sync);
             }
         }
+        steps.then("checkouts");
         for record in core.store.checkouts().await? {
             if !record.path.exists() {
                 continue;
@@ -759,22 +770,41 @@ impl Core {
             core.start_checkout(record, entries)?;
         }
         if files {
+            steps.then("parked_writes");
             core.take_parked_writes().await?;
         }
         if agents {
+            steps.then("sessions");
             // No ACP agent outlives the daemon that ran it, even one killed
             // with the machine, which ended none of their sessions.
             core.store.end_open_sessions(silt_agents::acp::AGENT, now_ms()).await?;
             core.load_sessions().await?;
+            steps.then("runs");
             core.load_agent_runs().await?;
             core.load_thread_states().await?;
             core.recover_plugin_calls().await?;
+            steps.then("digests");
             core.read_digests(&families).await?;
         }
+        steps.then("tell_other_side");
         // The files' side looks its checkouts over as it starts, and credits
         // what it finds from how the sessions stand: told now, not at the
         // end of the agent's side's first turn, which may come later.
         core.tell_other_side();
+        let timed = steps.end();
+        info!(
+            side = core.pulse.side(),
+            ms = timed.ms(),
+            parts = %timed.parts(),
+            waited_loads = timed.loads.waited,
+            waited_load_ms = timed.loads.waited_for.as_millis(),
+            threads = core.threads.len(),
+            families = families.len(),
+            checkouts = core.checkouts.len(),
+            sessions = core.sessions.len(),
+            stale_digests = core.stale_digests.len(),
+            "loaded"
+        );
         // Queued rather than done here, so the socket is already taking
         // requests while they run; they still come before any request.
         for checkout in core.checkouts.values().filter(|_| files) {
@@ -878,7 +908,7 @@ impl Core {
     /// Nothing listens to its events, as it has no watchers or timers.
     pub(crate) async fn visiting(store: Store, actor: ActorId, data_dir: &Path) -> Result<Self, CoreError> {
         let (events, _) = mpsc::unbounded_channel();
-        Self::open(store, actor, data_dir, events, None, None).await
+        Self::open(store, actor, data_dir, events, None, None, crate::pulse::Pulse::new(None)).await
     }
 
     /// The parts every `Core` starts from: thread records and what is known
@@ -890,6 +920,7 @@ impl Core {
         events: mpsc::UnboundedSender<Event>,
         front: Option<crate::front::FrontDoor>,
         role: Option<crate::sides::Role>,
+        pulse: crate::pulse::Pulse,
     ) -> Result<Self, CoreError> {
         let (side, other, log, told, behind, files, media_files, collaborators) = match role {
             Some(role) => (
@@ -925,13 +956,14 @@ impl Core {
         });
         let models = std::sync::Arc::new(crate::models::LocalModelsHere::new(data_dir, store.clone()));
         let bus = front.bus().clone();
-        let loader = if resident { Some(crate::families::Loader::start(data_dir)?) } else { None };
+        let loader = if resident { Some(crate::families::Loader::start(data_dir, pulse.loads())?) } else { None };
         let mut core = Self {
             lan: crate::lan::Lan::new(data_dir, bus.clone()),
             log,
             store,
             actor,
             families: crate::families::Families::new(loader),
+            pulse,
             threads: HashMap::new(),
             checkouts: BTreeMap::new(),
             sessions: Vec::new(),

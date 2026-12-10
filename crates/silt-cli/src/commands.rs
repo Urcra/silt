@@ -78,25 +78,26 @@ pub fn ensure_daemon() -> Result<bool, Exn<CliError>> {
 
 /// Starts the daemon in the background, without waiting for it.
 fn spawn_daemon() -> Result<(), Exn<CliError>> {
-    fs::create_dir_all(paths::data_dir()).or_raise(|| CliError("cannot create the Silt data directory".into()))?;
-    let log = OpenOptions::new()
+    fs::create_dir_all(paths::logs_dir()).or_raise(|| CliError("cannot create the Silt data directory".into()))?;
+    // What the daemon writes past its log, as an abort's last words.
+    let stderr = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(paths::log_path())
-        .or_raise(|| CliError("cannot open the daemon log".into()))?;
-    let log_err = log.try_clone().or_raise(|| CliError("cannot open the daemon log".into()))?;
+        .open(paths::stderr_log_path())
+        .or_raise(|| CliError("cannot open the daemon's stderr log".into()))?;
+    let stdout = stderr.try_clone().or_raise(|| CliError("cannot open the daemon's stderr log".into()))?;
     let exe = env::current_exe().or_raise(|| CliError("cannot find the silt executable".into()))?;
     // The daemon outlives this command: it starts from `/`, not from
-    // wherever this ran. On Windows it gets no handles, and writes its log
-    // itself.
+    // wherever this ran. On Windows it gets no handles, and has its log
+    // alone.
     silt_os::spawn_detached(
         Command::new(exe)
             .args(["daemon", "run"])
-            .env(DAEMON_LOG, paths::log_path())
+            .env(IN_BACKGROUND, "1")
             .current_dir("/")
             .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(log_err),
+            .stdout(stdout)
+            .stderr(stderr),
     )
     .or_raise(|| CliError("cannot start the Silt daemon".into()))?;
     Ok(())
@@ -228,26 +229,12 @@ fn wait_for_busy_daemon() -> Result<Waited, Exn<CliError>> {
     Err(fail(format!("the Silt daemon runs but does not answer; see {}", paths::log_path().display())))
 }
 
-/// Set for a daemon started in the background: where it logs when it has
-/// no stderr of its own.
-const DAEMON_LOG: &str = "SILT_DAEMON_LOG";
+/// Set for a daemon started in the background, which then logs to its log
+/// file alone.
+const IN_BACKGROUND: &str = "SILT_DAEMON_IN_BACKGROUND";
 
 pub fn daemon_run() -> Result<(), Exn<CliError>> {
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("SILT_LOG").unwrap_or_else(|_| "info".into()));
-    let log = env::var_os(DAEMON_LOG)
-        .filter(|_| cfg!(windows))
-        .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
-    match log {
-        Some(log) => subscriber.with_ansi(false).with_writer(std::sync::Mutex::new(log)).init(),
-        None => subscriber.with_writer(io::stderr).init(),
-    }
-    // Panics go to the log too, which on Windows is all the daemon has.
-    let report = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("{info}");
-        report(info);
-    }));
+    crate::logs::init_daemon(&paths::logs_dir(), env::var_os(IN_BACKGROUND).is_some());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(DAEMON_STACK)
@@ -313,6 +300,34 @@ pub fn daemon_status() -> Result<(), Exn<CliError>> {
         println!("running, but busy");
     } else {
         println!("not running");
+    }
+    Ok(())
+}
+
+/// Prints the daemon's log: its last `runs` runs as text, or as stored, or
+/// where its files are.
+pub fn daemon_logs(runs: usize, json: bool, path: bool) -> Result<(), Exn<CliError>> {
+    let files = crate::logs::daemon_logs(&paths::logs_dir());
+    if files.is_empty() {
+        return Err(fail(format!("no daemon log in {} yet", paths::logs_dir().display())));
+    }
+    if path {
+        for file in &files {
+            println!("{}", file.display());
+        }
+        return Ok(());
+    }
+    let mut lines = Vec::new();
+    for file in &files {
+        let text = fs::read_to_string(file).or_raise(|| CliError(format!("cannot read {}", file.display())))?;
+        lines.extend(text.lines().map(str::to_owned));
+    }
+    let mut out = io::stdout().lock();
+    for line in crate::logs::last_runs(&lines, runs) {
+        let shown = if json { line.clone() } else { crate::logs::render(line) };
+        if io::Write::write_fmt(&mut out, format_args!("{shown}\n")).is_err() {
+            break;
+        }
     }
     Ok(())
 }

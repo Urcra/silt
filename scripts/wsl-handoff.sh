@@ -37,9 +37,9 @@ server_pid=
 finish() {
     status=$?
     # What the Windows daemon logged says why a step failed.
-    if [ "$status" -ne 0 ] && [ -f "${win:-}/silt/daemon.log" ]; then
+    if [ "$status" -ne 0 ] && [ -f "${win:-}/silt/logs/daemon.jsonl" ]; then
         echo "wsl-handoff: the Windows daemon's log ends:" >&2
-        tail -n 60 "$win/silt/daemon.log" >&2 || true
+        tail -n 60 "$win/silt/logs/daemon.jsonl" >&2 || true
     fi
     native daemon stop >/dev/null 2>&1 || true
     on_wsl 'silt daemon stop' >/dev/null 2>&1 || true
