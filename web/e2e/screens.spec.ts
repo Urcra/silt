@@ -428,6 +428,11 @@ test("a thread's review, across the page (ADR 0067)", async ({ page }) => {
 test('a live session', async ({ page }) => {
   await open(page, `/t/${world.thread}/live`)
   await shoot(page, 'live', async (shown) => {
+    // The switcher names the workspaces once they've loaded, and the editor says it's in sync once its room is, which
+    // a fast machine shoots before.
+    if ((shown.viewportSize()?.width ?? 0) >= 768)
+      await expect(shown.getByRole('button', { name: /^workspace: / })).toContainText('All workspaces')
+    await expect(shown.getByText(/in sync with \d+ device/)).toBeVisible()
     const file = shown.getByRole('button', { name: /^src\/main\.rs/ })
     if ((await file.getAttribute('aria-current')) !== 'true') await file.click()
     await expect(shown.getByTestId('editor')).toContainText('fn farewell() {}')
