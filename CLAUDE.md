@@ -31,6 +31,7 @@ Silt is an open-source (AGPL-3.0), self-hostable workspace for coding with agent
   - `silt-git`: gix reads, `git` CLI writes;
   - `silt-agents`: one adapter per agent CLI;
   - `silt-acp`, `silt-mcp`, `silt-redact`;
+  - `silt-logging`: logs as a JSON object a line, in files rotated by size and age, for the daemon, hooks, the server and the desktop app (ADR 0173);
   - `silt-gateway`: the proxy a sandboxed agent's HTTP(S) leaves through, adding credentials it never holds (ADR 0093);
   - `silt-llm`: local models found on Hugging Face, their checked downloads, fetching llama.cpp, and running its `llama-server` (ADR 0092);
   - `silt-local`: Silt's own agent, `local`, on a local model through the daemon's gateway (ADR 0092);
