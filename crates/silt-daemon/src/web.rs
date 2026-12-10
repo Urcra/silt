@@ -131,9 +131,8 @@ pub(crate) async fn start(
         room_peers: Arc::default(),
         room_mux: Arc::default(),
     };
-    let api = api_routes()
-        .layer(middleware::from_fn_with_state(web.clone(), authenticate))
-        .layer(middleware::from_fn(time_request));
+    let api =
+        api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate)).layer(middleware::from_fn(time_request));
     let app = api
         .route("/api/exchange", post(exchange))
         // An artifact's frame has an opaque origin and no token; this serves
@@ -411,7 +410,8 @@ const SLOW_REQUEST: Duration = Duration::from_secs(2);
 async fn time_request(request: HttpRequest, next: Next) -> HttpResponse {
     let began = Instant::now();
     let method = request.method().clone();
-    let route = request.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |route| route.as_str().to_owned());
+    let route =
+        request.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |route| route.as_str().to_owned());
     let response = next.run(request).await;
     let took = began.elapsed();
     let status = response.status().as_u16();

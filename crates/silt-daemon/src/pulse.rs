@@ -248,7 +248,16 @@ impl Pulse {
     fn weigh(&self, over: Duration, loads_then: LoadCount) -> Health {
         let window = std::mem::take(&mut *self.0.window.lock().unwrap_or_else(PoisonError::into_inner));
         let memory = *self.0.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        Health { over, turns: window.turns, busy: window.busy, slow: window.slow, slowest: window.slowest, queued: window.queued, loads: self.0.loads.count() - loads_then, memory }
+        Health {
+            over,
+            turns: window.turns,
+            busy: window.busy,
+            slow: window.slow,
+            slowest: window.slowest,
+            queued: window.queued,
+            loads: self.0.loads.count() - loads_then,
+            memory,
+        }
     }
 }
 
@@ -530,7 +539,8 @@ mod tests {
 
     #[test]
     fn loading_families_only_to_let_go_of_them_is_churn() {
-        let loads = |loaded, let_go| Health { loads: LoadCount { waited: loaded, let_go, ..LoadCount::default() }, ..Health::default() };
+        let loads =
+            |loaded, let_go| Health { loads: LoadCount { waited: loaded, let_go, ..LoadCount::default() }, ..Health::default() };
         assert!(loads(CHURN, CHURN).churns());
         assert!(!loads(CHURN, 0).churns(), "loading alone, as at start, isn't");
         assert!(!loads(0, CHURN).churns(), "letting go alone isn't");

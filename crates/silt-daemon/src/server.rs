@@ -264,7 +264,8 @@ impl Running {
     fn start(data_dir: &Path) -> bool {
         let path = Self::path(data_dir);
         let stopped = !path.exists();
-        let noted = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, std::process::id().to_string()));
+        let noted =
+            path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, std::process::id().to_string()));
         if let Err(error) = noted {
             warn!(%error, "could not note that the daemon runs; the next one won't know whether this one stopped");
         }

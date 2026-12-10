@@ -378,7 +378,11 @@ pub fn own_usage() -> io::Result<Usage> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(std::process::id());
     let mut system = System::new().map_err(io::Error::other)?;
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing().with_memory().with_cpu());
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_memory().with_cpu(),
+    );
     let process = system.process(pid).ok_or_else(|| io::Error::other("this process isn't listed"))?;
     Ok(Usage { resident_bytes: process.memory(), cpu_ms: process.accumulated_cpu_time() })
 }

@@ -90,7 +90,8 @@ where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
     fn on_event(&self, event: &Event<'_>, context: Context<'_, S>) {
-        let spans: Vec<&str> = context.event_scope(event).map(|scope| scope.from_root().map(|span| span.name()).collect()).unwrap_or_default();
+        let spans: Vec<&str> =
+            context.event_scope(event).map(|scope| scope.from_root().map(|span| span.name()).collect()).unwrap_or_default();
         let thread = std::thread::current();
         let line = json_line(event, &Stamp::now(), thread.name().unwrap_or("unnamed"), self.pid, &spans);
         let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
@@ -356,7 +357,11 @@ mod tests {
         let path = dir.path().join("daemon.jsonl");
         let layer = JsonLayer::new(Sink::File(RotatingFile::open(path.clone(), ROTATE_AT, KEEP).expect("opens")));
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), log);
-        fs::read_to_string(path).expect("reads").lines().map(|line| serde_json::from_str(line).expect("each line is JSON")).collect()
+        fs::read_to_string(path)
+            .expect("reads")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each line is JSON"))
+            .collect()
     }
 
     #[test]
