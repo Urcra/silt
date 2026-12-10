@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest'
 import type { BusEvent } from './api'
 import { ASLEEP_MS, Bus, QUIET_MS, readAgain, Refetcher, WARM, Warm } from './bus'
 import { historyKey } from './historyLoad'
+import { SEND_EVERY_MS, forget } from './pageLog'
 
 test('a change announced while its fetch is under way is fetched once that fetch ends', async () => {
   const queries = new QueryClient()
@@ -201,6 +202,27 @@ describe("the bus's socket", () => {
     bus.shown(true)
     expect(resumed).toBe(1)
     expect(heard).toEqual([{ event: 'lagged' }])
+  })
+
+  it("tells the daemon's log how long it was down once it opens again", () => {
+    forget()
+    const told: unknown[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) => {
+        told.push(...(JSON.parse(String(init.body)) as { events: unknown[] }).events)
+        return new Response(null, { status: 204 })
+      }),
+    )
+    FakeSocket.opened[0].onclose?.()
+    vi.advanceTimersByTime(1000)
+    // The next try fails too: the time down runs from the first socket's end.
+    FakeSocket.opened[1].onclose?.()
+    vi.advanceTimersByTime(1000)
+    vi.advanceTimersByTime(500)
+    FakeSocket.opened[2].open()
+    vi.advanceTimersByTime(SEND_EVERY_MS)
+    expect(told).toEqual([{ kind: 'reconnected', ms: 2500 }])
   })
 
   it('woken with a socket that died as it slept, opens another first', () => {
