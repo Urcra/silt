@@ -102,7 +102,41 @@ export type Startable = { id: string, name: string, };
 
 export type InboxRead = { ids: Array<number>, all: boolean, };
 
-export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "claims", claims: Array<string>, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
+export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "claims", claims: Array<string>, } | { "change": "sync", sync: OrgSync, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
+
+export type OrgSync = { 
+/**
+ * Whole threads: their deltas and blobs, with merge requests and
+ * comments.
+ */
+threads: boolean, 
+/**
+ * With whole threads, those of projects the claims leave out; chats
+ * come with whole threads whatever this says.
+ */
+unclaimed: boolean, 
+/**
+ * Machines' reports of their agents, and the notifications they bring.
+ */
+agent_status: boolean, 
+/**
+ * Admins see when each member's machine last reached the server.
+ */
+last_seen: boolean, };
+
+export type SyncLowering = { 
+/**
+ * Each project's threads that would go, by project, then how many.
+ */
+projects: Array<[string, number]>, threads: number, 
+/**
+ * Machines' agent reports would no longer be taken.
+ */
+agent_status: boolean, 
+/**
+ * Days the trash keeps them before they're purged.
+ */
+trash_days: number, };
 
 export type OrgInfo = { 
 /**
@@ -126,7 +160,7 @@ policy: Policy,
  * The remote patterns it claims: members' clones of a matching project
  * are in its workspace, under its policy (ADR 0172).
  */
-claims: Array<string>, };
+claims: Array<string>, sync: OrgSync, };
 
 export type OrgMember = { user: string, role: OrgRole, };
 

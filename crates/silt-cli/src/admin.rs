@@ -62,6 +62,7 @@ pub struct InitOptions {
     pub systemd: Option<PathBuf>,
     pub service_user: String,
     pub force: bool,
+    pub take_threads: bool,
 }
 
 /// Writes `server.toml`, creates the first admin and, if asked, the
@@ -85,6 +86,7 @@ pub fn server_init(options: InitOptions) -> Result<(), Exn<CliError>> {
     silt_os::create_private_dir(&data).or_raise(|| CliError(format!("cannot create {}", data.display())))?;
     // Replacing a config keeps what these options don't set, sign-in
     // providers above all.
+    let fresh = !config_path.exists();
     let mut config = if config_path.exists() {
         Config::load(&data).or_raise(|| CliError(format!("cannot read {}", config_path.display())))?
     } else {
@@ -105,7 +107,14 @@ pub fn server_init(options: InitOptions) -> Result<(), Exn<CliError>> {
     runtime()?
         .block_on(async {
             let admin = Admin::open(&data).await?;
-            admin.add_user(&options.admin, Some(&password), true).await
+            admin.add_user(&options.admin, Some(&password), true).await?;
+            // A new server takes only its org's policy unless asked for more
+            // (ADR 0172); replacing a config leaves what it takes alone.
+            let all = options.take_threads;
+            if fresh || all {
+                admin.set_sync(silt_proto::OrgSync { threads: all, unclaimed: all, agent_status: all, last_seen: false }).await?;
+            }
+            Ok::<(), silt_server::AccountError>(())
         })
         .or_raise(|| CliError("cannot create the admin".into()))?;
     fs::write(&config_path, config.to_toml()).or_raise(|| CliError(format!("cannot write {}", config_path.display())))?;
@@ -384,6 +393,63 @@ pub fn org() -> Result<(), Exn<CliError>> {
     for project in &org.projects {
         println!("  project {project}");
     }
+    Ok(())
+}
+
+/// What a server takes, in a line.
+fn sync_text(sync: silt_proto::OrgSync) -> String {
+    let mut parts = vec!["the org's policy".to_owned()];
+    if sync.threads {
+        parts.push(if sync.unclaimed { "whole threads".into() } else { "whole threads of the projects it claims".into() });
+    }
+    if sync.agent_status {
+        parts.push("agent status".into());
+    }
+    let taken = parts.join(", ");
+    format!("takes {taken}; last seen times {} admins", if sync.last_seen { "shown to" } else { "hidden from" })
+}
+
+/// Shows or changes what the server at `data` takes, on its host.
+pub fn server_sync(
+    data: Option<PathBuf>,
+    change: Option<impl FnOnce(silt_proto::OrgSync) -> silt_proto::OrgSync>,
+) -> Result<(), Exn<CliError>> {
+    let (runtime, admin) = admin(data)?;
+    let mut sync = runtime.block_on(admin.sync()).or_raise(|| CliError("cannot read the server's sync".into()))?;
+    if let Some(change) = change {
+        sync = change(sync);
+        runtime.block_on(admin.set_sync(sync)).or_raise(|| CliError("cannot set the server's sync".into()))?;
+    }
+    println!("{}", sync_text(sync));
+    Ok(())
+}
+
+/// Shows or changes what the default server takes (admins). Lowering it
+/// says what goes to the trash, and goes ahead only with `yes`.
+pub fn org_sync(change: Option<impl FnOnce(silt_proto::OrgSync) -> silt_proto::OrgSync>, yes: bool) -> Result<(), Exn<CliError>> {
+    let remote = remote_client()?;
+    let runtime = runtime()?;
+    let mut sync = runtime.block_on(remote.org()).map_err(|error| fail(error.to_string()))?.sync;
+    if let Some(change) = change {
+        sync = change(sync);
+        let going = runtime.block_on(remote.sync_lowering(sync)).map_err(|error| fail(error.to_string()))?;
+        if (going.threads > 0 || going.agent_status) && !yes {
+            let mut said = String::new();
+            if going.threads > 0 {
+                let projects: Vec<String> = going.projects.iter().map(|(repo, count)| format!("{repo} ({count})")).collect();
+                said.push_str(&format!("{} threads go to the trash: {}. ", going.threads, projects.join(", ")));
+            }
+            if going.agent_status {
+                said.push_str("Machines' agent reports stop. ");
+            }
+            return Err(fail(format!(
+                "{said}The trash keeps them {} days, and turning this back on before then brings them back; pass --yes to go ahead",
+                going.trash_days
+            )));
+        }
+        runtime.block_on(remote.org_change(&OrgChange::Sync { sync })).map_err(|error| fail(error.to_string()))?;
+    }
+    println!("{}", sync_text(sync));
     Ok(())
 }
 

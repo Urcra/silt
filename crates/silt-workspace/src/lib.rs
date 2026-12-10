@@ -34,5 +34,5 @@ pub use sandbox::{
 pub use seatbelt::{SeatbeltPaths, profile as seatbelt_profile};
 pub use workspace::{
     AgentDefaults, BadClaim, BadWorkspaceId, Defaults, InvalidWorkspaces, MatchRule, OrgPart, Resolved, ServerBinding, Why,
-    Workspace, WorkspaceId, Workspaces, check_claim, check_claims, claims_overlap, is_absolute,
+    Workspace, WorkspaceId, Workspaces, check_claim, check_claims, claim_matching, claims_overlap, is_absolute,
 };

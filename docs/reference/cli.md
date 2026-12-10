@@ -346,6 +346,16 @@ Stop claiming remote patterns (admins)
 
 - `<PATTERNS>`
 
+### `silt org sync`
+
+Show or set what reaches the server beyond the org's policy (admins); lowering it moves what's above it to the trash, once you agree
+
+- `--threads <THREADS>`: Members' whole threads: their files, transcripts, artifacts, merge requests and comments
+- `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
+- `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
+- `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
+- `--yes`: Lower it without asking, whatever goes to the trash
+
 ### `silt org policy`
 
 Set the org's policy for agents started on members' machines (admins); rules not given restrict nothing
@@ -876,6 +886,7 @@ Write the server's config and create its first admin
 - `--systemd <SYSTEMD>`: Also write a systemd unit for the server to this path
 - `--service-user <SERVICE_USER>`: The system user the unit runs the server as
 - `--force`: Replace an existing config
+- `--take-threads`: Take members' whole threads, with their agent status, rather than only the org's policy; `silt server sync` changes it later
 
 ### `silt server run`
 
@@ -956,6 +967,16 @@ Print a sign-up link for one person
 
 - `--data <DATA>`
 - `--days <DAYS>`
+
+### `silt server sync`
+
+Show or set what reaches the server beyond its org's policy, on its host; lowering it moves what's above it to the trash
+
+- `--data <DATA>`
+- `--threads <THREADS>`: Members' whole threads: their files, transcripts, artifacts, merge requests and comments
+- `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
+- `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
+- `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
 
 ## `silt sync`
 

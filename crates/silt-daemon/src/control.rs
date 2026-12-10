@@ -103,6 +103,10 @@ impl Core {
         if channel.reporting || !waited(channel.report_after) {
             return;
         }
+        // A server whose org doesn't take agent status gets no reports (ADR 0172).
+        if self.org_syncs.get(&server).is_some_and(|(sync, _)| !sync.agent_status) {
+            return;
+        }
         let agents = self.agent_reports(&server).await;
         let channel = self.control.channels.entry(server.clone()).or_default();
         let due = channel.reported.as_ref().is_none_or(|(at, sent)| *sent != agents || at.elapsed() >= HEARTBEAT);

@@ -1003,6 +1003,50 @@ pub struct OrgInfo {
     /// are in its workspace, under its policy (ADR 0172).
     #[serde(default)]
     pub claims: Vec<String>,
+    #[serde(default)]
+    pub sync: OrgSync,
+}
+
+/// What reaches an org's server beyond its policy (ADR 0172). The server
+/// refuses the rest, and members' machines don't send it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct OrgSync {
+    /// Whole threads: their deltas and blobs, with merge requests and
+    /// comments.
+    #[serde(default)]
+    pub threads: bool,
+    /// With whole threads, those of projects the claims leave out; chats
+    /// come with whole threads whatever this says.
+    #[serde(default)]
+    pub unclaimed: bool,
+    /// Machines' reports of their agents, and the notifications they bring.
+    #[serde(default)]
+    pub agent_status: bool,
+    /// Admins see when each member's machine last reached the server.
+    #[serde(default)]
+    pub last_seen: bool,
+}
+
+impl OrgSync {
+    /// Whether the server takes a thread of `project`, as `claims` cover it.
+    pub fn takes_thread(&self, project: &str, claims: &[String]) -> bool {
+        self.threads
+            && (self.unclaimed || silt_types::is_personal(project) || silt_workspace::claim_matching(claims, project).is_some())
+    }
+}
+
+/// What lowering an org's sync to some level would move to the trash.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SyncLowering {
+    /// Each project's threads that would go, by project, then how many.
+    pub projects: Vec<(String, u32)>,
+    pub threads: u32,
+    /// Machines' agent reports would no longer be taken.
+    pub agent_status: bool,
+    /// Days the trash keeps them before they're purged.
+    pub trash_days: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1178,6 +1222,11 @@ pub enum OrgChange {
     /// The remote patterns the org claims, all of them (ADR 0172).
     Claims {
         claims: Vec<String>,
+    },
+    /// What reaches the server. Lowering it moves what's above it to the
+    /// trash, which raising it again brings back.
+    Sync {
+        sync: OrgSync,
     },
     /// What a project is called and what its new threads start with;
     /// `None` leaves a setting as it is, an empty string clears it.

@@ -268,9 +268,13 @@ impl Workspace {
     }
 
     fn claim_of(&self, project: &str) -> Option<&str> {
-        let org = self.org.as_ref()?;
-        org.claims.iter().find(|claim| remote_matches(claim, project).is_some()).map(String::as_str)
+        claim_matching(&self.org.as_ref()?.claims, project)
     }
+}
+
+/// The first of `claims` that matches `project`'s remote, if one does.
+pub fn claim_matching<'a>(claims: &'a [String], project: &str) -> Option<&'a str> {
+    claims.iter().find(|claim| remote_matches(claim, project).is_some()).map(String::as_str)
 }
 
 /// Why a server can't claim a pattern.

@@ -503,6 +503,11 @@ impl Remote {
         Ok(checked(self.request(reqwest::Method::GET, "/v1/org").send().await?).await?.json().await?)
     }
 
+    /// What lowering the org's sync to `sync` would move to the trash.
+    pub async fn sync_lowering(&self, sync: silt_proto::OrgSync) -> Result<silt_proto::SyncLowering, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::POST, "/v1/org/sync/preview").json(&sync).send().await?).await?.json().await?)
+    }
+
     pub async fn org_change(&self, change: &OrgChange) -> Result<(), RemoteError> {
         checked(self.request(reqwest::Method::POST, "/v1/org/change").json(change).send().await?).await?;
         Ok(())

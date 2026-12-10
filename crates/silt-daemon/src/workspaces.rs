@@ -408,6 +408,22 @@ impl Core {
         self.install_org_plugins();
     }
 
+    /// Keeps what `server`'s org takes, for both sides of the daemon and
+    /// after a restart (ADR 0172).
+    pub(crate) async fn org_sync_fetched(&mut self, server: &str, sync: silt_proto::OrgSync, claims: Vec<String>) {
+        let kept = (sync, claims);
+        if self.org_syncs.get(server) == Some(&kept) {
+            return;
+        }
+        let json = serde_json::to_string(&kept).unwrap_or_default();
+        if let Err(error) = self.store.set_org_sync(server, &json).await {
+            tracing::warn!(%error, "could not keep what an org takes");
+        }
+        self.org_syncs.insert(server.to_owned(), kept);
+        self.store.records_changed();
+        self.drive_sync();
+    }
+
     /// Makes or updates `server`'s org workspace. Saved workspaces are
     /// made from the ones this machine had until now.
     fn keep_org_workspace(&mut self, server: &str, org: &str, claims: Vec<String>) {
@@ -478,6 +494,13 @@ impl Core {
                 let policy = serde_json::from_str::<Policy>(&policy).ok()?;
                 Some((server.clone(), OrgPolicy { org, server, policy }))
             })
+            .collect();
+        self.org_syncs = self
+            .store
+            .org_syncs()
+            .await?
+            .into_iter()
+            .filter_map(|(server, sync)| Some((server, serde_json::from_str(&sync).ok()?)))
             .collect();
         Ok(())
     }

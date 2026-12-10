@@ -256,6 +256,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/projects", get(projects).post(add_clone))
         .route("/api/org", get(org))
         .route("/api/org/change", post(org_change))
+        .route("/api/org/sync/preview", post(sync_lowering))
         .route("/api/me/notifications", get(notification_settings).put(notification_setting))
         .route("/api/devices", get(devices))
         .route("/api/pair", post(pair_phone))
@@ -2186,6 +2187,14 @@ async fn org_change(
     Json(change): Json<silt_proto::OrgChange>,
 ) -> HttpResponse {
     ask(&web, on.ask(Request::OrgChange { change })).await
+}
+
+async fn sync_lowering(
+    State(web): State<Web>,
+    Query(on): Query<OnServer>,
+    Json(sync): Json<silt_proto::OrgSync>,
+) -> HttpResponse {
+    ask(&web, on.ask(Request::SyncLowering { sync })).await
 }
 
 async fn projects(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {

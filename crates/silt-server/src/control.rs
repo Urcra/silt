@@ -228,6 +228,14 @@ struct Board {
 }
 
 impl Board {
+    fn forget_reports(&mut self) {
+        for heard in self.devices.values_mut() {
+            heard.agents.clear();
+            heard.startable.clear();
+            heard.reported = false;
+        }
+    }
+
     /// Notes the device was heard from, with its report if it sent one, and
     /// gives the report before, if there was one.
     fn hear(&mut self, device: DeviceId, user: UserId, report: Option<AgentsReport>) -> Option<Vec<AgentReport>> {
@@ -392,11 +400,19 @@ async fn take(server: &Server, device: DeviceId) -> Result<Vec<ControlCommand>, 
 
 /// Takes the calling device's running agents, limited to threads its
 /// person sees.
+/// Drops every machine's agent reports, once the org takes them no longer.
+pub(crate) async fn forget_reports(server: &Server) {
+    server.shared.control.board.lock().await.forget_reports();
+}
+
 pub(crate) async fn report(
     State(server): State<Server>,
     Extension(caller): Extension<Caller>,
     Json(report): Json<AgentsReport>,
 ) -> Result<StatusCode, ApiError> {
+    if !crate::orgs::settings(server.db()).await?.sync.agent_status {
+        return Err(crate::forbidden("this server's org doesn't take agent status; its admins can turn it on"));
+    }
     let viewer = server.viewer(caller.user).await?;
     let agents: Vec<AgentReport> =
         report.agents.into_iter().filter(|agent| viewer.sees_thread(agent.thread)).take(MAX_AGENTS).collect();

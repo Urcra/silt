@@ -123,6 +123,7 @@ impl Core {
                             org: org.name,
                             policy: Box::new(org.policy),
                             claims: org.claims,
+                            sync: org.sync,
                         });
                     }
                 });
@@ -668,10 +669,19 @@ impl Core {
         state
     }
 
+    /// Whether `server`'s org takes threads of `repo`, as last fetched;
+    /// before the first fetch it's for the server to say (ADR 0172).
+    pub(crate) fn server_takes(&self, server: &str, repo: &str) -> bool {
+        self.org_syncs.get(server).is_none_or(|(sync, claims)| sync.takes_thread(repo, claims))
+    }
+
     pub(crate) fn register_thread(&self, thread: &ThreadRecord) {
         let Some(remote) = self.remote_of(thread.family).cloned() else {
             return;
         };
+        if !self.server_takes(&remote.config.url, &thread.repo) {
+            return;
+        }
         let info = thread_info(thread);
         let origin = origin_url(thread);
         tokio::spawn(async move {
@@ -698,6 +708,9 @@ impl Core {
             return Ok(());
         };
         let record = &self.threads[&thread];
+        if !self.server_takes(&remote.config.url, &record.repo) {
+            return Ok(());
+        }
         let body = silt_proto::RegisterThread {
             thread: thread_info(record),
             visibility: None,

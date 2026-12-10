@@ -775,6 +775,17 @@ impl Admin {
     }
 
     /// An invite token for the sign-up page.
+    /// Sets what reaches the server (ADR 0172), as `silt server sync` and
+    /// `silt server init` do on the host.
+    pub async fn set_sync(&self, sync: silt_proto::OrgSync) -> Result<(), AccountError> {
+        crate::orgs::set_sync(&self.db, sync, crate::now_ms()).await?;
+        Ok(())
+    }
+
+    pub async fn sync(&self) -> Result<silt_proto::OrgSync, AccountError> {
+        Ok(crate::orgs::settings(&self.db).await?.sync)
+    }
+
     pub async fn invite(&self, days: u32) -> Result<String, AccountError> {
         Ok(create_invite(&self.db, None, days).await?)
     }

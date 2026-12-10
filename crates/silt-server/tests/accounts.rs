@@ -16,7 +16,8 @@ use silt_crdt::{InodeKind, Parent};
 use silt_log::{Author, Content, Family, Op};
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgInfo, OrgRole,
-    PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PushRequest, ThreadInfo, Visibility, VisibilityRequest,
+    OrgSync, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PushRequest, SyncLowering, ThreadInfo, Visibility,
+    VisibilityRequest,
 };
 use silt_server::config::{Oidc, SignupPolicy};
 use silt_server::{Admin, Config, Server};
@@ -666,4 +667,55 @@ async fn the_server_s_one_org_decides_who_sees_a_project() {
     assert_eq!(org(&bob).await.claims, ["github.com/acme/*", "gitlab.acme.dev/**"], "members fetch them with the policy");
     assert_eq!(change(&base, &root, claim(&[])).await, StatusCode::NO_CONTENT);
     assert!(org(&bob).await.claims.is_empty());
+
+    // Only the policy: the thread goes to the trash, and nothing more comes in (ADR 0172).
+    let everything = OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false };
+    assert_eq!(org(&bob).await.sync, everything, "a server made before org sync keeps taking what it took");
+    let policy_only = OrgSync::default();
+    let preview = |token: &str, sync: OrgSync| {
+        let request =
+            api(&http, reqwest::Method::POST, format!("{base}/v1/org/sync/preview")).bearer_auth(token.to_owned()).json(&sync);
+        async move { request.send().await.expect("sends") }
+    };
+    assert_eq!(preview(&alice, policy_only).await.status(), StatusCode::FORBIDDEN, "admins see what would go");
+    let going: SyncLowering = preview(&root, policy_only).await.json().await.expect("the lowering");
+    assert_eq!(
+        (going.threads, going.projects.clone(), going.agent_status),
+        (1, vec![("github.com/acme/app".to_owned(), 1)], true)
+    );
+    assert_eq!(change(&base, &root, OrgChange::Sync { sync: policy_only }).await, StatusCode::NO_CONTENT);
+    assert!(listing(&base, &alice).await.threads.is_empty(), "the thread is in the trash");
+    let register = |thread: &ThreadInfo| {
+        api(&http, reqwest::Method::POST, format!("{base}/v1/threads")).bearer_auth(alice.clone()).json(thread).send()
+    };
+    let another = ThreadInfo { id: ThreadId(79), family: FamilyId(80), ..thread.clone() };
+    assert_eq!(register(&another).await.expect("sends").status(), StatusCode::FORBIDDEN, "no threads taken");
+    let pushed_again = api(&http, reqwest::Method::POST, format!("{base}/v1/families/{FAMILY}/deltas"))
+        .bearer_auth(&alice)
+        .json(&PushRequest { deltas: vec![] })
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(pushed_again.status(), StatusCode::FORBIDDEN);
+    let restored =
+        api(&http, reqwest::Method::POST, format!("{base}/v1/threads/{THREAD}/restore")).bearer_auth(&alice).send().await;
+    assert_eq!(restored.expect("sends").status(), StatusCode::FORBIDDEN, "nor restored from the trash by its owner");
+
+    // Raised again, the trash gives it back; outside the claims, a project's threads wait for the admin's say.
+    let claimed_only = OrgSync { threads: true, unclaimed: false, agent_status: false, last_seen: true };
+    assert_eq!(change(&base, &root, claim(&["github.com/acme/*"])).await, StatusCode::NO_CONTENT);
+    assert_eq!(change(&base, &root, OrgChange::Sync { sync: claimed_only }).await, StatusCode::NO_CONTENT);
+    assert_eq!(listing(&base, &alice).await.threads.len(), 1, "back from the trash");
+    let elsewhere = ThreadInfo { id: ThreadId(81), family: FamilyId(82), repo: "github.com/other/app".into(), ..thread.clone() };
+    assert_eq!(register(&elsewhere).await.expect("sends").status(), StatusCode::FORBIDDEN, "not claimed");
+    let chat = ThreadInfo { id: ThreadId(83), family: FamilyId(84), repo: "silt:chats".into(), ..thread.clone() };
+    assert_eq!(register(&chat).await.expect("sends").status(), StatusCode::NO_CONTENT, "chats come with whole threads");
+    let reported = api(&http, reqwest::Method::PUT, format!("{base}/v1/control/agents"))
+        .bearer_auth(&alice)
+        .json(&silt_proto::AgentsReport { agents: vec![], startable: vec![] })
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(reported.status(), StatusCode::FORBIDDEN, "agent status is off");
+    assert_eq!(org(&bob).await.sync, claimed_only);
 }

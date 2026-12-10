@@ -403,6 +403,7 @@ impl Server {
             .route("/v1/me/themes", get(me::themes))
             .route("/v1/me/themes/{name}", put(me::put_theme).layer(DefaultBodyLimit::max(silt_proto::THEME_BYTES + (8 << 20))))
             .route("/v1/org/change", post(orgs::change))
+            .route("/v1/org/sync/preview", post(orgs::preview_sync))
             .route("/git/{repo}/{*rest}", get(git::serve).post(git::serve).layer(DefaultBodyLimit::max(LARGE_BODY)))
             .merge(devices::routes())
             .merge(relayed::device_routes())
@@ -785,6 +786,7 @@ async fn register_thread(
     Json(RegisterThread { thread, visibility, origin_url, recovery_of }): Json<RegisterThread>,
 ) -> Result<StatusCode, ApiError> {
     let db = &server.shared.db;
+    orgs::require_thread(db, &thread.repo).await?;
     claim_family(&server, thread.family, caller).await?;
     let (thread_id, family_id) = (id_bytes(thread.id.0), id_bytes(thread.family.0));
     // The hosted app and phones register as no device.
@@ -875,6 +877,7 @@ async fn push(
     Json(body): Json<PushRequest>,
 ) -> Result<Json<PushReply>, ApiError> {
     let family = FamilyId::from_str(&family).map_err(|_| bad_request("invalid family id"))?;
+    orgs::require_threads(server.db()).await?;
     claim_family(&server, family, caller).await?;
     let mut slot = server.room_or_new(family).await;
     // Under the room's lock, so a purge can't finish between this filter
@@ -1191,6 +1194,7 @@ async fn put_blob(State(server): State<Server>, UrlPath(hash_hex): UrlPath<Strin
     if hash.to_string() != hash_hex {
         return Err(bad_request("blob content does not match its hash"));
     }
+    orgs::require_threads(server.db()).await?;
     server.refuse_if_large(hash, body.len() as u64).await?;
     server.shared.blobs.put(&body).await.map_err(ServerError::from)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1210,6 +1214,7 @@ async fn put_blob_chunk(
     body: Bytes,
 ) -> Result<Json<silt_proto::BlobState>, ApiError> {
     let hash = BlobHash::from_str(&hash_hex).map_err(|_| bad_request("invalid blob hash"))?;
+    orgs::require_threads(server.db()).await?;
     server.refuse_if_large(hash, at.size).await?;
     let owner = caller.user.to_string();
     match server.shared.blobs.append(&owner, hash, at.offset, &body, at.size).await {

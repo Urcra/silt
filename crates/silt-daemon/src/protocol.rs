@@ -1300,6 +1300,10 @@ pub enum Request {
     OrgChange {
         change: silt_proto::OrgChange,
     },
+    /// What lowering the server's sync to `sync` would move to its trash.
+    SyncLowering {
+        sync: silt_proto::OrgSync,
+    },
     /// Makes the clone at `path` this machine's clone of its project.
     AddClone {
         path: PathBuf,
@@ -3362,6 +3366,8 @@ mod tests {
             silt_proto::Startable::decl(&config),
             silt_proto::InboxRead::decl(&config),
             silt_proto::OrgChange::decl(&config),
+            silt_proto::OrgSync::decl(&config),
+            silt_proto::SyncLowering::decl(&config),
             silt_proto::OrgInfo::decl(&config),
             silt_proto::OrgMember::decl(&config),
             silt_proto::OrgRole::decl(&config),

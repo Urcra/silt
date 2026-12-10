@@ -267,6 +267,19 @@ impl Core {
         })
     }
 
+    pub(crate) fn sync_lowering(
+        &self,
+        sync: silt_proto::OrgSync,
+    ) -> Result<impl Future<Output = Result<silt_proto::SyncLowering, CoreError>> + Send + 'static, CoreError> {
+        let remote = self.signed_in()?;
+        Ok(async move {
+            remote
+                .sync_lowering(sync)
+                .await
+                .map_err(|source| CoreError::Server { doing: "read what would go to the trash", source })
+        })
+    }
+
     pub(crate) fn notification_settings(
         &self,
         change: Option<silt_proto::KindSetting>,

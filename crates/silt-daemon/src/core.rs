@@ -116,6 +116,7 @@ pub enum Event {
         org: String,
         policy: Box<silt_workspace::Policy>,
         claims: Vec<String>,
+        sync: silt_proto::OrgSync,
     },
     /// What the server took of this person's thread states and seen marks,
     /// and all it holds of them (ADR 0024).
@@ -334,6 +335,9 @@ pub struct Core {
     pub(crate) workspace_choices_loaded: bool,
     /// Org policies as last fetched, by server and org.
     pub(crate) org_policies: HashMap<String, silt_workspace::OrgPolicy>,
+    /// What each server's org takes beyond its policy, and the projects it
+    /// claims, as last fetched; the daemon sends nothing more (ADR 0172).
+    pub(crate) org_syncs: HashMap<String, (silt_proto::OrgSync, Vec<String>)>,
     /// The server the request being handled asks, for what belongs to no
     /// thread; see [`Core::asked_remote`].
     pub(crate) asked_server: Option<String>,
@@ -969,6 +973,7 @@ impl Core {
             project_settings: silt_workspace::ProjectsSettings::new(),
             workspace_choices_loaded: false,
             org_policies: HashMap::new(),
+            org_syncs: HashMap::new(),
             asked_server: None,
             scope: None,
             syncs: HashMap::new(),
@@ -1975,6 +1980,7 @@ impl Core {
             Request::DeviceChange { id, change } => return answer_later(reply, self.device_change(id, change)),
             Request::DeviceRevoke { id } => return answer_later(reply, self.device_revoke(id)),
             Request::OrgChange { change } => return answer_later(reply, self.org_change(change)),
+            Request::SyncLowering { sync } => return answer_later(reply, self.sync_lowering(sync)),
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),

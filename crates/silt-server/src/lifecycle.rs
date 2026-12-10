@@ -63,7 +63,10 @@ pub(crate) async fn restore(
 ) -> Result<StatusCode, ApiError> {
     let (thread, _, _) = owned(&server, &thread, caller).await?;
     let thread = id_bytes(thread.0);
-    sqlx::query!("UPDATE threads SET deleted_ms = NULL WHERE id = ?", thread).execute(server.db()).await?;
+    // What the org's sync level put in the trash comes back only with it.
+    let repo = sqlx::query_scalar!("SELECT repo FROM threads WHERE id = ?", thread).fetch_one(server.db()).await?;
+    crate::orgs::require_thread(server.db(), &repo).await?;
+    sqlx::query!("UPDATE threads SET deleted_ms = NULL, sync_trashed = 0 WHERE id = ?", thread).execute(server.db()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
