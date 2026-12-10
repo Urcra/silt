@@ -12,7 +12,7 @@ import { inDesktop } from '../desktop'
 import { MachinesSettings } from './Machines'
 import { LocalModelsSettings } from './LocalModels'
 import { NotificationBanner, NotificationSettings } from './Inbox'
-import { Orgs } from './Orgs'
+import { OrgClaimsPage, OrgMembersPage, OrgPolicyPage, OrgSyncPage, Orgs } from './Orgs'
 import { InSettings, SETTINGS_HEADING } from '../settingsContext'
 import { Page } from './Page'
 import { DesignSystemsSettings } from './DesignSystems'
@@ -58,6 +58,26 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
 ]
 
 const SECTIONS = GROUPS.flatMap((group) => group.sections)
+
+/** The org's own group, for its admins, in place of the Org page (ADR 0172). */
+const ORG_SECTIONS = [
+  { id: 'org-members', label: 'Members' },
+  { id: 'org-policy', label: 'Policy' },
+  { id: 'org-claims', label: 'Claimed projects' },
+  { id: 'org-sync', label: 'Sync' },
+]
+
+/** The settings' groups: with the org's own for its admins. */
+function useGroups(): typeof GROUPS {
+  const org = useQuery({ queryKey: keys.org, queryFn: () => api.org(), enabled: !hosted(), retry: false })
+  if (hosted() || !org.data?.may_change) return GROUPS
+  const [workspace, ...rest] = GROUPS
+  return [
+    { ...workspace!, sections: workspace!.sections.filter((section) => section.id !== 'orgs') },
+    { label: org.data.name, sections: ORG_SECTIONS },
+    ...rest,
+  ]
+}
 
 /** The servers this machine syncs with, and how to add one (ADR 0032). */
 function Sync() {
@@ -355,13 +375,19 @@ function Notifications() {
 /** One page for what was Projects, Devices and Orgs, and the rest of the settings (ADR 0044). */
 export function Settings() {
   const { section } = useParams({ strict: false }) as { section?: string }
-  // Sync is part of Devices and sync; its old address still lands there.
+  const groups = useGroups()
+  const sections = groups.flatMap((group) => group.sections)
+  const orgAdmin = sections.some((candidate) => candidate.id === 'org-members')
+  // Sync is part of Devices and sync; its old address still lands there. An admin's Org is their org's Members.
   const chosen =
     section === 'add'
       ? 'projects'
       : section === 'sync'
         ? 'devices'
-        : (SECTIONS.find((candidate) => candidate.id === section)?.id ?? 'projects')
+        : section === 'orgs' && orgAdmin
+          ? 'org-members'
+          : (sections.find((candidate) => candidate.id === section)?.id ??
+            (SECTIONS.some((candidate) => candidate.id === section) ? section! : 'projects'))
   const status = useQuery({ queryKey: keys.status, queryFn: api.status, enabled: !hosted() })
   const signIn = status.data?.servers?.[0]
   const bodies: Record<string, ReactNode> = {
@@ -369,6 +395,10 @@ export function Settings() {
     devices: <Devices>{!hosted() && <Sync />}</Devices>,
     machines: <MachinesSettings />,
     orgs: <Orgs />,
+    'org-members': <OrgMembersPage />,
+    'org-policy': <OrgPolicyPage />,
+    'org-claims': <OrgClaimsPage />,
+    'org-sync': <OrgSyncPage />,
     notifications: <Notifications />,
     chats: <Chats />,
     models: <LocalModelsSettings />,
@@ -391,7 +421,7 @@ export function Settings() {
     >
       <div className="flex flex-col gap-6 md:flex-row md:gap-10">
         <nav aria-label="settings" className="flex flex-col gap-px md:w-[184px] md:shrink-0">
-          {GROUPS.map((group) => (
+          {groups.map((group) => (
             <div key={group.label} className="flex flex-col gap-px">
               <p className="px-2.5 pt-2.5 pb-1.5 font-mono text-2xs tracking-[0.14em] text-fg-2 uppercase">{group.label}</p>
               {group.sections.map((candidate) => (

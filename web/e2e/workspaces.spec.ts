@@ -148,7 +148,8 @@ test("workspaces keep work and personal apart, with the org's rules on work (ADR
   await expect(page.getByRole('region', { name: 'Personal projects' })).toContainText('tools')
   await shoot(page, '4-projects')
 
-  await page.getByRole('link', { name: 'Org', exact: true }).click()
+  // An admin's org has a group of its own in Settings (ADR 0172).
+  await page.getByRole('link', { name: 'Policy', exact: true }).click()
   await expect(page.getByRole('region', { name: "acme's policy" })).toContainText(
     'GitHub Copilot only · at most Ask before commands · home locked',
   )
