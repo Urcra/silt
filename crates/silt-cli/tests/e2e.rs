@@ -641,13 +641,22 @@ fn the_agent_starts_without_waiting_for_the_daemon_which_takes_over_once_it_answ
 struct Api {
     base: String,
     token: String,
+    /// The daemon's log, for when it stops answering.
+    log: PathBuf,
 }
 
 impl Api {
     fn open(env: &Env) -> Self {
         let url = env.stdout(&["open", "--no-browser"]);
         let (base, token) = web_ui(&url);
-        Self { base: base.to_owned(), token: token.to_owned() }
+        Self { base: base.to_owned(), token: token.to_owned(), log: env.silt_home.join("daemon.log") }
+    }
+
+    /// The end of the daemon's log.
+    fn daemon_log(&self) -> String {
+        let log = fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
     }
 
     fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> (bool, serde_json::Value) {
@@ -666,7 +675,7 @@ impl Api {
 
     fn ok(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> serde_json::Value {
         let (ok, answer) = self.call(method, path, body);
-        assert!(ok, "{method} {path}: {answer}");
+        assert!(ok, "{method} {path}: {answer}\n{}", self.daemon_log());
         answer
     }
 }
@@ -949,7 +958,7 @@ fn settled_history(api: &Api, thread: &str, last: &str) -> Vec<(String, String)>
         let idle = api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "idle";
         idle && entries.iter().any(|(_, text)| text == last)
     });
-    assert!(settled, "the agent never settled on {last:?}: {entries:?}");
+    assert!(settled, "the agent never settled on {last:?}: {entries:?}\n{}", api.daemon_log());
     entries
 }
 
@@ -997,7 +1006,14 @@ fn an_acp_agent_editing_a_file_not_yet_read_has_it_read_first() {
             common::eventually(|| api.call("GET", &format!("/api/threads/{thread}/files/history?path=a/02999.txt"), None).0);
         assert!(read, "{agent}: the first scan ends");
 
-        let history = api.ok("GET", &format!("/api/threads/{thread}/files/history?path=src/main.rs"), None);
+        // The agent's edit is recorded after its tool ended, which may be
+        // after the first scan has (ADR 0169).
+        let file_history = || api.ok("GET", &format!("/api/threads/{thread}/files/history?path=src/main.rs"), None);
+        let edited = |history: &serde_json::Value| {
+            history.as_array().is_some_and(|touches| touches.iter().any(|touch| touch["by_agent"] == true))
+        };
+        assert!(common::eventually(|| edited(&file_history())), "{agent}: the agent's edit is recorded: {}", file_history());
+        let history = file_history();
         let touches = history.as_array().expect("touches");
         let (agents, others): (Vec<_>, Vec<_>) = touches.iter().partition(|touch| touch["by_agent"] == true);
         // HEAD's, imported, then what the person changed since, read once.

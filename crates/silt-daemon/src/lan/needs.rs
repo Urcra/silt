@@ -62,6 +62,7 @@ impl Request {
             | Self::Turns { .. }
             | Self::Unwritten { .. }
             | Self::Waiting { .. }
+            | Self::FilesBehind { .. }
             | Self::Handoff { .. }
             | Self::Commits { .. }
             | Self::Graph { .. }
@@ -195,6 +196,7 @@ impl Request {
             Self::PageMcp { .. } | Self::ConnectorTools { .. } => PageTools,
             Self::AgentHomes { .. }
             | Self::DaemonBuild { .. }
+            | Self::LongestEvents { .. }
             | Self::RestartWhenIdle { .. }
             | Self::StartSession { .. }
             | Self::Hook { .. }

@@ -158,6 +158,19 @@ pub enum Event {
         offered: Option<crate::acp::Offered>,
     },
     Control(crate::control::ControlEvent),
+    /// The web UI was opened from this folder, whose clone to remember.
+    RememberClone {
+        cwd: PathBuf,
+    },
+    /// Work the other side, or a task carrying a request between the two,
+    /// has this side do in a turn of its own (ADR 0169).
+    Job(crate::sides::Job),
+    /// The same, once the family it reads is held here, as a request that
+    /// names it waits for it (ADR 0116).
+    JobFor {
+        family: FamilyId,
+        job: crate::sides::Job,
+    },
     /// A server's projects and their git notes settings (ADR 0042).
     NotesSettings {
         server: String,
@@ -281,7 +294,7 @@ pub struct Core {
     /// listings asked for before that are out of date for it.
     pub(crate) trash_changed: HashMap<ThreadId, Instant>,
     /// Each thread's collaborators, from the server's listing.
-    pub(crate) collaborators: HashMap<ThreadId, Vec<String>>,
+    pub(crate) collaborators: crate::activity::Collaborators,
     /// The threads with a visibility of their own, as the server last listed
     /// them.
     pub(crate) visibility: HashMap<ThreadId, Visibility>,
@@ -354,13 +367,48 @@ pub struct Core {
     /// What the views across families read of those not held (ADR 0116).
     pub(crate) digests: HashMap<FamilyId, crate::digest::Digest>,
     pub(crate) waiting: crate::loading::Waiting,
+    pub(crate) kept_stats: crate::diff_kept::KeptStats,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
-    /// The position of each family's last stored delta this daemon holds.
-    pub(crate) positions: HashMap<FamilyId, i64>,
-    pub(crate) web: Option<crate::web::WebInfo>,
+    /// Where deltas are appended, and what others appended is noticed
+    /// (ADR 0169).
+    pub(crate) log: crate::log_hub::LogHub,
+    /// Which of the daemon's sides this is; none in a process that does
+    /// both, as a hook's.
+    pub(crate) side: Option<crate::log_hub::Side>,
+    /// The way to the daemon's other side, when it has two (ADR 0169).
+    pub(crate) other: Option<crate::sides::Reach>,
+    /// How the agent's side's sessions stand, as it last told (ADR 0169).
+    pub(crate) told: crate::activity::Told,
+    /// What the files' side still has to record, as it last said.
+    pub(crate) behind: crate::activity::Behind,
+    /// Where files read ahead of an edit were kept as they were, while
+    /// they're recorded from there.
+    pub(crate) ahead_now: Option<crate::files_queue::KeptAhead>,
+    /// The files being read whose copies are read in their place, with
+    /// the stat each had when it was kept.
+    pub(crate) kept_ahead: HashMap<String, (PathBuf, silt_os::FileStat)>,
+    /// The store's count of thread and checkout rows written, as last
+    /// read here: the daemon's other side writes them too.
+    pub(crate) records_seen: u64,
+    /// What the other side committed to families still loading here.
+    pub(crate) unapplied: HashMap<FamilyId, Vec<Delta>>,
+    /// What's answered without a turn of this core, and what it's told (ADR 0169).
+    pub(crate) front: crate::front::FrontDoor,
+    /// What's asked of each checkout, in order (ADR 0169).
+    pub(crate) files: crate::files_queue::FilesQueues,
+    /// Whether what's asked of a checkout waits until after the event that
+    /// asked, as in a daemon, rather than being done as it's asked.
+    pub(crate) defers_files: bool,
+    /// Hooks whose marks and answers wait for what they asked of their
+    /// checkouts.
+    pub(crate) parked: HashMap<crate::files_queue::Waited, crate::capture::Parked>,
+    /// Whether the mark just recorded asked what git did during its tool.
+    pub(crate) git_asked: bool,
     /// What recovery forks this daemon made, for `silt auth status`.
     pub(crate) recoveries: Vec<String>,
+    /// The families a recovery was last asked for, and when.
+    pub(crate) recovering: HashMap<FamilyId, Instant>,
     /// The same, by thread, for the web UI's reconcile page.
     pub(crate) recovered: Vec<silt_proto::view::RecoveryView>,
     /// Blobs this daemon already sent the server, so a retried push doesn't
@@ -379,11 +427,6 @@ pub struct Core {
     /// The blobs file pages showed, which their pages then read.
     pub(crate) media_files: crate::media::MediaFiles,
     pub(crate) registry_checked: bool,
-    /// The program this daemon started from, and that file as it was then,
-    /// to tell when an install replaced it.
-    pub(crate) exe: Option<(PathBuf, ExeStamp)>,
-    /// The program to restart this daemon on once no agent works in it.
-    pub(crate) restart_when_idle: Option<PathBuf>,
     /// When this daemon last asked each agent what it offers, by registry
     /// id, so one that doesn't answer isn't asked again on every look.
     pub(crate) asked: HashMap<String, i64>,
@@ -414,8 +457,6 @@ pub struct Core {
     pub(crate) bus: tokio::sync::broadcast::Sender<crate::protocol::BusEvent>,
     /// Phones on the local network (ADR 0112).
     pub(crate) lan: crate::lan::Lan,
-    /// The watch on `themes/`, from the first page that asks for a theme.
-    themes_watch: Option<crate::watch::Watched>,
     /// How each thread's agent stands as last stored (ADR 0022).
     pub(crate) agent_runs: HashMap<ThreadId, silt_store::AgentRunRecord>,
     /// Agents asking other agents (ADR 0120).
@@ -467,6 +508,10 @@ pub struct Core {
     pub(crate) large_scan_dismissed: Option<HashMap<String, HashSet<String>>>,
     pub(crate) large_scan_limits: crate::large_scan::Limits,
 }
+
+/// What sets the files' side's actors apart from the threads'
+/// ([`Core::files_actor`]).
+const FILES_ACTOR: u128 = 0x66696c_65735f73_6964655f_6163746f;
 
 /// Pulled deltas whose search rows are written in one turn of the daemon.
 const INDEX_BATCH: i64 = 5000;
@@ -609,15 +654,41 @@ impl Core {
     /// Loads everything from the store, restarts watchers and tails, and
     /// queues a rescan of every checkout to pick up changes made while the
     /// daemon was down.
+    #[cfg(test)]
     pub async fn load(
         store: Store,
         actor: ActorId,
         data_dir: &Path,
         events: mpsc::UnboundedSender<Event>,
     ) -> Result<Self, CoreError> {
-        let mut core = Self::open(store, actor, data_dir, events, true).await?;
+        let views = Views::default();
+        let doors = crate::route::Doors::one(crate::route::Door::new(events.clone(), views.sender.clone()));
+        let front = crate::front::FrontDoor::new(data_dir, store.clone(), doors, true);
+        let mut core = Self::load_behind(front, store, actor, data_dir, events, None).await?;
+        core.views = views;
+        Ok(core)
+    }
+
+    /// [`Self::load`] behind a front door already answering, whose web UI
+    /// sends its views where the caller then has this core read them.
+    pub(crate) async fn load_behind(
+        front: crate::front::FrontDoor,
+        store: Store,
+        actor: ActorId,
+        data_dir: &Path,
+        events: mpsc::UnboundedSender<Event>,
+        role: Option<crate::sides::Role>,
+    ) -> Result<Self, CoreError> {
+        let shares_log = role.is_some();
+        let mut core = Self::open(store, actor, data_dir, events, Some(front), role).await?;
+        // What's done once for the daemon is the agent's side's, which
+        // loads first.
+        let (agents, files) = (core.is_agents(), core.is_files());
         let moving = core.store.clone();
         tokio::spawn(async move {
+            if !agents {
+                return;
+            }
             match moving.move_in_file_states().await {
                 Ok(0) => {}
                 Ok(moved) => info!(moved, "moved files' states into the store"),
@@ -631,7 +702,9 @@ impl Core {
         });
         // Before reading anything, as loading doesn't hold up other writers:
         // catching up afterwards takes in what they stored meanwhile.
-        core.positions = core.store.positions().await?;
+        if !shares_log {
+            core.log.start().await?;
+        }
         core.clones = core
             .store
             .clones()
@@ -644,11 +717,13 @@ impl Core {
         core.project_homes =
             core.store.project_homes().await?.into_iter().map(|(repo, home)| (repo, Home::from_stored(home))).collect();
         core.load_workspaces().await?;
-        core.install_org_plugins();
-        core.repair_checkouts_taken_for_clones().await;
-        core.follow_clones_to_their_projects().await;
-        core.remember_clones_threads_ran_in().await;
-        core.share_workspace_homes();
+        if agents {
+            core.install_org_plugins();
+            core.repair_checkouts_taken_for_clones().await;
+            core.follow_clones_to_their_projects().await;
+            core.remember_clones_threads_ran_in().await;
+            core.share_workspace_homes();
+        }
         let families: HashSet<FamilyId> = core.threads.values().map(|thread| thread.family).collect();
         // Each family's clone is its first thread's found on disk. Most
         // families share a few clones, and finding one takes a millisecond
@@ -668,29 +743,41 @@ impl Core {
         }
         for family_id in families.iter().copied() {
             core.families.know(family_id, clones.remove(&family_id));
-            let state = core.store.sync_state(family_id).await?;
-            core.syncs
-                .insert(family_id, ClientSync::new(state.generation, state.pushed, state.pulled, state.last_pulled, state.view));
+            if agents {
+                let state = core.store.sync_state(family_id).await?;
+                let sync = ClientSync::new(state.generation, state.pushed, state.pulled, state.last_pulled, state.view);
+                core.syncs.insert(family_id, sync);
+            }
         }
         for record in core.store.checkouts().await? {
             if !record.path.exists() {
                 continue;
             }
-            let entries = stored_entries(&core.store, record.id).await?;
+            // The agent's side holds a checkout to know where it is, not
+            // what's recorded of it.
+            let entries = if files { stored_entries(&core.store, record.id).await? } else { BTreeMap::new() };
             core.start_checkout(record, entries)?;
         }
-        core.take_parked_writes().await?;
-        // No ACP agent outlives the daemon that ran it, even one killed with
-        // the machine, which ended none of their sessions.
-        core.store.end_open_sessions(silt_agents::acp::AGENT, now_ms()).await?;
-        core.load_sessions().await?;
-        core.load_agent_runs().await?;
-        core.load_thread_states().await?;
-        core.recover_plugin_calls().await?;
-        core.read_digests(&families).await?;
+        if files {
+            core.take_parked_writes().await?;
+        }
+        if agents {
+            // No ACP agent outlives the daemon that ran it, even one killed
+            // with the machine, which ended none of their sessions.
+            core.store.end_open_sessions(silt_agents::acp::AGENT, now_ms()).await?;
+            core.load_sessions().await?;
+            core.load_agent_runs().await?;
+            core.load_thread_states().await?;
+            core.recover_plugin_calls().await?;
+            core.read_digests(&families).await?;
+        }
+        // The files' side looks its checkouts over as it starts, and credits
+        // what it finds from how the sessions stand: told now, not at the
+        // end of the agent's side's first turn, which may come later.
+        core.tell_other_side();
         // Queued rather than done here, so the socket is already taking
         // requests while they run; they still come before any request.
-        for checkout in core.checkouts.values() {
+        for checkout in core.checkouts.values().filter(|_| files) {
             let _ = core.events.send(Event::Changed {
                 checkout: checkout.record.id,
                 paths: vec![checkout.record.path.clone()],
@@ -791,7 +878,7 @@ impl Core {
     /// Nothing listens to its events, as it has no watchers or timers.
     pub(crate) async fn visiting(store: Store, actor: ActorId, data_dir: &Path) -> Result<Self, CoreError> {
         let (events, _) = mpsc::unbounded_channel();
-        Self::open(store, actor, data_dir, events, false).await
+        Self::open(store, actor, data_dir, events, None, None).await
     }
 
     /// The parts every `Core` starts from: thread records and what is known
@@ -801,13 +888,47 @@ impl Core {
         actor: ActorId,
         data_dir: &Path,
         events: mpsc::UnboundedSender<Event>,
-        resident: bool,
+        front: Option<crate::front::FrontDoor>,
+        role: Option<crate::sides::Role>,
     ) -> Result<Self, CoreError> {
+        let (side, other, log, told, behind, files, media_files, collaborators) = match role {
+            Some(role) => (
+                Some(role.side),
+                Some(role.other),
+                role.log,
+                role.told,
+                role.behind,
+                role.files,
+                role.media_files,
+                role.collaborators,
+            ),
+            None => {
+                let log = crate::log_hub::LogHub::new(store.clone());
+                (
+                    None,
+                    None,
+                    log,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                )
+            }
+        };
+        // Only the daemon is given one, to answer from before it has loaded.
+        let resident = front.is_some();
+        let views = Views::default();
+        let front = front.unwrap_or_else(|| {
+            let doors = crate::route::Doors::one(crate::route::Door::new(events.clone(), views.sender.clone()));
+            crate::front::FrontDoor::new(data_dir, store.clone(), doors, false)
+        });
         let models = std::sync::Arc::new(crate::models::LocalModelsHere::new(data_dir, store.clone()));
-        let bus = tokio::sync::broadcast::channel(crate::bus::CAPACITY).0;
+        let bus = front.bus().clone();
         let loader = if resident { Some(crate::families::Loader::start(data_dir)?) } else { None };
         let mut core = Self {
             lan: crate::lan::Lan::new(data_dir, bus.clone()),
+            log,
             store,
             actor,
             families: crate::families::Families::new(loader),
@@ -829,7 +950,7 @@ impl Core {
             index_queued: false,
             deleted: HashSet::new(),
             trash_changed: HashMap::new(),
-            collaborators: HashMap::new(),
+            collaborators,
             visibility: HashMap::new(),
             clones: HashMap::new(),
             cloud_launches: Vec::new(),
@@ -864,10 +985,24 @@ impl Core {
             blob_check: Default::default(),
             digests: HashMap::new(),
             waiting: crate::loading::Waiting::default(),
+            kept_stats: crate::diff_kept::KeptStats::default(),
             stale_digests: Vec::new(),
-            positions: HashMap::new(),
-            web: None,
+            side,
+            other,
+            told,
+            behind,
+            ahead_now: None,
+            kept_ahead: HashMap::new(),
+            records_seen: 0,
+            unapplied: HashMap::new(),
+            watchers: front.watchers(),
+            front,
+            files,
+            defers_files: false,
+            parked: HashMap::new(),
+            git_asked: false,
             recoveries: Vec::new(),
+            recovering: HashMap::new(),
             recovered: Vec::new(),
             uploaded: std::sync::Arc::default(),
             fetches: crate::sync::BlobFetches::default(),
@@ -875,13 +1010,11 @@ impl Core {
             recordings: crate::record::Recordings::default(),
             deferred: Default::default(),
             handoffs: Default::default(),
-            media_files: Default::default(),
+            media_files,
             registry_checked: false,
             asked: HashMap::new(),
             probes: tokio::task::JoinSet::new(),
             ending: tokio::sync::watch::Sender::new(false),
-            exe: std::env::current_exe().ok().and_then(|exe| ExeStamp::of(&exe).map(|stamp| (exe, stamp))),
-            restart_when_idle: None,
             resident,
             adopted: HashSet::new(),
             samples: HashMap::new(),
@@ -904,9 +1037,7 @@ impl Core {
             settling: HashSet::new(),
             draining: HashSet::new(),
             history_cache: Mutex::default(),
-            views: Views::default(),
-            watchers: Watchers::new(),
-            themes_watch: None,
+            views,
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -937,6 +1068,9 @@ impl Core {
         if matches!(request, Request::Hook { .. }) && reply.is_closed() {
             return;
         }
+        if let Request::Hook { event, input } = request {
+            return self.hook_asked(&event, input, reply).await;
+        }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();
             if !self.remotes.iter().any(|remote| remote.config.url == server) {
@@ -958,7 +1092,7 @@ impl Core {
                     Ok(thread) if self.hook_session_elsewhere(&input, &thread) => {
                         Response::error("a run's hooks speak for its own thread's sessions only")
                     }
-                    Ok(_) => self.hook(&event, input).await,
+                    Ok(_) => return self.hook_asked(&event, input, reply).await,
                     Err(error) => to_response::<()>(Err(error)),
                 };
                 let _ = reply.send(answer);
@@ -1281,7 +1415,7 @@ impl Core {
             }
             Request::KeepDesignSystem { thread, name } => to_response(self.keep_design_system(&thread, &name)),
             Request::Themes => {
-                self.watch_themes();
+                self.front.themes().watch();
                 Response::ok(crate::theme::catalog(&self.data_dir))
             }
             Request::ThemeDetail { id } => match crate::theme::detail(&self.data_dir, &id) {
@@ -1305,13 +1439,7 @@ impl Core {
             },
             Request::ImportTheme { text } => to_response(crate::theme::import(&self.data_dir, &text)),
             Request::DuplicateTheme { from } => to_response(crate::theme::duplicate(&self.data_dir, &from)),
-            Request::ThemeCss { light, dark, text } => {
-                self.watch_themes();
-                let appearance = crate::theme::appearance(&self.data_dir);
-                let motion = text.as_ref().unwrap_or(&appearance.text).motion_attribute();
-                let css = crate::theme::css(&self.data_dir, light, dark, text);
-                Response::ok(serde_json::json!({ "css": css, "mode": appearance.mode, "motion": motion }))
-            }
+            Request::ThemeCss { light, dark, text } => Response::ok(self.front.themes().css(light, dark, text)),
             Request::Memory => to_response(self.memory_overview().await),
             Request::MemoryOf { clone } => to_response(self.memory_of(clone.as_deref()).await),
             Request::SetMemory { clone, store, file, text } => {
@@ -1520,16 +1648,16 @@ impl Core {
             Request::IgnoreLargeScan { thread, dir, place } => to_response(self.ignore_large_scan(&thread, &dir, place).await),
             Request::DismissLargeScan { repo, dir } => to_response(self.dismiss_large_scan(&repo, dir.as_deref()).await),
             Request::WarnAgain { repo, dir } => to_response(self.warn_again(&repo, &dir).await),
-            Request::DaemonBuild => Response::ok(self.daemon_build()),
+            Request::DaemonBuild => {
+                self.tell_front();
+                Response::ok(self.front.build())
+            }
             Request::RestartWhenIdle { exe } => {
-                self.restart_when_idle = Some(exe);
+                self.front.restart_when_idle(exe);
                 Response::ok(())
             }
-            Request::AgentHomes => {
-                let homes: Vec<(&str, Option<String>)> =
-                    silt_agents::HOME_VARIABLES.iter().map(|name| (*name, std::env::var(name).ok())).collect();
-                Response::ok(homes)
-            }
+            Request::AgentHomes => Response::ok(crate::front::agent_homes()),
+            Request::LongestEvents { reset } => Response::ok(self.front.longest_events(reset)),
             Request::StartSession { cwd, agent, session_id, isolated, existing, cloud } => {
                 let started = self.start_session(&cwd, &agent, session_id.as_deref(), isolated, existing).await;
                 let started = match (started, cloud) {
@@ -1538,6 +1666,7 @@ impl Core {
                 };
                 to_response(started)
             }
+            // Wrapped for a server, where its answer can't wait.
             Request::Hook { event, input } => self.hook(&event, input).await,
             Request::ImportCandidates { paths, agent } => to_response(self.import_candidates(&paths, agent.as_deref()).await),
             Request::Import { candidate } => to_response(self.import_session(candidate).await),
@@ -1547,7 +1676,10 @@ impl Core {
                 to_response(self.send(&threads, project.as_deref(), server.as_deref()).await)
             }
             Request::EndSession { thread } => match self.find_thread(&thread) {
-                Ok(thread) => to_response(self.end_session(thread).await),
+                Ok(thread) => {
+                    let ended = to_response(self.end_session(thread).await);
+                    return self.answer_once_recorded(thread, reply, ended).await;
+                }
                 Err(error) => Response::error(error),
             },
             Request::CloneOf { thread } => to_response(self.find_thread(&thread).and_then(|thread| self.clone_of(thread))),
@@ -1568,9 +1700,7 @@ impl Core {
                 self.updates.start_check();
                 to_response(Ok::<_, CoreError>("checking"))
             }
-            Request::UpdateStart => {
-                to_response(self.updates.start(self.exe.as_ref().map(|(exe, _)| exe.as_path())).map(|()| "started"))
-            }
+            Request::UpdateStart => to_response(self.updates.start(self.front.exe()).map(|()| "started")),
             Request::UpdateWaiting => to_response(Ok::<_, CoreError>(self.updates.waiting())),
             Request::ModelSearch { query } => {
                 let models = self.models.clone();
@@ -1605,7 +1735,9 @@ impl Core {
             Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
                 let turns = TurnRange { turn, to_turn };
-                to_response(self.find_thread(&thread).and_then(|thread| self.diff_stats(thread, turns, base.as_deref(), hide)))
+                to_response(
+                    self.find_thread(&thread).and_then(|thread| self.diff_stats_kept(thread, turns, base.as_deref(), hide)),
+                )
             }
             Request::ThreadSeen { thread, turn, to_turn, base, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
@@ -1640,6 +1772,8 @@ impl Core {
                     self.replace_sync(family, sync);
                 }
                 self.drive_sync();
+                // The daemon's other side reads who is signed in again too.
+                self.store.records_changed();
                 Response::ok("reloaded")
             }
             Request::Status => Response::ok(crate::protocol::DaemonStatus {
@@ -1695,6 +1829,7 @@ impl Core {
             }
             Request::Unwritten { thread } => to_response(self.find_thread(&thread).map(|thread| self.unwritten(thread))),
             Request::Waiting { thread } => to_response(self.find_thread(&thread).map(|thread| self.waiting_files(thread))),
+            Request::FilesBehind { thread } => to_response(self.find_thread(&thread).map(|thread| self.files_behind(thread))),
             Request::Handoff { thread } => to_response(self.find_thread(&thread).map(|thread| self.handoff_view(thread))),
             Request::HandOff { thread } => to_response(self.find_thread(&thread).and_then(|thread| self.start_handoff(thread))),
             Request::StopHandoff { thread } => to_response(self.find_thread(&thread).map(|thread| self.stop_handoff(thread))),
@@ -1702,15 +1837,11 @@ impl Core {
             Request::FindCommit { commit } => to_response(self.find_commit(&commit)),
             Request::Graph { query } => Response::ok(self.graph(&query)),
             Request::OpenWeb { cwd, once } => {
-                let mut project = None;
-                if let Some(cwd) = cwd {
-                    self.remember_clone(&cwd).await;
-                    project = Repo::discover_clone(&cwd)
-                        .ok()
-                        .map(|repo| repo.root().to_owned())
-                        .filter(|root| self.clones.values().any(|known| known == root));
+                if let Some(cwd) = &cwd {
+                    self.remember_clone(cwd).await;
+                    self.tell_front();
                 }
-                to_response(self.open_web(once, project.as_deref()).await)
+                to_response(self.front.open_web(cwd, once).await)
             }
             Request::HistoryRead { thread, offset, limit, known, cut, tail, before } => {
                 let asked = crate::history::PageAsked { offset, limit, known, cut, tail, before };
@@ -1927,6 +2058,15 @@ impl Core {
             Request::AcpSignInCancel { thread } => to_response(self.acp_sign_in_cancel(&thread).await),
             Request::Shutdown => Response::ok("shutting down"),
         };
+        self.answer(reply, response);
+    }
+
+    /// Answers whoever asked, once what this side publishes for the other
+    /// is current: an agent goes on as soon as it's answered, and what it
+    /// then changes is credited from how its sessions stand, and read
+    /// ahead of an edit while a first scan still runs (ADR 0169).
+    pub(crate) fn answer(&self, reply: oneshot::Sender<Response>, response: Response) {
+        self.tell_other_side();
         let _ = reply.send(response);
     }
 
@@ -1942,7 +2082,14 @@ impl Core {
             self.settle_changes(checkout, paths, noticed);
             return;
         }
-        self.tail_marked_sessions(checkout).await;
+        // The agent's side reads transcripts; with two sides it's nudged to,
+        // and has told how its sessions stand.
+        self.send_agent(move |agents| Box::pin(agents.tail_marked_sessions(checkout))).await;
+        // What the marks just read asked of the checkout comes before what
+        // the watcher heard, as it was theirs.
+        if let Err(error) = self.work_through_files().await {
+            warn!(%error, %checkout, "could not record what a tool or a turn changed");
+        }
         if self.awaits_tool_marks(checkout, noticed) {
             self.settle_changes(checkout, paths, noticed);
             return;
@@ -1960,6 +2107,7 @@ impl Core {
     /// rescan that follows registering a new thread's watches would read
     /// every file again.
     pub(crate) async fn ingest_changes(&mut self, checkout_id: CheckoutId, paths: Vec<PathBuf>) -> Result<(), CoreError> {
+        self.files_side()?;
         let mut changes = self.list_changes(checkout_id, paths.clone()).await?;
         if self.queues(checkout_id, &changes) {
             self.leave_unsettled(checkout_id, paths, &mut changes.worklist, &changes.unsettled);
@@ -1998,36 +2146,28 @@ impl Core {
     }
 
     pub async fn tick(&mut self) {
-        self.drive_sync();
-        self.lan.tick();
+        if self.is_agents() {
+            self.tick_agents().await;
+        }
+        if self.is_files() {
+            self.tick_files().await;
+        }
+        self.keep_memory().await;
+    }
+
+    /// What the files' side does each tick: git's new commits, the blobs
+    /// its writes wait for, and checkouts that can't be watched.
+    async fn tick_files(&mut self) {
         if self.resident {
             self.drive_memory_threads().await;
-            self.drive_copilot_memory();
-            self.updates.check_if_due();
-            crate::plugins::updates::check_if_due(&self.data_dir);
         }
-        self.drive_notes_settings();
-        if self.resident {
-            self.drive_control().await;
+        if self.side.is_some() {
+            // With one side, the agent's side's tick does these.
+            self.drive_blob_fetches();
+            self.drive_notes_settings();
         }
         if let Err(error) = self.check_commits().await {
             warn!(%error, "could not record new commits");
-        }
-        self.end_quiet_own_turns().await;
-        self.notice_ended_background().await;
-        self.poll_sessions();
-        let ids: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|session| {
-                (session.live || sessions::transcript_grew(session)) && !self.recorded_elsewhere(session.record.thread)
-            })
-            .map(|session| session.record.session_id.clone())
-            .collect();
-        for id in ids {
-            if let Err(error) = self.tail_session(&id).await {
-                warn!(%error, session = id, "could not read the session transcript");
-            }
         }
         let watched: Vec<CheckoutId> = self
             .checkouts
@@ -2049,7 +2189,38 @@ impl Core {
                 });
             }
         }
-        self.keep_memory().await;
+    }
+
+    /// What the agent's side does each tick: syncing, and reading what
+    /// agents wrote.
+    async fn tick_agents(&mut self) {
+        self.drive_sync();
+        self.lan.tick();
+        if self.resident {
+            self.drive_copilot_memory();
+            self.updates.check_if_due();
+            crate::plugins::updates::check_if_due(&self.data_dir);
+        }
+        self.drive_notes_settings();
+        if self.resident {
+            self.drive_control().await;
+        }
+        self.end_quiet_own_turns().await;
+        self.notice_ended_background().await;
+        self.poll_sessions();
+        let ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                (session.live || sessions::transcript_grew(session)) && !self.recorded_elsewhere(session.record.thread)
+            })
+            .map(|session| session.record.session_id.clone())
+            .collect();
+        for id in ids {
+            if let Err(error) = self.tail_session(&id).await {
+                warn!(%error, session = id, "could not read the session transcript");
+            }
+        }
     }
 
     /// Whether nothing needs the tick soon: no agent running or awaited, no
@@ -2079,6 +2250,9 @@ impl Core {
 
     /// Whether an agent works in the thread: running, starting, or awaited.
     pub(crate) fn agent_at_work(&self, thread: ThreadId) -> bool {
+        if self.side == Some(crate::log_hub::Side::Files) {
+            return self.told.now().at_work.contains(&thread);
+        }
         self.running(thread).is_ok()
             || self.pending.iter().any(|pending| pending.thread == thread)
             || self.sessions.iter().any(|session| session.record.thread == thread && session.live)
@@ -2107,6 +2281,11 @@ impl Core {
     /// it, as the person's, before an agent starts there and its edits begin.
     pub(crate) async fn take_in_what_changed_meanwhile(&mut self, checkout: CheckoutId) -> Result<(), CoreError> {
         match self.checkouts.get(&checkout) {
+            // The agent's side of a daemon asks, with the person as who made
+            // them settled now, and goes on (ADR 0169).
+            Some(held) if self.left_alone(&held.record) && self.side == Some(crate::log_hub::Side::Agent) => {
+                self.scan_ended_here(checkout).await
+            }
             Some(held) if self.left_alone(&held.record) => self.rescan(checkout).await,
             _ => Ok(()),
         }
@@ -2118,22 +2297,6 @@ impl Core {
         !self.adopted.contains(&thread) && crate::capture_lock::RecordingLock::held(&self.data_dir, thread)
     }
 
-    /// Tells every page when a theme file is saved, so a theme's author sees
-    /// it as they write it (ADR 0098).
-    fn watch_themes(&mut self) {
-        if !self.resident || self.themes_watch.is_some() {
-            return;
-        }
-        let dir = crate::theme::themes_dir(&self.data_dir);
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let bus = self.bus.clone();
-        self.themes_watch = Some(self.watchers.watch(&dir, move |_| {
-            let _ = bus.send(crate::protocol::BusEvent::Appearance);
-        }));
-    }
-
     pub(crate) fn start_checkout(
         &mut self,
         record: CheckoutRecord,
@@ -2141,7 +2304,8 @@ impl Core {
     ) -> Result<(), CoreError> {
         let (id, path) = (record.id, record.path.clone());
         self.hold_checkout(record, entries)?;
-        if !self.resident {
+        // Only the side that records a checkout watches it.
+        if !self.resident || !self.is_files() {
             return Ok(());
         }
         let events = self.events.clone();
@@ -2208,7 +2372,7 @@ impl Core {
             return Ok(());
         }
         let head = family.thread_head(thread);
-        self.append_op(family_id, thread, head, Op::Git(GitOp::Made { spans })).await?;
+        self.append_files_op(family_id, thread, head, Op::Git(GitOp::Made { spans })).await?;
         Ok(())
     }
 
@@ -2216,6 +2380,7 @@ impl Core {
     /// A change still queued is recorded first, as callers rely on all
     /// that's on disk being recorded once this returns.
     pub(crate) async fn ingest_paths(&mut self, checkout_id: CheckoutId, paths: Vec<PathBuf>) -> Result<(), CoreError> {
+        self.files_side()?;
         self.finish_large_change(checkout_id).await;
         let mut planned = self.plan_ingest(checkout_id, paths).await?;
         self.leave_to_first_capture(checkout_id, &mut planned.worklist);
@@ -2226,6 +2391,7 @@ impl Core {
     /// on: a change too large to record in one turn of the core is queued
     /// (#579), as who made it is known now.
     pub(crate) async fn rescan_ended(&mut self, checkout: CheckoutId) -> Result<(), CoreError> {
+        self.files_side()?;
         let root = self.checkout(checkout)?.record.path.clone();
         let mut changes = self.list_changes(checkout, vec![root]).await?;
         if self.queues(checkout, &changes) {
@@ -2694,6 +2860,21 @@ impl Core {
     /// meanwhile and need another pass. One file that can't be recorded
     /// doesn't keep the rest from being recorded.
     pub(crate) async fn ingest_files(&mut self, checkout_id: CheckoutId, paths: Vec<String>) -> Vec<String> {
+        // A file kept as it was ahead of an edit is read from its copy by
+        // whatever reads it first: the edit may be on disk already when a
+        // scan asked for before it is done (ADR 0169).
+        self.kept_ahead = self.files.kept_ahead(checkout_id);
+        if let Some(now) = &self.ahead_now {
+            for (path, stat) in &now.stats {
+                self.kept_ahead.insert(path.clone(), (now.root.clone(), *stat));
+            }
+        }
+        let unfinished = self.ingest_files_kept(checkout_id, paths).await;
+        self.kept_ahead.clear();
+        unfinished
+    }
+
+    async fn ingest_files_kept(&mut self, checkout_id: CheckoutId, paths: Vec<String>) -> Vec<String> {
         let mut paths = paths;
         // Taken in once written, so the write isn't taken for an edit, and
         // once recorded, so its recording reads it alone.
@@ -2721,7 +2902,9 @@ impl Core {
                 _ => None,
             };
             let unread = matches!(recorded, Some(silt_log::FileView::Unrecorded { .. }));
-            let (root, blobs, entry) = (root.clone(), blobs.clone(), entries.get(&path).cloned());
+            // A file read ahead of an edit is recorded as it was kept then.
+            let root = self.kept_ahead.get(&path).map_or(&root, |(kept, _)| kept).clone();
+            let (blobs, entry) = (blobs.clone(), entries.get(&path).cloned());
             move || {
                 let looking = Looking { modes_count, git, unread, limit };
                 let scan = look(&root, &path, entry.as_ref(), looking, &blobs, &disk::Progress::default());
@@ -2756,6 +2939,13 @@ impl Core {
             };
             if let Err(error) = staged {
                 warn!(%error, path, "could not record a change to a file");
+                // The log holds deltas of this checkout's own actor that
+                // the checkout never wrote: it's from before them.
+                if error.breaks_its_actors_chain()
+                    && let Some(family) = self.checkouts.get(&checkout_id).map(|checkout| checkout.family)
+                {
+                    self.recover_later(family);
+                }
             }
             if batch.is_full() {
                 again.extend(self.flush(checkout_id, &mut batch).await);
@@ -2822,6 +3012,11 @@ impl Core {
                 Some(self.unrecorded_file(checkout_id, path, entry.as_ref(), size, mtime_ns, executable)?)
             }
         };
+        // A file kept ahead of an edit was its own file then, not the copy
+        // just read.
+        if let Some((_, kept)) = self.kept_ahead.get(path) {
+            stat = Some(*kept);
+        }
         let race = self.race(checkout_id, path, stat);
         let author = match race {
             Race::AsListed => Author::Import,
@@ -2926,7 +3121,8 @@ impl Core {
         let entries = self.checkout(checkout_id)?.bridge.entries();
         let files: Vec<_> = paths.iter().map(|path| (path.as_str(), entries.get(path).map(stored_entry))).collect();
         let blobs: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
-        let written = self.store.append_captured(family_id, deltas, checkout_id, &files, &blobs).await;
+        let write = self.store.append_captured(family_id, deltas, checkout_id, &files, &blobs);
+        let written = self.log.commit(self.committing(family_id), family_id, deltas, write).await;
         self.persisted(family_id, deltas, written).await
     }
 
@@ -3085,6 +3281,7 @@ impl Core {
         actions: Vec<DiskAction>,
         force: bool,
     ) -> Result<Vec<String>, CoreError> {
+        self.files_side()?;
         let actions = self.without_case_clashes(checkout_id, actions)?;
         let mut changed_meanwhile = Vec::new();
         for action in actions {
@@ -3325,6 +3522,12 @@ impl Core {
         author: Author,
         op: ConvOp,
     ) -> Result<Delta, CoreError> {
+        // The conversation is the agent's side's to write (ADR 0169).
+        if self.side == Some(crate::log_hub::Side::Files) {
+            return self
+                .on_agent(move |agents| Box::pin(async move { agents.append_conv(family_id, thread, author, op).await }))
+                .await?;
+        }
         self.append_conv_with(family_id, thread, author, op, Vec::new(), None).await
     }
 
@@ -3379,14 +3582,16 @@ impl Core {
         rows: &[SearchRow],
         read: Option<SessionRead<'_>>,
     ) -> Result<(), CoreError> {
-        let written = self.store.append_deltas_with(family_id, deltas, rows, read).await;
+        let write = self.store.append_deltas_with(family_id, deltas, rows, read);
+        let written = self.log.commit(self.committing(family_id), family_id, deltas, write).await;
         self.persisted(family_id, deltas, written).await
     }
 
     /// [`Self::persist_with`] for deltas pulled from a server, whose search
     /// rows are written afterwards, by [`Event::IndexPending`].
     pub(crate) async fn persist_unindexed(&mut self, family_id: FamilyId, deltas: &[Delta]) -> Result<(), CoreError> {
-        let written = self.store.append_deltas_unindexed(family_id, deltas).await;
+        let write = self.store.append_deltas_unindexed(family_id, deltas);
+        let written = self.log.commit(self.committing(family_id), family_id, deltas, write).await;
         let persisted = self.persisted(family_id, deltas, written).await;
         self.queue_index_pending();
         persisted
@@ -3396,6 +3601,11 @@ impl Core {
         if !self.index_queued {
             self.index_queued = self.events.send(Event::IndexPending).is_ok();
         }
+    }
+
+    /// Who commits to the family here, for the log service.
+    pub(crate) fn committing(&self, family: FamilyId) -> crate::log_hub::By {
+        crate::log_hub::By { side: self.side, projected: self.families.contains_key(&family) }
     }
 
     /// What follows writing `deltas`: a snapshot when one is due and word to
@@ -3409,13 +3619,31 @@ impl Core {
     ) -> Result<(), CoreError> {
         let Err(error) = written else {
             self.snapshot_if_due(family_id).await;
-            self.announce_family(family_id, deltas);
+            // With two sides the agent's answers what a page shows, and
+            // tells of the files' side's deltas once it has taken them in.
+            if self.is_agents() {
+                self.announce_family(family_id, deltas);
+            }
             return Ok(());
         };
         if let Err(reload) = self.reload_family(family_id).await {
             warn!(error = %reload, family = %family_id, "could not reload the family after a failed write");
         }
+        // The other side pulled deltas of this machine's own actors while
+        // these were made with the same ids: Silt's data here is from
+        // before them (ADR 0009).
+        if matches!(error, silt_store::StoreError::IdsTaken) && self.stored_under_their_ids(family_id, deltas).await {
+            self.recover_later(family_id);
+        }
         Err(error.into())
+    }
+
+    /// Whether the store holds another delta under the id of one of
+    /// `deltas`, rather than these same ones written twice.
+    async fn stored_under_their_ids(&self, family_id: FamilyId, deltas: &[Delta]) -> bool {
+        let ids: Vec<silt_types::DeltaId> = deltas.iter().map(|delta| delta.span.first()).collect();
+        let stored = self.store.deltas_by_id(family_id, &ids).await.unwrap_or_default();
+        stored.iter().any(|stored| deltas.iter().any(|delta| delta.span.first() == stored.span.first() && delta != stored))
     }
 
     /// Writes a batch of the search rows still pending for deltas pulled
@@ -3480,6 +3708,11 @@ impl Core {
     }
 
     pub(crate) async fn snapshot_if_due(&mut self, family_id: FamilyId) {
+        // A snapshot covers the first so many deltas of a log as the store
+        // has them, which is the order of the agent's side's copy alone.
+        if self.side == Some(crate::log_hub::Side::Files) {
+            return;
+        }
         let draining = |session: &&crate::sessions::Session| self.draining.contains(&session.record.session_id);
         if self.sessions.iter().filter(draining).any(|session| session.family == family_id) {
             return;
@@ -3562,7 +3795,7 @@ impl Core {
         };
         self.push_to_mirror(family_id, thread, repo, commit);
         let blob = self.store.blobs().put(&bytes).await?;
-        let actor = self.thread_actor(thread);
+        let actor = self.files_actor(thread);
         let family = self.families.get_mut(&family_id).expect("thread's family is loaded");
         let op = Op::Git(GitOp::Bundle { commits: vec![commit], blob });
         let delta = family.delta(actor, thread, Author::Import, now_ms(), family.thread_head(thread), op);
@@ -3573,6 +3806,7 @@ impl Core {
 
     /// Records commits made in checkouts since the last look, with bundles.
     pub(crate) async fn check_commits(&mut self) -> Result<(), CoreError> {
+        self.files_side()?;
         let ids: Vec<CheckoutId> = self.checkouts.keys().copied().collect();
         for id in ids {
             if let Err(error) = self.check_commit(id).await {
@@ -3609,7 +3843,7 @@ impl Core {
         }
         let branch = checkout.repo.head_branch()?;
         let repo = Repo::discover(&checkout.record.path)?;
-        let actor = self.thread_actor(thread);
+        let actor = self.files_actor(thread);
         let family = self.families.get_mut(&family_id).expect("checkout's family is loaded");
         let op = Op::Git(GitOp::Committed { commit: head, branch });
         let delta = family.delta(actor, thread, Author::User, now_ms(), family.thread_head(thread), op);
@@ -3711,14 +3945,8 @@ impl Core {
     }
 
     /// The web UI, started if it isn't yet.
-    async fn web(&mut self) -> Result<&crate::web::WebInfo, CoreError> {
-        if self.web.is_none() {
-            crate::media::drop_stale_uploads(&self.data_dir);
-            self.drop_unqueued_files().await;
-            crate::media::prune_previews(&self.data_dir, self.store.blobs());
-            self.web = Some(crate::web::start(self.events.clone(), self.views.sender.clone(), self.bus.clone()).await?);
-        }
-        Ok(self.web.as_ref().expect("started above"))
+    async fn web(&self) -> Result<&crate::web::WebInfo, CoreError> {
+        self.front.web().await
     }
 
     /// Lets phones on the local network reach this machine, or stops (ADR 0112).
@@ -3744,13 +3972,6 @@ impl Core {
         let web = self.web().await?.clone();
         self.lan.forget(|| web.lan_router(shared)).await?;
         Ok(())
-    }
-
-    /// The web UI's URL, starting it first if needed; with `once`, one that
-    /// works a single time, to hand to another program.
-    async fn open_web(&mut self, once: bool, project: Option<&Path>) -> Result<String, CoreError> {
-        let web = self.web().await?;
-        Ok(if once { web.one_time_url(project) } else { web.url(project) })
     }
 
     fn inbox(
@@ -3981,21 +4202,19 @@ impl Core {
         let Some(record) = self.threads.get(&thread) else {
             return false;
         };
-        user.is_empty()
-            || record.owner.is_empty()
-            || record.owner == user
-            || self.collaborators.get(&thread).is_some_and(|names| names.contains(&user))
+        user.is_empty() || record.owner.is_empty() || record.owner == user || self.collaborators.has(thread, &user)
     }
 
     async fn share(&mut self, selector: &str, user: &str, remove: bool) -> Result<String, CoreError> {
         let thread = self.find_thread(selector)?;
         let remote = self.server_for(thread)?;
         remote.share(thread, user, remove).await.map_err(|source| CoreError::Server { doing: "share the thread", source })?;
-        let names = self.collaborators.entry(thread).or_default();
+        let mut names = self.collaborators.of(thread);
         names.retain(|name| name != user);
         if !remove {
             names.push(user.to_owned());
         }
+        self.collaborators.set(thread, names);
         let short = thread.short();
         Ok(if remove {
             format!("{user} no longer writes into thread {short}")
@@ -4029,6 +4248,17 @@ impl Core {
         self.actor.derive(thread.0)
     }
 
+    /// The actor for what this daemon learns of a thread from its files that
+    /// is no checkout's tree: git's commits, bundles and rewrites, and a tree
+    /// imported later. The files' side writes as it, and the agent's side as
+    /// [`Self::thread_actor`], so each actor's deltas stay one chain
+    /// whichever side wrote last (ADR 0169). Derived from this machine's
+    /// actor, not the thread's, which anyone who reads the thread knows
+    /// (ADR 0016).
+    pub(crate) fn files_actor(&self, thread: ThreadId) -> ActorId {
+        self.actor.derive(FILES_ACTOR).derive(thread.0)
+    }
+
     /// Starts a new thread in `from`'s family at `from`'s current head.
     pub(crate) async fn fork_thread(&mut self, from: ThreadId) -> Result<ThreadId, CoreError> {
         self.fork_thread_at(from, None, None).await
@@ -4044,6 +4274,13 @@ impl Core {
         at: Option<Frontier>,
         visibility: Option<Visibility>,
     ) -> Result<ThreadId, CoreError> {
+        // A thread starts with a delta of its own actor's, the agent's
+        // side's to write (ADR 0169).
+        if self.side == Some(crate::log_hub::Side::Files) {
+            return self
+                .on_agent(move |agents| Box::pin(async move { agents.fork_thread_at(from, at, visibility).await }))
+                .await?;
+        }
         let source = self.threads[&from].clone();
         let fork = ThreadId(uuid::Uuid::now_v7().as_u128());
         let record = ThreadRecord { id: fork, created_ms: now_ms(), owner: self.own_user(from), ..source.clone() };
@@ -4475,29 +4712,27 @@ pub(crate) struct ExeStamp {
 }
 
 impl ExeStamp {
-    fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path).ok()?;
         Some(Self { created: metadata.created().ok(), modified: metadata.modified().ok(), len: metadata.len() })
     }
 }
 
 impl Core {
-    fn daemon_build(&self) -> crate::protocol::DaemonBuild {
-        let replaced = self.exe.as_ref().is_some_and(|(exe, at)| ExeStamp::of(exe).is_some_and(|now| now != *at));
-        // Sessions it records live on through a restart, as their wrappers
-        // record them meanwhile and hand them to the next daemon (ADR 0018).
+    /// Tells the front door what it answers from of this core (ADR 0169).
+    pub(crate) fn tell_front(&self) {
         let working = self.acp.values().filter(|run| run.working()).count();
-        crate::protocol::DaemonBuild { exe: self.exe.as_ref().map(|(exe, _)| exe.clone()), replaced, working }
+        self.front.told(working, self.clones.values().cloned());
     }
 
     /// Hands a restart asked for while agents worked to `silt daemon
     /// restart` once none does. That stops this daemon and starts the new
     /// one, or asks again if an agent started meanwhile.
     pub(crate) fn restart_if_idle(&mut self) {
-        if self.restart_when_idle.is_none() || self.acp.values().any(crate::acp::AcpRun::working) {
+        if !self.front.restart_wanted() || self.acp.values().any(crate::acp::AcpRun::working) {
             return;
         }
-        let Some(exe) = self.restart_when_idle.take() else {
+        let Some(exe) = self.front.take_restart() else {
             return;
         };
         let mut command = std::process::Command::new(&exe);
@@ -4506,6 +4741,20 @@ impl Core {
             Ok(()) => tracing::info!(exe = %exe.display(), "no agent works now; restarting on the build asked for"),
             Err(error) => warn!(%error, exe = %exe.display(), "could not restart the daemon; `silt daemon restart` does"),
         }
+    }
+}
+
+impl CoreError {
+    /// Whether a delta was refused for not descending from its own actor's
+    /// last one in the log.
+    fn breaks_its_actors_chain(&self) -> bool {
+        use silt_crdt::CausalError::BrokenActorChain;
+        use silt_log::LogError::Causal;
+        matches!(
+            self,
+            Self::Log(Causal(BrokenActorChain { .. }))
+                | Self::Bridge(silt_checkout::BridgeError::Log(Causal(BrokenActorChain { .. })))
+        )
     }
 }
 
@@ -4660,6 +4909,41 @@ mod tests {
             .current_dir(dir)
             .status();
         assert!(status.expect("git").success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn a_page_opened_from_a_clone_not_known_yet_has_the_core_remember_it() {
+        let (data, clone) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        git(clone.path(), &["init", "-q", "-b", "main"]);
+        git(clone.path(), &["remote", "add", "origin", "https://example.invalid/opened.git"]);
+        let root = silt_os::canonicalize(clone.path()).expect("canonical");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+
+        // Asked at the front door, which takes no turn of the core.
+        let url = core.front.open_web(Some(root.clone()), false).await.expect("opens");
+        assert!(url.contains("?project="), "{url}");
+        assert!(core.clones.is_empty(), "the core hasn't had its turn");
+        let mut remembered = false;
+        while let Ok(event) = inbox.try_recv() {
+            if let Event::RememberClone { cwd } = event {
+                core.remember_clone(&cwd).await;
+                remembered = true;
+            }
+        }
+        assert!(remembered, "the core is told");
+        assert_eq!(core.clones.get("example.invalid/opened"), Some(&root));
+
+        // Asked of the core, as a request wrapped for a server is, it's
+        // remembered before the answer.
+        let other = tempfile::tempdir().expect("temp dir");
+        git(other.path(), &["init", "-q", "-b", "main"]);
+        git(other.path(), &["remote", "add", "origin", "https://example.invalid/other.git"]);
+        let (reply, answer) = oneshot::channel();
+        core.request(Request::OpenWeb { cwd: Some(other.path().to_owned()), once: false }, reply).await;
+        assert!(matches!(answer.await, Ok(Response::Ok { data }) if data.as_str().is_some_and(|url| url.contains("?project="))));
+        assert!(core.clones.contains_key("example.invalid/other"));
     }
 
     #[tokio::test]
