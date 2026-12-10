@@ -1,6 +1,6 @@
 # 0172: A server is one org, with its policy and what reaches it
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-10
 - Amends: [ADR 0013](0013-accounts-orgs-and-self-hosting.md) (orgs, their owners, project placement and `default`), [ADR 0032](0032-several-servers-and-local-projects.md) (orgs on a server, and what a server takes), [ADR 0065](0065-workspaces.md) (an org's policy, workspaces bound to an org, one cap on presets)
 - Builds on: [ADR 0009](0009-sync-and-handoff.md), [ADR 0026](0026-hosted-mode-and-remote-control.md), [ADR 0068](0068-artifacts.md), [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md)
@@ -31,7 +31,7 @@ Nobody runs orgs yet, so this needs no migration.
 - **Visibility is `private` or `org`,** and `org` means everyone on the server.
 - **Gone:**
   - the `orgs` and `org_members` tables;
-  - `silt org create|add|remove`, which become `silt server admin|member` on the server's API;
+  - `silt org create|add|remove`: `silt org` keeps `show`, `name`, `default` and `policy` for the server's one org, and admins are made with `silt server user admin` until the admin API comes;
   - `silt project move` and project placement;
   - the `default` org;
   - teams, `silt team` and the `team:<name>` visibility, for now;

@@ -165,26 +165,23 @@ token_file = "/var/lib/silt/codeberg-token"
 
 A forge that's down, or a token without the rights, only shows in the server's log.
 
-## Orgs, teams and who sees what
-Everyone starts in the org `default`, and everyone in an org sees its projects' threads. To give a group its own space:
+## The org and who sees what
+A server is one org: everyone with an account on it is a member, and its admins change it. `silt server init` makes the first admin, and `silt server user admin` makes more. Everyone in the org sees its projects' threads unless a project or thread says otherwise:
 
 ```sh
-silt org create acme
-silt org add acme alice --owner
-silt team create acme core
-silt team add acme core alice
-silt project move acme
-silt org default acme team:core
+silt org name Acme
+silt org default private
 silt visibility private --thread <thread>
+silt org show
 ```
 
 In order:
-1. `silt org create` makes the org (server admins only).
-2. `silt org add` adds Alice as an owner.
-3. `silt team create` and `silt team add` make the team `core` and put Alice in it.
-4. `silt project move` moves the project of the clone you're in into the org.
-5. `silt org default` makes its threads visible to the team by default.
-6. `silt visibility` keeps one thread to yourself.
+1. `silt org name` names the org; without a name it goes by the server's address.
+2. `silt org default` keeps threads to their owners unless a project or thread says otherwise.
+3. `silt visibility` keeps one thread to yourself.
+4. `silt org show` lists the members, the admins and the projects.
+
+Someone who works with several orgs signs in to each one's server ([several servers](guide/servers.md)).
 
 A fork without its own setting follows its source. A private thread reaches others only through the merge requests it offers. `silt fork --private <thread>` makes a fork that is private from the start; making a fork private afterwards leaves a moment in which others can pull it.
 

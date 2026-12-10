@@ -11,11 +11,11 @@ Until you make a second workspace, everything is in **Default**, which syncs wit
 
 ## Make a workspace
 ```bash
-silt workspace new Work --server https://silt.acme.dev --org acme --remote 'github.com/acme/*' --folder ~/work
+silt workspace new Work --server https://silt.acme.dev --remote 'github.com/acme/*' --folder ~/work
 ```
 - `--remote` puts in it the projects whose remote matches: `*` is one path segment, and a trailing `**` is any number of them.
 - `--folder` puts in it the clones at or under a folder.
-- `--server` and `--org` name where its threads sync and whose policy applies; `--local` keeps them on this machine.
+- `--server` names where its threads sync; that server's org policy applies in it, as a server is one org. `--local` keeps them on this machine.
 
 The most specific rule decides: a remote beats a folder, and a longer match beats a shorter one. Projects nothing matches go to the default workspace; `silt workspace default <name>` changes which that is. To put one project somewhere by hand, run `silt workspace assign <workspace>` in its clone, and `silt workspace assign --rules` to give it back to the rules.
 
@@ -80,7 +80,7 @@ An agent working across repos, say a library and the app using it, asks for the 
 silt workspace policy Work --ask-folders "~/code:ask,~/code/acme:allow:rw,~/code/acme/vendor:never"
 ```
 - Each rule names a root and answers `allow`, `ask` or `never`; `:rw` says writing may be given there. The most specific root wins, and a folder no rule names is asked.
-- An org's rules (`silt org policy acme --ask-folders ...`) are judged on their own and the stricter answer holds, so they only tighten yours.
+- An org's rules (`silt org policy --ask-folders ...`) are judged on their own and the stricter answer holds, so they only tighten yours.
 - What `--paths` never hands over, Folders never does either, whatever the rules say.
 - An asked folder waits for you as an approval with the folder where it really is, the repos in it and the agent's reason. Approve it once or for the run (`silt approve <id> --grant run`), for the thread a while (`--grant thread`), or always in the workspace (`--grant workspace`, which adds it to `--paths`).
 
@@ -107,7 +107,7 @@ silt plugin enable silt.github --workspace work
 ### An org's plugins
 An org's policy can say which plugins its members' workspaces have, and hold their calls:
 ```bash
-silt org policy acme --plugin-install acme.deploys=https://git.acme.dev/deploys#4f1c2a9 \
+silt org policy --plugin-install acme.deploys=https://git.acme.dev/deploys#4f1c2a9 \
   --plugin-allow publisher:silt,acme.deploys --refuse-opaque \
   --plugin-rule "silt.github:push:branch=main=never"
 ```
@@ -191,7 +191,7 @@ An agent with no sandbox of its own is refused there where the rules require one
 Content the agent writes in the checkout is untrusted once it leaves the sandbox: review a `Makefile`, a script or a package's hooks before you run them outside it.
 
 ## An org's policy
-An org's owners can set the same rules on their server, in the Orgs page's Policy section, or with `silt org policy`. They apply to every member's workspace bound to that org, together with the member's own rules: the stricter of each wins, so a member can add to the org's rules but never loosen them. A machine fetches the policy when it signs in and with each listing, and starts no agent in the workspace before it has.
+An org's admins can set the same rules on their server, in the Org page's Policy section, or with `silt org policy`. A server is one org, so they apply to every member's workspace bound to that server, together with the member's own rules: the stricter of each wins, so a member can add to the org's rules but never loosen them. A machine fetches the policy when it signs in and with each listing, and starts no agent in the workspace before it has.
 
 ## Agent accounts
 ```bash

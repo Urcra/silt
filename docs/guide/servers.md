@@ -36,9 +36,9 @@ A project without a remote, whether a repository with none or a folder without g
 ## In the web UI
 The workspace switcher at the top of the sidebar picks what you see:
 - everything;
-- one server, or one org on it;
+- one server, which is one org;
 - this machine's own threads.
 
-The sidebar, Needs you and the graph follow it, and Settings' Orgs and Devices are that server's. The inbox, search and Settings' Projects gather what every server has.
+The sidebar, Needs you and the graph follow it, and Settings' Org and Devices are that server's. The inbox, search and Settings' Projects gather what every server has.
 
 To sign out of one server, run `silt auth logout --server <url>`.
