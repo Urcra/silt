@@ -2377,6 +2377,69 @@ adopted_files: number, adopted_bytes: number, };
 
 export type Eviction = { blobs: number, bytes: number, used: number, budget: number, };
 
+export type LogsView = { 
+/**
+ * The runs the kept files hold.
+ */
+runs: number, kept_bytes: number, 
+/**
+ * The most the log keeps, its files rotated out included.
+ */
+keeps_at_most_bytes: number, 
+/**
+ * None until a daemon of this build has started.
+ */
+current: LogRun | null, };
+
+export type LogRun = { 
+/**
+ * When it started, as logged: RFC 3339 in UTC.
+ */
+started: string, version: string | null, 
+/**
+ * Whether the daemon before it stopped as asked, rather than being
+ * killed or crashing.
+ */
+stopped_before: boolean, 
+/**
+ * From its start until the agent's side answered requests.
+ */
+answered_after_ms: number | null, 
+/**
+ * The slowest step of the agent's side's start.
+ */
+slowest_step: LogStep | null, 
+/**
+ * Its warnings and errors.
+ */
+warnings: number, 
+/**
+ * The busiest side in the latest health lines.
+ */
+busiest: LogBusiest | null, 
+/**
+ * Its last few warnings and errors, the newest first.
+ */
+latest_warnings: Array<LogWarning>, };
+
+export type LogStep = { step: string, ms: number, };
+
+export type LogBusiest = { side: string, busy_pct: number, };
+
+export type LogWarning = { 
+/**
+ * RFC 3339 in UTC.
+ */
+ts: string, level: string, side: string | null, message: string, 
+/**
+ * Its other fields, as `name=value`.
+ */
+detail: string, };
+
+export type ClientEvent = { "kind": "shown", view: string, ms: number, thread: string | null, } | { "kind": "error", message: string, source: string | null, stack: string | null, } | { "kind": "reconnected", ms: number, };
+
+export type ClientLog = { events: Array<ClientEvent>, };
+
 export type WorkspacesView = { default: WorkspaceId, 
 /**
  * Whether the person made any; until then there's the one Default,

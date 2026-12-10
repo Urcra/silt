@@ -21,6 +21,9 @@ const REPORT_STDERR: u64 = 256 << 10;
 /// The runs a report holds.
 pub const REPORT_RUNS: usize = 3;
 
+/// The daemon's log is rotated once this big.
+pub const ROTATE_AT: u64 = 16 << 20;
+
 pub fn log_path_in(logs: &Path) -> PathBuf {
     logs.join("daemon.jsonl")
 }
@@ -101,20 +104,10 @@ fn render_fields(fields: &Map<String, Value>) -> String {
         let _ = write!(text, "[{side}] ");
     }
     text.push_str(&text_of("msg"));
-    for (name, value) in fields.iter().filter(|(name, _)| !RENDERED.contains(&name.as_str())) {
-        match value {
-            // On one line, as an SQL statement a slow query names isn't.
-            Value::String(value) if value.contains(char::is_whitespace) => {
-                let _ = write!(text, " {name}=\"{}\"", value.split_whitespace().collect::<Vec<_>>().join(" "));
-            }
-            Value::String(value) => {
-                let _ = write!(text, " {name}={value}");
-            }
-            Value::Null => {}
-            value => {
-                let _ = write!(text, " {name}={value}");
-            }
-        }
+    let detail = detail_of(fields);
+    if !detail.is_empty() {
+        text.push(' ');
+        text.push_str(&detail);
     }
     if level == "ERROR" || level == "WARN" {
         let _ = write!(text, "  ({})", text_of("target"));
@@ -124,6 +117,110 @@ fn render_fields(fields: &Map<String, Value>) -> String {
         text.push_str(backtrace);
     }
     text
+}
+
+/// A line's own fields as `name=value`, past what every line has.
+fn detail_of(fields: &Map<String, Value>) -> String {
+    let mut text = String::new();
+    for (name, value) in fields.iter().filter(|(name, _)| !RENDERED.contains(&name.as_str())) {
+        let shown = match value {
+            // On one line, as an SQL statement a slow query names isn't.
+            Value::String(value) if value.contains(char::is_whitespace) => {
+                format!("\"{}\"", value.split_whitespace().collect::<Vec<_>>().join(" "))
+            }
+            Value::String(value) => value.clone(),
+            Value::Null => continue,
+            value => value.to_string(),
+        };
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let _ = write!(text, "{name}={shown}");
+    }
+    text
+}
+
+/// What Settings › Logs shows of the log in `logs` (ADR 0173).
+pub fn summary(logs: &Path) -> io::Result<crate::protocol::LogsView> {
+    let kept_bytes = daemon_logs(logs).iter().filter_map(|file| fs::metadata(file).ok()).map(|metadata| metadata.len()).sum();
+    Ok(summarize(&read_lines(logs)?, kept_bytes))
+}
+
+/// The latest run in the log's `lines`, and how many it holds.
+pub fn summarize(lines: &[String], kept_bytes: u64) -> crate::protocol::LogsView {
+    use crate::protocol::{LogBusiest, LogRun, LogStep, LogWarning, LogsView};
+    const LATEST: usize = 3;
+    let parsed = |lines: &[String]| -> Vec<Map<String, Value>> {
+        lines
+            .iter()
+            .filter_map(|line| match serde_json::from_str::<Value>(line) {
+                Ok(Value::Object(fields)) => Some(fields),
+                _ => None,
+            })
+            .collect()
+    };
+    let runs = lines.iter().filter(|line| starts_a_run(line)).count();
+    let view = LogsView { runs, kept_bytes, keeps_at_most_bytes: ROTATE_AT * (KEEP as u64 + 1), current: None };
+    let run = parsed(last_runs(lines, 1));
+    let Some(start) = run.first().filter(|first| first.get("msg").and_then(Value::as_str) == Some("daemon starting")) else {
+        return view;
+    };
+    let text = |fields: &Map<String, Value>, name: &str| fields.get(name).and_then(Value::as_str).map(str::to_owned);
+    let said = |msg: &'static str| {
+        run.iter().filter(move |fields| {
+            fields.get("msg").and_then(Value::as_str) == Some(msg)
+                && matches!(fields.get("side").and_then(Value::as_str), Some("agent" | "daemon"))
+        })
+    };
+    let answered_after_ms =
+        said("first turn taken; requests are answered").next().and_then(|fields| fields.get("since_start_ms")?.as_u64());
+    let slowest_step = said("loaded").next().and_then(|fields| slowest_part(fields.get("parts")?.as_str()?));
+    let mut busiest_by_side: Vec<(String, u64)> = Vec::new();
+    for health in run.iter().filter(|fields| fields.get("msg").and_then(Value::as_str) == Some("health")) {
+        if let (Some(side), Some(busy)) = (text(health, "side"), health.get("busy_pct").and_then(Value::as_u64)) {
+            busiest_by_side.retain(|(seen, _)| *seen != side);
+            busiest_by_side.push((side, busy));
+        }
+    }
+    let busiest = busiest_by_side.into_iter().max_by_key(|(_, busy)| *busy).map(|(side, busy_pct)| LogBusiest { side, busy_pct });
+    let warned: Vec<&Map<String, Value>> =
+        run.iter().filter(|fields| matches!(fields.get("level").and_then(Value::as_str), Some("WARN" | "ERROR"))).collect();
+    let latest_warnings = warned
+        .iter()
+        .rev()
+        .take(LATEST)
+        .map(|fields| LogWarning {
+            ts: text(fields, "ts").unwrap_or_default(),
+            level: text(fields, "level").unwrap_or_default(),
+            side: text(fields, "side"),
+            message: text(fields, "msg").unwrap_or_default(),
+            detail: detail_of(fields),
+        })
+        .collect();
+    LogsView {
+        current: Some(LogRun {
+            started: text(start, "ts").unwrap_or_default(),
+            version: text(start, "version"),
+            stopped_before: start.get("stopped_before").and_then(Value::as_bool).unwrap_or(true),
+            answered_after_ms,
+            slowest_step: slowest_step.map(|(step, ms)| LogStep { step, ms }),
+            warnings: warned.len(),
+            busiest,
+            latest_warnings,
+        }),
+        ..view
+    }
+}
+
+/// The part that took longest of `parts`, as `lock=0 tell=4874` says them.
+fn slowest_part(parts: &str) -> Option<(String, u64)> {
+    parts
+        .split_whitespace()
+        .filter_map(|part| {
+            let (name, ms) = part.split_once('=')?;
+            Some((name.to_owned(), ms.parse().ok()?))
+        })
+        .max_by_key(|(_, ms)| *ms)
 }
 
 /// Replaces what names the person in a report: the data dir, their home
@@ -299,6 +396,47 @@ mod tests {
         assert_eq!(redaction.apply(json), r#"{"data_dir":"<data>","repo":"~\\src\\app","who":"<user>"}"#);
         let unix = Redaction::new(Path::new("/home/ana/.local/share/silt"), Some(Path::new("/home/ana")), Some("ana"));
         assert_eq!(unix.apply("/home/ana/.local/share/silt/logs and /home/ana/src"), "<data>/logs and ~/src");
+    }
+
+    #[test]
+    fn the_summary_is_of_the_latest_run() {
+        let lines: Vec<String> = [
+            r#"{"ts":"2026-12-09T08:00:00.000Z","level":"INFO","msg":"daemon starting","version":"old"}"#,
+            r#"{"ts":"2026-12-09T08:00:01.000Z","level":"WARN","msg":"from the run before"}"#,
+            r#"{"ts":"2026-12-10T21:19:03.498Z","level":"INFO","msg":"daemon starting","version":"0.0.1 (dev 3d5874a)","stopped_before":false}"#,
+            r#"{"ts":"2026-12-10T21:19:12.600Z","level":"WARN","side":"agent","msg":"a side is still in one turn; what else it has to do waits","doing":"load","for_s":10,"loading":null}"#,
+            r#"{"ts":"2026-12-10T21:19:43.743Z","level":"INFO","side":"files","msg":"loaded","parts":"open=10 checkouts=900"}"#,
+            r#"{"ts":"2026-12-10T21:19:43.743Z","level":"INFO","side":"agent","msg":"loaded","parts":"open=17 syncs=173 tell_other_side=41855"}"#,
+            r#"{"ts":"2026-12-10T21:19:43.745Z","level":"INFO","side":"agent","msg":"first turn taken; requests are answered","since_start_ms":42206}"#,
+            r#"{"ts":"2026-12-10T21:20:02.874Z","level":"INFO","side":"agent","msg":"health","busy_pct":23}"#,
+            r#"{"ts":"2026-12-10T21:20:02.874Z","level":"INFO","side":"files","msg":"health","busy_pct":40}"#,
+            r#"{"ts":"2026-12-10T21:21:01.200Z","level":"INFO","side":"agent","msg":"health","busy_pct":97}"#,
+            r#"{"ts":"2026-12-10T21:21:01.300Z","level":"WARN","side":"agent","msg":"families are loaded and let go of again and again","loaded":143,"let_go":143}"#,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let view = summarize(&lines, 3 << 20);
+        assert_eq!(view.runs, 2);
+        let run = view.current.expect("a run");
+        assert_eq!(run.started, "2026-12-10T21:19:03.498Z");
+        assert!(!run.stopped_before);
+        assert_eq!(run.answered_after_ms, Some(42206));
+        assert_eq!(
+            run.slowest_step.map(|step| (step.step, step.ms)),
+            Some(("tell_other_side".to_owned(), 41855)),
+            "the agent's side's"
+        );
+        assert_eq!(run.warnings, 2, "this run's alone");
+        assert_eq!(
+            run.busiest.map(|busiest| (busiest.side, busiest.busy_pct)),
+            Some(("agent".to_owned(), 97)),
+            "each side's latest"
+        );
+        assert_eq!(run.latest_warnings[0].message, "families are loaded and let go of again and again");
+        assert_eq!(run.latest_warnings[0].detail, "loaded=143 let_go=143");
+        assert_eq!(run.latest_warnings[1].detail, "doing=load for_s=10", "nothing for what wasn't known");
+        assert!(summarize(&lines[..0], 0).current.is_none(), "no run without a start");
     }
 
     #[test]

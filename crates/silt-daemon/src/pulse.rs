@@ -396,6 +396,131 @@ impl Health {
 
 const MB: u64 = 1024 * 1024;
 
+/// The requests this process is answering, pages' and commands', and how
+/// long those answered took, by route.
+#[derive(Default)]
+pub(crate) struct Requests {
+    next: AtomicU64,
+    open: Mutex<std::collections::HashMap<u64, Open>>,
+    took: Mutex<std::collections::HashMap<String, Vec<u32>>>,
+}
+
+struct Open {
+    what: String,
+    since: Instant,
+    told: u32,
+}
+
+/// How many answers a route keeps for the minute: enough for its p95.
+const SAMPLES_KEPT: usize = 2000;
+
+/// Below this p95, with nothing slower than [`SLOW_ANSWER`], a minute of
+/// answers is quiet.
+const QUIET_P95: Duration = Duration::from_millis(300);
+const SLOW_ANSWER: Duration = Duration::from_secs(1);
+
+/// The process's requests, which every way in counts into.
+pub(crate) fn requests() -> &'static Requests {
+    static REQUESTS: std::sync::OnceLock<Requests> = std::sync::OnceLock::new();
+    REQUESTS.get_or_init(Requests::default)
+}
+
+impl Requests {
+    /// A request starts being answered; the guard counts it answered when
+    /// dropped.
+    pub(crate) fn open(&'static self, what: impl Into<String>) -> Answering {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let open = Open { what: what.into(), since: Instant::now(), told: 0 };
+        self.open.lock().unwrap_or_else(PoisonError::into_inner).insert(id, open);
+        Answering { requests: self, id }
+    }
+
+    /// `what` was answered in `took`.
+    pub(crate) fn took(&self, what: &str, took: Duration) {
+        let ms = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+        let mut all = self.took.lock().unwrap_or_else(PoisonError::into_inner);
+        let samples = all.entry(what.to_owned()).or_default();
+        if samples.len() < SAMPLES_KEPT {
+            samples.push(ms);
+        }
+    }
+
+    /// Tells of each request unanswered for long enough to tell of again.
+    fn look(&self) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        for request in open.values_mut() {
+            let waited = request.since.elapsed();
+            if waited < stuck_told_after(request.told) {
+                continue;
+            }
+            request.told += 1;
+            warn!(request = %request.what, for_s = waited.as_secs(), "a request is still unanswered");
+        }
+    }
+
+    /// The answers since last weighed, by route, starting over.
+    fn weigh(&self) -> Vec<Latency> {
+        let taken = std::mem::take(&mut *self.took.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut routes: Vec<Latency> = taken.into_iter().filter_map(|(what, samples)| Latency::of(what, samples)).collect();
+        routes.sort_by(|one, other| other.p95.cmp(&one.p95).then_with(|| one.what.cmp(&other.what)));
+        routes
+    }
+}
+
+/// A request being answered, counted with how long it took once dropped.
+pub(crate) struct Answering {
+    requests: &'static Requests,
+    id: u64,
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        let open = self.requests.open.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+        if let Some(open) = open {
+            self.requests.took(&open.what, open.since.elapsed());
+        }
+    }
+}
+
+/// A route's answers over a while.
+#[derive(Debug, PartialEq, Eq)]
+struct Latency {
+    what: String,
+    count: usize,
+    p50: u32,
+    p95: u32,
+    max: u32,
+}
+
+impl Latency {
+    fn of(what: String, mut samples: Vec<u32>) -> Option<Self> {
+        samples.sort_unstable();
+        let max = *samples.last()?;
+        let at = |share: usize| samples[(samples.len() * share / 100).min(samples.len() - 1)];
+        let (p50, p95) = (at(50), at(95));
+        Some(Self { what, count: samples.len(), p50, p95, max })
+    }
+}
+
+/// Whether a minute's answers are worth a line, `quiet_for` since the last.
+fn answers_worth_telling(routes: &[Latency], quiet_for: Duration) -> bool {
+    let ms = |limit: Duration| u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+    !routes.is_empty()
+        && (routes.iter().any(|route| route.p95 >= ms(QUIET_P95) || route.max >= ms(SLOW_ANSWER))
+            || quiet_for >= QUIET_HEALTH_EVERY)
+}
+
+/// The slowest routes, as `GET /api/threads n=12 p50=8 p95=40 max=120`.
+fn routes_said(routes: &[Latency]) -> String {
+    const SAID: usize = 6;
+    routes
+        .iter()
+        .take(SAID)
+        .map(|route| format!("{} n={} p50={} p95={} max={}", route.what, route.count, route.p50, route.p95, route.max))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Watches every side it's given, on a thread of its own, until none is
 /// left.
 #[derive(Clone)]
@@ -429,6 +554,7 @@ fn watch(watched: &Mutex<Vec<Weak<Inner>>>) {
     let started = Instant::now();
     let mut weighed: Vec<Weighed> = Vec::new();
     let mut usage = Usage::now();
+    let (mut answers_weighed, mut answers_told) = (started, started);
     loop {
         std::thread::sleep(LOOK_EVERY);
         let pulses: Vec<Pulse> = {
@@ -439,7 +565,28 @@ fn watch(watched: &Mutex<Vec<Weak<Inner>>>) {
         if pulses.is_empty() && started.elapsed() > LOOK_EVERY * 10 {
             return;
         }
+        requests().look();
         let mut told = false;
+        if answers_weighed.elapsed() >= HEALTH_EVERY {
+            answers_weighed = Instant::now();
+            let routes = requests().weigh();
+            if answers_worth_telling(&routes, answers_told.elapsed()) {
+                answers_told = Instant::now();
+                let (slowest, slowest_p95_ms) = match routes.first() {
+                    Some(route) => (Some(route.what.as_str()), Some(route.p95)),
+                    None => (None, None),
+                };
+                info!(
+                    target: "silt_daemon::health",
+                    answered = routes.iter().map(|route| route.count).sum::<usize>(),
+                    slowest,
+                    slowest_p95_ms,
+                    routes = %routes_said(&routes),
+                    "answers"
+                );
+                told = true;
+            }
+        }
         for pulse in &pulses {
             pulse.look();
             let now = Instant::now();
@@ -544,6 +691,39 @@ mod tests {
         assert!(loads(CHURN, CHURN).churns());
         assert!(!loads(CHURN, 0).churns(), "loading alone, as at start, isn't");
         assert!(!loads(0, CHURN).churns(), "letting go alone isn't");
+    }
+
+    #[test]
+    fn a_request_answered_counts_toward_its_routes_latency() {
+        let requests: &'static Requests = Box::leak(Box::default());
+        let answering = requests.open("GET /api/threads");
+        assert_eq!(requests.open.lock().expect("lock").len(), 1, "open while it's answered");
+        drop(answering);
+        assert!(requests.open.lock().expect("lock").is_empty());
+        requests.took("GET /api/threads", Duration::from_millis(900));
+        let routes = requests.weigh();
+        assert_eq!(routes.len(), 1);
+        assert_eq!((routes[0].what.as_str(), routes[0].count, routes[0].max), ("GET /api/threads", 2, 900));
+        assert!(requests.weigh().is_empty(), "weighing starts over");
+    }
+
+    #[test]
+    fn a_routes_latency_is_its_percentiles() {
+        let latency = Latency::of("GET /api/mrs".into(), (1..=100).collect()).expect("answers");
+        assert_eq!((latency.count, latency.p50, latency.p95, latency.max), (100, 51, 96, 100));
+        assert!(Latency::of("GET /api/mrs".into(), Vec::new()).is_none());
+    }
+
+    #[test]
+    fn quick_answers_are_told_only_now_and_then() {
+        let route = |p95, max| Latency { what: "GET /api/threads".into(), count: 10, p50: 5, p95, max };
+        let minute = Duration::from_secs(60);
+        assert!(!answers_worth_telling(&[route(20, 80)], minute));
+        assert!(answers_worth_telling(&[route(20, 80)], QUIET_HEALTH_EVERY));
+        assert!(answers_worth_telling(&[route(400, 500)], minute), "a slow p95");
+        assert!(answers_worth_telling(&[route(20, 1500)], minute), "one slow answer");
+        assert!(!answers_worth_telling(&[], QUIET_HEALTH_EVERY), "nothing answered, nothing to say");
+        assert_eq!(routes_said(&[route(20, 80)]), "GET /api/threads n=10 p50=5 p95=20 max=80");
     }
 
     #[test]

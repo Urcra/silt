@@ -4,13 +4,10 @@
 use std::io;
 use std::path::Path;
 
-use silt_daemon::log_files;
+use silt_daemon::log_files::{self, ROTATE_AT};
 use silt_logging::{JsonLayer, KEEP};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-/// The daemon's log is rotated once this big.
-const ROTATE_AT: u64 = 16 << 20;
 
 /// Sets up the daemon's logging: its log file always, and text on stderr
 /// as well when it runs in a terminal rather than in the background.

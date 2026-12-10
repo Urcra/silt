@@ -493,15 +493,34 @@ pub(crate) async fn turn(
     Ok(None)
 }
 
+/// An agent waits for its hook's answer, as long as the daemon takes to
+/// record what the hook asked: this long is worth a line, longer a warning,
+/// as an agent CLI gives up on a hook after a while.
+const SLOW_HOOK: Duration = Duration::from_secs(1);
+const VERY_SLOW_HOOK: Duration = Duration::from_secs(10);
+
+fn hook_answered(event: &str, took: Duration) {
+    let ms = took.as_millis();
+    if took >= VERY_SLOW_HOOK {
+        warn!(event, ms, "a hook waited long for its answer; its agent may have given up on it");
+    } else if took >= SLOW_HOOK {
+        info!(event, ms, "a hook waited for its answer");
+    }
+}
+
+/// A request's name alone, to log: its fields may hold a secret, or a
+/// hook's whole payload.
+fn request_name(request: &Request) -> String {
+    let mut name = Name(String::new());
+    let _ = write!(name, "{request:?}");
+    name.0
+}
+
 /// What kind of event it is, to log. Only a request's name: its fields
 /// may hold a secret, or a hook's whole payload.
 fn label(event: &Event) -> String {
     let name = match event {
-        Event::Request(request, _) => {
-            let mut name = Name(String::new());
-            let _ = write!(name, "{request:?}");
-            return name.0;
-        }
+        Event::Request(request, _) => return request_name(request),
         Event::Digests => "Digests",
         Event::Loaded { .. } => "Loaded",
         Event::HistoryRead { .. } => "HistoryRead (whole)",
@@ -686,12 +705,20 @@ async fn serve_as(
                     }
                     continue;
                 }
-                let hook = matches!(request, Request::Hook { .. });
+                let hook = match &request {
+                    Request::Hook { event, .. } => Some(event.clone()),
+                    _ => None,
+                };
+                let asked = Instant::now();
+                let answering = crate::pulse::requests().open(match &hook {
+                    Some(event) => format!("hook {event}"),
+                    None => format!("silt {}", request_name(&request)),
+                });
                 let (reply, response) = oneshot::channel();
                 if !queues.doors.send(request, reply) {
                     break;
                 }
-                let answer = if hook {
+                let answer = if hook.is_some() {
                     // A hook's connection carries it alone and closes once the
                     // hook stops waiting, which the daemon then leaves to it.
                     tokio::select! {
@@ -701,6 +728,10 @@ async fn serve_as(
                 } else {
                     response.await
                 };
+                drop(answering);
+                if let Some(event) = hook {
+                    hook_answered(&event, asked.elapsed());
+                }
                 answer.unwrap_or_else(|_| Response::error("the daemon stopped"))
             }
             Err(error) => Response::error(format!("invalid request: {error}")),
