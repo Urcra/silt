@@ -49,6 +49,9 @@ To share threads between machines and people, set up a server: see [Self-hosting
 - [Self-hosting a server](../self-hosting.md)
 - [Command-line reference](../reference/cli.md)
 
+## When Silt is slow or stuck
+The daemon logs where its time goes: how long it took to start, step by step, every turn that held it up and what part of it did, and once a minute while it's busy, how busy it was. `silt daemon logs` shows its last run as text, and `silt daemon logs --path` names its files, to attach to an issue or hand to an agent to look into. The log holds paths, thread ids, timings and errors, not what agents said or the files' contents. [Contributing](../contributing.md) says what its lines mean.
+
 ## Working on Silt
 - [How Silt is built](../architecture.md)
 - [Contributing](../contributing.md)

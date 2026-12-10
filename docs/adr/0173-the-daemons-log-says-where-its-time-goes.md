@@ -1,0 +1,45 @@
+# 0173: The daemon's log says where its time goes
+
+- Status: accepted
+- Date: 2026-12-10
+- Builds on: [ADR 0116](0116-memory-that-follows-the-work.md), [ADR 0169](0169-the-agents-side-never-waits-on-the-files-side.md)
+
+## Context
+After the daemon was split in two (ADR 0169), Silt on Windows showed loading skeletons for minutes after it started, and stayed slow. The daemon's log didn't say why:
+- it logged a turn only once the turn ended and took 250 ms or more, with its event's name alone. For the first 8.5 minutes the agent's side was in its load, which is no turn, so the log had no line at all;
+- a slow turn didn't say which part of it was slow. Every slow `Tick` read the same, though the tick itself took 8 ms and telling the files' side took the rest;
+- nothing said a family was loaded only to be let go of again, as each turn did 13 of them;
+- one run didn't start a line of its own, and nothing said whether the one before had stopped or been killed;
+- `daemon.log` was text, never rotated (9 MB on that machine since October), and on Unix it was the daemon's stderr too.
+
+Finding the cause meant copying the 8.4 GB store to another machine, profiling a daemon run on it, and adding timings by hand. A problem seen once, on someone else's machine, should be found from the log they send.
+
+## Decision
+**The daemon's log is for a program to read as well as a person: a JSON object a line, with what's needed to find where the time went.**
+
+### The file
+- `$SILT_HOME/logs/daemon.jsonl`, written by the daemon itself on every OS, rotated at 16 MiB with the last four kept: 80 MiB at most. What it writes outside its log in the background, as an abort's last words, goes to `logs/daemon.stderr.log`.
+- Each line holds `ts` (UTC, to the millisecond), `level`, `target`, `thread`, `pid` and `msg`, then the event's fields, with numbers as numbers. What a side of the daemon logs says which, as `side`.
+- `silt daemon logs` shows the last run as text, `--runs <n>` more of them, `--json` the lines as stored, and `--path` the files, to attach to a report. A daemon run in a terminal prints the same as text.
+- `silt server run` logs text on stderr, or the same JSON with `SILT_LOG_FORMAT=json`.
+- What it never holds: requests' and events' contents, prompts, transcripts, files' contents, query strings (the event bus's carries the token). It holds paths, ids, timings and errors.
+
+### What it says
+- **A run's bounds.** `daemon starting` with the build, the OS, the store's size, and whether the daemon before stopped: a file, `logs/daemon.running`, is there while one runs. `daemon stopped` at the end.
+- **The start, step by step.** Each side's `loaded`, with the time each step of its load took and the families it waited for meanwhile; `first turn taken; requests are answered`, with the time since the process started; the stale digests every request waits for, as they start and end.
+- **Each turn by its parts.** A turn is timed in steps: the lock, catching up with the store, hooks left for later, the event, the files' work, telling the other side, and ending the turn. One of 250 ms or more is logged with every step's time, the families it waited for to load and for how long, and the events queued behind it. Something new that can hold a side up gets a step of its own.
+- **A side stuck in one turn, while it's stuck.** A watchdog thread looks at each side every second. One still in a turn or its load after 10 s is logged with its step and the family the loader is on, then at 30 s, a minute, 2 and 5 minutes, and every 5 minutes after. A turn that never ends, or a daemon killed in one, still leaves its line.
+- **Each side's health.** Every minute the watchdog weighs each side: its turns and their share of the minute, its slowest, the most events queued, the families loaded (waited for or ahead) and let go of, and what those held take against the budget. That's logged every minute a side was busy (5% of it in turns, a slow turn, or a family waited for) and every 15 minutes otherwise, with the process's resident memory and CPU. 20 families loaded and as many let go of in a minute adds a warning of its own.
+- **A page's slow request.** One the web UI waited 2 s or more for is logged by its route, method and status.
+- **A panic,** with its thread and a backtrace.
+
+### How it's built
+- Each side has a `Pulse`: what it's doing now, timed by step, and its counts for the minute. The family loader counts what it loads, and whether its side waited, into its side's pulse. These are atomics and a few short-held locks, taken a few times a turn.
+- The watchdog runs on its own thread, so it reports a side that's stuck however its loop is.
+- The JSON is written by a `tracing` layer of Silt's own, in `silt-cli`, so its fields and their order are Silt's to keep.
+
+## Consequences
+- A log sent with "Silt started slowly" or "it hangs" names the step or the part of a turn that took the time, the families behind it, and how busy each side was. On the store that hung, its first lines name `tell_other_side` taking 42 s of a 42 s load, every slow `Tick` taking its time in `tell`, and a side loading and letting go of 143 families a minute.
+- An idle daemon writes a few lines an hour; a busy one about two a minute, and a line for each slow turn. The rotation bounds the rest.
+- Tests and scripts read `logs/daemon.jsonl`. An older build's `daemon.log` is left where it is.
+- Hooks recording in their own process (ADR 0018) and the server's turns aren't timed this way yet.
