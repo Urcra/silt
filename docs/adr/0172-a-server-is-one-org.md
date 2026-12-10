@@ -1,8 +1,8 @@
-# 0172: A server is one org, with its policy, sensitive projects and what reaches it
+# 0172: A server is one org, with its policy and what reaches it
 
 - Status: proposed
 - Date: 2026-12-10
-- Amends: [ADR 0013](0013-accounts-orgs-and-self-hosting.md) (orgs, their owners, project placement and `default`), [ADR 0032](0032-several-servers-and-local-projects.md) (orgs on a server, and what a server takes), [ADR 0065](0065-workspaces.md) (an org's policy, workspaces bound to an org, one cap on presets), [ADR 0092](0092-local-models.md) (Local only as one rule)
+- Amends: [ADR 0013](0013-accounts-orgs-and-self-hosting.md) (orgs, their owners, project placement and `default`), [ADR 0032](0032-several-servers-and-local-projects.md) (orgs on a server, and what a server takes), [ADR 0065](0065-workspaces.md) (an org's policy, workspaces bound to an org, one cap on presets)
 - Builds on: [ADR 0009](0009-sync-and-handoff.md), [ADR 0026](0026-hosted-mode-and-remote-control.md), [ADR 0068](0068-artifacts.md), [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md)
 
 ## Context
@@ -11,10 +11,9 @@ Orgs came with accounts (ADR 0013) and were left alone while capture, sync and t
 - **Members choose what the org covers.** An org's policy (ADR 0065) applies only in a workspace the member bound to the org. An org's repository put in a personal workspace escapes it.
 - **Binding to an org means syncing to it.** Nothing lets a company set rules for its people's agents without also receiving their threads. Nothing on the server limits what members push.
 - **One cap on presets.** A company that lets agents act freely inside Silt's sandbox, but not outside it, can't say so.
-- **Local only is the person's.** It means both "local models only" and "nothing leaves this machine". The server can't set it, as a server-bound workspace can't keep everything on the machine.
 - **Running an org takes the host.** Invites, accounts and passwords are `silt server` commands on the server's host. Only members, teams and the policy are in the web UI.
 
-What companies need first is narrower: rules for the agents their people run, kept in force on every member's machine, with the company choosing what, if anything, reaches its server. A project holding regulated data, such as GDPR logs, needs stricter rules than the rest, such as local models only.
+What companies need first is narrower: rules for the agents their people run, kept in force on every member's machine, with the company choosing what, if anything, reaches its server.
 
 Nobody runs orgs yet, so this needs no migration.
 
@@ -26,7 +25,7 @@ Nobody runs orgs yet, so this needs no migration.
   - **Invites.** An expiring link that makes an account and signs it in, whatever the sign-up policy.
   - **Accounts.** Disable, sign out everywhere, reset a password.
   - **Machines.** Each member's devices, and whether each runs the current policy. When each was last seen shows only if an admin turns on **Show when machines were last seen**, which is off by default: when someone works is their own business.
-  - **Policy**, **Sensitive**, **Projects** (the claims, below) and **Sync**.
+  - **Policy**, **Claimed projects** (below) and **Sync**.
 - **The server holds what orgs did:** its name, policy, teams and default visibility, and whether read-only links are allowed. `org` visibility means everyone on the server.
 - **Gone:**
   - the `orgs` and `org_members` tables;
@@ -42,7 +41,7 @@ Nobody runs orgs yet, so this needs no migration.
 - **The server sets part of the workspace,** read-only on the member's side, and updated with each fetch:
   - its name and server;
   - its match rules, which are the server's claims (below);
-  - the policy and the sensitive policy.
+  - the policy.
 - **Admins preselect its defaults:** the agent, model, preset and design system new threads start with. Members can change them on their machine, within the policy: defaults only preselect, and the policy is what refuses.
 - **The member adds the rest:** stricter rules of their own, `env` such as a separate `CLAUDE_CONFIG_DIR`, and more folders or projects.
 - **Signing out keeps the workspace and its last policy in force,** so signing out never loosens the rules. The member can't remove it while the org holds it.
@@ -71,18 +70,6 @@ Nobody runs orgs yet, so this needs no migration.
   An agent's own sandbox (Claude Code's, Codex's) earns only `max_preset`. Silt can ask for it, but can't check what it allows. Silt's sandbox runs under the same policy's network, folder and device rules (ADR 0093).
 
   Example: Ask before commands outside, Full access inside.
-- **Local only splits in two,** so each half can be set alone:
-  - `local_models`: only local models answer, meaning `local`, and `claude` on a local model only (ADR 0092);
-  - `keep_local`: nothing Silt holds of the threads leaves the machine, and their home is locked to it.
-
-  *Local only* in the CLI and the web UI sets both. A server's policy may now set either: `keep_local` from a server means its members don't send it those threads.
-
-### Sensitive projects
-- **The server's sensitive patterns** mark projects sensitive on every member's machine. Members can't unmark them.
-- **Members mark more:** `silt project sensitive on`, or the project's menu in Settings › Projects. The mark is the machine's, and the server never learns of it.
-- **Sensitive projects follow a second full policy,** which admins set. It combines with the main policy and the member's own: the stricter wins. A typical one sets `local_models` and a sandbox with no network. It may set `keep_local`, or let sensitive threads sync like any other.
-- **The server treats synced sensitive threads like any other,** for now. Stricter links, retention or visibility for them can come later.
-
 ### What reaches the server
 - **By default, only policy.** A member's machine signs in, fetches the policy, claims and sync level, and says which version of the policy it runs. It registers no threads, pushes no deltas or blobs, and reports no agents.
 - **Admins turn on more,** in Settings › Server › Sync:
@@ -97,7 +84,6 @@ Nobody runs orgs yet, so this needs no migration.
   - publishing artifacts, unless that or whole threads is on;
   - agent reports, unless agent status is on;
   - threads of projects outside the claims, unless the server takes them;
-  - threads of projects matching the sensitive patterns, when the sensitive policy sets `keep_local`.
 
   The daemon checks the same before sending, so it never tries. The agents' rules are enforced on members' machines alone, as now: a machine running a modified `silt` is outside them. The sync level is the one part the server holds on its own.
 - **Lowering the level purges what's above it.**
@@ -109,7 +95,7 @@ Nobody runs orgs yet, so this needs no migration.
 
 ## Consequences
 - **The wire format changes:**
-  - claims, the sync level and the sensitive policy in the policy fetch;
+  - claims and the sync level in the policy fetch;
   - the admin API;
   - refusals for what the level doesn't allow.
 
@@ -118,6 +104,6 @@ Nobody runs orgs yet, so this needs no migration.
 - **Workspaces get a part a server manages.** `workspaces.json` records which workspace each server made, and which of its fields the server sets, so the web UI shows them read-only and `silt workspace` refuses to change them.
 - **A hosted Silt serving several companies runs one server per company,** each with its own data directory and config.
 - **A company's server sees nothing by default.** Handoff between a member's machines, phones and the hosted app need sync turned on. A person who wants them for work the company keeps private uses their own server for unclaimed projects, which the company's claims keep its repositories away from.
-- **Member-marked sensitivity is local.** The server can enforce `keep_local` only for the projects its own patterns mark.
 - **Docs:** self-hosting.md's orgs section, sharing.md, servers.md and workspaces.md are rewritten, and `docs/reference/cli.md` is regenerated.
 - **UI first:** the admin screens are mocked up before they're built, each in its empty, loading, error and full states, in light and dark.
+- **Sensitive projects come later,** in a record of their own: projects a server or a member marks, held to a second policy such as local models only (#620).
