@@ -6,6 +6,7 @@ import { linkToken } from './links'
 import { takeTokenFromUrl } from './api'
 import { legacyPath } from './legacy'
 import { workerRefused } from './notifier'
+import { startPageLog } from './pageLog'
 import { hosted, onLan } from './served'
 import { startTheme } from './theme'
 
@@ -26,6 +27,7 @@ if (linked) {
     </StrictMode>,
   )
 } else {
+  startPageLog()
   void takeTokenFromUrl().finally(() => {
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
