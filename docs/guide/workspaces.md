@@ -210,6 +210,18 @@ silt org unclaim 'gitlab.acme.dev/**'
 - One server's claims never overlap. Two servers' can: the project is in the workspace of the server signed in to first, and both orgs' policies apply to it, the stricter of each.
 - Signing out keeps the workspace and the last policy and claims it fetched, so signing out never loosens the rules.
 
+## Leaving an org
+```bash
+silt org leave
+silt org leave --server https://silt.acme.dev
+```
+Or **Leave** on the org's workspace in Settings › Workspaces. Leaving takes effect on this machine at once, online or not:
+- the org's policy stops applying here, and its workspace becomes yours: its claims become your own rules, and you can change or remove it;
+- this machine forgets its sign-in to the server, so nothing more of yours goes there. What it hadn't pushed stays on it, and what the server holds of your threads stays there;
+- the machine keeps the leave, and tells the server when it next reaches it. The server then signs out your other devices and browsers, and shows its admins that you left.
+
+An admin removing you does the same, and each of your machines frees the workspace at its next fetch.
+
 ## Agent accounts
 ```bash
 silt workspace env Work CLAUDE_CONFIG_DIR=~/.config/silt/work/claude
