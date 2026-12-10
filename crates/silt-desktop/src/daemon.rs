@@ -5,11 +5,14 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use exn::{Exn, ResultExt};
 use tauri::Url;
+
+use crate::backends::Backend;
+use crate::logging::{self, Failing, took};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopError {
@@ -54,18 +57,52 @@ pub fn web_url(stdout: &str) -> Result<Url, DesktopError> {
     if local && token { Ok(url) } else { Err(not_the_ui()) }
 }
 
-/// Runs `command`, which attaches to a daemon, starting it if none runs,
-/// and returns its web UI's address. The daemon runs in its own process
-/// group, so it outlives this app.
-pub fn open_web(command: Command) -> Result<Url, Exn<DesktopError>> {
+/// `silt open` failing for a backend the same way again.
+static OPEN_FAILING: Failing = Failing::new();
+
+/// Runs `command`, `silt open` for `backend`, which attaches to a daemon,
+/// starting it if none runs, and returns its web UI's address. The daemon
+/// runs in its own process group, so it outlives this app.
+pub fn open_web(command: Command, backend: &Backend) -> Result<Url, Exn<DesktopError>> {
     let shown = command.get_program().to_string_lossy().into_owned();
-    let stdout = silt_output(command)?;
-    web_url(&stdout).or_raise(|| DesktopError::Run(shown))
+    let (id, kind, name) = (backend.id(), backend.kind(), backend.name());
+    let started = Instant::now();
+    let ran = run_silt(command);
+    let ms = started.elapsed().as_millis();
+    let output = match ran {
+        Ok(output) => output,
+        Err(error) => {
+            let reason = crate::explain(&error);
+            if OPEN_FAILING.is_news(&id, &reason) {
+                tracing::warn!(kind, name, ms, error = %reason, "could not run silt open");
+            }
+            return Err(error);
+        }
+    };
+    if !output.status.success() {
+        let failed = failure(&output);
+        if OPEN_FAILING.is_news(&id, &failed.to_string()) {
+            let stderr = logging::stderr_tail(&output.stderr);
+            tracing::warn!(kind, name, ms, status = %output.status, %stderr, "silt open failed");
+        }
+        return Err(Exn::new(failed));
+    }
+    let ui = web_url(&String::from_utf8_lossy(&output.stdout)).or_raise(|| DesktopError::Run(shown));
+    match &ui {
+        Ok(_) => took!(started.elapsed(), kind, name, recovered = OPEN_FAILING.recovered(&id), "silt open answered"),
+        // What it printed instead isn't logged: it could hold the token.
+        Err(_) if OPEN_FAILING.is_news(&id, "not the UI's address") => {
+            tracing::warn!(kind, name, ms, "silt open answered with something other than the UI's address");
+        }
+        Err(_) => {}
+    }
+    ui
 }
 
 /// Runs `command`, a `silt` command such as `daemon start`, for its effect.
 pub fn run(command: Command) -> Result<(), Exn<DesktopError>> {
-    silt_output(command).map(drop)
+    let output = run_silt(command)?;
+    if output.status.success() { Ok(()) } else { Err(Exn::new(failure(&output))) }
 }
 
 /// Starts `command`, a `silt` command, without waiting for it, so it
@@ -74,24 +111,25 @@ pub fn spawn(mut command: Command) {
     hide_console(&mut command);
     let shown = command.get_program().to_string_lossy().into_owned();
     if let Err(error) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        eprintln!("silt-desktop: could not run {shown}: {error}");
+        tracing::warn!(program = %shown, %error, "could not run a silt command");
     }
 }
 
-/// What a `silt` command printed, or the reason it gave for failing.
-fn silt_output(mut command: Command) -> Result<String, Exn<DesktopError>> {
+/// What a `silt` command did, failed or not.
+fn run_silt(mut command: Command) -> Result<Output, Exn<DesktopError>> {
     let shown = command.get_program().to_string_lossy().into_owned();
     hide_console(&mut command);
-    let output = command.stdin(Stdio::null()).output().map_err(|error| match error.kind() {
+    command.stdin(Stdio::null()).output().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => Exn::new(DesktopError::NoSilt),
         _ => Exn::from(error).raise(DesktopError::Run(shown)),
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason = stderr.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("it failed");
-        return Err(Exn::new(DesktopError::Silt(reason.strip_prefix("silt: ").unwrap_or(reason).to_owned())));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+/// The reason a failed `silt` command gave.
+fn failure(output: &Output) -> DesktopError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("it failed");
+    DesktopError::Silt(reason.strip_prefix("silt: ").unwrap_or(reason).to_owned())
 }
 
 /// A window app's console programs would each open a console window.
@@ -390,7 +428,7 @@ mod tests {
 
     #[test]
     fn a_missing_silt_says_how_to_get_one() {
-        let error = open_web(Command::new("/nonexistent/silt")).expect_err("no silt there");
+        let error = open_web(Command::new("/nonexistent/silt"), &Backend::Native).expect_err("no silt there");
         assert!(matches!(error.frame().error().downcast_ref::<DesktopError>(), Some(DesktopError::NoSilt)));
     }
 }
