@@ -45,6 +45,7 @@ Silt is an open-source (AGPL-3.0), self-hostable workspace for coding with agent
   - `silt-web`: the embedded web UI; its `build.rs` builds `web/dist` when missing (`SILT_SKIP_WEB_BUILD=1` skips it);
   - `silt-daemon`: one machine's capture, watchers, sync, control channel, ACP agents and web API (`/api`);
   - `silt-server`: sync, accounts, search, inbox, git mirror, the hosted app's `/app/api`, the forge bridge and the Agent SDK session store (ADR 0042). It never touches checkouts or agents;
+  - `silt-tui`: `silt tui`, threads and chat in the terminal, on the daemon's socket and its events (ADR 0171);
   - `silt-cli`: the `silt` binary, linking both;
   - `silt-desktop`: the Tauri 2 app, its own workspace as it needs WebKitGTK. It runs `silt open --no-browser` and shows the UI (ADR 0041);
   - `silt-voice`: the speech helper, its own workspace as it links sherpa-onnx's native library. The daemon runs it per dictation (ADR 0061).

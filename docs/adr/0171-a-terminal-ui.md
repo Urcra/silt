@@ -45,7 +45,8 @@ Review, merge requests, search and hand off come later. The sandbox, plugins, mo
 - **There are two presets,** `vim` and `plain`, in which keys act without modes.
 - **`tui.toml` binds keys on top of the preset:**
   ```toml
-  keys = "vim"
+  [keys]
+  preset = "vim"
 
   [keys.normal]
   "ctrl+n" = "thread.new"
