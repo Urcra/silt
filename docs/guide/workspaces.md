@@ -29,6 +29,7 @@ silt workspace policy Work --agents copilot --max-preset ask_before_commands --s
 ```
 - `--agents`: the agents allowed, such as `claude`, `codex`, `copilot`, `gemini`, `agy` and `opencode`, or `any`. One name covers an agent's command-line program and its web UI adapter. `--custom-agents off` refuses the agents in your `agents.json`.
 - `--max-preset`: the most an agent may do without asking: `ask_for_everything`, `plan`, `ask_before_commands`, `auto` or `full_access`. It also caps the agent's own modes, such as Claude's auto mode and bypass permissions, and Copilot's Autopilot.
+- `--max-preset-sandboxed`: the same for an agent in Silt's sandbox, or `same` for `--max-preset`'s, which holds there when it isn't set. With `--max-preset ask_before_commands --max-preset-sandboxed full_access`, an agent asks before commands outside, and runs freely inside Silt's sandbox. An agent's own sandbox counts as outside, as Silt can't check what it allows ([ADR 0172](../adr/0172-a-server-is-one-org.md)).
 - `--sandbox on`: agents run only with their own sandbox on, and fail rather than run without one. Silt's sandbox (below) also counts.
 - `--hide-other-workspaces on`: the sandbox also keeps the agent away from Silt's data and other workspaces' folders. It turns the agent's own sandbox on too. Silt's own sandbox always does. It isn't needed to keep history apart: Silt's history tools never show an agent another workspace's threads.
 - `--silt-sandbox on`: agents run in Silt's own sandbox (below).
