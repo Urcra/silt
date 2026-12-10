@@ -1,15 +1,17 @@
 //! Silt's logs (ADR 0173): the daemon's as a JSON object a line, in files
 //! of its own it rotates, so a log can be read by a program, filtered by
 //! run and handed to whoever looks into a problem; a terminal gets the same
-//! as text.
+//! as text. Reading them back is `silt_daemon::log_files`'.
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
+use silt_daemon::log_files::{self, KEEP, KEEP_FOR, rotated};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
@@ -19,8 +21,6 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// The log's file is rotated once this big.
 const ROTATE_AT: u64 = 16 << 20;
-/// How many files rotated out are kept, the oldest dropped.
-const KEEP: usize = 4;
 /// A rotation that failed, as on Windows while another program has the
 /// file open, is tried again after this much more.
 const RETRY_AFTER: u64 = 1 << 20;
@@ -32,7 +32,7 @@ const RESERVED: [&str; 7] = ["ts", "level", "target", "thread", "pid", "msg", "s
 /// Sets up the daemon's logging: its log file always, and text on stderr
 /// as well when it runs in a terminal rather than in the background.
 pub fn init_daemon(logs: &Path, in_background: bool) {
-    let file = RotatingFile::open(logs.join("daemon.jsonl"), ROTATE_AT, KEEP).map(|file| JsonLayer::new(Sink::File(file)));
+    let file = RotatingFile::open(log_files::log_path_in(logs), ROTATE_AT, KEEP).map(|file| JsonLayer::new(Sink::File(file)));
     let terminal = (!in_background).then(|| tracing_subscriber::fmt::layer().with_writer(io::stderr));
     let failed = file.as_ref().err().map(ToString::to_string);
     tracing_subscriber::registry().with(filter()).with(file.ok()).with(terminal).init();
@@ -222,7 +222,8 @@ impl std::fmt::Display for Stamp {
 }
 
 /// A file appended to until it's `rotate_at` big, then moved aside as
-/// `<name>.1.<ext>`, the one there before to `.2`, and so on up to `keep`.
+/// `<name>.1.<ext>`, the one there before to `.2`, and so on up to `keep`;
+/// those older than a month go too.
 struct RotatingFile {
     path: PathBuf,
     file: File,
@@ -236,6 +237,7 @@ impl RotatingFile {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
+        log_files::drop_old(&path, KEEP_FOR, SystemTime::now());
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let written = file.metadata()?.len();
         Ok(Self { path, file, written, rotate_at, keep })
@@ -259,92 +261,13 @@ impl RotatingFile {
             .and_then(|()| fs::rename(&self.path, rotated(&self.path, 1)))
             .and_then(|()| OpenOptions::new().create(true).append(true).open(&self.path));
         match reopened {
-            Ok(file) => (self.file, self.written) = (file, 0),
+            Ok(file) => {
+                (self.file, self.written) = (file, 0);
+                log_files::drop_old(&self.path, KEEP_FOR, SystemTime::now());
+            }
             Err(_) => self.rotate_at = self.written + RETRY_AFTER,
         }
     }
-}
-
-/// The `n`th file rotated out of `path`: `daemon.jsonl` → `daemon.<n>.jsonl`.
-fn rotated(path: &Path, n: usize) -> PathBuf {
-    let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = match path.extension() {
-        Some(extension) => format!("{stem}.{n}.{}", extension.to_string_lossy()),
-        None => format!("{stem}.{n}"),
-    };
-    path.with_file_name(name)
-}
-
-/// The daemon's log files kept in `logs`, oldest first.
-pub fn daemon_logs(logs: &Path) -> Vec<PathBuf> {
-    let current = logs.join("daemon.jsonl");
-    let mut files: Vec<PathBuf> = (1..=KEEP).rev().map(|n| rotated(&current, n)).filter(|path| path.exists()).collect();
-    if current.exists() {
-        files.push(current);
-    }
-    files
-}
-
-/// The lines of the last `runs` runs of the daemon, oldest first: a run
-/// starts at its `daemon starting` line.
-pub fn last_runs(lines: &[String], runs: usize) -> &[String] {
-    let starts: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| starts_a_run(line)).map(|(at, _)| at).collect();
-    let from = starts.get(starts.len().saturating_sub(runs.max(1))).copied().unwrap_or(0);
-    &lines[from..]
-}
-
-fn starts_a_run(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).is_ok_and(|value| value["msg"] == "daemon starting")
-}
-
-/// A line of the log as text to read: when, how bad, which side, what, and
-/// its other fields as `name=value`. A line that isn't JSON, as one written
-/// by an older Silt, is shown as it is.
-pub fn render(line: &str) -> String {
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(line) else {
-        return line.to_owned();
-    };
-    render_fields(fields)
-}
-
-/// The fields a line is rendered from rather than listed.
-const RENDERED: [&str; 9] = ["ts", "level", "msg", "target", "side", "pid", "thread", "spans", "backtrace"];
-
-fn render_fields(fields: Map<String, Value>) -> String {
-    let text_of = |name: &str| match fields.get(name) {
-        Some(Value::String(text)) => text.clone(),
-        Some(other) => other.to_string(),
-        None => String::new(),
-    };
-    let (ts, level, side) = (text_of("ts"), text_of("level"), text_of("side"));
-    let mut text = format!("{} {level:<5} ", ts.replacen('T', " ", 1).trim_end_matches('Z'));
-    if !side.is_empty() {
-        let _ = write!(text, "[{side}] ");
-    }
-    text.push_str(&text_of("msg"));
-    for (name, value) in fields.iter().filter(|(name, _)| !RENDERED.contains(&name.as_str())) {
-        match value {
-            // On one line, as an SQL statement a slow query names isn't.
-            Value::String(value) if value.contains(char::is_whitespace) => {
-                let _ = write!(text, " {name}=\"{}\"", value.split_whitespace().collect::<Vec<_>>().join(" "));
-            }
-            Value::String(value) => {
-                let _ = write!(text, " {name}={value}");
-            }
-            Value::Null => {}
-            value => {
-                let _ = write!(text, " {name}={value}");
-            }
-        }
-    }
-    if level == "ERROR" || level == "WARN" {
-        let _ = write!(text, "  ({})", text_of("target"));
-    }
-    if let Some(Value::String(backtrace)) = fields.get("backtrace") {
-        text.push('\n');
-        text.push_str(backtrace);
-    }
-    text
 }
 
 #[cfg(test)]
@@ -401,7 +324,7 @@ mod tests {
         assert_eq!(read(&dir.path().join("daemon.1.jsonl")), "line 3\n");
         assert_eq!(read(&dir.path().join("daemon.2.jsonl")), "line 2\n");
         assert!(!dir.path().join("daemon.3.jsonl").exists(), "older files are dropped");
-        assert_eq!(daemon_logs(dir.path()).len(), 3);
+        assert_eq!(log_files::daemon_logs(dir.path()).len(), 3);
     }
 
     #[test]
@@ -411,28 +334,5 @@ mod tests {
         RotatingFile::open(path.clone(), 10, 2).expect("opens").write_line(b"12345678\n").expect("writes");
         RotatingFile::open(path.clone(), 10, 2).expect("opens").write_line(b"abc\n").expect("writes");
         assert_eq!(fs::read_to_string(&path).expect("reads"), "abc\n", "the second write didn't fit");
-    }
-
-    #[test]
-    fn the_last_runs_start_at_their_first_line() {
-        let line = |msg: &str| format!(r#"{{"ts":"t","level":"INFO","msg":"{msg}"}}"#);
-        let lines: Vec<String> =
-            ["before", "daemon starting", "first", "daemon starting", "second"].iter().map(|msg| line(msg)).collect();
-        assert_eq!(last_runs(&lines, 1), &lines[3..]);
-        assert_eq!(last_runs(&lines, 2), &lines[1..]);
-        assert_eq!(last_runs(&lines, 9), &lines[1..], "never before the first run");
-        assert_eq!(last_runs(&lines[..1], 1), &lines[..1], "a log with no start is shown whole");
-    }
-
-    #[test]
-    fn a_line_reads_as_text() {
-        let line = r#"{"ts":"2026-12-10T20:04:14.942Z","level":"WARN","target":"silt_daemon::server","thread":"silt-daemon","pid":7,"msg":"an event held its side","side":"agent","event":"Tick","ms":4874,"parts":"lock=0 tell=4874","loading":null}"#;
-        assert_eq!(
-            render(line),
-            r#"2026-12-10 20:04:14.942 WARN  [agent] an event held its side event=Tick ms=4874 parts="lock=0 tell=4874"  (silt_daemon::server)"#
-        );
-        assert_eq!(render("plain text from before"), "plain text from before");
-        let query = r#"{"ts":"t","level":"WARN","msg":"slow statement","db.statement":"\n\nSELECT a\n   FROM b\n"}"#;
-        assert!(render(query).contains(r#"db.statement="SELECT a FROM b""#), "{}", render(query));
     }
 }

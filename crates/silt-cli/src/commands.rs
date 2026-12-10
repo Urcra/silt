@@ -79,6 +79,8 @@ pub fn ensure_daemon() -> Result<bool, Exn<CliError>> {
 /// Starts the daemon in the background, without waiting for it.
 fn spawn_daemon() -> Result<(), Exn<CliError>> {
     fs::create_dir_all(paths::logs_dir()).or_raise(|| CliError("cannot create the Silt data directory".into()))?;
+    // A daemon running still writes to the one moved aside, which is no harm.
+    let _ = silt_daemon::log_files::rotate_stderr(&paths::logs_dir());
     // What the daemon writes past its log, as an abort's last words.
     let stderr = OpenOptions::new()
         .create(true)
@@ -304,27 +306,51 @@ pub fn daemon_status() -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
-/// Prints the daemon's log: its last `runs` runs as text, or as stored, or
-/// where its files are.
-pub fn daemon_logs(runs: usize, json: bool, path: bool) -> Result<(), Exn<CliError>> {
-    let files = crate::logs::daemon_logs(&paths::logs_dir());
+/// What `silt daemon logs` shows of the log.
+pub enum LogsShown {
+    Text,
+    Json,
+    Paths,
+    /// A report of the runs, written to this directory.
+    Report(PathBuf),
+}
+
+/// Prints the daemon's log: its last `runs` runs as text or as stored, or
+/// where its files are, or writes a report of them.
+pub fn daemon_logs(runs: Option<usize>, shown: LogsShown) -> Result<(), Exn<CliError>> {
+    use silt_daemon::log_files;
+    let logs = paths::logs_dir();
+    let files = log_files::daemon_logs(&logs);
     if files.is_empty() {
-        return Err(fail(format!("no daemon log in {} yet", paths::logs_dir().display())));
+        return Err(fail(format!("no daemon log in {} yet", logs.display())));
     }
-    if path {
-        for file in &files {
-            println!("{}", file.display());
+    let json = match shown {
+        LogsShown::Paths => {
+            for file in &files {
+                println!("{}", file.display());
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    let mut lines = Vec::new();
-    for file in &files {
-        let text = fs::read_to_string(file).or_raise(|| CliError(format!("cannot read {}", file.display())))?;
-        lines.extend(text.lines().map(str::to_owned));
-    }
+        LogsShown::Report(into) => {
+            let runs = runs.unwrap_or(log_files::REPORT_RUNS);
+            let redaction = log_files::Redaction::here(&paths::data_dir());
+            let report = log_files::write_report(&paths::data_dir(), &into, runs, &redaction)
+                .or_raise(|| CliError("cannot write the report".into()))?;
+            println!(
+                "Wrote {} ({} KB, the daemon's last {} runs). Your home directory, the data dir and your user name are replaced in it; look it over, then attach it to an issue.",
+                report.path.display(),
+                report.bytes.div_ceil(1024),
+                report.runs
+            );
+            return Ok(());
+        }
+        LogsShown::Json => true,
+        LogsShown::Text => false,
+    };
+    let lines = log_files::read_lines(&logs).or_raise(|| CliError(format!("cannot read the log in {}", logs.display())))?;
     let mut out = io::stdout().lock();
-    for line in crate::logs::last_runs(&lines, runs) {
-        let shown = if json { line.clone() } else { crate::logs::render(line) };
+    for line in log_files::last_runs(&lines, runs.unwrap_or(1)) {
+        let shown = if json { line.clone() } else { log_files::render(line) };
         if io::Write::write_fmt(&mut out, format_args!("{shown}\n")).is_err() {
             break;
         }

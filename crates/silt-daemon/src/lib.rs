@@ -51,6 +51,7 @@ mod lifecycle;
 mod live;
 mod load;
 mod loading;
+pub mod log_files;
 mod log_hub;
 mod media;
 mod memory;

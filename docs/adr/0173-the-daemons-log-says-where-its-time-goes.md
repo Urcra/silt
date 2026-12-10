@@ -18,9 +18,10 @@ Finding the cause meant copying the 8.4 GB store to another machine, profiling a
 **The daemon's log is for a program to read as well as a person: a JSON object a line, with what's needed to find where the time went.**
 
 ### The file
-- `$SILT_HOME/logs/daemon.jsonl`, written by the daemon itself on every OS, rotated at 16 MiB with the last four kept: 80 MiB at most. What it writes outside its log in the background, as an abort's last words, goes to `logs/daemon.stderr.log`.
+- `$SILT_HOME/logs/daemon.jsonl`, written by the daemon itself on every OS, rotated at 16 MiB with the last four kept: 80 MiB at most, and no rotated file older than 30 days, so a quiet machine's log doesn't reach back years. What it writes outside its log in the background, as an abort's last words, goes to `logs/daemon.stderr.log`, moved aside past 1 MiB as the next daemon starts, one kept. An older build's `daemon.log` is removed at the first start.
 - Each line holds `ts` (UTC, to the millisecond), `level`, `target`, `thread`, `pid` and `msg`, then the event's fields, with numbers as numbers. What a side of the daemon logs says which, as `side`.
-- `silt daemon logs` shows the last run as text, `--runs <n>` more of them, `--json` the lines as stored, and `--path` the files, to attach to a report. A daemon run in a terminal prints the same as text.
+- `silt daemon logs` shows the last run as text, `--runs <n>` more of them, `--json` the lines as stored, and `--path` the files. A daemon run in a terminal prints the same as text.
+- **A report is one file to attach.** `silt daemon logs --report` writes `silt-report-<when>.zip`: the last three runs as stored and as text, the end of the stderr log, and the build, the OS and the store's size. The home directory, the data dir and the user name are replaced by `~`, `<data>` and `<user>`, in text and inside JSON strings, where Windows doubles a path's backslashes. Other paths, as a project's outside the home directory, stay: the person looks it over before sharing it. The report reads only files (`silt_daemon::log_files`), so it's made while the daemon is stuck or stopped. Settings gets a section that downloads the same zip, served without a turn of either side.
 - `silt server run` logs text on stderr, or the same JSON with `SILT_LOG_FORMAT=json`.
 - What it never holds: requests' and events' contents, prompts, transcripts, files' contents, query strings (the event bus's carries the token). It holds paths, ids, timings and errors.
 

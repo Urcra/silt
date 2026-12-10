@@ -104,6 +104,9 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
     if !stopped_before {
         warn!("the daemon before this one didn't stop as asked: it was killed, it crashed, or its machine stopped");
     }
+    if crate::log_files::forget_old_log(data_dir) {
+        info!("removed daemon.log, which an older build wrote; the log is logs/daemon.jsonl now");
+    }
     let watchdog = Watchdog::start();
     let opening = Instant::now();
     let store = Store::open_long_lived(data_dir).await?;

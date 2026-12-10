@@ -3694,6 +3694,7 @@ fn logged(env: &Env) -> Vec<serde_json::Value> {
 fn the_daemons_log_says_when_it_started_loaded_answered_and_stopped() {
     let env = Env::new();
     let said = |msg: &str| logged(&env).into_iter().filter(|line| line["msg"] == msg).collect::<Vec<_>>();
+    fs::write(env.silt_home.join("daemon.log"), "an older build's log").expect("writes");
     env.silt(&["daemon", "start"]);
     let answering = || said("first turn taken; requests are answered").len() == 2;
     assert!(common::eventually(answering), "both sides take requests: {:?}", logged(&env));
@@ -3704,6 +3705,7 @@ fn the_daemons_log_says_when_it_started_loaded_answered_and_stopped() {
     let agents = loaded.iter().find(|line| line["side"] == "agent").expect("the agent's side loaded");
     assert!(agents["parts"].as_str().is_some_and(|parts| parts.contains("sessions=")), "timed by its steps: {agents}");
     assert!(loaded.iter().any(|line| line["side"] == "files"), "{loaded:?}");
+    assert!(!env.silt_home.join("daemon.log").exists(), "an older build's log is removed");
 
     env.silt(&["daemon", "stop"]);
     assert_eq!(said("daemon stopped").len(), 1);
@@ -3719,4 +3721,20 @@ fn the_daemons_log_says_when_it_started_loaded_answered_and_stopped() {
     let json = env.stdout(&["daemon", "logs", "--json"]);
     assert!(json.lines().all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()), "{json}");
     assert!(env.stdout(&["daemon", "logs", "--path"]).trim_end().ends_with("daemon.jsonl"));
+
+    let wrote = env.stdout(&["daemon", "logs", "--report"]);
+    assert!(wrote.contains("the daemon's last 2 runs"), "{wrote}");
+    let report = fs::read_dir(&env.repo)
+        .expect("the directory it ran in")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "zip"))
+        .expect("a report in the directory it ran in");
+    let mut zip = zip::ZipArchive::new(fs::File::open(&report).expect("opens")).expect("a zip");
+    let mut stored = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("daemon.jsonl").expect("its log"), &mut stored).expect("reads");
+    assert_eq!(stored.matches("daemon starting").count(), 2, "{stored}");
+    let home = env.silt_home.display().to_string();
+    assert!(!stored.contains(&home), "the data dir is replaced: {stored}");
+    assert!(env.run(&["daemon", "logs", "--report", "--json"]).status.code() == Some(2), "one or the other");
 }

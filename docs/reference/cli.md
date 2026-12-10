@@ -1049,9 +1049,10 @@ Evict the files the server has, least recently read first, until they fit the bu
 
 Show the daemon's log: its last run, as text to read
 
-- `--runs <RUNS>`: How many of its last runs to show
+- `--runs <RUNS>`: How many of its last runs to show; 1, or 3 for a report
 - `--json`: The lines as stored, a JSON object each, for a program to read
-- `--path`: Print where the log's files are instead, oldest first, to attach them to a report
+- `--path`: Print where the log's files are instead, oldest first
+- `--report`: Write a report to attach to an issue instead: a zip of the last runs, with the home directory, the data dir and the user name replaced, in this directory
 
 ## Run for you
 

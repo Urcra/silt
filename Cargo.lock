@@ -6360,6 +6360,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -6439,6 +6440,7 @@ dependencies = [
  "ts-rs",
  "uuid",
  "web-push-native",
+ "zip",
 ]
 
 [[package]]

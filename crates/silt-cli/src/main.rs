@@ -514,16 +514,20 @@ enum DaemonCommand {
     Evict,
     /// Show the daemon's log: its last run, as text to read
     Logs {
-        /// How many of its last runs to show
-        #[arg(long, default_value_t = 1)]
-        runs: usize,
+        /// How many of its last runs to show; 1, or 3 for a report
+        #[arg(long)]
+        runs: Option<usize>,
         /// The lines as stored, a JSON object each, for a program to read
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["path", "report"])]
         json: bool,
-        /// Print where the log's files are instead, oldest first, to attach
-        /// them to a report
-        #[arg(long)]
+        /// Print where the log's files are instead, oldest first
+        #[arg(long, conflicts_with = "report")]
         path: bool,
+        /// Write a report to attach to an issue instead: a zip of the last
+        /// runs, with the home directory, the data dir and the user name
+        /// replaced, in this directory
+        #[arg(long)]
+        report: bool,
     },
 }
 
@@ -1261,7 +1265,15 @@ fn run() -> Result<(), Exn<CliError>> {
             DaemonCommand::Status => commands::daemon_status(),
             DaemonCommand::Compact => commands::daemon_compact(),
             DaemonCommand::Evict => commands::daemon_evict(),
-            DaemonCommand::Logs { runs, json, path } => commands::daemon_logs(runs, json, path),
+            DaemonCommand::Logs { runs, json, path, report } => {
+                let shown = match (json, path, report) {
+                    (_, _, true) => commands::LogsShown::Report(std::env::current_dir().unwrap_or_else(|_| ".".into())),
+                    (_, true, _) => commands::LogsShown::Paths,
+                    (true, _, _) => commands::LogsShown::Json,
+                    _ => commands::LogsShown::Text,
+                };
+                commands::daemon_logs(runs, shown)
+            }
         },
         Command::Mcp { thread, checkout, token, ui } => mcp::serve(&thread, checkout, token, ui),
         Command::SampleTools { file } => mcp::serve_page_tools(&file),
