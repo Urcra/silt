@@ -23,6 +23,7 @@ impl Request {
                 | Request::Commits { .. }
                 | Request::Unwritten { .. }
                 | Request::Waiting { .. }
+                | Request::FilesBehind { .. }
                 | Request::LargeScans
                 | Request::Handoff { .. }
                 | Request::Comments { .. }
@@ -60,6 +61,13 @@ pub enum Request {
     AgentHomes,
     /// Whether this daemon's program was replaced since it started.
     DaemonBuild,
+    /// The longest event each side of the daemon has taken a turn for
+    /// since it started, or since this was last asked with `reset`
+    /// (ADR 0169). Answered without a turn of either side.
+    LongestEvents {
+        #[serde(default)]
+        reset: bool,
+    },
     /// Runs `exe daemon restart` once no agent works in this daemon, as
     /// stopping it now would end their turns.
     RestartWhenIdle {
@@ -424,6 +432,11 @@ pub enum Request {
     /// The thread's files its checkouts here leave as they are on disk until
     /// their content arrives, and why (ADR 0146).
     Waiting {
+        thread: String,
+    },
+    /// How far behind this machine is in recording the thread's files
+    /// (ADR 0169). Answered without waiting for them.
+    FilesBehind {
         thread: String,
     },
     /// The thread's Handoff section: what's only on which machine, and this
@@ -1611,6 +1624,17 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
         cause = source.source();
     }
     message
+}
+
+/// The longest event one side of the daemon took a turn for, as
+/// `Request::LongestEvents` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongestEvent {
+    /// `agent`, `files`, or `daemon` for one that runs both on one loop.
+    pub side: String,
+    /// What kind of event it was: a request's name, or `Tick`, `Changed`…
+    pub event: String,
+    pub ms: u64,
 }
 
 /// The program a daemon runs, as `Request::DaemonBuild` answers: replaced
@@ -3193,6 +3217,9 @@ pub enum BusEvent {
     Agent { thread: String, status: Option<Box<AgentStatus>> },
     /// The thread's queue of prompts changed.
     Queue { thread: String },
+    /// How far behind this machine is in recording the thread's files
+    /// changed (ADR 0169).
+    Files { thread: String },
     /// A piece of what the agent says, thinks or a tool prints, as it comes.
     /// A tool's pieces name the tool call; one that `restart`s replaces
     /// what came before it rather than following it.
@@ -3272,7 +3299,8 @@ impl BusEvent {
             Self::Thread { thread, .. }
             | Self::Agent { thread, .. }
             | Self::AgentText { thread, .. }
-            | Self::Queue { thread } => Some(format!("thread:{thread}")),
+            | Self::Queue { thread }
+            | Self::Files { thread } => Some(format!("thread:{thread}")),
             Self::Inbox => Some("inbox".to_owned()),
             Self::Mrs => Some("mrs".to_owned()),
             Self::Importing { .. } => Some("import".to_owned()),
@@ -3457,6 +3485,7 @@ mod tests {
             silt_proto::view::RecordLimitView::decl(&config),
             silt_proto::view::WaitingFile::decl(&config),
             silt_proto::view::Waiting::decl(&config),
+            silt_proto::view::FilesBehind::decl(&config),
             silt_proto::view::HeldFile::decl(&config),
             silt_proto::view::OnlyOn::decl(&config),
             silt_proto::view::HandoffFileState::decl(&config),

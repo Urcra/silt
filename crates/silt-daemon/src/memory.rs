@@ -213,6 +213,12 @@ impl Core {
     /// since its last, or it's in an older format, and its digest if what
     /// it says changed.
     pub(crate) async fn unload(&mut self, family: FamilyId, position: i64) {
+        // Snapshots and digests are the agent's side's to keep (ADR 0169).
+        if self.side == Some(crate::log_hub::Side::Files) {
+            debug!(%family, "letting go of a family unused for a while");
+            self.let_go(family);
+            return;
+        }
         if let Some((covered, outdated)) = self.families.snapshotted(&family)
             && let Some(held) = self.families.loaded_mut(&family)
             && (outdated || held.log_len() >= covered + SNAPSHOT_ON_UNLOAD)
@@ -238,6 +244,7 @@ impl Core {
     /// Lets go of the family, freeing it on a thread of its own: a long
     /// family takes a while to free.
     pub(crate) fn let_go(&mut self, family: FamilyId) {
+        self.kept_stats.forget(family);
         if let Some(held) = self.families.unload(family) {
             std::thread::spawn(move || {
                 drop(held);

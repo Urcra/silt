@@ -20,19 +20,20 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::core::Event;
 use crate::protocol::{BusEvent, BusSubscription, CommentOn, Request, Response, SearchFilters};
 use crate::voice::{self, Voice};
 
 #[derive(Clone)]
 pub(crate) struct Web {
-    events: mpsc::UnboundedSender<Event>,
-    /// Where requests that only read what a page shows go, ahead of the rest.
-    views: mpsc::UnboundedSender<Event>,
+    /// The ways into the daemon's sides (ADR 0169).
+    doors: crate::route::Doors,
     /// Set on the network listener's copy: requests come from paired
     /// phones, each checked against what it may do (ADR 0112).
     lan: Option<Arc<crate::lan::Shared>>,
     bus: broadcast::Sender<BusEvent>,
+    /// The person's themes, read here rather than in a turn of the core:
+    /// the page itself is served with one (ADR 0169).
+    themes: Arc<crate::front::Themes>,
     token: String,
     port: u16,
     codes: OneTimeCodes,
@@ -107,9 +108,9 @@ fn project_query(project: Option<&std::path::Path>) -> String {
 
 /// Starts the web server on 127.0.0.1 (`SILT_WEB_PORT`, or any free port).
 pub(crate) async fn start(
-    events: mpsc::UnboundedSender<Event>,
-    views: mpsc::UnboundedSender<Event>,
+    doors: crate::route::Doors,
     bus: broadcast::Sender<BusEvent>,
+    themes: Arc<crate::front::Themes>,
 ) -> std::io::Result<WebInfo> {
     let port = std::env::var("SILT_WEB_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(0);
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
@@ -117,10 +118,10 @@ pub(crate) async fn start(
     let token = uuid::Uuid::new_v4().simple().to_string();
     let codes = OneTimeCodes::default();
     let web = Web {
-        events,
-        views,
+        doors,
         lan: None,
         bus,
+        themes,
         token: token.clone(),
         port,
         codes: codes.clone(),
@@ -188,6 +189,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/unwritten", get(unwritten))
         .route("/api/threads/{id}/commits", get(commits))
         .route("/api/threads/{id}/waiting", get(waiting))
+        .route("/api/threads/{id}/behind", get(files_behind))
         .route("/api/threads/{id}/handoff", get(handoff).post(hand_off))
         .route("/api/threads/{id}/handoff/stop", post(stop_handoff))
         .route("/api/graph", get(graph))
@@ -476,10 +478,10 @@ async fn asset(State(web): State<Web>, request: HttpRequest) -> HttpResponse {
         .into_response()
 }
 
-/// The page with the picked theme in it (ADR 0098); as built if the daemon
-/// doesn't answer.
+/// The page with the picked theme in it (ADR 0098); as built if the themes
+/// can't be read.
 async fn themed(web: &Web, html: &str) -> String {
-    let Ok(theme) = answer(web, Request::ThemeCss { light: None, dark: None, text: None }).await else { return html.to_owned() };
+    let Ok(theme) = theme_of(web, None, None, None).await else { return html.to_owned() };
     let css = theme["css"].as_str().unwrap_or_default();
     let mode = serde_json::from_value(theme["mode"].clone()).unwrap_or_default();
     let motion = match theme["motion"].as_str() {
@@ -524,14 +526,30 @@ impl IntoResponse for Failed {
     }
 }
 
+/// The theme's CSS, mode and motion as `Request::ThemeCss` answers them,
+/// read from the themes' files on a thread of its own.
+async fn theme_of(
+    web: &Web,
+    light: Option<String>,
+    dark: Option<String>,
+    text: Option<silt_theme::TextSettings>,
+) -> Result<serde_json::Value, Failed> {
+    if let Some(lan) = &web.lan {
+        allowed_for_phone(lan, &Request::ThemeCss { light: None, dark: None, text: None })?;
+    }
+    let themes = Arc::clone(&web.themes);
+    tokio::task::spawn_blocking(move || themes.css(light, dark, text))
+        .await
+        .map_err(|_| Failed { status: StatusCode::SERVICE_UNAVAILABLE, message: "could not read the themes".to_owned() })
+}
+
 async fn answer(web: &Web, request: Request) -> Result<serde_json::Value, Failed> {
     if let Some(lan) = &web.lan {
         allowed_for_phone(lan, &request)?;
     }
     let unavailable = |message: &str| Failed { status: StatusCode::SERVICE_UNAVAILABLE, message: message.to_owned() };
     let (reply, answer) = oneshot::channel();
-    let to = if request.is_view() { &web.views } else { &web.events };
-    if to.send(Event::Request(request, reply)).is_err() {
+    if !web.doors.send(request, reply) {
         return Err(unavailable("the daemon is stopping"));
     }
     match answer.await {
@@ -843,6 +861,10 @@ async fn unwritten(State(web): State<Web>, Path(thread): Path<String>) -> HttpRe
 
 async fn waiting(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
     ask(&web, Request::Waiting { thread }).await
+}
+
+async fn files_behind(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::FilesBehind { thread }).await
 }
 
 async fn handoff(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
@@ -1232,7 +1254,10 @@ async fn theme_detail(State(web): State<Web>, Query(query): Query<ThemeQuery>) -
 
 async fn theme_css(State(web): State<Web>, Query(query): Query<ThemeQuery>) -> HttpResponse {
     let text = query.text.as_deref().and_then(|text| serde_json::from_str(text).ok());
-    ask(&web, Request::ThemeCss { light: query.light, dark: query.dark, text }).await
+    match theme_of(&web, query.light, query.dark, text).await {
+        Ok(theme) => Json(theme).into_response(),
+        Err(failed) => failed.into_response(),
+    }
 }
 
 async fn theme_font(State(web): State<Web>, Path((id, file)): Path<(String, String)>) -> HttpResponse {
@@ -2934,9 +2959,14 @@ mod tests {
         let codes = OneTimeCodes::default();
         let bus = broadcast::channel(1).0;
         let web = Web {
-            views: events.clone(),
-            events,
+            doors: crate::route::Doors::one(crate::route::Door::new(events.clone(), events)),
             lan: None,
+            themes: Arc::new(crate::front::Themes::new(
+                std::path::Path::new("."),
+                bus.clone(),
+                crate::watch::Watchers::new(),
+                false,
+            )),
             bus,
             token: "secret".into(),
             port: 1,
@@ -2954,6 +2984,38 @@ mod tests {
         let trade = || exchange(State(web.clone()), Json(Exchange { code: code.clone() }));
         assert_eq!(trade().await.status(), StatusCode::OK);
         assert_eq!(trade().await.status(), StatusCode::UNAUTHORIZED, "a code works once");
+    }
+
+    #[tokio::test]
+    async fn the_page_is_served_with_its_theme_while_the_core_takes_nothing() {
+        // A build without the web UI has no page to serve.
+        if silt_web::Assets::get("index.html").is_none() {
+            return;
+        }
+        let data = tempfile::tempdir().expect("temp dir");
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let bus = broadcast::channel(1).0;
+        let themes = crate::front::Themes::new(data.path(), bus.clone(), crate::watch::Watchers::new(), false);
+        let web = Web {
+            doors: crate::route::Doors::one(crate::route::Door::new(events.clone(), events)),
+            lan: None,
+            themes: Arc::new(themes),
+            bus,
+            token: "secret".into(),
+            port: 1,
+            codes: OneTimeCodes::default(),
+            voice: Arc::new(Voice::new()),
+            vendor: Arc::new(silt_vendor::Vendor::new(std::path::Path::new("vendor"))),
+            frames: Arc::default(),
+            room_peers: Arc::default(),
+            room_mux: Arc::default(),
+        };
+        let request = HttpRequest::builder().uri("/").body(Body::empty()).expect("a request");
+        let page = tokio::time::timeout(Duration::from_secs(5), asset(State(web), request)).await.expect("waits for no core");
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX).await.expect("a body");
+        assert!(String::from_utf8_lossy(&body).contains("<style id=\"silt-theme\">"), "the theme is in the page");
+        assert!(inbox.try_recv().is_err(), "and the core was asked nothing");
     }
 
     #[test]
