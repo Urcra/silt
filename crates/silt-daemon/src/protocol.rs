@@ -37,6 +37,7 @@ impl Request {
                 | Request::MrList { .. }
                 | Request::Projects
                 | Request::Workspaces
+                | Request::Credentials
                 | Request::Graph { .. }
                 | Request::ThreadDesignSystem { .. }
                 | Request::ArtifactListing
@@ -1307,6 +1308,10 @@ pub enum Request {
     },
     /// Every workspace, the projects each holds and its rules (ADR 0065).
     Workspaces,
+    /// The credentials on this machine, without their secrets: the gateway's
+    /// (ADR 0093), those handed to the agent (ADR 0170), and those
+    /// workspaces' rules expect handed that aren't.
+    Credentials,
     /// Whether a terminal may run `agent` (its adapter's id) with `args`,
     /// and the locks, variables and token it runs with: asked before the
     /// session starts, so a refusal leaves nothing behind.
@@ -2962,6 +2967,33 @@ pub struct WorkspacesView {
     pub backends: Vec<BackendView>,
 }
 
+/// The credentials on this machine, without their secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CredentialsView {
+    /// Added by Silt's gateway on the way out; the agent sees a placeholder.
+    pub gateway: Vec<GatewayCredentialView>,
+    /// Handed to the agent, which holds them.
+    pub handed: Vec<crate::handed::HandedView>,
+    /// Expected handed by workspaces' rules, and missing here.
+    pub expected: Vec<crate::handed::ExpectedView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct GatewayCredentialView {
+    pub name: String,
+    /// The workspace's id.
+    pub workspace: String,
+    pub host: String,
+    pub path: String,
+    pub header: String,
+    /// `the keyring`, or the command that prints it.
+    pub from: String,
+    /// The variable the sandbox gets a placeholder in.
+    pub placeholder: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct BackendView {
@@ -3581,6 +3613,10 @@ mod tests {
             Eviction::decl(&config),
             WorkspacesView::decl(&config),
             WorkspaceView::decl(&config),
+            CredentialsView::decl(&config),
+            GatewayCredentialView::decl(&config),
+            crate::handed::HandedView::decl(&config),
+            crate::handed::ExpectedView::decl(&config),
             BackendView::decl(&config),
             WorkspaceProject::decl(&config),
             silt_workspace::Workspace::decl(&config),

@@ -77,6 +77,7 @@ export const HANDS_OVER: Record<Extra, string> = {
   gpu: "the GPU's devices",
   docker: 'root on this machine: the agent could do anything you can',
   ssh_agent: 'signing as you, with every key loaded, to any host',
+  handed: "the credentials' files: the agent holds them, and can use them wherever its network reaches",
 }
 
 /** The reach a policy gives, as `Reach::of` works it out, for a run not started yet. */
@@ -95,6 +96,8 @@ export function reachOf(policy: Policy): Reach {
     gpu: Boolean(policy.gpu) && allowed('gpu'),
     docker: Boolean(policy.docker) && allowed('docker'),
     ssh_agent: Boolean(policy.ssh_agent) && allowed('ssh_agent'),
+    handed: allowed('handed'),
+    expect_handed: allowed('handed') ? (policy.expect_handed ?? {}) : {},
     nested: !policy.no_nested,
   }
 }

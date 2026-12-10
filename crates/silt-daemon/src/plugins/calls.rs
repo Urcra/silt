@@ -158,6 +158,9 @@ pub struct AccessView {
     pub devices: Vec<RelayView>,
     /// The folders granted to its agents (ADR 0102).
     pub folders: Vec<FolderView>,
+    /// The credentials its workspace hands its sandboxed agents, which
+    /// hold them (ADR 0170).
+    pub handed: Vec<crate::handed::HandedView>,
 }
 
 /// A folder granted to a thread's agents, shown from its next restart.
@@ -600,7 +603,14 @@ impl Core {
         let devices = self.devices_view(thread);
         #[cfg(not(unix))]
         let devices = Vec::new();
-        Ok(AccessView { calls, grants, refused, devices, folders })
+        let workspace = self.threads.get(&thread).map(|record| self.family_workspace(record.family));
+        let handed = workspace
+            .map(|workspace| {
+                let reach = silt_workspace::Reach::of(&self.effective_policy(&workspace));
+                crate::handed::shown(&crate::handed::load(&self.data_dir), workspace.id.as_str(), &reach).0
+            })
+            .unwrap_or_default();
+        Ok(AccessView { calls, grants, refused, devices, folders, handed })
     }
 }
 

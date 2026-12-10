@@ -487,7 +487,12 @@ devices: Array<RelayView>,
 /**
  * The folders granted to its agents (ADR 0102).
  */
-folders: Array<FolderView>, };
+folders: Array<FolderView>, 
+/**
+ * The credentials its workspace hands its sandboxed agents, which
+ * hold them (ADR 0170).
+ */
+handed: Array<HandedView>, };
 
 export type ThreadCall = { thread: string, call: CallView, };
 
@@ -2392,6 +2397,63 @@ waiting_for_policy: boolean,
  */
 effective: Policy, projects: Array<WorkspaceProject>, };
 
+export type CredentialsView = { 
+/**
+ * Added by Silt's gateway on the way out; the agent sees a placeholder.
+ */
+gateway: Array<GatewayCredentialView>, 
+/**
+ * Handed to the agent, which holds them.
+ */
+handed: Array<HandedView>, 
+/**
+ * Expected handed by workspaces' rules, and missing here.
+ */
+expected: Array<ExpectedView>, };
+
+export type GatewayCredentialView = { name: string, 
+/**
+ * The workspace's id.
+ */
+workspace: string, host: string, path: string, header: string, 
+/**
+ * `the keyring`, or the command that prints it.
+ */
+from: string, 
+/**
+ * The variable the sandbox gets a placeholder in.
+ */
+placeholder: string | null, };
+
+export type HandedView = { name: string, 
+/**
+ * The workspace's id.
+ */
+workspace: string, 
+/**
+ * Where each of its files is in the sandbox.
+ */
+at: Array<string>, 
+/**
+ * Where each file's content comes from: `the keyring`, or the command
+ * that prints it.
+ */
+from: Array<string>, 
+/**
+ * What the workspace's rules say it is, when they expect it.
+ */
+expected: string | null, 
+/**
+ * Why runs don't get it, when they don't.
+ */
+refused: string | null, };
+
+export type ExpectedView = { workspace: string, name: string, 
+/**
+ * What the rules say it is and where to get it.
+ */
+about: string, };
+
 export type BackendView = { backend: Backend, 
 /**
  * Why it can't make one here, if it can't.
@@ -2605,6 +2667,12 @@ paths?: { [key in string]: boolean }, gpu?: boolean, docker?: boolean, ssh_agent
  */
 refuse?: Array<Extra>, 
 /**
+ * Credentials each person is expected to hand the agent themselves, by
+ * name, each with what it is and where to get it (ADR 0170). The
+ * secret is never in a policy.
+ */
+expect_handed?: { [key in string]: string }, 
+/**
  * The agent's own sandbox may not run inside Silt's.
  */
 no_nested?: boolean, 
@@ -2637,7 +2705,7 @@ export type Backend = "bubblewrap" | "seatbelt";
 
 export type Devices = "none" | "relayed" | "named" | "all_usb";
 
-export type Extra = "ranges" | "ports" | "paths" | "gpu" | "docker" | "ssh_agent";
+export type Extra = "ranges" | "ports" | "paths" | "gpu" | "docker" | "ssh_agent" | "handed";
 
 export type Reach = { 
 /**
@@ -2668,7 +2736,17 @@ paths: { [key in string]: boolean }, gpu: boolean, docker: boolean, ssh_agent: b
 /**
  * The agent's own sandbox may run inside Silt's.
  */
-nested: boolean, };
+nested: boolean, 
+/**
+ * The credentials the person hands the agent go in (ADR 0170); a rule
+ * refusing them leaves them out.
+ */
+handed: boolean, 
+/**
+ * The handed credentials the rules expect, by name, each with what it
+ * is and where to get it.
+ */
+expect_handed?: { [key in string]: string }, };
 
 export type SandboxChoice = { on: boolean, network: Network, devices: Devices, gpu: boolean, docker: boolean, ssh_agent: boolean, };
 

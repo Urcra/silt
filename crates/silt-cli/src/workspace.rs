@@ -150,9 +150,12 @@ pub enum WorkspaceCommand {
         /// Its sandboxes get your SSH agent, which signs as you anywhere: on or off
         #[arg(long, value_parser = crate::admin::parse_on_off)]
         ssh_agent: Option<bool>,
-        /// What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent; or `none`
+        /// What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed; or `none`
         #[arg(long)]
         refuse: Option<String>,
+        /// A credential each person is expected to hand its agents, as `<name>=<what it is and where to get it>`; give it again for each, or `none`
+        #[arg(long)]
+        expect_handed: Vec<String>,
         /// Agents' own sandboxes may run inside Silt's: on or off
         #[arg(long, value_parser = crate::admin::parse_on_off)]
         nested: Option<bool>,
@@ -343,10 +346,14 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             docker,
             ssh_agent,
             refuse,
+            expect_handed,
             nested,
         } => {
             let workspace = find_mut(all, &workspace)?;
             let policy = &mut workspace.policy;
+            if !expect_handed.is_empty() {
+                policy.expect_handed = parse_expected(&expect_handed)?;
+            }
             let reach = parse_reach(network.as_deref(), devices.as_deref(), refuse.as_deref())?;
             if network.is_some() {
                 policy.network = reach.network;
@@ -544,11 +551,28 @@ pub(crate) fn parse_reach(
     };
     let refuse = entries(refuse.unwrap_or_default())
         .map(|name| {
-            silt_workspace::Extra::parse(&name)
-                .ok_or_else(|| fail(format!("nothing called {name} to refuse: ranges, ports, paths, gpu, docker or ssh_agent")))
+            silt_workspace::Extra::parse(&name).ok_or_else(|| {
+                fail(format!("nothing called {name} to refuse: ranges, ports, paths, gpu, docker, ssh_agent or handed"))
+            })
         })
         .collect::<Result<_, _>>()?;
     Ok(ParsedReach { network, devices, refuse })
+}
+
+/// Each `<name>=<about>` a policy expects handed to the agent; `none` for none.
+pub(crate) fn parse_expected(given: &[String]) -> Result<std::collections::BTreeMap<String, String>, Exn<CliError>> {
+    if given.iter().any(|one| one.trim() == "none") {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    given
+        .iter()
+        .map(|one| match one.split_once('=') {
+            Some((name, about)) if !name.trim().is_empty() && !about.trim().is_empty() => {
+                Ok((name.trim().to_owned(), about.trim().to_owned()))
+            }
+            _ => Err(fail(format!("give --expect-handed as <name>=<what it is and where to get it>, not {one:?}"))),
+        })
+        .collect()
 }
 
 fn server_text(workspace: &Workspace) -> String {
@@ -602,6 +626,9 @@ fn policy_text(policy: &silt_workspace::Policy) -> String {
     if !policy.refuse.is_empty() {
         let refused: Vec<&str> = policy.refuse.iter().map(|extra| extra.label()).collect();
         parts.push(format!("never: {}", refused.join(", ")));
+    }
+    for (name, about) in &policy.expect_handed {
+        parts.push(format!("expects {name} handed to the agent ({about})"));
     }
     if let Some(connectors) = &policy.connectors {
         parts.push(if connectors.is_empty() {

@@ -286,6 +286,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/models/{id}", delete(model_remove))
         .route("/api/threads/{id}/erase", post(thread_erase))
         .route("/api/workspaces", get(workspaces).put(set_workspaces))
+        .route("/api/credentials", get(credentials))
         .route("/api/design-systems", get(design_systems))
         .route("/api/design-systems/catalog", get(design_catalog))
         .route("/api/design-systems/system", get(design_system))
@@ -2000,6 +2001,10 @@ async fn set_chat_settings(State(web): State<Web>, Json(settings): Json<crate::p
 
 async fn workspaces(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::Workspaces).await
+}
+
+async fn credentials(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::Credentials).await
 }
 
 #[derive(Deserialize)]

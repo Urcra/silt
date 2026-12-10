@@ -138,4 +138,27 @@ fn credentials() {
             }
         }
     }
+    for handed in silt_daemon::handed::load(&data) {
+        let unhad = handed
+            .files
+            .iter()
+            .enumerate()
+            .find(|(index, file)| silt_daemon::handed::content(&handed.name, *index, &file.source).is_none());
+        match unhad {
+            Some((_, file)) => line(
+                false,
+                &format!("credential {}: {} can't be had (the keyring, or its command, gave nothing)", handed.name, file.at),
+            ),
+            None if cfg!(target_os = "macos") => line(
+                false,
+                &format!(
+                    "credential {}: macOS's sandbox can't hand files to the agent yet, so its runs don't get it",
+                    handed.name
+                ),
+            ),
+            None => {
+                line(true, &format!("credential {} handed to the agent in {}: the agent holds it", handed.name, handed.workspace))
+            }
+        }
+    }
 }

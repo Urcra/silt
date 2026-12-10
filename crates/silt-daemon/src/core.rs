@@ -1843,6 +1843,7 @@ impl Core {
                 (None, None) => Err(CoreError::Invalid("say which project or workspace".into())),
             }),
             Request::Workspaces => to_response(Ok::<_, CoreError>(self.workspaces_view())),
+            Request::Credentials => to_response(Ok::<_, CoreError>(self.credentials_view())),
             Request::RunRules { thread, cwd, agent, args } => {
                 to_response(self.run_rules_here(thread.as_deref(), cwd.as_deref(), &agent, &args).await)
             }

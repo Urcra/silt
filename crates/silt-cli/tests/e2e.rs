@@ -3353,6 +3353,67 @@ fn a_terminals_sandboxed_agent_is_restarted_with_the_folder_it_was_granted() {
     assert!(started.elapsed() < std::time::Duration::from_secs(25), "restarted at the turn's end, not after waiting");
 }
 
+/// A credential handed to the agent (ADR 0170) is in its sandbox at its
+/// path for the run, and gone after; the person's own keys beside it in
+/// `~/.ssh` aren't, nor is a handed credential the workspace refuses.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_handed_key_is_in_the_sandbox_and_the_persons_own_are_not() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::Bubblewrap).is_some() {
+        eprintln!("skipped: this machine can't make Silt's sandbox");
+        return;
+    }
+    let env = Env::with_claude("read");
+    let home = tempfile::tempdir().expect("temp dir");
+    let home = silt_os::canonicalize(home.path()).expect("canonical");
+    fs::create_dir_all(home.join(".ssh")).expect("mkdir");
+    fs::write(home.join(".ssh/id_rsa"), "my own key\n").expect("write");
+    let key = home.join(".ssh/id_ed25519");
+    let config = home.join(".ssh/config");
+    let at_home = [("HOME", home.to_str().expect("utf-8"))];
+    let silt = |args: &[&str]| {
+        let output = env.run_with(args, &at_home);
+        assert!(output.status.success(), "silt {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
+        output
+    };
+    let handed = silt(&[
+        "credential",
+        "hand",
+        "lab-ssh",
+        "--workspace",
+        "default",
+        "--command",
+        "~/.ssh/id_ed25519=printf lab-key",
+        "--command",
+        "~/.ssh/config=printf Port\\x201022",
+    ]);
+    assert!(String::from_utf8_lossy(&handed.stderr).contains("the workspace's sandboxed agents hold it"));
+    silt(&["workspace", "policy", "Default", "--silt-sandbox", "on", "--network", "none"]);
+    let listed = String::from_utf8_lossy(&silt(&["credential", "list"]).stdout).into_owned();
+    assert!(listed.contains("lab-ssh  default · the agent holds this · ~/.ssh/id_ed25519 from `printf lab-key`"), "{listed}");
+    fs::write(env.silt_home.join("agent-env"), "FAKE_SCRIPT\nFAKE_READ\n").expect("writes agent-env");
+    let reads = format!("{},{},{}", key.display(), config.display(), home.join(".ssh/id_rsa").display());
+    let run = |expect: &str| {
+        let ran = env.run_with(&["claude"], &[at_home[0], ("FAKE_READ", &reads)]);
+        let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(ran.status.success(), "{said}");
+        assert_eq!(fs::read_to_string(env.repo.join("read-seen")).expect("read"), expect, "{said}");
+        said
+    };
+    run("lab-key\nPort 1022\nunreadable");
+    assert!(!key.exists(), "never written in the person's home");
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let copies = runtime.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()).filter(|entry| {
+        entry.file_name().to_string_lossy().starts_with("silt-handed-")
+            && fs::read_dir(entry.path()).is_ok_and(|mut runs| runs.next().is_some())
+    });
+    assert_eq!(copies.count(), 0, "the run's copies are gone once it ends");
+
+    silt(&["workspace", "policy", "Default", "--refuse", "handed"]);
+    let said = run("unreadable\nunreadable\nunreadable");
+    assert!(said.contains("lab-ssh isn't handed to the agent: the workspace's rules refuse"), "{said}");
+}
+
 /// Starts the fake agent speaking `protocol` (`v1` or `v2`) with
 /// `FAKE_ACP_STEERING` set to `steering`, or unset when it's empty; with
 /// `queueing`, it queues a prompt sent while it works, as Claude Code does
