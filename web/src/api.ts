@@ -66,6 +66,7 @@ import type {
   MrSummary,
   NewLink,
   OrgChange,
+  OrgSync,
   OrgInfo,
   PendingAnchor,
   PhonePairing,
@@ -114,6 +115,7 @@ import type {
   LargeScans,
   LargeScanIgnored,
   IgnorePlace,
+  SyncLowering,
 } from './api.generated'
 
 /** Who views a thread's pages: their id in page data, their level, and the names of the people the thread knows. */
@@ -615,6 +617,7 @@ export const api = {
   // chosen workspace's server answers (ADR 0032).
   org: (server: string | null = askedServer()) => request<OrgInfo>('GET', `/api/org${onServer(server)}`),
   orgChange: (change: OrgChange) => request<string>('POST', `/api/org/change${onServer(askedServer())}`, change),
+  syncLowering: (sync: OrgSync) => request<SyncLowering>('POST', `/api/org/sync/preview${onServer(askedServer())}`, sync),
   devices: () => request<DeviceView[]>('GET', `/api/devices${onServer(askedServer())}`),
   pairPhone: () => request<PhonePairing>('POST', `/api/pair${onServer(askedServer())}`),
   links: (id: string) => request<ThreadLink[]>('GET', `${thread(id)}/links`),

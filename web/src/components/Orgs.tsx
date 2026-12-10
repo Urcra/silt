@@ -1,9 +1,9 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { api, type OrgChange, type OrgInfo, type Policy } from '../api'
+import { api, type OrgChange, type OrgInfo, type OrgSync, type Policy, type SyncLowering } from '../api'
 import { rulesLine } from '../rules'
 import { keys, message } from '../query'
-import { Button, Input, Select, Skeleton, Tag, toast } from '../ui'
+import { Button, Dialog, Input, Select, Skeleton, Tag, toast } from '../ui'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { Page } from './Page'
 import { AgentToggles, PresetSteps, SandboxedCap } from './PolicyControls'
@@ -205,6 +205,8 @@ function Org({ org }: { org: OrgInfo }) {
 
       <OrgPolicyForm org={org} />
 
+      <OrgSyncForm org={org} />
+
       <div>
         <h4 className="mb-1 font-mono text-label tracking-wider text-fg-3 uppercase">Members</h4>
         <ul aria-label={`members of ${org.name}`} className="divide-y divide-line-subtle">
@@ -250,6 +252,174 @@ function Org({ org }: { org: OrgInfo }) {
           ))}
         </ul>
       </div>
+    </section>
+  )
+}
+
+const LEVELS = [
+  {
+    threads: false,
+    name: 'Policy only',
+    says: 'Machines only download the policy. No threads are stored on the server.',
+  },
+  {
+    threads: true,
+    name: 'Threads',
+    says: 'Threads sync to the server. Needed for handoff between machines, merge requests and search.',
+  },
+] as const
+
+/** What reaches the server beyond the policy (ADR 0172); lowering it says what goes to the trash first. */
+function OrgSyncForm({ org }: { org: OrgInfo }) {
+  const change = useOrgChange()
+  const [lowering, setLowering] = useState<{ sync: OrgSync; going: SyncLowering; day: string }>()
+  const [agreed, setAgreed] = useState(false)
+  const owns = org.may_change
+  const sync = org.sync
+  const apply = (next: OrgSync) => void change({ change: 'sync', sync: next }, 'Sync saved')
+  const set = (next: Partial<OrgSync>) => {
+    const wanted = { ...sync, ...next }
+    api.syncLowering(wanted).then(
+      (going) => {
+        if (going.threads > 0 || going.agent_status) {
+          setAgreed(false)
+          const day = new Date(Date.now() + going.trash_days * 86_400_000).toLocaleDateString(undefined, {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+          })
+          setLowering({ sync: wanted, going, day })
+        } else apply(wanted)
+      },
+      (failure: unknown) => toast(message(failure), 'danger'),
+    )
+  }
+  const purgeDay = lowering?.day ?? ''
+  const projects = lowering?.going.projects.length ?? 0
+  return (
+    <section aria-label="Sync" className="flex flex-col gap-2 rounded-md border border-line p-3">
+      <h4 className="font-mono text-label tracking-wider text-fg-3 uppercase">Sync</h4>
+      <p className="text-xs text-fg-2">
+        What members' machines send to this server. By default they only download the policy. Members can keep any project on
+        their own machine.
+      </p>
+      <div role="radiogroup" aria-label="what reaches the server" className="grid gap-2 sm:grid-cols-2">
+        {LEVELS.map((level) => (
+          <label
+            key={level.name}
+            className={`flex cursor-pointer flex-col gap-0.5 rounded-md border p-2.5 ${
+              sync.threads === level.threads ? 'border-accent bg-accent-tint' : 'border-line bg-elevated'
+            }`}
+          >
+            <span className="flex items-center gap-2 text-sm">
+              <input
+                type="radio"
+                name={`${org.name}-sync`}
+                checked={sync.threads === level.threads}
+                disabled={!owns}
+                onChange={() => set({ threads: level.threads })}
+              />
+              {level.name}
+              {!level.threads && <span className="font-mono text-2xs text-fg-3">default</span>}
+            </span>
+            <span className="text-2xs text-fg-2">{level.says}</span>
+          </label>
+        ))}
+      </div>
+      <label className="flex items-start gap-2 text-xs">
+        <input
+          type="checkbox"
+          aria-label="projects outside the claims"
+          checked={sync.threads && sync.unclaimed}
+          disabled={!owns || !sync.threads}
+          onChange={(event) => set({ unclaimed: event.target.checked })}
+        />
+        <span className="flex flex-col">
+          <span>Projects outside the claims</span>
+          <span className="text-2xs text-fg-2">
+            {sync.threads ? 'Threads of projects the org doesn’t claim. Chats sync with threads.' : 'Needs threads'}
+          </span>
+        </span>
+      </label>
+      <label className="flex items-start gap-2 text-xs">
+        <input
+          type="checkbox"
+          aria-label="agent status"
+          checked={sync.agent_status}
+          disabled={!owns}
+          onChange={(event) => set({ agent_status: event.target.checked })}
+        />
+        <span className="flex flex-col">
+          <span>Agent status</span>
+          <span className="text-2xs text-fg-2">
+            Needed for phones and remote control. Includes the text of permission requests and agent questions.
+          </span>
+        </span>
+      </label>
+      <label className="flex items-start gap-2 text-xs">
+        <input
+          type="checkbox"
+          aria-label="last seen times"
+          checked={sync.last_seen}
+          disabled={!owns}
+          onChange={(event) => set({ last_seen: event.target.checked })}
+        />
+        <span className="flex flex-col">
+          <span>Last seen times</span>
+          <span className="text-2xs text-fg-2">When each member’s machine last connected, shown to admins</span>
+        </span>
+      </label>
+      <Dialog
+        open={Boolean(lowering)}
+        onClose={() => setLowering(undefined)}
+        title={lowering && !lowering.sync.threads && org.sync.threads ? 'Turn off thread sync?' : 'Lower what syncs?'}
+      >
+        {lowering && (
+          <div className="flex flex-col gap-3 text-sm">
+            {lowering.going.threads > 0 && (
+              <p>
+                The server will stop accepting these threads. Those already stored move to the trash and are deleted on{' '}
+                <strong>{purgeDay}</strong>.
+              </p>
+            )}
+            <ul className="flex flex-col gap-1 rounded-md bg-surface-2 p-2.5 text-xs">
+              {lowering.going.threads > 0 && (
+                <li>
+                  {lowering.going.threads} {lowering.going.threads === 1 ? 'thread' : 'threads'} in {projects}{' '}
+                  {projects === 1 ? 'project' : 'projects'}:{' '}
+                  {lowering.going.projects.map(([repo, count]) => `${repo} (${count})`).join(', ')}
+                </li>
+              )}
+              {lowering.going.agent_status && <li>Agent status stops: phones and remote control no longer see agents</li>}
+              {!lowering.sync.threads && org.sync.threads && <li>Handoff, merge requests and search stop working</li>}
+            </ul>
+            {lowering.going.threads > 0 && (
+              <>
+                <p className="text-xs text-fg-2">Turn it back on before {purgeDay} to restore them.</p>
+                <label className="flex items-center gap-2 text-xs">
+                  <input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} />I understand
+                  these threads will be deleted on {purgeDay}
+                </label>
+              </>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setLowering(undefined)}>
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                disabled={lowering.going.threads > 0 && !agreed}
+                onClick={() => {
+                  apply(lowering.sync)
+                  setLowering(undefined)
+                }}
+              >
+                {lowering.going.threads > 0 ? 'Turn off and delete' : 'Turn off'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Dialog>
     </section>
   )
 }
