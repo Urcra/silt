@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use silt_types::{DeviceId, FamilyId, ThreadId};
+use silt_workspace::{Why, Workspace};
 
 use crate::core::{Core, CoreError};
 use crate::remote::Remote;
@@ -42,14 +43,29 @@ impl Core {
     /// signed out of.
     pub(crate) fn remote_of(&self, family: FamilyId) -> Option<&Remote> {
         // Whatever home it had before, a Local only workspace's family stays here (ADR 0092).
-        if self.workspaces.is_some() && self.family_workspace(family).policy.local_only {
+        let workspace = self.workspaces.is_some().then(|| self.family_workspace(family));
+        if workspace.as_ref().is_some_and(|workspace| workspace.policy.local_only) {
             return None;
         }
-        match self.homes.get(&family) {
+        let remote = match self.homes.get(&family) {
             Some(Home::Server(url)) => self.remotes.iter().find(|remote| remote.config.url == *url),
             Some(Home::Local) => None,
             None => self.remotes.first(),
+        }?;
+        // A project an org claims syncs with its server only, whatever home
+        // its family had before the claim (ADR 0172).
+        match workspace.as_ref().and_then(Workspace::org_server) {
+            Some(server) if server != remote.config.url && self.family_claimed(family) => None,
+            _ => Some(remote),
         }
+    }
+
+    fn family_claimed(&self, family: FamilyId) -> bool {
+        let all = self.workspaces();
+        self.threads
+            .values()
+            .find(|record| record.family == family)
+            .is_some_and(|record| all.claimants(&record.repo).next().is_some())
     }
 
     /// [`Self::remote_of`] the thread's family.
@@ -118,10 +134,17 @@ impl Core {
     /// unless its workspace locks it, else its workspace's server (ADR 0065).
     /// `None` before any workspace or sign-in, so the family syncs with the
     /// first server signed in to later.
+    /// A project an org claims goes to its server or stays here (ADR 0172).
     pub(crate) fn new_home(&self, repo: &str) -> Option<Home> {
-        let (workspace, _) = self.project_workspace(repo, None);
+        let (workspace, why) = self.project_workspace(repo, None);
         let locked = self.effective_policy(&workspace).keeps_home();
-        self.project_homes.get(repo).filter(|_| !locked).cloned().or_else(|| self.workspace_home(&workspace))
+        let claimed = matches!(why, Why::Claim(_));
+        self.project_homes
+            .get(repo)
+            .filter(|_| !locked)
+            .filter(|home| !claimed || self.workspace_home(&workspace).as_ref() == Some(*home) || **home == Home::Local)
+            .cloned()
+            .or_else(|| self.workspace_home(&workspace))
     }
 
     /// [`Self::new_home`] for a family started in `clone`: this machine
@@ -167,12 +190,19 @@ impl Core {
     /// to a new server home, and from then on sync there; threads already
     /// on a server stay where they are, as others may hold them there.
     pub(crate) async fn set_project_home(&mut self, repo: &str, home: &str) -> Result<String, CoreError> {
-        let (workspace, _) = self.project_workspace(repo, None);
+        let (workspace, why) = self.project_workspace(repo, None);
         self.rules(&workspace).check_home().map_err(|refusal| CoreError::Invalid(refusal.to_string()))?;
         let home = if home == "local" {
             Home::Local
         } else {
             let url = home.trim_end_matches('/');
+            if let (Why::Claim(claim), Some(server)) = (&why, workspace.org_server())
+                && server != url
+            {
+                return Err(CoreError::Invalid(format!(
+                    "{repo} is claimed by {server} ({claim}), so its threads sync there or stay on this machine"
+                )));
+            }
             if !self.remotes.iter().any(|remote| remote.config.url == url) {
                 return Err(CoreError::Invalid(format!("not signed in to {url}; run `silt auth login --server {url}` first")));
             }

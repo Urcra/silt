@@ -692,6 +692,18 @@ enum OrgCommand {
         #[arg(value_parser = admin::parse_visibility)]
         visibility: silt_proto::Visibility,
     },
+    /// Claim remote patterns, such as github.com/acme/*, for the org
+    /// (admins): members' clones of a matching project are in the org's
+    /// workspace, under its policy
+    Claim {
+        #[arg(required = true)]
+        patterns: Vec<String>,
+    },
+    /// Stop claiming remote patterns (admins)
+    Unclaim {
+        #[arg(required = true)]
+        patterns: Vec<String>,
+    },
     /// Set the org's policy for agents started on members' machines
     /// (admins); rules not given restrict nothing
     Policy {
@@ -1056,6 +1068,8 @@ fn run() -> Result<(), Exn<CliError>> {
         },
         Command::Org { command } => match command {
             OrgCommand::Show => admin::org(),
+            OrgCommand::Claim { patterns } => admin::org_claims(patterns, true),
+            OrgCommand::Unclaim { patterns } => admin::org_claims(patterns, false),
             OrgCommand::Name { name } => admin::org_change(OrgChange::Name { name }),
             OrgCommand::Default { visibility } => admin::org_change(OrgChange::DefaultVisibility { visibility }),
             OrgCommand::Policy {

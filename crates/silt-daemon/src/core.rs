@@ -115,6 +115,7 @@ pub enum Event {
         server: String,
         org: String,
         policy: Box<silt_workspace::Policy>,
+        claims: Vec<String>,
     },
     /// What the server took of this person's thread states and seen marks,
     /// and all it holds of them (ADR 0024).

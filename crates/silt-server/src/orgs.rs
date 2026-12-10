@@ -103,7 +103,9 @@ pub(crate) async fn info(server: &Server, caller: UserId) -> Result<OrgInfo, Api
         .into_iter()
         .filter(|repo| !silt_types::is_personal(repo))
         .collect();
+    let claims = claims(db).await?;
     Ok(OrgInfo {
+        claims,
         name: shown_name(server, settings.name),
         role: if admin { OrgRole::Admin } else { OrgRole::Member },
         may_change: admin,
@@ -113,6 +115,11 @@ pub(crate) async fn info(server: &Server, caller: UserId) -> Result<OrgInfo, Api
         links: settings.links,
         policy: settings.policy,
     })
+}
+
+/// The remote patterns the org claims (ADR 0172).
+pub(crate) async fn claims(db: impl SqliteExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar!("SELECT pattern FROM org_claims ORDER BY pattern").fetch_all(db).await
 }
 
 pub(crate) async fn get(State(server): State<Server>, Extension(caller): Extension<Caller>) -> Result<Json<OrgInfo>, ApiError> {
@@ -158,6 +165,15 @@ pub(crate) async fn change(
         OrgChange::Policy { policy } => {
             let policy = serde_json::to_string(&policy).map_err(|error| bad_request(error.to_string()))?;
             sqlx::query!("UPDATE org SET policy = ? WHERE id = 1", policy).execute(db).await?;
+        }
+        OrgChange::Claims { claims } => {
+            let claims = silt_workspace::check_claims(&claims).map_err(|bad| bad_request(bad.to_string()))?;
+            let mut tx = db.begin().await?;
+            sqlx::query!("DELETE FROM org_claims").execute(&mut *tx).await?;
+            for claim in &claims {
+                sqlx::query!("INSERT INTO org_claims (pattern) VALUES (?)", claim).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
         }
         OrgChange::ProjectSettings { repo, name, default_agent, default_preset, git_notes, forge_comments } => {
             let change = crate::projects::SettingsChange { name, default_agent, default_preset, git_notes, forge_comments };

@@ -76,14 +76,26 @@ pub fn load_config(data_dir: &Path) -> Option<RemoteConfig> {
     load_sign_ins(data_dir).into_iter().next()
 }
 
-/// Fetches the org policy of `config`'s server and keeps it, so agents in
-/// the workspaces bound to it start without waiting for the daemon's next
-/// listing (ADR 0065, ADR 0172). A daemon running reads it at its reload.
+/// Fetches the org policy and claims of `config`'s server and keeps them,
+/// with the org's workspace, so agents in its projects start without
+/// waiting for the daemon's next listing (ADR 0065, ADR 0172). A daemon
+/// running reads them at its reload.
 pub async fn keep_org_policy(data_dir: &Path, config: &RemoteConfig) -> Result<(), String> {
     let org = Remote::new(config.clone()).org().await.map_err(|error| error.to_string())?;
     let policy = serde_json::to_string(&org.policy).map_err(|error| error.to_string())?;
     let store = silt_store::Store::open(data_dir).await.map_err(|error| error.to_string())?;
-    store.set_org_policy(&config.url, &org.name, &policy, crate::core::now_ms()).await.map_err(|error| error.to_string())
+    store.set_org_policy(&config.url, &org.name, &policy, crate::core::now_ms()).await.map_err(|error| error.to_string())?;
+    if crate::workspaces::unreadable(data_dir) {
+        return Err("workspaces.json doesn't read, so the org gets no workspace until it's fixed".into());
+    }
+    let mut all = crate::workspaces::load(data_dir).unwrap_or_else(|| {
+        let first = load_sign_ins(data_dir).into_iter().next();
+        silt_workspace::Workspaces::single(first.map(|sign_in| silt_workspace::ServerBinding { url: sign_in.url }))
+    });
+    if all.keep_org(&config.url, &org.name, org.claims) {
+        crate::workspaces::save(data_dir, &all).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Keeps `config` as the sign-in to its server, in place of one before it

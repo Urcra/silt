@@ -999,6 +999,10 @@ pub struct OrgInfo {
     /// machine (ADR 0065).
     #[serde(default)]
     pub policy: silt_workspace::Policy,
+    /// The remote patterns it claims: members' clones of a matching project
+    /// are in its workspace, under its policy (ADR 0172).
+    #[serde(default)]
+    pub claims: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1170,6 +1174,10 @@ pub enum OrgChange {
     /// What agents started in the org's projects may do (ADR 0065).
     Policy {
         policy: Box<silt_workspace::Policy>,
+    },
+    /// The remote patterns the org claims, all of them (ADR 0172).
+    Claims {
+        claims: Vec<String>,
     },
     /// What a project is called and what its new threads start with;
     /// `None` leaves a setting as it is, an empty string clears it.

@@ -54,16 +54,22 @@ fn each_thread_syncs_with_its_own_server_only() {
     let at_work = record(laptop);
     assert!(eventually(|| threads(&world.work_peer).contains(&at_work)), "the work server has the thread");
 
-    // With the work server gone, the open-source one is the default, so the
-    // next thread goes there. Signing in to work again doesn't move it.
+    // The Default workspace keeps the work server (ADR 0172): signed out of
+    // it, a new thread waits here, and goes there once signed in again.
     laptop.silt(&["auth", "logout", "--server", &world.work.url]);
-    let in_the_open = record(laptop);
+    let waiting = record(laptop);
     let code = world.work.pairing_code();
     laptop.silt(&["auth", "login", "--server", &world.work.url, "--code", &code, "--name", "laptop"]);
-    assert!(eventually(|| threads(&world.oss_peer).contains(&in_the_open)), "the open-source server has the second thread");
+    assert!(eventually(|| threads(&world.work_peer).contains(&waiting)), "the work server has the thread made signed out");
+
+    // A project sent to the open-source server syncs only there.
+    laptop.silt(&["project", "home", &world.oss.url]);
+    let in_the_open = record(laptop);
+    assert!(eventually(|| threads(&world.oss_peer).contains(&in_the_open)), "the open-source server has the third thread");
 
     std::thread::sleep(Duration::from_secs(4));
     assert!(!threads(&world.oss_peer).contains(&at_work), "the work thread never reached the open-source server");
+    assert!(!threads(&world.oss_peer).contains(&waiting), "nor the one made signed out");
     assert!(!threads(&world.work_peer).contains(&in_the_open), "the open-source thread never reached work");
 
     // What belongs to no thread comes from both, each saying where from.

@@ -477,7 +477,14 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             Ok(said)
         }
         WorkspaceCommand::Remove { workspace } => {
-            let id = find(all, &workspace)?.id.clone();
+            let found = find(all, &workspace)?;
+            if let Some(server) = found.org_server() {
+                return Err(fail(format!(
+                    "{} is the workspace of {server}'s org; it stays while you're a member, signed in or not",
+                    found.name
+                )));
+            }
+            let id = found.id.clone();
             if id == all.default {
                 return Err(fail("that's the default workspace; make another the default first"));
             }
@@ -616,6 +623,12 @@ fn list(view: &WorkspacesView) {
         let default = if workspace.id == view.default { " (default)" } else { "" };
         println!("{}{default}  [{}]", workspace.name, workspace.id);
         println!("  {}", server_text(workspace));
+        if let Some(org) = &workspace.org {
+            println!("  the org's workspace: its server sets its name and claims");
+            for claim in &org.claims {
+                println!("  claims remote {claim}");
+            }
+        }
         for rule in &workspace.rules {
             println!("  takes {}", rule_text(rule));
         }
@@ -641,6 +654,7 @@ fn list(view: &WorkspacesView) {
 fn why_text(why: &Why) -> String {
     match why {
         Why::Chosen => "set by you".into(),
+        Why::Claim(pattern) => format!("its org claims {pattern}"),
         Why::Rule(rule) => format!("by rule {}", rule_text(rule)),
         Why::Default => "matched nothing".into(),
     }

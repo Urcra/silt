@@ -118,7 +118,12 @@ impl Core {
                     let _ = events.send(Event::Listed { server: server.clone(), listing, requested });
                     // The server's org policy, with each listing (ADR 0065, ADR 0172).
                     if let Ok(org) = remote.org().await {
-                        let _ = events.send(Event::OrgPolicy { server, org: org.name, policy: Box::new(org.policy) });
+                        let _ = events.send(Event::OrgPolicy {
+                            server,
+                            org: org.name,
+                            policy: Box::new(org.policy),
+                            claims: org.claims,
+                        });
                     }
                 });
             }

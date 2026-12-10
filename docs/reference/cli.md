@@ -334,6 +334,18 @@ What the org's projects default to: `private` or `org` (admins)
 
 - `<VISIBILITY>`
 
+### `silt org claim`
+
+Claim remote patterns, such as github.com/acme/*, for the org (admins): members' clones of a matching project are in the org's workspace, under its policy
+
+- `<PATTERNS>`
+
+### `silt org unclaim`
+
+Stop claiming remote patterns (admins)
+
+- `<PATTERNS>`
+
 ### `silt org policy`
 
 Set the org's policy for agents started on members' machines (admins); rules not given restrict nothing

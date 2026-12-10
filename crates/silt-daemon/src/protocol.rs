@@ -3621,6 +3621,7 @@ mod tests {
             silt_workspace::FolderAnswer::decl(&config),
             silt_workspace::Workspaces::decl(&config),
             silt_workspace::ServerBinding::decl(&config),
+            silt_workspace::OrgPart::decl(&config),
             silt_workspace::MatchRule::decl(&config),
             silt_workspace::Defaults::decl(&config),
             silt_workspace::AgentDefaults::decl(&config),

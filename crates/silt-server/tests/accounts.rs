@@ -654,4 +654,16 @@ async fn the_server_s_one_org_decides_who_sees_a_project() {
     );
     let seen_by_root = org(&root).await;
     assert_eq!((seen_by_root.role, seen_by_root.may_change), (OrgRole::Admin, true));
+
+    let claim = |claims: &[&str]| OrgChange::Claims { claims: claims.iter().map(|claim| (*claim).to_owned()).collect() };
+    assert_eq!(change(&base, &alice, claim(&["github.com/acme/*"])).await, StatusCode::FORBIDDEN, "admins claim");
+    assert_eq!(
+        change(&base, &root, claim(&["github.com/acme/*", "github.com/acme/app"])).await,
+        StatusCode::BAD_REQUEST,
+        "one server's claims don't overlap"
+    );
+    assert_eq!(change(&base, &root, claim(&["GitHub.com/Acme/*", "gitlab.acme.dev/**"])).await, StatusCode::NO_CONTENT);
+    assert_eq!(org(&bob).await.claims, ["github.com/acme/*", "gitlab.acme.dev/**"], "members fetch them with the policy");
+    assert_eq!(change(&base, &root, claim(&[])).await, StatusCode::NO_CONTENT);
+    assert!(org(&bob).await.claims.is_empty());
 }

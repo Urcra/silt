@@ -388,7 +388,7 @@ pub(crate) async fn turn(
         Event::BlobFetched { hash, result } => core.blob_fetched(hash, result).await,
         Event::Done(done) => core.done(*done).await,
         Event::Listed { server, listing, requested } => core.listed(&server, listing, requested).await,
-        Event::OrgPolicy { server, org, policy } => core.org_policy_fetched(&server, org, *policy).await,
+        Event::OrgPolicy { server, org, policy, claims } => core.org_policy_fetched(&server, org, *policy, claims).await,
         Event::Personal(synced) => core.personal_synced(*synced).await,
         Event::NotesSettings { server, projects } => core.notes_settings_read(&server, projects),
         Event::Control(event) => core.control_event(event).await,

@@ -378,10 +378,39 @@ pub fn org() -> Result<(), Exn<CliError>> {
         })
         .collect();
     println!("  members: {}", members.join(", "));
+    if !org.claims.is_empty() {
+        println!("  claims: {}", org.claims.join(", "));
+    }
     for project in &org.projects {
         println!("  project {project}");
     }
     Ok(())
+}
+
+/// Adds `patterns` to the org's claims, or takes them out.
+pub fn org_claims(patterns: Vec<String>, claim: bool) -> Result<(), Exn<CliError>> {
+    let remote = remote_client()?;
+    let runtime = runtime()?;
+    let mut claims = runtime.block_on(remote.org()).map_err(|error| fail(error.to_string()))?.claims;
+    for pattern in patterns {
+        let pattern = silt_workspace::check_claim(&pattern).map_err(|bad| fail(bad.to_string()))?;
+        if claim {
+            claims.push(pattern);
+        } else if !claims.contains(&pattern) {
+            return Err(fail(format!("the org doesn't claim {pattern}; it claims {}", shown_claims(&claims))));
+        } else {
+            claims.retain(|kept| *kept != pattern);
+        }
+    }
+    runtime
+        .block_on(remote.org_change(&OrgChange::Claims { claims: claims.clone() }))
+        .map_err(|error| fail(error.to_string()))?;
+    println!("the org claims {}", shown_claims(&silt_workspace::check_claims(&claims).unwrap_or(claims)));
+    Ok(())
+}
+
+fn shown_claims(claims: &[String]) -> String {
+    if claims.is_empty() { "nothing".into() } else { claims.join(", ") }
 }
 
 pub fn org_change(change: OrgChange) -> Result<(), Exn<CliError>> {

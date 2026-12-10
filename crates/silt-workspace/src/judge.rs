@@ -34,11 +34,14 @@ impl Judge {
 }
 
 impl Rules<'_> {
-    /// The judge the rules fix, and whose rule it is: an org's over the
-    /// person's own.
+    /// The judge the rules fix, and whose rule it is: the first org's that
+    /// fixes one, over the person's own.
     pub fn fixed_judge(&self) -> Option<(Judge, Source)> {
-        if let Some(Ok(org)) = &self.org
-            && let Some(judge) = &org.policy.auto_judge
+        if let Some((judge, org)) = self
+            .orgs
+            .iter()
+            .filter_map(|org| org.as_ref().ok())
+            .find_map(|org| org.policy.auto_judge.as_ref().map(|judge| (judge, org)))
         {
             return Some((judge.clone(), Source::Org { org: org.org.clone(), server: org.server.clone() }));
         }
@@ -64,7 +67,7 @@ mod tests {
     #[test]
     fn the_thread_s_own_agent_judges_unless_something_says_otherwise() {
         let local = Policy::default();
-        let rules = Rules { workspace: "Default", local: &local, org: None };
+        let rules = Rules { workspace: "Default", local: &local, orgs: vec![] };
         assert_eq!(rules.judge(None, None), Judge::Thread);
         assert_eq!(rules.judge(None, Some(&copilot("haiku"))), copilot("haiku"), "the workspace's default");
         assert_eq!(rules.judge(Some(&copilot("opus")), Some(&copilot("haiku"))), copilot("opus"), "the thread's choice");
@@ -80,11 +83,11 @@ mod tests {
             server: "https://silt.ledger.dev".into(),
             policy: Policy { auto_judge: Some(copilot("haiku")), ..Policy::default() },
         };
-        let rules = Rules { workspace: "Bank", local: &local, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Bank", local: &local, orgs: vec![Ok(&org)] };
         assert_eq!(rules.judge(Some(&Judge::Thread), None), copilot("haiku"));
         assert!(matches!(rules.fixed_judge(), Some((_, Source::Org { org, .. })) if org == "ledger"));
         assert_eq!(rules.effective().auto_judge, Some(copilot("haiku")));
-        let mine = Rules { workspace: "Bank", local: &local, org: None };
+        let mine = Rules { workspace: "Bank", local: &local, orgs: vec![] };
         assert_eq!(mine.fixed_judge(), Some((copilot("opus"), Source::Local)));
     }
 

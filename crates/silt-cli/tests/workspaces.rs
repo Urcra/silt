@@ -222,3 +222,41 @@ fn a_work_workspace_holds_its_agents_to_its_rules_and_keeps_its_history_apart() 
     let access = String::from_utf8_lossy(&laptop.silt(&["access", "show", &run_thread]).stdout).into_owned();
     assert!(access.contains("silt.ssh-commands run in lab  refused"), "{access}");
 }
+
+#[test]
+fn an_org_claims_its_projects_on_its_members_machines() {
+    let root = common::temp_root("silt-claims");
+    let origin = origin(root.path());
+    let server = Server::start(&root.path().join("server"));
+    server.admin(&["user", "admin", "owner"]);
+    let laptop = Machine::new(root.path(), "laptop", &origin, &server);
+    git(&laptop.repo, &["remote", "set-url", "origin", "https://github.com/acme/app.git"]);
+
+    laptop.silt(&["org", "name", "Acme"]);
+    assert!(laptop.stdout(&["org", "claim", "github.com/acme/*"]).contains("the org claims github.com/acme/*"));
+    assert!(failed_with(&laptop.run(&["org", "claim", "github.com/acme/app"]), "overlap"), "one server's claims don't overlap");
+    assert!(
+        common::eventually(|| {
+            let listed = laptop.stdout(&["workspace", "list"]);
+            listed.contains("\nAcme  [") && listed.contains("claims remote github.com/acme/*")
+        }),
+        "the next fetch makes the org's workspace: {}",
+        laptop.stdout(&["workspace", "list"])
+    );
+    let which = laptop.stdout(&["workspace", "which"]);
+    assert!(which.starts_with("Acme (its org claims github.com/acme/*)"), "{which}");
+    assert!(
+        failed_with(&laptop.run(&["workspace", "assign", "default"]), "is claimed by Acme's server"),
+        "a claimed project stays in the org's workspace"
+    );
+    assert!(failed_with(&laptop.run(&["workspace", "remove", "Acme"]), "is the workspace of"), "the org's workspace stays");
+    assert!(laptop.run(&["project", "home", "local"]).status.success(), "a claimed project may stay on this machine");
+
+    laptop.silt(&["org", "unclaim", "github.com/acme/*"]);
+    assert!(
+        common::eventually(|| laptop.stdout(&["workspace", "which"]).starts_with("Default")),
+        "unclaimed, it goes back under the person's rules: {}",
+        laptop.stdout(&["workspace", "which"])
+    );
+    assert!(laptop.stdout(&["workspace", "list"]).contains("\nAcme  ["), "the org's workspace stays while they're a member");
+}
