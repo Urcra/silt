@@ -305,8 +305,7 @@ pub fn set_rule(
     let spec = manifest.action(action).ok_or_else(|| CoreError::Invalid(format!("{id} has no action {action}")))?;
     let (field, pattern) = match matching {
         Some((field, pattern)) => {
-            // A rule on a field the plugin no longer declares can still be taken away.
-            if rule.is_some() && !spec.fields.contains(&field) {
+            if !spec.fields.contains(&field) {
                 return Err(CoreError::Invalid(format!("{action}'s rules can match {}, not {field}", spec.fields.join(", "))));
             }
             (Some(field), Some(silt_plugin::Glob::new(pattern)))
@@ -564,5 +563,16 @@ mod tests {
         assert_eq!(picks("mutate").unwrap(), &["addUnitDebugCommand", "deleteUnit", "unitMoved"]);
         assert_eq!(picks("query").unwrap(), &["unit"]);
         assert!(view.choices.iter().all(|choices| choices.environment != "prod"), "no schema fetched there yet");
+    }
+
+    #[test]
+    fn graphql_rules_never_match_the_operation_name_the_client_chose() {
+        let data = tempfile::tempdir().unwrap();
+        ensure_shipped(data.path()).unwrap();
+        let operation = || Some(("operation".to_string(), "addDebugCommands".to_string()));
+        for rule in [Some(silt_plugin::Rule::Allow), None] {
+            let refused = set_rule(data.path(), "silt.graphql", "mutate", rule, operation(), None).unwrap_err();
+            assert!(refused.to_string().contains("not operation"), "{refused}");
+        }
     }
 }
