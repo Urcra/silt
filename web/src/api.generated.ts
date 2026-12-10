@@ -2486,7 +2486,11 @@ waiting_for_policy: boolean,
 /**
  * Its own rules and its org's, together.
  */
-effective: Policy, projects: Array<WorkspaceProject>, };
+effective: Policy, projects: Array<WorkspaceProject>, 
+/**
+ * Its person left its org, and the server hasn't heard yet.
+ */
+leave_pending: boolean, };
 
 export type BackendView = { backend: Backend, 
 /**
@@ -2510,7 +2514,12 @@ env: { [key in string]: string }, policy: Policy,
  * Set when its server made it for its org: what the server sets here,
  * read-only on this machine (ADR 0172).
  */
-org?: OrgPart | null, };
+org?: OrgPart | null, 
+/**
+ * The org whose workspace this was, once the person left it or was
+ * removed from it.
+ */
+left?: LeftOrg | null, };
 
 export type FolderRule = { 
 /**
@@ -2593,6 +2602,12 @@ default: WorkspaceId, workspaces: Array<Workspace>, };
 export type ServerBinding = { url: string, };
 
 export type OrgPart = { claims: Array<string>, };
+
+export type LeftOrg = { server: string, at_ms: number, 
+/**
+ * An admin removed them, rather than they left.
+ */
+removed: boolean, };
 
 export type MatchRule = { "kind": "remote", "pattern": string } | { "kind": "folder", "pattern": string };
 

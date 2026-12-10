@@ -363,6 +363,12 @@ Remove a member: their devices and browsers are signed out, and their machines f
 
 - `<USER>`
 
+### `silt org leave`
+
+Leave the org: its policy stops applying on this machine at once, even offline, and its workspace becomes your own; the server hears of it when this machine next reaches it
+
+- `--server <SERVER>`: The server whose org to leave; the default server's otherwise
+
 ### `silt org sync`
 
 Show or set what reaches the server beyond the org's policy (admins); lowering it moves what's above it to the trash, once you agree

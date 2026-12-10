@@ -435,6 +435,15 @@ pub fn org_members() -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
+/// Leaves an org through the daemon, which takes it in at once, online or
+/// not (ADR 0172).
+pub fn org_leave(server: Option<String>) -> Result<(), Exn<CliError>> {
+    crate::commands::ensure_daemon()?;
+    let said: String = call(&silt_daemon::protocol::Request::LeaveOrg { server })?;
+    println!("{said}");
+    Ok(())
+}
+
 /// Sends a change to the org's people, printing a link or password it
 /// hands back.
 pub fn org_people(change: silt_proto::PeopleChange) -> Result<(), Exn<CliError>> {

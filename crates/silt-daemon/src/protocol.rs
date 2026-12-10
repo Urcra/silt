@@ -1306,6 +1306,11 @@ pub enum Request {
     },
     /// The org's people, invites and former members, for its admins.
     People,
+    /// Leaves the org of `server`, the default server's when `None`: at once
+    /// on this machine, and on the server when it next hears from it.
+    LeaveOrg {
+        server: Option<String>,
+    },
     PeopleChange {
         change: silt_proto::PeopleChange,
     },
@@ -3015,6 +3020,9 @@ pub struct WorkspaceView {
     /// Its own rules and its org's, together.
     pub effective: silt_workspace::Policy,
     pub projects: Vec<WorkspaceProject>,
+    /// Its person left its org, and the server hasn't heard yet.
+    #[serde(default)]
+    pub leave_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3640,6 +3648,7 @@ mod tests {
             silt_workspace::Workspaces::decl(&config),
             silt_workspace::ServerBinding::decl(&config),
             silt_workspace::OrgPart::decl(&config),
+            silt_workspace::LeftOrg::decl(&config),
             silt_workspace::MatchRule::decl(&config),
             silt_workspace::Defaults::decl(&config),
             silt_workspace::AgentDefaults::decl(&config),

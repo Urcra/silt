@@ -792,7 +792,10 @@ async fn admins_run_the_orgs_people_from_the_web_ui() {
 
     // Removing a member signs them out everywhere, and lists them as former.
     assert_eq!(change(&bob, PeopleChange::Remove { user: "alice".into() }).await.status(), StatusCode::OK);
-    assert_eq!(fetch_org(&alice).await.expect("sends").status(), StatusCode::UNAUTHORIZED);
+    let refused = fetch_org(&alice).await.expect("sends");
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let reply: silt_proto::ErrorReply = refused.json().await.expect("a reply");
+    assert_eq!(reply, silt_proto::ErrorReply::Departed, "her machine hears she's no longer a member, not just signed out");
     let listed: OrgPeople = people(&root).await.json().await.expect("people");
     assert!(listed.people.iter().all(|person| person.user != "alice"));
     assert_eq!(
@@ -804,6 +807,20 @@ async fn admins_run_the_orgs_people_from_the_web_ui() {
         StatusCode::BAD_REQUEST,
         "no longer a member"
     );
+
+    // A member leaves from their machine, which may have left before it could say so.
+    let left = api(&http, reqwest::Method::POST, format!("{base}/v1/org/leave"))
+        .bearer_auth(&bob)
+        .json(&silt_proto::LeaveRequest { left_ms: 1_700_000_000_000 })
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(left.status(), StatusCode::NO_CONTENT);
+    let reply: silt_proto::ErrorReply = fetch_org(&bob).await.expect("sends").json().await.expect("a reply");
+    assert_eq!(reply, silt_proto::ErrorReply::Departed);
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    let bob_left = listed.former.iter().find(|former| former.user == "bob").expect("listed");
+    assert_eq!((bob_left.removed_by.as_deref(), bob_left.at_ms), (None, 1_700_000_000_000), "left, when the machine says");
 }
 
 /// [`change`], where a test's own `change` closure hides it.

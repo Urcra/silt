@@ -133,16 +133,7 @@ pub(crate) async fn change(
         PeopleChange::Remove { user } => {
             let user = member(db, &user).await?;
             keeps_an_admin(db, user).await?;
-            let now = now_ms();
-            sqlx::query!(
-                "UPDATE users SET disabled = 1, admin = 0, removed_ms = ?, removed_by = ? WHERE id = ?",
-                now,
-                caller.user,
-                user,
-            )
-            .execute(db)
-            .await?;
-            sign_out_everywhere(db, user).await?;
+            depart(db, user, now_ms(), Some(caller.user)).await?;
         }
     }
     Ok(Json(reply))
@@ -170,4 +161,37 @@ async fn keeps_an_admin(db: &SqlitePool, losing: UserId) -> Result<(), ApiError>
         return Err(bad_request("the org needs another admin first; make one, then try again"));
     }
     Ok(())
+}
+
+/// Ends `user`'s membership at `at_ms`, by `by` or by themselves: their
+/// account is disabled and kept for what they made, and their devices,
+/// signed out, hear they're no longer a member (ADR 0172).
+async fn depart(db: &SqlitePool, user: UserId, at_ms: i64, by: Option<UserId>) -> Result<(), ApiError> {
+    let now = now_ms();
+    let mut tx = crate::write_transaction(db).await?;
+    sqlx::query!(
+        "INSERT OR IGNORE INTO departed_devices (token_hash, user_id, departed_ms) SELECT token_hash, user_id, ? FROM devices WHERE user_id = ?",
+        now,
+        user,
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!("UPDATE users SET disabled = 1, admin = 0, removed_ms = ?, removed_by = ? WHERE id = ?", at_ms, by, user,)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    sign_out_everywhere(db, user).await?;
+    Ok(())
+}
+
+/// A member leaving the org from their machine, which may have left a while
+/// before it could say so.
+pub(crate) async fn leave(
+    State(server): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Json(request): Json<silt_proto::LeaveRequest>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let at_ms = request.left_ms.min(now_ms());
+    depart(server.db(), caller.user, at_ms, None).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }

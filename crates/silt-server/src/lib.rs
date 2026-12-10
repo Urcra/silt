@@ -406,6 +406,7 @@ impl Server {
             .route("/v1/org/change", post(orgs::change))
             .route("/v1/org/sync/preview", post(orgs::preview_sync))
             .route("/v1/org/people", get(people::list).post(people::change))
+            .route("/v1/org/leave", post(people::leave))
             .route("/git/{repo}/{*rest}", get(git::serve).post(git::serve).layer(DefaultBodyLimit::max(LARGE_BODY)))
             .merge(devices::routes())
             .merge(relayed::device_routes())
@@ -649,8 +650,8 @@ async fn authenticate(State(server): State<Server>, mut request: Request, next: 
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_owned);
-    let caller = match token {
-        Some(token) => accounts::device_caller(server.db(), &token).await,
+    let caller = match &token {
+        Some(token) => accounts::device_caller(server.db(), token).await,
         None => Ok(None),
     };
     match caller {
@@ -658,9 +659,22 @@ async fn authenticate(State(server): State<Server>, mut request: Request, next: 
             request.extensions_mut().insert(Caller { device, user });
             next.run(request).await
         }
-        Ok(None) => ApiError(StatusCode::UNAUTHORIZED, ErrorReply::Unauthorized).into_response(),
+        Ok(None) => match token.as_deref().map(|token| departed(server.db(), token)) {
+            Some(departed) => match departed.await {
+                Ok(true) => ApiError(StatusCode::UNAUTHORIZED, ErrorReply::Departed).into_response(),
+                Ok(false) => ApiError(StatusCode::UNAUTHORIZED, ErrorReply::Unauthorized).into_response(),
+                Err(error) => ApiError::from(error).into_response(),
+            },
+            None => ApiError(StatusCode::UNAUTHORIZED, ErrorReply::Unauthorized).into_response(),
+        },
         Err(error) => ApiError::from(error).into_response(),
     }
+}
+
+/// Whether `token` was a device of someone who left the org or was removed.
+async fn departed(db: &SqlitePool, token: &str) -> Result<bool, sqlx::Error> {
+    let token_hash = hash(token);
+    Ok(sqlx::query_scalar!("SELECT 1 FROM departed_devices WHERE token_hash = ?", token_hash).fetch_optional(db).await?.is_some())
 }
 
 async fn login(State(server): State<Server>, Json(body): Json<LoginRequest>) -> Result<Json<LoginReply>, ApiError> {

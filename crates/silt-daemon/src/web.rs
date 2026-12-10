@@ -258,6 +258,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/org/change", post(org_change))
         .route("/api/org/sync/preview", post(sync_lowering))
         .route("/api/org/people", get(people).post(people_change))
+        .route("/api/org/leave", post(leave_org))
         .route("/api/me/notifications", get(notification_settings).put(notification_setting))
         .route("/api/devices", get(devices))
         .route("/api/pair", post(pair_phone))
@@ -2188,6 +2189,15 @@ async fn org_change(
     Json(change): Json<silt_proto::OrgChange>,
 ) -> HttpResponse {
     ask(&web, on.ask(Request::OrgChange { change })).await
+}
+
+#[derive(Deserialize)]
+struct LeaveOrg {
+    server: String,
+}
+
+async fn leave_org(State(web): State<Web>, Json(leave): Json<LeaveOrg>) -> HttpResponse {
+    ask(&web, Request::LeaveOrg { server: Some(leave.server) }).await
 }
 
 async fn people(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {

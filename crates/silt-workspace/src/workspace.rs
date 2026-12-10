@@ -231,11 +231,27 @@ pub struct Workspace {
     /// read-only on this machine (ADR 0172).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<OrgPart>,
+    /// The org whose workspace this was, once the person left it or was
+    /// removed from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<LeftOrg>,
     /// The other servers that claim the project this was resolved for, whose
     /// policies apply too. Never saved.
     #[serde(skip)]
     #[cfg_attr(feature = "ts", ts(skip))]
     pub also_claimed_by: Vec<String>,
+}
+
+/// An org a workspace was made for, which the person no longer belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct LeftOrg {
+    pub server: String,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub at_ms: i64,
+    /// An admin removed them, rather than they left.
+    #[serde(default)]
+    pub removed: bool,
 }
 
 /// The part of an org's workspace its server sets: its name and server, and
@@ -258,6 +274,7 @@ impl Workspace {
             env: BTreeMap::new(),
             policy: Policy::default(),
             org: None,
+            left: None,
             also_claimed_by: Vec::new(),
         }
     }
@@ -559,6 +576,31 @@ impl Workspaces {
         true
     }
 
+    /// Frees `server`'s org workspace once the person left the org or was
+    /// removed from it (ADR 0172): it stays, with its threads, as the
+    /// person's own, the server's claims becoming their rules; and no
+    /// workspace syncs with that server any more. Whether there was one.
+    pub fn leave_org(&mut self, server: &str, at_ms: i64, removed: bool) -> bool {
+        let mut freed = false;
+        for workspace in &mut self.workspaces {
+            if workspace.org_server() == Some(server) {
+                let claims = workspace.org.take().map(|org| org.claims).unwrap_or_default();
+                for claim in claims {
+                    let rule = MatchRule::Remote(claim);
+                    if !workspace.rules.contains(&rule) {
+                        workspace.rules.push(rule);
+                    }
+                }
+                workspace.left = Some(LeftOrg { server: server.to_owned(), at_ms, removed });
+                freed = true;
+            }
+            if workspace.server.as_ref().is_some_and(|binding| binding.url == server) {
+                workspace.server = None;
+            }
+        }
+        freed
+    }
+
     /// `self`, replacing `before`, with what servers set in their org
     /// workspaces as `before` has it: a copy read before a fetch renamed one
     /// still saves. Refused when it drops an org's workspace, or sets an
@@ -851,5 +893,23 @@ mod tests {
         assert_eq!(serverless.validate(), Err(InvalidWorkspaces::OrgWithoutServer(id("acme"))));
         let json = serde_json::to_string(&all).unwrap();
         assert_eq!(serde_json::from_str::<Workspaces>(&json).unwrap(), all);
+    }
+
+    #[test]
+    fn leaving_an_org_frees_its_workspace() {
+        let mut all = with_orgs();
+        all.get_mut(&id("personal")).unwrap().server = Some(ServerBinding { url: "https://silt.acme.dev".into() });
+        assert!(all.leave_org("https://silt.acme.dev", 1_700_000_000_000, false));
+        let acme = all.get(&id("acme")).unwrap();
+        assert_eq!((acme.org.clone(), acme.server.clone()), (None, None), "the person's own, on this machine only");
+        assert_eq!(acme.rules, vec![MatchRule::Remote("github.com/acme/*".into())], "its claims are their rules");
+        assert_eq!(acme.left, Some(LeftOrg { server: "https://silt.acme.dev".into(), at_ms: 1_700_000_000_000, removed: false }));
+        assert_eq!(all.get(&id("personal")).unwrap().server, None, "nothing syncs with the server left");
+        assert_eq!(all.resolve("github.com/acme/billing", None, Some(&id("work"))).workspace.id, id("work"), "no claim holds it");
+        assert_eq!(all.validate(), Ok(()));
+        assert!(!all.leave_org("https://silt.acme.dev", 0, false), "nothing more to free");
+        let mut removable = all.clone();
+        removable.workspaces.retain(|workspace| workspace.id != id("acme"));
+        assert_eq!(removable.keeping_org_parts(&all).map(|_| ()), Ok(()), "and it can be removed");
     }
 }

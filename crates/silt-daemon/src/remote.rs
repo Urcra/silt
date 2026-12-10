@@ -503,6 +503,13 @@ impl Remote {
         Ok(checked(self.request(reqwest::Method::GET, "/v1/org").send().await?).await?.json().await?)
     }
 
+    /// Tells the server its person left its org at `left_ms` (ADR 0172).
+    pub async fn leave(&self, left_ms: i64) -> Result<(), RemoteError> {
+        checked(self.request(reqwest::Method::POST, "/v1/org/leave").json(&silt_proto::LeaveRequest { left_ms }).send().await?)
+            .await?;
+        Ok(())
+    }
+
     /// The org's people, for its admins (ADR 0172).
     pub async fn people(&self) -> Result<silt_proto::OrgPeople, RemoteError> {
         Ok(checked(self.request(reqwest::Method::GET, "/v1/org/people").send().await?).await?.json().await?)

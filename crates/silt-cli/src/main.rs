@@ -718,6 +718,14 @@ enum OrgCommand {
     /// Remove a member: their devices and browsers are signed out, and their
     /// machines free the org's workspace (admins)
     Remove { user: String },
+    /// Leave the org: its policy stops applying on this machine at once, even
+    /// offline, and its workspace becomes your own; the server hears of it
+    /// when this machine next reaches it
+    Leave {
+        /// The server whose org to leave; the default server's otherwise
+        #[arg(long)]
+        server: Option<String>,
+    },
     /// Show or set what reaches the server beyond the org's policy (admins);
     /// lowering it moves what's above it to the trash, once you agree
     Sync {
@@ -1143,6 +1151,7 @@ fn run() -> Result<(), Exn<CliError>> {
             OrgCommand::Members => admin::org_members(),
             OrgCommand::Invite { days, admin } => admin::org_people(silt_proto::PeopleChange::Invite { days, admin }),
             OrgCommand::Remove { user } => admin::org_people(silt_proto::PeopleChange::Remove { user }),
+            OrgCommand::Leave { server } => admin::org_leave(server),
             OrgCommand::Sync { change, yes } => admin::org_sync(change.any().then_some(|sync| change.over(sync)), yes),
             OrgCommand::Name { name } => admin::org_change(OrgChange::Name { name }),
             OrgCommand::Default { visibility } => admin::org_change(OrgChange::DefaultVisibility { visibility }),

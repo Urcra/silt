@@ -750,6 +750,9 @@ pub enum ErrorReply {
     ProtocolMismatch {
         supported: Vec<u32>,
     },
+    /// The device's person left the server's org or was removed from it
+    /// (ADR 0172).
+    Departed,
 }
 
 impl std::fmt::Display for ErrorReply {
@@ -760,6 +763,7 @@ impl std::fmt::Display for ErrorReply {
             Self::Conflict { delta } => write!(formatter, "the server holds a different {delta}"),
             Self::Invalid { message } | Self::Forbidden { message } => formatter.write_str(message),
             Self::Unauthorized => formatter.write_str("not signed in, or the sign-in was revoked; run `silt auth login`"),
+            Self::Departed => formatter.write_str("no longer a member of this server's org"),
             Self::NotFound => formatter.write_str("not found"),
             Self::ProtocolMismatch { supported } => write!(formatter, "the server speaks protocol {supported:?}"),
         }
@@ -1135,6 +1139,16 @@ pub enum PeopleChange {
     Remove {
         user: String,
     },
+}
+
+/// A member leaving the org from their machine, sent when it next reaches
+/// the server (ADR 0172).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct LeaveRequest {
+    /// When they left, on their machine.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub left_ms: i64,
 }
 
 /// What a people change hands back: an invite's link, or a password.

@@ -288,6 +288,7 @@ impl Request {
             | Self::OrgChange { .. }
             | Self::SyncLowering { .. }
             | Self::People
+            | Self::LeaveOrg { .. }
             | Self::PeopleChange { .. }
             | Self::AddClone { .. }
             | Self::CloneProject { .. }
