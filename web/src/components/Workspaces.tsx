@@ -18,7 +18,7 @@ import { keys, message } from '../query'
 import { PRESET_LABELS, capOf, rulesLine, serverLine, within } from '../rules'
 import { serverName } from '../served'
 import { SETTINGS_HEADING } from '../settingsContext'
-import { Button, EmptyState, Icon, Input, Select, cx, toast } from '../ui'
+import { Button, Dialog, EmptyState, Icon, Input, Select, cx, toast } from '../ui'
 import { settingLabel } from '../agentSettings'
 import { parseLimit } from '../recordLimit'
 import { WorkspaceRecordLimit } from './RecordLimit'
@@ -56,6 +56,7 @@ export function WorkspacesSettings() {
   const [limitTexts, setLimitTexts] = useState<Record<string, string>>({})
   const limitInvalid = Object.values(limitTexts).some((text) => !parseLimit(text).ok)
   const [newName, setNewName] = useState('')
+  const [leaving, setLeaving] = useState(false)
   if (!view.data)
     return (
       <section aria-label="Workspaces" className="text-sm text-fg-2">
@@ -152,6 +153,15 @@ export function WorkspacesSettings() {
         </form>
       </div>
 
+      {workspace.left && (
+        <p role="note" className="rounded-md bg-surface-2 px-3 py-2 text-sm text-fg-1">
+          {workspace.left.removed
+            ? `An admin removed you from this org on ${new Date(workspace.left.at_ms).toLocaleDateString()}.`
+            : `You left this org on ${new Date(workspace.left.at_ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.`}{' '}
+          {shown?.leave_pending ? `${serverName(workspace.left.server)} will be told when this machine next reaches it.` : ''} Its
+          patterns are now your own rules, and this workspace is yours to change or remove.
+        </p>
+      )}
       {held && (
         <p role="note" className="rounded-md bg-info-tint px-3 py-2 text-sm text-info">
           {shown?.waiting_for_policy
@@ -182,6 +192,11 @@ export function WorkspacesSettings() {
               : 'new · not saved yet'}
           </span>
         </div>
+        {held && !draft && (
+          <Button variant="ghost" onClick={() => setLeaving(true)}>
+            Leave {workspace.name}…
+          </Button>
+        )}
         {workspace.id !== file.default && (
           <>
             <Button onClick={() => setDraft({ ...file, default: workspace.id })}>Make default</Button>
@@ -199,6 +214,47 @@ export function WorkspacesSettings() {
           </>
         )}
       </div>
+
+      <Dialog open={leaving} onClose={() => setLeaving(false)} title={`Leave ${workspace.name}?`}>
+        <div className="flex flex-col gap-3 text-sm">
+          <p>
+            {workspace.name}'s rules stop applying on this machine. The {workspace.name} workspace and its{' '}
+            {shown ? `${shown.projects.length} ${shown.projects.length === 1 ? 'project' : 'projects'}` : 'projects'} stay here,
+            as yours.
+          </p>
+          <ul className="flex flex-col gap-1 rounded-md bg-surface-2 p-2.5 text-xs">
+            <li>
+              Takes effect at once, even offline. {serverName(workspace.server?.url ?? '')} is told when this machine next reaches
+              it, and signs out your other machines.
+            </li>
+            <li>What hasn't synced yet stays on this machine</li>
+            <li>Threads already on {serverName(workspace.server?.url ?? '')} stay there</li>
+          </ul>
+          <p className="text-xs text-fg-2">To stop syncing but keep {workspace.name}'s rules, sign out instead.</p>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setLeaving(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setLeaving(false)
+                api.leaveOrg(workspace.server?.url ?? '').then(
+                  (said) => {
+                    toast(said, 'ok')
+                    void queries.invalidateQueries({ queryKey: keys.workspaces })
+                    void queries.invalidateQueries({ queryKey: keys.status })
+                    void queries.invalidateQueries({ queryKey: keys.org })
+                  },
+                  (failure: unknown) => setError(message(failure)),
+                )
+              }}
+            >
+              Leave {workspace.name}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
 
       <Section title="Where its threads sync">
         <div className={ROW}>

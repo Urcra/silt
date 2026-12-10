@@ -70,7 +70,8 @@ const ORG_SECTIONS = [
 /** The settings' groups: with the org's own for its admins. */
 function useGroups(): typeof GROUPS {
   const org = useQuery({ queryKey: keys.org, queryFn: () => api.org(), enabled: !hosted(), retry: false })
-  if (hosted() || !org.data?.may_change) return GROUPS
+  // Signed out of the server, or no longer in its org, the group goes, whatever was cached.
+  if (hosted() || org.isError || !org.data?.may_change) return GROUPS
   const [workspace, ...rest] = GROUPS
   return [
     { ...workspace!, sections: workspace!.sections.filter((section) => section.id !== 'orgs') },

@@ -621,6 +621,7 @@ export const api = {
   org: (server: string | null = askedServer()) => request<OrgInfo>('GET', `/api/org${onServer(server)}`),
   orgChange: (change: OrgChange) => request<string>('POST', `/api/org/change${onServer(askedServer())}`, change),
   people: () => request<OrgPeople>('GET', `/api/org/people${onServer(askedServer())}`),
+  leaveOrg: (server: string) => request<string>('POST', '/api/org/leave', { server }),
   peopleChange: (change: PeopleChange) => request<PeopleReply>('POST', `/api/org/people${onServer(askedServer())}`, change),
   syncLowering: (sync: OrgSync) => request<SyncLowering>('POST', `/api/org/sync/preview${onServer(askedServer())}`, sync),
   devices: () => request<DeviceView[]>('GET', `/api/devices${onServer(askedServer())}`),
