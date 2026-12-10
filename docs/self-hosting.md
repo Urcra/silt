@@ -183,6 +183,12 @@ In order:
 
 Admins claim the org's projects by their remotes, with `silt org claim 'github.com/acme/*'`. On every member's machine, a claimed project is in the org's workspace and under its policy, wherever it's cloned ([An org's workspace](guide/workspaces.md#an-org-s-workspace)). One server's claims can't overlap.
 
+Admins run the org from the web UI, where Settings has a group of its own named after it ([ADR 0172](adr/0172-a-server-is-one-org.md)):
+- **Members:** invite links, which make an account and sign it in whatever the sign-up policy, for a member or an admin; each person's role and machines, and whether each machine runs the current policy; making and unmaking admins, resetting a password, signing someone out everywhere, disabling an account, and removing a member, which signs out their devices and browsers and frees the org's workspace on their machines. The org always keeps an admin who can sign in.
+- **Policy**, **Claimed projects** and **Sync**: the org's name and defaults, its policy, its claims, and [what reaches the server](#what-reaches-the-server).
+
+`silt org members`, `silt org invite [--admin]` and `silt org remove <user>` do the same from a terminal. On the server's host, `silt server user` and `silt server invite` stay as a way back in.
+
 Someone who works with several orgs signs in to each one's server ([several servers](guide/servers.md)).
 
 A fork without its own setting follows its source. A private thread reaches others only through the merge requests it offers. `silt fork --private <thread>` makes a fork that is private from the start; making a fork private afterwards leaves a moment in which others can pull it.
