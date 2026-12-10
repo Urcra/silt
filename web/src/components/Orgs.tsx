@@ -209,6 +209,27 @@ function Org({ org }: { org: OrgInfo }) {
       </div>
 
       <div>
+        <h4 className="mb-1 font-mono text-label tracking-wider text-fg-3 uppercase">Claimed projects</h4>
+        {org.claims.length === 0 && <p className="text-xs text-fg-3">None claimed.</p>}
+        <ul aria-label={`${org.name}'s claims`} className="divide-y divide-line-subtle">
+          {org.claims.map((claim) => (
+            <li key={claim} className="py-1">
+              <span className="font-mono text-xs">{claim}</span>
+            </li>
+          ))}
+        </ul>
+        <p className="mt-1 text-xs text-fg-3">
+          Members' clones of a matching project are in {org.name}'s workspace, under its policy.
+          {org.may_change && (
+            <>
+              {' '}
+              Claim with <code className="font-mono">silt org claim github.com/acme/*</code>.
+            </>
+          )}
+        </p>
+      </div>
+
+      <div>
         <h4 className="mb-1 font-mono text-label tracking-wider text-fg-3 uppercase">Projects</h4>
         {org.projects.length === 0 && <p className="text-xs text-fg-3">No projects yet.</p>}
         <ul className="divide-y divide-line-subtle">

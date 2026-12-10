@@ -102,7 +102,7 @@ export type Startable = { id: string, name: string, };
 
 export type InboxRead = { ids: Array<number>, all: boolean, };
 
-export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
+export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "claims", claims: Array<string>, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
 
 export type OrgInfo = { 
 /**
@@ -121,7 +121,12 @@ links: boolean,
  * What agents started in its projects may do, on every member's
  * machine (ADR 0065).
  */
-policy: Policy, };
+policy: Policy, 
+/**
+ * The remote patterns it claims: members' clones of a matching project
+ * are in its workspace, under its policy (ADR 0172).
+ */
+claims: Array<string>, };
 
 export type OrgMember = { user: string, role: OrgRole, };
 
@@ -2422,7 +2427,12 @@ server: ServerBinding | null, rules: Array<MatchRule>, defaults: Defaults,
  * Given to every agent started in it, such as its own
  * `CLAUDE_CONFIG_DIR`.
  */
-env: { [key in string]: string }, policy: Policy, };
+env: { [key in string]: string }, policy: Policy, 
+/**
+ * Set when its server made it for its org: what the server sets here,
+ * read-only on this machine (ADR 0172).
+ */
+org?: OrgPart | null, };
 
 export type FolderRule = { 
 /**
@@ -2503,6 +2513,8 @@ export type Workspaces = {
 default: WorkspaceId, workspaces: Array<Workspace>, };
 
 export type ServerBinding = { url: string, };
+
+export type OrgPart = { claims: Array<string>, };
 
 export type MatchRule = { "kind": "remote", "pattern": string } | { "kind": "folder", "pattern": string };
 
@@ -2687,7 +2699,7 @@ export type SandboxChoice = { on: boolean, network: Network, devices: Devices, g
 
 export type OrgPolicy = { org: string, server: string, policy: Policy, };
 
-export type Why = { "kind": "chosen" } | { "kind": "rule", "rule": MatchRule } | { "kind": "default" };
+export type Why = { "kind": "chosen" } | { "kind": "claim", "rule": string } | { "kind": "rule", "rule": MatchRule } | { "kind": "default" };
 
 export type WorkspaceId = string;
 

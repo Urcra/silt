@@ -18,7 +18,7 @@ import { keys, message } from '../query'
 import { PRESET_LABELS, rulesLine, serverLine, within } from '../rules'
 import { serverName } from '../served'
 import { SETTINGS_HEADING } from '../settingsContext'
-import { Button, EmptyState, Input, Select, cx, toast } from '../ui'
+import { Button, EmptyState, Icon, Input, Select, cx, toast } from '../ui'
 import { settingLabel } from '../agentSettings'
 import { parseLimit } from '../recordLimit'
 import { WorkspaceRecordLimit } from './RecordLimit'
@@ -100,6 +100,10 @@ export function WorkspacesSettings() {
     setNewName('')
   }
   const locked = Boolean(org?.policy.home_locked)
+  // The org's workspace: its server sets its name, server and claims (ADR 0172).
+  const held = Boolean(workspace.org && workspace.server)
+  const claims = workspace.org?.claims ?? []
+  const setBy = `Set by ${workspace.name}`
   const effective = shown?.effective ?? workspace.policy
   return (
     <section aria-label="Workspaces" className="flex flex-col gap-5">
@@ -148,15 +152,30 @@ export function WorkspacesSettings() {
         </form>
       </div>
 
+      {held && (
+        <p role="note" className="rounded-md bg-info-tint px-3 py-2 text-sm text-info">
+          {shown?.waiting_for_policy
+            ? `Waiting for ${workspace.name}'s policy. Agents in its projects can't start until it arrives.`
+            : `Managed by ${workspace.name}. Its server sets the name, the server and the projects it claims.`}
+        </p>
+      )}
+
       <div className="flex flex-wrap items-center gap-3">
         <WorkspaceBadge name={workspace.name} size={32} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <Input
-            aria-label="workspace name"
-            value={workspace.name}
-            onChange={(event) => change({ name: event.target.value })}
-            className="max-w-xs text-base font-medium"
-          />
+          {held ? (
+            <span className="flex items-baseline gap-2">
+              <span className="text-base font-medium">{workspace.name}</span>
+              <span className={SUB}>{setBy}</span>
+            </span>
+          ) : (
+            <Input
+              aria-label="workspace name"
+              value={workspace.name}
+              onChange={(event) => change({ name: event.target.value })}
+              className="max-w-xs text-base font-medium"
+            />
+          )}
           <span className={cx(SUB, 'mt-1 font-mono')}>
             {shown
               ? `${shown.projects.length} ${shown.projects.length === 1 ? 'project' : 'projects'} · ${serverLine(shown)}`
@@ -166,15 +185,17 @@ export function WorkspacesSettings() {
         {workspace.id !== file.default && (
           <>
             <Button onClick={() => setDraft({ ...file, default: workspace.id })}>Make default</Button>
-            <Button
-              variant="ghost"
-              onClick={() => {
-                setDraft({ ...file, workspaces: file.workspaces.filter((candidate) => candidate.id !== workspace.id) })
-                setPicked(file.default)
-              }}
-            >
-              Remove
-            </Button>
+            {!held && (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setDraft({ ...file, workspaces: file.workspaces.filter((candidate) => candidate.id !== workspace.id) })
+                  setPicked(file.default)
+                }}
+              >
+                Remove
+              </Button>
+            )}
           </>
         )}
       </div>
@@ -189,7 +210,7 @@ export function WorkspacesSettings() {
             <span className="flex flex-wrap gap-1.5">
               <Select
                 aria-label="server"
-                disabled={locked}
+                disabled={locked || held}
                 value={workspace.server?.url ?? ''}
                 onChange={(event) => change({ server: event.target.value ? { url: event.target.value } : null })}
               >
@@ -202,18 +223,31 @@ export function WorkspacesSettings() {
               </Select>
             </span>
             <span className={SUB}>
-              {locked
-                ? `${org!.org} keeps its projects on ${serverName(org!.server)}: no other server, and not this machine only.`
-                : workspace.server
-                  ? `${org ? `${org.org}'s` : "The server's org"} policy applies here too.`
-                  : 'Threads stay on this machine.'}
+              {held
+                ? `${setBy}. ${org?.policy.home_locked ? 'No other server, and not this machine only.' : 'Its policy applies here.'}`
+                : locked
+                  ? `${org!.org} keeps its projects on ${serverName(org!.server)}: no other server, and not this machine only.`
+                  : workspace.server
+                    ? `${org ? `${org.org}'s` : "The server's org"} policy applies here too.`
+                    : 'Threads stay on this machine.'}
             </span>
           </span>
         </div>
       </Section>
 
       <Section title="Which projects belong here">
-        {workspace.rules.length === 0 && (
+        {claims.map((claim) => (
+          <div key={`claim${claim}`} className="flex items-center gap-2 border-b border-line-subtle px-4 py-2.5 last:border-b-0">
+            <span className="rounded-sm border border-line px-1.5 font-mono text-2xs text-fg-2">remote</span>
+            <span className="min-w-0 flex-1 truncate font-mono text-xs">{claim}</span>
+            <span className={SUB}>{projectsClaimed(shown, claim)}</span>
+            <span className={cx(SUB, 'flex items-center gap-1')}>
+              <Icon name="lock" className="h-3 w-3" />
+              {setBy}
+            </span>
+          </div>
+        ))}
+        {workspace.rules.length === 0 && claims.length === 0 && (
           <p className="px-4 py-3 text-sm text-fg-2">
             {workspace.id === file.default
               ? 'No rules needed: as the default, it has every project no other workspace’s rules match, and those you put here yourself.'
@@ -240,6 +274,7 @@ export function WorkspacesSettings() {
         <AddRule onAdd={(rule) => change({ rules: [...workspace.rules, rule] })} />
       </Section>
       <p className={cx(SUB, '-mt-3')}>
+        {held && `Projects matching ${workspace.name}'s claims always belong here, whichever workspace you choose for them. `}
         A remote's <code className="font-mono">*</code> is one part of its path, and a trailing{' '}
         <code className="font-mono">**</code> any number of them; a folder covers everything under it. The most specific rule
         wins: a remote beats a folder, a longer match beats a shorter one. A project you put in a workspace yourself ignores
@@ -556,8 +591,16 @@ function Rule({ name, mine, theirs, effect }: { name: string; mine: ReactNode; t
 }
 
 function projectsBy(view: WorkspaceView | undefined, rule: MatchRule): string {
-  const count =
-    view?.projects.filter((project) => project.why.kind === 'rule' && project.why.rule.pattern === rule.pattern).length ?? 0
+  return projectCount(
+    view?.projects.filter((project) => project.why.kind === 'rule' && project.why.rule.pattern === rule.pattern).length ?? 0,
+  )
+}
+
+function projectsClaimed(view: WorkspaceView | undefined, claim: string): string {
+  return projectCount(view?.projects.filter((project) => project.why.kind === 'claim' && project.why.rule === claim).length ?? 0)
+}
+
+function projectCount(count: number): string {
   return count === 0 ? 'no projects yet' : count === 1 ? '1 project' : `${count} projects`
 }
 
