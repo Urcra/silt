@@ -12,6 +12,7 @@ Orgs came with accounts (ADR 0013) and were left alone while capture, sync and t
 - **Binding to an org means syncing to it.** Nothing lets a company set rules for its people's agents without also receiving their threads. Nothing on the server limits what members push.
 - **One cap on presets.** A company that lets agents act freely inside Silt's sandbox, but not outside it, can't say so.
 - **Running an org takes the host.** Invites, accounts and passwords are `silt server` commands on the server's host. Only members, teams and the policy are in the web UI.
+- **Teams were never decided for this.** They only narrow who sees a project's threads, which matters only once threads sync.
 
 What companies need first is narrower: rules for the agents their people run, kept in force on every member's machine, with the company choosing what, if anything, reaches its server.
 
@@ -21,17 +22,19 @@ Nobody runs orgs yet, so this needs no migration.
 ### A server is one org
 - **Roles: admins and members.** Today's `admin` flag is the admin role. `silt server init` makes the first admin; the host's `silt server` commands stay, as a way back in.
 - **Admins run the org from the web UI:** Settings › Server, in the daemon's web UI and the hosted app, where Settings › Orgs was. Its sections:
-  - **Members and teams.** Removing a member revokes their devices and browser sessions.
+  - **Members.** Removing a member revokes their devices and browser sessions.
   - **Invites.** An expiring link that makes an account and signs it in, whatever the sign-up policy.
   - **Accounts.** Disable, sign out everywhere, reset a password.
   - **Machines.** Each member's devices, and whether each runs the current policy. When each was last seen shows only if an admin turns on **Show when machines were last seen**, which is off by default: when someone works is their own business.
   - **Policy**, **Claimed projects** (below) and **Sync**.
-- **The server holds what orgs did:** its name, policy, teams and default visibility, and whether read-only links are allowed. `org` visibility means everyone on the server.
+- **The server holds what orgs did:** its name, policy and default visibility, and whether read-only links are allowed.
+- **Visibility is `private` or `org`,** and `org` means everyone on the server.
 - **Gone:**
   - the `orgs` and `org_members` tables;
   - `silt org create|add|remove`, which become `silt server admin|member` on the server's API;
   - `silt project move` and project placement;
   - the `default` org;
+  - teams, `silt team` and the `team:<name>` visibility, for now;
   - workspaces' `--org`, and the org level of the web UI's workspace switcher.
 - **Someone in several orgs signs in to several servers**, which ADR 0032 already allows.
 
@@ -74,7 +77,7 @@ Nobody runs orgs yet, so this needs no migration.
 - **By default, only policy.** A member's machine signs in, fetches the policy, claims and sync level, and says which version of the policy it runs. It registers no threads, pushes no deltas or blobs, and reports no agents.
 - **Admins turn on more,** in Settings › Server › Sync:
   - **Whole threads.** Their deltas and blobs: files, transcript, artifacts, merge requests and comments. This brings handoff, forks, merge requests, comments, search, notifications and read-only links.
-  - **Published artifacts,** without whole threads. A person publishes one artifact's version on purpose. The server keeps that version and its assets, for the people the publisher chooses: a team, everyone on the server, or a read-only link where links are allowed.
+  - **Published artifacts,** without whole threads. A person publishes one artifact's version on purpose. The server keeps that version and its assets, for everyone on the server, or through a read-only link where links are allowed.
   - **Last seen times,** for admins: when each member's machine last reached the server. The server keeps that time anyway, to lapse unused device tokens (ADR 0013); this only decides whether admins see it.
   - **Agent status,** without whole threads. The control channel's reports (ADR 0026), and the phones' Web Push that follows from them (ADR 0028). Reports carry permission requests' titles and questions' text, so this is content too.
 - **Threads sync whole or not at all.** A thread's files, transcript, artifacts, merge requests and comments are one log. A server holding only some kinds of delta would keep a copy nobody could resume or fork from. Merge requests need whole threads.
@@ -107,3 +110,4 @@ Nobody runs orgs yet, so this needs no migration.
 - **Docs:** self-hosting.md's orgs section, sharing.md, servers.md and workspaces.md are rewritten, and `docs/reference/cli.md` is regenerated.
 - **UI first:** the admin screens are mocked up before they're built, each in its empty, loading, error and full states, in light and dark.
 - **Sensitive projects come later,** in a record of their own: projects a server or a member marks, held to a second policy such as local models only (#620).
+- **Teams can come back** if orgs need to narrow visibility within one server once threads sync; nothing here depends on them.
