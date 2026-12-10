@@ -254,8 +254,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/cloud", get(cloud_launches).post(cloud_start))
         .route("/api/threads/{id}/cloud/send", post(cloud_send))
         .route("/api/projects", get(projects).post(add_clone))
-        .route("/api/orgs", get(orgs))
-        .route("/api/orgs/change", post(org_change))
+        .route("/api/org", get(org))
+        .route("/api/org/change", post(org_change))
         .route("/api/me/notifications", get(notification_settings).put(notification_setting))
         .route("/api/devices", get(devices))
         .route("/api/pair", post(pair_phone))
@@ -2176,8 +2176,8 @@ impl OnServer {
     }
 }
 
-async fn orgs(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
-    ask(&web, on.ask(Request::Orgs)).await
+async fn org(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
+    ask(&web, on.ask(Request::Org)).await
 }
 
 async fn org_change(

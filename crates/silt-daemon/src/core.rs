@@ -110,10 +110,11 @@ pub enum Event {
         listing: Result<Listing, String>,
         requested: Instant,
     },
-    /// The policies of a server's orgs, as it answered (ADR 0065).
-    OrgPolicies {
+    /// A server's org policy, as it answered (ADR 0065, ADR 0172).
+    OrgPolicy {
         server: String,
-        policies: Vec<(String, silt_workspace::Policy)>,
+        org: String,
+        policy: Box<silt_workspace::Policy>,
     },
     /// What the server took of this person's thread states and seen marks,
     /// and all it holds of them (ADR 0024).
@@ -331,7 +332,7 @@ pub struct Core {
     /// when capture needs them.
     pub(crate) workspace_choices_loaded: bool,
     /// Org policies as last fetched, by server and org.
-    pub(crate) org_policies: HashMap<(String, String), silt_workspace::OrgPolicy>,
+    pub(crate) org_policies: HashMap<String, silt_workspace::OrgPolicy>,
     /// The server the request being handled asks, for what belongs to no
     /// thread; see [`Core::asked_remote`].
     pub(crate) asked_server: Option<String>,
@@ -1931,7 +1932,7 @@ impl Core {
             Request::CloudLaunches => Response::ok(self.cloud_launches()),
             Request::CloudSend { thread, text } => return answer_later(reply, self.cloud_send(&thread, &text)),
             Request::Projects => return answer_later(reply, Ok(self.projects())),
-            Request::Orgs => return answer_later(reply, self.orgs()),
+            Request::Org => return answer_later(reply, self.org()),
             Request::Devices => return answer_later(reply, self.devices()),
             Request::PairPhone => return answer_later(reply, self.pair_phone()),
             Request::LanStatus => Response::ok(self.lan.view()),

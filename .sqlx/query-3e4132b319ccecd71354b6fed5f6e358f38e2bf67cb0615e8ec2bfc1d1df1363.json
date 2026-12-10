@@ -1,38 +1,38 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT u.name, m.role FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY u.name",
+  "query": "SELECT repo, visibility FROM projects",
   "describe": {
     "columns": [
       {
-        "name": "name",
+        "name": "repo",
         "ordinal": 0,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "users",
-            "name": "name"
+            "table": "projects",
+            "name": "repo"
           }
         }
       },
       {
-        "name": "role",
+        "name": "visibility",
         "ordinal": 1,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "org_members",
-            "name": "role"
+            "table": "projects",
+            "name": "visibility"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false,
-      false
+      true
     ]
   },
-  "hash": "35f395275c05dc4667e337a783cff4cd25a34a9470b33e7c5f7678b7c9342162"
+  "hash": "3e4132b319ccecd71354b6fed5f6e358f38e2bf67cb0615e8ec2bfc1d1df1363"
 }

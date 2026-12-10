@@ -316,45 +316,28 @@ Sign a paired phone out
 
 ## `silt org`
 
-Orgs on the server: who is in them and what they default to
+The server's org: a server is one org, with its members, defaults and policy
 
-### `silt org list`
+### `silt org show`
 
-List your orgs with their members, teams and projects
+Show the server's org: its members, projects and defaults
 
-### `silt org create`
+### `silt org name`
 
-Create an org (server admins)
+Name the org (admins); an empty name shows the server's address
 
-- `<ORG>`
-
-### `silt org add`
-
-Add a user to an org, or change their role
-
-- `<ORG>`
-- `<USER>`
-- `--owner`: Make them an owner, who manages the org
-
-### `silt org remove`
-
-Remove a user from an org
-
-- `<ORG>`
-- `<USER>`
+- `<NAME>`
 
 ### `silt org default`
 
-What new projects of the org default to: `private`, `org` or `team:<name>`
+What the org's projects default to: `private` or `org` (admins)
 
-- `<ORG>`
 - `<VISIBILITY>`
 
 ### `silt org policy`
 
-Set the org's policy for agents started in its projects on members' machines (owners); rules not given restrict nothing
+Set the org's policy for agents started on members' machines (admins); rules not given restrict nothing
 
-- `<ORG>`
 - `--agents <AGENTS>`: The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode)
 - `--no-custom-agents`: Refuse the agents of a machine's agents.json
 - `--max-preset <MAX_PRESET>`: The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto or full_access
@@ -376,45 +359,9 @@ Set the org's policy for agents started in its projects on members' machines (ow
 - `--refuse-opaque`: No plugin call may have an effect Silt can't check, such as TCP, SSH or a local MCP server's
 - `--refuse-reach`: No plugin may widen an agent's sandbox, as Folders does
 
-## `silt team`
-
-Teams within an org, for `team:<name>` visibility
-
-### `silt team create`
-
-
-- `<ORG>`
-- `<TEAM>`
-
-### `silt team delete`
-
-
-- `<ORG>`
-- `<TEAM>`
-
-### `silt team add`
-
-
-- `<ORG>`
-- `<TEAM>`
-- `<USER>`
-
-### `silt team remove`
-
-
-- `<ORG>`
-- `<TEAM>`
-- `<USER>`
-
 ## `silt project`
 
 The project (repository, or folder without git) here
-
-### `silt project move`
-
-Move the project here into an org; one without a remote needs a server home first
-
-- `<ORG>`
 
 ### `silt project set`
 
@@ -481,8 +428,7 @@ List the workspaces, their servers, rules and projects
 Make a workspace
 
 - `<NAME>`
-- `--server <SERVER>`: The server its threads sync with, one signed in to
-- `--org <ORG>`: The org on that server its projects belong to, whose policy then applies
+- `--server <SERVER>`: The server its threads sync with, one signed in to; its org's policy applies there
 - `--local`: Keep its threads on this machine
 - `--local-only`: Keep its threads on this machine, with only local models answering
 - `--remote <REMOTES>`: Put projects whose remote matches in it, such as `github.com/acme/*`; repeatable
@@ -995,7 +941,6 @@ Put a backup in place as the server's data; stop the server first
 Print a sign-up link for one person
 
 - `--data <DATA>`
-- `--org <ORG>`: Org the person joins
 - `--days <DAYS>`
 
 ## `silt sync`

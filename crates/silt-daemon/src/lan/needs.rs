@@ -130,7 +130,7 @@ impl Request {
             | Self::CloudLaunches { .. }
             | Self::Projects { .. }
             | Self::ThreadState { .. }
-            | Self::Orgs { .. }
+            | Self::Org { .. }
             | Self::NotificationSettings { .. }
             | Self::NotificationSetting { .. }
             | Self::Devices { .. }

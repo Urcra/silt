@@ -1,4 +1,4 @@
-//! Projects as their orgs' members see them (ADR 0023).
+//! Projects as the org's members see them (ADR 0023, ADR 0172).
 
 use std::collections::HashMap;
 
@@ -13,8 +13,8 @@ use sqlx::sqlite::SqlitePool;
 
 use crate::{ApiError, Caller, Server, UserId, bad_request, forbidden, id_bytes, not_found};
 
-/// The projects of the caller's orgs, with how many of their threads the
-/// caller can see.
+/// The org's projects, with how many of their threads the caller can see.
+/// Chats and memory are no project's.
 pub(crate) async fn list(
     State(server): State<Server>,
     Extension(caller): Extension<Caller>,
@@ -33,22 +33,18 @@ pub(crate) async fn list(
         }
     }
     let rows = sqlx::query!(
-        r#"SELECT p.repo AS "repo!", o.name AS org, p.name, p.origin_url, p.visibility, p.default_agent, p.default_preset,
-            p.git_notes, p.forge_comments AS "forge_comments: bool"
-        FROM projects p LEFT JOIN orgs o ON o.id = p.org_id
-        WHERE p.org_id IN (SELECT org_id FROM org_members WHERE user_id = ?)
-        ORDER BY p.repo"#,
-        caller.user,
+        r#"SELECT repo AS "repo!", name, origin_url, visibility, default_agent, default_preset, git_notes,
+            forge_comments AS "forge_comments: bool"
+        FROM projects ORDER BY repo"#,
     )
     .fetch_all(db)
     .await?;
     let projects = rows
         .into_iter()
-        .filter(|row| !row.repo.is_empty())
+        .filter(|row| !row.repo.is_empty() && !silt_types::is_personal(&row.repo))
         .map(|row| ProjectInfo {
             name: row.name.unwrap_or_else(|| project_name(&row.repo)),
             threads: seen.get(&row.repo).copied().unwrap_or_default(),
-            org: row.org,
             origin_url: row.origin_url,
             visibility: row.visibility.and_then(|visibility| visibility.parse::<Visibility>().ok()),
             default_agent: row.default_agent,
@@ -102,7 +98,7 @@ pub(crate) async fn move_chat(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    crate::orgs::place_project(db, repo, caller.user).await?;
+    crate::orgs::note_project(db, repo).await?;
     if let Some(origin_url) = body.origin_url {
         note_origin(db, repo, &silt_proto::shareable_url(&origin_url)).await?;
     }
@@ -128,14 +124,9 @@ pub(crate) struct SettingsChange {
     pub forge_comments: Option<bool>,
 }
 
-pub(crate) async fn change_settings(db: &SqlitePool, caller: UserId, repo: &str, change: SettingsChange) -> Result<(), ApiError> {
+pub(crate) async fn change_settings(db: &SqlitePool, repo: &str, change: SettingsChange) -> Result<(), ApiError> {
     let SettingsChange { name, default_agent, default_preset, git_notes, forge_comments } = change;
-    let org = sqlx::query_scalar!("SELECT org_id FROM projects WHERE repo = ?", repo)
-        .fetch_optional(db)
-        .await?
-        .flatten()
-        .ok_or_else(not_found)?;
-    crate::orgs::require_owner(db, org, caller).await?;
+    sqlx::query_scalar!("SELECT 1 FROM projects WHERE repo = ?", repo).fetch_optional(db).await?.ok_or_else(not_found)?;
     let (name, agent, preset) = (cleared(name), cleared(default_agent), cleared(default_preset));
     if name.as_ref().and_then(Option::as_ref).is_some_and(|name| name.chars().count() > 100) {
         return Err(bad_request("a project's name is at most 100 characters"));

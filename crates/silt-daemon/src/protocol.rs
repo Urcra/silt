@@ -1232,8 +1232,8 @@ pub enum Request {
         thread: String,
         change: StateChange,
     },
-    /// The person's orgs, their members, teams and projects.
-    Orgs,
+    /// The server's org, its members and projects (ADR 0172).
+    Org,
     /// Which kinds of notification notify the person, on the server.
     NotificationSettings,
     NotificationSetting {
@@ -1296,7 +1296,7 @@ pub enum Request {
     DeviceRevoke {
         id: String,
     },
-    /// Changes an org, a team or a project's place, on the server.
+    /// Changes the server's org or a project's settings, on the server.
     OrgChange {
         change: silt_proto::OrgChange,
     },
@@ -3365,7 +3365,6 @@ mod tests {
             silt_proto::OrgInfo::decl(&config),
             silt_proto::OrgMember::decl(&config),
             silt_proto::OrgRole::decl(&config),
-            silt_proto::TeamInfo::decl(&config),
             silt_proto::Presence::decl(&config),
             silt_proto::PresenceReply::decl(&config),
             silt_proto::ThreadStatus::decl(&config),

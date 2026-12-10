@@ -249,15 +249,10 @@ impl Core {
 }
 
 impl Core {
-    /// The person's orgs, as the server has them.
-    pub(crate) fn orgs(
-        &self,
-    ) -> Result<impl Future<Output = Result<Vec<silt_proto::OrgInfo>, CoreError>> + Send + 'static, CoreError> {
+    /// The server's org, as it has it: a server is one org (ADR 0172).
+    pub(crate) fn org(&self) -> Result<impl Future<Output = Result<silt_proto::OrgInfo, CoreError>> + Send + 'static, CoreError> {
         let remote = self.signed_in()?;
-        Ok(async move {
-            let reply = remote.orgs().await.map_err(|source| CoreError::Server { doing: "list your orgs", source })?;
-            Ok(reply.orgs)
-        })
+        Ok(async move { remote.org().await.map_err(|source| CoreError::Server { doing: "read the server's org", source }) })
     }
 
     /// Passes an org change to the server, which checks who may make it.
@@ -355,7 +350,6 @@ fn project(repo: &str) -> Project {
     Project {
         repo: repo.to_owned(),
         name: project_name(repo),
-        org: None,
         origin_url: None,
         visibility: None,
         default_agent: None,
@@ -440,7 +434,6 @@ fn merged(servers: Vec<(String, Vec<ProjectInfo>)>, local: Vec<Project>) -> Vec<
                 clone: mine.and_then(|mine| mine.clone.clone()),
                 repo: info.repo,
                 name: info.name,
-                org: info.org,
                 visibility: info.visibility,
                 default_agent: info.default_agent,
                 default_preset: info.default_preset,
@@ -469,7 +462,6 @@ mod tests {
     fn info(repo: &str, threads: u32) -> ProjectInfo {
         ProjectInfo {
             repo: repo.into(),
-            org: Some("acme".into()),
             name: project_name(repo),
             origin_url: None,
             visibility: None,
@@ -501,7 +493,7 @@ mod tests {
         assert_eq!(api.default_agent.as_deref(), Some("claude-acp"));
         assert_eq!(api.origin_url.as_deref(), Some("https://github.com/acme/api.git"));
         assert_eq!(api.server.as_deref(), Some("https://work.example"));
-        assert_eq!((projects[1].org.as_deref(), projects[1].threads, projects[1].server.as_deref()), (None, 9, None));
+        assert_eq!((projects[1].threads, projects[1].server.as_deref()), (9, None));
         assert_eq!(projects[2].clone, None);
     }
 

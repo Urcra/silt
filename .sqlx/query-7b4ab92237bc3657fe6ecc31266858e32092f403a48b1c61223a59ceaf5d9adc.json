@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT 1 FROM projects WHERE repo = ? AND org_id IS NOT NULL",
+  "query": "SELECT 1 FROM projects WHERE repo = ?",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "a3f8b35f4bf5e6fd2578b14d6a3b4dbcb4ab9a224cd2147ee5131aaa8d377dab"
+  "hash": "7b4ab92237bc3657fe6ecc31266858e32092f403a48b1c61223a59ceaf5d9adc"
 }

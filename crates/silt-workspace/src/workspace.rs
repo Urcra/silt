@@ -62,14 +62,12 @@ impl fmt::Display for WorkspaceId {
     }
 }
 
-/// The server a workspace's threads sync with, and the org they belong to
-/// there.
+/// The server a workspace's threads sync with. A server is one org, whose
+/// policy applies in the workspace (ADR 0172).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ServerBinding {
     pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub org: Option<String>,
 }
 
 /// What puts a project in a workspace without the person choosing.
@@ -541,7 +539,7 @@ mod tests {
     #[test]
     fn the_file_reads_back() {
         let mut all = sample();
-        all.workspaces[1].server = Some(ServerBinding { url: "https://silt.acme.dev".into(), org: Some("acme".into()) });
+        all.workspaces[1].server = Some(ServerBinding { url: "https://silt.acme.dev".into() });
         all.workspaces[1].env.insert("CLAUDE_CONFIG_DIR".into(), "/home/me/.config/silt/work/claude".into());
         let json = serde_json::to_string_pretty(&all).unwrap();
         assert!(json.contains(r#""kind": "remote""#), "{json}");

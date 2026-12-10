@@ -117,6 +117,11 @@ pub(crate) fn why_text(why: &Why) -> String {
     }
 }
 
+/// The source of a policy not fetched yet, before its org's name is known.
+fn not_fetched(server: &str) -> Source {
+    Source::Org { org: "the org".into(), server: server.to_owned() }
+}
+
 fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -126,7 +131,7 @@ impl Core {
     /// default sign-in.
     pub(crate) fn workspaces(&self) -> Workspaces {
         self.workspaces.clone().unwrap_or_else(|| {
-            Workspaces::single(self.default_remote().map(|remote| ServerBinding { url: remote.config.url.clone(), org: None }))
+            Workspaces::single(self.default_remote().map(|remote| ServerBinding { url: remote.config.url.clone() }))
         })
     }
 
@@ -182,16 +187,11 @@ impl Core {
         })
     }
 
-    /// The org policy that applies in `workspace`: `Err` while it's bound to
-    /// an org whose policy this machine hasn't fetched yet.
+    /// The org policy that applies in `workspace`, its server's: a server is
+    /// one org (ADR 0172). `Err` until this machine has fetched it.
     fn org_policy(&self, workspace: &Workspace) -> Option<Result<&OrgPolicy, Source>> {
         let binding = workspace.server.as_ref()?;
-        let org = binding.org.as_ref()?;
-        Some(
-            self.org_policies
-                .get(&(binding.url.clone(), org.clone()))
-                .ok_or_else(|| Source::Org { org: org.clone(), server: binding.url.clone() }),
-        )
+        Some(self.org_policies.get(&binding.url).ok_or_else(|| not_fetched(&binding.url)))
     }
 
     /// The rules of `workspace`: its own and its org's.
@@ -353,49 +353,21 @@ impl Core {
         silt_agents::set_workspace_homes(homes);
     }
 
-    /// Whether a workspace is bound to an org on `server`, whose policy is
-    /// then fetched with its listing.
-    pub(crate) fn binds_an_org(&self, server: &str) -> bool {
-        self.workspaces.as_ref().is_some_and(|all| {
-            all.workspaces
-                .iter()
-                .any(|workspace| workspace.server.as_ref().is_some_and(|binding| binding.url == server && binding.org.is_some()))
-        })
-    }
-
-    /// Keeps the org policies `server` answered with, for the orgs a
-    /// workspace is bound to.
-    pub(crate) async fn org_policies_fetched(&mut self, server: &str, policies: Vec<(String, Policy)>) {
-        let bound: BTreeSet<String> = self
-            .workspaces()
-            .workspaces
-            .iter()
-            .filter_map(|workspace| workspace.server.as_ref())
-            .filter(|binding| binding.url == server)
-            .filter_map(|binding| binding.org.clone())
-            .collect();
-        let mut changed = false;
-        for (org, policy) in policies.into_iter().filter(|(org, _)| bound.contains(org)) {
-            let key = (server.to_owned(), org.clone());
-            if self.org_policies.get(&key).is_some_and(|kept| kept.policy == policy) {
-                continue;
-            }
-            let json = serde_json::to_string(&policy).unwrap_or_else(|_| "{}".into());
-            if let Err(error) = self.store.set_org_policy(server, &org, &json, crate::core::now_ms()).await {
-                tracing::warn!(%error, "could not keep an org's policy");
-                continue;
-            }
-            self.org_policies.insert(key, OrgPolicy { org, server: server.to_owned(), policy });
-            changed = true;
+    /// Keeps the org policy `server` answered with.
+    pub(crate) async fn org_policy_fetched(&mut self, server: &str, org: String, policy: Policy) {
+        if self.org_policies.get(server).is_some_and(|kept| kept.org == org && kept.policy == policy) {
+            return;
         }
+        let json = serde_json::to_string(&policy).unwrap_or_else(|_| "{}".into());
+        if let Err(error) = self.store.set_org_policy(server, &org, &json, crate::core::now_ms()).await {
+            tracing::warn!(%error, "could not keep an org's policy");
+            return;
+        }
+        self.org_policies.insert(server.to_owned(), OrgPolicy { org, server: server.to_owned(), policy });
         // The daemon's other side reads them again from the store.
-        if changed {
-            self.store.records_changed();
-        }
-        if changed {
-            self.announce(crate::protocol::BusEvent::Threads);
-            self.install_org_plugins();
-        }
+        self.store.records_changed();
+        self.announce(crate::protocol::BusEvent::Threads);
+        self.install_org_plugins();
     }
 
     /// Installs, in the background, the plugins orgs' policies name for
@@ -405,8 +377,8 @@ impl Core {
     pub(crate) fn install_org_plugins(&self) {
         let mut wanted: Vec<(String, silt_workspace::OrgPlugin, Vec<String>)> = Vec::new();
         for workspace in &self.workspaces().workspaces {
-            let Some(org) = workspace.server.as_ref().and_then(|binding| binding.org.clone()) else { continue };
             let Some(Ok(policy)) = self.org_policy(workspace) else { continue };
+            let org = policy.org.clone();
             for plugin in &policy.policy.plugins.install {
                 match wanted.iter_mut().find(|(by, kept, _)| *by == org && kept == plugin) {
                     Some((_, _, workspaces)) => workspaces.push(workspace.id.as_str().to_owned()),
@@ -445,7 +417,7 @@ impl Core {
             .into_iter()
             .filter_map(|(server, org, policy)| {
                 let policy = serde_json::from_str::<Policy>(&policy).ok()?;
-                Some(((server.clone(), org.clone()), OrgPolicy { org, server, policy }))
+                Some((server.clone(), OrgPolicy { org, server, policy }))
             })
             .collect();
         Ok(())
@@ -854,10 +826,7 @@ pub async fn run_rules(
     let store = silt_store::Store::open(data_dir).await?;
     let all = load(data_dir).unwrap_or_else(|| {
         Workspaces::single(
-            crate::remote::load_sign_ins(data_dir)
-                .into_iter()
-                .next()
-                .map(|sign_in| ServerBinding { url: sign_in.url, org: None }),
+            crate::remote::load_sign_ins(data_dir).into_iter().next().map(|sign_in| ServerBinding { url: sign_in.url }),
         )
     });
     let record = match thread {
@@ -897,14 +866,14 @@ pub async fn run_rules(
     };
     let workspace = choosing(&workspace, choice);
     let org = match &workspace.server {
-        Some(ServerBinding { url, org: Some(org) }) => {
-            let fetched = store.org_policies().await?.into_iter().find(|(server, name, _)| server == url && name == org);
-            Some(match fetched.and_then(|(_, _, policy)| serde_json::from_str::<Policy>(&policy).ok()) {
-                Some(policy) => Ok(OrgPolicy { org: org.clone(), server: url.clone(), policy }),
-                None => Err(Source::Org { org: org.clone(), server: url.clone() }),
+        Some(ServerBinding { url }) => {
+            let fetched = store.org_policies().await?.into_iter().find(|(server, _, _)| server == url);
+            Some(match fetched.and_then(|(_, org, policy)| Some((org, serde_json::from_str::<Policy>(&policy).ok()?))) {
+                Some((org, policy)) => Ok(OrgPolicy { org, server: url.clone(), policy }),
+                None => Err(not_fetched(url)),
             })
         }
-        _ => None,
+        None => None,
     };
     let rules = Rules {
         workspace: &workspace.name,

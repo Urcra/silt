@@ -1,7 +1,8 @@
-//! Who sees what (ADR 0010, ADR 0013). Visibility is per thread: the
-//! thread's own setting, else its source's for a fork, else its project's,
-//! else the default of the org the project belongs to. Only members of
-//! that org see anything of it, and only the owner sees a private thread.
+//! Who sees what (ADR 0010, ADR 0013, ADR 0172). Visibility is per thread:
+//! the thread's own setting, else its source's for a fork, else its
+//! project's, else the org's default. A server is one org, so `org` means
+//! everyone on it; only the owner sees a private thread, and a chat or a
+//! person's memory belongs to no project anyone else sees.
 //! A delta of a hidden thread still reaches a user when a thread they see
 //! builds on it (a pull or a merge) or when it is offered to such a thread
 //! in a merge request, since that is how private work gets shared.
@@ -25,11 +26,6 @@ struct ThreadRow {
     repo: String,
 }
 
-struct Project {
-    org: Option<i64>,
-    setting: Option<Visibility>,
-}
-
 /// What one user can see.
 #[derive(Debug, Default)]
 pub(crate) struct Viewer {
@@ -46,13 +42,10 @@ pub(crate) struct Viewer {
 /// What one user's visibility is decided from.
 #[derive(Default)]
 struct Facts {
-    projects: HashMap<String, Project>,
-    /// Each org's default visibility.
-    defaults: HashMap<i64, Visibility>,
-    /// The user's orgs.
-    orgs: HashSet<i64>,
-    /// The user's teams, by org.
-    teams: HashSet<(i64, String)>,
+    /// Each project's own setting.
+    projects: HashMap<String, Option<Visibility>>,
+    /// The org's default, for a project without its own.
+    default: Option<Visibility>,
     /// Threads that aren't deleted.
     threads: HashMap<ThreadId, ThreadRow>,
     /// Families the user started.
@@ -68,32 +61,13 @@ fn level(text: Option<String>) -> Option<Visibility> {
 impl Facts {
     /// `forks` maps each fork to its source.
     async fn load(db: &SqlitePool, user: UserId, forks: &HashMap<ThreadId, ThreadId>) -> Result<Self, sqlx::Error> {
-        let projects: HashMap<String, Project> = sqlx::query!("SELECT repo, org_id, visibility FROM projects")
+        let projects: HashMap<String, Option<Visibility>> = sqlx::query!("SELECT repo, visibility FROM projects")
             .fetch_all(db)
             .await?
             .into_iter()
-            .map(|row| (row.repo, Project { org: row.org_id, setting: level(row.visibility) }))
+            .map(|row| (row.repo, level(row.visibility)))
             .collect();
-        let defaults: HashMap<i64, Visibility> = sqlx::query!(r#"SELECT id AS "id!", default_visibility FROM orgs"#)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .map(|row| (row.id, level(Some(row.default_visibility)).unwrap_or(Visibility::Org)))
-            .collect();
-        let orgs: HashSet<i64> = sqlx::query_scalar!("SELECT org_id FROM org_members WHERE user_id = ?", user)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect();
-        let teams: HashSet<(i64, String)> = sqlx::query!(
-            "SELECT t.org_id, t.name FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.user_id = ?",
-            user
-        )
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .map(|row| (row.org_id, row.name))
-        .collect();
+        let default = Some(crate::orgs::settings(db).await?.default_visibility);
         let threads: HashMap<ThreadId, ThreadRow> = sqlx::query!(
             r#"SELECT id, family_id, owner_id AS "owner_id: UserId", visibility, repo FROM threads WHERE deleted_ms IS NULL"#
         )
@@ -120,19 +94,17 @@ impl Facts {
             .collect();
         let known_threads =
             sqlx::query_scalar!("SELECT id FROM threads").fetch_all(db).await?.iter().map(|id| ThreadId(id_from(id))).collect();
-        Ok(Self { projects, defaults, orgs, teams, threads, owned, known_threads })
+        Ok(Self { projects, default, threads, owned, known_threads })
     }
 
-    /// The thread's org and the visibility it takes, following forks to
-    /// their source and then the project and its org.
-    fn effective(&self, mut thread: ThreadId) -> (Option<i64>, Visibility) {
-        let org = self.threads.get(&thread).and_then(|row| self.projects.get(&row.repo)).and_then(|project| project.org);
+    /// The visibility the thread takes, following forks to their source and
+    /// then the project and the org's default.
+    fn effective(&self, mut thread: ThreadId) -> Visibility {
         let fallback = |repo: &str| {
-            let project = self.projects.get(repo);
-            project
-                .and_then(|project| project.setting.clone())
-                .or_else(|| project.and_then(|project| project.org).and_then(|org| self.defaults.get(&org).cloned()))
-                .unwrap_or(Visibility::Org)
+            if silt_types::is_personal(repo) {
+                return Visibility::Private;
+            }
+            self.projects.get(repo).cloned().flatten().or_else(|| self.default.clone()).unwrap_or(Visibility::Org)
         };
         // Fork chains are short and acyclic, but stay safe against bad data.
         for _ in 0..64 {
@@ -140,26 +112,21 @@ impl Facts {
                 break;
             };
             if let Some(setting) = &row.setting {
-                return (org, setting.clone());
+                return setting.clone();
             }
             match row.forked_from {
                 Some(source) if self.threads.contains_key(&source) => thread = source,
-                _ => return (org, fallback(&row.repo)),
+                _ => return fallback(&row.repo),
             }
         }
-        (org, Visibility::Private)
+        Visibility::Private
     }
 
+    /// Owners see their threads; everyone else, those of the org's projects
+    /// that aren't private. A chat or memory stays its owner's, whatever
+    /// it says (ADR 0059).
     fn sees(&self, user: UserId, thread: ThreadId, row: &ThreadRow) -> bool {
-        row.owner == user
-            || match self.effective(thread) {
-                (Some(org), visibility) if self.orgs.contains(&org) => match visibility {
-                    Visibility::Private => false,
-                    Visibility::Org => true,
-                    Visibility::Team(team) => self.teams.contains(&(org, team)),
-                },
-                _ => false,
-            }
+        row.owner == user || (!silt_types::is_personal(&row.repo) && self.effective(thread) == Visibility::Org)
     }
 }
 
@@ -167,7 +134,7 @@ impl Facts {
 /// named outside Silt, as on a pull request (ADR 0042).
 pub(crate) async fn not_private(db: &SqlitePool, forks: &HashMap<ThreadId, ThreadId>) -> Result<HashSet<ThreadId>, sqlx::Error> {
     let facts = Facts::load(db, UserId(0), forks).await?;
-    Ok(facts.threads.keys().filter(|thread| facts.effective(**thread).1 != Visibility::Private).copied().collect())
+    Ok(facts.threads.keys().filter(|thread| facts.effective(**thread) != Visibility::Private).copied().collect())
 }
 
 impl Viewer {
@@ -281,7 +248,6 @@ mod tests {
 
     const ME: UserId = UserId(1);
     const OTHER: UserId = UserId(2);
-    const ORG: i64 = 10;
 
     fn thread(owner: UserId, repo: &str, setting: Option<Visibility>, forked_from: Option<ThreadId>) -> ThreadRow {
         ThreadRow { owner, family: 7, setting, forked_from, repo: repo.to_owned() }
@@ -289,14 +255,8 @@ mod tests {
 
     fn facts(threads: Vec<(u128, ThreadRow)>) -> Facts {
         Facts {
-            projects: HashMap::from([
-                ("org/repo".to_owned(), Project { org: Some(ORG), setting: None }),
-                ("org/secret".to_owned(), Project { org: Some(ORG), setting: Some(Visibility::Private) }),
-                ("elsewhere/repo".to_owned(), Project { org: Some(99), setting: None }),
-            ]),
-            defaults: HashMap::from([(ORG, Visibility::Org)]),
-            orgs: HashSet::from([ORG]),
-            teams: HashSet::from([(ORG, "core".to_owned())]),
+            projects: HashMap::from([("org/repo".to_owned(), None), ("org/secret".to_owned(), Some(Visibility::Private))]),
+            default: Some(Visibility::Org),
             threads: threads.into_iter().map(|(id, row)| (ThreadId(id), row)).collect(),
             ..Facts::default()
         }
@@ -307,10 +267,16 @@ mod tests {
     }
 
     #[test]
-    fn org_members_see_threads_their_project_does_not_hide() {
+    fn everyone_on_the_server_sees_threads_their_project_does_not_hide() {
         assert!(sees(facts(vec![(1, thread(OTHER, "org/repo", None, None))]), 1));
+        assert!(sees(facts(vec![(1, thread(OTHER, "unknown/repo", None, None))]), 1), "the org's default");
         assert!(!sees(facts(vec![(1, thread(OTHER, "org/secret", None, None))]), 1));
-        assert!(!sees(facts(vec![(1, thread(OTHER, "elsewhere/repo", None, None))]), 1), "not a member of that org");
+    }
+
+    #[test]
+    fn the_org_s_default_applies_to_projects_without_a_setting() {
+        let private = Facts { default: Some(Visibility::Private), ..facts(vec![(1, thread(OTHER, "org/repo", None, None))]) };
+        assert!(!sees(private, 1));
     }
 
     #[test]
@@ -320,14 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn teams_see_only_their_own_threads() {
-        let core = thread(OTHER, "org/repo", Some(Visibility::Team("core".to_owned())), None);
-        let design = thread(OTHER, "org/repo", Some(Visibility::Team("design".to_owned())), None);
-        let both = facts(vec![(1, core), (2, design)]);
-        let viewer = Viewer::decide(ME, both, 0);
-        assert!(viewer.sees_thread(ThreadId(1)));
-        assert!(!viewer.sees_thread(ThreadId(2)));
-        assert!(viewer.sees_family(7));
+    fn chats_and_memory_stay_their_owner_s() {
+        let chat = thread(OTHER, silt_types::CHATS, Some(Visibility::Org), None);
+        assert!(!sees(facts(vec![(1, chat)]), 1));
     }
 
     #[test]

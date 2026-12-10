@@ -59,17 +59,10 @@ async fn owned_thread(server: &Server, user: UserId, selector: &str) -> Result<(
     }
 }
 
-/// Whether the thread's org lets its threads have links made at `made_ms`.
-async fn org_allows(server: &Server, thread: ThreadId, made_ms: i64) -> Result<bool, sqlx::Error> {
-    let id = id_bytes(thread.0);
-    let org = sqlx::query!(
-        r#"SELECT o.links AS "links: bool", o.links_off_ms FROM threads t
-         JOIN projects p ON p.repo = t.repo JOIN orgs o ON o.id = p.org_id WHERE t.id = ?"#,
-        id
-    )
-    .fetch_optional(server.db())
-    .await?;
-    Ok(org.is_none_or(|org| org.links && made_ms > org.links_off_ms))
+/// Whether the org lets threads have links made at `made_ms`.
+async fn org_allows(server: &Server, made_ms: i64) -> Result<bool, sqlx::Error> {
+    let org = crate::orgs::settings(server.db()).await?;
+    Ok(org.links && made_ms > org.links_off_ms)
 }
 
 async fn list(server: &Server, user: UserId, selector: &str) -> Result<Vec<ThreadLink>, ApiError> {
@@ -114,7 +107,7 @@ async fn make(server: &Server, user: UserId, selector: &str, new: NewLink) -> Re
         }
     }
     let now = now_ms();
-    if !org_allows(server, thread, now + 1).await? {
+    if !org_allows(server, now + 1).await? {
         return Err(forbidden("read-only links are turned off for this thread's org"));
     }
     let frozen_at = match (new.frozen, server.room(family).await) {
@@ -344,7 +337,7 @@ async fn opened(server: &Server, token: &str) -> Result<Option<Opened>, sqlx::Er
         && link.expires_ms > now
         && link.deleted_ms.is_none()
         && link.visibility.as_deref() != Some("private")
-        && org_allows(server, thread, link.created_ms).await?;
+        && org_allows(server, link.created_ms).await?;
     if !works {
         return Ok(None);
     }

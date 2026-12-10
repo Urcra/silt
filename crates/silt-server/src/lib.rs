@@ -386,7 +386,7 @@ impl Server {
             .route("/v1/inbox", get(inbox::list))
             .route("/v1/inbox/read", post(inbox::read))
             .route("/v1/me/notifications", get(inbox::settings).put(inbox::change_setting))
-            .route("/v1/orgs", get(orgs::list))
+            .route("/v1/org", get(orgs::get))
             .route("/v1/projects", get(projects::list))
             .route("/v1/me/threads", get(me::threads))
             .route("/v1/me/artifact-pins", get(browse::device_pins).put(browse::device_pin))
@@ -402,7 +402,7 @@ impl Server {
             )
             .route("/v1/me/themes", get(me::themes))
             .route("/v1/me/themes/{name}", put(me::put_theme).layer(DefaultBodyLimit::max(silt_proto::THEME_BYTES + (8 << 20))))
-            .route("/v1/orgs/change", post(orgs::change))
+            .route("/v1/org/change", post(orgs::change))
             .route("/git/{repo}/{*rest}", get(git::serve).post(git::serve).layer(DefaultBodyLimit::max(LARGE_BODY)))
             .merge(devices::routes())
             .merge(relayed::device_routes())
@@ -817,7 +817,7 @@ async fn register_thread(
     .execute(db)
     .await?;
     if !chat {
-        orgs::place_project(db, &thread.repo, caller.user).await?;
+        orgs::note_project(db, &thread.repo).await?;
     }
     if let Some(origin_url) = origin_url.filter(|_| !thread.repo.is_empty()) {
         projects::note_origin(db, &thread.repo, &silt_proto::shareable_url(&origin_url)).await?;
@@ -1012,27 +1012,11 @@ async fn set_visibility(
             return Err(bad_request("a person's memory is theirs alone"));
         }
         (Some(repo), None) => {
-            // A repository nobody placed yet joins the caller's org only if
-            // they administer the server, or work in it and may then decide
-            // its visibility; a refused request must not leave it placed
-            // (ADR 0016).
-            if !orgs::is_placed(db, &repo).await? {
-                let works_in_it =
-                    sqlx::query_scalar!("SELECT 1 FROM threads WHERE repo = ? AND owner_id = ? LIMIT 1", repo, caller.user)
-                        .fetch_optional(db)
-                        .await?
-                        .is_some();
-                if !works_in_it && !orgs::is_admin(db, caller.user).await? {
-                    return Err(forbidden("this repository has no threads of yours on the server yet"));
-                }
-                if !orgs::may_place_project(db, caller.user).await? {
-                    return Err(forbidden("only the project's org owners and server admins can change its visibility"));
-                }
-                orgs::place_project(db, &repo, caller.user).await?;
+            // A project's visibility is the org's to set (ADR 0172).
+            if !orgs::is_admin(db, caller.user).await? {
+                return Err(forbidden("only the org's admins can change a project's visibility"));
             }
-            if !orgs::may_set_project(db, &repo, caller.user).await? {
-                return Err(forbidden("only the project's org owners and server admins can change its visibility"));
-            }
+            orgs::note_project(db, &repo).await?;
             sqlx::query!("UPDATE projects SET visibility = ? WHERE repo = ?", visibility, repo).execute(db).await?;
         }
         (None, Some(thread)) => {

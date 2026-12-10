@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT p.repo AS \"repo!\", o.name AS org, p.name, p.origin_url, p.visibility, p.default_agent, p.default_preset,\n            p.git_notes, p.forge_comments AS \"forge_comments: bool\"\n        FROM projects p LEFT JOIN orgs o ON o.id = p.org_id\n        WHERE p.org_id IN (SELECT org_id FROM org_members WHERE user_id = ?)\n        ORDER BY p.repo",
+  "query": "SELECT repo AS \"repo!\", name, origin_url, visibility, default_agent, default_preset, git_notes,\n            forge_comments AS \"forge_comments: bool\"\n        FROM projects ORDER BY repo",
   "describe": {
     "columns": [
       {
@@ -15,19 +15,8 @@
         }
       },
       {
-        "name": "org",
-        "ordinal": 1,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "orgs",
-            "name": "name"
-          }
-        }
-      },
-      {
         "name": "name",
-        "ordinal": 2,
+        "ordinal": 1,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +27,7 @@
       },
       {
         "name": "origin_url",
-        "ordinal": 3,
+        "ordinal": 2,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +38,7 @@
       },
       {
         "name": "visibility",
-        "ordinal": 4,
+        "ordinal": 3,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +49,7 @@
       },
       {
         "name": "default_agent",
-        "ordinal": 5,
+        "ordinal": 4,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,7 +60,7 @@
       },
       {
         "name": "default_preset",
-        "ordinal": 6,
+        "ordinal": 5,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -82,7 +71,7 @@
       },
       {
         "name": "git_notes",
-        "ordinal": 7,
+        "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -93,7 +82,7 @@
       },
       {
         "name": "forge_comments: bool",
-        "ordinal": 8,
+        "ordinal": 7,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -104,11 +93,10 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false,
-      true,
       true,
       true,
       true,
@@ -118,5 +106,5 @@
       false
     ]
   },
-  "hash": "bd15792762a29010a2dc1f04432400628436f14516f3f9f9623dfa6a7b18d536"
+  "hash": "b04e80f3a6bd440ab96b08fd6ffdfaf179d966b946d05bb0a904813668a3c5ee"
 }

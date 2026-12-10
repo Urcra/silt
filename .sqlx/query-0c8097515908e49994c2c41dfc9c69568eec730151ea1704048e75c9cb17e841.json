@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "DELETE FROM teams WHERE id = ?",
+  "query": "UPDATE org SET name = ? WHERE id = 1",
   "describe": {
     "columns": [],
     "parameters": {
@@ -8,5 +8,5 @@
     },
     "nullable": []
   },
-  "hash": "683862b117369f30c23c9031c5766779710b0fd9f663264423443323266959ec"
+  "hash": "0c8097515908e49994c2c41dfc9c69568eec730151ea1704048e75c9cb17e841"
 }

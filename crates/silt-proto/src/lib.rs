@@ -42,7 +42,7 @@ pub mod view;
 /// `silt:memory` and `silt:memory/<project>`, kept private and out of every
 /// org (ADR 0137). 28: the sizes of the large files a machine holds back
 /// until Hand off, told the server after the push naming them (ADR 0146).
-pub const PROTOCOL: u32 = 30;
+pub const PROTOCOL: u32 = 31;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 
@@ -388,10 +388,9 @@ pub struct ThreadSeen {
 pub struct ProjectInfo {
     /// The normalized remote that names it.
     pub repo: String,
-    pub org: Option<String>,
     pub name: String,
     pub origin_url: Option<String>,
-    /// Its own setting; none means its org's default.
+    /// Its own setting; none means the org's default.
     pub visibility: Option<Visibility>,
     pub default_agent: Option<String>,
     pub default_preset: Option<String>,
@@ -670,9 +669,7 @@ impl std::str::FromStr for GitNotes {
 pub enum Visibility {
     /// Only its owner, and what merge requests offer to others.
     Private,
-    /// Members of this team of the project's org.
-    Team(String),
-    /// Every member of the project's org.
+    /// Everyone on the server, which is one org (ADR 0172).
     Org,
 }
 
@@ -681,7 +678,6 @@ impl std::fmt::Display for Visibility {
         match self {
             Self::Private => formatter.write_str("private"),
             Self::Org => formatter.write_str("org"),
-            Self::Team(team) => write!(formatter, "team:{team}"),
         }
     }
 }
@@ -693,10 +689,9 @@ impl std::str::FromStr for Visibility {
         match text {
             "private" => Ok(Self::Private),
             "org" => Ok(Self::Org),
-            _ => match text.strip_prefix("team:") {
-                Some(team) if !team.is_empty() => Ok(Self::Team(team.to_owned())),
-                _ => Err(format!("visibility is private, org or team:<name>, not {text:?}")),
-            },
+            // Teams are gone (ADR 0172); what one saw stays narrow.
+            _ if text.starts_with("team:") => Ok(Self::Private),
+            _ => Err(format!("visibility is private or org, not {text:?}")),
         }
     }
 }
@@ -983,18 +978,19 @@ mod tests {
     }
 }
 
-/// An org as one of its members sees it (ADR 0013).
+/// The server's org, as one of its members sees it: a server is one org
+/// (ADR 0172).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct OrgInfo {
+    /// Its name, else the server's host.
     pub name: String,
     pub role: OrgRole,
-    /// The caller owns it or administers the server.
+    /// The caller administers it.
     #[serde(default)]
     pub may_change: bool,
     pub default_visibility: Visibility,
     pub members: Vec<OrgMember>,
-    pub teams: Vec<TeamInfo>,
     pub projects: Vec<String>,
     /// Its threads may have read-only links.
     #[serde(default)]
@@ -1117,21 +1113,19 @@ impl std::fmt::Display for AgentState {
     }
 }
 
-/// Someone's place in an org.
+/// Someone's place in the org: every account on the server is a member,
+/// and its admins change it (ADR 0172).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum OrgRole {
-    Owner,
     Member,
-    /// A server admin outside the org, who may still change it.
     Admin,
 }
 
 impl OrgRole {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Owner => "owner",
             Self::Member => "member",
             Self::Admin => "admin",
         }
@@ -1149,7 +1143,6 @@ impl std::str::FromStr for OrgRole {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
-            "owner" => Ok(Self::Owner),
             "member" => Ok(Self::Member),
             "admin" => Ok(Self::Admin),
             other => Err(format!("unknown org role {other:?}")),
@@ -1157,72 +1150,26 @@ impl std::str::FromStr for OrgRole {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct TeamInfo {
-    pub name: String,
-    pub members: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OrgsReply {
-    pub orgs: Vec<OrgInfo>,
-}
-
-/// A change to orgs, teams or projects; the caller must own the org or
-/// administer the server.
+/// A change to the server's org or its projects; only its admins make one
+/// (ADR 0172).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum OrgChange {
-    Create {
-        org: String,
-    },
-    AddMember {
-        org: String,
-        user: String,
-        owner: bool,
-    },
-    RemoveMember {
-        org: String,
-        user: String,
-    },
-    CreateTeam {
-        org: String,
-        team: String,
-    },
-    RemoveTeam {
-        org: String,
-        team: String,
-    },
-    AddToTeam {
-        org: String,
-        team: String,
-        user: String,
-    },
-    RemoveFromTeam {
-        org: String,
-        team: String,
-        user: String,
+    /// What the org is called; empty for the server's host.
+    Name {
+        name: String,
     },
     DefaultVisibility {
-        org: String,
         visibility: Visibility,
     },
     /// Whether the org's threads may have read-only links (ADR 0027).
     Links {
-        org: String,
         on: bool,
     },
     /// What agents started in the org's projects may do (ADR 0065).
     Policy {
-        org: String,
         policy: Box<silt_workspace::Policy>,
-    },
-    /// Moves the project (a normalized remote) into `org`.
-    MoveProject {
-        repo: String,
-        org: String,
     },
     /// What a project is called and what its new threads start with;
     /// `None` leaves a setting as it is, an empty string clears it.

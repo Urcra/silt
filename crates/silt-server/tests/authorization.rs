@@ -56,7 +56,7 @@ impl Client {
     }
 
     async fn change(&self, change: OrgChange) -> StatusCode {
-        self.send(self.request(Method::POST, "/v1/orgs/change").json(&change)).await
+        self.send(self.request(Method::POST, "/v1/org/change").json(&change)).await
     }
 
     async fn lists_the_thread(&self) -> bool {
@@ -78,19 +78,29 @@ impl Client {
 /// Everyone who matters to one thread of Alice's in the `acme` org.
 struct World {
     _data: tempfile::TempDir,
+    /// An admin of the server's org.
+    root: Client,
     alice: Client,
     people: Vec<(&'static str, Client)>,
     family: Family,
     blob: String,
 }
 
+impl World {
+    /// Makes the thread private, so everyone but Alice is outside it: with
+    /// one org per server there's nobody else it hides from (ADR 0172).
+    async fn hide(&self) {
+        let set = VisibilityRequest { repo: None, thread: Some(THREAD), visibility: Visibility::Private };
+        assert_eq!(self.alice.send(self.alice.request(Method::PUT, "/v1/visibility").json(&set)).await, StatusCode::NO_CONTENT);
+    }
+}
+
 fn file(name: &str, content: Content) -> Op {
     Op::Create { kind: InodeKind::File, parent: Parent::Root, name: name.into(), content, executable: false }
 }
 
-/// Alice owns the thread and shares it with Bob. Bob and Carol are in
-/// `acme`'s team `core`, Erin is only in `acme`, and Dave is in no org of
-/// the project's.
+/// Alice owns the thread and shares it with Bob. Everyone on the server is
+/// in its org (ADR 0172).
 async fn world(visibility: Visibility) -> World {
     let data = tempfile::tempdir().expect("temp dir");
     let admin = Admin::open(data.path()).await.expect("opens");
@@ -102,17 +112,7 @@ async fn world(visibility: Visibility) -> World {
     tokio::spawn(Server::open_with(data.path(), Config::default()).await.expect("opens").serve(listener));
 
     let root = Client::sign_in(&base, "root").await;
-    let acme = || "acme".to_owned();
-    assert_eq!(root.change(OrgChange::Create { org: acme() }).await, StatusCode::NO_CONTENT);
-    for user in ["alice", "bob", "carol", "erin"] {
-        let add = OrgChange::AddMember { org: acme(), user: user.into(), owner: user == "alice" };
-        assert_eq!(root.change(add).await, StatusCode::NO_CONTENT);
-    }
-    assert_eq!(root.change(OrgChange::CreateTeam { org: acme(), team: "core".into() }).await, StatusCode::NO_CONTENT);
-    for user in ["bob", "carol"] {
-        let join = OrgChange::AddToTeam { org: acme(), team: "core".into(), user: user.into() };
-        assert_eq!(root.change(join).await, StatusCode::NO_CONTENT);
-    }
+    assert_eq!(root.change(OrgChange::Name { name: "Acme".into() }).await, StatusCode::NO_CONTENT);
 
     let alice = Client::sign_in(&base, "alice").await;
     let info = ThreadInfo {
@@ -132,7 +132,6 @@ async fn world(visibility: Visibility) -> World {
     let first = family.delta(ActorId(1), THREAD, Author::User, 0, family.thread_head(THREAD), file("a.rs", Content::Blob(blob)));
     family.apply(first.clone(), &mut HashMap::new()).expect("applies");
     assert_eq!(alice.push(vec![first]).await, StatusCode::OK);
-    assert_eq!(root.change(OrgChange::MoveProject { repo: REPO.into(), org: acme() }).await, StatusCode::NO_CONTENT);
 
     let share = ShareRequest { user: "bob".into(), remove: false };
     let shared = alice.request(Method::POST, &format!("/v1/threads/{THREAD}/collaborators")).json(&share);
@@ -144,16 +143,11 @@ async fn world(visibility: Visibility) -> World {
     for name in ["bob", "carol", "erin", "dave"] {
         people.push((name, Client::sign_in(&base, name).await));
     }
-    World { _data: data, alice, people, family, blob: blob.to_string() }
+    World { _data: data, root, alice, people, family, blob: blob.to_string() }
 }
 
 fn sees(person: &str, visibility: &Visibility) -> bool {
-    match person {
-        "alice" => true,
-        "bob" | "carol" => *visibility != Visibility::Private,
-        "erin" => *visibility == Visibility::Org,
-        _ => false,
-    }
+    person == "alice" || *visibility == Visibility::Org
 }
 
 fn writes(person: &str, visibility: &Visibility) -> bool {
@@ -162,7 +156,7 @@ fn writes(person: &str, visibility: &Visibility) -> bool {
 
 #[tokio::test]
 async fn each_person_sees_and_writes_by_visibility() {
-    for visibility in [Visibility::Org, Visibility::Team("core".into()), Visibility::Private] {
+    for visibility in [Visibility::Org, Visibility::Private] {
         let world = world(visibility.clone()).await;
         let first = world.family.thread_head(THREAD);
         for (n, (person, client)) in world.people.iter().enumerate() {
@@ -259,30 +253,21 @@ async fn a_collaborator_the_thread_was_hidden_from_stops_writing_it() {
 
 #[tokio::test]
 async fn what_someone_sees_follows_each_change_at_once() {
-    let world = world(Visibility::Team("core".into())).await;
+    let world = world(Visibility::Private).await;
     let person = |name: &str| &world.people.iter().find(|(person, _)| *person == name).expect("known").1;
-    let (alice, carol, erin) = (&world.alice, person("carol"), person("erin"));
-    assert!(carol.lists_the_thread().await && !erin.lists_the_thread().await);
+    let (alice, carol) = (&world.alice, person("carol"));
+    assert!(!carol.lists_the_thread().await);
     let set = |visibility| VisibilityRequest { repo: None, thread: Some(THREAD), visibility };
     assert_eq!(
         alice.send(alice.request(Method::PUT, "/v1/visibility").json(&set(Visibility::Org))).await,
         StatusCode::NO_CONTENT
     );
-    assert!(erin.lists_the_thread().await, "a wider visibility shows at once");
+    assert!(carol.lists_the_thread().await, "a wider visibility shows at once");
     assert_eq!(
         alice.send(alice.request(Method::PUT, "/v1/visibility").json(&set(Visibility::Private))).await,
         StatusCode::NO_CONTENT
     );
-    assert!(!carol.lists_the_thread().await && !erin.lists_the_thread().await, "and a narrower one hides at once");
-    assert_eq!(
-        alice.send(alice.request(Method::PUT, "/v1/visibility").json(&set(Visibility::Team("core".into())))).await,
-        StatusCode::NO_CONTENT
-    );
-    assert!(carol.lists_the_thread().await);
-    let root = Client::sign_in(&alice.base, "root").await;
-    let leave = OrgChange::RemoveFromTeam { org: "acme".into(), team: "core".into(), user: "carol".into() };
-    assert_eq!(root.change(leave).await, StatusCode::NO_CONTENT);
-    assert!(!carol.lists_the_thread().await, "leaving the team hides it at once");
+    assert!(!carol.lists_the_thread().await, "and a narrower one hides at once");
     assert!(!carol.pulls_the_thread().await);
 }
 
@@ -339,6 +324,7 @@ async fn a_merge_request_shares_a_private_fork_read_past_before() {
     let seen: Vec<silt_proto::MrSeen> =
         alice.request(Method::GET, "/v1/me/seen").send().await.expect("sends").json().await.expect("seen");
     assert_eq!(seen, [silt_proto::MrSeen { mr, marks: vec![mark(true, 20)] }]);
+    world.hide().await;
     let dave = &world.people.iter().find(|(name, _)| *name == "dave").expect("dave").1;
     assert_eq!(dave.send(put(dave, mark(true, 30))).await, StatusCode::NOT_FOUND);
 }
@@ -381,7 +367,7 @@ async fn nothing_is_open_without_signing_in() {
         (Method::GET, "/v1/search?q=hello".to_owned()),
         (Method::GET, format!("/v1/presence?thread={THREAD}")),
         (Method::GET, "/v1/inbox".to_owned()),
-        (Method::GET, "/v1/orgs".to_owned()),
+        (Method::GET, "/v1/org".to_owned()),
         (Method::GET, "/v1/projects".to_owned()),
         (Method::GET, "/v1/me/threads".to_owned()),
         (Method::PATCH, format!("/v1/me/threads/{THREAD}")),
@@ -399,7 +385,7 @@ async fn nothing_is_open_without_signing_in() {
 #[tokio::test]
 async fn each_person_keeps_their_own_state_of_a_thread_they_see() {
     use silt_proto::{Stamped, ThreadState};
-    let world = world(Visibility::Team("core".into())).await;
+    let world = world(Visibility::Org).await;
     let person = |name: &str| &world.people.iter().find(|(person, _)| *person == name).expect("a person").1;
     let change = |client: &Client, state: &ThreadState| {
         client.request(Method::PATCH, &format!("/v1/me/threads/{THREAD}")).json(state).send()
@@ -412,19 +398,21 @@ async fn each_person_keeps_their_own_state_of_a_thread_they_see() {
     assert_eq!(answered.pinned, Some(Stamped { value: true, at_ms: 20 }));
     assert_eq!(world.alice.thread_states().await, [pinned_at(true, 20)]);
 
-    // Bob shares the thread but not Alice's state of it; Erin can't see it.
+    // Bob shares the thread but not Alice's state of it; once it's private,
+    // Erin can't see it.
     assert!(person("bob").thread_states().await.is_empty());
     assert_eq!(change(person("bob"), &pinned_at(false, 30)).await.expect("sends").status(), StatusCode::OK);
     assert_eq!(world.alice.thread_states().await, [pinned_at(true, 20)]);
-    assert_eq!(change(person("erin"), &pinned_at(true, 40)).await.expect("sends").status(), StatusCode::NOT_FOUND);
     let elsewhere = ThreadState::new(ThreadId(999));
     assert_eq!(change(&world.alice, &elsewhere).await.expect("sends").status(), StatusCode::BAD_REQUEST);
+    world.hide().await;
+    assert_eq!(change(person("erin"), &pinned_at(true, 40)).await.expect("sends").status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn each_person_keeps_their_own_seen_files_of_a_thread_they_see() {
     use silt_proto::{SeenMark, ThreadSeen};
-    let world = world(Visibility::Team("core".into())).await;
+    let world = world(Visibility::Org).await;
     let person = |name: &str| &world.people.iter().find(|(person, _)| *person == name).expect("a person").1;
     let mark = |seen, at_ms| SeenMark { path: "src/a.rs".into(), hash: "h1".into(), seen, at_ms, version: Some("1@3".into()) };
     let put = |client: &Client, thread: ThreadId, mark: SeenMark| {
@@ -439,11 +427,13 @@ async fn each_person_keeps_their_own_seen_files_of_a_thread_they_see() {
     assert_eq!(world.alice.send(put(&world.alice, THREAD, mark(false, 10))).await, StatusCode::NO_CONTENT);
     assert_eq!(marks(&world.alice).await, [ThreadSeen { thread: THREAD, marks: vec![mark(true, 20)] }]);
 
-    // Bob shares the thread but not Alice's marks on it; Erin can't see it.
+    // Bob shares the thread but not Alice's marks on it; once it's private,
+    // Erin can't see it.
     assert!(marks(person("bob")).await.is_empty());
-    assert_eq!(person("erin").send(put(person("erin"), THREAD, mark(true, 30))).await, StatusCode::NOT_FOUND);
     let long = SeenMark { path: "a".repeat(5000), ..mark(true, 40) };
     assert_eq!(world.alice.send(put(&world.alice, THREAD, long)).await, StatusCode::BAD_REQUEST);
+    world.hide().await;
+    assert_eq!(person("erin").send(put(person("erin"), THREAD, mark(true, 30))).await, StatusCode::NOT_FOUND);
 }
 
 /// A browser signed in on the server's page, reading the hosted app's API.
@@ -518,7 +508,7 @@ impl Browser {
 #[tokio::test]
 async fn the_hosted_app_directs_an_agent_only_through_its_owners_machine() {
     use silt_proto::{AgentReport, AgentState, AgentsReport, CommandAnswer, ControlReply, RemoteCommand};
-    let world = world(Visibility::Team("core".into())).await;
+    let world = world(Visibility::Org).await;
     let people = |name: &str| &world.people.iter().find(|(person, _)| *person == name).expect("a person").1;
     let alice = Browser::sign_in(&world.alice, "alice").await;
     let prompt = serde_json::json!({ "text": "add a test" });
@@ -674,7 +664,7 @@ async fn people_see_their_devices_what_runs_on_each_and_choose_what_each_may_do(
 #[tokio::test]
 async fn a_thread_continues_only_on_an_online_device_of_ones_own_once_its_agent_stops_elsewhere() {
     use silt_proto::{AgentReport, AgentState, AgentsReport, ControlReply, RemoteCommand};
-    let world = world(Visibility::Team("core".into())).await;
+    let world = world(Visibility::Org).await;
     let alice = Browser::sign_in(&world.alice, "alice").await;
     let devices = alice.get("/devices").await.1.as_array().expect("a list").clone();
     let (workstation, laptop) = (&world.alice, &world.people[0].1);
@@ -738,7 +728,7 @@ async fn a_thread_continues_only_on_an_online_device_of_ones_own_once_its_agent_
 async fn the_hosted_app_comments_and_reviews_as_the_person() {
     use silt_log::{ConvOp, MrStatus, SessionFile, SessionRef};
     const FORK: ThreadId = ThreadId(303);
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let alice = &world.alice;
     let family = &mut world.family;
     let said = applied(
@@ -770,7 +760,6 @@ async fn the_hosted_app_comments_and_reviews_as_the_person() {
     assert_eq!((comment["by"].as_str(), comment["location"]["at"].as_str()), (Some("bob"), Some("entry")));
     let id = comment["id"].as_str().expect("an id").to_owned();
     assert_eq!(carol.post(&comments, entry.clone()).await.0, StatusCode::OK, "whoever sees a thread comments on it");
-    assert_eq!(erin.post(&comments, entry).await.0, StatusCode::NOT_FOUND);
     let (status, refused) = bob
         .post(&comments, serde_json::json!({ "on": { "on": "lines", "path": "a.rs", "start": 1, "end": 1 }, "text": "here" }))
         .await;
@@ -832,6 +821,9 @@ async fn the_hosted_app_comments_and_reviews_as_the_person() {
     assert!(comment.resolved && comment.replies.len() == 1);
     let merged = replayed.log().iter().any(|delta| matches!(delta.op, Op::Merge { from: FORK, .. }) && delta.thread == THREAD);
     assert!(merged, "the fork's work is merged into the thread");
+
+    world.hide().await;
+    assert_eq!(erin.post(&comments, entry).await.0, StatusCode::NOT_FOUND, "nobody comments on what they can't see");
 }
 
 #[tokio::test]
@@ -1190,12 +1182,13 @@ async fn a_read_only_link_shows_the_conversation_to_anyone_until_it_stops() {
     assert_eq!(open(frozen).await.status(), StatusCode::NOT_FOUND, "revoked at once");
     assert_eq!(open("/r/nonsense".into()).await.status(), StatusCode::NOT_FOUND);
 
-    // The org's owners turn links off: every one made so far stops for good.
-    let links_on = |on: bool| silt_proto::OrgChange::Links { org: "acme".into(), on };
-    assert_eq!(world.alice.change(links_on(false)).await, StatusCode::NO_CONTENT);
+    // The org's admins turn links off: every one made so far stops for good.
+    let links_on = |on: bool| silt_proto::OrgChange::Links { on };
+    assert_eq!(world.alice.change(links_on(false)).await, StatusCode::FORBIDDEN, "only admins");
+    assert_eq!(world.root.change(links_on(false)).await, StatusCode::NO_CONTENT);
     assert_eq!(open(following.clone()).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(alice.post(&links, serde_json::json!({ "days": 7 })).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(world.alice.change(links_on(true)).await, StatusCode::NO_CONTENT);
+    assert_eq!(world.root.change(links_on(true)).await, StatusCode::NO_CONTENT);
     assert_eq!(open(following).await.status(), StatusCode::NOT_FOUND, "turning links on again brings none back");
     let (_, fresh) = alice.post(&links, serde_json::json!({ "days": 7 })).await;
     let fresh = path(&fresh);
@@ -1273,8 +1266,9 @@ async fn the_graph_shows_turns_forks_and_requests_of_what_each_person_sees() {
     assert_eq!(of_fork, rows, "a thread's family is the whole of this one");
     assert_eq!(alice.get("/graph?thread=nothing").await.1, serde_json::json!([]));
 
+    world.hide().await;
     let dave = Browser::sign_in(&world.people.iter().find(|(name, _)| *name == "dave").expect("dave").1, "dave").await;
-    assert_eq!(dave.get("/graph").await.1, serde_json::json!([]), "dave isn't in the org");
+    assert_eq!(dave.get("/graph").await.1, serde_json::json!([]), "the thread is private");
 }
 
 #[tokio::test]
@@ -1294,7 +1288,7 @@ async fn changes_from_the_hosted_app_need_its_header() {
 #[tokio::test]
 async fn the_hosted_app_reads_what_each_person_sees() {
     use silt_log::{ConvOp, SessionFile, SessionRef};
-    let world = world(Visibility::Team("core".into())).await;
+    let world = world(Visibility::Org).await;
     let alice = &world.alice;
     let mut family = world.family.clone();
     let mut add = |op| {
@@ -1334,11 +1328,6 @@ async fn the_hosted_app_reads_what_each_person_sees() {
     assert_eq!(comments[0]["text"], "which tokenizer?");
     assert_eq!(comments[0]["location"], serde_json::json!({ "at": "entry", "index": 0, "excerpt": "Fix the tokenizer" }));
 
-    let erin = Browser::sign_in(people("erin"), "erin").await;
-    let (_, threads) = erin.get("/threads").await;
-    assert_eq!(threads, serde_json::json!([]), "erin isn't in the team");
-    assert_eq!(erin.get(&format!("/threads/{THREAD}/history")).await.0, StatusCode::NOT_FOUND);
-
     let pin = |browser: &Browser| {
         browser
             .http
@@ -1352,6 +1341,12 @@ async fn the_hosted_app_reads_what_each_person_sees() {
     assert_eq!(mine["pinned"], true);
     assert_eq!(bob.get("/threads").await.1[0]["mine"]["pinned"], true);
     assert_eq!(people("bob").thread_states().await.len(), 1, "the same state bob's daemons sync");
+
+    world.hide().await;
+    let erin = Browser::sign_in(people("erin"), "erin").await;
+    let (_, threads) = erin.get("/threads").await;
+    assert_eq!(threads, serde_json::json!([]), "the thread is private");
+    assert_eq!(erin.get(&format!("/threads/{THREAD}/history")).await.0, StatusCode::NOT_FOUND);
     assert_eq!(pin(&erin).await.expect("sends").status(), StatusCode::NOT_FOUND);
 }
 
@@ -1391,12 +1386,12 @@ async fn org_members_list_their_projects_and_owners_set_them_up() {
     let listed = world.alice.projects().await;
     assert_eq!(listed.len(), 1);
     let project = &listed[0];
-    assert_eq!((project.repo.as_str(), project.name.as_str(), project.org.as_deref()), (REPO, "app", Some("acme")));
+    assert_eq!((project.repo.as_str(), project.name.as_str()), (REPO, "app"));
     assert_eq!(project.origin_url.as_deref(), Some("https://github.com/acme/app.git"));
     assert_eq!(project.threads, 1);
-    // Erin is in the org but can't see Alice's private thread; Dave isn't in it.
+    // Everyone on the server sees the org's projects, but not Alice's
+    // private thread.
     assert_eq!(person("erin").projects().await[0].threads, 0);
-    assert!(person("dave").projects().await.is_empty());
 
     let settings = |name: &str, preset: &str| OrgChange::ProjectSettings {
         repo: REPO.into(),
@@ -1407,8 +1402,9 @@ async fn org_members_list_their_projects_and_owners_set_them_up() {
         forge_comments: Some(true),
     };
     assert_eq!(person("erin").change(settings("Mine now", "full_access")).await, StatusCode::FORBIDDEN);
-    assert_eq!(world.alice.change(settings("App", "no way!")).await, StatusCode::BAD_REQUEST);
-    assert_eq!(world.alice.change(settings("App", "ask_for_everything")).await, StatusCode::NO_CONTENT);
+    assert_eq!(world.alice.change(settings("App", "ask_for_everything")).await, StatusCode::FORBIDDEN, "only admins");
+    assert_eq!(world.root.change(settings("App", "no way!")).await, StatusCode::BAD_REQUEST);
+    assert_eq!(world.root.change(settings("App", "ask_for_everything")).await, StatusCode::NO_CONTENT);
     let project = &person("erin").projects().await[0];
     assert_eq!(project.name, "App");
     assert_eq!(
@@ -1425,7 +1421,7 @@ async fn org_members_list_their_projects_and_owners_set_them_up() {
         git_notes: None,
         forge_comments: Some(false),
     };
-    assert_eq!(world.alice.change(cleared).await, StatusCode::NO_CONTENT);
+    assert_eq!(world.root.change(cleared).await, StatusCode::NO_CONTENT);
     let project = &world.alice.projects().await[0];
     assert_eq!((project.name.as_str(), project.default_agent.as_deref()), ("app", Some("claude-acp")));
     assert_eq!((project.git_notes, project.forge_comments), (silt_proto::GitNotes::Push, false), "only what's given changes");
@@ -1437,13 +1433,13 @@ async fn org_members_list_their_projects_and_owners_set_them_up() {
         git_notes: None,
         forge_comments: None,
     };
-    assert_eq!(world.alice.change(elsewhere).await, StatusCode::NOT_FOUND);
+    assert_eq!(world.root.change(elsewhere).await, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn the_hosted_app_shows_a_subagent_inside_its_call_and_not_as_a_turn() {
     use silt_log::{ConvOp, SessionFile, SessionRef, TurnMark};
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let session = SessionRef { agent: "claude-code".into(), id: "s".into() };
     let ops = [
         Op::Conv(ConvOp::Native {
@@ -1552,7 +1548,7 @@ async fn a_forks_history_in_the_hosted_app_includes_what_it_inherited() {
 async fn a_frame_key_opens_one_version_for_someone_who_can_read_it() {
     use base64::Engine as _;
     use silt_log::{ConvOp, SessionFile, SessionRef};
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let alice = &world.alice;
     let html = b"<!doctype html><h1>Rescan benchmark</h1>";
     let blob = BlobStore::hash(html);
@@ -1601,8 +1597,7 @@ async fn a_frame_key_opens_one_version_for_someone_who_can_read_it() {
     let (bob, erin) = (browser_of("bob").await, browser_of("erin").await);
     let frame = format!("/threads/{THREAD}/artifacts/0123456789ab/frame");
     let ask = serde_json::json!({"version": 1, "theme": "dark", "parent": bob.base.clone()});
-    assert_eq!(erin.post(&frame, ask.clone()).await.0, StatusCode::NOT_FOUND, "someone who can't read the thread gets no key");
-    let (status, made) = bob.post(&frame, ask).await;
+    let (status, made) = bob.post(&frame, ask.clone()).await;
     assert_eq!(status, StatusCode::OK, "{made}");
     let path = made["path"].as_str().expect("a path").to_owned();
     assert!(path.starts_with("/f/") && path.ends_with('/'), "{path}");
@@ -1646,6 +1641,9 @@ async fn a_frame_key_opens_one_version_for_someone_who_can_read_it() {
     assert_eq!(owner.post(&assets, delete).await.0, StatusCode::OK);
     let gone = anyone.get(format!("{}{path}{url}", bob.base)).send().await.expect("sends");
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    world.hide().await;
+    assert_eq!(erin.post(&frame, ask).await.0, StatusCode::NOT_FOUND, "someone who can't read the thread gets no key");
 }
 
 /// An artifact's page data on the server (ADR 0072): a push is checked
@@ -1654,7 +1652,7 @@ async fn a_frame_key_opens_one_version_for_someone_who_can_read_it() {
 #[tokio::test]
 async fn page_data_is_written_under_the_versions_rules_by_who_wrote_it() {
     use silt_log::{ConvOp, PageOp, SessionFile, SessionRef};
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let alice = &world.alice;
     let rules = serde_json::json!([
         {"path": "votes", "read": "read", "write": "owner"},
@@ -1713,10 +1711,8 @@ async fn page_data_is_written_under_the_versions_rules_by_who_wrote_it() {
     let own = applied(family, family.delta(ActorId(77), THREAD, Author::User, 6, family.thread_head(THREAD), vote("carol")));
     assert_eq!(carol.push(vec![own]).await, StatusCode::OK, "carol votes as herself");
 
-    let erin = Browser::sign_in(&world.people.iter().find(|(name, _)| *name == "erin").expect("erin").1, "erin").await;
     let data = format!("/threads/{THREAD}/artifacts/0123456789ab/data");
     let list = serde_json::json!({"op": "list", "collection": "votes"});
-    assert_eq!(erin.post(&data, list.clone()).await.0, StatusCode::NOT_FOUND, "someone who can't read the thread reads nothing");
 
     let bob = Browser::sign_in(&world.people.iter().find(|(name, _)| *name == "bob").expect("bob").1, "bob").await;
     let mine = serde_json::json!({"op": "set", "path": format!("votes/{}", silt_proto::page::person_id("bob")), "value": {"pick": "pizza"}});
@@ -1724,11 +1720,15 @@ async fn page_data_is_written_under_the_versions_rules_by_who_wrote_it() {
     assert_eq!(status, StatusCode::OK, "{written}");
     let theirs = serde_json::json!({"op": "set", "path": format!("votes/{}", silt_proto::page::person_id("carol")), "value": {"pick": "x"}});
     assert_eq!(bob.post(&data, theirs).await.0, StatusCode::FORBIDDEN, "bob can't vote as carol");
-    let (status, votes) = bob.post(&data, list).await;
+    let (status, votes) = bob.post(&data, list.clone()).await;
     assert_eq!(status, StatusCode::OK, "{votes}");
     let picks: Vec<&str> = votes.as_array().expect("docs").iter().filter_map(|doc| doc["data"]["pick"].as_str()).collect();
     assert_eq!(picks.len(), 2, "{votes}");
     assert!(picks.contains(&"soup") && picks.contains(&"pizza"), "{picks:?}");
+
+    world.hide().await;
+    let erin = Browser::sign_in(&world.people.iter().find(|(name, _)| *name == "erin").expect("erin").1, "erin").await;
+    assert_eq!(erin.post(&data, list).await.0, StatusCode::NOT_FOUND, "someone who can't read the thread reads nothing");
 }
 
 /// A page saves itself as its thread's owner, over the latest version only,
@@ -1736,7 +1736,7 @@ async fn page_data_is_written_under_the_versions_rules_by_who_wrote_it() {
 #[tokio::test]
 async fn a_page_saves_itself_only_for_the_owner_over_the_latest_version() {
     use silt_log::{ConvOp, SessionFile, SessionRef};
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let record = serde_json::json!({
         "t": "artifact", "id": "0123456789ab", "version": 1, "title": "Planner", "kind": "html",
         "media_type": "text/html", "blob": "ab".repeat(32), "size": 1, "inline": false,
@@ -1775,9 +1775,6 @@ async fn a_page_saves_itself_only_for_the_owner_over_the_latest_version() {
     let (_, listed) = carol.get("/artifacts").await;
     let row = listed.as_array().and_then(|rows| rows.first()).cloned().expect("carol sees it");
     assert_eq!((&row["artifact"]["version"], &row["mine"]), (&2.into(), &false.into()), "{row}");
-    let erin = Browser::sign_in(&world.people.iter().find(|(name, _)| *name == "erin").expect("erin").1, "erin").await;
-    let (_, none) = erin.get("/artifacts").await;
-    assert_eq!(none.as_array().map(Vec::len), Some(0), "erin can't read the thread: {none}");
     let archive = format!("/threads/{THREAD}/artifacts/0123456789ab/archive");
     assert_eq!(carol.put(&archive, serde_json::json!({"archived": true})).await.0, StatusCode::FORBIDDEN);
     assert_eq!(alice.put(&archive, serde_json::json!({"archived": true})).await.0, StatusCode::NO_CONTENT);
@@ -1799,6 +1796,11 @@ async fn a_page_saves_itself_only_for_the_owner_over_the_latest_version() {
         .expect("an artifact");
     assert_eq!((&latest["version"], &latest["by"]), (&2.into(), &"alice".into()), "{latest}");
     assert_eq!(latest["capabilities"], serde_json::json!({"artifact": {}}), "the declaration carries forward");
+
+    world.hide().await;
+    let erin = Browser::sign_in(&world.people.iter().find(|(name, _)| *name == "erin").expect("erin").1, "erin").await;
+    let (_, none) = erin.get("/artifacts").await;
+    assert_eq!(none.as_array().map(Vec::len), Some(0), "erin can't read the thread: {none}");
 }
 
 /// A doc and a sheet edited from the hosted app (ADR 0077): written as the
@@ -1807,7 +1809,7 @@ async fn a_page_saves_itself_only_for_the_owner_over_the_latest_version() {
 #[tokio::test]
 async fn docs_and_sheets_are_edited_from_the_hosted_app_by_who_may() {
     use silt_log::{ConvOp, SessionFile, SessionRef};
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let record = |id: &str, kind: &str, edit: serde_json::Value| {
         serde_json::json!({
             "t": "artifact", "id": id, "version": 1, "title": kind, "kind": kind,
@@ -1833,8 +1835,7 @@ async fn docs_and_sheets_are_edited_from_the_hosted_app_by_who_may() {
     let alice = Browser::sign_in(&world.alice, "alice").await;
     let doc = format!("/threads/{THREAD}/artifacts/0123456789ab/doc");
     let typed = serde_json::json!({"op": "edit", "edits": [{"pos": 0, "delete": 0, "insert": "# Plan\n"}]});
-    assert_eq!(erin.post(&doc, typed.clone()).await.0, StatusCode::NOT_FOUND, "erin can't read the thread");
-    let (status, after) = carol.post(&doc, typed).await;
+    let (status, after) = carol.post(&doc, typed.clone()).await;
     assert_eq!((status, &after["text"]), (StatusCode::OK, &"# Plan\n".into()), "carol may comment, so she edits: {after}");
     let (_, read) = carol.post(&doc, serde_json::json!({"op": "read"})).await;
     let (_, after) = alice.post(&doc, serde_json::json!({"op": "edit", "edits": [{"old": "Plan", "new": "Launch plan"}]})).await;
@@ -1857,8 +1858,6 @@ async fn docs_and_sheets_are_edited_from_the_hosted_app_by_who_may() {
     let hit = &found[0];
     assert_eq!((&hit["kind"], &hit["artifact"]), (&"doc".into(), &"0123456789ab".into()), "{found}");
     assert_eq!(hit["snippet"], "[Launch] plan", "{found}");
-    let (_, found) = erin.get("/search?q=launch").await;
-    assert_eq!(found, serde_json::json!([]), "erin can't read the thread");
 
     // Save version keeps the doc as it stands, for its owner and collaborators.
     let versions = format!("/threads/{THREAD}/artifacts/0123456789ab/versions");
@@ -1878,6 +1877,11 @@ async fn docs_and_sheets_are_edited_from_the_hosted_app_by_who_may() {
     let location =
         &listed.as_array().and_then(|all| all.iter().find(|comment| comment["text"] == "rename?")).expect("listed")["location"];
     assert_eq!((&location["start"], &location["excerpt"]), (&8.into(), &"Launch".into()), "{listed}");
+
+    world.hide().await;
+    assert_eq!(erin.post(&doc, typed).await.0, StatusCode::NOT_FOUND, "erin can't read the thread");
+    let (_, found) = erin.get("/search?q=launch").await;
+    assert_eq!(found, serde_json::json!([]), "erin can't read the thread");
 }
 
 type RoomStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -1907,7 +1911,7 @@ async fn a_rooms_moments_reach_its_peers_by_level() {
     use futures_util::SinkExt as _;
     use silt_log::{ConvOp, SessionFile, SessionRef};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let record = serde_json::json!({
         "t": "artifact", "id": "0123456789ab", "version": 1, "title": "Board", "kind": "whiteboard",
         "media_type": "application/json", "blob": "ab".repeat(32), "size": 1, "inline": false,
@@ -1938,9 +1942,6 @@ async fn a_rooms_moments_reach_its_peers_by_level() {
     assert_eq!(next(&mut alice_room).await["event"], "joined");
     let mut carol_room = open(&carol).await;
     assert_eq!(next(&mut carol_room).await["event"], "joined");
-    let mut erin_room = open(&erin).await;
-    assert_eq!(next(&mut erin_room).await["reason"], "not_found", "erin can't read the thread");
-
     alice_room.send(Message::Text(r#"{"op": "emit", "topic": "move", "data": {"x": 1}}"#.into())).await.expect("sends");
     let heard = next(&mut carol_room).await;
     assert_eq!((&heard["topic"], &heard["data"]["x"]), (&"move".into(), &1.into()), "{heard}");
@@ -1967,6 +1968,8 @@ async fn a_rooms_moments_reach_its_peers_by_level() {
     .await
     .expect("told within the recheck");
     assert_eq!(closed["reason"], "not_found", "{closed}");
+    let mut erin_room = open(&erin).await;
+    assert_eq!(next(&mut erin_room).await["reason"], "not_found", "erin can't read the thread");
 }
 
 /// An artifact's own routes answer only someone who can read the thread;
@@ -1976,7 +1979,7 @@ async fn a_rooms_moments_reach_its_peers_by_level() {
 #[tokio::test]
 async fn an_artifacts_routes_grants_meta_and_pins_follow_the_thread() {
     use silt_log::{ConvOp, PageOp, SessionFile, SessionRef};
-    let mut world = world(Visibility::Team("core".into())).await;
+    let mut world = world(Visibility::Org).await;
     let record = serde_json::json!({
         "t": "artifact", "id": "0123456789ab", "version": 1, "title": "Board", "kind": "html",
         "media_type": "text/html", "blob": "ab".repeat(32), "size": 1, "inline": false,
@@ -2001,12 +2004,7 @@ async fn an_artifacts_routes_grants_meta_and_pins_follow_the_thread() {
     let carol = Browser::sign_in(person("carol"), "carol").await;
     let base = format!("/threads/{THREAD}/artifacts/0123456789ab");
 
-    // Erin can't read the thread: none of its artifact's routes answer her.
-    for path in ["grants", "thumbnail", "sheet.xlsx", &format!("assets/{}", "0".repeat(32))] {
-        assert_eq!(erin.get(&format!("{base}/{path}")).await.0, StatusCode::NOT_FOUND, "{path}");
-    }
     let grant = serde_json::json!({"capability": "sample", "state": "granted"});
-    assert_eq!(erin.put(&format!("{base}/grants"), grant.clone()).await.0, StatusCode::NOT_FOUND);
 
     // Carol reads it: she keeps a grant for what it declares, and only that.
     assert_eq!(carol.put(&format!("{base}/grants"), grant.clone()).await.0, StatusCode::NO_CONTENT);
@@ -2015,7 +2013,7 @@ async fn an_artifacts_routes_grants_meta_and_pins_follow_the_thread() {
     let undeclared = serde_json::json!({"capability": "mcp", "state": "granted"});
     assert_eq!(carol.put(&format!("{base}/grants"), undeclared).await.0, StatusCode::BAD_REQUEST, "not declared");
     let elsewhere = format!("/threads/{THREAD}/artifacts/{}/grants", "0".repeat(12));
-    assert_eq!(carol.put(&elsewhere, grant).await.0, StatusCode::NOT_FOUND, "no such artifact");
+    assert_eq!(carol.put(&elsewhere, grant.clone()).await.0, StatusCode::NOT_FOUND, "no such artifact");
 
     // Over sync, a commenter may neither archive nor draw a thumbnail.
     let artifact: silt_types::ArtifactId = "0123456789ab".parse().expect("an id");
@@ -2032,6 +2030,14 @@ async fn an_artifacts_routes_grants_meta_and_pins_follow_the_thread() {
     let listed: serde_json::Value =
         person("carol").request(Method::GET, "/v1/me/artifact-pins").send().await.expect("sends").json().await.expect("json");
     assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+
+    // Once it's private, Erin can't read the thread: none of its artifact's
+    // routes answer her, and she can't pin it.
+    world.hide().await;
+    for path in ["grants", "thumbnail", "sheet.xlsx", &format!("assets/{}", "0".repeat(32))] {
+        assert_eq!(erin.get(&format!("{base}/{path}")).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(erin.put(&format!("{base}/grants"), grant).await.0, StatusCode::NOT_FOUND);
     let refused = person("erin").send(person("erin").request(Method::PUT, "/v1/me/artifact-pins").json(&pin)).await;
     assert_eq!(refused, StatusCode::NOT_FOUND, "erin can't pin what she can't read");
 }

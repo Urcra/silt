@@ -1,16 +1,16 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\" FROM teams WHERE org_id = ? AND name = ?",
+  "query": "SELECT expires_ms FROM invites WHERE token_hash = ? AND expires_ms > ? AND used_by IS NULL",
   "describe": {
     "columns": [
       {
-        "name": "id!",
+        "name": "expires_ms",
         "ordinal": 0,
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "teams",
-            "name": "id"
+            "table": "invites",
+            "name": "expires_ms"
           }
         }
       }
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "921fd737c0d42f94f8143ac2919dea67eb1fe77e92eeee33e76d62ac5f5899ef"
+  "hash": "e48ba25b81be59952130bf8e708591333a55c92ab12c857cc21a73e83eb902b7"
 }

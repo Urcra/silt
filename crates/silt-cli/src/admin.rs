@@ -249,11 +249,11 @@ pub fn user_sign_out(data: Option<PathBuf>, name: &str) -> Result<(), Exn<CliErr
     Ok(())
 }
 
-pub fn invite(data: Option<PathBuf>, org: Option<String>, days: u32) -> Result<(), Exn<CliError>> {
+pub fn invite(data: Option<PathBuf>, days: u32) -> Result<(), Exn<CliError>> {
     let data = server_data(data);
     let config = Config::load(&data).or_raise(|| CliError("cannot read the server's config".into()))?;
     let (runtime, admin) = admin(Some(data))?;
-    let token = runtime.block_on(admin.invite(org.as_deref(), days)).or_raise(|| CliError("cannot create an invite".into()))?;
+    let token = runtime.block_on(admin.invite(days)).or_raise(|| CliError("cannot create an invite".into()))?;
     println!("{}/signup?invite={token}", config.public_url());
     eprintln!("valid for {days} days, for one person");
     Ok(())
@@ -278,6 +278,9 @@ pub fn restore(backup: &std::path::Path, data: Option<PathBuf>, replace: bool) -
 
 fn save(config: &RemoteConfig) -> Result<(), Exn<CliError>> {
     remote::keep_sign_in(&paths::data_dir(), config).or_raise(|| CliError("could not save the server settings".into()))?;
+    if let Err(error) = runtime()?.block_on(remote::keep_org_policy(&paths::data_dir(), config)) {
+        eprintln!("couldn't fetch the org's policy yet ({error}); agents bound to it start once it arrives");
+    }
     if is_running() {
         call::<String>(&silt_daemon::protocol::Request::Reload)?;
     }
@@ -361,29 +364,22 @@ pub fn auth_logout(server: Option<String>) -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
-pub fn orgs() -> Result<(), Exn<CliError>> {
+/// The default server's org (ADR 0172).
+pub fn org() -> Result<(), Exn<CliError>> {
     let remote = remote_client()?;
-    let reply = runtime()?.block_on(remote.orgs()).map_err(|error| fail(error.to_string()))?;
-    for org in reply.orgs {
-        println!("{} ({}; new projects default to {})", org.name, org.role, org.default_visibility);
-        let members: Vec<String> =
-            org.members
-                .iter()
-                .map(|member| {
-                    if member.role == silt_proto::OrgRole::Owner {
-                        format!("{} (owner)", member.user)
-                    } else {
-                        member.user.clone()
-                    }
-                })
-                .collect();
-        println!("  members: {}", members.join(", "));
-        for team in &org.teams {
-            println!("  team {}: {}", team.name, team.members.join(", "));
-        }
-        for project in &org.projects {
-            println!("  project {project}");
-        }
+    let org = runtime()?.block_on(remote.org()).map_err(|error| fail(error.to_string()))?;
+    println!("{} ({}; projects default to {})", org.name, org.role, org.default_visibility);
+    let members: Vec<String> = org
+        .members
+        .iter()
+        .map(|member| match member.role {
+            silt_proto::OrgRole::Admin => format!("{} (admin)", member.user),
+            silt_proto::OrgRole::Member => member.user.clone(),
+        })
+        .collect();
+    println!("  members: {}", members.join(", "));
+    for project in &org.projects {
+        println!("  project {project}");
     }
     Ok(())
 }
@@ -426,7 +422,7 @@ pub fn server_project_here() -> Result<String, Exn<CliError>> {
     Ok(project)
 }
 
-/// Changes a project's settings, saying what to do when the server has it in no org.
+/// Changes a project's settings, saying what to do when the server doesn't know it yet.
 pub fn project_settings(repo: &str, change: OrgChange) -> Result<(), Exn<CliError>> {
     let remote = remote_client()?;
     match runtime()?.block_on(remote.org_change(&change)) {
@@ -435,7 +431,7 @@ pub fn project_settings(repo: &str, change: OrgChange) -> Result<(), Exn<CliErro
             Ok(())
         }
         Err(remote::RemoteError::Refused(silt_proto::ErrorReply::NotFound)) => Err(fail(format!(
-            "{} has {repo} in no org, and only an org's projects have settings; put it in one first with `silt project move <org>`",
+            "{} doesn't know {repo} yet; its settings can be set once one of its threads syncs there",
             remote.config.url
         ))),
         Err(error) => Err(fail(error.to_string())),

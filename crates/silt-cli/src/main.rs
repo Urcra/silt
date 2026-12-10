@@ -186,15 +186,11 @@ enum Command {
         #[command(subcommand)]
         command: LanCommand,
     },
-    /// Orgs on the server: who is in them and what they default to
+    /// The server's org: a server is one org, with its members, defaults
+    /// and policy
     Org {
         #[command(subcommand)]
         command: OrgCommand,
-    },
-    /// Teams within an org, for `team:<name>` visibility
-    Team {
-        #[command(subcommand)]
-        command: TeamCommand,
     },
     /// The project (repository, or folder without git) here
     Project {
@@ -687,30 +683,18 @@ enum InboxCommand {
 #[expect(clippy::large_enum_variant, reason = "parsed once, from the command line")]
 #[derive(Debug, Subcommand)]
 enum OrgCommand {
-    /// List your orgs with their members, teams and projects
-    List,
-    /// Create an org (server admins)
-    Create { org: String },
-    /// Add a user to an org, or change their role
-    Add {
-        org: String,
-        user: String,
-        /// Make them an owner, who manages the org
-        #[arg(long)]
-        owner: bool,
-    },
-    /// Remove a user from an org
-    Remove { org: String, user: String },
-    /// What new projects of the org default to: `private`, `org` or `team:<name>`
+    /// Show the server's org: its members, projects and defaults
+    Show,
+    /// Name the org (admins); an empty name shows the server's address
+    Name { name: String },
+    /// What the org's projects default to: `private` or `org` (admins)
     Default {
-        org: String,
         #[arg(value_parser = admin::parse_visibility)]
         visibility: silt_proto::Visibility,
     },
-    /// Set the org's policy for agents started in its projects on members'
-    /// machines (owners); rules not given restrict nothing
+    /// Set the org's policy for agents started on members' machines
+    /// (admins); rules not given restrict nothing
     Policy {
-        org: String,
         /// The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode)
         #[arg(long)]
         agents: Option<String>,
@@ -775,18 +759,7 @@ enum OrgCommand {
 }
 
 #[derive(Debug, Subcommand)]
-enum TeamCommand {
-    Create { org: String, team: String },
-    Delete { org: String, team: String },
-    Add { org: String, team: String, user: String },
-    Remove { org: String, team: String, user: String },
-}
-
-#[derive(Debug, Subcommand)]
 enum ProjectCommand {
-    /// Move the project here into an org; one without a remote needs a
-    /// server home first
-    Move { org: String },
     /// Name the project here and say what its new threads start with;
     /// an empty value clears a setting
     Set {
@@ -883,9 +856,6 @@ enum ServerCommand {
     Invite {
         #[arg(long)]
         data: Option<PathBuf>,
-        /// Org the person joins
-        #[arg(long)]
-        org: Option<String>,
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
@@ -1085,13 +1055,10 @@ fn run() -> Result<(), Exn<CliError>> {
             LanCommand::Revoke { phone } => commands::lan_revoke(&phone),
         },
         Command::Org { command } => match command {
-            OrgCommand::List => admin::orgs(),
-            OrgCommand::Create { org } => admin::org_change(OrgChange::Create { org }),
-            OrgCommand::Add { org, user, owner } => admin::org_change(OrgChange::AddMember { org, user, owner }),
-            OrgCommand::Remove { org, user } => admin::org_change(OrgChange::RemoveMember { org, user }),
-            OrgCommand::Default { org, visibility } => admin::org_change(OrgChange::DefaultVisibility { org, visibility }),
+            OrgCommand::Show => admin::org(),
+            OrgCommand::Name { name } => admin::org_change(OrgChange::Name { name }),
+            OrgCommand::Default { visibility } => admin::org_change(OrgChange::DefaultVisibility { visibility }),
             OrgCommand::Policy {
-                org,
                 agents,
                 no_custom_agents,
                 max_preset,
@@ -1150,18 +1117,9 @@ fn run() -> Result<(), Exn<CliError>> {
                     // A Local only workspace has no server, so no org's policy reaches it.
                     ..silt_workspace::Policy::default()
                 };
-                admin::org_change(OrgChange::Policy { org, policy: Box::new(policy) })
+                admin::org_change(OrgChange::Policy { policy: Box::new(policy) })
             }
         },
-        Command::Team { command } => admin::org_change(match command {
-            TeamCommand::Create { org, team } => OrgChange::CreateTeam { org, team },
-            TeamCommand::Delete { org, team } => OrgChange::RemoveTeam { org, team },
-            TeamCommand::Add { org, team, user } => OrgChange::AddToTeam { org, team, user },
-            TeamCommand::Remove { org, team, user } => OrgChange::RemoveFromTeam { org, team, user },
-        }),
-        Command::Project { command: ProjectCommand::Move { org } } => {
-            admin::server_project_here().and_then(|repo| admin::org_change(OrgChange::MoveProject { repo, org }))
-        }
         Command::Project { command: ProjectCommand::Home { home } } => {
             admin::project_here().and_then(|repo| commands::project_home(repo, home))
         }
@@ -1230,7 +1188,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 UserCommand::Disable { name, enable } => admin::user_disable(data, &name, !enable),
                 UserCommand::SignOut { name } => admin::user_sign_out(data, &name),
             },
-            ServerCommand::Invite { data, org, days } => admin::invite(data, org, days),
+            ServerCommand::Invite { data, days } => admin::invite(data, days),
             ServerCommand::Backup { dest, data } => admin::backup(data, &dest),
             ServerCommand::Restore { backup, data, replace } => admin::restore(&backup, data, replace),
         },

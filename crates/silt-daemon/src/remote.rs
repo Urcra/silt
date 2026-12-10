@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use silt_log::Delta;
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, GENERATION_HEADER, InFlightQuery,
-    InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, OrgChange, OrgsReply, PROTOCOL,
+    InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, OrgChange, OrgInfo, PROTOCOL,
     PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, PushRequest, RegisterThread, SearchQuery,
     SearchReply, ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
@@ -74,6 +74,16 @@ pub fn load_sign_ins(data_dir: &Path) -> Vec<RemoteConfig> {
 /// The default sign-in.
 pub fn load_config(data_dir: &Path) -> Option<RemoteConfig> {
     load_sign_ins(data_dir).into_iter().next()
+}
+
+/// Fetches the org policy of `config`'s server and keeps it, so agents in
+/// the workspaces bound to it start without waiting for the daemon's next
+/// listing (ADR 0065, ADR 0172). A daemon running reads it at its reload.
+pub async fn keep_org_policy(data_dir: &Path, config: &RemoteConfig) -> Result<(), String> {
+    let org = Remote::new(config.clone()).org().await.map_err(|error| error.to_string())?;
+    let policy = serde_json::to_string(&org.policy).map_err(|error| error.to_string())?;
+    let store = silt_store::Store::open(data_dir).await.map_err(|error| error.to_string())?;
+    store.set_org_policy(&config.url, &org.name, &policy, crate::core::now_ms()).await.map_err(|error| error.to_string())
 }
 
 /// Keeps `config` as the sign-in to its server, in place of one before it
@@ -476,12 +486,13 @@ impl Remote {
         Ok(())
     }
 
-    pub async fn orgs(&self) -> Result<OrgsReply, RemoteError> {
-        Ok(checked(self.request(reqwest::Method::GET, "/v1/orgs").send().await?).await?.json().await?)
+    /// The server's org: a server is one org (ADR 0172).
+    pub async fn org(&self) -> Result<OrgInfo, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::GET, "/v1/org").send().await?).await?.json().await?)
     }
 
     pub async fn org_change(&self, change: &OrgChange) -> Result<(), RemoteError> {
-        checked(self.request(reqwest::Method::POST, "/v1/orgs/change").json(change).send().await?).await?;
+        checked(self.request(reqwest::Method::POST, "/v1/org/change").json(change).send().await?).await?;
         Ok(())
     }
 

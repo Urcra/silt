@@ -102,13 +102,17 @@ export type Startable = { id: string, name: string, };
 
 export type InboxRead = { ids: Array<number>, all: boolean, };
 
-export type OrgChange = { "change": "create", org: string, } | { "change": "add_member", org: string, user: string, owner: boolean, } | { "change": "remove_member", org: string, user: string, } | { "change": "create_team", org: string, team: string, } | { "change": "remove_team", org: string, team: string, } | { "change": "add_to_team", org: string, team: string, user: string, } | { "change": "remove_from_team", org: string, team: string, user: string, } | { "change": "default_visibility", org: string, visibility: Visibility, } | { "change": "links", org: string, on: boolean, } | { "change": "policy", org: string, policy: Policy, } | { "change": "move_project", repo: string, org: string, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
+export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
 
-export type OrgInfo = { name: string, role: OrgRole, 
+export type OrgInfo = { 
 /**
- * The caller owns it or administers the server.
+ * Its name, else the server's host.
  */
-may_change: boolean, default_visibility: Visibility, members: Array<OrgMember>, teams: Array<TeamInfo>, projects: Array<string>, 
+name: string, role: OrgRole, 
+/**
+ * The caller administers it.
+ */
+may_change: boolean, default_visibility: Visibility, members: Array<OrgMember>, projects: Array<string>, 
 /**
  * Its threads may have read-only links.
  */
@@ -121,9 +125,7 @@ policy: Policy, };
 
 export type OrgMember = { user: string, role: OrgRole, };
 
-export type OrgRole = "owner" | "member" | "admin";
-
-export type TeamInfo = { name: string, members: Array<string>, };
+export type OrgRole = "member" | "admin";
 
 export type Presence = { user: string, device: string, file: string | null, line: number | null, draft: string, agent: AgentActivity | null, 
 /**
@@ -2103,7 +2105,7 @@ export type Project = {
 /**
  * The normalized remote that names it.
  */
-repo: string, name: string, org: string | null, origin_url: string | null, visibility: Visibility | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes, forge_comments: boolean, 
+repo: string, name: string, origin_url: string | null, visibility: Visibility | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes, forge_comments: boolean, 
 /**
  * Its threads: those the person can see on the server, or those here.
  */
@@ -2500,7 +2502,7 @@ export type Workspaces = {
  */
 default: WorkspaceId, workspaces: Array<Workspace>, };
 
-export type ServerBinding = { url: string, org?: string | null, };
+export type ServerBinding = { url: string, };
 
 export type MatchRule = { "kind": "remote", "pattern": string } | { "kind": "folder", "pattern": string };
 

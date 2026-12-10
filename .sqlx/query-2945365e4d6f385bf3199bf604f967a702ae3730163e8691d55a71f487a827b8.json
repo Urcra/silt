@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT 1 FROM threads WHERE repo = ? AND owner_id = ? LIMIT 1",
+  "query": "SELECT 1 FROM invites WHERE token_hash = ? AND expires_ms > ? AND used_by IS NULL",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "1655140f81ba48256294396c24c44da052e2aa27f5b8b3d1d0474ff08ced782f"
+  "hash": "2945365e4d6f385bf3199bf604f967a702ae3730163e8691d55a71f487a827b8"
 }

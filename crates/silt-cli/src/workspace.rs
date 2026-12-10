@@ -21,12 +21,10 @@ pub enum WorkspaceCommand {
     /// Make a workspace
     New {
         name: String,
-        /// The server its threads sync with, one signed in to
+        /// The server its threads sync with, one signed in to; its org's
+        /// policy applies there
         #[arg(long, conflicts_with = "local")]
         server: Option<String>,
-        /// The org on that server its projects belong to, whose policy then applies
-        #[arg(long, requires = "server")]
-        org: Option<String>,
         /// Keep its threads on this machine
         #[arg(long)]
         local: bool,
@@ -273,7 +271,7 @@ fn folder(text: &str) -> Result<MatchRule, Exn<CliError>> {
 
 fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<CliError>> {
     match change {
-        WorkspaceCommand::New { name, server, org, local, local_only, remotes, folders, default } => {
+        WorkspaceCommand::New { name, server, local, local_only, remotes, folders, default } => {
             let id = WorkspaceId::from_name(&name).map_err(|error| fail(error.to_string()))?;
             if all.get(&id).is_some() {
                 return Err(fail(format!("there's a workspace {id} already")));
@@ -281,7 +279,7 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             let mut workspace = Workspace::new(id.clone(), name.trim());
             workspace.policy.local_only = local_only;
             workspace.server = match (server, local || local_only) {
-                (Some(url), _) => Some(ServerBinding { url: url.trim_end_matches('/').to_owned(), org }),
+                (Some(url), _) => Some(ServerBinding { url: url.trim_end_matches('/').to_owned() }),
                 (None, true) => None,
                 // Like the default workspace, unless told to stay here.
                 (None, false) => all.default_workspace().server.clone(),
@@ -553,8 +551,7 @@ pub(crate) fn parse_reach(
 
 fn server_text(workspace: &Workspace) -> String {
     match &workspace.server {
-        Some(ServerBinding { url, org: Some(org) }) => format!("syncs with {url}, org {org}"),
-        Some(ServerBinding { url, org: None }) => format!("syncs with {url}"),
+        Some(ServerBinding { url }) => format!("syncs with {url}"),
         None => "this machine only".into(),
     }
 }

@@ -1,4 +1,4 @@
-//! Accounts, sign-in and orgs (ADR 0013) over real HTTP, with a stand-in
+//! Accounts, sign-in and the org (ADR 0013, ADR 0172) over real HTTP, with a stand-in
 //! OIDC provider and GitHub served by the test.
 
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use sha2::Digest;
 use silt_crdt::{InodeKind, Parent};
 use silt_log::{Author, Content, Family, Op};
 use silt_proto::{
-    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgsReply,
+    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgInfo, OrgRole,
     PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PushRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_server::config::{Oidc, SignupPolicy};
@@ -309,7 +309,7 @@ async fn devices_sign_in_through_the_browser() {
 async fn invites_let_people_sign_up() {
     let data = tempfile::tempdir().expect("temp dir");
     let admin = Admin::open(data.path()).await.expect("opens");
-    let invite = admin.invite(None, 7).await.expect("invites");
+    let invite = admin.invite(7).await.expect("invites");
     let base = start(data.path(), |_| Config::default()).await;
     let http = browser();
     assert_eq!(http.get(format!("{base}/signup")).send().await.expect("sends").status(), StatusCode::FORBIDDEN);
@@ -334,7 +334,7 @@ async fn invites_let_people_sign_up() {
     assert_eq!(again.status(), StatusCode::FORBIDDEN, "an invite works once");
     assert_eq!(token(&base, "dave", "correct horse battery").await.len(), 64);
 
-    let racing = admin.invite(None, 7).await.expect("invites");
+    let racing = admin.invite(7).await.expect("invites");
     let mut racers = tokio::task::JoinSet::new();
     for n in 0..8 {
         let (http, base, racing) = (browser(), base.clone(), racing.clone());
@@ -347,7 +347,7 @@ async fn invites_let_people_sign_up() {
     let signed_up = racers.join_all().await.into_iter().filter(|signed_up| *signed_up).count();
     assert_eq!(signed_up, 1, "one invite makes one account");
 
-    let failing = admin.invite(None, 7).await.expect("invites");
+    let failing = admin.invite(7).await.expect("invites");
     let taken = http
         .post(format!("{base}/signup"))
         .form(&[("user", "dave"), ("password", "correct horse battery"), ("invite", failing.as_str())])
@@ -476,7 +476,7 @@ async fn oidc_and_github_sign_people_in_by_policy() {
     let (provider, issuer) = provider().await;
     let data = tempfile::tempdir().expect("temp dir");
     let admin = Admin::open(data.path()).await.expect("opens");
-    let invite = admin.invite(None, 1).await.expect("invites");
+    let invite = admin.invite(1).await.expect("invites");
     let base = start(data.path(), |_| {
         let mut config = Config::default();
         config.signup.policy = SignupPolicy::Domains;
@@ -549,7 +549,7 @@ const FAMILY: FamilyId = FamilyId(77);
 const THREAD: ThreadId = ThreadId(78);
 
 async fn change(base: &str, token: &str, change: OrgChange) -> StatusCode {
-    api(&browser(), reqwest::Method::POST, format!("{base}/v1/orgs/change"))
+    api(&browser(), reqwest::Method::POST, format!("{base}/v1/org/change"))
         .bearer_auth(token)
         .json(&change)
         .send()
@@ -570,32 +570,21 @@ async fn listing(base: &str, token: &str) -> Listing {
 }
 
 #[tokio::test]
-async fn orgs_and_teams_decide_who_sees_a_project() {
+async fn the_server_s_one_org_decides_who_sees_a_project() {
     let data = tempfile::tempdir().expect("temp dir");
     let admin = Admin::open(data.path()).await.expect("opens");
-    for (name, is_admin) in [("root", true), ("alice", false), ("bob", false), ("carol", false)] {
+    for (name, is_admin) in [("root", true), ("alice", false), ("bob", false)] {
         admin.add_user(name, Some("correct horse battery"), is_admin).await.expect("adds");
     }
     let base = start(data.path(), |_| Config::default()).await;
-    let [root, alice, bob, carol] = [
+    let [root, alice, bob] = [
         token(&base, "root", "correct horse battery").await,
         token(&base, "alice", "correct horse battery").await,
         token(&base, "bob", "correct horse battery").await,
-        token(&base, "carol", "correct horse battery").await,
     ];
-    let acme = || "acme".to_owned();
-    assert_eq!(change(&base, &alice, OrgChange::Create { org: acme() }).await, StatusCode::FORBIDDEN);
-    assert_eq!(change(&base, &root, OrgChange::Create { org: acme() }).await, StatusCode::NO_CONTENT);
-    for user in ["alice", "bob"] {
-        let add = OrgChange::AddMember { org: acme(), user: user.into(), owner: user == "alice" };
-        assert_eq!(change(&base, &root, add).await, StatusCode::NO_CONTENT);
-    }
-    assert_eq!(change(&base, &alice, OrgChange::CreateTeam { org: acme(), team: "core".into() }).await, StatusCode::NO_CONTENT);
-    let into_core = OrgChange::AddToTeam { org: acme(), team: "core".into(), user: "alice".into() };
-    assert_eq!(change(&base, &bob, into_core.clone()).await, StatusCode::FORBIDDEN, "members don't manage the org");
-    assert_eq!(change(&base, &alice, into_core).await, StatusCode::NO_CONTENT);
-    let outsider = OrgChange::AddToTeam { org: acme(), team: "core".into(), user: "carol".into() };
-    assert_eq!(change(&base, &alice, outsider).await, StatusCode::BAD_REQUEST, "teams hold org members only");
+    let named = || OrgChange::Name { name: "Acme".into() };
+    assert_eq!(change(&base, &alice, named()).await, StatusCode::FORBIDDEN, "members don't change the org");
+    assert_eq!(change(&base, &root, named()).await, StatusCode::NO_CONTENT);
 
     let thread = ThreadInfo {
         id: THREAD,
@@ -636,62 +625,33 @@ async fn orgs_and_teams_decide_who_sees_a_project() {
         .await
         .expect("sends");
     assert_eq!(pushed.status(), StatusCode::OK);
+    assert_eq!(listing(&base, &bob).await.threads.len(), 1, "everyone on the server is in its org");
 
-    // Alice's first org is `default`, which every user joins; move it.
-    assert_eq!(listing(&base, &carol).await.threads.len(), 1, "in `default`, everyone sees it");
-    let moved = OrgChange::MoveProject { repo: thread.repo.clone(), org: acme() };
-    assert_eq!(change(&base, &alice, moved.clone()).await, StatusCode::FORBIDDEN, "alice doesn't own `default`");
-    assert_eq!(change(&base, &root, moved).await, StatusCode::NO_CONTENT);
-    assert_eq!(listing(&base, &bob).await.threads.len(), 1, "org members see it");
-    assert!(listing(&base, &carol).await.threads.is_empty(), "people outside the org don't");
-
-    let team_only = OrgChange::DefaultVisibility { org: acme(), visibility: Visibility::Team("core".into()) };
-    assert_eq!(change(&base, &alice, team_only).await, StatusCode::NO_CONTENT);
-    assert!(listing(&base, &bob).await.threads.is_empty(), "the org default now limits it to the team");
+    let private = OrgChange::DefaultVisibility { visibility: Visibility::Private };
+    assert_eq!(change(&base, &root, private).await, StatusCode::NO_CONTENT);
+    assert!(listing(&base, &bob).await.threads.is_empty(), "the org's default now keeps it to its owner");
     assert_eq!(listing(&base, &alice).await.threads.len(), 1);
     let open_project = VisibilityRequest { repo: Some(thread.repo.clone()), thread: None, visibility: Visibility::Org };
     let set = |token: &str| {
         api(&http, reqwest::Method::PUT, format!("{base}/v1/visibility")).bearer_auth(token.to_owned()).json(&open_project)
     };
     assert_eq!(set(&bob).send().await.expect("sends").status(), StatusCode::FORBIDDEN);
-    assert_eq!(set(&alice).send().await.expect("sends").status(), StatusCode::NO_CONTENT);
-    assert_eq!(listing(&base, &bob).await.threads.len(), 1, "the project's setting wins over the org default");
+    assert_eq!(set(&alice).send().await.expect("sends").status(), StatusCode::FORBIDDEN, "a project's visibility is the org's");
+    assert_eq!(set(&root).send().await.expect("sends").status(), StatusCode::NO_CONTENT);
+    assert_eq!(listing(&base, &bob).await.threads.len(), 1, "the project's setting wins over the org's default");
 
-    let orgs: OrgsReply = api(&http, reqwest::Method::GET, format!("{base}/v1/orgs"))
-        .bearer_auth(&bob)
-        .send()
-        .await
-        .expect("sends")
-        .json()
-        .await
-        .expect("orgs");
-    let acme_org = orgs.orgs.iter().find(|org| org.name == "acme").expect("bob sees acme");
-    assert_eq!(acme_org.role, silt_proto::OrgRole::Member);
-    assert_eq!(acme_org.projects, vec!["github.com/acme/app".to_owned()]);
-    assert_eq!(acme_org.teams[0].members, vec!["alice".to_owned()]);
-    let carol_orgs: OrgsReply = api(&http, reqwest::Method::GET, format!("{base}/v1/orgs"))
-        .bearer_auth(&carol)
-        .send()
-        .await
-        .expect("sends")
-        .json()
-        .await
-        .expect("orgs");
-    assert!(carol_orgs.orgs.iter().all(|org| org.name != "acme"));
-
-    let core_project =
-        VisibilityRequest { repo: Some(thread.repo.clone()), thread: None, visibility: Visibility::Team("core".into()) };
-    let set = api(&http, reqwest::Method::PUT, format!("{base}/v1/visibility")).bearer_auth(&alice).json(&core_project);
-    assert_eq!(set.send().await.expect("sends").status(), StatusCode::NO_CONTENT);
-    assert_eq!(change(&base, &alice, OrgChange::RemoveTeam { org: acme(), team: "core".into() }).await, StatusCode::NO_CONTENT);
-    assert_eq!(change(&base, &alice, OrgChange::CreateTeam { org: acme(), team: "core".into() }).await, StatusCode::NO_CONTENT);
-    let bob_into_core = OrgChange::AddToTeam { org: acme(), team: "core".into(), user: "bob".into() };
-    assert_eq!(change(&base, &alice, bob_into_core).await, StatusCode::NO_CONTENT);
-    assert!(listing(&base, &bob).await.threads.is_empty(), "a new team of the same name doesn't inherit the old one's projects");
-
-    let demote = |user: &str| OrgChange::AddMember { org: acme(), user: user.into(), owner: false };
-    assert_eq!(change(&base, &root, demote("alice")).await, StatusCode::NO_CONTENT);
-    assert_eq!(change(&base, &root, demote("root")).await, StatusCode::BAD_REQUEST, "the last owner stays an owner");
-    let leave = OrgChange::RemoveMember { org: acme(), user: "root".into() };
-    assert_eq!(change(&base, &root, leave).await, StatusCode::BAD_REQUEST, "the last owner can't leave");
+    let org = |token: &str| {
+        let request = api(&http, reqwest::Method::GET, format!("{base}/v1/org")).bearer_auth(token.to_owned());
+        async move { request.send().await.expect("sends").json::<OrgInfo>().await.expect("the org") }
+    };
+    let seen_by_bob = org(&bob).await;
+    assert_eq!((seen_by_bob.name.as_str(), seen_by_bob.role, seen_by_bob.may_change), ("Acme", OrgRole::Member, false));
+    assert_eq!(seen_by_bob.projects, vec!["github.com/acme/app".to_owned()]);
+    let members: Vec<(&str, OrgRole)> = seen_by_bob.members.iter().map(|member| (member.user.as_str(), member.role)).collect();
+    assert_eq!(
+        members,
+        [("alice", OrgRole::Member), ("bob", OrgRole::Member), ("owner", OrgRole::Admin), ("root", OrgRole::Admin)]
+    );
+    let seen_by_root = org(&root).await;
+    assert_eq!((seen_by_root.role, seen_by_root.may_change), (OrgRole::Admin, true));
 }
