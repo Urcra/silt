@@ -1786,7 +1786,8 @@ mod tests {
         };
         store.create_thread(&thread).await.expect("thread");
         let family = Family::new();
-        let titled = family.delta(ActorId(2), THREAD, Author::User, 5, family.thread_head(THREAD), Op::Conv(ConvOp::Title("t".into())));
+        let titled =
+            family.delta(ActorId(2), THREAD, Author::User, 5, family.thread_head(THREAD), Op::Conv(ConvOp::Title("t".into())));
         store.append_deltas(FAMILY, &[titled]).await.expect("appends");
         store.add_checkout(THREAD, clone.path(), ActorId(5), false, 1).await.expect("checkout");
 
