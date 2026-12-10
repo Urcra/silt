@@ -6340,6 +6340,7 @@ dependencies = [
  "silt-llm",
  "silt-local",
  "silt-log",
+ "silt-logging",
  "silt-mcp",
  "silt-os",
  "silt-plugin",
@@ -6354,7 +6355,6 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
@@ -6412,6 +6412,7 @@ dependencies = [
  "silt-llm",
  "silt-local",
  "silt-log",
+ "silt-logging",
  "silt-mcp",
  "silt-media",
  "silt-os",
@@ -6560,6 +6561,17 @@ dependencies = [
  "silt-types",
  "similar",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "silt-logging"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "time",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

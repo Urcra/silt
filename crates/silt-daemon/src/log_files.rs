@@ -6,16 +6,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
-
-/// How many files rotated out of the log are kept.
-pub const KEEP: usize = 4;
-
-/// A file rotated out longer ago than this is dropped, however few there
-/// are: a quiet machine's log would otherwise reach back years.
-pub const KEEP_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub use silt_logging::{KEEP, KEEP_FOR, drop_old, rotated};
 
 /// What a daemon in the background writes past its log is moved aside once
 /// this big, as it's written to by the OS, not rotated as it's written.
@@ -36,16 +29,6 @@ pub fn stderr_path_in(logs: &Path) -> PathBuf {
     logs.join("daemon.stderr.log")
 }
 
-/// The `n`th file rotated out of `path`: `daemon.jsonl` → `daemon.<n>.jsonl`.
-pub fn rotated(path: &Path, n: usize) -> PathBuf {
-    let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = match path.extension() {
-        Some(extension) => format!("{stem}.{n}.{}", extension.to_string_lossy()),
-        None => format!("{stem}.{n}"),
-    };
-    path.with_file_name(name)
-}
-
 /// The log's files kept in `logs`, oldest first.
 pub fn daemon_logs(logs: &Path) -> Vec<PathBuf> {
     let current = log_path_in(logs);
@@ -54,18 +37,6 @@ pub fn daemon_logs(logs: &Path) -> Vec<PathBuf> {
         files.push(current);
     }
     files
-}
-
-/// Drops the files rotated out of `path` last written before `kept_for`
-/// ago.
-pub fn drop_old(path: &Path, kept_for: Duration, now: SystemTime) {
-    for n in 1..=KEEP {
-        let old = rotated(path, n);
-        let written = fs::metadata(&old).and_then(|metadata| metadata.modified());
-        if written.is_ok_and(|written| now.duration_since(written).is_ok_and(|age| age > kept_for)) {
-            let _ = fs::remove_file(old);
-        }
-    }
 }
 
 /// Moves what a daemon wrote past its log aside once it's big, keeping one
@@ -328,20 +299,6 @@ mod tests {
         assert_eq!(redaction.apply(json), r#"{"data_dir":"<data>","repo":"~\\src\\app","who":"<user>"}"#);
         let unix = Redaction::new(Path::new("/home/ana/.local/share/silt"), Some(Path::new("/home/ana")), Some("ana"));
         assert_eq!(unix.apply("/home/ana/.local/share/silt/logs and /home/ana/src"), "<data>/logs and ~/src");
-    }
-
-    #[test]
-    fn old_files_are_dropped_and_recent_ones_kept() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let log = log_path_in(dir.path());
-        for n in 1..=2 {
-            fs::write(rotated(&log, n), "x\n").expect("writes");
-        }
-        let now = SystemTime::now();
-        drop_old(&log, KEEP_FOR, now);
-        assert_eq!(daemon_logs(dir.path()).len(), 2, "written just now");
-        drop_old(&log, KEEP_FOR, now + KEEP_FOR + Duration::from_secs(1));
-        assert!(daemon_logs(dir.path()).is_empty(), "older than a month");
     }
 
     #[test]
