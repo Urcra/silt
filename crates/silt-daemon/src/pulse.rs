@@ -48,6 +48,16 @@ struct Inner {
     window: Mutex<Window>,
     loads: Arc<Loads>,
     memory: Mutex<Memory>,
+    /// What the side last said of what it keeps track of, by name.
+    gauges: Mutex<Said>,
+    due: Mutex<std::collections::HashMap<&'static str, Instant>>,
+}
+
+/// Numbers by name, said as `files=1200 deltas=3`.
+pub(crate) type Said = std::collections::BTreeMap<&'static str, u64>;
+
+fn said(numbers: &Said) -> Option<String> {
+    (!numbers.is_empty()).then(|| numbers.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" "))
 }
 
 /// The turn or the load a side is in.
@@ -57,6 +67,8 @@ struct Doing {
     since: Instant,
     step_since: Instant,
     loads: LoadCount,
+    /// What the turn worked on, as its handling noted.
+    notes: Said,
     /// How many times the watchdog told of it already.
     told: u32,
 }
@@ -69,6 +81,7 @@ struct Window {
     slow: u64,
     slowest: Option<(String, Duration)>,
     queued: usize,
+    counts: Said,
 }
 
 /// What the families held by a side take, as it last let go of some.
@@ -171,6 +184,8 @@ impl Pulse {
             window: Mutex::default(),
             loads: Arc::default(),
             memory: Mutex::default(),
+            gauges: Mutex::default(),
+            due: Mutex::default(),
         }))
     }
 
@@ -189,7 +204,7 @@ impl Pulse {
         let loads = self.0.loads.count();
         let what = what.into();
         *self.0.doing.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(Doing { what, step: first, since: now, step_since: now, loads, told: 0 });
+            Some(Doing { what, step: first, since: now, step_since: now, loads, notes: Said::new(), told: 0 });
         Steps { pulse: self.clone(), began: now, step: (first, now), parts: Vec::new(), loads }
     }
 
@@ -248,6 +263,7 @@ impl Pulse {
     fn weigh(&self, over: Duration, loads_then: LoadCount) -> Health {
         let window = std::mem::take(&mut *self.0.window.lock().unwrap_or_else(PoisonError::into_inner));
         let memory = *self.0.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let gauges = self.0.gauges.lock().unwrap_or_else(PoisonError::into_inner).clone();
         Health {
             over,
             turns: window.turns,
@@ -257,7 +273,42 @@ impl Pulse {
             queued: window.queued,
             loads: self.0.loads.count() - loads_then,
             memory,
+            counts: window.counts,
+            gauges,
         }
+    }
+
+    /// Notes what the turn the side is in works on, for its line if it's
+    /// slow: `files`, `deltas`, `entries`.
+    pub(crate) fn note(&self, name: &'static str, value: u64) {
+        if let Some(doing) = self.0.doing.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            *doing.notes.entry(name).or_default() += value;
+        }
+    }
+
+    /// Counts toward the side's minute, for its health line: `watch_events`,
+    /// `rescans`.
+    pub(crate) fn count(&self, name: &'static str, by: u64) {
+        *self.0.window.lock().unwrap_or_else(PoisonError::into_inner).counts.entry(name).or_default() += by;
+    }
+
+    /// What the side keeps track of now, for its health line:
+    /// `files_behind`, `unpushed_deltas`.
+    pub(crate) fn gauge(&self, name: &'static str, value: u64) {
+        self.0.gauges.lock().unwrap_or_else(PoisonError::into_inner).insert(name, value);
+    }
+
+    /// Whether `name`'s gauge is due to be worked out again, at most every
+    /// `interval`: some are worth a look across every family, not each
+    /// tick.
+    pub(crate) fn due(&self, name: &'static str, interval: Duration) -> bool {
+        let mut due = self.0.due.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if due.get(name).is_some_and(|last: &Instant| now - *last < interval) {
+            return false;
+        }
+        due.insert(name, now);
+        true
     }
 }
 
@@ -298,8 +349,9 @@ impl Steps {
         let now = Instant::now();
         let (done, since) = self.step;
         self.parts.push((done, now - since));
-        *self.pulse.0.doing.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        Timed { total: now - self.began, parts: self.parts, loads: self.pulse.0.loads.count() - self.loads }
+        let notes =
+            self.pulse.0.doing.lock().unwrap_or_else(PoisonError::into_inner).take().map(|doing| doing.notes).unwrap_or_default();
+        Timed { total: now - self.began, parts: self.parts, loads: self.pulse.0.loads.count() - self.loads, notes }
     }
 }
 
@@ -310,6 +362,8 @@ pub(crate) struct Timed {
     pub(crate) parts: Vec<(&'static str, Duration)>,
     /// The families loaded meanwhile.
     pub(crate) loads: LoadCount,
+    /// What it worked on, as its handling noted.
+    pub(crate) notes: Said,
 }
 
 impl Timed {
@@ -328,6 +382,11 @@ impl Timed {
         }
         said
     }
+
+    /// What the turn worked on, as `files=1200`, if its handling noted it.
+    pub(crate) fn notes(&self) -> Option<String> {
+        said(&self.notes)
+    }
 }
 
 /// A side's health over a while.
@@ -341,6 +400,8 @@ struct Health {
     queued: usize,
     loads: LoadCount,
     memory: Memory,
+    counts: Said,
+    gauges: Said,
 }
 
 impl Health {
@@ -380,6 +441,8 @@ impl Health {
             families_held = self.memory.held,
             held_mb = self.memory.bytes / MB,
             budget_mb = self.memory.budget / MB,
+            counts = said(&self.counts),
+            gauges = said(&self.gauges),
             "health"
         );
         if self.churns() {
@@ -663,7 +726,12 @@ mod tests {
         steps.then("event");
         assert_eq!(pulse.0.doing.lock().expect("lock").as_ref().map(|doing| doing.step), Some("event"));
         pulse.0.loads.waited(Duration::from_millis(40));
+        pulse.note("files", 1000);
+        pulse.note("files", 200);
         let timed = steps.end();
+        assert_eq!(timed.notes().as_deref(), Some("files=1200"), "what the turn worked on");
+        pulse.note("files", 1);
+        assert!(pulse.begin("Tick", "lock").end().notes().is_none(), "a note outside a turn is no one's");
         assert!(pulse.0.doing.lock().expect("lock").is_none(), "the side is in no turn once it ended");
         let names: Vec<&str> = timed.parts.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, ["lock", "event"]);
@@ -729,12 +797,22 @@ mod tests {
     #[test]
     fn a_turns_health_counts_its_slowest() {
         let pulse = Pulse::new(None);
-        let timed = |ms| Timed { total: Duration::from_millis(ms), parts: Vec::new(), loads: LoadCount::default() };
+        let timed =
+            |ms| Timed { total: Duration::from_millis(ms), parts: Vec::new(), loads: LoadCount::default(), notes: Said::new() };
         pulse.turned("Tick", &timed(10), 0);
         pulse.turned("Search", &timed(400), 3);
         let health = pulse.weigh(Duration::from_secs(60), LoadCount::default());
         assert_eq!((health.turns, health.slow, health.queued), (2, 1, 3));
         assert_eq!(health.slowest.map(|(what, _)| what), Some("Search".to_owned()));
         assert_eq!(pulse.weigh(Duration::from_secs(60), LoadCount::default()).turns, 0, "weighing starts over");
+        pulse.count("watch_events", 3);
+        pulse.count("watch_events", 2);
+        pulse.gauge("files_behind", 40);
+        let health = pulse.weigh(Duration::from_secs(60), LoadCount::default());
+        assert_eq!(said(&health.counts).as_deref(), Some("watch_events=5"));
+        assert_eq!(said(&health.gauges).as_deref(), Some("files_behind=40"));
+        let again = pulse.weigh(Duration::from_secs(60), LoadCount::default());
+        assert!(again.counts.is_empty(), "counts start over");
+        assert_eq!(said(&again.gauges).as_deref(), Some("files_behind=40"), "a gauge holds until said again");
     }
 }

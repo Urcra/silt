@@ -377,6 +377,7 @@ async fn turns(
                 ms = timed.ms(),
                 side,
                 parts = %timed.parts(),
+                notes = timed.notes(),
                 waited_loads = timed.loads.waited,
                 waited_load_ms = timed.loads.waited_for.as_millis(),
                 queued,

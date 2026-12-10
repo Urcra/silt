@@ -21,6 +21,11 @@ const REPORT_STDERR: u64 = 256 << 10;
 /// The runs a report holds.
 pub const REPORT_RUNS: usize = 3;
 
+/// The logs of Silt's other processes beside the daemon's: hooks recording
+/// on their own and the desktop app. A report takes the end of each.
+const OTHER_LOGS: [&str; 2] = ["hooks.jsonl", "desktop.jsonl"];
+const REPORT_OTHER: u64 = 512 << 10;
+
 /// The daemon's log is rotated once this big.
 pub const ROTATE_AT: u64 = 16 << 20;
 
@@ -297,6 +302,11 @@ pub fn write_report(data_dir: &Path, into: &Path, runs: usize, redaction: &Redac
     if let Some(stderr) = tail(&stderr_path_in(&logs), REPORT_STDERR)? {
         add("daemon.stderr.log", &redaction.apply(&stderr))?;
     }
+    for other in OTHER_LOGS {
+        if let Some(text) = tail(&logs.join(other), REPORT_OTHER)? {
+            add(other, &redaction.apply(&text))?;
+        }
+    }
     zip.finish().map_err(io::Error::other)?;
     Ok(Report { bytes: fs::metadata(&path)?.len(), path, runs: started })
 }
@@ -464,16 +474,19 @@ mod tests {
         ];
         fs::write(log_path_in(&logs), joined(lines.iter().map(String::as_str))).expect("writes");
         fs::write(stderr_path_in(&logs), "thread panicked\n").expect("writes");
+        fs::write(logs.join("desktop.jsonl"), format!("{}\n", line("the window shows the UI"))).expect("writes");
 
         let into = tempfile::tempdir().expect("temp dir");
         let report = write_report(data.path(), into.path(), 1, &Redaction::new(data.path(), None, None)).expect("writes");
         assert_eq!(report.runs, 1);
         let mut zip = zip::ZipArchive::new(fs::File::open(&report.path).expect("opens")).expect("a zip");
+        assert!(zip.by_name("hooks.jsonl").is_err(), "none where there's none");
         let mut read = |name: &str| {
             let mut text = String::new();
             zip.by_name(name).expect(name).read_to_string(&mut text).expect("reads");
             text
         };
+        assert!(read("desktop.jsonl").contains("the window shows the UI"), "the desktop app's log too");
         let stored = read("daemon.jsonl");
         assert_eq!(stored.lines().count(), 2, "the last run alone: {stored}");
         assert!(stored.contains(r#""msg":"at <data>""#), "{stored}");

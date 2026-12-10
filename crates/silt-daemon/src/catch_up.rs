@@ -47,6 +47,7 @@ impl Core {
         let mut grown = Vec::new();
         for mut taken in taken.grown {
             let (family, deltas) = (taken.family, std::mem::take(&mut taken.deltas));
+            self.pulse.note("deltas_taken_in", deltas.len() as u64);
             if !taken.elsewhere {
                 // The rest was handed out too, and is taken in whatever
                 // becomes of this.

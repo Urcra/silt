@@ -1128,10 +1128,16 @@ fn hook_input(agent: Option<&str>, event: &str, mut input: serde_json::Value) {
         let session = input.get("sessionId").cloned().unwrap_or_default();
         input = serde_json::json!({ "session_id": session, "hook_event_name": event });
     }
-    let reply = match forwarded(event, &input) {
-        Some(reply) => reply,
-        None => captured_here(event, input),
+    let began = std::time::Instant::now();
+    let (reply, how) = match forwarded(event, &input) {
+        Some(reply) => (reply, "forwarded to the daemon"),
+        None => (captured_here(event, input), "recorded here, without the daemon"),
     };
+    let took = began.elapsed();
+    if took >= SLOW_HOOK {
+        crate::logs::init_hook(&paths::logs_dir());
+        tracing::info!(event, ms = took.as_millis(), how, "a hook took a while; its agent waited for it");
+    }
     if let HookReply { additional_context: Some(context) } = reply {
         let output = if copilot {
             serde_json::json!({ "additionalContext": context })
@@ -1142,6 +1148,16 @@ fn hook_input(agent: Option<&str>, event: &str, mut input: serde_json::Value) {
         };
         println!("{output}");
     }
+}
+
+/// A hook this slow is logged in `logs/hooks.jsonl`: its agent waited.
+const SLOW_HOOK: Duration = Duration::from_secs(1);
+
+/// What a hook process logs, in `logs/hooks.jsonl` (ADR 0173); it's set up
+/// only once there's something to say.
+fn hook_logs(say: impl FnOnce()) {
+    crate::logs::init_hook(&paths::logs_dir());
+    say();
 }
 
 /// The running daemon's answer to the hook, unless no daemon runs, it
@@ -1156,10 +1172,12 @@ fn forwarded(event: &str, input: &serde_json::Value) -> Option<HookReply> {
             Ok(Response::Ok { data }) => serde_json::from_value(data).unwrap_or_default(),
             Ok(Response::Error { message }) => {
                 eprintln!("silt: the {event} hook wasn't recorded: {message}");
+                hook_logs(|| tracing::warn!(event, %message, "a sandboxed run's hook wasn't recorded"));
                 HookReply::default()
             }
             Err(error) => {
                 eprintln!("silt: the {event} hook couldn't reach Silt from the sandbox: {error}");
+                hook_logs(|| tracing::warn!(event, %error, "a sandboxed run's hook couldn't reach Silt"));
                 HookReply::default()
             }
         });
@@ -1173,7 +1191,12 @@ fn forwarded(event: &str, input: &serde_json::Value) -> Option<HookReply> {
         // It answered, so it captured what it could; capturing here too
         // would find the same.
         Ok(_) => Some(HookReply::default()),
-        Err(_) => None,
+        Err(error) => {
+            hook_logs(
+                || tracing::warn!(event, %error, timeout_ms = HOOK_TIMEOUT.as_millis(), "the daemon runs but didn't answer a hook; it's recorded here instead"),
+            );
+            None
+        }
     }
 }
 
@@ -1190,6 +1213,7 @@ fn captured_here(event: &str, input: serde_json::Value) -> HookReply {
         Ok(captured) => {
             if captured.deferred {
                 eprintln!("silt: another process kept Silt's data busy; the {event} hook is recorded once it lets go");
+                hook_logs(|| tracing::warn!(event, "another process kept Silt's data busy; the hook was left for later"));
             }
             if let (Some(thread), "Stop") = (&captured.thread, event) {
                 push_in_background(thread);
@@ -1200,7 +1224,9 @@ fn captured_here(event: &str, input: serde_json::Value) -> HookReply {
             captured.reply
         }
         Err(error) => {
-            eprintln!("silt: could not record the {event} hook: {}", silt_daemon::protocol::error_chain(&error));
+            let chain = silt_daemon::protocol::error_chain(&error);
+            eprintln!("silt: could not record the {event} hook: {chain}");
+            hook_logs(|| tracing::warn!(event, error = %chain, "could not record a hook"));
             HookReply::default()
         }
     }

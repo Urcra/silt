@@ -1767,9 +1767,12 @@ impl Core {
             Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
                 let turns = TurnRange { turn, to_turn };
-                to_response(
-                    self.find_thread(&thread).and_then(|thread| self.diff_stats_kept(thread, turns, base.as_deref(), hide)),
-                )
+                let stats =
+                    self.find_thread(&thread).and_then(|thread| self.diff_stats_kept(thread, turns, base.as_deref(), hide));
+                if let Ok(stats) = &stats {
+                    self.pulse.note("files", stats.len() as u64);
+                }
+                to_response(stats)
             }
             Request::ThreadSeen { thread, turn, to_turn, base, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
@@ -2103,6 +2106,8 @@ impl Core {
     }
 
     pub async fn changed(&mut self, checkout: CheckoutId, paths: Vec<PathBuf>, noticed: Instant, settled: bool) {
+        self.pulse.count("watch_events", paths.len() as u64);
+        self.pulse.note("paths", paths.len() as u64);
         if self
             .checkouts
             .get(&checkout)
@@ -2192,6 +2197,10 @@ impl Core {
     async fn tick_files(&mut self) {
         if self.resident {
             self.drive_memory_threads().await;
+            let (native, polled, rescanned) = self.watchers.modes();
+            self.pulse.gauge("watched_roots", native);
+            self.pulse.gauge("polled_roots", polled);
+            self.pulse.gauge("rescanned_roots", rescanned);
         }
         if self.side.is_some() {
             // With one side, the agent's side's tick does these.
@@ -2371,6 +2380,7 @@ impl Core {
     }
 
     pub(crate) async fn rescan(&mut self, checkout: CheckoutId) -> Result<(), CoreError> {
+        self.pulse.count("rescans", 1);
         let root = self.checkout(checkout)?.record.path.clone();
         self.ingest_paths(checkout, vec![root]).await?;
         self.note_git_since(checkout).await

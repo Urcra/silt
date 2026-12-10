@@ -190,6 +190,7 @@ impl Core {
         for (checkout, files) in self.large_changes_left() {
             left.entry(checkout).or_default().files += files;
         }
+        self.pulse.gauge("files_behind", left.values().map(|left| left.files as u64).sum());
         for checkout in self.behind.say(left) {
             if let Some(held) = self.checkouts.get(&checkout) {
                 self.announce(crate::protocol::BusEvent::Files { thread: held.record.thread.to_string() });
