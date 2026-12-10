@@ -197,8 +197,13 @@ pub fn summarize(lines: &[String], kept_bytes: u64) -> crate::protocol::LogsView
         .map(|fields| LogWarning {
             ts: text(fields, "ts").unwrap_or_default(),
             level: text(fields, "level").unwrap_or_default(),
-            side: text(fields, "side"),
+            from: from_of(fields),
             message: text(fields, "msg").unwrap_or_default(),
+            subject: SUBJECTS.iter().find_map(|name| text(fields, name)),
+            ms: fields
+                .get("ms")
+                .and_then(Value::as_u64)
+                .or_else(|| fields.get("for_s").and_then(Value::as_u64).map(|secs| secs * 1000)),
             detail: detail_of(fields),
         })
         .collect();
@@ -215,6 +220,26 @@ pub fn summarize(lines: &[String], kept_bytes: u64) -> crate::protocol::LogsView
         }),
         ..view
     }
+}
+
+/// The fields a line names what it's about with, the likeliest first.
+const SUBJECTS: [&str; 7] = ["event", "doing", "request", "view", "route", "agent", "model"];
+
+/// What logged a line, as a person reads it: the daemon's side, or the
+/// part of Silt its target names.
+fn from_of(fields: &Map<String, Value>) -> String {
+    if let Some(side) = fields.get("side").and_then(Value::as_str) {
+        return side.to_owned();
+    }
+    let target = fields.get("target").and_then(Value::as_str).unwrap_or_default();
+    let from = match target {
+        target if target.starts_with("silt_web::page") => "page",
+        target if target.starts_with("silt_daemon::web") => "web",
+        target if target.starts_with("silt_daemon::acp") => "agents",
+        target if target.starts_with("silt_gateway") || target.starts_with("silt_daemon::gateway") => "gateway",
+        _ => "daemon",
+    };
+    from.to_owned()
 }
 
 /// The part that took longest of `parts`, as `lock=0 tell=4874` says them.
@@ -446,6 +471,14 @@ mod tests {
         assert_eq!(run.latest_warnings[0].message, "families are loaded and let go of again and again");
         assert_eq!(run.latest_warnings[0].detail, "loaded=143 let_go=143");
         assert_eq!(run.latest_warnings[1].detail, "doing=load for_s=10", "nothing for what wasn't known");
+        assert_eq!(run.latest_warnings[1].from, "agent");
+        assert_eq!(run.latest_warnings[1].subject.as_deref(), Some("load"));
+        assert_eq!(run.latest_warnings[1].ms, Some(10_000), "for how long it's been in it");
+        assert_eq!(run.latest_warnings[0].subject, None);
+        let page =
+            r#"{"ts":"t","level":"WARN","target":"silt_web::page","msg":"a view was slow to show","view":"thread","ms":2400}"#;
+        let fields: Map<String, Value> = serde_json::from_str(page).expect("JSON");
+        assert_eq!(from_of(&fields), "page", "a line with no side says what logged it");
         assert!(summarize(&lines[..0], 0).current.is_none(), "no run without a start");
     }
 

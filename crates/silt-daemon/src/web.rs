@@ -411,11 +411,22 @@ async fn logs_view() -> HttpResponse {
     let logs = crate::paths::logs_dir();
     match tokio::task::spawn_blocking(move || crate::log_files::summary(&logs)).await {
         Ok(Ok(view)) => Json(view).into_response(),
-        Ok(Err(error)) => {
-            Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("couldn't read the daemon's log: {error}") }
-                .into_response()
-        }
+        Ok(Err(error)) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: unreadable_log(&error) }.into_response(),
         Err(error) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response(),
+    }
+}
+
+/// Why the log couldn't be read, saying so when another program holds it
+/// open, which only Windows refuses a read for: the page then says to close
+/// it.
+fn unreadable_log(error: &std::io::Error) -> String {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let held_open = cfg!(windows) && matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION));
+    if held_open {
+        format!("couldn't read the daemon's log: another program holds it open ({error})")
+    } else {
+        format!("couldn't read the daemon's log: {error}")
     }
 }
 

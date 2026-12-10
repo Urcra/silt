@@ -2430,7 +2430,20 @@ export type LogWarning = {
 /**
  * RFC 3339 in UTC.
  */
-ts: string, level: string, side: string | null, message: string, 
+ts: string, level: string, 
+/**
+ * What logged it: a side of the daemon (`agent`, `files`), or `page`,
+ * `web`, `agents`, `gateway`, `daemon`.
+ */
+from: string, message: string, 
+/**
+ * What it was about, where it names one: an event, a request, a view.
+ */
+subject: string | null, 
+/**
+ * How long it took or has waited, where it says.
+ */
+ms: number | null, 
 /**
  * Its other fields, as `name=value`.
  */

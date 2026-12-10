@@ -32,16 +32,29 @@ const SLOW: LogsView = {
       {
         ts: at(0, 3, 0, 1),
         level: 'WARN',
-        side: 'agent',
+        from: 'agent',
         message: 'families are loaded and let go of again and again',
+        subject: null,
+        ms: null,
         detail: 'loaded=143 let_go=143 budget_mb=1024',
       },
       {
         ts: at(0, 2, 0, 58),
         level: 'WARN',
-        side: 'agent',
-        message: 'an event held its side',
+        from: 'agent',
+        message: 'an event held its side; what else it had to do waited',
+        subject: 'Tick',
+        ms: 8000,
         detail: 'event=Tick ms=8000 parts="lock=0 tell=7998"',
+      },
+      {
+        ts: at(0, 2, 0, 30),
+        level: 'ERROR',
+        from: 'page',
+        message: "the page met an error it didn't catch",
+        subject: null,
+        ms: null,
+        detail: 'message="Probe rejection"',
       },
     ],
   },
@@ -130,12 +143,17 @@ test('a slow start says how long it took, its slowest step, and its latest warni
   expect(within(run).getByText('Warnings this run').nextSibling).toHaveTextContent('14')
   expect(within(run).getByText('Busiest last minute').nextSibling).toHaveTextContent("agent's side · 97%")
 
-  const warnings = within(screen.getByRole('list', { name: 'latest warnings' })).getAllByRole('listitem')
-  expect(warnings).toHaveLength(2)
+  expect(within(run).getByText('Warnings this run').nextSibling?.firstChild).toHaveClass('text-warn-fg')
+  const warnings = within(screen.getByRole('list', { name: 'Latest warnings' })).getAllByRole('listitem')
+  expect(warnings).toHaveLength(3)
   expect(warnings[0]).toHaveTextContent('00:03:01')
   expect(warnings[0]).toHaveTextContent('agent')
   expect(warnings[0]).toHaveTextContent('Families are loaded and let go of again and again')
   expect(within(warnings[0]).getByText('loaded=143 let_go=143 budget_mb=1024')).toBeInTheDocument()
+  expect(warnings[1]).toHaveTextContent('An event held its side: Tick, 8.0 s')
+  expect(warnings[1]).not.toHaveTextContent('what else it had to do waited')
+  expect(within(warnings[1]).getByTitle('An event held its side; what else it had to do waited')).toBeInTheDocument()
+  expect(within(warnings[2]).getByText('page')).toHaveClass('text-danger')
   expect(screen.getByRole('button', { name: 'Download a report' })).toBeEnabled()
   expect(section()).toHaveTextContent('In a terminal: silt daemon logs --report.')
 })
@@ -164,7 +182,8 @@ test('a run older than yesterday is told by its date, and one not answering yet 
   expect(section()).toHaveTextContent('1 run · 3 KB kept of 80 MB')
   expect(run).toHaveTextContent(/This run started on \S+ \S+ at 09:12/)
   expect(within(run).getByRole('img', { name: 'Slow' })).toBeInTheDocument()
-  expect(within(run).getByText('Answering after').nextSibling).toHaveTextContent('Not yet')
+  expect(within(run).getByText('Answering after').nextSibling).toHaveTextContent(/^Not yet, [\d.]+ s in$/)
+  expect(within(run).getByText('Answering after').nextSibling?.firstChild).toHaveClass('text-warn-fg')
   expect(within(run).getByText('Busiest last minute').nextSibling).toHaveTextContent('Not yet')
 })
 
@@ -187,18 +206,21 @@ test('a daemon started by an older build has no log yet', async () => {
 
 test("a log that can't be read says why, and Retry reads it again", async () => {
   const reads = serve([
-    { status: 500, error: "couldn't read the daemon's log: Access is denied. (os error 5)" },
-    { status: 500, error: "couldn't read the daemon's log: Permission denied (os error 13)" },
+    {
+      status: 500,
+      error: "couldn't read the daemon's log: another program holds it open (Access is denied. (os error 5))",
+    },
+    { status: 500, error: "couldn't read the daemon's log: Input/output error (os error 5)" },
     HEALTHY,
   ])
   const alert = await screen.findByRole('alert')
   expect(alert).toHaveTextContent(
-    "Couldn't read the daemon's log: Access is denied. (os error 5). Close what has logs\\daemon.jsonl open, then retry, or run silt daemon logs --report in a terminal.",
+    "Couldn't read the daemon's log: another program holds it open (Access is denied. (os error 5)). Close what has logs\\daemon.jsonl open, then retry, or run silt daemon logs --report in a terminal.",
   )
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
   await vi.waitFor(() =>
     expect(screen.getByRole('alert')).toHaveTextContent(
-      "Couldn't read the daemon's log: Permission denied (os error 13). Retry, or run silt daemon logs --report in a terminal.",
+      "Couldn't read the daemon's log: Input/output error (os error 5). Retry, or run silt daemon logs --report in a terminal.",
     ),
   )
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))

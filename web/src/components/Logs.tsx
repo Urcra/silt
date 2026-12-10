@@ -23,8 +23,9 @@ function megabytes(bytes: number): string {
   return `${Number((bytes / MB).toFixed(1))} MB`
 }
 
+/** A duration as the log's numbers read best: `40 ms`, `8.0 s`. */
 function seconds(ms: number): string {
-  return `${(ms / 1000).toFixed(1)} s`
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`
 }
 
 function sideName(side: string): string {
@@ -53,11 +54,12 @@ function startedWhen(iso: string, now: number): string {
   const yesterday = new Date(now)
   yesterday.setDate(yesterday.getDate() - 1)
   if (at.toDateString() === yesterday.toDateString()) return `yesterday at ${time}`
-  return `on ${at.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} at ${time}`
+  // The month's name in English, as the sentence around it is.
+  return `on ${at.toLocaleDateString('en', { month: 'short', day: 'numeric' })} at ${time}`
 }
 
 function Code({ children }: { children: ReactNode }) {
-  return <code className="font-mono text-xs">{children}</code>
+  return <code className="font-mono text-xs whitespace-nowrap">{children}</code>
 }
 
 function Head({ meta }: { meta?: ReactNode }) {
@@ -73,8 +75,16 @@ function Intro() {
   return <p className="text-sm text-fg-2">{INTRO}</p>
 }
 
+/** How often the page looks again while the daemon hasn't answered yet: that's the hang it's opened for. */
+const STILL_STARTING_EVERY_MS = 2000
+
 export function LogsSettings() {
-  const view = useQuery({ queryKey: keys.logs, queryFn: api.logs })
+  const view = useQuery({
+    queryKey: keys.logs,
+    queryFn: api.logs,
+    refetchInterval: (query) =>
+      query.state.data?.current && query.state.data.current.answered_after_ms === null ? STILL_STARTING_EVERY_MS : false,
+  })
 
   if (view.isError && !view.data) {
     return (
@@ -147,8 +157,8 @@ function Kept({ logs }: { logs: LogsView }) {
   )
 }
 
-/** The Windows errors a file held open by another program gives. */
-const HELD_OPEN = /os error (5|32)\)/
+/** What the daemon says when another program holds the log open, which only Windows refuses a read for. */
+const HELD_OPEN = /another program holds it open/
 
 function Unreadable({ error }: { error: string }) {
   const said = /^couldn['’]t read the daemon['’]s log/i.test(error) ? error : `couldn't read the daemon's log: ${error}`
@@ -180,8 +190,9 @@ function Fact({ label, className, children }: { label: string; className?: strin
 }
 
 function Run({ run }: { run: LogRun }) {
-  const now = useNow()
   const answered = run.answered_after_ms
+  // A start still under way is timed by the second, as it may be the hang the page was opened for.
+  const now = useNow(answered === null ? 1000 : 60_000)
   const started = Date.parse(run.started)
   const slowStart = answered === null ? now - started >= SLOW_START_MS : answered >= SLOW_START_MS
   const tone = slowStart || run.warnings > 0 ? 'warn' : 'ok'
@@ -200,7 +211,9 @@ function Run({ run }: { run: LogRun }) {
       <dl className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <Fact label="Answering after">
           {answered === null ? (
-            <span className="text-fg-2">Not yet</span>
+            <span className={cx(slowStart ? 'font-medium text-warn-fg' : 'text-fg-2')} data-volatile>
+              Not yet, {seconds(Math.max(0, now - started))} in
+            </span>
           ) : (
             <span className={cx(answered >= SLOW_START_MS && 'font-medium text-warn-fg')} data-volatile>
               {seconds(answered)}
@@ -217,7 +230,9 @@ function Run({ run }: { run: LogRun }) {
           )}
         </Fact>
         <Fact label="Warnings this run" className="max-md:order-2">
-          <span data-volatile>{run.warnings === 0 ? 'None' : run.warnings}</span>
+          <span className={cx(run.warnings > 0 && 'font-medium text-warn-fg')} data-volatile>
+            {run.warnings === 0 ? 'None' : run.warnings}
+          </span>
         </Fact>
         <Fact label="Busiest last minute" className="max-md:hidden">
           {run.busiest ? (
@@ -255,11 +270,31 @@ function RunLoading() {
   )
 }
 
+/**
+ * A warning's line as a person reads it: what happened, then what it was about and for how long, as
+ * "An event held its side: `Tick`, 8.0 s". What the log says after a `;` explains it, kept for its title.
+ */
+function Headline({ warning }: { warning: LogWarning }) {
+  const [what] = warning.message.split(';')
+  const about = warning.subject !== null || warning.ms !== null
+  return (
+    <span title={capitalised(warning.message)}>
+      {capitalised(what.trim())}
+      {about && ': '}
+      {warning.subject !== null && <Code>{warning.subject}</Code>}
+      {warning.subject !== null && warning.ms !== null && ', '}
+      {warning.ms !== null && seconds(warning.ms)}
+    </span>
+  )
+}
+
 function Warnings({ warnings }: { warnings: LogWarning[] }) {
   return (
     <>
-      <h3 className="pt-1 text-sm font-medium text-fg-1">Latest warnings</h3>
-      <ul className="overflow-hidden rounded-md border border-line bg-elevated" aria-label="latest warnings">
+      <h3 id="latest-warnings" className="pt-1 text-sm font-medium text-fg-1">
+        Latest warnings
+      </h3>
+      <ul className="overflow-hidden rounded-md border border-line bg-elevated" aria-labelledby="latest-warnings">
         {warnings.map((warning, index) => (
           <li
             key={`${warning.ts}-${index}`}
@@ -272,9 +307,9 @@ function Warnings({ warnings }: { warnings: LogWarning[] }) {
             >
               {timeOf(new Date(warning.ts), true)}
             </span>
-            {warning.side && <Tag>{warning.side}</Tag>}
+            <Tag tone={warning.level === 'ERROR' ? 'danger' : 'neutral'}>{warning.from}</Tag>
             <span className="min-w-0 flex-1 max-md:basis-full">
-              {capitalised(warning.message)}
+              <Headline warning={warning} />
               {warning.detail && (
                 <small className="mt-0.5 block truncate font-mono text-2xs text-fg-2" title={warning.detail} data-volatile>
                   {warning.detail}
@@ -327,6 +362,9 @@ function Report() {
       )}
       <span className="text-2xs text-fg-3 max-md:hidden">
         {making ? "your browser saves it when it's ready" : 'the last 3 runs, as a zip'}
+      </span>
+      <span role="status" className="sr-only">
+        {making ? 'Making the report' : ''}
       </span>
     </div>
   )

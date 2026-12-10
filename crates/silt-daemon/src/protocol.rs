@@ -2267,8 +2267,14 @@ pub struct LogWarning {
     /// RFC 3339 in UTC.
     pub ts: String,
     pub level: String,
-    pub side: Option<String>,
+    /// What logged it: a side of the daemon (`agent`, `files`), or `page`,
+    /// `web`, `agents`, `gateway`, `daemon`.
+    pub from: String,
     pub message: String,
+    /// What it was about, where it names one: an event, a request, a view.
+    pub subject: Option<String>,
+    /// How long it took or has waited, where it says.
+    pub ms: Option<u64>,
     /// Its other fields, as `name=value`.
     pub detail: String,
 }
