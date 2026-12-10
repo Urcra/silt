@@ -36,13 +36,25 @@ Nobody runs orgs yet, so this needs no migration.
   - workspaces' `--org`, and the org level of the web UI's workspace switcher.
 - **Someone in several orgs signs in to several servers**, which ADR 0032 already allows.
 
+### Joining an org makes its workspace
+- **Signing in to a server makes a workspace for it,** named after the server's org and bound to it. It's shown in the web UI's workspace switcher like any other. Every server gets its own, the first one included; Default isn't bound to it, and stays the person's.
+- **Removing workspaces stays as it is.** Someone who doesn't want Default makes the org's workspace the default and removes Default (`silt workspace default`, then `silt workspace remove`).
+- **The server sets part of the workspace,** read-only on the member's side, and updated with each fetch:
+  - its name and server;
+  - its match rules, which are the server's claims (below);
+  - the policy and the sensitive policy.
+- **Admins preselect its defaults:** the agent, model, preset and design system new threads start with. Members can change them on their machine, within the policy: defaults only preselect, and the policy is what refuses.
+- **The member adds the rest:** stricter rules of their own, `env` such as a separate `CLAUDE_CONFIG_DIR`, and more folders or projects.
+- **Signing out keeps the workspace and its last policy in force,** so signing out never loosens the rules. The member can't remove it while the org holds it.
+- **Removal by an admin frees it.** At the machine's next fetch the server answers that the person is no longer a member. The workspace stays, with its threads on the machine, but becomes the person's own: the server's parts, rules and claims are lifted, and they can change or remove it.
+
 ### Which projects a server covers
 - **The server claims remote patterns,** in the patterns workspaces use: `github.com/acme/*`, `gitlab.acme.dev/**`.
-- **A claim holds on every member's machine.** A clone whose remote matches is under that server's policy, whatever workspace it's in.
-  - A workspace bound to the server still brings its other projects and its chats under the policy too, as today.
-  - Claims come with the policy, at sign-in and with each fetch.
+- **A claimed project is in the org's workspace, and only there.** The claims are that workspace's match rules on every member's machine, and assigning a claimed project to another workspace is refused. So the org's policy covers it, whatever folder the clone is in.
+  - The workspace's other projects and its chats are under the policy too, as in any workspace bound to a server.
+  - Claims come with the policy, at sign-in and with each fetch. A clone claimed after it was put in another workspace moves to the org's workspace at that fetch.
 - **A claimed project stays with its server.** Its threads go to the claiming server, or stay on the machine, never to another server.
-- **Overlapping claims of two servers:** both policies apply, and the stricter wins, rule by rule, as a workspace's and an org's do today. One server's claims can't overlap each other.
+- **Overlapping claims of two servers:** the project is in the workspace of the server signed in to first, and both servers' policies apply to it: the stricter wins, rule by rule, as a workspace's and an org's do today. Its threads go to the workspace's server only. One server's claims can't overlap each other.
 - **Projects outside the claims:**
   - An admin setting, *Take projects outside the claims*, off by default, decides whether the server takes their threads.
   - Chats are threads of no project: they sync when the server takes whole threads.
@@ -98,7 +110,8 @@ Nobody runs orgs yet, so this needs no migration.
   - refusals for what the level doesn't allow.
 
   `PROTOCOL` bumps. The changelog entry says to update every machine and the server together.
-- **Code that goes:** orgs' tables and handlers in `silt-server`, `silt org` and `silt project move` in `silt-cli`, workspaces' `ServerBinding::org`, and the org level of the web UI's switcher. `Rules` takes a list of servers' policies, the claiming ones and the bound one, in place of one org's.
+- **Code that goes:** orgs' tables and handlers in `silt-server`, `silt org` and `silt project move` in `silt-cli`, workspaces' `ServerBinding::org`, and the org level of the web UI's switcher. `Rules` takes a list of servers' policies, the bound one and any other that claims the project, in place of one org's.
+- **Workspaces get a part a server manages.** `workspaces.json` records which workspace each server made, and which of its fields the server sets, so the web UI shows them read-only and `silt workspace` refuses to change them.
 - **A hosted Silt serving several companies runs one server per company,** each with its own data directory and config.
 - **A company's server sees nothing by default.** Handoff between a member's machines, phones and the hosted app need sync turned on. A person who wants them for work the company keeps private uses their own server for unclaimed projects, which the company's claims keep its repositories away from.
 - **Member-marked sensitivity is local.** The server can enforce `keep_local` only for the projects its own patterns mark.
