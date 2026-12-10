@@ -30,7 +30,7 @@ const RETRY_AFTER: u64 = 1 << 20;
 
 /// What a line's fields start with; a field of an event by the same name is
 /// kept as `field.<name>`.
-const RESERVED: [&str; 7] = ["ts", "level", "target", "thread", "pid", "msg", "spans"];
+const RESERVED: [&str; 7] = ["ts", "level", "target", "os_thread", "pid", "msg", "spans"];
 
 /// `SILT_LOG`'s filter, `info` by default.
 pub fn filter() -> EnvFilter {
@@ -42,9 +42,8 @@ pub fn filter() -> EnvFilter {
 pub fn report_panics() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-        tracing::error!(thread, backtrace, "panicked: {info}");
+        tracing::error!(backtrace, "panicked: {info}");
         report(info);
     }));
 }
@@ -103,7 +102,9 @@ fn json_line(event: &Event<'_>, stamp: &Stamp, thread: &str, pid: u32, spans: &[
     let quoted = |text: &str| Value::String(text.to_owned()).to_string();
     let _ = write!(
         line,
-        r#"{{"ts":"{stamp}","level":"{}","target":{},"thread":{},"pid":{pid},"msg":{}"#,
+        // The OS thread isn't `thread`, which is Silt's in the events that
+        // name one.
+        r#"{{"ts":"{stamp}","level":"{}","target":{},"os_thread":{},"pid":{pid},"msg":{}"#,
         level_name(*metadata.level()),
         quoted(metadata.target()),
         quoted(thread),
@@ -322,9 +323,11 @@ mod tests {
 
     #[test]
     fn a_field_named_as_a_lines_own_is_kept_beside_it() {
-        let lines = logged(|| tracing::info!(level = "high", "said"));
+        let lines = logged(|| tracing::info!(level = "high", thread = "01a2", "said"));
         assert_eq!(lines[0]["level"], "INFO");
         assert_eq!(lines[0]["field.level"], "high");
+        assert_eq!(lines[0]["thread"], "01a2", "a Silt thread is a field of its own");
+        assert!(lines[0]["os_thread"].is_string());
     }
 
     #[test]

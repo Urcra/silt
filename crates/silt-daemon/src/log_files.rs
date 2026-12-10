@@ -95,7 +95,7 @@ pub fn render(line: &str) -> String {
 }
 
 /// The fields a line is rendered from rather than listed.
-const RENDERED: [&str; 9] = ["ts", "level", "msg", "target", "side", "pid", "thread", "spans", "backtrace"];
+const RENDERED: [&str; 9] = ["ts", "level", "msg", "target", "side", "pid", "os_thread", "spans", "backtrace"];
 
 fn render_fields(fields: &Map<String, Value>) -> String {
     let text_of = |name: &str| match fields.get(name) {
@@ -388,7 +388,7 @@ mod tests {
 
     #[test]
     fn a_line_reads_as_text() {
-        let line = r#"{"ts":"2026-12-10T20:04:14.942Z","level":"WARN","target":"silt_daemon::server","thread":"silt-daemon","pid":7,"msg":"an event held its side","side":"agent","event":"Tick","ms":4874,"parts":"lock=0 tell=4874","loading":null}"#;
+        let line = r#"{"ts":"2026-12-10T20:04:14.942Z","level":"WARN","target":"silt_daemon::server","os_thread":"silt-daemon","pid":7,"msg":"an event held its side","side":"agent","event":"Tick","ms":4874,"parts":"lock=0 tell=4874","loading":null}"#;
         assert_eq!(
             render(line),
             r#"2026-12-10 20:04:14.942 WARN  [agent] an event held its side event=Tick ms=4874 parts="lock=0 tell=4874"  (silt_daemon::server)"#
