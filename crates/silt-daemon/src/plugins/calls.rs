@@ -6,6 +6,7 @@
 //! A call the daemon stopped in the middle of reads as outcome unknown.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -792,11 +793,16 @@ impl Core {
                     prepared.action
                 )));
             }
-            let manifest = installed::manifest(&self.data_dir, &prepared.plugin)?;
-            let matching = manifest.environments.as_ref().and_then(|environments| {
-                prepared.fields.get(&environments.field).map(|value| (environments.field.clone(), value.clone()))
-            });
-            installed::set_rule(&self.data_dir, &prepared.plugin, &prepared.action, Some(silt_plugin::Rule::Allow), matching)?;
+            for (matching, environment) in always(&self.data_dir, prepared)? {
+                installed::set_rule(
+                    &self.data_dir,
+                    &prepared.plugin,
+                    &prepared.action,
+                    Some(silt_plugin::Rule::Allow),
+                    matching,
+                    environment,
+                )?;
+            }
         } else if grant == Some(GrantScope::Workspace) {
             if folders.is_empty() {
                 return Err(CoreError::Invalid("only a folder can be granted always in its workspace".into()));
@@ -898,6 +904,41 @@ fn wait_on(outcome: Arc<watch::Sender<Option<Outcome>>>, id: i64, reply: oneshot
         };
         let _ = reply.send(Response::ok(answer));
     });
+}
+
+/// A rule's `field=value`, if any, and its environment.
+type AlwaysRule = (Option<(String, String)>, Option<String>);
+
+/// The rules "always allow changes like it" sets for `prepared`: one for
+/// each value of a field with a set of them, such as each root field a
+/// GraphQL change runs, in the call's environment; otherwise one for the
+/// field that picks its environment. A call with more than one set, or a
+/// value that would read as a pattern, is approved on its own.
+fn always(data_dir: &Path, prepared: &silt_plugin::Prepared) -> Result<Vec<AlwaysRule>, CoreError> {
+    let alone =
+        || CoreError::Invalid(format!("{} can't be allowed by a rule like this: approve each on its own", prepared.action));
+    let sets: Vec<(&String, &std::collections::BTreeSet<String>)> = prepared
+        .fields
+        .iter()
+        .filter_map(|(field, value)| match value {
+            silt_plugin::FieldValue::Many(values) => Some((field, values)),
+            silt_plugin::FieldValue::One(_) => None,
+        })
+        .collect();
+    match sets.as_slice() {
+        [] => {
+            let manifest = installed::manifest(data_dir, &prepared.plugin)?;
+            let matching = manifest.environments.as_ref().and_then(|environments| {
+                let value = prepared.fields.get(&environments.field)?.as_one()?;
+                Some((environments.field.clone(), value.to_owned()))
+            });
+            Ok(vec![(matching, None)])
+        }
+        [(field, values)] if !values.is_empty() && values.iter().all(|value| !value.contains('*')) => {
+            Ok(values.iter().map(|value| (Some(((*field).clone(), value.clone())), prepared.environment.clone())).collect())
+        }
+        _ => Err(alone()),
+    }
 }
 
 #[cfg(test)]
@@ -1325,6 +1366,7 @@ mod tests {
                 action: "reach".into(),
                 field: None,
                 pattern: None,
+                environment: None,
                 rule: silt_plugin::Rule::Allow,
                 once: false,
                 source: silt_plugin::RuleSource::Yours,
@@ -1553,6 +1595,41 @@ mod tests {
         core.approval_answer(pending[0].id, true, &pending[0].hash, None).await.expect("approves");
         assert!(matches!(outcome(mutated.await.expect("answers")), Outcome::Done { .. }));
 
+        // Always allowing a change allows the root fields it ran there, whatever
+        // the client named it: a name can't let another field through.
+        let mutate = |query: &str| json!({"environment": "prod", "query": query});
+        let named = github(&mut core, "graphql_mutate", mutate("mutation renameIt { rename { ok } }")).await;
+        let pending = core.approvals_view(None, false).await.expect("approvals");
+        core.approval_answer(pending[0].id, true, &pending[0].hash, Some(GrantScope::Always)).await.expect("approves");
+        assert!(matches!(outcome(named.await.expect("answers")), Outcome::Done { .. }));
+        let rules = installed::find(data.path(), "silt.graphql").expect("installed").rules;
+        assert!(
+            rules.iter().any(|rule| rule.field.as_deref() == Some("root_field")
+                && rule.pattern.as_ref().is_some_and(|glob| glob.0 == "rename")
+                && rule.environment.as_deref() == Some("prod")),
+            "{rules:?}"
+        );
+        let aliased = github(&mut core, "graphql_mutate", mutate("mutation { again: rename { ok } }")).await;
+        assert!(matches!(outcome(aliased.await.expect("answers")), Outcome::Done { .. }), "allowed without asking");
+        let spoofed = github(&mut core, "graphql_mutate", mutate("mutation rename { rename { ok } drop { ok } }")).await;
+        let pending = core.approvals_view(None, false).await.expect("approvals");
+        assert_eq!(pending.len(), 1, "a field not allowed asks");
+        core.approval_answer(pending[0].id, false, &pending[0].hash, None).await.expect("declines");
+        assert!(!matches!(outcome(spoofed.await.expect("answers")), Outcome::Done { .. }));
+
+        // Straight from the sandbox, the same rules decide, and what they'd ask about is refused.
+        installed::update(data.path(), "silt.graphql", |installed| {
+            installed.settings.insert("direct@prod".into(), json!(true));
+            Ok(())
+        })
+        .expect("direct");
+        let direct = super::super::direct_graphql(data.path(), "work");
+        let [endpoint] = direct.as_slice() else { panic!("one endpoint: {direct:?}") };
+        let sent = |query: &str| endpoint.request("POST", None, None, json!({"query": query}).to_string().as_bytes());
+        assert!(sent("mutation anything { rename { ok } }").is_ok());
+        let refused = sent("mutation rename { drop { ok } }").unwrap_err();
+        assert!(refused.contains("root_field drop") && refused.contains("mutate tool"), "{refused}");
+
         // A remote MCP server's tools are listed without asking; a call asks.
         let listed = github(&mut core, "remote_mcp_tools", json!({})).await;
         let Outcome::Done { output } = outcome(listed.await.expect("answers")) else { panic!("not listed") };
@@ -1592,6 +1669,7 @@ mod tests {
                 action: "look".into(),
                 field: None,
                 pattern: None,
+                environment: None,
                 rule: silt_plugin::Rule::Never,
                 once: false,
                 source: silt_plugin::RuleSource::Yours,

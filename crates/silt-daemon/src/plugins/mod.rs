@@ -36,12 +36,17 @@ pub struct PluginTool {
 
 /// The GraphQL endpoints a workspace's sandboxes may reach straight
 /// through the gateway: GraphQL API's environments set `direct`, read the
-/// same way, queries passing, mutations only where allowed, and its data
-/// rules applied with the schema it keeps.
+/// same way, queries passing, a mutation only when the person's rules for
+/// Mutate allow every root field it runs, and its data rules applied with
+/// the schema it keeps.
 pub fn direct_graphql(data_dir: &Path, workspace: &str) -> Vec<silt_gateway::GraphqlRule> {
     let Some(graphql) = installed::find(data_dir, "silt.graphql").filter(|graphql| graphql.on_in(workspace)) else {
         return Vec::new();
     };
+    let Ok(manifest) = installed::manifest(data_dir, &graphql.id) else { return Vec::new() };
+    let Some(mutate) = manifest.action("mutate").cloned() else { return Vec::new() };
+    let trusted = installed::trusted(data_dir).contains(&manifest.publisher);
+    let in_force = wasm::in_force(&graphql, None, "");
     let value = |key: &str, environment: &str| {
         graphql.settings.get(&format!("{key}@{environment}")).or_else(|| graphql.settings.get(key))
     };
@@ -59,11 +64,8 @@ pub fn direct_graphql(data_dir: &Path, workspace: &str) -> Vec<silt_gateway::Gra
             .and_then(Value::as_array)
             .map(|named| named.iter().filter(|name| name.as_str() == Some("location")).map(|_| DataClass::Location).collect())
             .unwrap_or_default();
-        let changes = graphql.rules.iter().any(|rule| {
-            rule.action == "mutate"
-                && rule.rule == silt_plugin::Rule::Allow
-                && rule.pattern.as_ref().is_none_or(|pattern| pattern.matches(environment))
-        });
+        let changes =
+            silt_gateway::Changes { action: mutate.clone(), trusted, rules: in_force.clone(), environment: environment.clone() };
         rules.push(silt_gateway::GraphqlRule {
             host: host.to_owned(),
             path: url.path().to_owned(),

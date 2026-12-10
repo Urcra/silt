@@ -4,7 +4,7 @@
 //! plugin's own descriptions, which the host checks before drawing or
 //! running anything.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,10 +34,68 @@ pub struct Call {
     pub action: String,
     /// The fields its action's rules may match on.
     #[serde(default)]
-    pub fields: BTreeMap<String, String>,
+    pub fields: BTreeMap<String, FieldValue>,
     pub card: Card,
     #[serde(default)]
     pub effects: Vec<Effect>,
+}
+
+/// A field's value: one, or a set, such as every root field a GraphQL
+/// document runs. A call with a set is decided as one call per value, and
+/// is allowed only when each would be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(untagged)]
+pub enum FieldValue {
+    One(String),
+    Many(BTreeSet<String>),
+}
+
+impl FieldValue {
+    /// The value, when there's exactly one.
+    pub fn as_one(&self) -> Option<&str> {
+        match self {
+            Self::One(value) => Some(value),
+            Self::Many(_) => None,
+        }
+    }
+
+    pub fn values(&self) -> Vec<&str> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+impl From<String> for FieldValue {
+    fn from(value: String) -> Self {
+        Self::One(value)
+    }
+}
+
+impl From<&str> for FieldValue {
+    fn from(value: &str) -> Self {
+        Self::One(value.to_owned())
+    }
+}
+
+impl From<&String> for FieldValue {
+    fn from(value: &String) -> Self {
+        Self::One(value.clone())
+    }
+}
+
+impl From<BTreeSet<String>> for FieldValue {
+    fn from(values: BTreeSet<String>) -> Self {
+        Self::Many(values)
+    }
+}
+
+impl FromIterator<String> for FieldValue {
+    fn from_iter<T: IntoIterator<Item = String>>(values: T) -> Self {
+        Self::Many(values.into_iter().collect())
+    }
 }
 
 /// What a plugin is told about the call it's handling.
@@ -68,5 +126,23 @@ pub struct Output {
 impl Output {
     pub fn text(text: impl Into<String>) -> Self {
         Self { text: text.into(), data: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_is_a_string_or_a_list_of_them() {
+        let call: Call = serde_json::from_value(serde_json::json!({
+            "action": "mutate",
+            "fields": {"environment": "prod", "root_field": ["setOta", "addUnit", "setOta"]},
+            "card": {"title": "Mutate prod", "blocks": []},
+        }))
+        .unwrap();
+        assert_eq!(call.fields["environment"], FieldValue::One("prod".into()));
+        assert_eq!(call.fields["root_field"].values(), ["addUnit", "setOta"]);
+        assert_eq!(serde_json::to_value(&call.fields["environment"]).unwrap(), "prod", "a plain string, as before");
     }
 }

@@ -29,7 +29,7 @@ A plugin prepares each call first: a card that Silt draws, and the exact request
 
 The call then runs with only what was approved getting through: a request that differs by a byte is refused. What Silt can't check, a TCP connection, an SSH command or a local MCP server's work, is labelled so on the card, and an org can refuse it outright.
 
-`silt plugin rule <id> <action> allow|ask|never` sets your rule for an action, with `--where field=pattern` for some calls only. A publisher you don't trust yet has each of its actions ask, whatever its defaults say; `silt plugin trust <publisher>` trusts it.
+`silt plugin rule <id> <action> allow|ask|never` sets your rule for an action, with `--where field=pattern` for some calls only and `--environment <name>` for one environment's. Where a call's field holds several values, as each root field a GraphQL change runs, it's allowed only when every value is. A publisher you don't trust yet has each of its actions ask, whatever its defaults say; `silt plugin trust <publisher>` trusts it.
 
 ## Updates
 A plugin added at a tag is offered the highest version tagged since; one added at a branch, its newest commit; one pinned to a commit stays there. Silt looks daily and when Settings › Plugins opens, and says what came in and what the new version asks for that the installed one doesn't. Nothing updates until you say so:

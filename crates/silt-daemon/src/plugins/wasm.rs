@@ -164,7 +164,7 @@ impl Wasm {
         let env = scoped.env(&loaded);
         let prepared = self.host()?.prepare(&loaded, &env, &call.tool, input, &context).map_err(|error| error.to_string())?;
         if let Some((field, value, _)) = &environment
-            && prepared.fields.get(field) != Some(value)
+            && prepared.fields.get(field).and_then(silt_plugin::FieldValue::as_one) != Some(value.as_str())
         {
             return Err(format!("{} prepared a call for another {field} than it was asked for", manifest.name));
         }
@@ -174,18 +174,8 @@ impl Wasm {
         }
         let trusted = installed::trusted(&call.data_dir).contains(&manifest.publisher);
         let org = call.org.clone().unwrap_or_else(|| "your org".to_owned());
-        let mut rules = Rules(call.installed.rules.clone());
-        if let Some(policy) = &call.policy {
-            rules.0.extend(policy.plugins.rules_for(&call.installed.id).map(|rule| silt_plugin::ScopedRule {
-                action: rule.action.clone(),
-                field: rule.field.clone(),
-                pattern: rule.pattern.as_ref().map(silt_plugin::Glob::new),
-                rule: if rule.rule == "never" { Rule::Never } else { Rule::Ask },
-                once: false,
-                source: RuleSource::Org(org.clone()),
-            }));
-        }
-        let decision = decide(action, trusted, &rules, None, &prepared.fields);
+        let rules = in_force(&call.installed, call.policy.as_ref(), &org);
+        let decision = decide(action, trusted, &rules, None, prepared.environment.as_deref(), &prepared.fields);
         let decision = with_folder_rules(decision, &prepared.effects, call.policy.as_ref(), &call.data_dir);
         let decision = with_org_refusals(decision, &prepared.effects, call.policy.as_ref(), &org);
         Ok(WasmRequest { prepared, decision, context })
@@ -200,6 +190,24 @@ impl Wasm {
         let env = call.env(&loaded);
         self.host()?.run(&loaded, &env, &request.prepared, &request.context).map_err(|error| error.to_string())
     }
+}
+
+/// The rules in force for `installed`: the person's, and the org's, which
+/// only tighten.
+pub(crate) fn in_force(installed: &Installed, policy: Option<&Policy>, org: &str) -> Rules {
+    let mut rules = Rules(installed.rules.clone());
+    if let Some(policy) = policy {
+        rules.0.extend(policy.plugins.rules_for(&installed.id).map(|rule| silt_plugin::ScopedRule {
+            action: rule.action.clone(),
+            field: rule.field.clone(),
+            pattern: rule.pattern.as_ref().map(silt_plugin::Glob::new),
+            environment: None,
+            rule: if rule.rule == "never" { Rule::Never } else { Rule::Ask },
+            once: false,
+            source: RuleSource::Org(org.to_owned()),
+        }));
+    }
+    rules
 }
 
 /// What a call needs from the daemon, gathered before it goes to a

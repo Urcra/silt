@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use silt_gateway::{Ca, Credential, Gateway, GraphqlRule, Rules};
+use silt_gateway::{Ca, Changes, Credential, Gateway, GraphqlRule, Rules};
 use silt_workspace::Network;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -161,7 +161,20 @@ async fn graphql_straight_to_an_api_reads_but_changes_and_location_are_refused()
         graphql: vec![GraphqlRule {
             host: "localhost".into(),
             path: "/graphql".into(),
-            changes: false,
+            changes: Changes {
+                action: silt_plugin::ActionSpec {
+                    id: "mutate".into(),
+                    label: "Mutate".into(),
+                    description: String::new(),
+                    kind: silt_plugin::ActionKind::Change,
+                    default: silt_plugin::Rule::Ask,
+                    once: false,
+                    fields: vec!["environment".into(), "root_field".into()],
+                },
+                trusted: true,
+                rules: silt_plugin::Rules::default(),
+                environment: "staging".into(),
+            },
             data: vec![silt_access::DataClass::Location],
             schema: None,
             plugin: "fleet-api".into(),

@@ -717,7 +717,7 @@ function Actions({ view }: { view: PluginView }) {
     >
       {manifest.actions.map((action) => {
         const rules = view.installed.rules.filter((rule) => rule.action === action.id)
-        const mine = rules.find((rule) => !rule.pattern && rule.source.from === 'yours')
+        const mine = rules.find((rule) => !rule.pattern && !rule.environment && rule.source.from === 'yours')
         const org = rules.find((rule) => rule.source.from === 'org')
         const current = org?.rule ?? mine?.rule ?? (view.trusted ? action.default : 'ask')
         return (
@@ -757,11 +757,22 @@ function Actions({ view }: { view: PluginView }) {
               )}
             </span>
             {rules
-              .filter((rule) => rule.pattern)
+              .filter((rule) => rule.pattern || rule.environment)
               .map((rule) => (
-                <span key={`${rule.field}=${rule.pattern}`} className="text-2xs text-fg-2">
-                  {RULES.find((choice) => choice.value === rule.rule)?.label} where {rule.field} is{' '}
-                  <code className="font-mono">{rule.pattern}</code>
+                <span key={`${rule.environment}:${rule.field}=${rule.pattern}`} className="text-2xs text-fg-2">
+                  {RULES.find((choice) => choice.value === rule.rule)?.label}
+                  {rule.environment && (
+                    <>
+                      {' '}
+                      in <code className="font-mono">{rule.environment}</code>
+                    </>
+                  )}
+                  {rule.pattern && (
+                    <>
+                      {' '}
+                      where {rule.field} is <code className="font-mono">{rule.pattern}</code>
+                    </>
+                  )}
                 </span>
               ))}
           </div>

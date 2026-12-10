@@ -1181,9 +1181,12 @@ impl Core {
                 Response::error("only an agent's run calls plugins, with its token")
             }
             Request::Plugins => Response::ok(crate::plugins::installed::views(&self.data_dir)),
-            Request::PluginRule { id, action, rule, field, pattern } => {
+            Request::PluginRule { id, action, rule, field, pattern, environment } => {
                 let matching = field.zip(pattern);
-                to_response(crate::plugins::installed::set_rule(&self.data_dir, &id, &action, rule, matching).map(|()| "saved"))
+                to_response(
+                    crate::plugins::installed::set_rule(&self.data_dir, &id, &action, rule, matching, environment)
+                        .map(|()| "saved"),
+                )
             }
             Request::PluginSet { id, key, value, environment, workspace } => to_response(
                 crate::plugins::installed::set_setting(

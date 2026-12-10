@@ -1,0 +1,4 @@
+- GraphQL API's rules match the root fields a document runs on the server, never the name the client gave its operation, so an allowed name can't let another mutation through. A change goes without asking only when every root field it runs is allowed, every operation in the document counted and aliases and fragments seen through; with the schema kept, a root field it lacks is refused. [Workspaces](docs/guide/workspaces.md)
+  - Straight from the sandbox (`direct`), the same rules decide each mutation, and one they'd ask about is refused, so a test suite can run the mutations you allowed and no others.
+  - `silt plugin rule` takes `--environment <name>`, and approving a change *always* allows its root fields in its environment. Rules naming the old `operation` field no longer match anything: set them again on `root_field`.
+  - For plugin authors: a call's field is a string or a set of strings (`FieldValue`); a map of strings needs `.into()` on each value.

@@ -70,6 +70,9 @@ pub enum PluginCommand {
         rule: String,
         #[arg(long = "where")]
         matching: Option<String>,
+        /// Only for calls to this environment
+        #[arg(long)]
+        environment: Option<String>,
     },
     /// Set one of a plugin's settings to a JSON value; `null` resets it
     Set {
@@ -182,7 +185,9 @@ pub fn run(command: PluginCommand) -> Result<(), Exn<CliError>> {
             .map_err(core_error)?;
             println!("{id}'s {key} is the credential {name}");
         }
-        PluginCommand::Rule { id, action, rule, matching } => set_rule(&data, &id, &action, &rule, matching.as_deref())?,
+        PluginCommand::Rule { id, action, rule, matching, environment } => {
+            set_rule(&data, &id, &action, &rule, matching.as_deref(), environment)?;
+        }
         PluginCommand::Secret { id, credential, environment, command, remove } => {
             secret(&data, &id, &credential, environment.as_deref(), command.as_deref(), remove)?;
         }
@@ -451,7 +456,14 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(7)]
 }
 
-fn set_rule(data: &std::path::Path, id: &str, action: &str, rule: &str, matching: Option<&str>) -> Result<(), Exn<CliError>> {
+fn set_rule(
+    data: &std::path::Path,
+    id: &str,
+    action: &str,
+    rule: &str,
+    matching: Option<&str>,
+    environment: Option<String>,
+) -> Result<(), Exn<CliError>> {
     let parsed = match matching {
         Some(matching) => {
             let (field, pattern) =
@@ -467,8 +479,9 @@ fn set_rule(data: &std::path::Path, id: &str, action: &str, rule: &str, matching
         "reset" => None,
         other => return Err(fail(format!("{other} isn't allow, ask, never or reset"))),
     };
-    installed::set_rule(data, id, action, decided, parsed).map_err(core_error)?;
-    println!("{id}'s {action}{}: {rule}", matching.map(|matching| format!(" where {matching}")).unwrap_or_default());
+    let scope = environment.as_ref().map(|environment| format!(" in {environment}")).unwrap_or_default();
+    installed::set_rule(data, id, action, decided, parsed, environment).map_err(core_error)?;
+    println!("{id}'s {action}{scope}{}: {rule}", matching.map(|matching| format!(" where {matching}")).unwrap_or_default());
     Ok(())
 }
 
