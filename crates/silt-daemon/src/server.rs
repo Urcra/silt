@@ -14,7 +14,7 @@ use tracing::warn;
 
 use crate::capture_lock::CaptureLock;
 use crate::core::{Core, CoreError, Event};
-use crate::protocol::{Request, Response};
+use crate::protocol::{BusEvent, BusSubscription, Request, Response};
 
 const TAIL_INTERVAL: Duration = Duration::from_millis(300);
 /// How often a daemon with nothing going on looks for new commits and for
@@ -166,6 +166,9 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
                 return Ok(());
             }
             Event::Request(request, reply) => core.request(request, reply).await,
+            Event::Listen(reply) => {
+                let _ = reply.send(core.bus.subscribe());
+            }
             Event::Changed { checkout, paths, noticed, settled } => core.changed(checkout, paths, noticed, settled).await,
             Event::Loaded { family, result, size, histories } => core.loaded(family, *result, size, histories),
             Event::HistoryRead { thread, whole, copy } => core.history_read(thread, whole.map(|whole| *whole), copy),
@@ -228,6 +231,7 @@ fn label(event: &Event) -> String {
             let _ = write!(name, "{request:?}");
             return name.0;
         }
+        Event::Listen(_) => "Listen",
         Event::Digests => "Digests",
         Event::Loaded { .. } => "Loaded",
         Event::HistoryRead { .. } => "HistoryRead (whole)",
@@ -397,6 +401,15 @@ async fn serve_as(
             Ok(request) if authority == Authority::Run && !matches!(request, Request::Scoped { .. }) => {
                 Response::error("a sandboxed agent's run may only ask with its run's token")
             }
+            Ok(Request::Events { topics }) => {
+                let (reply, bus) = oneshot::channel();
+                if queues.views.send(Event::Listen(reply)).is_err() {
+                    break;
+                }
+                let Ok(bus) = bus.await else { break };
+                stream_events(lines, write, bus, topics).await;
+                return;
+            }
             Ok(request) => {
                 let hook = matches!(request, Request::Hook { .. });
                 let (reply, response) = oneshot::channel();
@@ -430,6 +443,46 @@ async fn serve_as(
         if let Err(error) = written {
             warn!(%error, "client went away");
             break;
+        }
+    }
+}
+
+/// Sends the bus's events on `topics` until the client leaves; the lines it
+/// sends change them (ADR 0171).
+async fn stream_events(
+    mut lines: tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    mut write: impl AsyncWrite + Unpin,
+    mut bus: tokio::sync::broadcast::Receiver<BusEvent>,
+    topics: Vec<String>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut topics: std::collections::HashSet<String> = topics.into_iter().collect();
+    if write_response(&mut write, &Response::ok(serde_json::Value::Null)).await.is_err() {
+        return;
+    }
+    loop {
+        let event = tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    if let Ok(change) = serde_json::from_str::<BusSubscription>(&line) {
+                        topics.extend(change.subscribe);
+                        topics.retain(|topic| !change.unsubscribe.contains(topic));
+                    }
+                    continue;
+                }
+                Ok(None) | Err(_) => return,
+            },
+            event = bus.recv() => match event {
+                Ok(event) if event.topic().is_none_or(|topic| topics.contains(&topic)) => event,
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => BusEvent::Lagged,
+                Err(RecvError::Closed) => return,
+            },
+        };
+        let Ok(mut line) = serde_json::to_vec(&event) else { continue };
+        line.push(b'\n');
+        if write.write_all(&line).await.is_err() || write.flush().await.is_err() {
+            return;
         }
     }
 }

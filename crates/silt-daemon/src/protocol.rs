@@ -1161,6 +1161,13 @@ pub enum Request {
     Live {
         thread: String,
     },
+    /// Turns the connection into a stream of the bus's events on `topics`,
+    /// one per line after the answer, as `/api/events` sends them; the
+    /// client sends `BusSubscription` lines to change them (ADR 0171).
+    Events {
+        #[serde(default)]
+        topics: Vec<String>,
+    },
     /// Lets `user` write into the thread, or stops it (ADR 0014).
     ThreadShare {
         thread: String,

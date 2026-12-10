@@ -45,6 +45,8 @@ impl Default for Views {
 
 pub enum Event {
     Request(Request, oneshot::Sender<Response>),
+    /// A client on the socket listens to the bus (ADR 0171).
+    Listen(oneshot::Sender<tokio::sync::broadcast::Receiver<crate::protocol::BusEvent>>),
     /// Time to take the next stale family digest (ADR 0116).
     Digests,
     /// The loader's answer for a family events wait for (ADR 0116).
@@ -1162,6 +1164,7 @@ impl Core {
         let response = match request {
             Request::OnServer { .. } => Response::error("a request names one server at a time"),
             Request::Escalate { .. } => Response::error("an escalation is answered above"),
+            Request::Events { .. } => Response::error("only the daemon's socket streams events"),
             Request::EscalationAnswer { thread, id, allow, words } => match self.find_thread(&thread) {
                 Ok(thread) => to_response(self.escalation_answer(thread, id, allow, words.as_deref()).await),
                 Err(error) => Response::error(error),

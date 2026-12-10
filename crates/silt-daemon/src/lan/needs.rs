@@ -306,7 +306,9 @@ impl Request {
             | Self::LanAnswer { .. }
             | Self::LanPhoneChange { .. }
             | Self::LanPhoneRevoke { .. }
-            | Self::LanForget { .. } => Machine,
+            | Self::LanForget { .. }
+            // A stream of events only the daemon's socket carries.
+            | Self::Events { .. } => Machine,
         }
     }
 }
