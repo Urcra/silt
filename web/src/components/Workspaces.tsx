@@ -15,7 +15,7 @@ import {
 } from '../api'
 import type { AskPolicy } from '../api.generated'
 import { keys, message } from '../query'
-import { PRESET_LABELS, rulesLine, serverLine, within } from '../rules'
+import { PRESET_LABELS, capOf, rulesLine, serverLine, within } from '../rules'
 import { serverName } from '../served'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { Button, EmptyState, Icon, Input, Select, cx, toast } from '../ui'
@@ -24,7 +24,7 @@ import { parseLimit } from '../recordLimit'
 import { WorkspaceRecordLimit } from './RecordLimit'
 import { ReachSettings, WorkspacePlugins } from './Sandbox'
 import { WorkspaceBadge } from './WorkspaceSwitcher'
-import { AgentMarks, AgentToggles, CapText, PresetSteps } from './PolicyControls'
+import { AgentMarks, AgentToggles, CapText, PresetSteps, SandboxedCap } from './PolicyControls'
 
 /** A workspace's id from its name, as `silt workspace new` makes it. */
 function slug(name: string): string {
@@ -454,6 +454,23 @@ export function WorkspacesSettings() {
                 }
                 theirs={org?.policy.max_preset ? <CapText cap={org.policy.max_preset} /> : '—'}
                 effect={<CapText cap={effective.max_preset} />}
+              />
+              <Rule
+                name="Inside Silt's sandbox"
+                mine={
+                  <SandboxedCap
+                    label="most it may do in Silt's sandbox"
+                    policy={workspace.policy}
+                    onChange={(max_preset_sandboxed) => changePolicy({ max_preset_sandboxed })}
+                    refused={(preset) =>
+                      org && !within(preset, capOf(org.policy, true))
+                        ? `${org.org} caps it at ${PRESET_LABELS[capOf(org.policy, true)!]} there`
+                        : undefined
+                    }
+                  />
+                }
+                theirs={org && capOf(org.policy, true) ? <CapText cap={capOf(org.policy, true)} /> : '—'}
+                effect={<CapText cap={capOf(effective, true)} />}
               />
               <AskRules
                 mine={workspace.policy.asks ?? {}}

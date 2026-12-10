@@ -6,7 +6,7 @@ import { keys, message } from '../query'
 import { Button, Input, Select, Skeleton, Tag, toast } from '../ui'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { Page } from './Page'
-import { AgentToggles, PresetSteps } from './PolicyControls'
+import { AgentToggles, PresetSteps, SandboxedCap } from './PolicyControls'
 
 /** Sends an org change and refreshes what depends on it. */
 function useOrgChange() {
@@ -72,12 +72,22 @@ function OrgPolicyForm({ org }: { org: OrgInfo }) {
         </span>
         <span className="flex flex-col">
           <span>Most an agent may do without asking</span>
-          <span className="text-2xs text-fg-2">Caps the preset, and the agent's own modes</span>
+          <span className="text-2xs text-fg-2">Outside a sandbox: caps the preset, and the agent's own modes</span>
         </span>
         <PresetSteps
           label={`${org.name}'s most permissive preset`}
           value={policy.max_preset ?? null}
           onChange={(max_preset) => set({ max_preset })}
+          disabled={!owns}
+        />
+        <span className="flex flex-col">
+          <span>Inside Silt's sandbox</span>
+          <span className="text-2xs text-fg-2">An agent's own sandbox counts as outside: Silt can't check it</span>
+        </span>
+        <SandboxedCap
+          label={`${org.name}'s most permissive preset in Silt's sandbox`}
+          policy={policy}
+          onChange={(max_preset_sandboxed) => set({ max_preset_sandboxed })}
           disabled={!owns}
         />
         <label htmlFor={`${org.name}-connectors`} className="flex flex-col">
