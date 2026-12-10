@@ -11,7 +11,7 @@ silt auth login --server https://silt.oss.example
 silt auth status
 ```
 
-The first server you signed in to is the default.
+The first server you signed in to is the default. Signing in also makes a workspace for each server's org ([An org's workspace](workspaces.md#an-org-s-workspace)), and the Default workspace keeps the first server: signed out of it, its new threads wait on this machine until you sign in again or give Default another server in Settings › Workspaces.
 
 ## Where threads go
 A new thread goes where its project says, else to the default server. A teammate's thread syncs with the server it came from. To choose where a project's new threads go, run this in a clone of it:
@@ -34,11 +34,8 @@ Its new threads never sync. `silt log` says "this machine only", and sharing the
 A project without a remote, whether a repository with none or a folder without git, is kept on this machine from the start. Run `silt project home <url>` in it to give it a server.
 
 ## In the web UI
-The workspace switcher at the top of the sidebar picks what you see:
-- everything;
-- one server, which is one org;
-- this machine's own threads.
+The workspace switcher at the top of the sidebar picks what you see: all workspaces, or one of them, such as Default or a server's org's.
 
-The sidebar, Needs you and the graph follow it, and Settings' Org and Devices are that server's. The inbox, search and Settings' Projects gather what every server has.
+The sidebar, Needs you and the graph follow it, and Settings' Org and Devices are its server's. The inbox, search and Settings' Projects gather what every server has.
 
 To sign out of one server, run `silt auth logout --server <url>`.

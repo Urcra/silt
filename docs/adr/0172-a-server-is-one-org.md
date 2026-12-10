@@ -39,7 +39,7 @@ Nobody runs orgs yet, so this needs no migration.
 - **Someone in several orgs signs in to several servers**, which ADR 0032 already allows.
 
 ### Joining an org makes its workspace
-- **Signing in to a server makes a workspace for it,** named after the server's org and bound to it. It's shown in the web UI's workspace switcher like any other. Every server gets its own, the first one included; Default isn't bound to it, and stays the person's.
+- **Signing in to a server makes a workspace for it,** named after the server's org and bound to it. It's shown in the web UI's workspace switcher like any other. Every server gets its own, the first one included. Default isn't the org's workspace, and stays the person's: it keeps the server it synced with before, as signing in has always bound it to the first server, so an unclaimed project's threads sync as they did, under that server's policy.
 - **Removing workspaces stays as it is.** Someone who doesn't want Default makes the org's workspace the default and removes Default (`silt workspace default`, then `silt workspace remove`).
 - **The server sets part of the workspace,** read-only on the member's side, and updated with each fetch:
   - its name and server;

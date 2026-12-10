@@ -179,7 +179,9 @@ In order:
 1. `silt org name` names the org; without a name it goes by the server's address.
 2. `silt org default` keeps threads to their owners unless a project or thread says otherwise.
 3. `silt visibility` keeps one thread to yourself.
-4. `silt org show` lists the members, the admins and the projects.
+4. `silt org show` lists the members, the admins, the claims and the projects.
+
+Admins claim the org's projects by their remotes, with `silt org claim 'github.com/acme/*'`. On every member's machine, a claimed project is in the org's workspace and under its policy, wherever it's cloned ([An org's workspace](guide/workspaces.md#an-org-s-workspace)). One server's claims can't overlap.
 
 Someone who works with several orgs signs in to each one's server ([several servers](guide/servers.md)).
 

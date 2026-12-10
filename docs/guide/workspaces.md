@@ -193,6 +193,22 @@ Content the agent writes in the checkout is untrusted once it leaves the sandbox
 ## An org's policy
 An org's admins can set the same rules on their server, in the Org page's Policy section, or with `silt org policy`. A server is one org, so they apply to every member's workspace bound to that server, together with the member's own rules: the stricter of each wins, so a member can add to the org's rules but never loosen them. A machine fetches the policy when it signs in and with each listing, and starts no agent in the workspace before it has.
 
+## An org's workspace
+Signing in to a server makes a workspace for its org, named after it and bound to it. Each server gets its own. Default keeps the server it synced with before, and stays yours ([ADR 0172](../adr/0172-a-server-is-one-org.md)).
+
+The org's admins claim the remote patterns of its projects:
+
+```bash
+silt org claim 'github.com/acme/*' 'gitlab.acme.dev/**'
+silt org unclaim 'gitlab.acme.dev/**'
+```
+
+- A project a claim matches is in the org's workspace on every member's machine, whatever folder it's cloned in. Putting it in another workspace is refused, and so is a workspace's own rule that would take it.
+- Its threads sync with the org's server, or stay on the machine (`silt project home local`), and never go to another server.
+- The server sets the workspace's name, its server and its claims. They show read-only in Settings › Workspaces, and `silt workspace remove` refuses the workspace. Its defaults, variables, rules of your own and stricter policy are yours to change.
+- One server's claims never overlap. Two servers' can: the project is in the workspace of the server signed in to first, and both orgs' policies apply to it, the stricter of each.
+- Signing out keeps the workspace and the last policy and claims it fetched, so signing out never loosens the rules.
+
 ## Agent accounts
 ```bash
 silt workspace env Work CLAUDE_CONFIG_DIR=~/.config/silt/work/claude
