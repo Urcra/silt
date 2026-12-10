@@ -46,7 +46,10 @@ Nobody runs orgs yet, so this needs no migration.
 - **Admins preselect its defaults:** the agent, model, preset and design system new threads start with. Members can change them on their machine, within the policy: defaults only preselect, and the policy is what refuses.
 - **The member adds the rest:** stricter rules of their own, `env` such as a separate `CLAUDE_CONFIG_DIR`, and more folders or projects.
 - **Signing out keeps the workspace and its last policy in force,** so signing out never loosens the rules. The member can't remove it while the org holds it.
-- **Removal by an admin frees it.** At the machine's next fetch the server answers that the person is no longer a member. The workspace stays, with its threads on the machine, but becomes the person's own: the server's parts, rules and claims are lifted, and they can change or remove it.
+- **Leaving the org frees it,** whether the member leaves or an admin removes them.
+  - **A member leaves** with `silt server leave <url>`, or **Leave** on the workspace in Settings › Workspaces. Leaving goes through the server, which ends the membership, revokes the person's devices and browser sessions there, and shows admins who left and when. It's refused while the server can't be reached, as only the server ends a membership.
+  - **An admin removes a member** from Settings › Server › Members. The machine learns of it at its next fetch.
+  - **Either way,** the workspace stays, with its threads on the machine, but becomes the person's own: the server's parts, rules and claims are lifted, and they can change or remove it. What the server holds of their threads stays there, as any member's does.
 
 ### Which projects a server covers
 - **The server claims remote patterns,** in the patterns workspaces use: `github.com/acme/*`, `gitlab.acme.dev/**`.
