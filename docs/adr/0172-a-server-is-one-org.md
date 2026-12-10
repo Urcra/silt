@@ -25,7 +25,7 @@ Nobody runs orgs yet, so this needs no migration.
   - **Members and teams.** Removing a member revokes their devices and browser sessions.
   - **Invites.** An expiring link that makes an account and signs it in, whatever the sign-up policy.
   - **Accounts.** Disable, sign out everywhere, reset a password.
-  - **Machines.** Each member's devices, and when each last fetched the policy.
+  - **Machines.** Each member's devices, and whether each runs the current policy. When each was last seen shows only if an admin turns on **Show when machines were last seen**, which is off by default: when someone works is their own business.
   - **Policy**, **Sensitive**, **Projects** (the claims, below) and **Sync**.
 - **The server holds what orgs did:** its name, policy, teams and default visibility, and whether read-only links are allowed. `org` visibility means everyone on the server.
 - **Gone:**
@@ -84,10 +84,11 @@ Nobody runs orgs yet, so this needs no migration.
 - **The server treats synced sensitive threads like any other,** for now. Stricter links, retention or visibility for them can come later.
 
 ### What reaches the server
-- **By default, only policy.** A member's machine signs in, fetches the policy, claims and sync level, and reports when it did. It registers no threads, pushes no deltas or blobs, and reports no agents.
+- **By default, only policy.** A member's machine signs in, fetches the policy, claims and sync level, and says which version of the policy it runs. It registers no threads, pushes no deltas or blobs, and reports no agents.
 - **Admins turn on more,** in Settings › Server › Sync:
   - **Whole threads.** Their deltas and blobs: files, transcript, artifacts, merge requests and comments. This brings handoff, forks, merge requests, comments, search, notifications and read-only links.
   - **Published artifacts,** without whole threads. A person publishes one artifact's version on purpose. The server keeps that version and its assets, for the people the publisher chooses: a team, everyone on the server, or a read-only link where links are allowed.
+  - **Last seen times,** for admins: when each member's machine last reached the server. The server keeps that time anyway, to lapse unused device tokens (ADR 0013); this only decides whether admins see it.
   - **Agent status,** without whole threads. The control channel's reports (ADR 0026), and the phones' Web Push that follows from them (ADR 0028). Reports carry permission requests' titles and questions' text, so this is content too.
 - **Threads sync whole or not at all.** A thread's files, transcript, artifacts, merge requests and comments are one log. A server holding only some kinds of delta would keep a copy nobody could resume or fork from. Merge requests need whole threads.
 - **The level is a ceiling.** Members may keep any project or thread on their machine (`silt project home local`), and the server never requires sync.
