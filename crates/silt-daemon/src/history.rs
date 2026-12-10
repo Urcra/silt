@@ -254,6 +254,15 @@ fn keep(cache: &mut HashMap<ThreadId, Kept>, thread: ThreadId, history: KeptHist
     cache.insert(thread, Kept { history, reading, used: std::time::Instant::now() });
 }
 
+/// Where a turn ended.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnEnded {
+    /// The thread's head then.
+    pub(crate) point: silt_types::Frontier,
+    /// Its last conversation delta by then.
+    pub(crate) said: Option<silt_types::DeltaId>,
+}
+
 impl Core {
     /// The thread's history as numbered entries, with the delta each came
     /// from. Works for threads only known from the server too. Kept until
@@ -691,7 +700,30 @@ impl Core {
     pub(crate) fn turn_point(&self, thread: ThreadId, turn: usize) -> Option<silt_types::Frontier> {
         let family = self.families.get(&self.threads.get(&thread)?.family)?;
         let end = self.turn_end(thread, turn)?;
-        Some(silt_log::thread_head_in(&family.log()[..end], family.graph(), thread))
+        let head = silt_log::thread_head_in(&family.log()[..end], family.graph(), thread);
+        // Reverting to it removes what wasn't there then, and the files
+        // the thread started from were, whenever they were read.
+        Some(silt_log::with_first_scan(family.log(), family.graph(), thread, &head))
+    }
+
+    /// [`Self::turn_point`], with the thread's last conversation delta by
+    /// then, as the agent's side has them. A turn's end is a place in the
+    /// log, and only the agent's side's copy holds the log in the store's
+    /// order (ADR 0169): the files' side, which reverts and forks, asks.
+    pub(crate) async fn turn_ended(&mut self, thread: ThreadId, turn: usize) -> Result<Option<TurnEnded>, CoreError> {
+        let here = move |core: &Core| {
+            let family = core.families.get(&core.threads.get(&thread)?.family)?;
+            let end = core.turn_end(thread, turn)?;
+            let said = family.log()[..end].iter().rev().find(|delta| delta.thread == thread && matches!(delta.op, Op::Conv(_)));
+            Some(TurnEnded { point: core.turn_point(thread, turn)?, said: said.map(|delta| delta.span.last()) })
+        };
+        if self.side != Some(crate::log_hub::Side::Files) {
+            return Ok(here(self));
+        }
+        let Some(family) = self.threads.get(&thread).map(|record| record.family) else {
+            return Ok(None);
+        };
+        self.on_agent_reading(family, move |agents| Box::pin(async move { here(agents) })).await
     }
 
     /// How much of the family's log the thread's turn `turn` ended with,
