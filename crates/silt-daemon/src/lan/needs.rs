@@ -287,6 +287,8 @@ impl Request {
             | Self::DeviceRevoke { .. }
             | Self::OrgChange { .. }
             | Self::SyncLowering { .. }
+            | Self::People
+            | Self::PeopleChange { .. }
             | Self::AddClone { .. }
             | Self::CloneProject { .. }
             | Self::NewProject { .. }

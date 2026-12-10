@@ -138,6 +138,50 @@ agent_status: boolean,
  */
 trash_days: number, };
 
+export type OrgPeople = { people: Array<Person>, invites: Array<InviteInfo>, former: Array<FormerMember>, 
+/**
+ * When the policy last changed: a machine that fetched it since runs
+ * it.
+ */
+policy_ms: number, 
+/**
+ * Admins see when machines were last seen.
+ */
+last_seen: boolean, };
+
+export type Person = { user: string, display_name: string | null, role: OrgRole, disabled: boolean, 
+/**
+ * The admin asking.
+ */
+you: boolean, machines: Array<Machine>, };
+
+export type Machine = { name: string, 
+/**
+ * When it last reached the server, only where the org shows it.
+ */
+last_seen_ms: number | null, 
+/**
+ * The policy it last fetched, by when that policy changed; none
+ * before its first fetch.
+ */
+policy_ms: number | null, };
+
+export type InviteInfo = { id: string, 
+/**
+ * Its link's last characters.
+ */
+hint: string, admin: boolean, created_by: string | null, expires_ms: number, };
+
+export type FormerMember = { user: string, 
+/**
+ * The admin who removed them.
+ */
+removed_by: string | null, at_ms: number, };
+
+export type PeopleChange = { "change": "invite", days: number, admin: boolean, } | { "change": "revoke_invite", id: string, } | { "change": "role", user: string, admin: boolean, } | { "change": "reset_password", user: string, } | { "change": "sign_out", user: string, } | { "change": "disable", user: string, disabled: boolean, } | { "change": "remove", user: string, };
+
+export type PeopleReply = { link: string | null, password: string | null, };
+
 export type OrgInfo = { 
 /**
  * Its name, else the server's host.

@@ -1981,6 +1981,8 @@ impl Core {
             Request::DeviceRevoke { id } => return answer_later(reply, self.device_revoke(id)),
             Request::OrgChange { change } => return answer_later(reply, self.org_change(change)),
             Request::SyncLowering { sync } => return answer_later(reply, self.sync_lowering(sync)),
+            Request::People => return answer_later(reply, self.people()),
+            Request::PeopleChange { change } => return answer_later(reply, self.people_change(change)),
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),

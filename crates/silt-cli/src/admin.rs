@@ -396,6 +396,58 @@ pub fn org() -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
+/// The org's people, as its admins see them.
+pub fn org_members() -> Result<(), Exn<CliError>> {
+    let remote = remote_client()?;
+    let people = runtime()?.block_on(remote.people()).map_err(|error| fail(error.to_string()))?;
+    for person in &people.people {
+        let mut tags = Vec::new();
+        if person.role == silt_proto::OrgRole::Admin {
+            tags.push("admin");
+        }
+        if person.disabled {
+            tags.push("disabled");
+        }
+        if person.you {
+            tags.push("you");
+        }
+        let tags = if tags.is_empty() { String::new() } else { format!(" ({})", tags.join(", ")) };
+        println!("{}{tags}", person.user);
+        for machine in &person.machines {
+            let policy = match machine.policy_ms {
+                Some(ms) if ms >= people.policy_ms => "runs the current policy",
+                Some(_) => "runs an older policy",
+                None => "hasn't fetched the policy",
+            };
+            println!("  {}: {policy}", machine.name);
+        }
+    }
+    for invite in &people.invites {
+        let by = invite.created_by.as_deref().unwrap_or("the server's host");
+        println!("invite …{}{} by {by}", invite.hint, if invite.admin { " (admin)" } else { "" });
+    }
+    for former in &people.former {
+        match &former.removed_by {
+            Some(by) => println!("former: {} (removed by {by})", former.user),
+            None => println!("former: {}", former.user),
+        }
+    }
+    Ok(())
+}
+
+/// Sends a change to the org's people, printing a link or password it
+/// hands back.
+pub fn org_people(change: silt_proto::PeopleChange) -> Result<(), Exn<CliError>> {
+    let remote = remote_client()?;
+    let reply = runtime()?.block_on(remote.people_change(&change)).map_err(|error| fail(error.to_string()))?;
+    match (reply.link, reply.password) {
+        (Some(link), _) => println!("{link}"),
+        (_, Some(password)) => println!("{password}"),
+        (None, None) => println!("done"),
+    }
+    Ok(())
+}
+
 /// What a server takes, in a line.
 fn sync_text(sync: silt_proto::OrgSync) -> String {
     let mut parts = vec!["the org's policy".to_owned()];

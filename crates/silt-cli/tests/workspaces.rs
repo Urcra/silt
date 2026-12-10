@@ -267,6 +267,18 @@ fn an_org_claims_its_projects_on_its_members_machines() {
         "outside a sandbox, the outside cap holds"
     );
 
+    // Its admins see each member's machines, and whether they run the current policy.
+    assert!(
+        common::eventually(|| {
+            let members = laptop.stdout(&["org", "members"]);
+            members.contains("owner (admin, you)") && members.contains("laptop: runs the current policy")
+        }),
+        "{}",
+        laptop.stdout(&["org", "members"])
+    );
+    assert!(laptop.stdout(&["org", "invite", "--days", "2"]).contains("/signup?invite="));
+    assert!(laptop.stdout(&["org", "members"]).contains("invite …"), "listed by its last characters");
+
     laptop.silt(&["org", "unclaim", "github.com/acme/*"]);
     assert!(
         common::eventually(|| laptop.stdout(&["workspace", "which"]).starts_with("Default")),

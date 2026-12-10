@@ -1036,6 +1036,117 @@ impl OrgSync {
     }
 }
 
+/// The org's people, its invites and its former members, as its admins
+/// see them (ADR 0172).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct OrgPeople {
+    pub people: Vec<Person>,
+    pub invites: Vec<InviteInfo>,
+    pub former: Vec<FormerMember>,
+    /// When the policy last changed: a machine that fetched it since runs
+    /// it.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub policy_ms: i64,
+    /// Admins see when machines were last seen.
+    pub last_seen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Person {
+    pub user: String,
+    pub display_name: Option<String>,
+    pub role: OrgRole,
+    pub disabled: bool,
+    /// The admin asking.
+    pub you: bool,
+    pub machines: Vec<Machine>,
+}
+
+/// One of a member's signed-in machines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Machine {
+    pub name: String,
+    /// When it last reached the server, only where the org shows it.
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub last_seen_ms: Option<i64>,
+    /// The policy it last fetched, by when that policy changed; none
+    /// before its first fetch.
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub policy_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct InviteInfo {
+    pub id: String,
+    /// Its link's last characters.
+    pub hint: String,
+    pub admin: bool,
+    pub created_by: Option<String>,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub expires_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct FormerMember {
+    pub user: String,
+    /// The admin who removed them.
+    pub removed_by: Option<String>,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub at_ms: i64,
+}
+
+/// What an admin changes of the org's people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum PeopleChange {
+    /// A link that makes an account and signs it in, whatever the sign-up
+    /// policy, for one person.
+    Invite {
+        days: u32,
+        admin: bool,
+    },
+    RevokeInvite {
+        id: String,
+    },
+    Role {
+        user: String,
+        admin: bool,
+    },
+    /// A new password, shown once to the admin.
+    ResetPassword {
+        user: String,
+    },
+    /// Signs out every device and browser of theirs.
+    SignOut {
+        user: String,
+    },
+    Disable {
+        user: String,
+        disabled: bool,
+    },
+    /// Ends their membership: their devices and browsers are signed out,
+    /// and their machines free the org's workspace.
+    Remove {
+        user: String,
+    },
+}
+
+/// What a people change hands back: an invite's link, or a password.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PeopleReply {
+    #[serde(default)]
+    pub link: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
 /// What lowering an org's sync to some level would move to the trash.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

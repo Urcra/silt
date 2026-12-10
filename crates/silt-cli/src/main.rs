@@ -704,6 +704,20 @@ enum OrgCommand {
         #[arg(required = true)]
         patterns: Vec<String>,
     },
+    /// List the org's members, their machines and the policy each runs,
+    /// its invites and former members (admins)
+    Members,
+    /// Print a link that makes an account in the org and signs it in (admins)
+    Invite {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// The account it makes is an admin
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Remove a member: their devices and browsers are signed out, and their
+    /// machines free the org's workspace (admins)
+    Remove { user: String },
     /// Show or set what reaches the server beyond the org's policy (admins);
     /// lowering it moves what's above it to the trash, once you agree
     Sync {
@@ -1126,6 +1140,9 @@ fn run() -> Result<(), Exn<CliError>> {
             OrgCommand::Show => admin::org(),
             OrgCommand::Claim { patterns } => admin::org_claims(patterns, true),
             OrgCommand::Unclaim { patterns } => admin::org_claims(patterns, false),
+            OrgCommand::Members => admin::org_members(),
+            OrgCommand::Invite { days, admin } => admin::org_people(silt_proto::PeopleChange::Invite { days, admin }),
+            OrgCommand::Remove { user } => admin::org_people(silt_proto::PeopleChange::Remove { user }),
             OrgCommand::Sync { change, yes } => admin::org_sync(change.any().then_some(|sync| change.over(sync)), yes),
             OrgCommand::Name { name } => admin::org_change(OrgChange::Name { name }),
             OrgCommand::Default { visibility } => admin::org_change(OrgChange::DefaultVisibility { visibility }),

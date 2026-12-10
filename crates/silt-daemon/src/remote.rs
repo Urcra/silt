@@ -503,6 +503,15 @@ impl Remote {
         Ok(checked(self.request(reqwest::Method::GET, "/v1/org").send().await?).await?.json().await?)
     }
 
+    /// The org's people, for its admins (ADR 0172).
+    pub async fn people(&self) -> Result<silt_proto::OrgPeople, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::GET, "/v1/org/people").send().await?).await?.json().await?)
+    }
+
+    pub async fn people_change(&self, change: &silt_proto::PeopleChange) -> Result<silt_proto::PeopleReply, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::POST, "/v1/org/people").json(change).send().await?).await?.json().await?)
+    }
+
     /// What lowering the org's sync to `sync` would move to the trash.
     pub async fn sync_lowering(&self, sync: silt_proto::OrgSync) -> Result<silt_proto::SyncLowering, RemoteError> {
         Ok(checked(self.request(reqwest::Method::POST, "/v1/org/sync/preview").json(&sync).send().await?).await?.json().await?)

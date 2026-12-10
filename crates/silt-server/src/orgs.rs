@@ -54,13 +54,15 @@ pub(crate) struct Settings {
     pub links_off_ms: i64,
     pub policy: silt_workspace::Policy,
     pub sync: OrgSync,
+    /// When the policy last changed.
+    pub policy_ms: i64,
 }
 
 pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sqlx::Error> {
     let row = sqlx::query!(
         r#"SELECT name, default_visibility, links AS "links: bool", links_off_ms, policy,
                   sync_threads AS "sync_threads: bool", sync_unclaimed AS "sync_unclaimed: bool",
-                  sync_agent_status AS "sync_agent_status: bool", show_last_seen AS "show_last_seen: bool"
+                  sync_agent_status AS "sync_agent_status: bool", show_last_seen AS "show_last_seen: bool", policy_ms
            FROM org WHERE id = 1"#
     )
     .fetch_optional(db)
@@ -78,6 +80,7 @@ pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sq
                 agent_status: row.sync_agent_status,
                 last_seen: row.show_last_seen,
             },
+            policy_ms: row.policy_ms,
         },
         None => Settings {
             name: String::new(),
@@ -86,6 +89,7 @@ pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sq
             links_off_ms: 0,
             policy: silt_workspace::Policy::default(),
             sync: OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false },
+            policy_ms: 0,
         },
     })
 }
@@ -230,7 +234,15 @@ pub async fn set_sync(db: &SqlitePool, sync: OrgSync, now: i64) -> Result<(), sq
 }
 
 pub(crate) async fn get(State(server): State<Server>, Extension(caller): Extension<Caller>) -> Result<Json<OrgInfo>, ApiError> {
-    Ok(Json(info(&server, caller.user).await?))
+    let info = info(&server, caller.user).await?;
+    // A machine fetching the policy runs it from now on, which its admins see.
+    if caller.device != silt_types::DeviceId(0) {
+        let (device, policy_ms) = (crate::id_bytes(caller.device.0), settings(server.db()).await?.policy_ms);
+        sqlx::query!("UPDATE devices SET policy_ms = ? WHERE id = ? AND policy_ms IS NOT ?", policy_ms, device, policy_ms)
+            .execute(server.db())
+            .await?;
+    }
+    Ok(Json(info))
 }
 
 pub(crate) async fn change(
@@ -271,7 +283,8 @@ pub(crate) async fn change(
         }
         OrgChange::Policy { policy } => {
             let policy = serde_json::to_string(&policy).map_err(|error| bad_request(error.to_string()))?;
-            sqlx::query!("UPDATE org SET policy = ? WHERE id = 1", policy).execute(db).await?;
+            let now = now_ms();
+            sqlx::query!("UPDATE org SET policy = ?, policy_ms = ? WHERE id = 1", policy, now).execute(db).await?;
         }
         OrgChange::Claims { claims } => {
             let claims = silt_workspace::check_claims(&claims).map_err(|bad| bad_request(bad.to_string()))?;

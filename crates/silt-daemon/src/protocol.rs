@@ -1304,6 +1304,11 @@ pub enum Request {
     SyncLowering {
         sync: silt_proto::OrgSync,
     },
+    /// The org's people, invites and former members, for its admins.
+    People,
+    PeopleChange {
+        change: silt_proto::PeopleChange,
+    },
     /// Makes the clone at `path` this machine's clone of its project.
     AddClone {
         path: PathBuf,
@@ -3368,6 +3373,13 @@ mod tests {
             silt_proto::OrgChange::decl(&config),
             silt_proto::OrgSync::decl(&config),
             silt_proto::SyncLowering::decl(&config),
+            silt_proto::OrgPeople::decl(&config),
+            silt_proto::Person::decl(&config),
+            silt_proto::Machine::decl(&config),
+            silt_proto::InviteInfo::decl(&config),
+            silt_proto::FormerMember::decl(&config),
+            silt_proto::PeopleChange::decl(&config),
+            silt_proto::PeopleReply::decl(&config),
             silt_proto::OrgInfo::decl(&config),
             silt_proto::OrgMember::decl(&config),
             silt_proto::OrgRole::decl(&config),

@@ -50,6 +50,7 @@ mod me;
 mod orgs;
 mod pages;
 mod pairing;
+mod people;
 mod presence;
 mod projects;
 mod push;
@@ -404,6 +405,7 @@ impl Server {
             .route("/v1/me/themes/{name}", put(me::put_theme).layer(DefaultBodyLimit::max(silt_proto::THEME_BYTES + (8 << 20))))
             .route("/v1/org/change", post(orgs::change))
             .route("/v1/org/sync/preview", post(orgs::preview_sync))
+            .route("/v1/org/people", get(people::list).post(people::change))
             .route("/git/{repo}/{*rest}", get(git::serve).post(git::serve).layer(DefaultBodyLimit::max(LARGE_BODY)))
             .merge(devices::routes())
             .merge(relayed::device_routes())

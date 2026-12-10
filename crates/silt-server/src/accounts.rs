@@ -582,12 +582,23 @@ pub(crate) async fn poll_device(db: &SqlitePool, device_code: &str) -> Result<De
     }
 }
 
-pub(crate) async fn create_invite(db: &SqlitePool, by: Option<UserId>, days: u32) -> Result<String, sqlx::Error> {
+/// An invite for `days`, making an admin if `admin` (ADR 0172).
+pub(crate) async fn create_invite(db: &SqlitePool, by: Option<UserId>, days: u32, admin: bool) -> Result<String, sqlx::Error> {
     let token = random_token();
-    let (token_hash, expires) = (hash(&token), now_ms() + i64::from(days) * 24 * 60 * 60 * 1000);
-    sqlx::query!("INSERT INTO invites (token_hash, created_by, expires_ms) VALUES (?, ?, ?)", token_hash, by, expires,)
-        .execute(db)
-        .await?;
+    let (token_hash, now) = (hash(&token), now_ms());
+    let expires = now + i64::from(days) * 24 * 60 * 60 * 1000;
+    let hint: String = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    sqlx::query!(
+        "INSERT INTO invites (token_hash, created_by, expires_ms, admin, hint, created_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        token_hash,
+        by,
+        expires,
+        admin,
+        hint,
+        now,
+    )
+    .execute(db)
+    .await?;
     Ok(token)
 }
 
@@ -636,6 +647,13 @@ impl ClaimedInvite {
     pub(crate) async fn complete(self, db: &SqlitePool, user: UserId) -> Result<(), sqlx::Error> {
         let token_hash = hash(&self.token);
         sqlx::query!("UPDATE invites SET used_by = ? WHERE token_hash = ?", user, token_hash).execute(db).await?;
+        sqlx::query!(
+            "UPDATE users SET admin = 1 WHERE id = ? AND EXISTS (SELECT 1 FROM invites WHERE token_hash = ? AND admin = 1)",
+            user,
+            token_hash,
+        )
+        .execute(db)
+        .await?;
         Ok(())
     }
 
@@ -774,7 +792,6 @@ impl Admin {
         Ok(sign_out_everywhere(&self.db, user.id).await?)
     }
 
-    /// An invite token for the sign-up page.
     /// Sets what reaches the server (ADR 0172), as `silt server sync` and
     /// `silt server init` do on the host.
     pub async fn set_sync(&self, sync: silt_proto::OrgSync) -> Result<(), AccountError> {
@@ -786,8 +803,9 @@ impl Admin {
         Ok(crate::orgs::settings(&self.db).await?.sync)
     }
 
+    /// An invite token for the sign-up page.
     pub async fn invite(&self, days: u32) -> Result<String, AccountError> {
-        Ok(create_invite(&self.db, None, days).await?)
+        Ok(create_invite(&self.db, None, days, false).await?)
     }
 }
 

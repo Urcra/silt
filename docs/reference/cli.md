@@ -346,6 +346,23 @@ Stop claiming remote patterns (admins)
 
 - `<PATTERNS>`
 
+### `silt org members`
+
+List the org's members, their machines and the policy each runs, its invites and former members (admins)
+
+### `silt org invite`
+
+Print a link that makes an account in the org and signs it in (admins)
+
+- `--days <DAYS>`
+- `--admin`: The account it makes is an admin
+
+### `silt org remove`
+
+Remove a member: their devices and browsers are signed out, and their machines free the org's workspace (admins)
+
+- `<USER>`
+
 ### `silt org sync`
 
 Show or set what reaches the server beyond the org's policy (admins); lowering it moves what's above it to the trash, once you agree

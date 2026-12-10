@@ -15,9 +15,9 @@ use sha2::Digest;
 use silt_crdt::{InodeKind, Parent};
 use silt_log::{Author, Content, Family, Op};
 use silt_proto::{
-    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgInfo, OrgRole,
-    OrgSync, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PushRequest, SyncLowering, ThreadInfo, Visibility,
-    VisibilityRequest,
+    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgInfo, OrgPeople,
+    OrgRole, OrgSync, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PeopleChange, PeopleReply, PushRequest, SyncLowering,
+    ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_server::config::{Oidc, SignupPolicy};
 use silt_server::{Admin, Config, Server};
@@ -718,4 +718,95 @@ async fn the_server_s_one_org_decides_who_sees_a_project() {
         .expect("sends");
     assert_eq!(reported.status(), StatusCode::FORBIDDEN, "agent status is off");
     assert_eq!(org(&bob).await.sync, claimed_only);
+}
+
+#[tokio::test]
+async fn admins_run_the_orgs_people_from_the_web_ui() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let admin = Admin::open(data.path()).await.expect("opens");
+    for (name, is_admin) in [("root", true), ("alice", false), ("bob", false)] {
+        admin.add_user(name, Some("correct horse battery"), is_admin).await.expect("adds");
+    }
+    let base = start(data.path(), |_| Config::default()).await;
+    let [root, alice, bob] = [
+        token(&base, "root", "correct horse battery").await,
+        token(&base, "alice", "correct horse battery").await,
+        token(&base, "bob", "correct horse battery").await,
+    ];
+    let http = browser();
+    let people = |token: &str| {
+        let request = api(&http, reqwest::Method::GET, format!("{base}/v1/org/people")).bearer_auth(token.to_owned());
+        async move { request.send().await.expect("sends") }
+    };
+    let change = |token: &str, change: PeopleChange| {
+        let request =
+            api(&http, reqwest::Method::POST, format!("{base}/v1/org/people")).bearer_auth(token.to_owned()).json(&change);
+        async move { request.send().await.expect("sends") }
+    };
+    assert_eq!(people(&alice).await.status(), StatusCode::FORBIDDEN, "members don't manage people");
+    assert_eq!(change(&alice, PeopleChange::SignOut { user: "bob".into() }).await.status(), StatusCode::FORBIDDEN);
+
+    // An invite that makes an admin; its link shows once, and the list tells it by its last characters.
+    let invited: PeopleReply = change(&root, PeopleChange::Invite { days: 7, admin: true }).await.json().await.expect("reply");
+    let link = invited.link.expect("a link");
+    assert!(link.starts_with(&format!("{base}/signup?invite=")), "{link}");
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    let invite = listed.invites.first().expect("listed").clone();
+    assert!(invite.admin && link.ends_with(&invite.hint) && invite.created_by.as_deref() == Some("root"), "{invite:?}");
+    assert_eq!(change(&root, PeopleChange::RevokeInvite { id: invite.id }).await.status(), StatusCode::OK);
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    assert!(listed.invites.is_empty());
+    assert!(listed.people.iter().any(|person| person.user == "root" && person.you));
+
+    // Machines show the policy they last fetched.
+    let fetch_org = |token: &str| api(&http, reqwest::Method::GET, format!("{base}/v1/org")).bearer_auth(token.to_owned()).send();
+    assert_eq!(fetch_org(&bob).await.expect("sends").status(), StatusCode::OK);
+    let policy =
+        OrgChange::Policy { policy: Box::new(silt_workspace::Policy { sandbox: true, ..silt_workspace::Policy::default() }) };
+    assert_eq!(org_change(&base, &root, policy).await, StatusCode::NO_CONTENT);
+    let machine_of = |listed: &OrgPeople, user: &str| {
+        listed
+            .people
+            .iter()
+            .find(|person| person.user == user)
+            .and_then(|person| person.machines.first().cloned())
+            .expect("a machine")
+    };
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    let bobs = machine_of(&listed, "bob");
+    assert!(bobs.policy_ms.is_some_and(|fetched| fetched < listed.policy_ms), "not up to date: {bobs:?}");
+    assert_eq!(bobs.last_seen_ms, None, "last seen is hidden unless the org shows it");
+    assert_eq!(fetch_org(&bob).await.expect("sends").status(), StatusCode::OK);
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    assert_eq!(machine_of(&listed, "bob").policy_ms, Some(listed.policy_ms), "up to date");
+
+    // Roles and accounts, never leaving the org without an admin.
+    assert_eq!(change(&root, PeopleChange::Role { user: "owner".into(), admin: false }).await.status(), StatusCode::OK);
+    assert_eq!(change(&root, PeopleChange::Role { user: "root".into(), admin: false }).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(change(&root, PeopleChange::Role { user: "bob".into(), admin: true }).await.status(), StatusCode::OK);
+    let reset: PeopleReply =
+        change(&root, PeopleChange::ResetPassword { user: "alice".into() }).await.json().await.expect("reply");
+    let password = reset.password.expect("a password");
+    assert_eq!(password_login(&base, "alice", "correct horse battery").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(password_login(&base, "alice", &password).await.status(), StatusCode::OK);
+
+    // Removing a member signs them out everywhere, and lists them as former.
+    assert_eq!(change(&bob, PeopleChange::Remove { user: "alice".into() }).await.status(), StatusCode::OK);
+    assert_eq!(fetch_org(&alice).await.expect("sends").status(), StatusCode::UNAUTHORIZED);
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    assert!(listed.people.iter().all(|person| person.user != "alice"));
+    assert_eq!(
+        listed.former.first().map(|former| (former.user.as_str(), former.removed_by.as_deref())),
+        Some(("alice", Some("bob")))
+    );
+    assert_eq!(
+        change(&root, PeopleChange::SignOut { user: "alice".into() }).await.status(),
+        StatusCode::BAD_REQUEST,
+        "no longer a member"
+    );
+}
+
+/// [`change`], where a test's own `change` closure hides it.
+async fn org_change(base: &str, token: &str, org_change: OrgChange) -> StatusCode {
+    change(base, token, org_change).await
 }

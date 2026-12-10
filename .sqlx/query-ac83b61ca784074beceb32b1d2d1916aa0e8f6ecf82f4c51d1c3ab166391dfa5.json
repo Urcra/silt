@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT name, default_visibility, links AS \"links: bool\", links_off_ms, policy,\n                  sync_threads AS \"sync_threads: bool\", sync_unclaimed AS \"sync_unclaimed: bool\",\n                  sync_agent_status AS \"sync_agent_status: bool\", show_last_seen AS \"show_last_seen: bool\"\n           FROM org WHERE id = 1",
+  "query": "SELECT name, default_visibility, links AS \"links: bool\", links_off_ms, policy,\n                  sync_threads AS \"sync_threads: bool\", sync_unclaimed AS \"sync_unclaimed: bool\",\n                  sync_agent_status AS \"sync_agent_status: bool\", show_last_seen AS \"show_last_seen: bool\", policy_ms\n           FROM org WHERE id = 1",
   "describe": {
     "columns": [
       {
@@ -101,6 +101,17 @@
             "name": "show_last_seen"
           }
         }
+      },
+      {
+        "name": "policy_ms",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "policy_ms"
+          }
+        }
       }
     ],
     "parameters": {
@@ -115,8 +126,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "ad9d8c420d81b5fc6c451a552a29e81172e03f28666cd72a3fd95aba4644c754"
+  "hash": "ac83b61ca784074beceb32b1d2d1916aa0e8f6ecf82f4c51d1c3ab166391dfa5"
 }
