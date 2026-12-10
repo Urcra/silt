@@ -1749,6 +1749,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telling_the_files_side_how_sessions_stand_loads_no_family() {
+        let (data, repo, store) = store_with(vec![started("claude-code", "s1")]).await;
+        with_sessions(&store, repo.path(), &[("claude-code", "s1")]).await;
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        assert!(!core.families.is_loaded(&FAMILY));
+        core.tell_files();
+        assert!(!core.families.is_loaded(&FAMILY), "told at the end of every turn, it would load every session's family");
+        assert_eq!(core.told.now().sessions.len(), 1, "the session is told of all the same");
+    }
+
+    #[tokio::test]
     async fn a_session_whose_agent_reads_on_is_read_at_start_unless_it_ended() {
         for ended in [false, true] {
             let (data, repo, store) = store_with(vec![started("codex", "x1")]).await;
