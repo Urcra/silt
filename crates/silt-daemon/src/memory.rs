@@ -1749,6 +1749,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telling_the_files_side_how_sessions_stand_loads_no_family() {
+        let (data, repo, store) = store_with(vec![started("claude-code", "s1")]).await;
+        with_sessions(&store, repo.path(), &[("claude-code", "s1")]).await;
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        assert!(!core.families.is_loaded(&FAMILY));
+        core.tell_files();
+        assert!(!core.families.is_loaded(&FAMILY), "told at the end of every turn, it would load every session's family");
+        assert_eq!(core.told.now().sessions.len(), 1, "the session is told of all the same");
+    }
+
+    #[tokio::test]
+    async fn a_checkout_projects_a_family_whose_threads_clone_was_not_found() {
+        let dir = || tempfile::tempdir().expect("temp dir");
+        let (data, folder, clone) = (dir(), dir(), dir());
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(clone.path())
+                .status()
+                .expect("git");
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        let store = Store::open(data.path()).await.expect("opens");
+        let thread = ThreadRecord {
+            id: THREAD,
+            family: FAMILY,
+            repo_root: folder.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let family = Family::new();
+        let titled =
+            family.delta(ActorId(2), THREAD, Author::User, 5, family.thread_head(THREAD), Op::Conv(ConvOp::Title("t".into())));
+        store.append_deltas(FAMILY, &[titled]).await.expect("appends");
+        store.add_checkout(THREAD, clone.path(), ActorId(5), false, 1).await.expect("checkout");
+
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        assert!(core.families.contains_key(&FAMILY), "projected from the checkout's clone");
+        core.check_commits().await.expect("records the commit rather than finding the family missing");
+        let head = silt_git::Repo::discover(clone.path()).expect("a clone").head_commit().expect("reads").expect("a commit");
+        assert_eq!(core.recorded_commit(FAMILY, THREAD), Some(head));
+    }
+
+    #[tokio::test]
     async fn a_session_whose_agent_reads_on_is_read_at_start_unless_it_ended() {
         for ended in [false, true] {
             let (data, repo, store) = store_with(vec![started("codex", "x1")]).await;

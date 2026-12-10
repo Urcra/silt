@@ -218,6 +218,8 @@ pub enum CoreError {
     Invalid(String),
     #[error(transparent)]
     Llm(#[from] silt_llm::LlmError),
+    #[error("family {0} is held as deltas only: no clone of it could project it here")]
+    NotProjected(FamilyId),
 }
 
 /// A working directory with its symlinks resolved, as checkout paths are
@@ -2329,6 +2331,14 @@ impl Core {
             .map(|thread| thread.family)
             .ok_or_else(|| CoreError::Invalid("checkout of an unknown thread".into()))?;
         let repo = Repo::discover(&record.path)?;
+        // Its threads' clone may not have been found as the family was
+        // known, as for a folder made a repository since: the checkout is
+        // one, and what it records needs the family projected.
+        if !self.families.contains_key(&family)
+            && let Err(error) = self.project_family(family, &repo)
+        {
+            warn!(%error, %family, checkout = %record.id, "could not project the checkout's family; its changes aren't recorded until it is");
+        }
         // A daemon compares its checkouts again and again.
         if self.resident {
             repo.keep_walks();
@@ -2720,7 +2730,7 @@ impl Core {
         let author = self.author_for(checkout_id);
         let family_id = self.checkout(checkout_id)?.family;
         let checkout = self.checkouts.get_mut(&checkout_id).expect("checked above");
-        let family = self.families.get_mut(&family_id).expect("checkout's family is loaded");
+        let family = self.families.get_mut(&family_id).ok_or(CoreError::NotProjected(family_id))?;
         let renamed = checkout.bridge.rename(
             family,
             &mut RepoBases::new(&checkout.repo, self.store.blobs()).with_staged(&batch.bases),
@@ -3027,7 +3037,7 @@ impl Core {
             Race::Not | Race::AsListed => None,
         };
         let checkout = self.checkouts.get_mut(&checkout_id).expect("checked above");
-        let family = self.families.get_mut(&family_id).expect("checkout's family is loaded");
+        let family = self.families.get_mut(&family_id).ok_or(CoreError::NotProjected(family_id))?;
         if let Some(at_listing) = at_listing {
             // What the listing found is all that's known of the thread's
             // base: there, unread; what was read since is a change (#385).
@@ -3844,7 +3854,7 @@ impl Core {
         let branch = checkout.repo.head_branch()?;
         let repo = Repo::discover(&checkout.record.path)?;
         let actor = self.files_actor(thread);
-        let family = self.families.get_mut(&family_id).expect("checkout's family is loaded");
+        let family = self.families.get_mut(&family_id).ok_or(CoreError::NotProjected(family_id))?;
         let op = Op::Git(GitOp::Committed { commit: head, branch });
         let delta = family.delta(actor, thread, Author::User, now_ms(), family.thread_head(thread), op);
         let recorded = delta.span.first();
