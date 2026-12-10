@@ -77,7 +77,7 @@ test.beforeAll(async () => {
   const port = await freePort()
   base = `http://127.0.0.1:${port}`
   const data = join(work, 'data')
-  execFileSync(SILT, ['server', 'init', '--data', data, '--listen', `127.0.0.1:${port}`, '--public-url', base], {
+  execFileSync(SILT, ['server', 'init', '--data', data, '--listen', `127.0.0.1:${port}`, '--public-url', base, '--take-threads'], {
     env: { ...process.env, SILT_HOME: join(work, 'home') },
   })
   writeFileSync(
