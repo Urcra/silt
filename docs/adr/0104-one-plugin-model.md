@@ -4,6 +4,7 @@
 - Date: 2026-11-18
 - Amends: [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md) (plugins), [ADR 0102](0102-agents-ask-for-folders.md) (Folders), [ADR 0103](0103-the-github-plugin.md) (GitHub)
 - Amended by: [ADR 0122](0122-the-plugin-sdk-is-mit.md): the SDK, the crates under it and the template are MIT
+- Amended by: [ADR 0170](0170-a-person-may-hand-a-credential-to-the-agent.md): A person may hand a credential to the agent, the one secret a sandbox holds
 
 ## Context
 Folders and GitHub are Silt's first plugins. A marketplace of other people's comes soon, and teams will want private plugins of their own that never go near a marketplace.

@@ -131,6 +131,24 @@ The agent's own model key, such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEM
 
 The sandbox's tools reach the gateway as their proxy (`HTTPS_PROXY`), and trust its own certificate authority, whose key never leaves Silt's data. It reads only requests to hosts it holds a credential for, and passes the rest through unread.
 
+### Credentials handed to the agent
+Some credentials aren't yours and can't go through the gateway, such as a lab's shared SSH key that everyone on the team already has. You can hand one to a workspace's agents yourself; then the agent holds it:
+```bash
+silt workspace policy cc --silt-sandbox on --ranges 10.110.20.0/24
+silt credential hand lab-ssh --workspace cc --file '~/.ssh/id_ed25519=./lab-key' --file '~/.ssh/config=./lab-ssh-config'
+```
+- Each `--file` is `<path in the sandbox>=<file here>`, read now and kept in the keyring; `--command <path in the sandbox>=<command>` prints it instead, outside the sandbox, as each run starts. `~/` is the home folder.
+- As each sandboxed run starts, Silt writes its own copy of each file, readable by you alone, outside the checkout and your home folder, and shows it read-only at its path. The copy is removed when the run ends. The rest of `~/.ssh` stays hidden, and a path inside a folder handed in from this machine, such as the checkout, is refused.
+- Every sandboxed agent in the workspace can read it, use it and send it anywhere its network reaches, so hand over only what's meant to be shared and can be changed, never your own keys. It reaches only what the workspace's network rules reach; handing it opens nothing.
+- `silt credential list` marks it "the agent holds this", the thread's Access lists it, and `silt credential remove` removes it. On macOS it isn't handed to runs yet.
+
+A workspace's rules, or its org's policy, can expect one, so everyone on the team is told when theirs is missing and how to add it, or refuse them altogether:
+```bash
+silt org policy connectedcars --expect-handed lab-ssh="the shared labgrid key, from the labgrid client image" --refuse docker,ssh_agent
+silt org policy acme --refuse handed
+```
+A refusal wins over an expectation. The secret itself is never in a policy.
+
 ### Plugins: production through Silt
 A sandboxed agent holds no production keys, so it reaches production, test fleets and other systems only through a plugin: a WebAssembly component Silt runs on this machine, outside the sandbox, for the workspaces it's on in. [Plugins](plugins.md) says how they work, are added and updated, and [Writing a plugin](writing-plugins.md) how to make one. `silt plugin list` shows them; Silt ships these, and `silt plugin add <git-url>#<tag>` adds others:
 
@@ -171,7 +189,7 @@ silt approve 3
 
 An agent outside Silt's sandbox runs as you, and could answer its own approvals through Silt's socket: approvals hold only for sandboxed runs.
 
-An org caps these with `silt org policy --network`, `--devices`, `--refuse docker,ssh_agent` and `--no-nested`.
+An org caps these with `silt org policy --network`, `--devices`, `--refuse docker,ssh_agent,handed` and `--no-nested`.
 
 Silt's sandbox needs bubblewrap, and pasta for full internet: Silt uses the system's (the `bubblewrap` and `passt` packages), or `silt-bwrap` and `silt-pasta` beside `silt`, which `scripts/build-sandbox-tools.sh` builds statically. On Ubuntu 24.04 and later, bubblewrap needs its AppArmor profile, installed once with root. `silt access doctor` checks all of this, and says how to fix what's missing.
 
