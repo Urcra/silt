@@ -1,13 +1,19 @@
 //! The TUI's state and how messages change it: no I/O, so tests drive it
 //! with keys and answers and read what it asks for (ADR 0171).
 
+use std::collections::HashMap;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use silt_daemon::protocol::{BusEvent, BusSubscription, Request};
+use silt_daemon::protocol::{
+    AgentChoice, AgentChoices, BusEvent, BusSubscription, HistoryPage, LiveState, Request, StartOptions,
+};
 use silt_proto::AgentState;
 use silt_proto::view::{AppearanceMode, ThemeCatalog, ThemeDetail, ThreadSummary};
 
+use crate::draft::Draft;
 use crate::keymap::{Action, Key, Keymap, Mode, Pressed};
 use crate::palette::Palette;
+use crate::thread::{PAGE, Page, ThreadView};
 
 /// The project chats belong to (ADR 0059).
 const CHATS: &str = "silt:chats";
@@ -18,6 +24,25 @@ pub enum Ask {
     Threads,
     Themes,
     Theme(String),
+    History {
+        thread: String,
+        page: Page,
+    },
+    /// How the thread's agent stands.
+    Live(String),
+    /// The agents this machine can start.
+    Agents,
+    Prompt {
+        thread: String,
+        text: String,
+    },
+    /// Starts an agent in the thread with `text` as its first prompt.
+    Start {
+        thread: String,
+        agent: String,
+        text: String,
+    },
+    Cancel(String),
 }
 
 impl Ask {
@@ -26,6 +51,28 @@ impl Ask {
             Self::Threads => Request::Threads,
             Self::Themes => Request::Themes,
             Self::Theme(id) => Request::ThemeDetail { id: id.clone() },
+            Self::History { thread, page } => {
+                let (offset, known, before) = match *page {
+                    Page::Tail => (0, None, None),
+                    Page::After { offset, known } => (offset, known, None),
+                    Page::Before(before) => (0, None, Some(before)),
+                };
+                let tail = matches!(page, Page::Tail | Page::Before(_)).then_some(PAGE);
+                let limit = if tail.is_some() { 0 } else { usize::MAX / 2 };
+                Request::HistoryRead { thread: thread.clone(), offset, limit, known, cut: true, tail, before }
+            }
+            Self::Live(thread) => Request::Live { thread: thread.clone() },
+            Self::Agents => Request::AcpAgents,
+            Self::Prompt { thread, text } => {
+                Request::AcpPrompt { thread: thread.clone(), text: text.clone(), plan: false, attachments: Vec::new() }
+            }
+            Self::Start { thread, agent, text } => Request::AcpStart {
+                thread: Some(thread.clone()),
+                clone: None,
+                agent: agent.clone(),
+                options: StartOptions { prompt: Some(text.clone()), ..StartOptions::default() },
+            },
+            Self::Cancel(thread) => Request::AcpCancel { thread: thread.clone() },
         }
     }
 
@@ -35,19 +82,42 @@ impl Ask {
             Self::Threads => Reply::Threads(serde_json::from_value(data)?),
             Self::Themes => Reply::Themes(Box::new(serde_json::from_value(data)?)),
             Self::Theme(_) => Reply::Theme(Box::new(serde_json::from_value(data)?)),
+            Self::History { .. } => Reply::History(Box::new(serde_json::from_value(data)?)),
+            Self::Live(_) => Reply::Live(Box::new(serde_json::from_value(data)?)),
+            Self::Agents => Reply::Agents(serde_json::from_value::<AgentChoices>(data)?.agents),
+            Self::Prompt { .. } | Self::Start { .. } => Reply::Said(serde_json::from_value(data).unwrap_or_default()),
+            Self::Cancel(_) => Reply::Done,
         })
+    }
+
+    /// The thread it's about, if one.
+    pub fn thread(&self) -> Option<&str> {
+        match self {
+            Self::History { thread, .. }
+            | Self::Live(thread)
+            | Self::Prompt { thread, .. }
+            | Self::Start { thread, .. }
+            | Self::Cancel(thread) => Some(thread),
+            Self::Threads | Self::Themes | Self::Theme(_) | Self::Agents => None,
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Reply {
     Threads(Vec<ThreadSummary>),
     Themes(Box<ThemeCatalog>),
     Theme(Box<ThemeDetail>),
+    History(Box<HistoryPage>),
+    Live(Box<LiveState>),
+    Agents(Vec<AgentChoice>),
+    /// What became of a prompt: `sent` or `queued`; a start's thread.
+    Said(String),
+    Done,
 }
 
 /// What happened, for [`App::update`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Msg {
     Key(KeyEvent),
     Resize {
@@ -60,6 +130,9 @@ pub enum Msg {
     Bus(BusEvent),
     /// The daemon's events stopped.
     Unheard(String),
+    Paste(String),
+    /// What the person wrote in `$EDITOR`.
+    Edited(Result<String, String>),
 }
 
 /// What [`App::update`] asks the shell to do.
@@ -67,6 +140,8 @@ pub enum Msg {
 pub enum Effect {
     Ask(Ask),
     Listen(BusSubscription),
+    /// Edits the text in `$EDITOR`, answering with [`Msg::Edited`].
+    Edit(String),
     Quit,
 }
 
@@ -75,6 +150,8 @@ pub struct Clock {
     pub now_ms: i64,
     /// When today began, here.
     pub today_ms: i64,
+    /// How far ahead of UTC the time here is.
+    pub offset_ms: i64,
 }
 
 /// Which colours to draw with.
@@ -173,8 +250,18 @@ pub struct App {
     pub filter: String,
     pub line: Option<Line>,
     pub keys_open: bool,
+    /// The first row the keys popup shows.
+    pub keys_top: usize,
     pub notice: Option<Notice>,
     pub problems: Vec<String>,
+    /// The thread open, over the list.
+    pub open: Option<ThreadView>,
+    /// Prompts being written in threads not open.
+    pub(crate) drafts: HashMap<String, Draft>,
+    /// The agents this machine can start, once asked.
+    pub(crate) agents: Option<Vec<AgentChoice>>,
+    /// What the update asks the shell to do.
+    pub(crate) out: Vec<Effect>,
     pending: Vec<Key>,
     asking_threads: bool,
     threads_stale: bool,
@@ -199,8 +286,13 @@ impl App {
             filter: String::new(),
             line: None,
             keys_open: false,
+            keys_top: 0,
             notice: None,
             problems: options.problems,
+            open: None,
+            drafts: HashMap::new(),
+            agents: None,
+            out: Vec::new(),
             pending: Vec::new(),
             asking_threads: true,
             threads_stale: false,
@@ -217,7 +309,6 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
-        let mut effects = Vec::new();
         match msg {
             Msg::Key(event) if event.kind != KeyEventKind::Release => self.key(event),
             Msg::Key(_) => {}
@@ -226,24 +317,38 @@ impl App {
                 self.height = height;
                 self.scroll();
             }
-            Msg::Clock(clock) => self.clock = clock,
-            Msg::Answer(ask, answer) => self.answer(ask, answer, &mut effects),
-            Msg::Bus(event) => self.heard(event, &mut effects),
+            Msg::Clock(clock) => {
+                self.clock = clock;
+                if let Some(view) = &mut self.open {
+                    view.forget_said(clock.now_ms);
+                }
+            }
+            Msg::Answer(ask, answer) => self.answer(ask, answer),
+            Msg::Bus(event) => self.heard(event),
             Msg::Unheard(why) => {
                 self.notice = Some(Notice { text: format!("lost the daemon's events: {why}"), error: true });
             }
+            Msg::Paste(text) => self.paste(&text),
+            Msg::Edited(edited) => self.edited(edited),
         }
         if self.quit {
-            effects.push(Effect::Quit);
+            self.out.push(Effect::Quit);
         }
-        effects
+        std::mem::take(&mut self.out)
     }
 
     pub fn mode(&self) -> Mode {
-        Mode::Normal
+        match &self.open {
+            Some(view) if view.composing => Mode::Insert,
+            _ => Mode::Normal,
+        }
     }
 
-    fn answer(&mut self, ask: Ask, answer: Result<Reply, String>, effects: &mut Vec<Effect>) {
+    fn answer(&mut self, ask: Ask, answer: Result<Reply, String>) {
+        if ask.thread().is_some() || ask == Ask::Agents {
+            self.thread_answer(ask, answer);
+            return;
+        }
         match answer {
             Ok(Reply::Threads(threads)) => {
                 self.asking_threads = false;
@@ -251,7 +356,7 @@ impl App {
                 self.threads = Load::Ready(threads);
                 self.keep_choice(chosen.as_deref());
                 if std::mem::take(&mut self.threads_stale) {
-                    self.ask_threads(effects);
+                    self.ask_threads();
                 }
             }
             Ok(Reply::Themes(catalog)) => {
@@ -263,26 +368,26 @@ impl App {
                     AppearanceMode::Dark => true,
                 };
                 let id = if dark { &appearance.dark } else { &appearance.light };
-                effects.push(Effect::Ask(Ask::Theme(id.clone())));
+                self.out.push(Effect::Ask(Ask::Theme(id.clone())));
             }
             Ok(Reply::Theme(detail)) => self.palette = Palette::theme(&detail.colors),
-            Err(error) => match ask {
-                Ask::Threads => {
-                    self.asking_threads = false;
-                    if !matches!(self.threads, Load::Ready(_)) {
-                        self.threads = Load::Failed(error);
-                    }
+            Ok(_) => {}
+            Err(error) if ask == Ask::Threads => {
+                self.asking_threads = false;
+                if !matches!(self.threads, Load::Ready(_)) {
+                    self.threads = Load::Failed(error);
                 }
-                // The terminal's colours stand in.
-                Ask::Themes | Ask::Theme(_) => {}
-            },
+            }
+            // A theme that fails leaves the terminal's colours.
+            Err(_) => {}
         }
     }
 
-    fn heard(&mut self, event: BusEvent, effects: &mut Vec<Effect>) {
+    fn heard(&mut self, event: BusEvent) {
+        self.thread_heard(&event);
         match event {
-            BusEvent::Threads | BusEvent::Lagged => self.ask_threads(effects),
-            BusEvent::Appearance if matches!(self.colors, Colors::Theme { .. }) => effects.push(Effect::Ask(Ask::Themes)),
+            BusEvent::Threads | BusEvent::Lagged => self.ask_threads(),
+            BusEvent::Appearance if matches!(self.colors, Colors::Theme { .. }) => self.out.push(Effect::Ask(Ask::Themes)),
             BusEvent::Agent { thread, status } => {
                 if let Load::Ready(threads) = &mut self.threads
                     && let Some(summary) = threads.iter_mut().find(|summary| summary.id == thread)
@@ -296,18 +401,21 @@ impl App {
 
     /// Asks for the threads again, once at a time: events that come while
     /// it's asked ask once more after.
-    fn ask_threads(&mut self, effects: &mut Vec<Effect>) {
+    fn ask_threads(&mut self) {
         if self.asking_threads {
             self.threads_stale = true;
         } else {
             self.asking_threads = true;
-            effects.push(Effect::Ask(Ask::Threads));
+            self.out.push(Effect::Ask(Ask::Threads));
         }
     }
 
     fn key(&mut self, event: KeyEvent) {
         self.notice = None;
-        if event.code == KeyCode::Char('c') && event.modifiers.contains(KeyModifiers::CONTROL) {
+        let key = Key::from_event(event);
+        let mode = self.mode();
+        // ctrl+c always gets out, but where a binding takes it, as a thread's stop.
+        if key == Key::ctrl('c') && (self.open.is_none() || self.keymap.get(mode, &crate::keymap::Keys(vec![key])).is_none()) {
             self.quit = true;
             return;
         }
@@ -315,12 +423,20 @@ impl App {
             self.line_key(event);
             return;
         }
-        self.pending.push(Key::from_event(event));
-        match self.keymap.press(self.mode(), &self.pending) {
+        self.pending.push(key);
+        match self.keymap.press(mode, &self.pending) {
             Pressed::Pending => {}
             Pressed::Action(action) => {
                 self.pending.clear();
                 self.act(action);
+            }
+            Pressed::Unbound if mode == Mode::Insert => {
+                if !self.keys_open {
+                    for key in std::mem::take(&mut self.pending) {
+                        self.thread_type(key);
+                    }
+                }
+                self.pending.clear();
             }
             Pressed::Unbound => {
                 let last = self.pending.len() > 1;
@@ -336,15 +452,26 @@ impl App {
     /// Runs `action`, as a key or `:` asked.
     pub fn act(&mut self, action: Action) {
         if self.keys_open {
-            if matches!(action, Action::Keys | Action::Back | Action::Quit) {
-                self.keys_open = false;
+            match action {
+                Action::Keys | Action::Back | Action::Quit => self.keys_open = false,
+                Action::Down => self.keys_top = (self.keys_top + 1).min(Action::ALL.len()),
+                Action::Up => self.keys_top = self.keys_top.saturating_sub(1),
+                Action::PageDown | Action::Bottom => self.keys_top = Action::ALL.len(),
+                Action::PageUp | Action::Top => self.keys_top = 0,
+                _ => {}
             }
+            return;
+        }
+        if self.thread_act(action) {
             return;
         }
         match action {
             Action::Quit => self.quit = true,
             Action::Command => self.line = Some(Line { kind: LineKind::Command, text: String::new() }),
-            Action::Keys => self.keys_open = true,
+            Action::Keys => {
+                self.keys_open = true;
+                self.keys_top = 0;
+            }
             Action::Filter => {
                 self.focus = Focus::Threads;
                 self.line = Some(Line { kind: LineKind::Filter, text: self.filter.clone() });
@@ -367,8 +494,8 @@ impl App {
             Action::Open => match self.focus {
                 Focus::Projects => self.focus = Focus::Threads,
                 Focus::Threads => {
-                    if let Some(thread) = self.chosen() {
-                        self.notice = Some(Notice { text: format!("{} isn't open in the TUI yet", title(thread)), error: false });
+                    if let Some(thread) = self.chosen().cloned() {
+                        self.open_thread(&thread);
                     }
                 }
             },
@@ -378,6 +505,8 @@ impl App {
             Action::PageUp => self.move_by(-self.page()),
             Action::Top => self.move_by(isize::MIN / 2),
             Action::Bottom => self.move_by(isize::MAX / 2),
+            // A thread's own, with none open.
+            _ => {}
         }
     }
 

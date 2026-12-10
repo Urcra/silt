@@ -11,6 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{self, App, Focus, LineKind, Load, Row, Scope};
 use crate::keymap::{Action, Keys, Mode};
+use crate::thread::{self, ThreadView};
 
 /// Below this width the projects list hides behind `tab`.
 pub const SIDEBAR_FROM: u16 = 80;
@@ -24,6 +25,14 @@ pub fn draw(app: &App, frame: &mut Frame) {
         return;
     }
     top_bar(app, frame, Rect { height: 1, ..area });
+    if let Some(view) = &app.open {
+        thread_view(app, view, frame);
+        hints(app, frame, Rect { y: area.bottom() - 1, height: 1, ..area });
+        if app.keys_open {
+            keys(app, frame, area);
+        }
+        return;
+    }
     let body = Rect { y: area.y + 1, height: area.height - 2, ..area };
     let main = if area.width >= SIDEBAR_FROM {
         sidebar(app, frame, Rect { width: SIDEBAR, ..body });
@@ -48,12 +57,20 @@ pub fn draw(app: &App, frame: &mut Frame) {
 
 fn top_bar(app: &App, frame: &mut Frame, area: Rect) {
     let pal = &app.palette;
+    let (place, here) = match &app.open {
+        Some(view) => {
+            let place = thread::project(view);
+            let room = usize::from(area.width).saturating_sub(place.width() + 13);
+            (place.to_owned(), trunc(&view.title, room))
+        }
+        None => (app.scope_name(), "Threads".to_owned()),
+    };
     let crumbs = Line::from(vec![
         Span::styled(" silt", Style::new().fg(pal.accent_fg).add_modifier(Modifier::BOLD)),
         Span::styled("   ", Style::new()),
-        Span::styled(app.scope_name(), Style::new().fg(pal.fg2)),
+        Span::styled(place, Style::new().fg(pal.fg2)),
         Span::styled("  ›  ", Style::new().fg(pal.fg3)),
-        Span::styled("Threads", Style::new().fg(pal.fg1).add_modifier(Modifier::BOLD)),
+        Span::styled(here, Style::new().fg(pal.fg1).add_modifier(Modifier::BOLD)),
     ]);
     frame.render_widget(Paragraph::new(crumbs).style(pal.bar()), area);
 }
@@ -191,6 +208,91 @@ fn thread_row(app: &App, frame: &mut Frame, area: Rect, thread: &ThreadSummary, 
     right(frame, area.right(), area.y, &age, Style::new().fg(pal.fg3));
 }
 
+fn thread_view(app: &App, view: &ThreadView, frame: &mut Frame) {
+    let pal = &app.palette;
+    let Some(layout) = app.thread_layout() else { return };
+    let area = layout.transcript;
+    match &view.history {
+        Load::Loading => say(frame, area, "Loading the thread…", Style::new().fg(pal.fg3)),
+        Load::Failed(error) => say(frame, area, &format!("Couldn't load the thread: {error}"), Style::new().fg(pal.danger)),
+        Load::Ready(_) => {
+            let transcript =
+                app.transcript().unwrap_or_else(|| crate::transcript::Transcript { lines: Vec::new(), turns: Vec::new() });
+            let top = app.transcript_top(transcript.lines.len());
+            let chosen =
+                view.turn.filter(|_| !view.composing).and_then(|key| transcript.turns.iter().find(|turn| turn.key == key));
+            for (at, y) in (top..transcript.lines.len()).zip(area.y..area.bottom()) {
+                frame.render_widget(&transcript.lines[at], Rect { y, height: 1, ..area });
+                if chosen.is_some_and(|turn| (turn.first..=turn.last).contains(&at)) {
+                    put(frame, area.x.saturating_sub(1), y, "▌", Style::new().fg(pal.accent));
+                }
+            }
+        }
+    }
+    composer(app, view, frame, &layout);
+    meta(app, view, frame, layout.meta);
+}
+
+fn composer(app: &App, view: &ThreadView, frame: &mut Frame, layout: &thread::ThreadLayout) {
+    let pal = &app.palette;
+    let border = if view.composing { pal.accent } else { pal.fg3 };
+    let block = Block::new().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::new().fg(border));
+    let inner = block.inner(layout.composer);
+    frame.render_widget(block, layout.composer);
+    put(frame, inner.x + 1, inner.y, "›", Style::new().fg(if view.composing { pal.accent } else { pal.fg3 }));
+    let x = inner.x + 3;
+    if view.draft.is_empty() {
+        let mode = app.mode();
+        let text = if view.composing {
+            let send = app.keymap.hint_in(mode, Action::Send).map(|key| format!("{key} sends"));
+            let newline = app.keymap.hint_in(mode, Action::Newline).map(|key| format!("{key} starts a new line"));
+            let tips: Vec<String> = send.into_iter().chain(newline).collect();
+            format!("Write to {}; {}", view.agent_name(), tips.join(", "))
+        } else {
+            let prompt = app.keymap.hint(Action::Prompt).or_else(|| app.keymap.hint(Action::Open)).unwrap_or_default();
+            format!("{prompt} to write a prompt")
+        };
+        put(frame, x, inner.y, &trunc(&text, layout.text_width), Style::new().fg(pal.fg3));
+    }
+    let (rows, (row, col)) = view.draft.rows(layout.text_width);
+    let height = usize::from(inner.height);
+    let first = (row + 1).saturating_sub(height);
+    if !view.draft.is_empty() {
+        for (text, y) in rows.iter().skip(first).zip(inner.y..inner.bottom()) {
+            put(frame, x, y, text, Style::new().fg(pal.fg1));
+        }
+    }
+    if view.composing && app.line.is_none() && !app.keys_open {
+        let y = inner.y + u16::try_from(row - first).unwrap_or(0);
+        frame.set_cursor_position(Position { x: x + u16::try_from(col).unwrap_or(0), y });
+    }
+}
+
+/// How the agent stands, under the prompt.
+fn meta(app: &App, view: &ThreadView, frame: &mut Frame, area: Rect) {
+    let pal = &app.palette;
+    let (dot, fg, state) = match view.state() {
+        None => ("○", pal.fg3, "not running"),
+        Some(AgentState::Starting) => ("●", pal.accent, "starting"),
+        Some(AgentState::Working) => ("●", pal.accent, "working"),
+        Some(AgentState::AwaitingPermission) => ("●", pal.warn, "asks for permission"),
+        Some(AgentState::AwaitingInput) => ("●", pal.warn, "waits for you"),
+        Some(AgentState::Idle) => ("○", pal.fg2, "ready"),
+        Some(AgentState::Error) => ("●", pal.danger, "failed"),
+        Some(AgentState::Stopped) => ("○", pal.fg3, "stopped"),
+    };
+    let line = Line::from(vec![
+        Span::styled(format!(" {dot} "), Style::new().fg(fg)),
+        Span::styled(view.agent_name().to_owned(), Style::new().fg(pal.fg2)),
+        Span::styled(format!(" · {state}"), Style::new().fg(pal.fg3)),
+    ]);
+    frame.render_widget(line, area);
+    if view.scroll > 0 {
+        let follow = app.keymap.hint_in(app.mode(), Action::Bottom).map(|key| format!(" · {key} to follow")).unwrap_or_default();
+        right(frame, area.right(), area.y, &format!("↓ {} more{follow}", view.scroll), Style::new().fg(pal.fg3));
+    }
+}
+
 fn banner(app: &App, frame: &mut Frame, area: Rect, problem: &str) {
     let pal = &app.palette;
     let area = Rect { x: area.x.saturating_sub(1), width: area.width + 2, ..area };
@@ -249,7 +351,30 @@ fn hints(app: &App, frame: &mut Frame, area: Rect) {
 
 fn hint_items(app: &App) -> Vec<(String, &'static str)> {
     let keymap = &app.keymap;
+    let mode = app.mode();
     let mut items = Vec::new();
+    if let Some(view) = &app.open {
+        let working = matches!(view.state(), Some(AgentState::Working | AgentState::AwaitingPermission | AgentState::Starting));
+        let one = |action| keymap.hint_in(mode, action);
+        let pair = |a, b| Some(format!("{}/{}", one(a)?, one(b)?));
+        let insert = mode == Mode::Insert;
+        let back = keymap.keys_for(mode, Action::Back);
+        let esc = Keys(vec![crate::keymap::Key::plain(ratatui::crossterm::event::KeyCode::Esc)]);
+        let back = if back.contains(&esc) { Some(esc.to_string()) } else { back.first().map(ToString::to_string) };
+        let candidates = [
+            (insert.then(|| one(Action::Send)).flatten(), "send"),
+            (insert.then(|| one(Action::Newline)).flatten(), "new line"),
+            (insert.then(|| one(Action::Editor)).flatten(), "editor"),
+            ((!insert).then(|| one(Action::Prompt)).flatten(), "write"),
+            ((!insert).then(|| pair(Action::Down, Action::Up)).flatten(), "scroll"),
+            ((!insert).then(|| pair(Action::NextTurn, Action::PreviousTurn)).flatten(), "turns"),
+            ((!insert).then(|| one(Action::Fold)).flatten(), "fold"),
+            (working.then(|| one(Action::Stop)).flatten(), "stop"),
+            (back, if insert && keymap.preset.modal() { "done" } else { "back" }),
+            (one(Action::Keys), "keys"),
+        ];
+        return candidates.into_iter().filter_map(|(key, label)| Some((key?, label))).collect();
+    }
     if let (Some(down), Some(up)) = (keymap.hint(Action::Down), keymap.hint(Action::Up)) {
         items.push((format!("{down}/{up}"), "move"));
     }
@@ -274,13 +399,21 @@ fn keys(app: &App, frame: &mut Frame, area: Rect) {
     let rows: Vec<(String, bool, &Action)> = Action::ALL
         .iter()
         .map(|action| {
-            let keys = app.keymap.keys_for(Mode::Normal, *action);
-            let changed = keys.iter().any(|keys| app.keymap.changed(Mode::Normal, keys));
-            let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
-            (keys.join("  "), changed, action)
+            let mut changed = false;
+            let mut names: Vec<String> = Vec::new();
+            for mode in [Mode::Normal, Mode::Insert] {
+                for keys in app.keymap.keys_for(mode, *action) {
+                    changed |= app.keymap.changed(mode, &keys);
+                    let name = keys.to_string();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            (names.join("  "), changed, action)
         })
         .collect();
-    let width = area.width.saturating_sub(4).min(76);
+    let width = area.width.saturating_sub(4).min(84);
     let height = u16::try_from(rows.len() + 4).unwrap_or(u16::MAX).min(area.height.saturating_sub(2));
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     frame.render_widget(Clear, popup);
@@ -292,15 +425,21 @@ fn keys(app: &App, frame: &mut Frame, area: Rect) {
         .style(pal.panel());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
-    let (key_w, name_w) = (20, 18);
-    for ((keys, changed, action), y) in rows.iter().zip(inner.y + 1..inner.bottom()) {
+    let (key_w, name_w) = (20, 23);
+    let shown = usize::from(inner.height.saturating_sub(2));
+    let top = app.keys_top.min(rows.len().saturating_sub(shown));
+    for ((keys, changed, action), y) in rows.iter().skip(top).zip(inner.y + 1..inner.bottom() - 1) {
         let room = usize::from(inner.width).saturating_sub(3 + key_w + name_w);
         if *changed {
             put(frame, inner.x + 1, y, "•", Style::new().fg(pal.accent));
         }
         put(frame, inner.x + 3, y, &trunc(keys, key_w - 1), Style::new().fg(pal.fg1).add_modifier(Modifier::BOLD));
         put(frame, inner.x + 3 + 20, y, action.name(), Style::new().fg(pal.accent_fg));
-        put(frame, inner.x + 3 + 38, y, &trunc(action.about(), room), Style::new().fg(pal.fg2));
+        put(frame, inner.x + 3 + 43, y, &trunc(action.about(), room), Style::new().fg(pal.fg2));
+    }
+    if top + shown < rows.len() {
+        let more = format!("↓ {} more", rows.len() - top - shown);
+        right(frame, inner.right() - 1, inner.bottom() - 1, &more, Style::new().fg(pal.fg3));
     }
 }
 
@@ -426,7 +565,75 @@ mod tests {
         app.keymap.bind(crate::keymap::Mode::Normal, "ctrl+j".parse().unwrap(), crate::keymap::Action::Down);
         press(&mut app, "?");
         let screen = screen(&app);
-        assert!(screen.contains("│ • ctrl+j  j  down     list.down         Move down"), "{screen}");
-        assert!(screen.contains("│   gg  home            list.top          Go to the top"), "{screen}");
+        assert!(screen.contains("│ • ctrl+j  j  down     list.down              Move or scroll down"), "{screen}");
+        assert!(screen.contains("│   gg  home            list.top               Go to the top"), "{screen}");
+        assert!(screen.contains("│   ⏎                   prompt.send            Send the prompt"), "{screen}");
+    }
+
+    fn opened(preset: Preset, width: u16, height: u16) -> crate::app::App {
+        use crate::app::{Ask, Msg, Reply};
+        use crate::thread::Page;
+        let mut app = app(preset, width, height);
+        press(&mut app, "<enter>");
+        let page = silt_proto::view::HistoryPage {
+            thread: "t1".to_owned(),
+            total: 6,
+            entries: crate::testing::history(),
+            from: Some(0),
+            version: Some(6),
+            tasks: Vec::new(),
+        };
+        app.update(Msg::Answer(Ask::History { thread: "t1".to_owned(), page: Page::Tail }, Ok(Reply::History(Box::new(page)))));
+        app
+    }
+
+    #[test]
+    fn a_thread_shows_its_turns_over_the_prompt() {
+        let app = opened(Preset::Vim, 100, 18);
+        assert_eq!(
+            screen(&app),
+            " silt   silt  ›  If i wanted a tui for silt would that be possible?
+
+   You · 14:59
+   If i wanted a tui for silt would that be possible?
+
+   Copilot · 14:59
+   ▸ Read 2 files · Ran 1 command                                                                6s
+   Yes, a TUI is feasible:
+
+   • An API is there already: /api and /app/api.
+   • The daemon streams its events.
+
+
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ › i to write a prompt                                                                          │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ○ Copilot · not running
+ NORMAL   i  write   j/k  scroll   }/{  turns   za  fold   esc  back   ?  keys
+"
+        );
+    }
+
+    #[test]
+    fn writing_a_prompt_shows_how_to_send_it() {
+        let mut app = opened(Preset::Vim, 100, 18);
+        let status = Some(Box::new(crate::testing::status("working")));
+        app.update(crate::app::Msg::Bus(silt_daemon::protocol::BusEvent::Agent { thread: "t1".to_owned(), status }));
+        press(&mut app, "ifix the tests");
+        let screen = screen(&app);
+        assert!(screen.contains("│ › fix the tests"), "{screen}");
+        assert!(screen.contains("  ● claude · working\n"), "{screen}");
+        assert!(
+            screen.ends_with(" INSERT   ⏎  send   alt+⏎  new line   ctrl+g  editor   ctrl+c  stop   esc  done   f1  keys\n"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn scrolling_up_says_how_far_the_end_is() {
+        let mut app = opened(Preset::Vim, 100, 14);
+        press(&mut app, "kk");
+        let screen = screen(&app);
+        assert!(screen.contains("○ Copilot · not running") && screen.contains("↓ 2 more · G to follow"), "{screen}");
     }
 }

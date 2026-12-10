@@ -1,13 +1,16 @@
 //! The imperative shell: the terminal, the daemon's socket and its events.
 
 use std::collections::BTreeSet;
+use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use ratatui::crossterm::event::{self, Event};
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use ratatui::crossterm::{execute, terminal};
 use silt_daemon::client::{self, Topics};
 use silt_daemon::protocol::{BusEvent, BusSubscription, Response};
 
@@ -35,10 +38,11 @@ pub fn run(socket: &Path, home: &Path) -> Result<(), TuiError> {
     };
     let (sender, inbox) = mpsc::channel();
     let listener = Listener::start(socket.to_owned(), sender.clone());
-    spawn_input(sender.clone());
+    let input = Input::start(sender.clone());
     spawn_clock(sender.clone());
 
     let mut terminal = ratatui::init();
+    let _ = execute!(stdout(), EnableBracketedPaste);
     let size = terminal.size()?;
     let (mut app, effects) = App::new(Options {
         keymap: config.keymap,
@@ -48,16 +52,18 @@ pub fn run(socket: &Path, home: &Path) -> Result<(), TuiError> {
         height: size.height,
         problems: config.problems,
     });
+    let mut shell = Shell { socket, sender: &sender, listener: &listener, input: &input };
     let result = (|| {
-        let mut quit = perform(effects, socket, &sender, &listener);
+        let mut quit = shell.perform(effects, &mut terminal)?;
         while !quit {
             terminal.draw(|frame| view::draw(&app, frame))?;
             for msg in wait(&inbox) {
-                quit |= perform(app.update(msg), socket, &sender, &listener);
+                quit |= shell.perform(app.update(msg), &mut terminal)?;
             }
         }
         Ok(())
     })();
+    let _ = execute!(stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -68,43 +74,144 @@ fn wait(inbox: &Receiver<Msg>) -> Vec<Msg> {
     std::iter::once(first).chain(inbox.try_iter()).collect()
 }
 
-/// Runs the effects; true once one quits.
-fn perform(effects: Vec<Effect>, socket: &Path, sender: &Sender<Msg>, listener: &Listener) -> bool {
-    let mut quit = false;
-    for effect in effects {
-        match effect {
-            Effect::Quit => quit = true,
-            Effect::Listen(change) => listener.change(change),
-            Effect::Ask(ask) => {
-                let socket = socket.to_owned();
-                let sender = sender.clone();
-                thread::spawn(move || {
-                    let answer = match client::send(&socket, &ask.request(), None) {
-                        Ok(Response::Ok { data }) => ask.reply(data).map_err(|error| error.to_string()),
-                        Ok(Response::Error { message }) => Err(message),
-                        Err(error) => Err(error.to_string()),
-                    };
-                    let _ = sender.send(Msg::Answer(ask, answer));
-                });
-            }
-        }
-    }
-    quit
+struct Shell<'a> {
+    socket: &'a Path,
+    sender: &'a Sender<Msg>,
+    listener: &'a Listener,
+    input: &'a Input,
 }
 
-fn spawn_input(sender: Sender<Msg>) {
-    thread::spawn(move || {
-        while let Ok(event) = event::read() {
-            let msg = match event {
-                Event::Key(key) => Msg::Key(key),
-                Event::Resize(width, height) => Msg::Resize { width, height },
-                _ => continue,
-            };
-            if sender.send(msg).is_err() {
-                return;
+impl Shell<'_> {
+    /// Runs the effects; true once one quits.
+    fn perform(&mut self, effects: Vec<Effect>, terminal: &mut DefaultTerminal) -> Result<bool, TuiError> {
+        let mut quit = false;
+        for effect in effects {
+            match effect {
+                Effect::Quit => quit = true,
+                Effect::Listen(change) => self.listener.change(change),
+                Effect::Ask(ask) => {
+                    let socket = self.socket.to_owned();
+                    let sender = self.sender.clone();
+                    thread::spawn(move || {
+                        let answer = match client::send(&socket, &ask.request(), None) {
+                            Ok(Response::Ok { data }) => ask.reply(data).map_err(|error| error.to_string()),
+                            Ok(Response::Error { message }) => Err(message),
+                            Err(error) => Err(error.to_string()),
+                        };
+                        let _ = sender.send(Msg::Answer(ask, answer));
+                    });
+                }
+                Effect::Edit(text) => {
+                    let edited = self.edit(&text, terminal)?;
+                    let _ = self.sender.send(Msg::Edited(edited));
+                }
             }
         }
-    });
+        Ok(quit)
+    }
+
+    /// Hands the terminal to `$VISUAL` or `$EDITOR` to edit `text`.
+    fn edit(&self, text: &str, terminal: &mut DefaultTerminal) -> Result<Result<String, String>, TuiError> {
+        self.input.pause();
+        let _ = execute!(stdout(), DisableBracketedPaste);
+        ratatui::restore();
+        let edited = run_editor(text);
+        terminal::enable_raw_mode()?;
+        execute!(stdout(), terminal::EnterAlternateScreen, EnableBracketedPaste)?;
+        // A new terminal has no buffer to diff with, so it draws every cell again.
+        *terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))?;
+        self.input.resume();
+        let size = terminal.size()?;
+        let _ = self.sender.send(Msg::Resize { width: size.width, height: size.height });
+        Ok(edited)
+    }
+}
+
+fn run_editor(text: &str) -> Result<String, String> {
+    let editor = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
+        .unwrap_or_else(|| if cfg!(windows) { "notepad".to_owned() } else { "vi".to_owned() });
+    let mut words = editor.split_whitespace();
+    let program = words.next().unwrap_or("vi");
+    let path = std::env::temp_dir().join(format!("silt-prompt-{}.md", std::process::id()));
+    std::fs::write(&path, text).map_err(|error| format!("couldn't write {}: {error}", path.display()))?;
+    let status = std::process::Command::new(program).args(words).arg(&path).status();
+    let edited = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    match status {
+        Ok(status) if status.success() => edited.map_err(|error| error.to_string()),
+        Ok(status) => Err(format!("{program} exited with {status}")),
+        Err(error) => Err(format!("couldn't run {program}: {error}")),
+    }
+}
+
+/// The terminal's input, read on a thread of its own that stops reading while
+/// an editor has the terminal.
+struct Input {
+    shared: Arc<(Mutex<Reading>, Condvar)>,
+}
+
+#[derive(Default)]
+struct Reading {
+    paused: bool,
+    /// The thread saw the pause and stopped reading.
+    stopped: bool,
+}
+
+impl Input {
+    fn start(sender: Sender<Msg>) -> Self {
+        let shared = Arc::new((Mutex::new(Reading::default()), Condvar::new()));
+        let reading = Arc::clone(&shared);
+        thread::spawn(move || {
+            let (lock, changed) = &*reading;
+            loop {
+                {
+                    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.paused {
+                        state.stopped = true;
+                        changed.notify_all();
+                        while state.paused {
+                            state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        state.stopped = false;
+                    }
+                }
+                match event::poll(Duration::from_millis(100)) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(_) => return,
+                }
+                let msg = match event::read() {
+                    Ok(Event::Key(key)) => Msg::Key(key),
+                    Ok(Event::Resize(width, height)) => Msg::Resize { width, height },
+                    Ok(Event::Paste(text)) => Msg::Paste(text),
+                    Ok(_) => continue,
+                    Err(_) => return,
+                };
+                if sender.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { shared }
+    }
+
+    /// Stops reading, waiting until the thread has.
+    fn pause(&self) {
+        let (lock, changed) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.paused = true;
+        while !state.stopped {
+            state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn resume(&self) {
+        let (lock, changed) = &*self.shared;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).paused = false;
+        changed.notify_all();
+    }
 }
 
 fn spawn_clock(sender: Sender<Msg>) {
@@ -118,7 +225,11 @@ fn spawn_clock(sender: Sender<Msg>) {
 fn clock() -> Clock {
     let now = jiff::Zoned::now();
     let today = now.start_of_day().map_or(now.timestamp(), |start| start.timestamp());
-    Clock { now_ms: now.timestamp().as_millisecond(), today_ms: today.as_millisecond() }
+    Clock {
+        now_ms: now.timestamp().as_millisecond(),
+        today_ms: today.as_millisecond(),
+        offset_ms: i64::from(now.offset().seconds()) * 1000,
+    }
 }
 
 /// The daemon's events on a connection of their own, connected again when

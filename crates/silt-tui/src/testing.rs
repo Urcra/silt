@@ -53,11 +53,41 @@ pub fn threads() -> Vec<ThreadSummary> {
     ]
 }
 
+/// What t1's agent did: read two files, ran a command, and answered.
+pub fn history() -> Vec<silt_proto::view::HistoryEntry> {
+    let entry = |index: usize, kind: &str, text: &str, extra: serde_json::Value| {
+        let mut entry = serde_json::json!({
+            "index": index,
+            "thread": "t1",
+            "origin": "own",
+            "kind": kind,
+            "text": text,
+            "time_ms": NOW - 60_000 + i64::try_from(index).unwrap() * 2000,
+        });
+        entry.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(entry).expect("a history entry")
+    };
+    let call = |id: &str, kind: &str, name: &str, subject: &str| serde_json::json!({ "tool": { "id": id, "name": name, "kind": kind, "subject": subject, "detail": null } });
+    vec![
+        entry(0, "user", "If i wanted a tui for silt would that be possible?", serde_json::json!({})),
+        entry(1, "tool_call", "", call("c1", "read", "Read", "web/src/router.tsx")),
+        entry(2, "tool_call", "", call("c2", "read", "Read", "crates/silt-daemon/src/web.rs")),
+        entry(3, "tool_call", "", call("c3", "execute", "Bash", "cargo test -p silt-proto")),
+        entry(4, "tool_result", "ok", serde_json::json!({ "outcome": { "call": "c3", "failed": false, "exit_code": 0 } })),
+        entry(
+            5,
+            "assistant",
+            "Yes, a TUI is feasible:\n\n- **An API** is there already: `/api` and `/app/api`.\n- The daemon streams its events.",
+            serde_json::json!({}),
+        ),
+    ]
+}
+
 pub fn app(preset: Preset, width: u16, height: u16) -> App {
     let (mut app, _) = App::new(Options {
         keymap: Keymap::new(preset),
         colors: Colors::Terminal,
-        clock: Clock { now_ms: NOW, today_ms: NOW - 15 * 60 * 60 * 1000 },
+        clock: Clock { now_ms: NOW, today_ms: NOW - 15 * 60 * 60 * 1000, offset_ms: 0 },
         width,
         height,
         problems: Vec::new(),
@@ -66,19 +96,23 @@ pub fn app(preset: Preset, width: u16, height: u16) -> App {
     app
 }
 
-/// Presses each key written in `keys`, vim's way: `gg`, `<esc>`, `<enter>`.
+/// Presses each key written in `keys`, vim's way: `gg`, `<esc>`, `<c-c>`.
 pub fn press(app: &mut App, keys: &str) -> Vec<Effect> {
     let mut effects = Vec::new();
     let mut rest = keys;
     while let Some(c) = rest.chars().next() {
-        let (code, len) = match rest.find('>').filter(|_| c == '<').map(|end| &rest[1..end]) {
-            Some("esc") => (KeyCode::Esc, 5),
-            Some("enter") => (KeyCode::Enter, 7),
-            Some("tab") => (KeyCode::Tab, 5),
-            Some("bs") => (KeyCode::Backspace, 4),
-            _ => (KeyCode::Char(c), c.len_utf8()),
+        let named = rest.find('>').filter(|_| c == '<').map(|end| &rest[1..end]);
+        let (code, modifiers, len) = match named {
+            Some("esc") => (KeyCode::Esc, KeyModifiers::NONE, 5),
+            Some("enter") => (KeyCode::Enter, KeyModifiers::NONE, 7),
+            Some("tab") => (KeyCode::Tab, KeyModifiers::NONE, 5),
+            Some("bs") => (KeyCode::Backspace, KeyModifiers::NONE, 4),
+            Some(ctrl) if ctrl.len() == 3 && ctrl.starts_with("c-") => {
+                (KeyCode::Char(ctrl.chars().nth(2).unwrap()), KeyModifiers::CONTROL, 5)
+            }
+            _ => (KeyCode::Char(c), KeyModifiers::NONE, c.len_utf8()),
         };
-        effects.extend(app.update(Msg::Key(KeyEvent::new(code, KeyModifiers::NONE))));
+        effects.extend(app.update(Msg::Key(KeyEvent::new(code, modifiers))));
         rest = &rest[len..];
     }
     effects

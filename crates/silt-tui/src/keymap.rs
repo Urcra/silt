@@ -52,15 +52,25 @@ actions! {
     Command = "app.command": "Run an action by name",
     Keys = "app.keys": "List the keys",
     Back = "app.back": "Go back, or close what's open",
-    Down = "list.down": "Move down",
-    Up = "list.up": "Move up",
+    Down = "list.down": "Move or scroll down",
+    Up = "list.up": "Move or scroll up",
     Top = "list.top": "Go to the top",
     Bottom = "list.bottom": "Go to the bottom",
-    PageDown = "list.page-down": "Move down a page",
-    PageUp = "list.page-up": "Move up a page",
+    PageDown = "list.page-down": "Move down half a page",
+    PageUp = "list.page-up": "Move up half a page",
     Open = "list.open": "Open the chosen thread or project",
     Filter = "list.filter": "Filter the threads",
     Focus = "app.focus": "Move between the projects and the threads",
+    Prompt = "thread.prompt": "Write a prompt to the agent",
+    Stop = "thread.stop": "Stop the agent's turn",
+    NextTurn = "thread.next-turn": "Go to the next turn",
+    PreviousTurn = "thread.previous-turn": "Go to the previous turn",
+    Fold = "steps.fold": "Fold or unfold the chosen turn's steps",
+    FoldAll = "steps.fold-all": "Fold every turn's steps",
+    UnfoldAll = "steps.unfold-all": "Unfold every turn's steps",
+    Send = "prompt.send": "Send the prompt, or queue it while the agent works",
+    Newline = "prompt.newline": "Start a new line in the prompt",
+    Editor = "prompt.edit-in-editor": "Write the prompt in $EDITOR",
 }
 
 impl Action {
@@ -230,7 +240,8 @@ impl Preset {
         }
     }
 
-    /// Whether the composer starts in insert mode, as there's no other.
+    /// Whether a thread's keys act until `i`, rather than always writing
+    /// its prompt.
     pub fn modal(self) -> bool {
         self == Self::Vim
     }
@@ -250,7 +261,15 @@ impl Preset {
             (Mode::Normal, "tab", Focus),
             (Mode::Normal, "backtab", Focus),
             (Mode::Normal, "f1", Keys),
+            (Mode::Normal, "ctrl+c", Stop),
+            (Mode::Insert, "enter", Send),
+            (Mode::Insert, "alt+enter", Newline),
+            (Mode::Insert, "shift+enter", Newline),
+            (Mode::Insert, "ctrl+j", Newline),
+            (Mode::Insert, "ctrl+g", Editor),
             (Mode::Insert, "esc", Back),
+            (Mode::Insert, "ctrl+c", Stop),
+            (Mode::Insert, "f1", Keys),
         ];
         let own: &[(Mode, &str, Action)] = match self {
             Self::Vim => &[
@@ -268,12 +287,30 @@ impl Preset {
                 (Mode::Normal, ":", Command),
                 (Mode::Normal, "?", Keys),
                 (Mode::Normal, "q", Quit),
+                (Mode::Normal, "i", Prompt),
+                (Mode::Normal, "a", Prompt),
+                (Mode::Normal, "}", NextTurn),
+                (Mode::Normal, "{", PreviousTurn),
+                (Mode::Normal, "za", Fold),
+                (Mode::Normal, "zM", FoldAll),
+                (Mode::Normal, "zR", UnfoldAll),
             ],
             Self::Plain => &[
                 (Mode::Normal, "ctrl+f", Filter),
                 (Mode::Normal, "ctrl+p", Command),
                 (Mode::Normal, "ctrl+q", Quit),
+                // A thread's keys go to its prompt, so it moves with keys that don't write.
                 (Mode::Insert, "ctrl+q", Quit),
+                (Mode::Insert, "ctrl+p", Command),
+                (Mode::Insert, "ctrl+down", Down),
+                (Mode::Insert, "ctrl+up", Up),
+                (Mode::Insert, "pagedown", PageDown),
+                (Mode::Insert, "pageup", PageUp),
+                (Mode::Insert, "ctrl+end", Bottom),
+                (Mode::Insert, "ctrl+home", Top),
+                (Mode::Insert, "alt+down", NextTurn),
+                (Mode::Insert, "alt+up", PreviousTurn),
+                (Mode::Insert, "ctrl+o", Fold),
             ],
         };
         own.iter().copied().chain(shared).collect()
@@ -356,7 +393,11 @@ impl Keymap {
 
     /// The first key bound to `action` in normal mode, for hints.
     pub fn hint(&self, action: Action) -> Option<String> {
-        self.keys_for(Mode::Normal, action).first().map(ToString::to_string)
+        self.hint_in(Mode::Normal, action)
+    }
+
+    pub fn hint_in(&self, mode: Mode, action: Action) -> Option<String> {
+        self.keys_for(mode, action).first().map(ToString::to_string)
     }
 }
 
