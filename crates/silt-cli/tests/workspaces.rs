@@ -252,6 +252,21 @@ fn an_org_claims_its_projects_on_its_members_machines() {
     assert!(failed_with(&laptop.run(&["workspace", "remove", "Acme"]), "is the workspace of"), "the org's workspace stays");
     assert!(laptop.run(&["project", "home", "local"]).status.success(), "a claimed project may stay on this machine");
 
+    // Ask before commands outside Silt's sandbox, Full access in it (ADR 0172).
+    laptop.silt(&["org", "policy", "--max-preset", "ask_before_commands", "--max-preset-sandboxed", "full_access"]);
+    assert!(
+        common::eventually(|| laptop.stdout(&["workspace", "which"]).contains("in sandbox   any, up to Full access")),
+        "{}",
+        laptop.stdout(&["workspace", "which"])
+    );
+    assert!(
+        failed_with(
+            &laptop.run(&["claude", "--dangerously-skip-permissions"]),
+            "--dangerously-skip-permissions stops Claude Code asking before it acts, which Acme doesn't allow"
+        ),
+        "outside a sandbox, the outside cap holds"
+    );
+
     laptop.silt(&["org", "unclaim", "github.com/acme/*"]);
     assert!(
         common::eventually(|| laptop.stdout(&["workspace", "which"]).starts_with("Default")),

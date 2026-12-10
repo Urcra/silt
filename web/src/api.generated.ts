@@ -2551,9 +2551,15 @@ agents?: Array<AgentKey> | null,
  */
 custom_agents?: boolean | null, 
 /**
- * The most an agent may do without asking.
+ * The most an agent may do without asking, outside Silt's sandbox.
  */
 max_preset?: Preset | null, 
+/**
+ * The most an agent in Silt's sandbox may do without asking;
+ * `max_preset` when unset (ADR 0172). An agent's own sandbox, which
+ * Silt can't check, earns only `max_preset`.
+ */
+max_preset_sandboxed?: Preset | null, 
 /**
  * The agent runs only with its own sandbox on, which Silt's sandbox
  * also answers.

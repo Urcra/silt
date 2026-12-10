@@ -716,6 +716,9 @@ enum OrgCommand {
         /// The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto or full_access
         #[arg(long)]
         max_preset: Option<String>,
+        /// The most an agent in Silt's sandbox may do without asking; `--max-preset` when not given
+        #[arg(long)]
+        max_preset_sandboxed: Option<String>,
         /// Agents run only with their own sandbox on
         #[arg(long)]
         sandbox: bool,
@@ -1076,6 +1079,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 agents,
                 no_custom_agents,
                 max_preset,
+                max_preset_sandboxed,
                 sandbox,
                 silt_sandbox,
                 backend,
@@ -1104,17 +1108,21 @@ fn run() -> Result<(), Exn<CliError>> {
                     refuse_reach,
                 )?;
                 let reach = workspace::parse_reach(network.as_deref(), devices.as_deref(), refuse.as_deref())?;
-                let max_preset = match max_preset.as_deref().map(|name| silt_workspace::Preset::parse(name).ok_or(name)) {
-                    Some(Err(name)) => return Err(commands::fail(format!("no preset {name}"))),
-                    Some(Ok(preset)) => Some(preset),
-                    None => None,
-                };
+                let preset =
+                    |name: Option<String>| match name.as_deref().map(|name| silt_workspace::Preset::parse(name).ok_or(name)) {
+                        Some(Err(name)) => Err(commands::fail(format!("no preset {name}"))),
+                        Some(Ok(preset)) => Ok(Some(preset)),
+                        None => Ok(None),
+                    };
+                let max_preset = preset(max_preset)?;
+                let max_preset_sandboxed = preset(max_preset_sandboxed)?;
                 let policy = silt_workspace::Policy {
                     agents: agents.map(|list| {
                         list.split(',').map(str::trim).filter(|key| !key.is_empty()).map(silt_workspace::AgentKey::new).collect()
                     }),
                     custom_agents: no_custom_agents.then_some(false),
                     max_preset,
+                    max_preset_sandboxed,
                     sandbox,
                     silt_sandbox,
                     backend,

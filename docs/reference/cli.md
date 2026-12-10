@@ -353,6 +353,7 @@ Set the org's policy for agents started on members' machines (admins); rules not
 - `--agents <AGENTS>`: The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode)
 - `--no-custom-agents`: Refuse the agents of a machine's agents.json
 - `--max-preset <MAX_PRESET>`: The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto or full_access
+- `--max-preset-sandboxed <MAX_PRESET_SANDBOXED>`: The most an agent in Silt's sandbox may do without asking; `--max-preset` when not given
 - `--sandbox`: Agents run only with their own sandbox on
 - `--silt-sandbox`: Agents run in Silt's own sandbox, and don't start on a machine that can't make one
 - `--backend <BACKEND>`: What makes Silt's sandbox on members' machines: bubblewrap (the only one so far)
@@ -485,6 +486,7 @@ Change a workspace's rules; those its org sets apply as well
 - `--agents <AGENTS>`: The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode), or `any`
 - `--custom-agents <CUSTOM_AGENTS>`: Whether agents from agents.json are allowed: on or off
 - `--max-preset <MAX_PRESET>`: The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto, full_access, or `any`
+- `--max-preset-sandboxed <MAX_PRESET_SANDBOXED>`: The most an agent in Silt's sandbox may do without asking, or `same` for `--max-preset`'s
 - `--sandbox <SANDBOX>`: Agents run only with their own sandbox on: on or off
 - `--silt-sandbox <SILT_SANDBOX>`: Agents run in Silt's own sandbox, and don't start on a machine that can't make one: on or off
 - `--backend <BACKEND>`: What makes Silt's sandbox once it's on: bubblewrap, the only one so far

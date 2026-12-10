@@ -736,7 +736,7 @@ impl Core {
         let support = if ours { silt_agents::SandboxSupport::Isolate } else { silt_agents::SandboxSupport::None };
         rules.check_agent(&choice, support).map_err(refused)?;
         rules.check_model(&choice, on_local_model).map_err(refused)?;
-        let preset = match (preset, policy.max_preset) {
+        let preset = match (preset, policy.run_cap()) {
             (Some(preset), Some(cap)) if !chosen && !preset.within(cap) => Some(cap),
             (preset, _) => preset,
         };
@@ -752,13 +752,17 @@ impl Core {
     /// The preset Silt answers a thread's agent with: its own, held to its
     /// workspace's cap.
     pub(crate) fn capped_preset(&self, thread: silt_types::ThreadId, preset: Preset) -> Preset {
-        let Some(family) = self.threads.get(&thread).map(|record| record.family) else {
-            return preset;
-        };
-        match self.effective_policy(&self.family_workspace(family)).max_preset {
+        match self.thread_policy(thread).and_then(|policy| policy.run_cap()) {
             Some(cap) if !preset.within(cap) => cap,
             _ => preset,
         }
+    }
+
+    /// The rules in effect for a thread's agent, with its own choice of
+    /// Silt's sandbox, which decides which cap holds it (ADR 0172).
+    pub(crate) fn thread_policy(&self, thread: silt_types::ThreadId) -> Option<Policy> {
+        let family = self.threads.get(&thread)?.family;
+        Some(self.effective_policy(&choosing(&self.family_workspace(family), self.sandbox_choice(thread))))
     }
 
     /// The rules of a thread's workspace, for a change to its running agent.
@@ -770,7 +774,7 @@ impl Core {
         let Some(family) = self.threads.get(&thread).map(|record| record.family) else {
             return Ok(());
         };
-        let workspace = self.family_workspace(family);
+        let workspace = choosing(&self.family_workspace(family), self.sandbox_choice(thread));
         check(&self.rules(&workspace)).map_err(|refusal| CoreError::Invalid(refusal.to_string()))
     }
 }

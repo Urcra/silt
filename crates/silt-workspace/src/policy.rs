@@ -92,9 +92,14 @@ pub struct Policy {
     /// Whether `agents.json`'s agents are allowed; they are when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_agents: Option<bool>,
-    /// The most an agent may do without asking.
+    /// The most an agent may do without asking, outside Silt's sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_preset: Option<Preset>,
+    /// The most an agent in Silt's sandbox may do without asking;
+    /// `max_preset` when unset (ADR 0172). An agent's own sandbox, which
+    /// Silt can't check, earns only `max_preset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_preset_sandboxed: Option<Preset>,
     /// The agent runs only with its own sandbox on, which Silt's sandbox
     /// also answers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -210,8 +215,19 @@ impl Policy {
         }
     }
 
+    /// The cap on an agent outside Silt's sandbox, or in it.
+    pub fn cap(&self, sandboxed: bool) -> Option<Preset> {
+        if sandboxed { self.max_preset_sandboxed.or(self.max_preset) } else { self.max_preset }
+    }
+
+    /// The cap on the agents these rules start: in Silt's sandbox when they
+    /// run them there.
+    pub fn run_cap(&self) -> Option<Preset> {
+        self.cap(self.silt_sandbox)
+    }
+
     pub fn allows_full_access(&self) -> bool {
-        self.max_preset.is_none_or(|cap| cap == Preset::FullAccess)
+        self.run_cap().is_none_or(|cap| cap == Preset::FullAccess)
     }
 
     /// Both policies at once: each rule as the stricter of the two sets it.
@@ -226,9 +242,11 @@ impl Policy {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (one, other) => one.or(other),
             },
-            max_preset: match (self.max_preset, other.max_preset) {
-                (Some(mine), Some(theirs)) => Some(mine.stricter(theirs)),
-                (one, other) => one.or(other),
+            max_preset: stricter_cap(self.max_preset, other.max_preset),
+            max_preset_sandboxed: if self.max_preset_sandboxed.is_none() && other.max_preset_sandboxed.is_none() {
+                None
+            } else {
+                stricter_cap(self.cap(true), other.cap(true))
             },
             sandbox: self.sandbox || other.sandbox,
             silt_sandbox: self.silt_sandbox || other.silt_sandbox,
@@ -556,13 +574,23 @@ impl Rules<'_> {
         })
     }
 
+    /// Whether agents started under these rules run in Silt's sandbox, and
+    /// so are held to the caps for it.
+    fn sandboxed(&self) -> bool {
+        self.effective().silt_sandbox
+    }
+
     pub fn check_preset(&self, preset: Preset) -> Result<(), Refusal> {
-        self.check(|policy| policy.max_preset.filter(|cap| !preset.within(*cap)).map(|cap| Broken::Preset { asked: preset, cap }))
+        let sandboxed = self.sandboxed();
+        self.check(|policy| {
+            policy.cap(sandboxed).filter(|cap| !preset.within(*cap)).map(|cap| Broken::Preset { asked: preset, cap })
+        })
     }
 
     pub fn check_mode(&self, mode: &str, meaning: ModeMeaning) -> Result<(), Refusal> {
+        let sandboxed = self.sandboxed();
         self.check(|policy| {
-            let cap = policy.max_preset?;
+            let cap = policy.cap(sandboxed)?;
             let refused = match meaning {
                 ModeMeaning::Preset(preset) => !preset.within(cap),
                 ModeMeaning::NotPermissions => false,
@@ -576,8 +604,9 @@ impl Rules<'_> {
     /// `--permission-mode auto` asks for Auto, any other for Full access.
     pub fn check_flag(&self, flag: &str, agent: &str) -> Result<(), Refusal> {
         let asked = if flag.ends_with(" auto") { Preset::Auto } else { Preset::FullAccess };
+        let sandboxed = self.sandboxed();
         self.check(|policy| {
-            policy.max_preset.filter(|cap| !asked.within(*cap)).map(|cap| Broken::Flag {
+            policy.cap(sandboxed).filter(|cap| !asked.within(*cap)).map(|cap| Broken::Flag {
                 flag: flag.to_owned(),
                 agent: agent.to_owned(),
                 cap,
@@ -617,6 +646,14 @@ pub fn check_move(project: &str, servers: &[String], workspace: &str, to: Option
     })
 }
 
+/// The stricter of two caps, either unset.
+fn stricter_cap(one: Option<Preset>, other: Option<Preset>) -> Option<Preset> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.stricter(other)),
+        (one, other) => one.or(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +678,33 @@ mod tests {
         assert_eq!(rules.effective().connectors, Some(BTreeSet::from(["tracker".to_owned()])));
         let open = Rules { workspace: "Personal", local: &Policy::default(), orgs: vec![] };
         assert!(open.check_connector("anything").is_ok(), "unset allows any");
+    }
+
+    #[test]
+    fn an_agent_in_silts_sandbox_has_a_cap_of_its_own() {
+        let acme = acme(Policy {
+            max_preset: Some(Preset::AskBeforeCommands),
+            max_preset_sandboxed: Some(Preset::FullAccess),
+            ..Policy::default()
+        });
+        let outside = Rules { workspace: "Work", local: &Policy::default(), orgs: vec![Ok(&acme)] };
+        assert!(outside.check_preset(Preset::FullAccess).is_err(), "outside a sandbox, Ask before commands");
+        assert!(outside.check_flag("--dangerously-skip-permissions", "Claude Code").is_err());
+        assert!(!outside.effective().allows_full_access());
+        let sandboxed = Policy { silt_sandbox: true, ..Policy::default() };
+        let inside = Rules { workspace: "Work", local: &sandboxed, orgs: vec![Ok(&acme)] };
+        assert!(inside.check_preset(Preset::FullAccess).is_ok(), "in Silt's sandbox, Full access");
+        assert!(inside.check_mode("bypassPermissions", ModeMeaning::Preset(Preset::FullAccess)).is_ok());
+        assert!(inside.effective().allows_full_access());
+
+        // Unset, the sandbox's cap is the other; set by the person, it only tightens the org's.
+        assert_eq!(Policy { max_preset: Some(Preset::Plan), ..Policy::default() }.cap(true), Some(Preset::Plan));
+        let mine = Policy { silt_sandbox: true, max_preset: Some(Preset::Auto), ..Policy::default() };
+        let both = mine.stricter(&acme.policy);
+        assert_eq!((both.cap(false), both.cap(true)), (Some(Preset::AskBeforeCommands), Some(Preset::Auto)));
+        let rules = Rules { workspace: "Work", local: &mine, orgs: vec![Ok(&acme)] };
+        let refused = rules.check_preset(Preset::FullAccess).expect_err("the person's own cap holds inside too");
+        assert_eq!(refused.origin, Source::Local);
     }
 
     #[test]
