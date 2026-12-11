@@ -872,16 +872,17 @@ mod tests {
             background: 0,
             terminal: false,
         };
-        // A thread Alice doesn't see isn't hers to report.
+        // A thread the server doesn't hold is hers, kept on her machines (ADR 0172).
         let report = AgentsReport { agents: vec![agent(ThreadId(7)), agent(ThreadId(99))], startable: Vec::new() };
         let sent = laptop.request(reqwest::Method::PUT, "/v1/control/agents").json(&report).send().await.expect("sends");
         assert_eq!(sent.status(), StatusCode::NO_CONTENT);
         assert!(server.shared.control.online(device).await);
         let running = server.shared.control.running().await;
-        assert_eq!(running.len(), 1);
+        assert_eq!(running.len(), 2);
         assert_eq!(running[&ThreadId(7)], (device, agent(ThreadId(7))));
         assert_eq!(server.shared.control.runs(ThreadId(7)).await, Some((device, true, agent(ThreadId(7)))));
-        assert_eq!(server.shared.control.runs(ThreadId(99)).await, None);
+        assert_eq!(server.shared.control.runs(ThreadId(99)).await, Some((device, true, agent(ThreadId(99)))));
+        assert_eq!(server.shared.control.runs(ThreadId(98)).await, None);
 
         if let Some(heard) = server.shared.control.board.lock().await.devices.get_mut(&device) {
             heard.at = heard.at.checked_sub(OFFLINE_AFTER).expect("the clock has run this long");
