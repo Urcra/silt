@@ -1,7 +1,7 @@
 //! The imperative shell: the terminal, the daemon's socket and its events.
 
 use std::collections::BTreeSet;
-use std::io::stdout;
+use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -9,14 +9,17 @@ use std::thread;
 use std::time::Duration;
 
 use ratatui::DefaultTerminal;
+use ratatui::crossterm::cursor::{MoveTo, RestorePosition, SavePosition};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
-use ratatui::crossterm::{execute, terminal};
+use ratatui::crossterm::style::{Attribute, Color as CtColor, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
+use ratatui::crossterm::{execute, queue, terminal};
+use ratatui::style::{Color, Modifier};
 use silt_daemon::client::{self, Topics};
 use silt_daemon::protocol::{BusEvent, BusSubscription, Response};
 
 use crate::app::{App, Clock, Colors, Effect, Msg, Options};
 use crate::config::{self, ColorsSetting};
-use crate::view;
+use crate::view::{self, Hyperlink};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TuiError {
@@ -52,12 +55,17 @@ pub fn run(socket: &Path, home: &Path) -> Result<(), TuiError> {
         width: size.width,
         height: size.height,
         problems: config.problems,
+        ssh: std::env::var_os("SSH_CONNECTION").is_some(),
     });
     let mut shell = Shell { socket, sender: &sender, listener: &listener, input: &input };
     let result = (|| {
         let mut quit = shell.perform(effects, &mut terminal)?;
         while !quit {
-            terminal.draw(|frame| view::draw(&app, frame))?;
+            let mut links = Vec::new();
+            terminal.draw(|frame| links = view::draw_with_links(&app, frame))?;
+            if !links.is_empty() {
+                write_links(&mut stdout(), &links)?;
+            }
             for msg in wait(&inbox) {
                 quit |= shell.perform(app.update(msg), &mut terminal)?;
             }
@@ -105,6 +113,14 @@ impl Shell<'_> {
                 Effect::Edit(text) => {
                     let edited = self.edit(&text, terminal)?;
                     let _ = self.sender.send(Msg::Edited(edited));
+                }
+                Effect::OpenBrowser { title, url } => {
+                    let sender = self.sender.clone();
+                    thread::spawn(move || {
+                        if open_in_browser(&url).is_err() {
+                            let _ = sender.send(Msg::BrowserFailed { title, url });
+                        }
+                    });
                 }
             }
         }
@@ -310,4 +326,83 @@ fn dark_terminal() -> bool {
     let Ok(colors) = std::env::var("COLORFGBG") else { return true };
     let background = colors.rsplit(';').next().and_then(|bg| bg.parse::<u8>().ok());
     !matches!(background, Some(7 | 15))
+}
+
+/// Overwrites visible link cells with OSC 8 hyperlinks after ratatui draws.
+fn write_links(out: &mut impl Write, links: &[Hyperlink]) -> std::io::Result<()> {
+    queue!(out, SavePosition)?;
+    for link in links {
+        queue!(out, MoveTo(link.x, link.y), ResetColor)?;
+        if let Some(fg) = link.style.fg.and_then(ct_color) {
+            queue!(out, SetForegroundColor(fg))?;
+        }
+        if let Some(bg) = link.style.bg.and_then(ct_color) {
+            queue!(out, SetBackgroundColor(bg))?;
+        }
+        if link.style.add_modifier.contains(Modifier::BOLD) {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        if link.style.add_modifier.contains(Modifier::UNDERLINED) {
+            queue!(out, SetAttribute(Attribute::Underlined))?;
+        }
+        out.write_all(view::format_osc8(&link.url, &link.text).as_bytes())?;
+        queue!(out, ResetColor)?;
+    }
+    queue!(out, RestorePosition)?;
+    out.flush()
+}
+
+fn ct_color(color: Color) -> Option<CtColor> {
+    Some(match color {
+        Color::Reset => CtColor::Reset,
+        Color::Black => CtColor::Black,
+        Color::Red => CtColor::DarkRed,
+        Color::Green => CtColor::DarkGreen,
+        Color::Yellow => CtColor::DarkYellow,
+        Color::Blue => CtColor::DarkBlue,
+        Color::Magenta => CtColor::DarkMagenta,
+        Color::Cyan => CtColor::DarkCyan,
+        Color::Gray => CtColor::Grey,
+        Color::DarkGray => CtColor::DarkGrey,
+        Color::LightRed => CtColor::Red,
+        Color::LightGreen => CtColor::Green,
+        Color::LightYellow => CtColor::Yellow,
+        Color::LightBlue => CtColor::Blue,
+        Color::LightMagenta => CtColor::Magenta,
+        Color::LightCyan => CtColor::Cyan,
+        Color::White => CtColor::White,
+        Color::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
+        Color::Indexed(n) => CtColor::AnsiValue(n),
+    })
+}
+
+fn open_in_browser(url: &str) -> Result<(), String> {
+    if cfg!(all(unix, not(target_os = "macos")))
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("WSL_DISTRO_NAME").is_none()
+    {
+        return Err("no display".to_owned());
+    }
+    let mut command = if cfg!(target_os = "windows") {
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    } else {
+        let opener = if std::env::var_os("WSL_DISTRO_NAME").is_some() { "wslview" } else { "xdg-open" };
+        let mut command = std::process::Command::new(opener);
+        command.arg(url);
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }

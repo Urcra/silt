@@ -9,11 +9,21 @@ use silt_daemon::protocol::{AgentChoice, AgentStatus, BusEvent, BusSubscription,
 use silt_proto::AgentState;
 use silt_proto::view::{HistoryEntry, ThreadSummary};
 
-use crate::app::{App, Ask, Effect, Load, Notice, Reply, project_name, title};
+use crate::app::{App, Ask, Effect, Load, Notice, Reply, artifact_path, project_name, title};
 use crate::dialog::{Dialog, NewField};
 use crate::draft::Draft;
 use crate::keymap::{Action, Key};
 use crate::transcript::{self, Folds, MOST, Shown, Transcript};
+
+/// One artifact produced in a thread, at its latest version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactSummary {
+    pub id: String,
+    pub version: u32,
+    pub title: String,
+    pub kind: String,
+    pub turn: usize,
+}
 
 /// How many entries a page of history holds, from the start of its turn.
 pub const PAGE: usize = 120;
@@ -86,9 +96,36 @@ pub struct ThreadView {
     dismissed_asks: HashSet<u64>,
     /// Which of the remaining permission asks is shown.
     ask_index: usize,
+    /// Focus is on the Artifacts side panel rather than the conversation.
+    pub artifacts_open: bool,
+    /// Chosen artifact in the Artifacts side panel.
+    pub artifact_cursor: usize,
 }
 
 impl ThreadView {
+    /// Artifacts created in the loaded history, latest version per id.
+    pub fn artifacts(&self) -> Vec<ArtifactSummary> {
+        let Load::Ready(history) = &self.history else { return Vec::new() };
+        let mut out: Vec<ArtifactSummary> = Vec::new();
+        let mut turn = 0usize;
+        for entry in &history.entries {
+            if entry.kind == "user" {
+                turn = entry.index;
+            }
+            let Some(artifact) = &entry.artifact else { continue };
+            let title = if artifact.title.trim().is_empty() { artifact.id.clone() } else { artifact.title.clone() };
+            let summary =
+                ArtifactSummary { id: artifact.id.clone(), version: artifact.version, title, kind: artifact.kind.clone(), turn };
+            if let Some(existing) = out.iter_mut().find(|item| item.id == summary.id) {
+                if summary.version >= existing.version {
+                    *existing = summary;
+                }
+            } else {
+                out.push(summary);
+            }
+        }
+        out
+    }
     /// The agent's name for its turns.
     pub fn agent_name(&self) -> &str {
         self.status.as_ref().map_or(&self.agent, |status| &status.agent)
@@ -228,13 +265,24 @@ pub struct ThreadLayout {
     pub composer: Rect,
     /// The line under the composer, saying how the agent stands.
     pub meta: Rect,
+    /// The Artifacts side panel when artifacts exist and fit (or are focused).
+    pub artifacts: Option<Rect>,
     /// The prompt's width inside the composer.
     pub text_width: usize,
 }
 
-pub fn layout(area: Rect, draft: &Draft) -> ThreadLayout {
-    let width = area.width.saturating_sub(2).min(u16::try_from(MOST).unwrap_or(u16::MAX));
-    let x = area.x + (area.width - width) / 2;
+pub fn layout(area: Rect, draft: &Draft, show_artifacts: bool) -> ThreadLayout {
+    let side = if show_artifacts && area.width >= 60 { Some(28u16.min(area.width / 3)) } else { None };
+    let available = match side {
+        Some(side_w) => area.width.saturating_sub(side_w + 3),
+        None => area.width.saturating_sub(2),
+    };
+    let width = available.min(u16::try_from(MOST).unwrap_or(u16::MAX));
+    let total = match side {
+        Some(side_w) => width + 1 + side_w,
+        None => width,
+    };
+    let x = area.x + area.width.saturating_sub(total) / 2;
     let text_width = usize::from(width.saturating_sub(6));
     let rows = u16::try_from(draft.rows(text_width).0.len().clamp(1, DRAFT_ROWS)).unwrap_or(1);
     let bottom = area.bottom().saturating_sub(1);
@@ -242,7 +290,8 @@ pub fn layout(area: Rect, draft: &Draft) -> ThreadLayout {
     let composer = Rect { x, y: meta.y.saturating_sub(rows + 2), width, height: rows + 2 };
     let top = area.y + 2;
     let transcript = Rect { x, y: top, width, height: composer.y.saturating_sub(top + 1) };
-    ThreadLayout { transcript, composer, meta, text_width }
+    let artifacts = side.map(|side_w| Rect { x: x + width + 1, y: top, width: side_w, height: bottom.saturating_sub(top) });
+    ThreadLayout { transcript, composer, meta, artifacts, text_width }
 }
 
 impl App {
@@ -275,6 +324,8 @@ impl App {
             starting: None,
             dismissed_asks: HashSet::new(),
             ask_index: 0,
+            artifacts_open: false,
+            artifact_cursor: 0,
             id: id.clone(),
         });
         self.out.push(Effect::Listen(BusSubscription { subscribe: vec![format!("thread:{id}")], unsubscribe: Vec::new() }));
@@ -313,7 +364,9 @@ impl App {
 
     pub fn thread_layout(&self) -> Option<ThreadLayout> {
         let view = self.open.as_ref()?;
-        Some(layout(Rect { x: 0, y: 0, width: self.width, height: self.height }, &view.draft))
+        let has_artifacts = !view.artifacts().is_empty();
+        let show_artifacts = has_artifacts && (self.width >= 96 || view.artifacts_open);
+        Some(layout(Rect { x: 0, y: 0, width: self.width, height: self.height }, &view.draft, show_artifacts))
     }
 
     /// The first line the transcript shows, of its `lines`.
@@ -327,10 +380,36 @@ impl App {
     pub(crate) fn thread_act(&mut self, action: Action) -> bool {
         let Some(view) = &mut self.open else { return false };
         let modal = self.keymap.preset.modal();
+        if view.artifacts_open {
+            let count = view.artifacts().len();
+            match action {
+                Action::Back | Action::Focus => {
+                    view.artifacts_open = false;
+                    if !modal {
+                        view.composing = true;
+                    }
+                }
+                Action::Prompt => {
+                    view.artifacts_open = false;
+                    view.composing = true;
+                }
+                Action::Down if count > 0 => view.artifact_cursor = (view.artifact_cursor + 1).min(count - 1),
+                Action::Up => view.artifact_cursor = view.artifact_cursor.saturating_sub(1),
+                Action::Top => view.artifact_cursor = 0,
+                Action::Bottom if count > 0 => view.artifact_cursor = count - 1,
+                Action::Open | Action::OpenArtifact => self.open_artifact(),
+                Action::Quit | Action::Command | Action::Keys | Action::NewThread | Action::Fork | Action::Settings => {
+                    return false;
+                }
+                _ => {}
+            }
+            return true;
+        }
         match action {
             Action::Back if view.composing && modal => view.composing = false,
             Action::Back => self.close_thread(),
             Action::Prompt | Action::Open => view.composing = true,
+            Action::OpenArtifact => self.open_artifact(),
             Action::Down => self.scroll_by(-1),
             Action::Up => self.scroll_by(1),
             Action::PageDown => self.scroll_by(-self.half_page()),
@@ -359,10 +438,55 @@ impl App {
                 }
             }
             Action::Filter => {}
-            Action::Focus => self.next_waiting_ask(),
-            Action::Quit | Action::Command | Action::Keys | Action::NewThread | Action::Fork => return false,
+            Action::Focus => {
+                let has_permissions = view.has_permissions();
+                let count = view.artifacts().len();
+                if has_permissions || count == 0 {
+                    self.next_waiting_ask();
+                } else {
+                    view.artifacts_open = true;
+                    view.composing = false;
+                    view.artifact_cursor = view.artifact_cursor.min(count - 1);
+                }
+            }
+            Action::Quit | Action::Command | Action::Keys | Action::NewThread | Action::Fork | Action::Settings => return false,
         }
         true
+    }
+
+    /// Opens the selected artifact (from the side panel, current turn, viewport, or latest).
+    fn open_artifact(&mut self) {
+        let Some(view) = &self.open else { return };
+        let thread = view.id.clone();
+        let artifacts = view.artifacts();
+        if artifacts.is_empty() {
+            self.notice = Some(Notice { text: "No artifacts in this thread".to_owned(), error: false });
+            return;
+        }
+        let chosen = if view.artifacts_open {
+            artifacts.get(view.artifact_cursor.min(artifacts.len() - 1)).cloned()
+        } else {
+            let from_transcript = self.transcript().zip(self.thread_layout()).and_then(|(transcript, layout)| {
+                let top = self.transcript_top(transcript.lines.len());
+                let bottom = top + usize::from(layout.transcript.height);
+                let chosen = view
+                    .turn
+                    .and_then(|key| transcript.artifacts.iter().rev().find(|item| item.turn == key))
+                    .or_else(|| transcript.artifacts.iter().rev().find(|item| item.line >= top && item.line < bottom));
+                chosen.map(|item| ArtifactSummary {
+                    id: item.id.clone(),
+                    version: item.version,
+                    title: item.title.clone(),
+                    kind: item.kind.clone(),
+                    turn: item.turn,
+                })
+            });
+            from_transcript.or_else(|| artifacts.last().cloned())
+        };
+        if let Some(artifact) = chosen {
+            let path = artifact_path(&thread, &artifact.id, artifact.version);
+            self.open_web(artifact.title, path);
+        }
     }
 
     /// A key that writes into the prompt.
@@ -532,7 +656,12 @@ impl App {
                     view.asking = false;
                 }
                 view.page(page, *read);
-                if std::mem::take(&mut view.stale) {
+                let has_artifacts = !view.artifacts().is_empty();
+                let stale = std::mem::take(&mut view.stale);
+                if has_artifacts {
+                    self.ensure_web_base();
+                }
+                if stale {
                     self.ask_history();
                 }
             }
@@ -840,5 +969,84 @@ mod tests {
         .unwrap();
         assert_eq!(agent_for(None, "Claude", &agents).as_deref(), Some("claude-acp"));
         assert_eq!(agent_for(None, "Codex", &agents).as_deref(), Some("antigravity-acp"));
+    }
+
+    #[test]
+    fn artifacts_open_in_browser_with_o_side_panel_and_osc8_links() {
+        let mut app = app(Preset::Vim, 120, 30);
+        press(&mut app, "<enter>");
+        let mut entries = testing::history();
+        let artifact_entry = |index: usize, id: &str, version: u32, title: &str, kind: &str| {
+            serde_json::from_value(serde_json::json!({
+                "index": index,
+                "thread": "t1",
+                "origin": "own",
+                "kind": "artifact",
+                "text": "",
+                "time_ms": testing::NOW,
+                "artifact": { "id": id, "version": version, "title": title, "kind": kind, "media_type": "text/html", "blob": "b1", "size": 128 },
+            }))
+            .expect("artifact entry")
+        };
+        entries.push(artifact_entry(6, "a1", 1, "TUI mockups", "html"));
+        entries.push(artifact_entry(7, "a1", 2, "TUI mockups", "html"));
+        entries.push(artifact_entry(8, "a2", 1, "Latency chart", "svg"));
+        let page = HistoryPage {
+            thread: "t1".to_owned(),
+            total: entries.len(),
+            entries,
+            from: Some(0),
+            version: Some(9),
+            tasks: Vec::new(),
+        };
+        let effects = app
+            .update(Msg::Answer(Ask::History { thread: "t1".to_owned(), page: Page::Tail }, Ok(Reply::History(Box::new(page)))));
+        assert!(effects.contains(&Effect::Ask(Ask::WebBase)));
+        app.update(Msg::Answer(Ask::WebBase, Ok(Reply::WebUrl("http://127.0.0.1:41234/#token=tok".to_owned()))));
+
+        // Wide screen renders the Artifacts side panel with deduplicated latest versions.
+        let shown = crate::testing::screen(&app);
+        assert!(shown.contains("ARTIFACTS"), "{shown}");
+        assert!(shown.contains("TUI mockups"), "{shown}");
+        assert!(shown.contains("html · v2"), "{shown}");
+        assert!(shown.contains("Latency chart"), "{shown}");
+
+        // draw_with_links emits OSC 8 hyperlinks for visible inline and side-panel artifacts.
+        let backend = ratatui::backend::TestBackend::new(app.width, app.height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut links = Vec::new();
+        terminal.draw(|frame| links = crate::view::draw_with_links(&app, frame)).unwrap();
+        assert!(links.iter().any(|l| l.url == "http://127.0.0.1:41234/t/t1/artifacts/a1/v/2#token=tok"));
+        assert!(links.iter().any(|l| l.url == "http://127.0.0.1:41234/t/t1/artifacts/a2/v/1#token=tok"));
+
+        // `o` in conversation opens the latest visible artifact.
+        let effects = press(&mut app, "o");
+        let ask = Ask::OpenWeb { title: "Latency chart".to_owned(), path: "/t/t1/artifacts/a2/v/1".to_owned(), once: true };
+        assert_eq!(effects, vec![Effect::Ask(ask.clone())]);
+        let effects = app.update(Msg::Answer(ask, Ok(Reply::WebUrl("http://127.0.0.1:41234/#code=one".to_owned()))));
+        assert_eq!(
+            effects,
+            vec![Effect::OpenBrowser {
+                title: "Latency chart".to_owned(),
+                url: "http://127.0.0.1:41234/t/t1/artifacts/a2/v/1#code=one".to_owned(),
+            }]
+        );
+
+        // `tab` focuses the Artifacts panel; `enter` opens the first artifact (a1 v2).
+        press(&mut app, "<tab>");
+        assert!(app.open.as_ref().unwrap().artifacts_open);
+        let effects = press(&mut app, "<enter>");
+        assert_eq!(
+            effects,
+            vec![Effect::Ask(Ask::OpenWeb {
+                title: "TUI mockups".to_owned(),
+                path: "/t/t1/artifacts/a1/v/2".to_owned(),
+                once: true,
+            })]
+        );
+        // `esc` leaves the panel without leaving the thread.
+        press(&mut app, "<esc>");
+        assert!(app.open.is_some());
+        assert!(!app.open.as_ref().unwrap().artifacts_open);
     }
 }

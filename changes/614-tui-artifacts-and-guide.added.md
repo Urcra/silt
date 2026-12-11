@@ -1,0 +1,1 @@
+- `silt tui` opens thread artifacts and `:settings` in the local web UI, emits OSC 8 hyperlinks, lists thread artifacts in a side panel, shows an SSH port-forwarding dialog when `SSH_CONNECTION` is set, and adds the [terminal UI guide](docs/guide/tui.md).

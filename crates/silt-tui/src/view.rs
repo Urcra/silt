@@ -10,25 +10,50 @@ use silt_proto::AgentState;
 use silt_proto::view::ThreadSummary;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{self, App, Focus, LineKind, Load, Row, Scope};
-use crate::dialog::{Dialog, ForkDialog, NewField, NewThread};
+use crate::app::{self, App, Focus, LineKind, Load, Row, Scope, artifact_path, web_url};
+use crate::dialog::{Dialog, ForkDialog, LinkDialog, NewField, NewThread};
 use crate::keymap::{Action, Keys, Mode};
 use crate::thread::{self, ThreadView};
+
+/// An OSC 8 terminal hyperlink positioned on screen, emitted after ratatui draws.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hyperlink {
+    pub x: u16,
+    pub y: u16,
+    pub text: String,
+    pub url: String,
+    pub style: Style,
+}
+
+/// Formats an OSC 8 hyperlink, stripping control characters from `url`.
+pub fn format_osc8(url: &str, text: &str) -> String {
+    let clean: String = url.chars().filter(|c| !c.is_control()).collect();
+    format!("\x1b]8;;{clean}\x1b\\{text}\x1b]8;;\x1b\\")
+}
 
 /// Below this width the projects list hides behind `tab`.
 pub const SIDEBAR_FROM: u16 = 80;
 const SIDEBAR: u16 = 28;
 
 pub fn draw(app: &App, frame: &mut Frame) {
+    let _ = draw_with_links(app, frame);
+}
+
+pub fn draw_with_links(app: &App, frame: &mut Frame) -> Vec<Hyperlink> {
+    let mut links = Vec::new();
     let area = frame.area();
     let pal = &app.palette;
     frame.render_widget(Block::new().style(pal.page()), area);
     if area.height < 3 || area.width < 20 {
-        return;
+        return links;
     }
+    let has_overlay = app.active_permission().is_some()
+        || app.dialog.is_some()
+        || app.keys_open
+        || app.line.as_ref().is_some_and(|line| line.kind == LineKind::Command);
     top_bar(app, frame, Rect { height: 1, ..area });
     if let Some(view) = &app.open {
-        thread_view(app, view, frame);
+        thread_view(app, view, frame, (!has_overlay).then_some(&mut links));
     } else {
         let body = Rect { y: area.y + 1, height: area.height - 2, ..area };
         let main = if area.width >= SIDEBAR_FROM {
@@ -52,9 +77,12 @@ pub fn draw(app: &App, frame: &mut Frame) {
         permission_dialog(app, frame, area, agent, ask);
     }
     if let Some(dialog) = &app.dialog {
+        let dialog_links =
+            (!app.keys_open && app.line.as_ref().is_none_or(|line| line.kind != LineKind::Command)).then_some(&mut links);
         match dialog {
             Dialog::NewThread(new) => new_thread_dialog(app, frame, area, new),
             Dialog::Fork(fork) => fork_dialog(app, frame, area, fork),
+            Dialog::Link(link) => link_dialog(app, frame, area, link, dialog_links),
         }
     }
     if app.keys_open {
@@ -63,6 +91,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
     if app.line.as_ref().is_some_and(|line| line.kind == LineKind::Command) {
         command_palette(app, frame, area);
     }
+    links
 }
 
 fn top_bar(app: &App, frame: &mut Frame, area: Rect) {
@@ -248,7 +277,7 @@ fn thread_row(app: &App, frame: &mut Frame, area: Rect, thread: &ThreadSummary, 
     right(frame, area.right(), area.y, &age, Style::new().fg(pal.fg3));
 }
 
-fn thread_view(app: &App, view: &ThreadView, frame: &mut Frame) {
+fn thread_view(app: &App, view: &ThreadView, frame: &mut Frame, mut links: Option<&mut Vec<Hyperlink>>) {
     let pal = &app.palette;
     let Some(layout) = app.thread_layout() else { return };
     let area = layout.transcript;
@@ -256,21 +285,102 @@ fn thread_view(app: &App, view: &ThreadView, frame: &mut Frame) {
         Load::Loading => say(frame, area, "Loading the thread…", Style::new().fg(pal.fg3)),
         Load::Failed(error) => say(frame, area, &format!("Couldn't load the thread: {error}"), Style::new().fg(pal.danger)),
         Load::Ready(_) => {
-            let transcript =
-                app.transcript().unwrap_or_else(|| crate::transcript::Transcript { lines: Vec::new(), turns: Vec::new() });
+            let transcript = app.transcript().unwrap_or_else(|| crate::transcript::Transcript {
+                lines: Vec::new(),
+                turns: Vec::new(),
+                artifacts: Vec::new(),
+            });
             let top = app.transcript_top(transcript.lines.len());
-            let chosen =
-                view.turn.filter(|_| !view.composing).and_then(|key| transcript.turns.iter().find(|turn| turn.key == key));
+            let chosen = view
+                .turn
+                .filter(|_| !view.composing && !view.artifacts_open)
+                .and_then(|key| transcript.turns.iter().find(|turn| turn.key == key));
             for (at, y) in (top..transcript.lines.len()).zip(area.y..area.bottom()) {
                 frame.render_widget(&transcript.lines[at], Rect { y, height: 1, ..area });
                 if chosen.is_some_and(|turn| (turn.first..=turn.last).contains(&at)) {
                     put(frame, area.x.saturating_sub(1), y, "▌", Style::new().fg(pal.accent));
                 }
             }
+            if let (Some(base), Some(out)) = (app.web_base.as_deref(), links.as_deref_mut()) {
+                let bottom = top + usize::from(area.height);
+                for item in &transcript.artifacts {
+                    if item.line < top || item.line >= bottom {
+                        continue;
+                    }
+                    let y = area.y + u16::try_from(item.line - top).unwrap_or(0);
+                    let x = area.x + u16::try_from(item.title_col).unwrap_or(0);
+                    let room = usize::from(area.right().saturating_sub(x));
+                    if room == 0 {
+                        continue;
+                    }
+                    let text = trunc(&item.title_text, room);
+                    let url = web_url(base, &artifact_path(&view.id, &item.id, item.version));
+                    out.push(Hyperlink {
+                        x,
+                        y,
+                        text,
+                        url,
+                        style: Style::new().fg(pal.accent_fg).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    });
+                }
+            }
         }
+    }
+    if let Some(panel) = layout.artifacts {
+        artifacts_panel(app, view, frame, panel, links);
     }
     composer(app, view, frame, &layout);
     meta(app, view, frame, layout.meta);
+}
+
+fn artifacts_panel(app: &App, view: &ThreadView, frame: &mut Frame, area: Rect, mut links: Option<&mut Vec<Hyperlink>>) {
+    let pal = &app.palette;
+    let sep_x = area.x.saturating_sub(1);
+    let sep_color = if view.artifacts_open { pal.accent } else { pal.fg3 };
+    for y in area.y..area.bottom() {
+        put(frame, sep_x, y, "│", Style::new().fg(sep_color));
+    }
+    let artifacts = view.artifacts();
+    let x = area.x + 1;
+    let inner_w = usize::from(area.width.saturating_sub(2));
+    if inner_w < 4 || area.height < 2 {
+        return;
+    }
+    let header_style = Style::new().fg(if view.artifacts_open { pal.accent_fg } else { pal.fg3 }).add_modifier(Modifier::BOLD);
+    put(frame, x, area.y, "ARTIFACTS", header_style);
+    right(frame, area.right().saturating_sub(1), area.y, &artifacts.len().to_string(), Style::new().fg(pal.fg3));
+
+    let mut y = area.y + 2;
+    let list_h = usize::from(area.bottom().saturating_sub(y));
+    let visible = (list_h / 2).max(1);
+    let cursor = view.artifact_cursor.min(artifacts.len().saturating_sub(1));
+    let start = list_offset(cursor, visible, artifacts.len());
+    for (idx, item) in artifacts.iter().enumerate().skip(start).take(visible) {
+        if y >= area.bottom() {
+            break;
+        }
+        let chosen = view.artifacts_open && idx == cursor;
+        let row_rect = Rect { x: area.x, y, width: area.width, height: 1 };
+        if chosen {
+            frame.buffer_mut().set_style(row_rect, pal.selected());
+            put(frame, area.x, y, "▌", Style::new().fg(pal.accent));
+        }
+        let label = trunc(&item.title, inner_w);
+        let mut title_style = Style::new().fg(pal.accent_fg).add_modifier(Modifier::UNDERLINED);
+        if chosen {
+            title_style = title_style.bg(pal.selected().bg.unwrap_or_default()).add_modifier(Modifier::BOLD);
+        }
+        put(frame, x, y, &label, title_style);
+        if let (Some(base), Some(out)) = (app.web_base.as_deref(), links.as_deref_mut()) {
+            let url = web_url(base, &artifact_path(&view.id, &item.id, item.version));
+            out.push(Hyperlink { x, y, text: label, url, style: title_style });
+        }
+        if y + 1 < area.bottom() {
+            let detail = if item.version > 0 { format!("{} · v{}", item.kind, item.version) } else { item.kind.clone() };
+            put(frame, x, y + 1, &trunc(&detail, inner_w), Style::new().fg(pal.fg3));
+        }
+        y += 2;
+    }
 }
 
 fn composer(app: &App, view: &ThreadView, frame: &mut Frame, layout: &thread::ThreadLayout) {
@@ -420,6 +530,7 @@ fn hint_items(app: &App) -> Vec<(String, String)> {
                 ("⏎".to_owned(), "fork".to_owned()),
                 ("esc".to_owned(), "cancel".to_owned()),
             ],
+            Dialog::Link(_) => vec![("esc".to_owned(), "close".to_owned())],
         };
     }
     if let Some((_, ask)) = app.active_permission() {
@@ -440,6 +551,19 @@ fn hint_items(app: &App) -> Vec<(String, String)> {
     let mode = app.mode();
     let mut items = Vec::new();
     if let Some(view) = &app.open {
+        if view.artifacts_open {
+            let one = |action| keymap.hint_in(mode, action);
+            let pair = |a, b| Some(format!("{}/{}", one(a)?, one(b)?));
+            let candidates = [
+                (pair(Action::Down, Action::Up), "choose"),
+                (one(Action::Open).or_else(|| one(Action::OpenArtifact)), "open in browser"),
+                (one(Action::Focus), "conversation"),
+                (one(Action::Back), "back"),
+                (one(Action::Keys), "keys"),
+            ];
+            return candidates.into_iter().filter_map(|(key, label)| Some((key?, label.to_owned()))).collect();
+        }
+        let has_artifacts = !view.artifacts().is_empty();
         let working = matches!(view.state(), Some(AgentState::Working | AgentState::AwaitingPermission | AgentState::Starting));
         let one = |action| keymap.hint_in(mode, action);
         let pair = |a, b| Some(format!("{}/{}", one(a)?, one(b)?));
@@ -455,6 +579,8 @@ fn hint_items(app: &App) -> Vec<(String, String)> {
             ((!insert).then(|| pair(Action::Down, Action::Up)).flatten(), "scroll"),
             ((!insert).then(|| pair(Action::NextTurn, Action::PreviousTurn)).flatten(), "turns"),
             ((!insert).then(|| one(Action::Fold)).flatten(), "fold"),
+            (has_artifacts.then(|| one(Action::OpenArtifact)).flatten(), "open artifact"),
+            ((!insert && has_artifacts).then(|| one(Action::Focus)).flatten(), "artifacts"),
             ((!insert).then(|| one(Action::Fork)).flatten(), "fork"),
             (working.then(|| one(Action::Stop)).flatten(), "stop"),
             (back, if insert && keymap.preset.modal() { "done" } else { "back" }),
@@ -798,6 +924,91 @@ fn fork_dialog(app: &App, frame: &mut Frame, area: Rect, dialog: &ForkDialog) {
     }
 }
 
+/// Shows a web UI link over SSH (with port-forwarding hint) or when launching the browser fails.
+fn link_dialog(app: &App, frame: &mut Frame, area: Rect, dialog: &LinkDialog, mut links: Option<&mut Vec<Hyperlink>>) {
+    let pal = &app.palette;
+    let width = area.width.saturating_sub(4).min(76);
+    let inner_w = usize::from(width.saturating_sub(6)).max(12);
+    let url_lines = wrap_chars(&dialog.url, inner_w);
+    let forward = dialog.ssh.then(|| match dialog.port {
+        Some(port) => format!("ssh -L {port}:127.0.0.1:{port} <host>"),
+        None => "ssh -L <port>:127.0.0.1:<port> <host>".to_owned(),
+    });
+    let lead = if dialog.ssh {
+        "Running over SSH. Forward the daemon's port, then open this link locally:"
+    } else {
+        "Couldn't launch a local browser. Open this link in your browser:"
+    };
+    let lead_lines = wrap_text(lead, inner_w);
+    let want_h = lead_lines.len() + 1 + url_lines.len() + if forward.is_some() { 3 } else { 0 } + 3;
+    let height = u16::try_from(want_h + 2).unwrap_or(u16::MAX).min(area.height.saturating_sub(2));
+    let popup = centered(area, width, height);
+    frame.render_widget(Clear, popup);
+    let heading = format!(" {} ", trunc(&dialog.title, inner_w.saturating_sub(2)));
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(pal.accent))
+        .title(Span::styled(heading, Style::new().fg(pal.fg1).add_modifier(Modifier::BOLD)))
+        .style(pal.panel());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let x = inner.x + 2;
+    let mut y = inner.y + 1;
+    let footer_y = inner.bottom().saturating_sub(1);
+    for line in &lead_lines {
+        if y >= footer_y {
+            break;
+        }
+        put(frame, x, y, line, pal.panel().fg(pal.fg2));
+        y += 1;
+    }
+    y += 1;
+    let link_style = pal.panel().fg(pal.accent_fg).add_modifier(Modifier::UNDERLINED);
+    for line in &url_lines {
+        if y >= footer_y {
+            break;
+        }
+        put(frame, x, y, line, link_style);
+        if let Some(out) = links.as_deref_mut() {
+            out.push(Hyperlink { x, y, text: line.clone(), url: dialog.url.clone(), style: link_style });
+        }
+        y += 1;
+    }
+    if let Some(cmd) = forward {
+        y += 1;
+        if y < footer_y {
+            put(frame, x, y, "PORT FORWARD", pal.panel().fg(pal.fg3).add_modifier(Modifier::BOLD));
+            y += 1;
+        }
+        if y < footer_y {
+            put(frame, x, y, &trunc(&cmd, inner_w), pal.panel().fg(pal.fg1).add_modifier(Modifier::BOLD));
+        }
+    }
+    put(frame, x, footer_y, "esc close", pal.panel().fg(pal.fg3));
+}
+
+fn wrap_chars(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw > width && !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        line.push(c);
+        used += cw;
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -1070,7 +1281,7 @@ mod tests {
 
     #[test]
     fn keys_lists_every_action_and_marks_those_changed() {
-        let mut app = app(Preset::Vim, 100, 30);
+        let mut app = app(Preset::Vim, 100, 34);
         app.keymap.bind(crate::keymap::Mode::Normal, "ctrl+j".parse().unwrap(), crate::keymap::Action::Down);
         app.keymap.unbind(crate::keymap::Mode::Normal, "q".parse().unwrap());
         press(&mut app, "?");
@@ -1078,6 +1289,7 @@ mod tests {
         assert!(screen.contains("│ •                     app.quit               Quit"), "{screen}");
         assert!(screen.contains("│ • ctrl+j  j  down     list.down              Move or scroll down"), "{screen}");
         assert!(screen.contains("│   gg  home            list.top               Go to the top"), "{screen}");
+        assert!(screen.contains("│   o                   artifact.open          Open the artifact in the browser"), "{screen}");
         assert!(screen.contains("│   ⏎                   prompt.send            Send the prompt"), "{screen}");
     }
 

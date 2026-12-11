@@ -16,6 +16,17 @@ use crate::thread::edit_draft;
 pub enum Dialog {
     NewThread(NewThread),
     Fork(ForkDialog),
+    Link(LinkDialog),
+}
+
+/// A web UI link shown when over SSH or when the local browser failed to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkDialog {
+    pub title: String,
+    pub url: String,
+    pub port: Option<u16>,
+    /// True when over SSH; false when a local browser launch failed.
+    pub ssh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,6 +418,11 @@ impl App {
                         self.out.push(Effect::Ask(Ask::Fork { thread: fork.thread.clone(), cwd: cwd.clone(), turn }));
                     }
                     _ => {}
+                }
+            }
+            Dialog::Link(_) => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) && key.modifiers.is_empty() {
+                    self.dialog = None;
                 }
             }
         }

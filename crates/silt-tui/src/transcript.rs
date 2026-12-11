@@ -50,6 +50,20 @@ pub struct Transcript {
     pub lines: Vec<Line<'static>>,
     /// Each turn: its first entry's index, and its first and last lines.
     pub turns: Vec<TurnLines>,
+    /// Each artifact line in the transcript, for `o` and OSC 8 hyperlinks.
+    pub artifacts: Vec<ArtifactLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactLine {
+    pub line: usize,
+    pub title_col: usize,
+    pub title_text: String,
+    pub turn: usize,
+    pub id: String,
+    pub version: u32,
+    pub title: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +75,7 @@ pub struct TurnLines {
 
 /// The lines for `shown`, its turns in order.
 pub fn lay_out(shown: &Shown) -> Transcript {
-    let mut out = Out { lines: Vec::new(), width: shown.width.clamp(20, MOST), pal: shown.palette };
+    let mut out = Out { lines: Vec::new(), artifacts: Vec::new(), width: shown.width.clamp(20, MOST), pal: shown.palette };
     let entries: Vec<&HistoryEntry> = shown.entries.iter().filter(|entry| entry.side.is_none()).collect();
     let mut starts: Vec<usize> =
         entries.iter().enumerate().filter(|(at, entry)| *at == 0 || opens_turn(&entry.kind)).map(|(at, _)| at).collect();
@@ -90,11 +104,12 @@ pub fn lay_out(shown: &Shown) -> Transcript {
     while out.lines.last().is_some_and(|line| line.width() == 0) {
         out.lines.pop();
     }
-    Transcript { lines: out.lines, turns }
+    Transcript { lines: out.lines, turns, artifacts: out.artifacts }
 }
 
 struct Out<'a> {
     lines: Vec<Line<'static>>,
+    artifacts: Vec<ArtifactLine>,
     width: usize,
     pal: &'a Palette,
 }
@@ -174,12 +189,29 @@ fn turn(out: &mut Out, shown: &Shown, entries: &[&HistoryEntry], key: usize, run
             }
             Item::Artifact(entry) => {
                 if let Some(artifact) = &entry.artifact {
+                    let meta = format!(" · {} · v{}", artifact.kind, artifact.version);
+                    let room = out.width.saturating_sub(INDENT + 2 + meta.width());
+                    let title_text = crate::view::trunc(&artifact.title, room.max(8));
+                    let line = out.lines.len();
                     out.push(Line::from(vec![
                         Span::raw(pad(INDENT)),
                         Span::styled("◆ ", Style::new().fg(pal.accent)),
-                        Span::styled(artifact.title.clone(), Style::new().fg(pal.fg1).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!(" · {} · v{}", artifact.kind, artifact.version), Style::new().fg(pal.fg3)),
+                        Span::styled(
+                            title_text.clone(),
+                            Style::new().fg(pal.accent_fg).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                        ),
+                        Span::styled(meta, Style::new().fg(pal.fg3)),
                     ]));
+                    out.artifacts.push(ArtifactLine {
+                        line,
+                        title_col: INDENT + 2,
+                        title_text,
+                        turn: key,
+                        id: artifact.id.clone(),
+                        version: artifact.version,
+                        title: artifact.title.clone(),
+                        kind: artifact.kind.clone(),
+                    });
                     out.blank();
                 }
             }

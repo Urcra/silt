@@ -65,6 +65,14 @@ pub enum Ask {
         cwd: PathBuf,
         turn: Option<usize>,
     },
+    /// Asks for the daemon's web UI address for OSC 8 artifact hyperlinks.
+    WebBase,
+    /// Asks for a web UI address to open `path` in the browser (or show over SSH).
+    OpenWeb {
+        title: String,
+        path: String,
+        once: bool,
+    },
     Cancel(String),
 }
 
@@ -107,6 +115,8 @@ impl Ask {
             Self::Fork { thread, cwd, turn } => {
                 Request::Fork { thread: thread.clone(), cwd: cwd.clone(), here: false, agent: None, private: false, turn: *turn }
             }
+            Self::WebBase => Request::OpenWeb { cwd: None, once: false },
+            Self::OpenWeb { once, .. } => Request::OpenWeb { cwd: None, once: *once },
             Self::Cancel(thread) => Request::AcpCancel { thread: thread.clone() },
         }
     }
@@ -125,6 +135,7 @@ impl Ask {
             Self::CloneOf(_) => Reply::Clone(serde_json::from_value(data)?),
             Self::Turns(_) => Reply::Turns(serde_json::from_value(data)?),
             Self::Fork { .. } => Reply::Forked(Box::new(serde_json::from_value(data)?)),
+            Self::WebBase | Self::OpenWeb { .. } => Reply::WebUrl(serde_json::from_value(data)?),
             Self::Answer { .. } | Self::Cancel(_) => Reply::Done,
         })
     }
@@ -145,7 +156,9 @@ impl Ask {
             | Self::NewThread { .. }
             | Self::CloneOf(_)
             | Self::Turns(_)
-            | Self::Fork { .. } => None,
+            | Self::Fork { .. }
+            | Self::WebBase
+            | Self::OpenWeb { .. } => None,
         }
     }
 }
@@ -165,6 +178,8 @@ pub enum Reply {
     Clone(PathBuf),
     Turns(Vec<TurnInfo>),
     Forked(Box<Resumed>),
+    /// The daemon's web UI address (`http://127.0.0.1:<port>/#...`).
+    WebUrl(String),
     Done,
 }
 
@@ -185,6 +200,11 @@ pub enum Msg {
     Paste(String),
     /// What the person wrote in `$EDITOR`.
     Edited(Result<String, String>),
+    /// The local browser opener failed; fall back to showing the URL.
+    BrowserFailed {
+        title: String,
+        url: String,
+    },
 }
 
 /// What [`App::update`] asks the shell to do.
@@ -194,6 +214,11 @@ pub enum Effect {
     Listen(BusSubscription),
     /// Edits the text in `$EDITOR`, answering with [`Msg::Edited`].
     Edit(String),
+    /// Opens `url` in the local browser; on failure answers with [`Msg::BrowserFailed`].
+    OpenBrowser {
+        title: String,
+        url: String,
+    },
     Quit,
 }
 
@@ -225,6 +250,8 @@ pub struct Options {
     pub height: u16,
     /// Mistakes in `tui.toml`, for the banner.
     pub problems: Vec<String>,
+    /// Whether the TUI runs over SSH (`SSH_CONNECTION` is set).
+    pub ssh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,6 +353,11 @@ pub struct App {
     pub(crate) drafts: HashMap<String, Draft>,
     /// The agents and clones this machine can start, once asked.
     pub(crate) choices: Option<AgentChoices>,
+    /// Whether the TUI runs over SSH (`SSH_CONNECTION` is set).
+    pub ssh: bool,
+    /// The daemon's web UI address (`http://127.0.0.1:<port>/#token=...`), for OSC 8 links.
+    pub web_base: Option<String>,
+    pub(crate) asking_web: bool,
     /// What the update asks the shell to do.
     pub(crate) out: Vec<Effect>,
     pending: Vec<Key>,
@@ -359,6 +391,9 @@ impl App {
             dialog: None,
             drafts: HashMap::new(),
             choices: None,
+            ssh: options.ssh,
+            web_base: None,
+            asking_web: false,
             out: Vec::new(),
             pending: Vec::new(),
             asking_threads: true,
@@ -397,6 +432,9 @@ impl App {
             }
             Msg::Paste(text) => self.paste(&text),
             Msg::Edited(edited) => self.edited(edited),
+            Msg::BrowserFailed { title, url } => {
+                self.dialog = Some(Dialog::Link(crate::dialog::LinkDialog { title, port: web_port(&url), url, ssh: false }));
+            }
         }
         if self.quit {
             self.out.push(Effect::Quit);
@@ -457,6 +495,22 @@ impl App {
                 self.out.push(Effect::Ask(Ask::Theme(id.clone())));
             }
             Ok(Reply::Theme(detail)) => self.palette = Palette::theme(&detail.colors),
+            Ok(Reply::WebUrl(url)) if ask == Ask::WebBase => {
+                self.asking_web = false;
+                self.web_base = Some(url);
+            }
+            Ok(Reply::WebUrl(base)) => {
+                if let Ask::OpenWeb { title, path, .. } = ask {
+                    let url = web_url(&base, &path);
+                    if self.ssh {
+                        self.dialog =
+                            Some(Dialog::Link(crate::dialog::LinkDialog { title, port: web_port(&url), url, ssh: true }));
+                    } else {
+                        self.notice = Some(Notice { text: format!("Opening {title} in the browser…"), error: false });
+                        self.out.push(Effect::OpenBrowser { title, url });
+                    }
+                }
+            }
             Ok(_) => {}
             Err(error) if ask == Ask::Threads => {
                 self.asking_threads = false;
@@ -464,8 +518,14 @@ impl App {
                     self.threads = Load::Failed(error);
                 }
             }
-            // A theme that fails leaves the terminal's colours.
-            Err(_) => {}
+            Err(_) if ask == Ask::WebBase => {
+                self.asking_web = false;
+            }
+            Err(error) => {
+                if let Ask::OpenWeb { title, .. } = ask {
+                    self.notice = Some(Notice { text: format!("Couldn't open {title}: {error}"), error: true });
+                }
+            }
         }
     }
 
@@ -544,6 +604,18 @@ impl App {
         }
     }
 
+    pub(crate) fn open_web(&mut self, title: String, path: String) {
+        self.out.push(Effect::Ask(Ask::OpenWeb { title, path, once: !self.ssh }));
+    }
+
+    /// Asks for the daemon's web address once so artifact titles can be OSC 8 links.
+    pub(crate) fn ensure_web_base(&mut self) {
+        if self.web_base.is_none() && !self.asking_web {
+            self.asking_web = true;
+            self.out.push(Effect::Ask(Ask::WebBase));
+        }
+    }
+
     /// Runs `action`, as a key or `:` asked.
     pub fn act(&mut self, action: Action) {
         if self.keys_open {
@@ -563,6 +635,7 @@ impl App {
         match action {
             Action::Quit => self.quit = true,
             Action::Command => self.line = Some(Line::new(LineKind::Command, String::new())),
+            Action::Settings => self.open_web("Settings".to_owned(), "/settings".to_owned()),
             Action::Keys => {
                 self.keys_open = true;
                 self.keys_top = 0;
@@ -911,8 +984,37 @@ fn command_alias(command: &str) -> Option<Action> {
     match command {
         "q" | "q!" | "qa" | "quit" => Some(Action::Quit),
         "keys" | "help" | "h" => Some(Action::Keys),
+        "settings" => Some(Action::Settings),
         _ => None,
     }
+}
+
+/// Joins the daemon's web UI address (`http://127.0.0.1:<port>/#...`) with
+/// a route `path` such as `/settings` or `/t/<id>/artifacts/<artifact>/v/1`.
+pub fn web_url(base: &str, path: &str) -> String {
+    let (prefix, fragment) = match base.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (base, None),
+    };
+    let origin = prefix.trim_end_matches('/');
+    let route = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
+    match fragment {
+        Some(frag) => format!("{origin}{route}#{frag}"),
+        None => format!("{origin}{route}"),
+    }
+}
+
+/// The port of a local daemon URL (`http://127.0.0.1:<port>/...`), if present.
+pub fn web_port(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
+    let host_port = rest.split(['/', '#', '?']).next()?;
+    let (_, port) = host_port.rsplit_once(':')?;
+    port.parse().ok()
+}
+
+/// The web UI route for an artifact on `thread`.
+pub fn artifact_path(thread: &str, id: &str, version: u32) -> String {
+    if version > 0 { format!("/t/{thread}/artifacts/{id}/v/{version}") } else { format!("/t/{thread}/artifacts/{id}") }
 }
 
 /// Actions matching `query`, ranked from exact/prefix down to description.
@@ -1066,6 +1168,7 @@ mod tests {
             width: 80,
             height: 24,
             problems: Vec::new(),
+            ssh: false,
         });
         assert!(effects.contains(&Effect::Ask(Ask::Themes)));
         let mut catalog: ThemeCatalog =
@@ -1129,5 +1232,51 @@ mod tests {
         // An unknown command still reports an error notice.
         press(&mut app, ":nonexistent<enter>");
         assert!(app.notice.as_ref().is_some_and(|n| n.error && n.text == "no action nonexistent"));
+    }
+
+    #[test]
+    fn settings_opens_in_browser_locally_and_shows_port_forward_over_ssh() {
+        let mut app = app(Preset::Vim, 100, 24);
+        let effects = press(&mut app, ":settings<enter>");
+        let ask = Ask::OpenWeb { title: "Settings".to_owned(), path: "/settings".to_owned(), once: true };
+        assert_eq!(effects, vec![Effect::Ask(ask.clone())]);
+        let effects = app.update(Msg::Answer(ask, Ok(Reply::WebUrl("http://127.0.0.1:41234/#code=abc".to_owned()))));
+        assert_eq!(
+            effects,
+            vec![Effect::OpenBrowser {
+                title: "Settings".to_owned(),
+                url: "http://127.0.0.1:41234/settings#code=abc".to_owned(),
+            }]
+        );
+
+        // Browser failure falls back to showing the link dialog.
+        app.update(Msg::BrowserFailed {
+            title: "Settings".to_owned(),
+            url: "http://127.0.0.1:41234/settings#code=abc".to_owned(),
+        });
+        assert!(matches!(app.dialog, Some(Dialog::Link(ref link)) if !link.ssh));
+        press(&mut app, "<esc>");
+        assert!(app.dialog.is_none());
+
+        // Over SSH: requests reusable token, never launches a browser, shows port-forward command.
+        app.ssh = true;
+        let effects = press(&mut app, ":settings<enter>");
+        let ask = Ask::OpenWeb { title: "Settings".to_owned(), path: "/settings".to_owned(), once: false };
+        assert_eq!(effects, vec![Effect::Ask(ask.clone())]);
+        let effects = app.update(Msg::Answer(ask, Ok(Reply::WebUrl("http://127.0.0.1:41234/#token=xyz".to_owned()))));
+        assert!(effects.is_empty());
+        let shown = testing::screen(&app);
+        assert!(shown.contains("ssh -L 41234:127.0.0.1:41234 <host>"), "{shown}");
+        assert!(shown.contains("http://127.0.0.1:41234/settings#token=xyz"), "{shown}");
+        press(&mut app, "<esc>");
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn osc8_format_strips_control_characters() {
+        assert_eq!(
+            crate::view::format_osc8("http://127.0.0.1:41234/a\x1b]0;bad\x07", "Report"),
+            "\x1b]8;;http://127.0.0.1:41234/a]0;bad\x1b\\Report\x1b]8;;\x1b\\"
+        );
     }
 }

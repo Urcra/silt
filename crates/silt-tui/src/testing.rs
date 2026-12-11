@@ -91,6 +91,7 @@ pub fn app(preset: Preset, width: u16, height: u16) -> App {
         width,
         height,
         problems: Vec::new(),
+        ssh: false,
     });
     app.update(Msg::Answer(Ask::Threads, Ok(Reply::Threads(threads()))));
     app
