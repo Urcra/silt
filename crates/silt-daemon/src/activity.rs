@@ -190,6 +190,7 @@ impl Core {
         for (checkout, files) in self.large_changes_left() {
             left.entry(checkout).or_default().files += files;
         }
+        self.pulse.gauge("files_behind", left.values().map(|left| left.files as u64).sum());
         for checkout in self.behind.say(left) {
             if let Some(held) = self.checkouts.get(&checkout) {
                 self.announce(crate::protocol::BusEvent::Files { thread: held.record.thread.to_string() });
@@ -214,7 +215,15 @@ impl Core {
                 capture: session.agent.capture(),
                 live: session.live,
                 in_turn: session.in_turn,
-                open_tool: self.open_tool(&session.record.session_id).map(str::to_owned),
+                // Only from a family held here: this runs after every turn,
+                // and loading each session's family for it would load and
+                // let go of them all again and again. The files' side reads
+                // the open tool from its own copy as it credits an edit.
+                open_tool: self
+                    .families
+                    .loaded(&session.family)
+                    .and_then(|family| family.open_tool(&session.reference()))
+                    .map(str::to_owned),
                 closed_tool: session.closed_tool.clone(),
                 turn_closed: session.turn_closed,
             })

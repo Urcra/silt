@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request as HttpRequest, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request as HttpRequest, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
@@ -131,7 +131,8 @@ pub(crate) async fn start(
         room_peers: Arc::default(),
         room_mux: Arc::default(),
     };
-    let api = api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate));
+    let api =
+        api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate)).layer(middleware::from_fn(time_request));
     let app = api
         .route("/api/exchange", post(exchange))
         // An artifact's frame has an opaque origin and no token; this serves
@@ -303,6 +304,9 @@ fn api_routes() -> Router<Web> {
         .route("/api/network-settings", get(network_settings).put(set_network_settings))
         .route("/api/storage", get(storage).put(set_storage))
         .route("/api/storage/kept", get(storage_kept))
+        .route("/api/logs", get(logs_view))
+        .route("/api/logs/report", get(logs_report))
+        .route("/api/client-log", post(client_log))
         .route("/api/storage/evict", post(evict))
         .route("/api/memory", get(memory_overview))
         .route("/api/memory/store", get(memory_of).put(set_memory).delete(forget_memory))
@@ -403,6 +407,144 @@ fn api_routes() -> Router<Web> {
 #[derive(Deserialize)]
 struct Exchange {
     code: String,
+}
+
+/// Settings › Logs (ADR 0173), read from the log's files rather than asked
+/// of the daemon's sides: it answers while they're stuck.
+async fn logs_view() -> HttpResponse {
+    let logs = crate::paths::logs_dir();
+    match tokio::task::spawn_blocking(move || crate::log_files::summary(&logs)).await {
+        Ok(Ok(view)) => Json(view).into_response(),
+        Ok(Err(error)) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: unreadable_log(&error) }.into_response(),
+        Err(error) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response(),
+    }
+}
+
+/// Why the log couldn't be read, saying so when another program holds it
+/// open, which only Windows refuses a read for: the page then says to close
+/// it.
+fn unreadable_log(error: &std::io::Error) -> String {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let held_open = cfg!(windows) && matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION));
+    if held_open {
+        format!("couldn't read the daemon's log: another program holds it open ({error})")
+    } else {
+        format!("couldn't read the daemon's log: {error}")
+    }
+}
+
+/// The report `silt daemon logs --report` writes, as a download.
+async fn logs_report() -> HttpResponse {
+    let data = crate::paths::data_dir();
+    let made = tokio::task::spawn_blocking(move || -> std::io::Result<(String, Vec<u8>)> {
+        let into = tempfile::tempdir()?;
+        let redaction = crate::log_files::Redaction::here(&data);
+        let report = crate::log_files::write_report(&data, into.path(), crate::log_files::REPORT_RUNS, &redaction)?;
+        let name = report.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok((name, std::fs::read(&report.path)?))
+    })
+    .await;
+    match made {
+        Ok(Ok((name, bytes))) => (
+            [
+                (header::CONTENT_TYPE, "application/zip".to_owned()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(error)) => {
+            Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("couldn't write the report: {error}") }
+                .into_response()
+        }
+        Err(error) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response(),
+    }
+}
+
+/// What pages may tell the log in a minute, so a page in a loop can't fill it.
+const CLIENT_EVENTS_A_MINUTE: u32 = 120;
+
+/// How much of a page's error message and stack the log keeps.
+const CLIENT_MESSAGE_KEPT: usize = 500;
+const CLIENT_STACK_KEPT: usize = 4000;
+
+/// What a page tells of itself (ADR 0173), logged as `silt_web::page`.
+async fn client_log(Json(log): Json<crate::protocol::ClientLog>) -> HttpResponse {
+    static TOLD: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    for event in log.events {
+        {
+            let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (since, count) = told.get_or_insert((Instant::now(), 0));
+            if since.elapsed() >= Duration::from_secs(60) {
+                (*since, *count) = (Instant::now(), 0);
+            }
+            if *count >= CLIENT_EVENTS_A_MINUTE {
+                break;
+            }
+            *count += 1;
+        }
+        tell_of_page(event);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn tell_of_page(event: crate::protocol::ClientEvent) {
+    use crate::protocol::ClientEvent;
+    let cut = |text: String, kept: usize| match text.char_indices().nth(kept) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    };
+    match event {
+        ClientEvent::Shown { view, ms, thread } => {
+            crate::pulse::requests().took(&format!("view {view}"), Duration::from_millis(ms));
+            if ms >= SLOW_REQUEST.as_millis() as u64 {
+                tracing::warn!(target: "silt_web::page", view, ms, thread, "a view was slow to show");
+            } else if ms >= SLOW_VIEW.as_millis() as u64 {
+                tracing::info!(target: "silt_web::page", view, ms, thread, "a view took a while to show");
+            } else {
+                tracing::debug!(target: "silt_web::page", view, ms, thread, "a view showed");
+            }
+        }
+        ClientEvent::Error { message, source, stack } => {
+            let (message, stack) = (cut(message, CLIENT_MESSAGE_KEPT), stack.map(|stack| cut(stack, CLIENT_STACK_KEPT)));
+            tracing::warn!(target: "silt_web::page", message, source, stack, "the page met an error it didn't catch");
+        }
+        ClientEvent::Reconnected { ms } if ms >= SLOW_REQUEST.as_millis() as u64 => {
+            tracing::info!(target: "silt_web::page", ms, "the page's event socket connected again");
+        }
+        ClientEvent::Reconnected { ms } => {
+            tracing::debug!(target: "silt_web::page", ms, "the page's event socket connected again")
+        }
+    }
+}
+
+/// A page's view this slow to show is logged, and its request likewise.
+const SLOW_VIEW: Duration = Duration::from_millis(500);
+
+/// A page's request this slow is logged: someone waited for it.
+const SLOW_REQUEST: Duration = Duration::from_secs(2);
+
+/// Logs a request by its route, never its path or query: those carry ids
+/// and, for the event bus, the token.
+async fn time_request(request: HttpRequest, next: Next) -> HttpResponse {
+    let began = Instant::now();
+    let method = request.method().clone();
+    let route =
+        request.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |route| route.as_str().to_owned());
+    let answering = crate::pulse::requests().open(format!("{method} {route}"));
+    let response = next.run(request).await;
+    drop(answering);
+    let took = began.elapsed();
+    let status = response.status().as_u16();
+    if took >= SLOW_REQUEST {
+        tracing::warn!(%method, route, status, ms = took.as_millis(), "a page's request was slow to answer");
+    } else if took >= SLOW_VIEW {
+        tracing::info!(%method, route, status, ms = took.as_millis(), "a page's request took a while");
+    } else {
+        tracing::debug!(%method, route, status, ms = took.as_millis(), "answered a page's request");
+    }
+    response
 }
 
 /// Trades a one-time code from `silt open` for the token.

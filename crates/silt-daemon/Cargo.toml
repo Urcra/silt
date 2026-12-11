@@ -38,6 +38,7 @@ silt-git = { path = "../silt-git" }
 silt-llm = { path = "../silt-llm" }
 silt-local = { path = "../silt-local" }
 silt-log = { path = "../silt-log" }
+silt-logging = { path = "../silt-logging" }
 silt-media = { path = "../silt-media", features = ["serve"] }
 silt-mcp = { path = "../silt-mcp" }
 silt-os = { path = "../silt-os" }
@@ -55,6 +56,7 @@ rcgen = { version = "0.14.10", features = ["x509-parser"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 time = "0.3.55"
+zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 if-addrs = "0.15.0"
 mdns-sd = "0.22.0"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }

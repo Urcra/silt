@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const LOG: &str = "startup.log";
 
@@ -30,6 +30,10 @@ pub fn begin() {
     TIMELINE.get_or_init(|| Timeline { began: Instant::now(), written: Mutex::default() });
 }
 
+pub fn since_start() -> Duration {
+    TIMELINE.get().map_or(Duration::ZERO, |timeline| timeline.began.elapsed())
+}
+
 /// Writes the steps to `dir`'s log from now on, the ones before first,
 /// replacing the last launch's.
 pub fn write_to(dir: &Path) {
@@ -45,7 +49,7 @@ pub fn write_to(dir: &Path) {
             }
             written.file = Some(file);
         }
-        Err(error) => eprintln!("silt-desktop: could not write {LOG}: {error}"),
+        Err(error) => tracing::warn!(%error, "could not write startup.log"),
     }
 }
 

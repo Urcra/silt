@@ -20,8 +20,17 @@ async fn next(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
     }
 }
 
+/// The next event but the milestones the daemon logs.
 async fn next_of_all(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
-    tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("the agent answers").expect("events keep coming")
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("the agent answers")
+            .expect("events keep coming");
+        if !matches!(event, Event::Milestone(_)) {
+            return event;
+        }
+    }
 }
 
 /// Over v1 they come in an update once the session is open, as Copilot
@@ -219,7 +228,7 @@ async fn an_agent_stuck_starting_is_stopped_all_the_same() {
     let (sender, mut events) = mpsc::unbounded_channel();
     let agent = start(options(dir.path(), vec![("FAKE_ACP_HANG".into(), "1".into())]), sender);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(events.try_recv().is_err(), "it never answers");
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).all(|event| matches!(event, Event::Milestone(_))), "it never answers");
     agent.send(Command::Stop);
     while !matches!(next(&mut events).await, Event::Exited) {}
 }

@@ -16,6 +16,9 @@ use crate::homes::Home;
 use crate::remote::{Remote, RemoteError};
 
 const LISTING_INTERVAL: Duration = Duration::from_secs(3);
+/// How often the deltas not on a server yet are counted, for the health
+/// line: it looks at every family.
+const UNPUSHED_LOOKED_AT_EVERY: Duration = Duration::from_secs(30);
 const PULL_WAIT: Duration = Duration::from_secs(20);
 /// How long a family first waits before pulling a delta again that
 /// couldn't apply yet, or whose taking in failed: often a moment's trouble,
@@ -47,6 +50,22 @@ impl Core {
     }
 
     /// How long [`Self::local_log`] is, without reading what a snapshot covers.
+    /// The deltas recorded here that their servers don't have yet, of the
+    /// families held or digested: counting the rest would load them.
+    fn unpushed_deltas(&self) -> u64 {
+        self.syncs
+            .iter()
+            .filter(|(family, _)| self.remote_of(**family).is_some())
+            .filter_map(|(family, sync)| {
+                let len = match self.families.loaded(family) {
+                    Some(held) => held.log_len(),
+                    None => self.digested(*family)?.log_len,
+                };
+                Some((len as u64).saturating_sub(sync.pushed()))
+            })
+            .sum()
+    }
+
     pub(crate) fn local_log_len(&self, family: FamilyId) -> usize {
         if let Some(held) = self.families.loaded(&family) {
             return held.log_len();
@@ -104,6 +123,9 @@ impl Core {
         self.drive_leaves();
         if self.remotes.is_empty() {
             return;
+        }
+        if self.pulse.due("unpushed_deltas", UNPUSHED_LOOKED_AT_EVERY) {
+            self.pulse.gauge("unpushed_deltas", self.unpushed_deltas());
         }
         self.drive_thread_states();
         self.drive_deferred_uploads();
@@ -223,6 +245,7 @@ impl Core {
         if epoch != self.sync_epoch(family) {
             return;
         }
+        self.pulse.count(if error.is_some() { "push_failures" } else { "pushes" }, 1);
         self.note_family_error(family, error);
         let effects = self.syncs.entry(family).or_default().on_push(generation, outcome);
         self.handle_effects(family, effects).await;
@@ -241,6 +264,7 @@ impl Core {
         if epoch != self.sync_epoch(family) {
             return;
         }
+        self.pulse.count(if error.is_some() { "pull_failures" } else { "pulls" }, 1);
         self.note_family_error(family, error);
         let effects = self.syncs.entry(family).or_default().on_pull(generation, outcome);
         self.handle_effects(family, effects).await;

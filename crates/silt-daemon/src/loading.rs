@@ -179,6 +179,7 @@ impl Core {
 
     /// Lets the requests that waited for the stale digests go on.
     pub(crate) fn digests_taken(&mut self) {
+        tracing::info!(waited = self.waiting.1.len(), "stale digests taken; the requests that waited go on");
         for event in std::mem::take(&mut self.waiting.1) {
             self.send_on(event);
         }

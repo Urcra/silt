@@ -342,7 +342,7 @@ impl Core {
             Err(why) => {
                 let reason = format!("Auto couldn't check this: {why}. It's yours to answer.");
                 current.auto.unchecked.insert(permission, reason.clone());
-                current.asking.push(judging.permission);
+                current.ask_person(judging.permission);
                 ("unchecked", reason)
             }
         };

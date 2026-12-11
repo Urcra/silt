@@ -33,6 +33,7 @@ import { useTopic, useWarm } from '../bus'
 import { readWhole } from '../diffParse'
 import { useHideGit, useHideOthers, useShared } from '../hideGit'
 import { useHistory } from '../historyLoad'
+import { useShown } from '../pageLog'
 import { appHref, filePath } from '../permalink'
 import { keys, message } from '../query'
 import { ForkedNote, RevertedNote, UnrestorableNote } from './Unrestored'
@@ -2621,6 +2622,7 @@ export function ThreadView({ id }: { id: string }) {
   useTopic('threads')
   useWarm(history.data?.thread ?? null)
   useTopic(history.data ? `thread:${history.data.thread}` : null)
+  useShown('thread', history.data?.thread ?? null, history.data !== undefined, true)
   if (history.error) return <p className="p-6 text-danger">{message(history.error)}</p>
   if (!history.data)
     return (

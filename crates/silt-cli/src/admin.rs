@@ -164,10 +164,7 @@ fn hand_over(data: &Path, user: &str) {
 }
 
 pub fn server_run(listen: Option<String>, data: Option<PathBuf>) -> Result<(), Exn<CliError>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("SILT_LOG").unwrap_or_else(|_| "info".into()))
-        .with_writer(io::stderr)
-        .init();
+    crate::logs::init_server();
     let data = server_data(data);
     let mut config = Config::load(&data).or_raise(|| CliError("cannot read the server's config".into()))?;
     if let Some(listen) = listen {
