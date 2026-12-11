@@ -2,21 +2,21 @@
 //! with keys and answers and read what it asks for (ADR 0171).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use silt_daemon::protocol::{
-    AgentChoice, AgentChoices, BusEvent, BusSubscription, HistoryPage, LiveState, Request, StartOptions,
-};
+use silt_daemon::protocol::{AgentChoices, BusEvent, BusSubscription, HistoryPage, LiveState, Request, Resumed, StartOptions};
 use silt_proto::AgentState;
-use silt_proto::view::{AppearanceMode, ThemeCatalog, ThemeDetail, ThreadSummary};
+use silt_proto::view::{AppearanceMode, ThemeCatalog, ThemeDetail, ThreadSummary, TurnInfo};
 
+use crate::dialog::Dialog;
 use crate::draft::Draft;
 use crate::keymap::{Action, Key, Keymap, Mode, Pressed};
 use crate::palette::Palette;
 use crate::thread::{PAGE, Page, ThreadView};
 
 /// The project chats belong to (ADR 0059).
-const CHATS: &str = "silt:chats";
+pub(crate) const CHATS: &str = "silt:chats";
 
 /// A question for the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub enum Ask {
     },
     /// How the thread's agent stands.
     Live(String),
-    /// The agents this machine can start.
+    /// The agents and clones this machine can start.
     Agents,
     Prompt {
         thread: String,
@@ -41,6 +41,29 @@ pub enum Ask {
         thread: String,
         agent: String,
         text: String,
+    },
+    /// Starts a new thread in `clone` (or Chats when `chat` is true).
+    NewThread {
+        clone: Option<PathBuf>,
+        chat: bool,
+        agent: String,
+        text: String,
+    },
+    /// Answers an agent's permission ask.
+    Answer {
+        thread: String,
+        id: u64,
+        option: Option<String>,
+    },
+    /// Where `thread` lives on this machine, to fork it.
+    CloneOf(String),
+    /// The turns `thread` can be forked from.
+    Turns(String),
+    /// Forks `thread` in `cwd`, from `turn` or from now.
+    Fork {
+        thread: String,
+        cwd: PathBuf,
+        turn: Option<usize>,
     },
     Cancel(String),
 }
@@ -72,6 +95,18 @@ impl Ask {
                 agent: agent.clone(),
                 options: StartOptions { prompt: Some(text.clone()), ..StartOptions::default() },
             },
+            Self::NewThread { clone, chat, agent, text } => Request::AcpStart {
+                thread: None,
+                clone: clone.clone(),
+                agent: agent.clone(),
+                options: StartOptions { prompt: Some(text.clone()), chat: *chat, ..StartOptions::default() },
+            },
+            Self::Answer { thread, id, option } => Request::AcpAnswer { thread: thread.clone(), id: *id, option: option.clone() },
+            Self::CloneOf(thread) => Request::CloneOf { thread: thread.clone() },
+            Self::Turns(thread) => Request::Turns { thread: thread.clone() },
+            Self::Fork { thread, cwd, turn } => {
+                Request::Fork { thread: thread.clone(), cwd: cwd.clone(), here: false, agent: None, private: false, turn: *turn }
+            }
             Self::Cancel(thread) => Request::AcpCancel { thread: thread.clone() },
         }
     }
@@ -84,9 +119,13 @@ impl Ask {
             Self::Theme(_) => Reply::Theme(Box::new(serde_json::from_value(data)?)),
             Self::History { .. } => Reply::History(Box::new(serde_json::from_value(data)?)),
             Self::Live(_) => Reply::Live(Box::new(serde_json::from_value(data)?)),
-            Self::Agents => Reply::Agents(serde_json::from_value::<AgentChoices>(data)?.agents),
+            Self::Agents => Reply::Choices(Box::new(serde_json::from_value::<AgentChoices>(data)?)),
             Self::Prompt { .. } | Self::Start { .. } => Reply::Said(serde_json::from_value(data).unwrap_or_default()),
-            Self::Cancel(_) => Reply::Done,
+            Self::NewThread { .. } => Reply::Started(serde_json::from_value(data)?),
+            Self::CloneOf(_) => Reply::Clone(serde_json::from_value(data)?),
+            Self::Turns(_) => Reply::Turns(serde_json::from_value(data)?),
+            Self::Fork { .. } => Reply::Forked(Box::new(serde_json::from_value(data)?)),
+            Self::Answer { .. } | Self::Cancel(_) => Reply::Done,
         })
     }
 
@@ -97,8 +136,16 @@ impl Ask {
             | Self::Live(thread)
             | Self::Prompt { thread, .. }
             | Self::Start { thread, .. }
+            | Self::Answer { thread, .. }
             | Self::Cancel(thread) => Some(thread),
-            Self::Threads | Self::Themes | Self::Theme(_) | Self::Agents => None,
+            Self::Threads
+            | Self::Themes
+            | Self::Theme(_)
+            | Self::Agents
+            | Self::NewThread { .. }
+            | Self::CloneOf(_)
+            | Self::Turns(_)
+            | Self::Fork { .. } => None,
         }
     }
 }
@@ -110,9 +157,14 @@ pub enum Reply {
     Theme(Box<ThemeDetail>),
     History(Box<HistoryPage>),
     Live(Box<LiveState>),
-    Agents(Vec<AgentChoice>),
+    Choices(Box<AgentChoices>),
     /// What became of a prompt: `sent` or `queued`; a start's thread.
     Said(String),
+    /// The id of a newly started thread.
+    Started(String),
+    Clone(PathBuf),
+    Turns(Vec<TurnInfo>),
+    Forked(Box<Resumed>),
     Done,
 }
 
@@ -256,10 +308,12 @@ pub struct App {
     pub problems: Vec<String>,
     /// The thread open, over the list.
     pub open: Option<ThreadView>,
+    /// A modal dialog over the screen: new thread or fork.
+    pub dialog: Option<Dialog>,
     /// Prompts being written in threads not open.
     pub(crate) drafts: HashMap<String, Draft>,
-    /// The agents this machine can start, once asked.
-    pub(crate) agents: Option<Vec<AgentChoice>>,
+    /// The agents and clones this machine can start, once asked.
+    pub(crate) choices: Option<AgentChoices>,
     /// What the update asks the shell to do.
     pub(crate) out: Vec<Effect>,
     pending: Vec<Key>,
@@ -290,8 +344,9 @@ impl App {
             notice: None,
             problems: options.problems,
             open: None,
+            dialog: None,
             drafts: HashMap::new(),
-            agents: None,
+            choices: None,
             out: Vec::new(),
             pending: Vec::new(),
             asking_threads: true,
@@ -345,6 +400,12 @@ impl App {
     }
 
     fn answer(&mut self, ask: Ask, answer: Result<Reply, String>) {
+        if let (Ask::Agents, Ok(Reply::Choices(choices))) = (&ask, &answer) {
+            self.choices = Some((**choices).clone());
+        }
+        if self.dialog_answer(&ask, &answer) {
+            return;
+        }
         if ask.thread().is_some() || ask == Ask::Agents {
             self.thread_answer(ask, answer);
             return;
@@ -352,6 +413,19 @@ impl App {
         match answer {
             Ok(Reply::Threads(threads)) => {
                 self.asking_threads = false;
+                if let Some(view) = &mut self.open
+                    && let Some(summary) = threads.iter().find(|summary| summary.id == view.id)
+                {
+                    view.title = title(summary).to_owned();
+                    if view.repo.is_empty() {
+                        view.repo = summary.repo.clone();
+                    }
+                    if (view.agent.is_empty() || view.agent == "Agent")
+                        && let Some(agent) = summary.agent.as_deref()
+                    {
+                        view.agent = crate::thread::capitalised(agent);
+                    }
+                }
                 let chosen = self.chosen().map(|thread| thread.id.clone());
                 self.threads = Load::Ready(threads);
                 self.keep_choice(chosen.as_deref());
@@ -401,7 +475,7 @@ impl App {
 
     /// Asks for the threads again, once at a time: events that come while
     /// it's asked ask once more after.
-    fn ask_threads(&mut self) {
+    pub(crate) fn ask_threads(&mut self) {
         if self.asking_threads {
             self.threads_stale = true;
         } else {
@@ -415,12 +489,21 @@ impl App {
         let key = Key::from_event(event);
         let mode = self.mode();
         // ctrl+c always gets out, but where a binding takes it, as a thread's stop.
-        if key == Key::ctrl('c') && (self.open.is_none() || self.keymap.get(mode, &crate::keymap::Keys(vec![key])).is_none()) {
+        if key == Key::ctrl('c')
+            && self.dialog.is_none()
+            && (self.open.is_none() || self.keymap.get(mode, &crate::keymap::Keys(vec![key])).is_none())
+        {
             self.quit = true;
             return;
         }
         if self.line.is_some() {
             self.line_key(event);
+            return;
+        }
+        if self.dialog_key(event) {
+            return;
+        }
+        if self.permission_key(event) {
             return;
         }
         self.pending.push(key);
@@ -499,6 +582,8 @@ impl App {
                     }
                 }
             },
+            Action::NewThread => self.open_new_thread(),
+            Action::Fork => self.open_fork(),
             Action::Down => self.move_by(1),
             Action::Up => self.move_by(-1),
             Action::PageDown => self.move_by(self.page()),
@@ -624,11 +709,16 @@ impl App {
         self.shown().into_iter().nth(self.cursor)
     }
 
-    fn all(&self) -> &[ThreadSummary] {
+    pub(crate) fn all(&self) -> &[ThreadSummary] {
         match &self.threads {
             Load::Ready(threads) => threads,
             _ => &[],
         }
+    }
+
+    /// How many threads have an agent waiting on the person.
+    pub fn needs_you_count(&self) -> usize {
+        self.all().iter().filter(|thread| needs_you(thread)).count()
     }
 
     /// The threads the list shows, latest first.

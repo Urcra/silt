@@ -1,13 +1,16 @@
 //! An open thread: its history, its agent as it runs, and the prompt being
 //! written (ADR 0171).
 
+use std::collections::HashSet;
+
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
-use silt_daemon::protocol::{AgentChoice, AgentStatus, BusEvent, BusSubscription, HistoryPage, TextKind};
+use silt_daemon::protocol::{AgentChoice, AgentStatus, BusEvent, BusSubscription, HistoryPage, PermissionAsked, TextKind};
 use silt_proto::AgentState;
 use silt_proto::view::{HistoryEntry, ThreadSummary};
 
 use crate::app::{App, Ask, Effect, Load, Notice, Reply, project_name, title};
+use crate::dialog::{Dialog, NewField};
 use crate::draft::Draft;
 use crate::keymap::{Action, Key};
 use crate::transcript::{self, Folds, MOST, Shown, Transcript};
@@ -79,6 +82,10 @@ pub struct ThreadView {
     asking_earlier: bool,
     /// A prompt waiting for the agents' list to start one with it.
     starting: Option<String>,
+    /// Permission asks dismissed with `esc` or just answered, until status drops them.
+    dismissed_asks: HashSet<u64>,
+    /// Which of the remaining permission asks is shown.
+    ask_index: usize,
 }
 
 impl ThreadView {
@@ -89,6 +96,38 @@ impl ThreadView {
 
     pub fn state(&self) -> Option<AgentState> {
         self.status.as_ref().map(|status| status.state)
+    }
+
+    pub fn active_permission(&self) -> Option<&PermissionAsked> {
+        let permissions = &self.status.as_ref()?.permissions;
+        let remaining: Vec<_> = permissions.iter().filter(|ask| !self.dismissed_asks.contains(&ask.id)).collect();
+        if remaining.is_empty() {
+            return None;
+        }
+        Some(remaining[self.ask_index % remaining.len()])
+    }
+
+    pub(crate) fn remaining_permissions(&self) -> usize {
+        self.status
+            .as_ref()
+            .map_or(0, |status| status.permissions.iter().filter(|ask| !self.dismissed_asks.contains(&ask.id)).count())
+    }
+
+    pub(crate) fn has_permissions(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| !status.permissions.is_empty())
+    }
+
+    pub(crate) fn dismiss_permission(&mut self, id: u64) {
+        self.dismissed_asks.insert(id);
+    }
+
+    pub(crate) fn restore_permissions(&mut self) {
+        self.dismissed_asks.clear();
+        self.ask_index = 0;
+    }
+
+    pub(crate) fn next_permission(&mut self) {
+        self.ask_index = self.ask_index.wrapping_add(1);
     }
 
     /// An agent runs that takes prompts, now or once it's free.
@@ -133,6 +172,7 @@ impl ThreadView {
         if now.as_ref().is_some_and(|now| !now.streaming.is_empty()) {
             self.said = None;
         }
+        self.dismissed_asks.retain(|id| now.as_ref().is_some_and(|status| status.permissions.iter().any(|ask| ask.id == *id)));
         self.status = now;
     }
 
@@ -208,12 +248,18 @@ pub fn layout(area: Rect, draft: &Draft) -> ThreadLayout {
 impl App {
     /// Opens `summary`'s thread, listening for its changes.
     pub(crate) fn open_thread(&mut self, summary: &ThreadSummary) {
-        let id = summary.id.clone();
-        let draft = self.drafts.remove(&id).unwrap_or_default();
         let agent = summary.agent.as_deref().map_or_else(|| "Agent".to_owned(), capitalised);
+        self.open_created_thread(summary.id.clone(), summary.repo.clone(), title(summary).to_owned(), agent);
+    }
+
+    /// Opens a thread by id, closing any already open.
+    pub(crate) fn open_created_thread(&mut self, id: String, repo: String, title: String, agent: String) {
+        self.close_thread();
+        let draft = self.drafts.remove(&id).unwrap_or_default();
+        let agent = if agent.is_empty() { "Agent".to_owned() } else { capitalised(&agent) };
         self.open = Some(ThreadView {
-            title: title(summary).to_owned(),
-            repo: summary.repo.clone(),
+            title: if title.is_empty() { "Untitled".to_owned() } else { title },
+            repo,
             agent,
             history: Load::Loading,
             status: None,
@@ -227,6 +273,8 @@ impl App {
             stale: false,
             asking_earlier: false,
             starting: None,
+            dismissed_asks: HashSet::new(),
+            ask_index: 0,
             id: id.clone(),
         });
         self.out.push(Effect::Listen(BusSubscription { subscribe: vec![format!("thread:{id}")], unsubscribe: Vec::new() }));
@@ -310,8 +358,9 @@ impl App {
                     self.notice = Some(Notice { text: format!("The agent isn't working{quit}"), error: false });
                 }
             }
-            Action::Filter | Action::Focus => {}
-            Action::Quit | Action::Command | Action::Keys => return false,
+            Action::Filter => {}
+            Action::Focus => self.next_waiting_ask(),
+            Action::Quit | Action::Command | Action::Keys | Action::NewThread | Action::Fork => return false,
         }
         true
     }
@@ -319,31 +368,17 @@ impl App {
     /// A key that writes into the prompt.
     pub(crate) fn thread_type(&mut self, key: Key) {
         let Some(view) = &mut self.open else { return };
-        let draft = &mut view.draft;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char(c) if key.modifiers.is_empty() => draft.insert(c.encode_utf8(&mut [0; 4])),
-            KeyCode::Char('a') if ctrl => draft.home(),
-            KeyCode::Char('e') if ctrl => draft.end(),
-            KeyCode::Char('w') if ctrl => draft.delete_word(),
-            KeyCode::Char('u') if ctrl => draft.delete_to_start(),
-            KeyCode::Char('k') if ctrl => draft.delete_to_end(),
-            KeyCode::Char('h') if ctrl => draft.backspace(),
-            KeyCode::Backspace => draft.backspace(),
-            KeyCode::Delete => draft.delete(),
-            KeyCode::Left => draft.left(),
-            KeyCode::Right => draft.right(),
-            KeyCode::Home => draft.home(),
-            KeyCode::End => draft.end(),
-            KeyCode::Up => draft.vertical(false),
-            KeyCode::Down => draft.vertical(true),
-            _ => {}
-        }
+        edit_draft(&mut view.draft, key);
     }
 
     pub(crate) fn paste(&mut self, text: &str) {
         if let Some(line) = &mut self.line {
             line.text.push_str(&text.replace(['\r', '\n'], " "));
+        } else if let Some(Dialog::NewThread(new)) = &mut self.dialog {
+            if !new.starting && !new.loading {
+                new.focus = NewField::Prompt;
+                new.draft.insert(text);
+            }
         } else if let Some(view) = &mut self.open {
             view.composing = true;
             view.draft.insert(text);
@@ -353,8 +388,12 @@ impl App {
     pub(crate) fn edited(&mut self, edited: Result<String, String>) {
         match edited {
             Ok(text) => {
-                if let Some(view) = &mut self.open {
-                    view.draft = Draft::new(text.trim_end_matches('\n').to_owned());
+                let text = text.trim_end_matches('\n').to_owned();
+                if let Some(Dialog::NewThread(new)) = &mut self.dialog {
+                    new.draft = Draft::new(text);
+                    new.focus = NewField::Prompt;
+                } else if let Some(view) = &mut self.open {
+                    view.draft = Draft::new(text);
                     view.composing = true;
                 }
             }
@@ -446,8 +485,8 @@ impl App {
             self.out.push(Effect::Ask(Ask::Prompt { thread: view.id.clone(), text }));
             return;
         }
-        match &self.agents {
-            Some(agents) => self.start(text, &agents.clone()),
+        match &self.choices {
+            Some(choices) => self.start(text, &choices.agents.clone()),
             None => {
                 view.starting = Some(text);
                 self.out.push(Effect::Ask(Ask::Agents));
@@ -473,9 +512,6 @@ impl App {
 
     /// An answer to one of the thread's asks.
     pub(crate) fn thread_answer(&mut self, ask: Ask, answer: Result<Reply, String>) {
-        if let (Ask::Agents, Ok(Reply::Agents(agents))) = (&ask, &answer) {
-            self.agents = Some(agents.clone());
-        }
         let Some(view) = &mut self.open else { return };
         if ask.thread().is_some_and(|thread| thread != view.id) {
             return;
@@ -500,9 +536,9 @@ impl App {
                 }
             }
             (Ask::Live(_), Ok(Reply::Live(live))) => view.agent_changed(live.agent, self.clock.now_ms),
-            (Ask::Agents, Ok(Reply::Agents(agents))) => {
+            (Ask::Agents, Ok(Reply::Choices(choices))) => {
                 if let Some(text) = view.starting.take() {
-                    self.start(text, &agents);
+                    self.start(text, &choices.agents);
                 }
             }
             (Ask::Agents, Err(error)) => {
@@ -519,6 +555,10 @@ impl App {
                     view.draft = Draft::new(text);
                 }
                 self.notice = Some(Notice { text: format!("Not sent: {error}"), error: true });
+            }
+            (Ask::Answer { id, .. }, Err(error)) => {
+                view.dismissed_asks.remove(&id);
+                self.notice = Some(Notice { text: format!("Couldn't answer: {error}"), error: true });
             }
             (Ask::Cancel(_), Err(error)) => {
                 self.notice = Some(Notice { text: format!("Couldn't stop it: {error}"), error: true })
@@ -575,7 +615,7 @@ fn agent_for(status: Option<&AgentStatus>, named: &str, agents: &[AgentChoice]) 
         .map(|choice| choice.id.clone())
 }
 
-fn capitalised(name: &str) -> String {
+pub(crate) fn capitalised(name: &str) -> String {
     let mut chars = name.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
@@ -583,6 +623,29 @@ fn capitalised(name: &str) -> String {
 /// The project a thread is in, for the top bar.
 pub fn project(view: &ThreadView) -> &str {
     project_name(&view.repo)
+}
+
+/// Applies one editing or typing key to `draft`.
+pub(crate) fn edit_draft(draft: &mut Draft, key: Key) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char(c) if key.modifiers.is_empty() => draft.insert(c.encode_utf8(&mut [0; 4])),
+        KeyCode::Char('a') if ctrl => draft.home(),
+        KeyCode::Char('e') if ctrl => draft.end(),
+        KeyCode::Char('w') if ctrl => draft.delete_word(),
+        KeyCode::Char('u') if ctrl => draft.delete_to_start(),
+        KeyCode::Char('k') if ctrl => draft.delete_to_end(),
+        KeyCode::Char('h') if ctrl => draft.backspace(),
+        KeyCode::Backspace => draft.backspace(),
+        KeyCode::Delete => draft.delete(),
+        KeyCode::Left => draft.left(),
+        KeyCode::Right => draft.right(),
+        KeyCode::Home => draft.home(),
+        KeyCode::End => draft.end(),
+        KeyCode::Up => draft.vertical(false),
+        KeyCode::Down => draft.vertical(true),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -655,7 +718,8 @@ mod tests {
             { "id": "copilot-acp", "name": "GitHub Copilot", "description": "" },
         ]))
         .unwrap();
-        let effects = app.update(Msg::Answer(Ask::Agents, Ok(Reply::Agents(agents))));
+        let choices = silt_daemon::protocol::AgentChoices { agents, clones: Vec::new() };
+        let effects = app.update(Msg::Answer(Ask::Agents, Ok(Reply::Choices(Box::new(choices)))));
         let start = Ask::Start { thread: "t1".to_owned(), agent: "copilot-acp".to_owned(), text: "fix it".to_owned() };
         assert_eq!(effects, [Effect::Ask(start.clone())]);
         app.update(Msg::Answer(start, Err("no".to_owned())));

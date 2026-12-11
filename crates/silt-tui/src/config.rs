@@ -129,13 +129,13 @@ mod tests {
 
     #[test]
     fn a_mistake_names_its_line_and_the_rest_applies() {
-        let config = read("colors = \"terminal\"\n[keys.normal]\nj = \"list.dwon\"\nF = \"thread.frok\"\nk = \"list.down\"\n");
+        let config = read("colors = \"terminal\"\n[keys.normal]\nj = \"list.dwon\"\nX = \"thread.frok\"\nk = \"list.down\"\n");
         assert_eq!(config.colors, ColorsSetting::Terminal);
         assert_eq!(
             config.problems,
             vec![
                 "tui.toml line 3: no action list.dwon; j still does list.down",
-                "tui.toml line 4: no action thread.frok; F does nothing",
+                "tui.toml line 4: no action thread.frok; X does nothing",
             ]
         );
         assert_eq!(config.keymap.get(Mode::Normal, &Keys(vec![Key::char('k')])), Some(Action::Down));

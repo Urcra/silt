@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod config;
+pub mod dialog;
 pub mod draft;
 pub mod keymap;
 pub mod palette;
