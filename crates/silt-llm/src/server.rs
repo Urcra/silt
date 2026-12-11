@@ -189,9 +189,13 @@ impl Server {
         props["default_generation_settings"]["n_ctx"].as_u64().and_then(|context| u32::try_from(context).ok())
     }
 
-    /// Whether it has stopped by itself.
-    pub fn has_exited(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
+    /// How it stopped, once it has by itself.
+    pub fn exited(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(status.to_string()),
+            Err(error) => Some(format!("it can't be waited for: {error}")),
+        }
     }
 
     pub fn last_lines(&self) -> String {

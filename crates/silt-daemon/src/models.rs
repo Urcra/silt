@@ -231,10 +231,13 @@ impl LocalModelsHere {
         Ok(())
     }
 
-    fn finish(&self, id: String, result: Result<(), LlmError>) {
+    fn finish(&self, id: String, result: Result<(), LlmError>, started: std::time::Instant) {
         let mut pulling = self.pulling.lock().expect("lock");
         pulling.current = None;
         if let Err(error) = result {
+            let reason = crate::protocol::error_chain(&error);
+            let ms = started.elapsed().as_millis();
+            tracing::warn!(what = %id, ms, error = crate::acp::without_urls(&reason), "a download failed");
             pulling.failed = Some((id, error.to_string()));
         }
     }
@@ -255,8 +258,9 @@ impl LocalModelsHere {
         let here = self.clone();
         let name = id.to_string();
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let result = here.pull(wanted).await.map(drop);
-            here.finish(name, result);
+            here.finish(name, result, started);
         });
         Ok(id.to_string())
     }
@@ -345,11 +349,12 @@ impl LocalModelsHere {
         self.begin(RUNTIME)?;
         let here = self.clone();
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let result = here.runtimes.pull(&here.client, &here.releases, &mut |done, total| here.progress(done, total)).await;
             if result.is_ok() {
                 *here.devices.lock().expect("lock") = None;
             }
-            here.finish(RUNTIME.to_owned(), result.map(drop));
+            here.finish(RUNTIME.to_owned(), result.map(drop), started);
         });
         Ok(RUNTIME.to_owned())
     }

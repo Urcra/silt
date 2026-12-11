@@ -89,6 +89,9 @@ impl Core {
     pub(crate) async fn keep_memory(&mut self) {
         if self.resident {
             self.unload_unused().await;
+            let held = self.families.loaded_ids();
+            let bytes = held.iter().map(|family| self.families.size(family).unwrap_or_default()).sum();
+            self.pulse.memory(held.len(), bytes, self.kept.budget);
         }
         let unreadable: Vec<FamilyId> =
             self.families.iter_loaded().filter(|(_, family)| family.files_unreadable()).map(|(id, _)| *id).collect();
@@ -213,6 +216,12 @@ impl Core {
     /// since its last, or it's in an older format, and its digest if what
     /// it says changed.
     pub(crate) async fn unload(&mut self, family: FamilyId, position: i64) {
+        // Snapshots and digests are the agent's side's to keep (ADR 0169).
+        if self.side == Some(crate::log_hub::Side::Files) {
+            debug!(%family, "letting go of a family unused for a while");
+            self.let_go(family);
+            return;
+        }
         if let Some((covered, outdated)) = self.families.snapshotted(&family)
             && let Some(held) = self.families.loaded_mut(&family)
             && (outdated || held.log_len() >= covered + SNAPSHOT_ON_UNLOAD)
@@ -238,6 +247,7 @@ impl Core {
     /// Lets go of the family, freeing it on a thread of its own: a long
     /// family takes a while to free.
     pub(crate) fn let_go(&mut self, family: FamilyId) {
+        self.kept_stats.forget(family);
         if let Some(held) = self.families.unload(family) {
             std::thread::spawn(move || {
                 drop(held);
@@ -1739,6 +1749,57 @@ mod tests {
         assert_eq!(resumed.thread, THREAD.to_string(), "a resumed session stays in its own thread");
         assert_eq!(resumed.agent_cwd, std::path::PathBuf::from("/work/sub"));
         assert!(core.families.is_loaded(&FAMILY), "read once used");
+    }
+
+    #[tokio::test]
+    async fn telling_the_files_side_how_sessions_stand_loads_no_family() {
+        let (data, repo, store) = store_with(vec![started("claude-code", "s1")]).await;
+        with_sessions(&store, repo.path(), &[("claude-code", "s1")]).await;
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        assert!(!core.families.is_loaded(&FAMILY));
+        core.tell_files();
+        assert!(!core.families.is_loaded(&FAMILY), "told at the end of every turn, it would load every session's family");
+        assert_eq!(core.told.now().sessions.len(), 1, "the session is told of all the same");
+    }
+
+    #[tokio::test]
+    async fn a_checkout_projects_a_family_whose_threads_clone_was_not_found() {
+        let dir = || tempfile::tempdir().expect("temp dir");
+        let (data, folder, clone) = (dir(), dir(), dir());
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(clone.path())
+                .status()
+                .expect("git");
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        let store = Store::open(data.path()).await.expect("opens");
+        let thread = ThreadRecord {
+            id: THREAD,
+            family: FAMILY,
+            repo_root: folder.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let family = Family::new();
+        let titled =
+            family.delta(ActorId(2), THREAD, Author::User, 5, family.thread_head(THREAD), Op::Conv(ConvOp::Title("t".into())));
+        store.append_deltas(FAMILY, &[titled]).await.expect("appends");
+        store.add_checkout(THREAD, clone.path(), ActorId(5), false, 1).await.expect("checkout");
+
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        assert!(core.families.contains_key(&FAMILY), "projected from the checkout's clone");
+        core.check_commits().await.expect("records the commit rather than finding the family missing");
+        let head = silt_git::Repo::discover(clone.path()).expect("a clone").head_commit().expect("reads").expect("a commit");
+        assert_eq!(core.recorded_commit(FAMILY, THREAD), Some(head));
     }
 
     #[tokio::test]

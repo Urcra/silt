@@ -106,10 +106,12 @@ import type {
   LanView,
   BlobState,
   WaitingFile,
+  FilesBehind,
   HandoffView,
   StorageView,
   StorageKept,
   Eviction,
+  LogsView,
   LargeScans,
   LargeScanIgnored,
   IgnorePlace,
@@ -220,6 +222,19 @@ async function requestBlob(path: string): Promise<Blob> {
   })
   if (!response.ok) throw new ApiError(`request failed (${response.status})`)
   return response.blob()
+}
+
+/** A file the API answers with as a download: its bytes and the name it gives them. */
+async function requestDownload(path: string): Promise<{ blob: Blob; name: string | null }> {
+  const response = await fetch(apiUrl(path), {
+    headers: { Authorization: `Bearer ${sessionStorage.getItem(TOKEN_KEY) ?? ''}`, 'X-Silt-Request': '1' },
+  })
+  if (!response.ok) {
+    const said = (await response.json().catch(() => ({}))) as { error?: string; message?: string }
+    throw new ApiError(said.error ?? said.message ?? `request failed (${response.status})`)
+  }
+  const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? null
+  return { blob: await response.blob(), name }
 }
 
 /** A sheet as its viewer shows it (ADR 0077). */
@@ -512,6 +527,8 @@ export const api = {
   /** The thread's files this machine's checkouts don't write (ADR 0045); a daemon's only. */
   unwritten: (id: string) => request<string[]>('GET', `${thread(id)}/unwritten`),
   waiting: (id: string) => request<WaitingFile[]>('GET', `${thread(id)}/waiting`),
+  /** How far behind this machine is in recording the thread's files (ADR 0169); answered without waiting for them. */
+  filesBehind: (id: string) => request<FilesBehind>('GET', `${thread(id)}/behind`),
   handoff: (id: string) => request<HandoffView>('GET', `${thread(id)}/handoff`),
   handOff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff`),
   stopHandoff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff/stop`),
@@ -674,6 +691,10 @@ export const api = {
   setStorageBudget: (gib: number) => request<StorageView>('PUT', '/api/storage', { blob_budget_gib: gib }),
   storageKept: () => request<StorageKept>('GET', '/api/storage/kept'),
   evict: () => request<Eviction>('POST', '/api/storage/evict'),
+  /** What the daemon's log says of its latest run (ADR 0173), read while its sides are stuck too. */
+  logs: () => request<LogsView>('GET', '/api/logs'),
+  /** The zip `silt daemon logs --report` writes. */
+  logsReport: () => requestDownload('/api/logs/report'),
   /** Scans that took in so much that a directory most likely isn't ignored yet, and what projects are meant to record (#221). */
   largeScans: () => request<LargeScans>('GET', '/api/large-scans'),
   ignoreLargeScan: (thread: string, dir: string, place: IgnorePlace) =>

@@ -23,6 +23,7 @@ import { UpdatesSettings } from './Updates'
 import { NetworkSettingsSection } from './Network'
 import { MemorySettings } from './Memory'
 import { StorageSettings } from './Storage'
+import { LogsSettings } from './Logs'
 import { WorkspacesSettings } from './Workspaces'
 import { PluginsSettings } from './Plugins'
 import { AutoSettings } from './AutoSettings'
@@ -53,6 +54,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       ...(hosted() ? [] : [{ id: 'update', label: 'Updates' }]),
       ...(hosted() ? [] : [{ id: 'network', label: 'Network' }]),
       ...(hosted() ? [] : [{ id: 'storage', label: 'Storage' }]),
+      ...(hosted() ? [] : [{ id: 'logs', label: 'Logs' }]),
     ],
   },
 ]
@@ -380,6 +382,7 @@ export function Settings() {
     update: <UpdatesSettings />,
     network: <NetworkSettingsSection />,
     storage: <StorageSettings />,
+    logs: <LogsSettings />,
     memory: <MemorySettings />,
     'design-systems': <DesignSystemsSettings />,
   }

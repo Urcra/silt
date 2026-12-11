@@ -124,7 +124,7 @@ impl Core {
         let stored = self.store.digests().await?;
         let mut stale = Vec::new();
         for family in families {
-            let position = self.positions.get(family).copied().unwrap_or(-1);
+            let position = self.log.position(*family).await.unwrap_or(-1);
             match stored.get(family).filter(|digest| digest.position == position).and_then(Digest::decode) {
                 Some(digest) => {
                     self.digests.insert(*family, digest);
@@ -135,6 +135,7 @@ impl Core {
         stale.sort();
         self.stale_digests = stale;
         if !self.stale_digests.is_empty() {
+            tracing::info!(stale = self.stale_digests.len(), "taking stale digests; requests wait for them");
             let _ = self.events.send(Event::Digests);
         }
         Ok(())

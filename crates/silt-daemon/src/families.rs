@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use silt_git::Repo;
@@ -18,11 +18,12 @@ use silt_log::{Delta, Family};
 use silt_store::Store;
 use silt_types::{FamilyId, ThreadId};
 use tokio::sync::{mpsc, oneshot};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::core::CoreError;
 use crate::history::{WholeRead, read_whole};
 use crate::load::{self, Loaded};
+use crate::pulse::Loads;
 
 /// A family as held: projected, or, without a clone to read git's texts
 /// from, its deltas.
@@ -108,7 +109,11 @@ impl Families {
 
     /// Lets go of the family, to load again when used.
     pub(crate) fn unload(&mut self, family: FamilyId) -> Option<Held> {
-        self.slots.get_mut(&family).and_then(|slot| slot.held.take())
+        let held = self.slots.get_mut(&family).and_then(|slot| slot.held.take());
+        if let (Some(_), Some(loader)) = (&held, &self.loader) {
+            loader.loads.let_go();
+        }
+        held
     }
 
     /// The projected family, loaded if it isn't held.
@@ -319,9 +324,10 @@ impl Index<&FamilyId> for Families {
 
 /// Loads families on a thread of its own, from a store connection of its
 /// own, so a reader can wait for one without the core's runtime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Loader {
     jobs: mpsc::UnboundedSender<Job>,
+    loads: Arc<Loads>,
 }
 
 #[derive(Debug)]
@@ -351,9 +357,10 @@ pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
 }
 
 impl Loader {
-    pub(crate) fn start(data_dir: &Path) -> std::io::Result<Self> {
+    pub(crate) fn start(data_dir: &Path, loads: Arc<Loads>) -> std::io::Result<Self> {
         let (jobs, mut queued) = mpsc::unbounded_channel::<Job>();
         let dir = data_dir.to_owned();
+        let counted = Arc::clone(&loads);
         std::thread::Builder::new().name("silt-loader".into()).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,
@@ -365,6 +372,7 @@ impl Loader {
             runtime.block_on(async move {
                 let store = Store::open(&dir).await;
                 while let Some(job) = queued.recv().await {
+                    counted.loading(job.family);
                     let loaded = match &store {
                         Ok(store) => {
                             let repo = job.root.as_deref().and_then(|root| Repo::discover(root).ok());
@@ -383,27 +391,34 @@ impl Loader {
                         _ => Vec::new(),
                     };
                     let fetched = Fetched { result: loaded, size, histories };
+                    counted.idle();
                     match job.reply {
                         Reply::Waiting(reply) => {
                             let _ = reply.send(fetched);
                         }
                         Reply::Later(reply) => {
+                            counted.ahead();
                             let _ = reply.send(fetched);
                         }
                     }
                 }
             });
         })?;
-        Ok(Self { jobs })
+        Ok(Self { jobs, loads })
     }
 
     /// Loads the family, waiting for it.
     fn load_blocking(&self, family: FamilyId, root: Option<PathBuf>) -> Result<Fetched, CoreError> {
+        let began = Instant::now();
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         self.jobs
             .send(Job { family, root, threads: Vec::new(), reply: Reply::Waiting(reply) })
             .map_err(|_| CoreError::Invalid("the loader stopped".into()))?;
-        answer.recv().map_err(|_| CoreError::Invalid("the loader stopped".into()))
+        let fetched = answer.recv().map_err(|_| CoreError::Invalid("the loader stopped".into()));
+        let waited = began.elapsed();
+        self.loads.waited(waited);
+        debug!(%family, ms = waited.as_millis(), size = fetched.as_ref().ok().and_then(|fetched| fetched.size), "waited for a family to load");
+        fetched
     }
 
     /// Loads the family and reads the `threads`' histories in it, answering

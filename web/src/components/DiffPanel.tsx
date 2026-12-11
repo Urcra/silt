@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import type { Hidden } from '../api'
 import { type View, VIEWS, baseOf } from '../diffSpec'
 import { useHideGit, useHideOthers, useShared } from '../hideGit'
+import { useShown } from '../pageLog'
 import { message } from '../query'
 import { keptView } from '../reviewView'
 import { itemOf, useReview } from '../review'
@@ -81,6 +82,8 @@ export const DiffPanel = memo(function DiffPanel({
     onCommented,
     agent,
   )
+  const drawing = stats.isPending || (whole && diff.isPending)
+  useShown('changes', thread, !drawing)
   const shownReviewed = text !== undefined && reviewed !== undefined
   useEffect(() => {
     if (shownReviewed) document.getElementById(`file-${reviewed}`)?.scrollIntoView({ block: 'start' })
@@ -196,7 +199,7 @@ export const DiffPanel = memo(function DiffPanel({
       )}
       <OutdatedDrafts drafts={outdated} review={review} />
       {error && <p className="text-sm text-danger">{message(error)}</p>}
-      {(stats.isPending || (whole && diff.isPending)) && <Skeleton className="h-32" />}
+      {drawing && <Skeleton className="h-32" />}
       <HiddenNote hidden={of} />
       {whole === false && <FilesByStats thread={thread} stats={stats.data ?? []} of={of} commenting={commenting} />}
       {whole && text !== undefined && (

@@ -6,6 +6,7 @@ import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { abortReads, token, type BusEvent } from './api'
 import { historyKey } from './historyLoad'
+import { tell } from './pageLog'
 import { keys } from './query'
 import { apiUrl, hosted } from './served'
 
@@ -37,6 +38,8 @@ export class Bus {
   private heardAt = 0
   /** Whether any socket opened yet, so the next to open follows a lost one. */
   private openedOnce = false
+  /** When the socket last went, while it hasn't opened again. */
+  private lostAt: number | null = null
   private hiddenAt: number | null = null
   private checking: ReturnType<typeof setInterval> | null = null
 
@@ -133,6 +136,7 @@ export class Bus {
   }
 
   private closed() {
+    if (this.openedOnce) this.lostAt ??= Date.now()
     this.socket = null
     this.setOpen(false)
     this.retry = setTimeout(() => {
@@ -164,6 +168,8 @@ export class Bus {
       // Whatever happened while no socket was open went unheard.
       if (this.openedOnce) this.resume()
       this.openedOnce = true
+      if (this.lostAt !== null) tell({ kind: 'reconnected', ms: Date.now() - this.lostAt })
+      this.lostAt = null
     }
     socket.onmessage = (message: MessageEvent<string>) => {
       this.heardAt = Date.now()
@@ -367,6 +373,9 @@ export function useBusInvalidation() {
         break
       case 'queue':
         refetch(keys.queue(event.thread))
+        break
+      case 'files':
+        refetch(keys.filesBehind(event.thread))
         break
       case 'inbox':
         refetch(['inbox'])

@@ -34,10 +34,25 @@ struct Ready {
     key: String,
 }
 
+/// A running server and the model it serves.
+struct Loaded {
+    server: Server,
+    model: ModelId,
+    since: Instant,
+}
+
+impl Loaded {
+    async fn stop(self, why: &'static str) {
+        let ran_ms = self.since.elapsed().as_millis();
+        tracing::info!(model = %self.model, ran_ms, why, "stopped a local model's server");
+        self.server.stop().await;
+    }
+}
+
 #[derive(Default)]
 struct Running {
     schedule: Schedule,
-    server: Option<Server>,
+    server: Option<Loaded>,
     waiters: HashMap<Ticket, oneshot::Sender<Result<Ready, String>>>,
     /// Why the last load failed, for the requests that waited on it.
     failure: Option<String>,
@@ -183,8 +198,8 @@ impl Gateway {
     /// still waiting loads the model again.
     pub(crate) async fn unload(self: &Arc<Self>) {
         let mut running = self.running.lock().await;
-        if let Some(server) = running.server.take() {
-            server.stop().await;
+        if let Some(loaded) = running.server.take() {
+            loaded.stop("unloaded").await;
         }
         let steps = running.schedule.server_exited();
         self.apply(&mut running, steps);
@@ -209,7 +224,8 @@ impl Gateway {
         for step in steps {
             match step {
                 Step::Run(ticket) => {
-                    let ready = running.server.as_ref().map(|server| Ready { url: server.url(), key: server.key.clone() });
+                    let ready =
+                        running.server.as_ref().map(|loaded| Ready { url: loaded.server.url(), key: loaded.server.key.clone() });
                     if let Some(waiter) = running.waiters.remove(&ticket) {
                         let _ = waiter.send(ready.ok_or_else(|| "the model server stopped".to_owned()));
                     }
@@ -220,8 +236,8 @@ impl Gateway {
                     }
                 }
                 Step::Unload => {
-                    if let Some(server) = running.server.take() {
-                        tokio::spawn(server.stop());
+                    if let Some(loaded) = running.server.take() {
+                        tokio::spawn(loaded.stop("idle"));
                     }
                 }
                 Step::Load(model) => {
@@ -229,18 +245,21 @@ impl Gateway {
                     let gateway = self.clone();
                     tokio::spawn(async move {
                         if let Some(old) = old {
-                            old.stop().await;
+                            old.stop("another model was asked for").await;
                         }
+                        let loading = Instant::now();
                         let started = gateway.load(&model).await;
+                        let ms = loading.elapsed().as_millis();
                         let mut running = gateway.running.lock().await;
                         let loaded = match started {
                             Ok(server) => {
-                                running.server = Some(server);
+                                tracing::info!(model = %model, ms, "a local model's server is ready");
+                                running.server = Some(Loaded { server, model: model.clone(), since: Instant::now() });
                                 running.failure = None;
                                 true
                             }
                             Err(why) => {
-                                tracing::warn!("couldn't load {model}: {why}");
+                                tracing::warn!(model = %model, ms, error = why, "a local model's server didn't start");
                                 running.failure = Some(why);
                                 false
                             }
@@ -280,8 +299,12 @@ async fn watch(gateway: Arc<Gateway>) {
     loop {
         tokio::time::sleep(TICK).await;
         let mut running = gateway.running.lock().await;
-        if running.server.as_mut().is_some_and(Server::has_exited) {
-            running.server = None;
+        let exited = running.server.as_mut().and_then(|loaded| loaded.server.exited());
+        if let Some(exit) = exited
+            && let Some(loaded) = running.server.take()
+        {
+            let ran_ms = loaded.since.elapsed().as_millis();
+            tracing::warn!(model = %loaded.model, ran_ms, exit, "a local model's server exited by itself");
             let steps = running.schedule.server_exited();
             gateway.apply(&mut running, steps);
         }

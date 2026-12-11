@@ -13,6 +13,7 @@ mod backends;
 mod daemon;
 mod elsewhere;
 mod local_files;
+mod logging;
 mod machines;
 #[cfg(target_os = "linux")]
 mod microphone;
@@ -42,9 +43,13 @@ use crate::backends::{Backend, Target};
 use crate::daemon::{Answer, DesktopError};
 use crate::elsewhere::{List, Listing, View};
 use crate::local_files::{Ask, Handed, LocalFiles, Way};
+use crate::logging::{Failing, took};
 use crate::machines::Edit;
 
 const MAIN: &str = "main";
+
+/// As `silt --version` says it.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SILT_BUILD_LABEL"), ")");
 
 /// The backends the window can show: this computer's and WSL's, found at
 /// launch, and the machines the person added.
@@ -103,6 +108,8 @@ struct State {
     /// The window shows this computer only because the backend last shown
     /// wasn't up at launch, which stays the one the next launch tries first.
     fell_back: AtomicBool,
+    /// What's failing as it's tried again, logged once until it changes.
+    failing: Arc<Failing>,
 }
 
 impl State {
@@ -126,6 +133,7 @@ impl State {
             wsl: wsl::Distributions::default(),
             launch_check: Mutex::default(),
             fell_back: AtomicBool::new(false),
+            failing: Arc::default(),
         }
     }
 
@@ -239,7 +247,7 @@ impl State {
         if let Some(file) = self.view_file.get() {
             let written = file.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(file, kept.remember()));
             if let Err(error) = written {
-                eprintln!("silt-desktop: could not keep how threads are listed: {error}");
+                tracing::warn!(%error, "could not keep how threads are listed");
             }
         }
         if let Some(window) = self.app.get().and_then(|app| app.get_webview_window(MAIN)) {
@@ -268,7 +276,8 @@ impl State {
     fn change_elsewhere(&self, change: &elsewhere::StateChange) {
         let done = self.ui_found(&change.backend).is_some_and(|ui| elsewhere::change_state(&ui, change));
         if !done {
-            eprintln!("silt-desktop: could not change thread {} on {}", change.thread, change.backend.label());
+            let (kind, name) = (change.backend.kind(), change.backend.name());
+            tracing::warn!(thread = %change.thread, kind, name, "could not change a thread on another machine");
         }
         self.poke.store(true, Ordering::SeqCst);
     }
@@ -276,6 +285,8 @@ impl State {
 
 fn main() {
     timeline::begin();
+    logging::init(&logging::data_dir(|name| env::var_os(name), cfg!(windows)));
+    tracing::info!(version = VERSION, os = env::consts::OS, arch = env::consts::ARCH, "desktop app starting");
     // WSL's distributions are listed while the window's own start goes on:
     // `wsl.exe` can take a second, before anything showed.
     let finding = std::thread::spawn(known_backends);
@@ -353,12 +364,13 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("the desktop app could not start")
         .run(move |app, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(backends) = closing.backends.get()
-            {
-                backends.machines.disconnect_all();
-                if let Some(silts) = app.try_state::<Arc<Silts>>() {
-                    restart_replaced(&backends.fixed, &native_silt(), &silts);
+            if let tauri::RunEvent::Exit = event {
+                tracing::info!("desktop app quitting");
+                if let Some(backends) = closing.backends.get() {
+                    backends.machines.disconnect_all();
+                    if let Some(silts) = app.try_state::<Arc<Silts>>() {
+                        restart_replaced(&backends.fixed, &native_silt(), &silts);
+                    }
                 }
             }
         });
@@ -398,6 +410,8 @@ fn restart_replaced(known: &[Backend], program: &Path, silts: &Silts) {
             },
         };
         if let Some(command) = backends::restart_replaced_daemon(backend, program, &wsl_silt) {
+            let (kind, name) = (backend.kind(), backend.name());
+            tracing::info!(kind, name, "asking the daemon to restart if an install replaced it");
             daemon::spawn(command);
         }
     }
@@ -498,6 +512,7 @@ fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Optio
             }
             // The page's way to finish an update that changed this app (ADR 0100).
             if backends::is_relaunch(to) {
+                tracing::info!("relaunching, as an update of the app asked");
                 relaunching.request_restart();
                 return false;
             }
@@ -596,13 +611,14 @@ fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Optio
                 return;
             }
             timeline::mark(format_args!("the page at {page} has loaded"));
+            let shown = loading.shown.lock().expect("lock").clone();
+            let shown = shown.unwrap_or_else(|| loading.target.lock().expect("lock").backend.clone());
             if daemon::may_listen(loading.ui.lock().expect("lock").as_ref(), payload.url())
                 && !loading.timed.swap(true, Ordering::SeqCst)
             {
                 let _ = window.eval(timeline::SHOWN_SCRIPT);
+                took!(timeline::since_start(), kind = shown.kind(), name = shown.name(), "the window shows the UI");
             }
-            let shown = loading.shown.lock().expect("lock").clone();
-            let shown = shown.unwrap_or_else(|| loading.target.lock().expect("lock").backend.clone());
             let _ = window.eval(current_script(&shown));
             // A page that loads after a listing or the view changed hears them again (ADR 0136).
             let _ = window.eval(elsewhere::view_script(&loading.view.lock().expect("lock")));
@@ -696,6 +712,9 @@ fn window_color(shown: &theme::WindowTheme) -> Color {
     Color(r, g, b, 255)
 }
 
+/// What the window failing to find its UI is noted as, in `State::failing`.
+const WINDOW: &str = "the window";
+
 /// How often to look at the UI the window shows, and how long a look waits.
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 const CHECK_WAIT: Duration = Duration::from_secs(3);
@@ -717,13 +736,16 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
         let check = if showing.is_none() { state.launch_check.lock().expect("lock").take() } else { None };
         if let Some(check) = check {
             let last = state.target.lock().expect("lock").clone();
+            let (kind, name) = (last.backend.kind(), last.backend.name());
             match check.join().ok().flatten() {
                 Some(ui) => {
                     timeline::mark(format_args!("{}'s UI answers where it last was", last.backend.label()));
+                    tracing::info!(kind, name, "the backend last shown answers where it last was");
                     answered_at_launch = Some((last, ui));
                 }
                 None => {
                     timeline::mark(format_args!("{} isn't up yet: showing This computer meanwhile", last.backend.label()));
+                    tracing::info!(kind, name, "the backend last shown isn't up yet; showing this computer meanwhile");
                     fall_back(state);
                     state.tell();
                 }
@@ -738,7 +760,8 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
             match daemon::check(known, CHECK_WAIT) {
                 Answer::Up => wait_unless_retargeted(state, &wanted, CHECK_EVERY),
                 answer => {
-                    eprintln!("silt-desktop: the daemon's web UI is {answer:?}; finding it again");
+                    let (kind, name) = (wanted.backend.kind(), wanted.backend.name());
+                    tracing::warn!(kind, name, ?answer, "the UI the window shows stopped answering; finding it again");
                     lost = true;
                 }
             }
@@ -790,12 +813,22 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
         {
             silts.forget(distribution);
         }
+        let (kind, name) = (wanted.backend.kind(), wanted.backend.name());
+        let switched = showing.as_ref().is_none_or(|shown| shown.backend != wanted.backend);
         match opened {
             Ok(()) => {
+                state.failing.recovered(WINDOW);
+                if showing.is_none() {
+                    took!(finding.elapsed(), kind, name, failures, "found the UI the window shows first");
+                } else if switched {
+                    took!(finding.elapsed(), kind, name, failures, "the window switched machines");
+                } else if showing.as_ref() == Some(&wanted) {
+                    took!(finding.elapsed(), kind, name, failures, "the window found its UI again");
+                }
                 // This computer shown because the backend last shown wasn't up isn't
                 // kept: the next launch tries that one first again.
                 let fallback = showing.is_none() && state.fell_back.load(Ordering::SeqCst);
-                if showing.as_ref().is_none_or(|shown| shown.backend != wanted.backend)
+                if switched
                     && !fallback
                     && let Some(dir) = dir
                 {
@@ -809,18 +842,20 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
                 failures = 0;
             }
             Err(error) => {
-                timeline::mark(format_args!(
-                    "could not find the UI after {} ms: {}",
-                    finding.elapsed().as_millis(),
-                    explain(&error)
-                ));
+                let (ms, reason) = (finding.elapsed().as_millis(), explain(&error));
+                timeline::mark(format_args!("could not find the UI after {ms} ms: {reason}"));
+                let news = state.failing.is_news(WINDOW, &format!("{}: {reason}", wanted.backend.id()));
                 if known.is_none() {
-                    let message = serde_json::Value::String(explain(&error));
+                    if news {
+                        tracing::error!(kind, name, ms, %reason, "the window has no UI to show; trying again");
+                    }
+                    let message = serde_json::Value::String(reason.clone());
                     let elsewhere = wanted.backend != Backend::Native;
                     if window.eval(format!("showError({message}, {elsewhere})")).is_err() {
                         return;
                     }
                 } else if let Some(was) = showing.as_ref().filter(|was| **was != wanted) {
+                    tracing::warn!(kind, name, ms, %reason, "could not switch; the window stays where it was");
                     // A switch that failed leaves the window where it was, and says why.
                     {
                         let mut target = state.target.lock().expect("lock");
@@ -837,6 +872,8 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
                         .eval(format!("window.dispatchEvent(new CustomEvent('silt-backend-failed', {{ detail: {failed} }}));"));
                     state.tell();
                     continue;
+                } else if news {
+                    tracing::warn!(kind, name, ms, %reason, "could not find the UI the window shows again; trying again");
                 }
                 wait_unless_retargeted(state, &wanted, daemon::backoff(failures));
                 failures = failures.saturating_add(1);
@@ -939,6 +976,7 @@ fn notice_stopped_distributions(state: &State) {
         }
         let ui = state.uis.lock().expect("lock").get(&backend.id()).cloned();
         if ui.is_some_and(|ui| !daemon::answers(&ui, UP_WAIT)) {
+            tracing::warn!(distribution, "a WSL distribution's daemon stopped answering");
             state.uis.lock().expect("lock").remove(&backend.id());
             stand(state, distribution, wsl::Standing::Idle);
         }
@@ -977,13 +1015,14 @@ fn ui_to_ask(state: &State, backend: &Backend, program: &Path, silts: &Silts, du
         return bring_up(state, silts, distribution).ok();
     }
     let target = Target { backend: backend.clone(), ..Target::default() };
-    match command_for(&target, program, silts).and_then(daemon::open_web) {
+    match command_for(&target, program, silts).and_then(|command| daemon::open_web(command, backend)) {
         Ok(found) => {
             state.uis.lock().expect("lock").insert(backend.id(), found.clone());
             Some(found)
         }
         Err(error) => {
-            eprintln!("silt-desktop: could not reach {} for its threads: {}", backend.label(), explain(&error));
+            let (kind, name) = (backend.kind(), backend.name());
+            tracing::debug!(kind, name, reason = %explain(&error), "could not reach a backend for its threads");
             None
         }
     }
@@ -995,11 +1034,17 @@ fn reconnect(state: &State, backend: &Backend) {
     let (Backend::Ssh(name), Some(backends)) = (backend, state.backends.get()) else {
         return;
     };
-    let (machines, name) = (backends.machines.clone(), name.clone());
-    std::thread::spawn(move || {
-        if let Err(reason) = machines.connect(&name) {
-            eprintln!("silt-desktop: could not reconnect {name}: {reason}");
+    let (machines, name, id, failing) = (backends.machines.clone(), name.clone(), backend.id(), state.failing.clone());
+    std::thread::spawn(move || match machines.connect(&name) {
+        Ok(_) => {
+            if failing.recovered(&id) {
+                tracing::info!(machine = %name, "reconnected a machine over ssh");
+            }
         }
+        Err(reason) if failing.is_news(&id, &reason) => {
+            tracing::warn!(machine = %name, %reason, "could not reconnect a machine over ssh; trying again");
+        }
+        Err(_) => {}
     });
 }
 
@@ -1029,7 +1074,7 @@ fn open_ui(target: &Target, program: &Path, silts: &Silts, state: &State) -> Res
             return Ok(ui);
         }
     }
-    command_for(target, program, silts).and_then(daemon::open_web)
+    command_for(target, program, silts).and_then(|command| daemon::open_web(command, &target.backend))
 }
 
 /// How long a backend's UI may take to answer at launch before it counts as
@@ -1051,12 +1096,13 @@ fn launch_on_what_answers(state: &Arc<State>) {
         }
         Backend::Ssh(name) => {
             timeline::mark(format_args!("{name} isn't connected yet: showing This computer meanwhile"));
+            tracing::info!(machine = %name, "the machine last shown isn't connected yet; showing this computer meanwhile");
             fall_back(state);
             if let Some(backends) = state.backends.get() {
                 let (machines, name) = (backends.machines.clone(), name.clone());
                 std::thread::spawn(move || {
                     if let Err(reason) = machines.connect(&name) {
-                        eprintln!("silt-desktop: could not connect {name}: {reason}");
+                        tracing::warn!(machine = %name, %reason, "could not connect the machine last shown");
                     }
                 });
             }
@@ -1084,6 +1130,8 @@ fn bring_up(state: &State, silts: &Silts, distribution: &str) -> Result<Url, Exn
         .filter(|ui| daemon::answers(ui, UP_WAIT))
         .or_else(|| state.remembered.get().and_then(|remembered| remembered.answering(&target)));
     if let Some(ui) = up {
+        state.failing.recovered(&id);
+        tracing::info!(distribution, "a WSL distribution's daemon answers already");
         state.uis.lock().expect("lock").insert(id, ui.clone());
         stand(state, distribution, wsl::Standing::Connected);
         return Ok(ui);
@@ -1094,12 +1142,19 @@ fn bring_up(state: &State, silts: &Silts, distribution: &str) -> Result<Url, Exn
         .ok_or_else(|| Exn::new(DesktopError::NoDistribution(distribution.to_owned())))
         .and_then(|_| {
             timeline::mark(format_args!("{label} booted in {} ms", starting.elapsed().as_millis()));
+            took!(starting.elapsed(), distribution, "WSL started the distribution");
             stand(state, distribution, wsl::Standing::Starting(wsl::Step::Silt));
-            command_for(&target, &native_silt(), silts).and_then(daemon::open_web)
+            command_for(&target, &native_silt(), silts).and_then(|command| daemon::open_web(command, &target.backend))
         });
     match started {
         Ok(ui) => {
             timeline::mark(format_args!("started {label} in {} ms", starting.elapsed().as_millis()));
+            took!(
+                starting.elapsed(),
+                distribution,
+                recovered = state.failing.recovered(&id),
+                "started a WSL distribution's daemon"
+            );
             if let Some(remembered) = state.remembered.get() {
                 remembered.keep(&target, &ui);
             }
@@ -1108,10 +1163,14 @@ fn bring_up(state: &State, silts: &Silts, distribution: &str) -> Result<Url, Exn
             Ok(ui)
         }
         Err(error) => {
-            eprintln!("silt-desktop: could not start {label}: {}", explain(&error));
+            let reason = explain(&error);
+            if state.failing.is_news(&id, &reason) {
+                let ms = starting.elapsed().as_millis();
+                tracing::warn!(distribution, ms, %reason, "could not start a WSL distribution's daemon");
+            }
             // A `silt` moved or uninstalled since it was found is looked for again next time.
             silts.forget(distribution);
-            stand(state, distribution, wsl::Standing::Failed(explain(&error)));
+            stand(state, distribution, wsl::Standing::Failed(reason));
             Err(error)
         }
     }
@@ -1182,12 +1241,18 @@ fn start_the_others(known: &[Backend], shown: &Backend, program: &Path, bring_up
                         };
                         let starting = Instant::now();
                         match daemon::run(command) {
-                            Ok(()) => timeline::mark(format_args!(
-                                "started {} in {} ms",
-                                backend.label(),
-                                starting.elapsed().as_millis()
-                            )),
-                            Err(error) => eprintln!("silt-desktop: could not start {}: {}", backend.label(), explain(&error)),
+                            Ok(()) => {
+                                timeline::mark(format_args!(
+                                    "started {} in {} ms",
+                                    backend.label(),
+                                    starting.elapsed().as_millis()
+                                ));
+                                took!(starting.elapsed(), "started this computer's daemon");
+                            }
+                            Err(error) => {
+                                let (ms, reason) = (starting.elapsed().as_millis(), explain(&error));
+                                tracing::warn!(ms, %reason, "could not start this computer's daemon");
+                            }
                         }
                     });
                 }
@@ -1221,9 +1286,11 @@ impl Silts {
         if let Some(found) = self.paths.lock().expect("lock").get(distribution) {
             return Ok(found.clone());
         }
+        let looking = Instant::now();
         let found = daemon::output_of(backends::find_silt(distribution))
             .and_then(|stdout| backends::found_silt(&String::from_utf8_lossy(&stdout)))
             .ok_or_else(|| Exn::new(DesktopError::NoSiltIn(distribution.to_owned())))?;
+        took!(looking.elapsed(), distribution, path = %found, "found silt in a WSL distribution");
         let mut paths = self.paths.lock().expect("lock");
         paths.insert(distribution.to_owned(), found.clone());
         self.save(&paths);
@@ -1244,14 +1311,14 @@ impl Silts {
         let written =
             file.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(file, backends::remember_silts(paths)));
         if let Err(error) = written {
-            eprintln!("silt-desktop: could not remember where silt is in each distribution: {error}");
+            tracing::warn!(%error, "could not remember where silt is in each distribution");
         }
     }
 }
 
 fn remember_backend(dir: &Path, backend: &Backend) {
     if let Err(error) = fs::create_dir_all(dir).and_then(|()| fs::write(dir.join(LAST_BACKEND), backend.id())) {
-        eprintln!("silt-desktop: could not remember the backend shown: {error}");
+        tracing::warn!(%error, "could not remember the backend shown");
     }
 }
 
@@ -1333,7 +1400,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{backend:?} starts: {}", explain(&error)));
             let target = Target { backend, ..Target::default() };
             let ui = command_for(&target, &program, &silts)
-                .and_then(daemon::open_web)
+                .and_then(|command| daemon::open_web(command, &target.backend))
                 .unwrap_or_else(|error| panic!("{target:?}: {}", explain(&error)));
             assert_eq!(daemon::check(&ui, CHECK_WAIT), Answer::Up, "{target:?} answers at {}", ui.origin().ascii_serialization());
         }

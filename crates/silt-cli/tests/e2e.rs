@@ -186,7 +186,7 @@ fn records_a_session_with_attributed_edits_and_survives_a_restart() {
         log.contains("Add a greeting"),
         "{log}\n{}\n{}",
         env.stdout(&["show", &thread]),
-        fs::read_to_string(env.silt_home.join("daemon.log")).unwrap_or_default()
+        fs::read_to_string(env.silt_home.join("logs").join("daemon.jsonl")).unwrap_or_default()
     );
     assert!(
         eventually(|| env.stdout(&["show", &thread]).contains("src/main.rs +17 -0")),
@@ -628,7 +628,7 @@ fn the_agent_starts_without_waiting_for_the_daemon_which_takes_over_once_it_answ
     let ran = env.run_with(&["claude"], &[("FAKE_PAUSE", "5")]);
     assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
     assert!(env.stdout(&["daemon", "status"]).starts_with("running"), "the wrapper started the daemon");
-    let log = fs::read_to_string(env.silt_home.join("daemon.log")).expect("daemon log");
+    let log = fs::read_to_string(env.silt_home.join("logs").join("daemon.jsonl")).expect("daemon log");
     assert!(log.contains("took over recording"), "the daemon took the session over mid-turn: {log}");
 
     let thread = env.thread();
@@ -641,13 +641,22 @@ fn the_agent_starts_without_waiting_for_the_daemon_which_takes_over_once_it_answ
 struct Api {
     base: String,
     token: String,
+    /// The daemon's log, for when it stops answering.
+    log: PathBuf,
 }
 
 impl Api {
     fn open(env: &Env) -> Self {
         let url = env.stdout(&["open", "--no-browser"]);
         let (base, token) = web_ui(&url);
-        Self { base: base.to_owned(), token: token.to_owned() }
+        Self { base: base.to_owned(), token: token.to_owned(), log: env.silt_home.join("logs").join("daemon.jsonl") }
+    }
+
+    /// The end of the daemon's log.
+    fn daemon_log(&self) -> String {
+        let log = fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
     }
 
     fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> (bool, serde_json::Value) {
@@ -666,7 +675,7 @@ impl Api {
 
     fn ok(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> serde_json::Value {
         let (ok, answer) = self.call(method, path, body);
-        assert!(ok, "{method} {path}: {answer}");
+        assert!(ok, "{method} {path}: {answer}\n{}", self.daemon_log());
         answer
     }
 }
@@ -949,7 +958,7 @@ fn settled_history(api: &Api, thread: &str, last: &str) -> Vec<(String, String)>
         let idle = api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "idle";
         idle && entries.iter().any(|(_, text)| text == last)
     });
-    assert!(settled, "the agent never settled on {last:?}: {entries:?}");
+    assert!(settled, "the agent never settled on {last:?}: {entries:?}\n{}", api.daemon_log());
     entries
 }
 
@@ -997,7 +1006,14 @@ fn an_acp_agent_editing_a_file_not_yet_read_has_it_read_first() {
             common::eventually(|| api.call("GET", &format!("/api/threads/{thread}/files/history?path=a/02999.txt"), None).0);
         assert!(read, "{agent}: the first scan ends");
 
-        let history = api.ok("GET", &format!("/api/threads/{thread}/files/history?path=src/main.rs"), None);
+        // The agent's edit is recorded after its tool ended, which may be
+        // after the first scan has (ADR 0169).
+        let file_history = || api.ok("GET", &format!("/api/threads/{thread}/files/history?path=src/main.rs"), None);
+        let edited = |history: &serde_json::Value| {
+            history.as_array().is_some_and(|touches| touches.iter().any(|touch| touch["by_agent"] == true))
+        };
+        assert!(common::eventually(|| edited(&file_history())), "{agent}: the agent's edit is recorded: {}", file_history());
+        let history = file_history();
         let touches = history.as_array().expect("touches");
         let (agents, others): (Vec<_>, Vec<_>) = touches.iter().partition(|touch| touch["by_agent"] == true);
         // HEAD's, imported, then what the person changed since, read once.
@@ -3666,4 +3682,59 @@ fn a_steer_while_an_agent_that_takes_steers_asks_answers_its_question() {
     assert!(said.contains(&("user", framed)), "{said:?}");
     let all = serde_json::Value::Array(history_entries(&api, &thread)).to_string();
     assert!(!all.contains("I interrupted"), "{all}");
+}
+
+/// The daemon's log as it stands, a JSON object a line.
+fn logged(env: &Env) -> Vec<serde_json::Value> {
+    let log = fs::read_to_string(env.silt_home.join("logs").join("daemon.jsonl")).unwrap_or_default();
+    log.lines().map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"))).collect()
+}
+
+#[test]
+fn the_daemons_log_says_when_it_started_loaded_answered_and_stopped() {
+    let env = Env::new();
+    let said = |msg: &str| logged(&env).into_iter().filter(|line| line["msg"] == msg).collect::<Vec<_>>();
+    fs::write(env.silt_home.join("daemon.log"), "an older build's log").expect("writes");
+    env.silt(&["daemon", "start"]);
+    let answering = || said("first turn taken; requests are answered").len() == 2;
+    assert!(common::eventually(answering), "both sides take requests: {:?}", logged(&env));
+    let started = &said("daemon starting")[0];
+    assert_eq!(started["stopped_before"], true, "a new data dir had no daemon before");
+    assert!(started["version"].is_string() && started["pid"].is_u64(), "{started}");
+    let loaded = said("loaded");
+    let agents = loaded.iter().find(|line| line["side"] == "agent").expect("the agent's side loaded");
+    assert!(agents["parts"].as_str().is_some_and(|parts| parts.contains("sessions=")), "timed by its steps: {agents}");
+    assert!(loaded.iter().any(|line| line["side"] == "files"), "{loaded:?}");
+    assert!(!env.silt_home.join("daemon.log").exists(), "an older build's log is removed");
+
+    env.silt(&["daemon", "stop"]);
+    assert_eq!(said("daemon stopped").len(), 1);
+    fs::write(env.silt_home.join("logs").join("daemon.running"), "1").expect("as a daemon killed would leave");
+    env.silt(&["daemon", "start"]);
+    assert!(common::eventually(|| said("daemon starting").len() == 2));
+    assert_eq!(said("daemon starting")[1]["stopped_before"], false, "the next run knows the last didn't stop");
+
+    let last = env.stdout(&["daemon", "logs"]);
+    assert_eq!(last.matches("daemon starting").count(), 1, "the last run alone: {last}");
+    assert!(last.contains("stopped_before=false"), "{last}");
+    assert_eq!(env.stdout(&["daemon", "logs", "--runs", "2"]).matches("daemon starting").count(), 2);
+    let json = env.stdout(&["daemon", "logs", "--json"]);
+    assert!(json.lines().all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()), "{json}");
+    assert!(env.stdout(&["daemon", "logs", "--path"]).trim_end().ends_with("daemon.jsonl"));
+
+    let wrote = env.stdout(&["daemon", "logs", "--report"]);
+    assert!(wrote.contains("the daemon's last 2 runs"), "{wrote}");
+    let report = fs::read_dir(&env.repo)
+        .expect("the directory it ran in")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "zip"))
+        .expect("a report in the directory it ran in");
+    let mut zip = zip::ZipArchive::new(fs::File::open(&report).expect("opens")).expect("a zip");
+    let mut stored = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("daemon.jsonl").expect("its log"), &mut stored).expect("reads");
+    assert_eq!(stored.matches("daemon starting").count(), 2, "{stored}");
+    let home = env.silt_home.display().to_string();
+    assert!(!stored.contains(&home), "the data dir is replaced: {stored}");
+    assert!(env.run(&["daemon", "logs", "--report", "--json"]).status.code() == Some(2), "one or the other");
 }

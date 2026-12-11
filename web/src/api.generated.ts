@@ -375,7 +375,7 @@ export type ChoiceAsked = {
  */
 value: string, label: string, description: string | null, };
 
-export type BusEvent = { "event": "threads" } | { "event": "thread", thread: string, deltas: number, } | { "event": "agent", thread: string, status: AgentStatus | null, } | { "event": "queue", thread: string, } | { "event": "agent_text", thread: string, kind: TextKind, text: string, tool_use_id: string | null, restart: boolean, 
+export type BusEvent = { "event": "threads" } | { "event": "thread", thread: string, deltas: number, } | { "event": "agent", thread: string, status: AgentStatus | null, } | { "event": "queue", thread: string, } | { "event": "files", thread: string, } | { "event": "agent_text", thread: string, kind: TextKind, text: string, tool_use_id: string | null, restart: boolean, 
 /**
  * What the agent says or thinks: how many entries the history had
  * when the words these pieces add to began, as `AgentStatus`'s
@@ -1321,6 +1321,17 @@ size: number | null,
 received: number, why: Waiting, };
 
 export type Waiting = { "state": "asking" } | { "state": "arriving" } | { "state": "uploading", from: string | null, } | { "state": "not_uploaded", from: string | null, } | { "state": "refused", reason: string, } | { "state": "not_kept", from: string | null, } | { "state": "unreachable", error: string, };
+
+export type FilesBehind = { 
+/**
+ * Files found changed and not recorded yet.
+ */
+files: number, 
+/**
+ * Whether something asked of the thread's checkouts has waited more
+ * than a moment, with no count of files to give yet.
+ */
+looking: boolean, };
 
 export type HeldFile = { path: string, 
 /**
@@ -2365,6 +2376,82 @@ parts: Array<KeptPart>, held: Array<HeldThread>,
 adopted_files: number, adopted_bytes: number, };
 
 export type Eviction = { blobs: number, bytes: number, used: number, budget: number, };
+
+export type LogsView = { 
+/**
+ * The runs the kept files hold.
+ */
+runs: number, kept_bytes: number, 
+/**
+ * The most the log keeps, its files rotated out included.
+ */
+keeps_at_most_bytes: number, 
+/**
+ * None until a daemon of this build has started.
+ */
+current: LogRun | null, };
+
+export type LogRun = { 
+/**
+ * When it started, as logged: RFC 3339 in UTC.
+ */
+started: string, version: string | null, 
+/**
+ * Whether the daemon before it stopped as asked, rather than being
+ * killed or crashing.
+ */
+stopped_before: boolean, 
+/**
+ * From its start until the agent's side answered requests.
+ */
+answered_after_ms: number | null, 
+/**
+ * The slowest step of the agent's side's start.
+ */
+slowest_step: LogStep | null, 
+/**
+ * Its warnings and errors.
+ */
+warnings: number, 
+/**
+ * The busiest side in the latest health lines.
+ */
+busiest: LogBusiest | null, 
+/**
+ * Its last few warnings and errors, the newest first.
+ */
+latest_warnings: Array<LogWarning>, };
+
+export type LogStep = { step: string, ms: number, };
+
+export type LogBusiest = { side: string, busy_pct: number, };
+
+export type LogWarning = { 
+/**
+ * RFC 3339 in UTC.
+ */
+ts: string, level: string, 
+/**
+ * What logged it: a side of the daemon (`agent`, `files`), or `page`,
+ * `web`, `agents`, `gateway`, `daemon`.
+ */
+from: string, message: string, 
+/**
+ * What it was about, where it names one: an event, a request, a view.
+ */
+subject: string | null, 
+/**
+ * How long it took or has waited, where it says.
+ */
+ms: number | null, 
+/**
+ * Its other fields, as `name=value`.
+ */
+detail: string, };
+
+export type ClientEvent = { "kind": "shown", view: string, ms: number, thread: string | null, } | { "kind": "error", message: string, source: string | null, stack: string | null, } | { "kind": "reconnected", ms: number, };
+
+export type ClientLog = { events: Array<ClientEvent>, };
 
 export type WorkspacesView = { default: WorkspaceId, 
 /**

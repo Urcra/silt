@@ -13,7 +13,13 @@ use tracing::warn;
 
 use silt_store::CheckoutId;
 
-use crate::core::{Core, CoreError, RepoBases};
+use std::time::{Duration, Instant};
+
+use crate::core::{Core, CoreError, Event, RepoBases};
+
+/// How long before a recovery that didn't happen, as with the server out
+/// of reach, is asked for again.
+const RECOVER_AGAIN: Duration = Duration::from_secs(60);
 
 impl Core {
     pub(crate) async fn recover_diverged(&mut self, family_id: FamilyId) -> Result<(), CoreError> {
@@ -50,6 +56,7 @@ impl Core {
             }
         }
         self.store.replace_deltas(family_id, &kept).await?;
+        self.log.replaced(self.side, family_id).await?;
         let last = fetched.last().map(|(seq, delta)| (*seq, delta.span.first()));
         let sync = ClientSync::new(None, kept.len() as u64, last.map_or(0, |(seq, _)| seq), last.map(|(_, id)| id), 0);
         self.replace_sync(family_id, sync);
@@ -84,9 +91,61 @@ impl Core {
         Ok(())
     }
 
+    /// Recovers the family in a turn of its own, as when a push collides
+    /// with the server's history. A checkout's change was refused because
+    /// the log holds deltas of the checkout's own actor that it never
+    /// wrote: Silt's data here is from a backup older than them, and they
+    /// were pulled before anything new was written here, so nothing
+    /// collided for the server to refuse. Without this the checkout could
+    /// record nothing more.
+    pub(crate) fn recover_later(&mut self, family: FamilyId) {
+        if self.recovering.get(&family).is_some_and(|asked| asked.elapsed() < RECOVER_AGAIN) {
+            return;
+        }
+        self.recovering.insert(family, Instant::now());
+        let job: crate::sides::Job = Box::new(move |core| {
+            Box::pin(async move {
+                if let Err(error) = core.recover_diverged(family).await {
+                    warn!(%error, %family, "could not recover a family whose checkout is older than its log");
+                }
+            })
+        });
+        // The agent's side syncs, and so recovers; it holds the family first.
+        let events = match (self.side, &self.other) {
+            (Some(crate::log_hub::Side::Files), Some(agents)) => agents.events(),
+            _ => &self.events,
+        };
+        let _ = events.send(Event::JobFor { family, job });
+    }
+
     /// Moves `from`'s checkouts and sessions here to `to`, with fresh actors,
     /// and records what is on disk as `to`'s changes.
     async fn move_work(&mut self, from: ThreadId, to: ThreadId) -> Result<(), CoreError> {
+        let moved: HashSet<CheckoutId> =
+            self.checkouts.iter().filter(|(_, checkout)| checkout.record.thread == from).map(|(id, _)| *id).collect();
+        for session in &mut self.sessions {
+            if session.record.thread == from || moved.contains(&session.record.checkout_id) {
+                session.record.thread = to;
+            }
+        }
+        let family = self.threads.get(&to).map(|record| record.family);
+        // The checkouts are the files' side's to move, once it has read the
+        // family as the server had it.
+        self.send_files(move |files| {
+            Box::pin(async move {
+                if let Err(error) = files.move_checkouts(family, from, to).await {
+                    warn!(%error, %from, %to, "could not move a thread's checkouts to its recovery");
+                }
+            })
+        })
+        .await;
+        Ok(())
+    }
+
+    async fn move_checkouts(&mut self, family: Option<FamilyId>, from: ThreadId, to: ThreadId) -> Result<(), CoreError> {
+        if let (Some(family), Some(_)) = (family, self.side) {
+            self.reload_family(family).await?;
+        }
         let ids: Vec<CheckoutId> =
             self.checkouts.iter().filter(|(_, checkout)| checkout.record.thread == from).map(|(id, _)| *id).collect();
         for id in ids {
@@ -97,13 +156,7 @@ impl Core {
             checkout.record.thread = to;
             checkout.record.actor = actor;
             checkout.bridge = Bridge::new(actor, to, BTreeMap::new());
-            for session in self.sessions.iter_mut().filter(|session| session.record.checkout_id == id) {
-                session.record.thread = to;
-            }
             self.rescan(id).await?;
-        }
-        for session in self.sessions.iter_mut().filter(|session| session.record.thread == from) {
-            session.record.thread = to;
         }
         Ok(())
     }

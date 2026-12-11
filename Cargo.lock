@@ -6340,6 +6340,7 @@ dependencies = [
  "silt-llm",
  "silt-local",
  "silt-log",
+ "silt-logging",
  "silt-mcp",
  "silt-os",
  "silt-plugin",
@@ -6359,6 +6360,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -6410,6 +6412,7 @@ dependencies = [
  "silt-llm",
  "silt-local",
  "silt-log",
+ "silt-logging",
  "silt-mcp",
  "silt-media",
  "silt-os",
@@ -6438,6 +6441,7 @@ dependencies = [
  "ts-rs",
  "uuid",
  "web-push-native",
+ "zip",
 ]
 
 [[package]]
@@ -6496,6 +6500,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "webpki-roots 1.0.12",
 ]
 
@@ -6557,6 +6562,17 @@ dependencies = [
  "silt-types",
  "similar",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "silt-logging"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "time",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
