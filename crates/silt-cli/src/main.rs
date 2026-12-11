@@ -215,7 +215,7 @@ enum Command {
         #[command(subcommand)]
         command: access::AccessCommand,
     },
-    /// Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them
+    /// Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them, and those handed to the agent, which holds them
     Credential {
         #[command(subcommand)]
         command: credential::CredentialCommand,
@@ -817,9 +817,12 @@ enum OrgCommand {
         /// The most devices its sandboxes get: none, relayed, named or all_usb
         #[arg(long)]
         devices: Option<String>,
-        /// What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent
+        /// What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed
         #[arg(long)]
         refuse: Option<String>,
+        /// A credential each member is expected to hand the agent, as `<name>=<what it is and where to get it>`; give it again for each. The secret is never in the policy
+        #[arg(long)]
+        expect_handed: Vec<String>,
         /// Agents' own sandboxes may not run inside Silt's
         #[arg(long)]
         no_nested: bool,
@@ -1224,6 +1227,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 network,
                 devices,
                 refuse,
+                expect_handed,
                 no_nested,
                 ask_folders,
                 plugin_install,
@@ -1268,6 +1272,7 @@ fn run() -> Result<(), Exn<CliError>> {
                     network: reach.network,
                     devices: reach.devices,
                     refuse: reach.refuse,
+                    expect_handed: workspace::parse_expected(&expect_handed)?,
                     no_nested,
                     folders,
                     plugins,

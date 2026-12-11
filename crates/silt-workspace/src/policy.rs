@@ -165,6 +165,11 @@ pub struct Policy {
     /// What of the machine may never be handed to the sandbox.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub refuse: BTreeSet<Extra>,
+    /// Credentials each person is expected to hand the agent themselves, by
+    /// name, each with what it is and where to get it (ADR 0170). The
+    /// secret is never in a policy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect_handed: BTreeMap<String, String>,
     /// The agent's own sandbox may not run inside Silt's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_nested: bool,
@@ -276,6 +281,13 @@ impl Policy {
             docker: self.docker || other.docker,
             ssh_agent: self.ssh_agent || other.ssh_agent,
             refuse: both(&self.refuse, &other.refuse),
+            // Both expect theirs; an org's description holds.
+            expect_handed: self
+                .expect_handed
+                .iter()
+                .chain(&other.expect_handed)
+                .map(|(name, about)| (name.clone(), about.clone()))
+                .collect(),
             no_nested: self.no_nested || other.no_nested,
             folders,
             folder_layers,

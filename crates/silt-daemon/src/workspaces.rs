@@ -276,6 +276,44 @@ impl Core {
         }
     }
 
+    pub(crate) fn credentials_view(&self) -> crate::protocol::CredentialsView {
+        let gateway = crate::credentials::load(&self.data_dir)
+            .into_iter()
+            .filter(|stored| stored.plugin.is_none())
+            .map(|stored| crate::protocol::GatewayCredentialView {
+                from: crate::handed::source_text(&stored.source),
+                name: stored.name,
+                workspace: stored.workspace,
+                host: stored.host,
+                path: stored.path,
+                header: stored.header,
+                placeholder: stored.placeholder,
+            })
+            .collect();
+        let all = crate::handed::load(&self.data_dir);
+        let workspaces = self.workspaces();
+        let (mut handed, mut expected) = (Vec::new(), Vec::new());
+        for workspace in &workspaces.workspaces {
+            let reach = silt_workspace::Reach::of(&self.effective_policy(workspace));
+            let (views, missing) = crate::handed::shown(&all, workspace.id.as_str(), &reach);
+            handed.extend(views);
+            expected.extend(missing);
+        }
+        handed.extend(
+            all.iter()
+                .filter(|stored| !workspaces.workspaces.iter().any(|workspace| workspace.id.as_str() == stored.workspace))
+                .map(|stored| {
+                    let mut view =
+                        crate::handed::shown(std::slice::from_ref(stored), &stored.workspace, &silt_workspace::Reach::default())
+                            .0
+                            .remove(0);
+                    view.refused = Some(format!("there's no workspace {}", stored.workspace));
+                    view
+                }),
+        );
+        crate::protocol::CredentialsView { gateway, handed, expected }
+    }
+
     /// Replaces the workspaces with `workspaces`, checked first.
     pub(crate) fn set_workspaces(&mut self, workspaces: Workspaces) -> Result<(), CoreError> {
         let workspaces = tidied(workspaces).keeping_org_parts(&self.workspaces()).map_err(invalid)?;

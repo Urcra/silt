@@ -28,8 +28,8 @@ pub use record_limit::{
     BadRecordLimit, MAX_RECORD_LIMIT_MIB, ProjectSettings, ProjectsSettings, RecordLimit, check_record_limit, record_limit,
 };
 pub use sandbox::{
-    ALWAYS_BLOCKED, Cidr, ExtraDir, ExtraRepo, Mount, MountKind, PathDir, Relay, RunPaths, SandboxPlan, expand_home, plan,
-    subtract,
+    ALWAYS_BLOCKED, Cidr, ExtraDir, ExtraRepo, HandedFile, Mount, MountKind, PathDir, Relay, RunPaths, SandboxPlan, expand_home,
+    handed_at, handed_refusal, plan, subtract,
 };
 pub use seatbelt::{SeatbeltPaths, profile as seatbelt_profile};
 pub use workspace::{

@@ -297,6 +297,7 @@ impl Request {
             | Self::Subfolders { .. }
             | Self::RunRules { .. }
             | Self::SetWorkspaces { .. }
+            | Self::Credentials
             | Self::AssignProject { .. }
             | Self::ProjectHome { .. }
             | Self::SetRecordLimit(_)

@@ -486,6 +486,8 @@ struct Launched {
     command: Command,
     served: Vec<tokio::task::JoinHandle<()>>,
     scratch: Scratch,
+    /// The copies of what's handed to the agent, removed when the run ends.
+    handed: silt_daemon::handed::Copies,
 }
 
 fn epoch_ms() -> i64 {
@@ -554,7 +556,8 @@ impl Run<'_> {
                 None => Default::default(),
             };
             let reach = self.held.reach.clone().map(|reach| silt_daemon::folders::widened(reach, &folders));
-            let Launched { command, served, scratch } = self.command(start.clone(), args, recording, reach.as_ref(), attempt)?;
+            let Launched { command, served, scratch, handed } =
+                self.command(start.clone(), args, recording, reach.as_ref(), attempt)?;
             let started = epoch_ms();
             let resumable = match &start {
                 Start::New { id } | Start::Primed { id, .. } => id.clone(),
@@ -579,6 +582,7 @@ impl Run<'_> {
                 task.abort();
             }
             drop(scratch);
+            drop(handed);
             let Some(id) = resumable.filter(|_| restarted) else { return Ok(status) };
             let now = silt_daemon::folders::still_allowed(
                 silt_daemon::folders::granted(&data, self.thread, run.as_deref(), epoch_ms()),
@@ -617,6 +621,7 @@ impl Run<'_> {
         fs::create_dir_all(&scratch).or_raise(|| CliError("cannot create a directory for the run".into()))?;
         let kept_scratch = Scratch(scratch.clone());
         let mut served = Vec::new();
+        let mut handed = silt_daemon::handed::Copies::default();
         let home = silt_os::home_dir();
         let native = self.agent.native();
         let skills = agent_conventions::discover_skills(self.checkout, home.as_deref());
@@ -732,8 +737,12 @@ impl Run<'_> {
                     eprintln!("silt: the credential {name} has no secret to add; `silt credential list` says why");
                 }
                 for why in &sandboxed.refused {
-                    eprintln!("silt: a folder the workspace names is left out of the sandbox: {why}");
+                    eprintln!("silt: left out of the sandbox: {why}");
                 }
+                for note in &sandboxed.expected {
+                    eprintln!("silt: {note}");
+                }
+                handed = std::mem::take(&mut sandboxed.handed);
                 let handle = recording.handle();
                 for outside in sandboxed.outside.drain(..) {
                     // Served while the agent runs, and dropped with this process.
@@ -757,7 +766,7 @@ impl Run<'_> {
             }
         };
         command.current_dir(self.cwd);
-        Ok(Launched { command, served, scratch: kept_scratch })
+        Ok(Launched { command, served, scratch: kept_scratch, handed })
     }
 }
 

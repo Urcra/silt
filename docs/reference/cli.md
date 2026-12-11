@@ -412,7 +412,8 @@ Set the org's policy for agents started on members' machines (admins); rules not
 - `--connectors <CONNECTORS>`: The page connectors its projects' pages may call, comma-separated
 - `--network <NETWORK>`: The most network its sandboxes get: none, gateway, full or host
 - `--devices <DEVICES>`: The most devices its sandboxes get: none, relayed, named or all_usb
-- `--refuse <REFUSE>`: What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent
+- `--refuse <REFUSE>`: What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed
+- `--expect-handed <EXPECT_HANDED>`: A credential each member is expected to hand the agent, as `<name>=<what it is and where to get it>`; give it again for each. The secret is never in the policy
 - `--no-nested`: Agents' own sandboxes may not run inside Silt's
 - `--ask-folders <ASK_FOLDERS>`: The folders agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; members' own rules only tighten these
 - `--plugin-install <PLUGIN_INSTALL>`: A plugin the org installs and keeps on in its workspaces, as `<id>=<git-url>#<commit>`; give it again for each
@@ -556,7 +557,8 @@ Change a workspace's rules; those its org sets apply as well
 - `--gpu <GPU>`: Its sandboxes get the GPU: on or off
 - `--docker <DOCKER>`: Its sandboxes get the Docker socket, which is root on this machine: on or off
 - `--ssh-agent <SSH_AGENT>`: Its sandboxes get your SSH agent, which signs as you anywhere: on or off
-- `--refuse <REFUSE>`: What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent; or `none`
+- `--refuse <REFUSE>`: What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed; or `none`
+- `--expect-handed <EXPECT_HANDED>`: A credential each person is expected to hand its agents, as `<name>=<what it is and where to get it>`; give it again for each, or `none`
 - `--nested <NESTED>`: Agents' own sandboxes may run inside Silt's: on or off
 
 ### `silt workspace env`
@@ -609,7 +611,7 @@ Take a folder back from a thread's agents; they lose it when their turn ends
 
 ## `silt credential`
 
-Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them
+Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them, and those handed to the agent, which holds them
 
 ### `silt credential add`
 
@@ -624,9 +626,18 @@ Add one; the secret is read from stdin, unless `--command` prints it
 - `--command <COMMAND>`: A command run on this machine, outside the sandbox, that prints the secret when a run starts, such as `gh auth token`
 - `--placeholder <PLACEHOLDER>`: A variable the sandbox gets a placeholder in, for tools that want one before they send anything, such as `GH_TOKEN`
 
+### `silt credential hand`
+
+Hand the agent files it holds itself, such as a lab's shared SSH key: every sandboxed run in the workspace can read them, and use them wherever its network reaches
+
+- `<NAME>`: Its name, such as `lab-ssh`
+- `--workspace <WORKSPACE>`: The workspace whose agents hold it, by id
+- `--file <FILE>`: `<path in the sandbox>=<file>`, such as `~/.ssh/id_ed25519=./lab-key`; read now and kept in the keyring. Give it again for each file
+- `--command <COMMAND>`: `<path in the sandbox>=<command>`, a command run on this machine, outside the sandbox, that prints the file as each run starts. Give it again for each file
+
 ### `silt credential list`
 
-List them, without their secrets
+List them, without their secrets, and those a workspace's rules expect handed to the agent that aren't
 
 ### `silt credential remove`
 

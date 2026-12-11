@@ -161,6 +161,7 @@ The first resume or fork of such a thread imports the commit's tree before check
 | `servers.json` | One sign-in per server, the first being the default |
 | `storage.json` | How much disk the blobs kept as files may take (`blob_budget_gib`, 20 by default), read at each sweep ([ADR 0155](adr/0155-evicting-local-blobs-the-server-has.md)) |
 | `credentials.json`, `gateway/` | The credentials Silt's gateway adds for each workspace's sandboxed agents, their secrets in the keyring, and the gateway's certificate authority ([ADR 0093](adr/0093-silt-sandboxes-the-agents-it-starts.md)) |
+| `handed.json` | The credentials handed to each workspace's sandboxed agents: their files' paths in the sandbox and where their contents come from, the contents in the keyring or printed by a command. Each run's copies live in the runtime folder, `$XDG_RUNTIME_DIR/silt-handed-<hash>/`, until it ends ([ADR 0170](adr/0170-a-person-may-hand-a-credential-to-the-agent.md)) |
 | `devices/` | The sockets of the adb relays the daemon holds for threads' sandboxes |
 | `access/<thread>.jsonl` | What the gateway let through and refused for a thread's sandboxes, which its Access tab reads |
 | `secrets`, `redaction-key`, `agents.json`, `agent-env` | Extra values to redact, the key their placeholders are made with, your own ACP agents, and the environment variables passed to agents |
