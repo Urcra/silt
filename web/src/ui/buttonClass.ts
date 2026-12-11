@@ -23,7 +23,8 @@ export type ButtonSize = keyof typeof SIZE
 /** A button's look, also for links that act as buttons; at least 44 px tall on a phone. */
 export function buttonClass(variant: ButtonVariant = 'secondary', size: ButtonSize = 'md'): string {
   return cx(
-    'inline-flex shrink-0 items-center gap-1.5 rounded-sm border font-medium whitespace-nowrap transition-colors duration-100 disabled:cursor-not-allowed max-md:min-h-11',
+    'silt-btn inline-flex shrink-0 items-center gap-1.5 rounded-sm border font-medium whitespace-nowrap transition-colors duration-100 disabled:cursor-not-allowed max-md:min-h-11',
+    variant === 'primary' && 'silt-btn-primary',
     SIZE[size],
     BUTTON[variant],
   )

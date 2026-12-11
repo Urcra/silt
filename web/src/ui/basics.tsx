@@ -93,7 +93,10 @@ export type Tone = keyof typeof TONE
 /** A short label: a status, a kind, a count. */
 export function Tag({ tone = 'neutral', children, className }: { tone?: Tone; children: ReactNode; className?: string }) {
   return (
-    <span className={cx('inline-flex items-center rounded-sm px-1.5 font-mono text-label', TONE[tone], className)}>
+    <span
+      data-tone={tone}
+      className={cx('silt-tag inline-flex items-center rounded-sm px-1.5 font-mono text-label', TONE[tone], className)}
+    >
       {children}
     </span>
   )
@@ -142,7 +145,11 @@ export function Banner({
   urgent?: boolean
 }) {
   return (
-    <div role={urgent ? 'alert' : 'status'} className={cx('flex items-start gap-2 rounded-md px-3 py-2 text-sm', TONE[tone])}>
+    <div
+      role={urgent ? 'alert' : 'status'}
+      data-tone={tone}
+      className={cx('silt-banner flex items-start gap-2 rounded-md px-3 py-2 text-sm', TONE[tone])}
+    >
       <Icon name={tone === 'danger' || tone === 'warn' ? 'alert' : 'info'} className="mt-0.5 shrink-0" />
       <div className="min-w-0">{children}</div>
     </div>

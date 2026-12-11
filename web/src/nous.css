@@ -116,6 +116,7 @@
     background: var(--bg);
     color: var(--fg-1);
     font-family: var(--font-sans);
+    caret-color: var(--ch-caret, auto);
   }
 
   body {
@@ -125,8 +126,8 @@
   }
 
   ::selection {
-    background: var(--accent-tint);
-    color: var(--fg-1);
+    background: var(--ch-selection-bg, var(--accent-tint));
+    color: var(--ch-selection-fg, var(--fg-1));
   }
 
   :focus-visible {

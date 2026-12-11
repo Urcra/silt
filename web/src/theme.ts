@@ -5,10 +5,11 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { type AppearanceMode, type AppearanceSettings, type ThemeCatalog, api } from './api'
+import { type AppearanceMode, type AppearanceSettings, type ThemeCatalog, type ThemeIconsView, api } from './api'
 import { tellDesktopTheme } from './desktop'
 import { keys } from './query'
 import { hosted } from './served'
+import { clearPreviewIcons, setPreviewIcons, setThemeIcons } from './ui/iconTheme'
 
 export type Theme = AppearanceMode
 
@@ -17,6 +18,8 @@ const MODE_KEY = 'silt-theme'
 const PICK_KEY = 'silt-theme-pick'
 /** The last CSS shown, so the hosted app's next page starts in it. */
 const CSS_KEY = 'silt-theme-css'
+/** The last icon settings shown, for hosted startup. */
+const ICONS_KEY = 'silt-theme-icons'
 /** Set once a mode kept by the browser has moved to the daemon. */
 const MOVED_KEY = 'silt-theme-moved'
 export const THEMES: Theme[] = ['system', 'light', 'dark']
@@ -73,9 +76,13 @@ function styleElement(id: string): HTMLStyleElement {
 }
 
 /** The theme's CSS, after nous.css; it ends any preview. */
-export function injectThemeCss(css: string) {
+export function injectThemeCss(css: string, lightIcons?: ThemeIconsView, darkIcons?: ThemeIconsView) {
   const style = styleElement('silt-theme')
   if (style.textContent !== css) style.textContent = css
+  if (lightIcons || darkIcons) {
+    setThemeIcons(lightIcons, darkIcons)
+    if (hosted()) write(ICONS_KEY, JSON.stringify({ light: lightIcons, dark: darkIcons }))
+  }
   if (hosted()) write(CSS_KEY, css)
   endPreview()
 }
@@ -83,18 +90,21 @@ export function injectThemeCss(css: string) {
 let previewing: { mode: string | undefined } | null = null
 
 /** Shows `css` over the theme until `endPreview`, in its own appearance. */
-export function previewTheme(css: string, appearance: string) {
+export function previewTheme(css: string, appearance: string, icons?: ThemeIconsView) {
   previewing ??= { mode: document.documentElement.dataset.theme }
   styleElement('silt-theme-preview').textContent = css
   document.documentElement.dataset.theme = appearance
+  if (icons) setPreviewIcons(icons)
 }
 
 export function endPreview() {
   document.getElementById('silt-theme-preview')?.remove()
-  if (!previewing) return
-  if (previewing.mode === undefined) delete document.documentElement.dataset.theme
-  else document.documentElement.dataset.theme = previewing.mode
-  previewing = null
+  if (previewing) {
+    if (previewing.mode === undefined) delete document.documentElement.dataset.theme
+    else document.documentElement.dataset.theme = previewing.mode
+    previewing = null
+  }
+  clearPreviewIcons()
 }
 
 /** At startup: a daemon's page has its theme already; the hosted app's comes from this browser. */
@@ -103,6 +113,15 @@ export function startTheme() {
   applyMode(storedTheme())
   const css = read(CSS_KEY)
   if (css) styleElement('silt-theme').textContent = css
+  const icons = read(ICONS_KEY)
+  if (icons) {
+    try {
+      const parsed = JSON.parse(icons) as { light?: ThemeIconsView; dark?: ThemeIconsView }
+      setThemeIcons(parsed.light, parsed.dark)
+    } catch {
+      // Ignored; the next themeCss fetch refreshes them.
+    }
+  }
 }
 
 const pickHeard = new Set<() => void>()
@@ -167,7 +186,7 @@ export function useThemeSync() {
     enabled: hosted() || catalog.isSuccess,
   })
   useEffect(() => {
-    if (typeof css.data?.css === 'string') injectThemeCss(css.data.css)
+    if (typeof css.data?.css === 'string') injectThemeCss(css.data.css, css.data.light_icons, css.data.dark_icons)
   }, [css.data])
   const shown = useShownTheme()
   useEffect(() => {
@@ -192,13 +211,13 @@ export function useThemeSync() {
   }, [daemonMode])
 }
 
-/** Previews a theme from the palette: its CSS, fetched as the highlight lands on it. */
+/** Previews a theme from the palette: its CSS and icons, fetched as the highlight lands on it. */
 let previewAsked = 0
 export function previewThemeById(id: string, appearance: string) {
   const asked = ++previewAsked
   const pick = appearance === 'light' ? { light: id } : { dark: id }
-  void api.themeCss(pick).then(({ css }) => {
-    if (asked === previewAsked) previewTheme(css, appearance)
+  void api.themeCss(pick).then(({ css, light_icons, dark_icons }) => {
+    if (asked === previewAsked) previewTheme(css, appearance, appearance === 'light' ? light_icons : dark_icons)
   })
 }
 

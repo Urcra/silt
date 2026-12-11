@@ -15,6 +15,7 @@ import type {
   TextSettings,
   ThemeCatalog,
   ThemeDetail,
+  ThemeIconsView,
   ThemeSaved,
   AgentChoices,
   AgentUsage,
@@ -677,7 +678,12 @@ export const api = {
     const { text, ...themes } = pick
     const query = new URLSearchParams(Object.entries(themes).filter((entry): entry is [string, string] => Boolean(entry[1])))
     if (text) query.set('text', JSON.stringify(text))
-    return request<{ css: string; mode: AppearanceMode }>('GET', `/api/themes/css${query.size ? `?${query}` : ''}`)
+    return request<{
+      css: string
+      mode: AppearanceMode
+      light_icons?: ThemeIconsView
+      dark_icons?: ThemeIconsView
+    }>('GET', `/api/themes/css${query.size ? `?${query}` : ''}`)
   },
   setAppearance: (settings: AppearanceSettings) => request<string>('PUT', '/api/appearance', settings),
   importTheme: (text: string) => request<ThemeSaved>('POST', '/api/themes/import', { text }),

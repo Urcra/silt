@@ -251,8 +251,15 @@ async fn theme_css(
         text: query.text.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default(),
         ..defaults
     };
-    let css = silt_proto::theme::css(&theme_entries(&server, &browser).await, &settings);
-    Json(json!({ "css": css, "mode": "system", "motion": settings.text.motion_attribute() })).into_response()
+    let bundle = silt_proto::theme::bundle(&theme_entries(&server, &browser).await, &settings);
+    Json(json!({
+        "css": bundle.css,
+        "mode": "system",
+        "motion": settings.text.motion_attribute(),
+        "light_icons": bundle.light_icons,
+        "dark_icons": bundle.dark_icons,
+    }))
+    .into_response()
 }
 
 async fn status(State(server): State<Server>, Extension(browser): Extension<Browser>) -> Response {

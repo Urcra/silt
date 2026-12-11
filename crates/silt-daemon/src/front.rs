@@ -74,8 +74,14 @@ impl Themes {
         self.watch();
         let appearance = crate::theme::appearance(&self.data_dir);
         let motion = text.as_ref().unwrap_or(&appearance.text).motion_attribute();
-        let css = crate::theme::css(&self.data_dir, light, dark, text);
-        serde_json::json!({ "css": css, "mode": appearance.mode, "motion": motion })
+        let bundle = crate::theme::bundle(&self.data_dir, light, dark, text);
+        serde_json::json!({
+            "css": bundle.css,
+            "mode": appearance.mode,
+            "motion": motion,
+            "light_icons": bundle.light_icons,
+            "dark_icons": bundle.dark_icons,
+        })
     }
 
     /// Tells every page when a theme file is saved, so a theme's author sees

@@ -1,6 +1,12 @@
-// One inline-SVG icon set: 16 px, 1.4 stroke, drawn in the current color.
+// One inline-SVG icon set: 16 px, drawn in the current color. Themes can pick
+// the built-in `nous`, `hud` or `sharp` style, stroke weight, and per-icon SVG
+// path overrides (ADR 0174).
 
 import type { ReactNode, SVGProps } from 'react'
+import type { ThemeIconsView } from '../api.generated'
+import { cx } from './cx'
+import { useActiveIcons } from './iconTheme'
+import { HUD_PATHS } from './iconsHud'
 
 const PATHS = {
   thread: <path d="M3 4h10M3 8h10M3 12h6" />,
@@ -168,7 +174,30 @@ const PATHS = {
 export type IconName = keyof typeof PATHS
 
 /** Decoration unless `label` names it. */
-export function Icon({ name, label, ...props }: { name: IconName; label?: string } & SVGProps<SVGSVGElement>) {
+export function Icon({
+  name,
+  label,
+  className,
+  themeIcons,
+  ...props
+}: { name: IconName; label?: string; themeIcons?: ThemeIconsView } & SVGProps<SVGSVGElement>) {
+  const active = useActiveIcons()
+  const icons = themeIcons ?? active
+  const custom = icons.overrides?.[name]
+  const glyph =
+    custom && custom.length > 0 ? (
+      <>
+        {custom.map((d, index) => (
+          <path key={index} d={d} />
+        ))}
+      </>
+    ) : icons.style === 'hud' ? (
+      HUD_PATHS[name]
+    ) : (
+      PATHS[name]
+    )
+  const stroke = themeIcons ? (themeIcons.stroke === 'thin' ? 1.15 : themeIcons.stroke === 'bold' ? 1.75 : 1.4) : undefined
+  const sharp = themeIcons ? themeIcons.style === 'hud' || themeIcons.style === 'sharp' : undefined
   return (
     <svg
       width="16"
@@ -176,15 +205,16 @@ export function Icon({ name, label, ...props }: { name: IconName; label?: string
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.4"
-      strokeLinecap="round"
-      strokeLinejoin="round"
+      strokeWidth={stroke ?? 1.4}
+      strokeLinecap={sharp === undefined ? 'round' : sharp ? 'square' : 'round'}
+      strokeLinejoin={sharp === undefined ? 'round' : sharp ? 'miter' : 'round'}
+      className={cx(!themeIcons && 'silt-icon', className)}
       aria-hidden={label ? undefined : true}
       role={label ? 'img' : undefined}
       aria-label={label}
       {...props}
     >
-      {PATHS[name]}
+      {glyph}
     </svg>
   )
 }
