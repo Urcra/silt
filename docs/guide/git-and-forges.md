@@ -12,7 +12,7 @@ silt project set --git-notes push    # and push the notes to origin
 silt project set --git-notes off
 ```
 
-Changing it takes an owner of the project's org, as its other defaults do; Add a project in the web UI has the same choice. A project no server knows reads the clone's own setting instead: `git config silt.notes local`.
+Changing it takes an admin of the org, as its other defaults do; Add a project in the web UI has the same choice. A project no server knows reads the clone's own setting instead: `git config silt.notes local`.
 
 Notes stay in the clone until the project says `push`, since they show the thread's title and prompts to whoever can read the repository. Read them with git:
 ```sh

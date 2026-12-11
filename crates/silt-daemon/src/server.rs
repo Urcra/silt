@@ -466,7 +466,16 @@ pub(crate) async fn turn(
         Event::BlobFetched { hash, result } => core.blob_fetched(hash, result).await,
         Event::Done(done) => core.done(*done).await,
         Event::Listed { server, listing, requested } => core.listed(&server, listing, requested).await,
-        Event::OrgPolicies { server, policies } => core.org_policies_fetched(&server, policies).await,
+        Event::LeaveSent { server, heard } => core.leave_sent(&server, heard),
+        Event::Departed { server } => {
+            if let Err(error) = core.departed(&server, crate::core::now_ms(), true) {
+                tracing::warn!(%error, "could not free the workspace of an org this person is no longer in");
+            }
+        }
+        Event::OrgPolicy { server, org, policy, claims, sync, defaults } => {
+            core.org_policy_fetched(&server, org, *policy, claims.clone(), *defaults).await;
+            core.org_sync_fetched(&server, sync, claims).await;
+        }
         Event::Personal(synced) => core.personal_synced(*synced).await,
         Event::NotesSettings { server, projects } => core.notes_settings_read(&server, projects),
         Event::Control(event) => core.control_event(event).await,
@@ -534,7 +543,9 @@ fn label(event: &Event) -> String {
         Event::BlobFetched { .. } => "BlobFetched",
         Event::Done(_) => "Done",
         Event::Listed { .. } => "Listed",
-        Event::OrgPolicies { .. } => "OrgPolicies",
+        Event::OrgPolicy { .. } => "OrgPolicy",
+        Event::LeaveSent { .. } => "LeaveSent",
+        Event::Departed { .. } => "Departed",
         Event::Personal(_) => "Personal",
         Event::Discovered { .. } => "Discovered",
         Event::Importing { .. } => "Importing",

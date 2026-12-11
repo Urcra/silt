@@ -53,6 +53,7 @@ pub mod lan;
 mod large_change;
 mod large_scan;
 mod large_writes;
+pub mod leave;
 mod lifecycle;
 mod live;
 mod load;

@@ -796,3 +796,35 @@ fn reads_a_threads_files_with_no_device_online(laptop_only_commit: bool) {
     let outside = browser.call("POST", &files, Some(serde_json::json!({"op": "read", "path": "README.md"})));
     assert!(outside["text"].is_null(), "outside its globs: {outside}");
 }
+
+#[test]
+fn an_artifact_published_from_a_thread_kept_here_has_a_page_on_the_server() {
+    let world = world();
+    let laptop = &world.laptop;
+    // The org takes published artifacts, and no threads (ADR 0172).
+    world.server.admin(&["sync", "--threads", "off", "--artifacts", "on"]);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let started = laptop.web(
+        "POST",
+        "/api/agents/start",
+        Some(serde_json::json!({"clone": laptop.repo, "agent": "v1", "prompt": "Artifact"})),
+    );
+    let thread = started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("thread").to_owned());
+    let mut shown = Vec::new();
+    assert!(
+        eventually(|| {
+            shown = artifacts(laptop, &thread);
+            shown.len() == 1
+        }),
+        "the laptop keeps it"
+    );
+    let id = shown[0]["id"].as_str().expect("id").to_owned();
+    let url = laptop.stdout(&["thread", "publish", &thread, &id]).trim().to_owned();
+    assert!(url.starts_with(&format!("{}/p/", world.server.url)), "{url}");
+    let (status, _, page) = fetch(&url, &[]);
+    assert_eq!(status, "200", "{page}");
+    assert!(page.contains("published by owner"), "{page}");
+    let (_, _, content) = fetch(&format!("{url}/content"), &[]);
+    assert!(content.contains("Rescan benchmark"), "{content}");
+    assert!(!world.home.stdout(&["log"]).contains(&thread[..8]), "the thread itself stays on the laptop");
+}

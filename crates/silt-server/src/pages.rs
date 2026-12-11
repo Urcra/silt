@@ -410,7 +410,7 @@ pub(crate) struct SignupQuery {
 
 async fn may_sign_up(server: &Server, invite: Option<&str>) -> bool {
     match invite {
-        Some(invite) => accounts::invite(server.db(), invite).await.ok().flatten().is_some(),
+        Some(invite) => accounts::invite(server.db(), invite).await.unwrap_or(false),
         None => server.config().signup.policy == SignupPolicy::Open,
     }
 }
@@ -490,7 +490,7 @@ pub(crate) async fn signup(State(server): State<Server>, headers: HeaderMap, For
             {
                 return error_page(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Your account exists, but joining the invite's org failed.",
+                    "Your account exists, but the invite couldn't be marked used.",
                 );
             }
             start_session(&server, user, &next).await

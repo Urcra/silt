@@ -1270,8 +1270,8 @@ pub enum Request {
         thread: String,
         change: StateChange,
     },
-    /// The person's orgs, their members, teams and projects.
-    Orgs,
+    /// The server's org, its members and projects (ADR 0172).
+    Org,
     /// Which kinds of notification notify the person, on the server.
     NotificationSettings,
     NotificationSetting {
@@ -1334,9 +1334,30 @@ pub enum Request {
     DeviceRevoke {
         id: String,
     },
-    /// Changes an org, a team or a project's place, on the server.
+    /// Changes the server's org or a project's settings, on the server.
     OrgChange {
         change: silt_proto::OrgChange,
+    },
+    /// What lowering the server's sync to `sync` would move to its trash.
+    SyncLowering {
+        sync: silt_proto::OrgSync,
+    },
+    /// The org's people, invites and former members, for its admins.
+    People,
+    /// Publishes one version of an artifact to its thread's server, without
+    /// the thread (ADR 0172); the latest when `version` is none.
+    PublishToServer {
+        thread: String,
+        artifact: String,
+        version: Option<u32>,
+    },
+    /// Leaves the org of `server`, the default server's when `None`: at once
+    /// on this machine, and on the server when it next hears from it.
+    LeaveOrg {
+        server: Option<String>,
+    },
+    PeopleChange {
+        change: silt_proto::PeopleChange,
     },
     /// Makes the clone at `path` this machine's clone of its project.
     AddClone {
@@ -3298,6 +3319,9 @@ pub struct WorkspaceView {
     /// Its own rules and its org's, together.
     pub effective: silt_workspace::Policy,
     pub projects: Vec<WorkspaceProject>,
+    /// Its person left its org, and the server hasn't heard yet.
+    #[serde(default)]
+    pub leave_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3654,10 +3678,19 @@ mod tests {
             silt_proto::Startable::decl(&config),
             silt_proto::InboxRead::decl(&config),
             silt_proto::OrgChange::decl(&config),
+            silt_proto::OrgSync::decl(&config),
+            silt_proto::SyncLowering::decl(&config),
+            silt_proto::OrgPeople::decl(&config),
+            silt_proto::Person::decl(&config),
+            silt_proto::Machine::decl(&config),
+            silt_proto::InviteInfo::decl(&config),
+            silt_proto::FormerMember::decl(&config),
+            silt_proto::PeopleChange::decl(&config),
+            silt_proto::PeopleReply::decl(&config),
+            silt_proto::Published::decl(&config),
             silt_proto::OrgInfo::decl(&config),
             silt_proto::OrgMember::decl(&config),
             silt_proto::OrgRole::decl(&config),
-            silt_proto::TeamInfo::decl(&config),
             silt_proto::Presence::decl(&config),
             silt_proto::PresenceReply::decl(&config),
             silt_proto::ThreadStatus::decl(&config),
@@ -3931,6 +3964,8 @@ mod tests {
             silt_workspace::FolderAnswer::decl(&config),
             silt_workspace::Workspaces::decl(&config),
             silt_workspace::ServerBinding::decl(&config),
+            silt_workspace::OrgPart::decl(&config),
+            silt_workspace::LeftOrg::decl(&config),
             silt_workspace::MatchRule::decl(&config),
             silt_workspace::Defaults::decl(&config),
             silt_workspace::AgentDefaults::decl(&config),

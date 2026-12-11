@@ -262,9 +262,9 @@ function ProjectDefaults({ project }: { project: Project }) {
       className="flex flex-col text-xs [&>div:first-child]:border-t-0 [&>span:first-child>div]:border-t-0"
     >
       <Mock id="add.visibility">
-        <SettingRow id={`${id}-visibility`} label="Visible to" help="Set by the org; an owner can change it.">
+        <SettingRow id={`${id}-visibility`} label="Visible to" help="Set by the org; an admin can change it.">
           <Select id={`${id}-visibility`} disabled className="w-full text-xs" defaultValue="org">
-            <option value="org">Everyone in {project.org ?? 'the org'} (org default)</option>
+            <option value="org">Everyone in the org (org default)</option>
           </Select>
         </SettingRow>
       </Mock>
@@ -381,7 +381,7 @@ export function AddProjectPage() {
   const here = all.filter((project) => project.clone)
   const elsewhere = all.filter((project) => !project.clone)
   const device = status.data?.servers?.[0]?.name ?? 'this machine'
-  const where = workspace.kind === 'server' ? (workspace.org ?? serverName(workspace.server)) : 'your workspace'
+  const where = workspace.kind === 'server' ? serverName(workspace.server) : 'your workspace'
   const added = (repo: string) => {
     toast(`Added ${projectName(repo)}`, 'ok')
     setPath('')
@@ -423,7 +423,7 @@ export function AddProjectPage() {
               <div key={`${project.server ?? ''}:${project.repo}`} className="flex items-center gap-3 px-3 py-2.5 text-fg-2">
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate font-mono text-xs">{project.clone}</span>
-                  <span className="text-2xs">{project.org ? `in ${project.org}` : project.repo}</span>
+                  <span className="text-2xs">{project.repo}</span>
                 </span>
                 <span className="text-2xs">added</span>
               </div>
@@ -606,7 +606,6 @@ export function Projects() {
                     <span className="min-w-0 truncate font-mono text-2xs text-fg-2" title={project.repo}>
                       {shortPath(project.repo)}
                     </span>
-                    {project.org && <Tag>{project.org}</Tag>}
                     {several && project.server && <Tag>{serverName(project.server)}</Tag>}
                     <span className="ml-auto text-xs text-fg-2">
                       {project.threads} {project.threads === 1 ? 'thread' : 'threads'}

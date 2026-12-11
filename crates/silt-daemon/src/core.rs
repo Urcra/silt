@@ -110,10 +110,23 @@ pub enum Event {
         listing: Result<Listing, String>,
         requested: Instant,
     },
-    /// The policies of a server's orgs, as it answered (ADR 0065).
-    OrgPolicies {
+    /// A server heard, or not, that this machine's person left its org.
+    LeaveSent {
         server: String,
-        policies: Vec<(String, silt_workspace::Policy)>,
+        heard: bool,
+    },
+    /// A server says this machine's person is no longer in its org.
+    Departed {
+        server: String,
+    },
+    /// A server's org policy, as it answered (ADR 0065, ADR 0172).
+    OrgPolicy {
+        server: String,
+        org: String,
+        policy: Box<silt_workspace::Policy>,
+        claims: Vec<String>,
+        sync: silt_proto::OrgSync,
+        defaults: Box<silt_workspace::Defaults>,
     },
     /// What the server took of this person's thread states and seen marks,
     /// and all it holds of them (ADR 0024).
@@ -340,7 +353,12 @@ pub struct Core {
     /// when capture needs them.
     pub(crate) workspace_choices_loaded: bool,
     /// Org policies as last fetched, by server and org.
-    pub(crate) org_policies: HashMap<(String, String), silt_workspace::OrgPolicy>,
+    pub(crate) org_policies: HashMap<String, silt_workspace::OrgPolicy>,
+    /// What each server's org takes beyond its policy, and the projects it
+    /// claims, as last fetched; the daemon sends nothing more (ADR 0172).
+    pub(crate) org_syncs: HashMap<String, (silt_proto::OrgSync, Vec<String>)>,
+    /// Leaves being sent, by server, with when to try again.
+    pub(crate) leaving: HashMap<String, Instant>,
     /// The server the request being handled asks, for what belongs to no
     /// thread; see [`Core::asked_remote`].
     pub(crate) asked_server: Option<String>,
@@ -1008,6 +1026,8 @@ impl Core {
             project_settings: silt_workspace::ProjectsSettings::new(),
             workspace_choices_loaded: false,
             org_policies: HashMap::new(),
+            org_syncs: HashMap::new(),
+            leaving: HashMap::new(),
             asked_server: None,
             scope: None,
             syncs: HashMap::new(),
@@ -1998,7 +2018,7 @@ impl Core {
             Request::CloudLaunches => Response::ok(self.cloud_launches()),
             Request::CloudSend { thread, text } => return answer_later(reply, self.cloud_send(&thread, &text)),
             Request::Projects => return answer_later(reply, Ok(self.projects())),
-            Request::Orgs => return answer_later(reply, self.orgs()),
+            Request::Org => return answer_later(reply, self.org()),
             Request::Devices => return answer_later(reply, self.devices()),
             Request::PairPhone => return answer_later(reply, self.pair_phone()),
             Request::LanStatus => Response::ok(self.lan.view()),
@@ -2040,6 +2060,13 @@ impl Core {
             Request::DeviceChange { id, change } => return answer_later(reply, self.device_change(id, change)),
             Request::DeviceRevoke { id } => return answer_later(reply, self.device_revoke(id)),
             Request::OrgChange { change } => return answer_later(reply, self.org_change(change)),
+            Request::SyncLowering { sync } => return answer_later(reply, self.sync_lowering(sync)),
+            Request::People => return answer_later(reply, self.people()),
+            Request::PublishToServer { thread, artifact, version } => {
+                return answer_later(reply, self.publish_to_server(&thread, &artifact, version));
+            }
+            Request::LeaveOrg { server } => to_response(self.leave_org(server).await),
+            Request::PeopleChange { change } => return answer_later(reply, self.people_change(change)),
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),

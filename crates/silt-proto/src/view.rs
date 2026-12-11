@@ -1003,7 +1003,6 @@ pub struct Project {
     /// The normalized remote that names it.
     pub repo: String,
     pub name: String,
-    pub org: Option<String>,
     pub origin_url: Option<String>,
     pub visibility: Option<Visibility>,
     pub default_agent: Option<String>,

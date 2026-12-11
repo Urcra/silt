@@ -642,10 +642,12 @@ impl Core {
             .map(|workspace| self.effective_policy(&workspace))
     }
 
-    /// The org `workspace` is bound to, if any.
+    /// The org of the server `workspace` is bound to, by name, once its
+    /// policy has been fetched.
     fn workspace_org(&self, workspace: &str) -> Option<String> {
         let id = silt_workspace::WorkspaceId::new(workspace).ok()?;
-        self.workspaces().get(&id)?.server.as_ref()?.org.clone()
+        let url = self.workspaces().get(&id)?.server.as_ref()?.url.clone();
+        self.org_policies.get(&url).map(|policy| policy.org.clone())
     }
 
     /// A WebAssembly plugin's call (ADR 0104): prepared by its plugin,

@@ -154,7 +154,6 @@ pub(crate) async fn create_user(db: &SqlitePool, new: &NewUser<'_>) -> Result<Us
     .fetch_optional(&mut *tx)
     .await?;
     let id = inserted.ok_or_else(|| AccountError::Taken(new.name.to_owned()))?;
-    crate::orgs::join_default_org(&mut *tx, id).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -583,38 +582,38 @@ pub(crate) async fn poll_device(db: &SqlitePool, device_code: &str) -> Result<De
     }
 }
 
-pub(crate) async fn create_invite(
-    db: &SqlitePool,
-    by: Option<UserId>,
-    org: Option<&str>,
-    days: u32,
-) -> Result<String, sqlx::Error> {
+/// An invite for `days`, making an admin if `admin` (ADR 0172).
+pub(crate) async fn create_invite(db: &SqlitePool, by: Option<UserId>, days: u32, admin: bool) -> Result<String, sqlx::Error> {
     let token = random_token();
-    let (token_hash, expires) = (hash(&token), now_ms() + i64::from(days) * 24 * 60 * 60 * 1000);
+    let (token_hash, now) = (hash(&token), now_ms());
+    let expires = now + i64::from(days) * 24 * 60 * 60 * 1000;
+    let hint: String = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
     sqlx::query!(
-        "INSERT INTO invites (token_hash, created_by, org, expires_ms) VALUES (?, ?, ?, ?)",
+        "INSERT INTO invites (token_hash, created_by, expires_ms, admin, hint, created_ms) VALUES (?, ?, ?, ?, ?, ?)",
         token_hash,
         by,
-        org,
         expires,
+        admin,
+        hint,
+        now,
     )
     .execute(db)
     .await?;
     Ok(token)
 }
 
-/// An unused, current invite: `Some(org)` with the org it joins, if any.
-pub(crate) async fn invite(db: &SqlitePool, token: &str) -> Result<Option<Option<String>>, sqlx::Error> {
+/// Whether the invite is unused and current.
+pub(crate) async fn invite(db: &SqlitePool, token: &str) -> Result<bool, sqlx::Error> {
     let (token_hash, now) = (hash(token), now_ms());
-    sqlx::query_scalar!("SELECT org FROM invites WHERE token_hash = ? AND expires_ms > ? AND used_by IS NULL", token_hash, now)
+    Ok(sqlx::query_scalar!("SELECT 1 FROM invites WHERE token_hash = ? AND expires_ms > ? AND used_by IS NULL", token_hash, now)
         .fetch_optional(db)
-        .await
+        .await?
+        .is_some())
 }
 
 /// An invite taken for one sign-up, until the account exists.
 pub(crate) struct ClaimedInvite {
     token: String,
-    org: Option<String>,
     expires_ms: i64,
 }
 
@@ -623,7 +622,7 @@ pub(crate) struct ClaimedInvite {
 pub(crate) async fn claim_invite(db: &SqlitePool, token: &str) -> Result<Option<ClaimedInvite>, sqlx::Error> {
     let (token_hash, now) = (hash(token), now_ms());
     let Some(row) = sqlx::query!(
-        "SELECT org, expires_ms FROM invites WHERE token_hash = ? AND expires_ms > ? AND used_by IS NULL",
+        "SELECT expires_ms FROM invites WHERE token_hash = ? AND expires_ms > ? AND used_by IS NULL",
         token_hash,
         now,
     )
@@ -640,17 +639,21 @@ pub(crate) async fn claim_invite(db: &SqlitePool, token: &str) -> Result<Option<
     .execute(db)
     .await?
     .rows_affected();
-    Ok((taken == 1).then(|| ClaimedInvite { token: token.to_owned(), org: row.org, expires_ms: row.expires_ms }))
+    Ok((taken == 1).then(|| ClaimedInvite { token: token.to_owned(), expires_ms: row.expires_ms }))
 }
 
 impl ClaimedInvite {
-    /// Marks the invite used by `user` and puts them in its org.
+    /// Marks the invite used by `user`.
     pub(crate) async fn complete(self, db: &SqlitePool, user: UserId) -> Result<(), sqlx::Error> {
         let token_hash = hash(&self.token);
         sqlx::query!("UPDATE invites SET used_by = ? WHERE token_hash = ?", user, token_hash).execute(db).await?;
-        if let Some(org) = &self.org {
-            crate::orgs::add_member(db, org, user, false).await?;
-        }
+        sqlx::query!(
+            "UPDATE users SET admin = 1 WHERE id = ? AND EXISTS (SELECT 1 FROM invites WHERE token_hash = ? AND admin = 1)",
+            user,
+            token_hash,
+        )
+        .execute(db)
+        .await?;
         Ok(())
     }
 
@@ -789,9 +792,20 @@ impl Admin {
         Ok(sign_out_everywhere(&self.db, user.id).await?)
     }
 
-    /// An invite token for the sign-up page, optionally into `org`.
-    pub async fn invite(&self, org: Option<&str>, days: u32) -> Result<String, AccountError> {
-        Ok(create_invite(&self.db, None, org, days).await?)
+    /// Sets what reaches the server (ADR 0172), as `silt server sync` and
+    /// `silt server init` do on the host.
+    pub async fn set_sync(&self, sync: silt_proto::OrgSync) -> Result<(), AccountError> {
+        crate::orgs::set_sync(&self.db, sync, crate::now_ms()).await?;
+        Ok(())
+    }
+
+    pub async fn sync(&self) -> Result<silt_proto::OrgSync, AccountError> {
+        Ok(crate::orgs::settings(&self.db).await?.sync)
+    }
+
+    /// An invite token for the sign-up page.
+    pub async fn invite(&self, days: u32) -> Result<String, AccountError> {
+        Ok(create_invite(&self.db, None, days, false).await?)
     }
 }
 

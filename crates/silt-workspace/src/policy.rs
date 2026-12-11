@@ -92,9 +92,14 @@ pub struct Policy {
     /// Whether `agents.json`'s agents are allowed; they are when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_agents: Option<bool>,
-    /// The most an agent may do without asking.
+    /// The most an agent may do without asking, outside Silt's sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_preset: Option<Preset>,
+    /// The most an agent in Silt's sandbox may do without asking;
+    /// `max_preset` when unset (ADR 0172). An agent's own sandbox, which
+    /// Silt can't check, earns only `max_preset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_preset_sandboxed: Option<Preset>,
     /// The agent runs only with its own sandbox on, which Silt's sandbox
     /// also answers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -232,8 +237,19 @@ impl Policy {
         }
     }
 
+    /// The cap on an agent outside Silt's sandbox, or in it.
+    pub fn cap(&self, sandboxed: bool) -> Option<Preset> {
+        if sandboxed { self.max_preset_sandboxed.or(self.max_preset) } else { self.max_preset }
+    }
+
+    /// The cap on the agents these rules start: in Silt's sandbox when they
+    /// run them there.
+    pub fn run_cap(&self) -> Option<Preset> {
+        self.cap(self.silt_sandbox)
+    }
+
     pub fn allows_full_access(&self) -> bool {
-        self.max_preset.is_none_or(|cap| cap == Preset::FullAccess)
+        self.run_cap().is_none_or(|cap| cap == Preset::FullAccess)
     }
 
     /// Both policies at once: each rule as the stricter of the two sets it.
@@ -248,9 +264,11 @@ impl Policy {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (one, other) => one.or(other),
             },
-            max_preset: match (self.max_preset, other.max_preset) {
-                (Some(mine), Some(theirs)) => Some(mine.stricter(theirs)),
-                (one, other) => one.or(other),
+            max_preset: stricter_cap(self.max_preset, other.max_preset),
+            max_preset_sandboxed: if self.max_preset_sandboxed.is_none() && other.max_preset_sandboxed.is_none() {
+                None
+            } else {
+                stricter_cap(self.cap(true), other.cap(true))
             },
             sandbox: self.sandbox || other.sandbox,
             silt_sandbox: self.silt_sandbox || other.silt_sandbox,
@@ -518,28 +536,30 @@ impl Refusal {
 pub struct Rules<'a> {
     pub workspace: &'a str,
     pub local: &'a Policy,
-    /// The org's policy, when the workspace is bound to an org: `Err` until
-    /// a machine has fetched it once.
-    pub org: Option<Result<&'a OrgPolicy, Source>>,
+    /// The orgs' policies: the workspace's server's, then those of other
+    /// servers that claim the project (ADR 0172). `Err` until a machine has
+    /// fetched it once.
+    pub orgs: Vec<Result<&'a OrgPolicy, Source>>,
 }
 
 impl Rules<'_> {
-    /// The rules in effect, both at once.
+    /// The rules in effect, all at once.
     pub fn effective(&self) -> Policy {
-        match &self.org {
-            Some(Ok(org)) => self.local.stricter(&org.policy.as_org()),
-            _ => self.local.clone(),
-        }
+        self.orgs
+            .iter()
+            .filter_map(|org| org.as_ref().ok())
+            .fold(self.local.clone(), |policy, org| policy.stricter(&org.policy.as_org()))
     }
 
     fn each(&self) -> Result<Vec<(Policy, Source)>, Refusal> {
         let mut all = vec![(self.local.clone(), Source::Local)];
-        match &self.org {
-            Some(Ok(org)) => {
-                all.push((org.policy.as_org(), Source::Org { org: org.org.clone(), server: org.server.clone() }));
+        for org in &self.orgs {
+            match org {
+                Ok(org) => {
+                    all.push((org.policy.as_org(), Source::Org { org: org.org.clone(), server: org.server.clone() }));
+                }
+                Err(source) => return Err(self.refusal(Broken::WaitingForPolicy, source.clone())),
             }
-            Some(Err(source)) => return Err(self.refusal(Broken::WaitingForPolicy, source.clone())),
-            None => {}
         }
         Ok(all)
     }
@@ -602,13 +622,23 @@ impl Rules<'_> {
         })
     }
 
+    /// Whether agents started under these rules run in Silt's sandbox, and
+    /// so are held to the caps for it.
+    fn sandboxed(&self) -> bool {
+        self.effective().silt_sandbox
+    }
+
     pub fn check_preset(&self, preset: Preset) -> Result<(), Refusal> {
-        self.check(|policy| policy.max_preset.filter(|cap| !preset.within(*cap)).map(|cap| Broken::Preset { asked: preset, cap }))
+        let sandboxed = self.sandboxed();
+        self.check(|policy| {
+            policy.cap(sandboxed).filter(|cap| !preset.within(*cap)).map(|cap| Broken::Preset { asked: preset, cap })
+        })
     }
 
     pub fn check_mode(&self, mode: &str, meaning: ModeMeaning) -> Result<(), Refusal> {
+        let sandboxed = self.sandboxed();
         self.check(|policy| {
-            let cap = policy.max_preset?;
+            let cap = policy.cap(sandboxed)?;
             let refused = match meaning {
                 ModeMeaning::Preset(preset) => !preset.within(cap),
                 ModeMeaning::NotPermissions => false,
@@ -622,8 +652,9 @@ impl Rules<'_> {
     /// `--permission-mode auto` asks for Auto, any other for Full access.
     pub fn check_flag(&self, flag: &str, agent: &str) -> Result<(), Refusal> {
         let asked = if flag.ends_with(" auto") { Preset::Auto } else { Preset::FullAccess };
+        let sandboxed = self.sandboxed();
         self.check(|policy| {
-            policy.max_preset.filter(|cap| !asked.within(*cap)).map(|cap| Broken::Flag {
+            policy.cap(sandboxed).filter(|cap| !asked.within(*cap)).map(|cap| Broken::Flag {
                 flag: flag.to_owned(),
                 agent: agent.to_owned(),
                 cap,
@@ -668,6 +699,14 @@ pub fn check_move(project: &str, servers: &[String], workspace: &str, to: Option
     })
 }
 
+/// The stricter of two caps, either unset.
+fn stricter_cap(one: Option<Preset>, other: Option<Preset>) -> Option<Preset> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.stricter(other)),
+        (one, other) => one.or(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,7 +720,7 @@ mod tests {
             server: "https://silt.example".into(),
             policy: Policy { connectors: Some(BTreeSet::from(["tracker".to_owned()])), ..Policy::default() },
         };
-        let rules = Rules { workspace: "Work", local: &local, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Ok(&org)] };
         assert!(rules.check_connector("tracker").is_ok());
         let refused = rules.check_connector("calendar").expect_err("the org's list leaves it out");
         assert!(
@@ -690,8 +729,53 @@ mod tests {
             refused.message()
         );
         assert_eq!(rules.effective().connectors, Some(BTreeSet::from(["tracker".to_owned()])));
-        let open = Rules { workspace: "Personal", local: &Policy::default(), org: None };
+        let open = Rules { workspace: "Personal", local: &Policy::default(), orgs: vec![] };
         assert!(open.check_connector("anything").is_ok(), "unset allows any");
+    }
+
+    #[test]
+    fn an_agent_in_silts_sandbox_has_a_cap_of_its_own() {
+        let acme = acme(Policy {
+            max_preset: Some(Preset::AskBeforeCommands),
+            max_preset_sandboxed: Some(Preset::FullAccess),
+            ..Policy::default()
+        });
+        let outside = Rules { workspace: "Work", local: &Policy::default(), orgs: vec![Ok(&acme)] };
+        assert!(outside.check_preset(Preset::FullAccess).is_err(), "outside a sandbox, Ask before commands");
+        assert!(outside.check_flag("--dangerously-skip-permissions", "Claude Code").is_err());
+        assert!(!outside.effective().allows_full_access());
+        let sandboxed = Policy { silt_sandbox: true, ..Policy::default() };
+        let inside = Rules { workspace: "Work", local: &sandboxed, orgs: vec![Ok(&acme)] };
+        assert!(inside.check_preset(Preset::FullAccess).is_ok(), "in Silt's sandbox, Full access");
+        assert!(inside.check_mode("bypassPermissions", ModeMeaning::Preset(Preset::FullAccess)).is_ok());
+        assert!(inside.effective().allows_full_access());
+
+        // Unset, the sandbox's cap is the other; set by the person, it only tightens the org's.
+        assert_eq!(Policy { max_preset: Some(Preset::Plan), ..Policy::default() }.cap(true), Some(Preset::Plan));
+        let mine = Policy { silt_sandbox: true, max_preset: Some(Preset::Auto), ..Policy::default() };
+        let both = mine.stricter(&acme.policy);
+        assert_eq!((both.cap(false), both.cap(true)), (Some(Preset::AskBeforeCommands), Some(Preset::Auto)));
+        let rules = Rules { workspace: "Work", local: &mine, orgs: vec![Ok(&acme)] };
+        let refused = rules.check_preset(Preset::FullAccess).expect_err("the person's own cap holds inside too");
+        assert_eq!(refused.origin, Source::Local);
+    }
+
+    #[test]
+    fn every_server_claiming_a_project_has_its_policy_apply() {
+        let acme = acme(Policy { agents: keys(&["claude", "codex"]), ..Policy::default() });
+        let partner = OrgPolicy {
+            org: "partner".into(),
+            server: "https://silt.partner.dev".into(),
+            policy: Policy { agents: keys(&["codex", "gemini"]), ..Policy::default() },
+        };
+        let rules = Rules { workspace: "Acme", local: &Policy::default(), orgs: vec![Ok(&acme), Ok(&partner)] };
+        assert_eq!(rules.effective().agents, keys(&["codex"]));
+        let refused =
+            rules.check_agent(&known("claude", "Claude Code"), SandboxSupport::None).expect_err("partner's leaves it out");
+        assert_eq!(refused.origin, Source::Org { org: "partner".into(), server: "https://silt.partner.dev".into() });
+        let waiting = Source::Org { org: "the org".into(), server: "https://silt.partner.dev".into() };
+        let rules = Rules { workspace: "Acme", local: &Policy::default(), orgs: vec![Ok(&acme), Err(waiting)] };
+        assert!(rules.check_agent(&known("codex", "Codex"), SandboxSupport::None).is_err(), "waits for every policy");
     }
 
     fn keys(keys: &[&str]) -> Option<BTreeSet<AgentKey>> {
@@ -709,7 +793,7 @@ mod tests {
     #[test]
     fn a_local_only_workspace_runs_only_local_models() {
         let policy = Policy { local_only: true, ..Policy::default() };
-        let rules = Rules { workspace: "Logs", local: &policy, org: None };
+        let rules = Rules { workspace: "Logs", local: &policy, orgs: vec![] };
         assert!(rules.check_agent(&known("local", "Silt (local model)"), SandboxSupport::None).is_ok());
         assert!(rules.check_agent(&known("claude", "Claude Code"), SandboxSupport::None).is_ok());
         let codex = rules.check_agent(&known("codex", "Codex"), SandboxSupport::None).expect_err("refused");
@@ -722,7 +806,7 @@ mod tests {
         assert!(rules.check_model(&known("local", "Silt (local model)"), false).is_ok(), "only Claude's model is checked");
         assert!(rules.check_home().is_err(), "its home is this machine");
         assert!(policy.stricter(&Policy::default()).local_only);
-        let anywhere = Rules { workspace: "Default", local: &Policy::default(), org: None };
+        let anywhere = Rules { workspace: "Default", local: &Policy::default(), orgs: vec![] };
         assert!(anywhere.check_model(&known("claude", "Claude Code"), false).is_ok());
     }
 
@@ -754,7 +838,7 @@ mod tests {
     fn the_org_policy_refuses_and_says_so() {
         let local = Policy { isolated: true, ..Policy::default() };
         let org = acme(Policy { agents: keys(&["copilot"]), max_preset: Some(Preset::AskBeforeCommands), ..Policy::default() });
-        let rules = Rules { workspace: "Work", local: &local, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Ok(&org)] };
 
         let refusal = rules.check_agent(&known("claude", "Claude Code"), SandboxSupport::Isolate).unwrap_err();
         assert_eq!(refusal.to_string(), "Claude Code isn't allowed in Work: acme's policy on silt.acme.dev allows copilot");
@@ -784,7 +868,7 @@ mod tests {
     fn a_sandbox_refusal_names_the_rule_the_agent_cannot_meet() {
         let local = Policy { isolated: true, ..Policy::default() };
         let org = acme(Policy { sandbox: true, ..Policy::default() });
-        let rules = Rules { workspace: "Work", local: &local, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Ok(&org)] };
         let refusal = rules.check_agent(&known("codex", "Codex"), SandboxSupport::Sandbox).unwrap_err();
         assert_eq!(refusal.origin, Source::Local, "Codex can sandbox, as the org asks, but not hide other workspaces");
         assert_eq!(rules.check_agent(&known("codex", "Codex"), SandboxSupport::Isolate), Ok(()));
@@ -796,7 +880,7 @@ mod tests {
 
         let local = Policy { sandbox: true, ..Policy::default() };
         let org = acme(Policy { isolated: true, ..Policy::default() });
-        let rules = Rules { workspace: "Work", local: &local, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Ok(&org)] };
         let refusal = rules.check_agent(&known("codex", "Codex"), SandboxSupport::Sandbox).unwrap_err();
         assert!(matches!(refusal.origin, Source::Org { .. }));
     }
@@ -805,11 +889,11 @@ mod tests {
     fn silt_s_sandbox_is_its_own_rule_and_nothing_starts_where_it_cant_be_made() {
         let why = "no bubblewrap";
         let agents_own = Policy { sandbox: true, isolated: true, ..Policy::default() };
-        let rules = Rules { workspace: "Work", local: &agents_own, org: None };
+        let rules = Rules { workspace: "Work", local: &agents_own, orgs: vec![] };
         assert_eq!(rules.check_silt_sandbox(Some(why)), Ok(()), "the agent's own sandbox doesn't ask for Silt's");
 
         let org = acme(Policy { silt_sandbox: true, ..Policy::default() });
-        let rules = Rules { workspace: "Work", local: &agents_own, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Work", local: &agents_own, orgs: vec![Ok(&org)] };
         assert_eq!(rules.check_silt_sandbox(None), Ok(()));
         let refusal = rules.check_silt_sandbox(Some(why)).unwrap_err();
         assert_eq!(
@@ -822,7 +906,7 @@ mod tests {
     #[test]
     fn modes_are_capped_by_the_preset_they_mean() {
         let local = Policy { max_preset: Some(Preset::AskBeforeCommands), ..Policy::default() };
-        let rules = Rules { workspace: "Work", local: &local, org: None };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![] };
         let cases = [
             ("acceptEdits", ModeMeaning::Preset(Preset::AskBeforeCommands), true),
             ("bypassPermissions", ModeMeaning::Preset(Preset::FullAccess), false),
@@ -834,7 +918,7 @@ mod tests {
             assert_eq!(rules.check_mode(mode, meaning).is_ok(), allowed, "{mode}");
         }
         let open = Policy::default();
-        let rules = Rules { workspace: "Personal", local: &open, org: None };
+        let rules = Rules { workspace: "Personal", local: &open, orgs: vec![] };
         assert_eq!(rules.check_mode("whatever-new", ModeMeaning::Unknown), Ok(()));
         assert_eq!(rules.check_flag("--dangerously-skip-permissions", "Claude Code"), Ok(()));
     }
@@ -842,23 +926,23 @@ mod tests {
     #[test]
     fn claude_s_auto_flag_asks_only_for_auto() {
         let capped = Policy { max_preset: Some(Preset::Auto), ..Policy::default() };
-        let rules = Rules { workspace: "Personal", local: &capped, org: None };
+        let rules = Rules { workspace: "Personal", local: &capped, orgs: vec![] };
         assert_eq!(rules.check_flag("--permission-mode auto", "Claude Code"), Ok(()));
         assert!(rules.check_flag("--permission-mode bypassPermissions", "Claude Code").is_err());
         let edits = Policy { max_preset: Some(Preset::AskBeforeCommands), ..Policy::default() };
-        let rules = Rules { workspace: "Personal", local: &edits, org: None };
+        let rules = Rules { workspace: "Personal", local: &edits, orgs: vec![] };
         assert!(rules.check_flag("--permission-mode auto", "Claude Code").is_err());
     }
 
     #[test]
     fn custom_agents_and_the_home() {
         let local = Policy { custom_agents: Some(false), home_locked: true, ..Policy::default() };
-        let rules = Rules { workspace: "Work", local: &local, org: None };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![] };
         let refusal = rules.check_agent(&AgentChoice::Custom { name: "My agent".into() }, SandboxSupport::Isolate).unwrap_err();
         assert_eq!(refusal.to_string(), "My agent isn't allowed in Work: your rules allow no custom agents");
         assert_eq!(rules.check_home().unwrap_err().to_string(), "Work's projects sync with its server only (your rules)");
         let listed = Policy { agents: keys(&["copilot"]), ..Policy::default() };
-        let rules = Rules { workspace: "Work", local: &listed, org: None };
+        let rules = Rules { workspace: "Work", local: &listed, orgs: vec![] };
         let refusal = rules.check_agent(&AgentChoice::Custom { name: "My agent".into() }, SandboxSupport::Isolate).unwrap_err();
         assert_eq!(
             refusal.to_string(),
@@ -875,7 +959,7 @@ mod tests {
             max_computer: Some(crate::Computer::Virtual),
             ..Policy::default()
         });
-        let rules = Rules { workspace: "Work", local: &local, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Ok(&org)] };
         assert_eq!(rules.check_computer(crate::Computer::Virtual), Ok(()));
         assert_eq!(
             rules.check_computer(crate::Computer::Host).unwrap_err().to_string(),
@@ -885,13 +969,13 @@ mod tests {
         assert_eq!(crate::ComputerRules::of(&rules.effective()).computer, crate::Computer::Virtual);
 
         let none = acme(Policy { max_computer: Some(crate::Computer::Off), ..Policy::default() });
-        let rules = Rules { workspace: "Work", local: &local, org: Some(Ok(&none)) };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Ok(&none)] };
         assert_eq!(
             rules.check_computer(crate::Computer::Virtual).unwrap_err().to_string(),
             "A virtual desktop isn't allowed in Work: acme's policy on silt.acme.dev allows no computer use"
         );
         let silent = acme(Policy { computer: Some(crate::Computer::Host), ..Policy::default() });
-        let rules = Rules { workspace: "Work", local: &Policy::default(), org: Some(Ok(&silent)) };
+        let rules = Rules { workspace: "Work", local: &Policy::default(), orgs: vec![Ok(&silent)] };
         assert_eq!(rules.effective().computer, None, "an org's policy turns nothing on");
     }
 
@@ -899,7 +983,7 @@ mod tests {
     fn nothing_starts_before_the_org_policy_arrives() {
         let local = Policy::default();
         let waiting = Source::Org { org: "acme".into(), server: "https://silt.acme.dev".into() };
-        let rules = Rules { workspace: "Work", local: &local, org: Some(Err(waiting)) };
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Err(waiting)] };
         assert_eq!(
             rules.check_preset(Preset::AskForEverything).unwrap_err().to_string(),
             "Work is waiting for acme's policy on silt.acme.dev; signing in to it fetches it"

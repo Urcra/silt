@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT expires_ms FROM invites WHERE token_hash = ? AND expires_ms > ? AND used_by IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "expires_ms",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "invites",
+            "name": "expires_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e48ba25b81be59952130bf8e708591333a55c92ab12c857cc21a73e83eb902b7"
+}
