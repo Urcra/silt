@@ -360,7 +360,7 @@ function OrgSyncForm({ org }: { org: OrgInfo }) {
     const wanted = { ...sync, ...next }
     api.syncLowering(wanted).then(
       (going) => {
-        if (going.threads > 0 || going.agent_status) {
+        if (going.threads > 0 || going.artifacts > 0 || going.agent_status) {
           setAgreed(false)
           const day = new Date(Date.now() + going.trash_days * 86_400_000).toLocaleDateString(undefined, {
             day: 'numeric',
@@ -408,6 +408,23 @@ function OrgSyncForm({ org }: { org: OrgInfo }) {
       <label className="flex items-start gap-2 text-xs">
         <input
           type="checkbox"
+          aria-label="published artifacts"
+          checked={sync.threads || sync.artifacts}
+          disabled={!owns || sync.threads}
+          onChange={(event) => set({ artifacts: event.target.checked })}
+        />
+        <span className="flex flex-col">
+          <span>Published artifacts</span>
+          <span className="text-2xs text-fg-2">
+            {sync.threads
+              ? 'Included with threads'
+              : 'Artifacts members choose to publish, without their threads, for anyone with the link'}
+          </span>
+        </span>
+      </label>
+      <label className="flex items-start gap-2 text-xs">
+        <input
+          type="checkbox"
           aria-label="agent status"
           checked={sync.agent_status}
           disabled={!owns}
@@ -452,6 +469,12 @@ function OrgSyncForm({ org }: { org: OrgInfo }) {
                   {lowering.going.threads} {lowering.going.threads === 1 ? 'thread' : 'threads'} in {projects}{' '}
                   {projects === 1 ? 'project' : 'projects'}:{' '}
                   {lowering.going.projects.map(([repo, count]) => `${repo} (${count})`).join(', ')}
+                </li>
+              )}
+              {lowering.going.artifacts > 0 && (
+                <li>
+                  {lowering.going.artifacts} published {lowering.going.artifacts === 1 ? 'artifact is' : 'artifacts are'} taken
+                  down
                 </li>
               )}
               {lowering.going.agent_status && <li>Agent status stops: phones and remote control no longer see agents</li>}
