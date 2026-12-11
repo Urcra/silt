@@ -103,6 +103,10 @@ impl Core {
         if channel.reporting || !waited(channel.report_after) {
             return;
         }
+        // A server whose org doesn't take agent status gets no reports (ADR 0172).
+        if self.org_syncs.get(&server).is_some_and(|(sync, _)| !sync.agent_status) {
+            return;
+        }
         let agents = self.agent_reports(&server).await;
         let channel = self.control.channels.entry(server.clone()).or_default();
         let due = channel.reported.as_ref().is_none_or(|(at, sent)| *sent != agents || at.elapsed() >= HEARTBEAT);
@@ -124,8 +128,37 @@ impl Core {
 
     /// The agents here in threads that sync with `server`, which hears of
     /// no others.
+    /// Whether `thread`'s agent is reported to `server`: `Some(true)` for a
+    /// thread it holds, `Some(false)` for one homed there that its org takes
+    /// no threads of, whose agent it hears of all the same (ADR 0172).
+    fn reports_to(&self, thread: ThreadId, server: &str) -> Option<bool> {
+        if self.homed_at(thread, server) {
+            return Some(true);
+        }
+        let record = self.threads.get(&thread)?;
+        let home = match self.homes.get(&record.family) {
+            Some(crate::homes::Home::Server(url)) => url.clone(),
+            Some(crate::homes::Home::Local) => return None,
+            None => self.default_remote()?.config.url.clone(),
+        };
+        (home == server
+            && self.remotes.iter().any(|remote| remote.config.url == server)
+            && !self.server_takes(server, &record.repo))
+        .then_some(false)
+    }
+
+    /// A thread's title and project, for a report to a server that doesn't
+    /// hold the thread; none for one it holds.
+    fn unheld_names(&self, thread: ThreadId, server: &str) -> (Option<String>, Option<String>) {
+        if self.reports_to(thread, server) != Some(false) {
+            return (None, None);
+        }
+        let project = self.threads.get(&thread).map(|record| record.repo.clone()).filter(|repo| !silt_types::is_personal(repo));
+        (self.thread_title(thread), project)
+    }
+
     async fn agent_reports(&self, server: &str) -> Vec<AgentReport> {
-        let mut threads: Vec<_> = self.acp.keys().copied().filter(|thread| self.homed_at(*thread, server)).collect();
+        let mut threads: Vec<_> = self.acp.keys().copied().filter(|thread| self.reports_to(*thread, server).is_some()).collect();
         threads.sort();
         let mut agents = Vec::new();
         for thread in threads {
@@ -139,7 +172,10 @@ impl Core {
                     0
                 }
             };
+            let (title, project) = self.unheld_names(thread, server);
             agents.push(AgentReport {
+                title,
+                project,
                 thread,
                 agent: status.agent,
                 agent_id: status.agent_id,
@@ -162,10 +198,13 @@ impl Core {
         }
         // Agents in a terminal, which the person's other devices show as working but answer nothing for.
         for (thread, agent) in self.in_terminal() {
-            if self.acp.contains_key(&thread) || !self.homed_at(thread, server) {
+            if self.acp.contains_key(&thread) || self.reports_to(thread, server).is_none() {
                 continue;
             }
+            let (title, project) = self.unheld_names(thread, server);
             agents.push(AgentReport {
+                title,
+                project,
                 thread,
                 agent,
                 agent_id: String::new(),

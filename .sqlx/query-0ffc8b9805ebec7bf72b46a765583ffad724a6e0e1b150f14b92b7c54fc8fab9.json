@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE published_artifacts SET removed_ms = ?, removed_by_sync = 1 WHERE removed_ms IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "0ffc8b9805ebec7bf72b46a765583ffad724a6e0e1b150f14b92b7c54fc8fab9"
+}

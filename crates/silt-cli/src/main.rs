@@ -636,6 +636,15 @@ enum ThreadCommand {
         #[arg(long)]
         remove: bool,
     },
+    /// Publish one version of a thread's artifact to its server, without the
+    /// thread, and print its page's link (ADR 0172)
+    Publish {
+        thread: String,
+        artifact: String,
+        /// The version; the latest by default
+        #[arg(long)]
+        version: Option<u32>,
+    },
     /// Make a read-only link to a thread of yours, for anyone holding it
     Link {
         thread: String,
@@ -703,6 +712,53 @@ enum OrgCommand {
     Unclaim {
         #[arg(required = true)]
         patterns: Vec<String>,
+    },
+    /// Set what new threads in the org's workspace start with on members'
+    /// machines, until a member changes it there (admins); `none` clears one
+    Defaults {
+        /// The agent, by its id, such as claude-acp
+        #[arg(long)]
+        agent: Option<String>,
+        /// The preset: ask_for_everything, plan, ask_before_commands, auto or full_access
+        #[arg(long)]
+        preset: Option<String>,
+        /// The preset chats start with
+        #[arg(long)]
+        chats_preset: Option<String>,
+        /// The design system artifacts are styled with
+        #[arg(long)]
+        design_system: Option<String>,
+    },
+    /// List the org's members, their machines and the policy each runs,
+    /// its invites and former members (admins)
+    Members,
+    /// Print a link that makes an account in the org and signs it in (admins)
+    Invite {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// The account it makes is an admin
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Remove a member: their devices and browsers are signed out, and their
+    /// machines free the org's workspace (admins)
+    Remove { user: String },
+    /// Leave the org: its policy stops applying on this machine at once, even
+    /// offline, and its workspace becomes your own; the server hears of it
+    /// when this machine next reaches it
+    Leave {
+        /// The server whose org to leave; the default server's otherwise
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Show or set what reaches the server beyond the org's policy (admins);
+    /// lowering it moves what's above it to the trash, once you agree
+    Sync {
+        #[command(flatten)]
+        change: SyncFlags,
+        /// Lower it without asking, whatever goes to the trash
+        #[arg(long)]
+        yes: bool,
     },
     /// Set the org's policy for agents started on members' machines
     /// (admins); rules not given restrict nothing
@@ -827,6 +883,10 @@ enum ServerCommand {
         /// Replace an existing config
         #[arg(long)]
         force: bool,
+        /// Take members' whole threads, with their agent status, rather than
+        /// only the org's policy; `silt server sync` changes it later
+        #[arg(long)]
+        take_threads: bool,
     },
     /// Serve the sync API and the sign-in pages
     Run {
@@ -874,6 +934,54 @@ enum ServerCommand {
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
+    /// Show or set what reaches the server beyond its org's policy, on its
+    /// host; lowering it moves what's above it to the trash
+    Sync {
+        #[arg(long)]
+        data: Option<PathBuf>,
+        #[command(flatten)]
+        change: SyncFlags,
+    },
+}
+
+/// What reaches a server (ADR 0172), each `on` or `off`; one not given stays.
+#[derive(Debug, clap::Args)]
+struct SyncFlags {
+    /// Members' whole threads: their files, transcripts, artifacts, merge requests and comments
+    #[arg(long, value_parser = admin::parse_on_off)]
+    threads: Option<bool>,
+    /// With threads, those of projects the org doesn't claim
+    #[arg(long, value_parser = admin::parse_on_off)]
+    unclaimed: Option<bool>,
+    /// Machines' reports of their agents, and the notifications they bring
+    #[arg(long, value_parser = admin::parse_on_off)]
+    agent_status: Option<bool>,
+    /// Admins see when each member's machine last reached the server
+    #[arg(long, value_parser = admin::parse_on_off)]
+    last_seen: Option<bool>,
+    /// Artifact versions members publish on purpose, without their threads
+    #[arg(long, value_parser = admin::parse_on_off)]
+    artifacts: Option<bool>,
+}
+
+impl SyncFlags {
+    fn over(&self, sync: silt_proto::OrgSync) -> silt_proto::OrgSync {
+        silt_proto::OrgSync {
+            threads: self.threads.unwrap_or(sync.threads),
+            unclaimed: self.unclaimed.unwrap_or(sync.unclaimed),
+            agent_status: self.agent_status.unwrap_or(sync.agent_status),
+            last_seen: self.last_seen.unwrap_or(sync.last_seen),
+            artifacts: self.artifacts.unwrap_or(sync.artifacts),
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.threads.is_some()
+            || self.unclaimed.is_some()
+            || self.agent_status.is_some()
+            || self.last_seen.is_some()
+            || self.artifacts.is_some()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1057,6 +1165,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 commands::thread_change(Request::ThreadShare { thread, user, remove })
             }
             ThreadCommand::Link { thread, days, frozen } => commands::thread_link(thread, days, frozen),
+            ThreadCommand::Publish { thread, artifact, version } => commands::publish_artifact(thread, artifact, version),
         },
         Command::Inbox { all, command } => match command {
             None => commands::inbox(all),
@@ -1073,6 +1182,14 @@ fn run() -> Result<(), Exn<CliError>> {
             OrgCommand::Show => admin::org(),
             OrgCommand::Claim { patterns } => admin::org_claims(patterns, true),
             OrgCommand::Unclaim { patterns } => admin::org_claims(patterns, false),
+            OrgCommand::Members => admin::org_members(),
+            OrgCommand::Defaults { agent, preset, chats_preset, design_system } => {
+                admin::org_defaults(agent, preset, chats_preset, design_system)
+            }
+            OrgCommand::Invite { days, admin } => admin::org_people(silt_proto::PeopleChange::Invite { days, admin }),
+            OrgCommand::Remove { user } => admin::org_people(silt_proto::PeopleChange::Remove { user }),
+            OrgCommand::Leave { server } => admin::org_leave(server),
+            OrgCommand::Sync { change, yes } => admin::org_sync(change.any().then_some(|sync| change.over(sync)), yes),
             OrgCommand::Name { name } => admin::org_change(OrgChange::Name { name }),
             OrgCommand::Default { visibility } => admin::org_change(OrgChange::DefaultVisibility { visibility }),
             OrgCommand::Policy {
@@ -1186,18 +1303,27 @@ fn run() -> Result<(), Exn<CliError>> {
             commands::comments(&thread, resolve.as_deref(), base, Hide { git: hide_git, others: hide_others })
         }
         Command::Server { command } => match command {
-            ServerCommand::Init { data, listen, public_url, admin, password_stdin, systemd, service_user, force } => {
-                admin::server_init(admin::InitOptions {
-                    data,
-                    listen,
-                    public_url,
-                    admin,
-                    password_stdin,
-                    systemd,
-                    service_user,
-                    force,
-                })
-            }
+            ServerCommand::Init {
+                data,
+                listen,
+                public_url,
+                admin,
+                password_stdin,
+                systemd,
+                service_user,
+                force,
+                take_threads,
+            } => admin::server_init(admin::InitOptions {
+                data,
+                listen,
+                public_url,
+                admin,
+                password_stdin,
+                systemd,
+                service_user,
+                force,
+                take_threads,
+            }),
             ServerCommand::Run { listen, data } => admin::server_run(listen, data),
             ServerCommand::Pair { data, user } => admin::server_pair(data, &user),
             ServerCommand::User { data, command } => match command {
@@ -1211,6 +1337,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 UserCommand::SignOut { name } => admin::user_sign_out(data, &name),
             },
             ServerCommand::Invite { data, days } => admin::invite(data, days),
+            ServerCommand::Sync { data, change } => admin::server_sync(data, change.any().then_some(|sync| change.over(sync))),
             ServerCommand::Backup { dest, data } => admin::backup(data, &dest),
             ServerCommand::Restore { backup, data, replace } => admin::restore(&backup, data, replace),
         },

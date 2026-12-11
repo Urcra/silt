@@ -62,6 +62,7 @@ pub struct InitOptions {
     pub systemd: Option<PathBuf>,
     pub service_user: String,
     pub force: bool,
+    pub take_threads: bool,
 }
 
 /// Writes `server.toml`, creates the first admin and, if asked, the
@@ -85,6 +86,7 @@ pub fn server_init(options: InitOptions) -> Result<(), Exn<CliError>> {
     silt_os::create_private_dir(&data).or_raise(|| CliError(format!("cannot create {}", data.display())))?;
     // Replacing a config keeps what these options don't set, sign-in
     // providers above all.
+    let fresh = !config_path.exists();
     let mut config = if config_path.exists() {
         Config::load(&data).or_raise(|| CliError(format!("cannot read {}", config_path.display())))?
     } else {
@@ -105,7 +107,22 @@ pub fn server_init(options: InitOptions) -> Result<(), Exn<CliError>> {
     runtime()?
         .block_on(async {
             let admin = Admin::open(&data).await?;
-            admin.add_user(&options.admin, Some(&password), true).await
+            admin.add_user(&options.admin, Some(&password), true).await?;
+            // A new server takes only its org's policy unless asked for more
+            // (ADR 0172); replacing a config leaves what it takes alone.
+            let all = options.take_threads;
+            if fresh || all {
+                admin
+                    .set_sync(silt_proto::OrgSync {
+                        threads: all,
+                        unclaimed: all,
+                        agent_status: all,
+                        last_seen: false,
+                        artifacts: false,
+                    })
+                    .await?;
+            }
+            Ok::<(), silt_server::AccountError>(())
         })
         .or_raise(|| CliError("cannot create the admin".into()))?;
     fs::write(&config_path, config.to_toml()).or_raise(|| CliError(format!("cannot write {}", config_path.display())))?;
@@ -384,6 +401,163 @@ pub fn org() -> Result<(), Exn<CliError>> {
     for project in &org.projects {
         println!("  project {project}");
     }
+    Ok(())
+}
+
+/// Changes what the org preselects for new threads; `none` clears one.
+pub fn org_defaults(
+    agent: Option<String>,
+    preset: Option<String>,
+    chats_preset: Option<String>,
+    design_system: Option<String>,
+) -> Result<(), Exn<CliError>> {
+    fn text(value: Option<String>, kept: Option<String>) -> Option<String> {
+        match value.as_deref() {
+            Some("none" | "") => None,
+            Some(_) => value,
+            None => kept,
+        }
+    }
+    let parse = |value: Option<String>, kept: Option<silt_workspace::Preset>| match value.as_deref() {
+        Some("none" | "") => Ok(None),
+        Some(name) => silt_workspace::Preset::parse(name).map(Some).ok_or_else(|| fail(format!("no preset {name}"))),
+        None => Ok(kept),
+    };
+    let remote = remote_client()?;
+    let runtime = runtime()?;
+    let mut defaults = runtime.block_on(remote.org()).map_err(|error| fail(error.to_string()))?.defaults;
+    defaults.agent = text(agent, defaults.agent);
+    defaults.design_system = text(design_system, defaults.design_system);
+    defaults.preset = parse(preset, defaults.preset)?;
+    defaults.chats_preset = parse(chats_preset, defaults.chats_preset)?;
+    runtime
+        .block_on(remote.org_change(&OrgChange::Defaults { defaults: Box::new(defaults) }))
+        .map_err(|error| fail(error.to_string()))?;
+    println!("done");
+    Ok(())
+}
+
+/// The org's people, as its admins see them.
+pub fn org_members() -> Result<(), Exn<CliError>> {
+    let remote = remote_client()?;
+    let people = runtime()?.block_on(remote.people()).map_err(|error| fail(error.to_string()))?;
+    for person in &people.people {
+        let mut tags = Vec::new();
+        if person.role == silt_proto::OrgRole::Admin {
+            tags.push("admin");
+        }
+        if person.disabled {
+            tags.push("disabled");
+        }
+        if person.you {
+            tags.push("you");
+        }
+        let tags = if tags.is_empty() { String::new() } else { format!(" ({})", tags.join(", ")) };
+        println!("{}{tags}", person.user);
+        for machine in &person.machines {
+            let policy = match machine.policy_ms {
+                Some(ms) if ms >= people.policy_ms => "runs the current policy",
+                Some(_) => "runs an older policy",
+                None => "hasn't fetched the policy",
+            };
+            println!("  {}: {policy}", machine.name);
+        }
+    }
+    for invite in &people.invites {
+        let by = invite.created_by.as_deref().unwrap_or("the server's host");
+        println!("invite …{}{} by {by}", invite.hint, if invite.admin { " (admin)" } else { "" });
+    }
+    for former in &people.former {
+        match &former.removed_by {
+            Some(by) => println!("former: {} (removed by {by})", former.user),
+            None => println!("former: {}", former.user),
+        }
+    }
+    Ok(())
+}
+
+/// Leaves an org through the daemon, which takes it in at once, online or
+/// not (ADR 0172).
+pub fn org_leave(server: Option<String>) -> Result<(), Exn<CliError>> {
+    crate::commands::ensure_daemon()?;
+    let said: String = call(&silt_daemon::protocol::Request::LeaveOrg { server })?;
+    println!("{said}");
+    Ok(())
+}
+
+/// Sends a change to the org's people, printing a link or password it
+/// hands back.
+pub fn org_people(change: silt_proto::PeopleChange) -> Result<(), Exn<CliError>> {
+    let remote = remote_client()?;
+    let reply = runtime()?.block_on(remote.people_change(&change)).map_err(|error| fail(error.to_string()))?;
+    match (reply.link, reply.password) {
+        (Some(link), _) => println!("{link}"),
+        (_, Some(password)) => println!("{password}"),
+        (None, None) => println!("done"),
+    }
+    Ok(())
+}
+
+/// What a server takes, in a line.
+fn sync_text(sync: silt_proto::OrgSync) -> String {
+    let mut parts = vec!["the org's policy".to_owned()];
+    if sync.threads {
+        parts.push(if sync.unclaimed { "whole threads".into() } else { "whole threads of the projects it claims".into() });
+    }
+    if sync.artifacts && !sync.threads {
+        parts.push("published artifacts".into());
+    }
+    if sync.agent_status {
+        parts.push("agent status".into());
+    }
+    let taken = parts.join(", ");
+    format!("takes {taken}; last seen times {} admins", if sync.last_seen { "shown to" } else { "hidden from" })
+}
+
+/// Shows or changes what the server at `data` takes, on its host.
+pub fn server_sync(
+    data: Option<PathBuf>,
+    change: Option<impl FnOnce(silt_proto::OrgSync) -> silt_proto::OrgSync>,
+) -> Result<(), Exn<CliError>> {
+    let (runtime, admin) = admin(data)?;
+    let mut sync = runtime.block_on(admin.sync()).or_raise(|| CliError("cannot read the server's sync".into()))?;
+    if let Some(change) = change {
+        sync = change(sync);
+        runtime.block_on(admin.set_sync(sync)).or_raise(|| CliError("cannot set the server's sync".into()))?;
+    }
+    println!("{}", sync_text(sync));
+    Ok(())
+}
+
+/// Shows or changes what the default server takes (admins). Lowering it
+/// says what goes to the trash, and goes ahead only with `yes`.
+pub fn org_sync(change: Option<impl FnOnce(silt_proto::OrgSync) -> silt_proto::OrgSync>, yes: bool) -> Result<(), Exn<CliError>> {
+    let remote = remote_client()?;
+    let runtime = runtime()?;
+    let mut sync = runtime.block_on(remote.org()).map_err(|error| fail(error.to_string()))?.sync;
+    if let Some(change) = change {
+        sync = change(sync);
+        let going = runtime.block_on(remote.sync_lowering(sync)).map_err(|error| fail(error.to_string()))?;
+        if (going.threads > 0 || going.artifacts > 0 || going.agent_status) && !yes {
+            let mut said = String::new();
+            if going.threads > 0 {
+                let projects: Vec<String> = going.projects.iter().map(|(repo, count)| format!("{repo} ({count})")).collect();
+                said.push_str(&format!("{} threads go to the trash: {}. ", going.threads, projects.join(", ")));
+            }
+            if going.artifacts > 0 {
+                said.push_str(&format!("{} published artifacts are taken down. ", going.artifacts));
+            }
+            if going.agent_status {
+                said.push_str("Machines' agent reports stop. ");
+            }
+            return Err(fail(format!(
+                "{said}The trash keeps them {} days, and turning this back on before then brings them back; pass --yes to go ahead",
+                going.trash_days
+            )));
+        }
+        runtime.block_on(remote.org_change(&OrgChange::Sync { sync })).map_err(|error| fail(error.to_string()))?;
+    }
+    println!("{}", sync_text(sync));
     Ok(())
 }
 

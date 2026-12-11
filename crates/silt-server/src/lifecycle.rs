@@ -63,7 +63,10 @@ pub(crate) async fn restore(
 ) -> Result<StatusCode, ApiError> {
     let (thread, _, _) = owned(&server, &thread, caller).await?;
     let thread = id_bytes(thread.0);
-    sqlx::query!("UPDATE threads SET deleted_ms = NULL WHERE id = ?", thread).execute(server.db()).await?;
+    // What the org's sync level put in the trash comes back only with it.
+    let repo = sqlx::query_scalar!("SELECT repo FROM threads WHERE id = ?", thread).fetch_one(server.db()).await?;
+    crate::orgs::require_thread(server.db(), &repo).await?;
+    sqlx::query!("UPDATE threads SET deleted_ms = NULL, sync_trashed = 0 WHERE id = ?", thread).execute(server.db()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -314,6 +317,12 @@ impl Server {
         if !expired.is_empty() {
             tracing::info!(threads = expired.len(), "purging threads whose time in the trash is up");
         }
+        // Published artifacts taken down go the same way (ADR 0172).
+        let mut tx = crate::write_transaction(self.db()).await?;
+        sqlx::query!("DELETE FROM published_artifacts WHERE removed_ms IS NOT NULL AND removed_ms < ?", cutoff)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         self.purge(&expired).await
     }
 

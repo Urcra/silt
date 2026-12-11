@@ -112,3 +112,22 @@ fn a_project_kept_on_this_machine_syncs_nowhere_until_moved_to_a_server() {
     std::thread::sleep(Duration::from_secs(4));
     assert!(!threads(&world.work_peer).contains(&kept), "and only that server");
 }
+
+#[test]
+fn a_server_taking_only_its_orgs_policy_gets_no_threads_until_it_takes_them() {
+    let world = world();
+    world.oss.admin(&["sync", "--threads", "off", "--agent-status", "off"]);
+    let laptop = &world.laptop;
+    laptop.silt(&["project", "home", &world.oss.url]);
+    // Machines learn of a change with their next listing, every few seconds.
+    std::thread::sleep(Duration::from_secs(4));
+    let kept = record(laptop);
+
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!threads(&world.oss_peer).contains(&kept), "the server takes only the policy");
+    let log = laptop.daemon_log();
+    assert!(!log.contains("could not register a thread"), "the machine doesn't try: {log}");
+
+    world.oss.admin(&["sync", "--threads", "on"]);
+    assert!(eventually(|| threads(&world.oss_peer).contains(&kept)), "taken once threads are on");
+}
