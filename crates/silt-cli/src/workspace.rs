@@ -91,6 +91,9 @@ pub enum WorkspaceCommand {
         /// The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto, full_access, or `any`
         #[arg(long)]
         max_preset: Option<String>,
+        /// The most an agent in Silt's sandbox may do without asking, or `same` for `--max-preset`'s
+        #[arg(long)]
+        max_preset_sandboxed: Option<String>,
         /// Agents run only with their own sandbox on: on or off
         #[arg(long, value_parser = crate::admin::parse_on_off)]
         sandbox: Option<bool>,
@@ -321,6 +324,7 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             agents,
             custom_agents,
             max_preset,
+            max_preset_sandboxed,
             sandbox,
             silt_sandbox,
             backend,
@@ -410,6 +414,12 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             if let Some(cap) = max_preset {
                 policy.max_preset = match cap.as_str() {
                     "any" => None,
+                    name => Some(Preset::parse(name).ok_or_else(|| fail(format!("no preset {name}")))?),
+                };
+            }
+            if let Some(cap) = max_preset_sandboxed {
+                policy.max_preset_sandboxed = match cap.as_str() {
+                    "same" => None,
                     name => Some(Preset::parse(name).ok_or_else(|| fail(format!("no preset {name}")))?),
                 };
             }
@@ -582,6 +592,9 @@ fn policy_text(policy: &silt_workspace::Policy) -> String {
             Some(cap) => format!("at most {}", cap.label()),
         },
     ];
+    if let Some(inside) = policy.max_preset_sandboxed.filter(|inside| Some(*inside) != policy.max_preset) {
+        parts.push(format!("at most {} in Silt's sandbox", inside.label()));
+    }
     if policy.custom_agents == Some(false) {
         parts.push("no custom agents".into());
     }
@@ -698,10 +711,14 @@ fn which(view: &WorkspacesView) -> Result<(), Exn<CliError>> {
             .collect::<Vec<_>>()
             .join(", "))
     );
-    println!(
-        "  permissions  {}",
-        policy.max_preset.map_or("any, up to Full access".to_owned(), |cap| format!("at most {}", cap.label()))
-    );
+    let cap_text = |cap: Option<Preset>| match cap {
+        None | Some(Preset::FullAccess) => "any, up to Full access".to_owned(),
+        Some(cap) => format!("at most {}", cap.label()),
+    };
+    println!("  permissions  {}", cap_text(policy.max_preset));
+    if policy.cap(true) != policy.max_preset {
+        println!("  in sandbox   {}", cap_text(policy.cap(true)));
+    }
     let backend = policy.backend.unwrap_or_default().label();
     println!(
         "  sandbox      {}",

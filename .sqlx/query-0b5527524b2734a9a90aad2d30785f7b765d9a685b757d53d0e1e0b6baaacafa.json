@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT token_hash, hint, admin AS \"admin: bool\", expires_ms,\n                  (SELECT name FROM users WHERE users.id = invites.created_by) AS created_by\n           FROM invites WHERE used_by IS NULL AND expires_ms > ? ORDER BY created_ms",
+  "describe": {
+    "columns": [
+      {
+        "name": "token_hash",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "invites",
+            "name": "token_hash"
+          }
+        }
+      },
+      {
+        "name": "hint",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "invites",
+            "name": "hint"
+          }
+        }
+      },
+      {
+        "name": "admin: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "invites",
+            "name": "admin"
+          }
+        }
+      },
+      {
+        "name": "expires_ms",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "invites",
+            "name": "expires_ms"
+          }
+        }
+      },
+      {
+        "name": "created_by",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "0b5527524b2734a9a90aad2d30785f7b765d9a685b757d53d0e1e0b6baaacafa"
+}

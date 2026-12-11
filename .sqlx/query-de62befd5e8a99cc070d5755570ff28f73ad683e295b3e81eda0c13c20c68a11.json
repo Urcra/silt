@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE users SET disabled = 1, admin = 0, removed_ms = ?, removed_by = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "de62befd5e8a99cc070d5755570ff28f73ad683e295b3e81eda0c13c20c68a11"
+}

@@ -54,10 +54,19 @@ impl Core {
         }?;
         // A project an org claims syncs with its server only, whatever home
         // its family had before the claim (ADR 0172).
-        match workspace.as_ref().and_then(Workspace::org_server) {
-            Some(server) if server != remote.config.url && self.family_claimed(family) => None,
-            _ => Some(remote),
+        if let Some(server) = workspace.as_ref().and_then(Workspace::org_server)
+            && server != remote.config.url
+            && self.family_claimed(family)
+        {
+            return None;
         }
+        // Nor does a thread go to a server whose org doesn't take it.
+        if let Some(record) = self.threads.values().find(|record| record.family == family)
+            && !self.server_takes(&remote.config.url, &record.repo)
+        {
+            return None;
+        }
+        Some(remote)
     }
 
     fn family_claimed(&self, family: FamilyId) -> bool {

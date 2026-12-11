@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { WorkspaceView } from './api'
-import { agentKey, agentName, agentRefused, presetRefused, rulesLine, within } from './rules'
+import { agentKey, agentName, agentRefused, capOf, presetRefused, rulesLine, within } from './rules'
 
 function work(org: boolean): WorkspaceView {
   const policy = { agents: ['copilot'], max_preset: 'ask_before_commands' as const }
@@ -16,6 +16,7 @@ function work(org: boolean): WorkspaceView {
     },
     org_policy: org ? { org: 'acme', server: 'https://silt.acme.dev', policy } : null,
     waiting_for_policy: false,
+    leave_pending: false,
     effective: policy,
     projects: [],
   }
@@ -51,4 +52,23 @@ test('Auto sits between Ask before commands and Full access', () => {
   expect(within('ask_before_commands', 'auto')).toBe(true)
   expect(within('auto', 'auto')).toBe(true)
   expect(within('full_access', 'auto')).toBe(false)
+})
+
+test("an agent in Silt's sandbox is held to the cap for it, else the one outside (ADR 0172)", () => {
+  const policy = {
+    max_preset: 'ask_before_commands' as const,
+    max_preset_sandboxed: 'full_access' as const,
+    silt_sandbox: true,
+  }
+  const view: WorkspaceView = {
+    ...work(true),
+    org_policy: { org: 'acme', server: 'https://silt.acme.dev', policy },
+    effective: policy,
+  }
+  expect(capOf(policy)).toBe('full_access')
+  expect(capOf(policy, false)).toBe('ask_before_commands')
+  expect(capOf({ max_preset: 'plan' }, true)).toBe('plan')
+  expect(presetRefused(view, 'full_access')).toBeUndefined()
+  expect(presetRefused(view, 'full_access', false)).toBe('acme allows at most Ask before commands')
+  expect(rulesLine(policy)).toBe("at most Ask before commands · in Silt's sandbox, up to Full access")
 })

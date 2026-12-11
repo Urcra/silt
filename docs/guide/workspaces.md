@@ -29,6 +29,7 @@ silt workspace policy Work --agents copilot --max-preset ask_before_commands --s
 ```
 - `--agents`: the agents allowed, such as `claude`, `codex`, `copilot`, `gemini`, `agy` and `opencode`, or `any`. One name covers an agent's command-line program and its web UI adapter. `--custom-agents off` refuses the agents in your `agents.json`.
 - `--max-preset`: the most an agent may do without asking: `ask_for_everything`, `plan`, `ask_before_commands`, `auto` or `full_access`. It also caps the agent's own modes, such as Claude's auto mode and bypass permissions, and Copilot's Autopilot.
+- `--max-preset-sandboxed`: the same for an agent in Silt's sandbox, or `same` for `--max-preset`'s, which holds there when it isn't set. With `--max-preset ask_before_commands --max-preset-sandboxed full_access`, an agent asks before commands outside, and runs freely inside Silt's sandbox. An agent's own sandbox counts as outside, as Silt can't check what it allows ([ADR 0172](../adr/0172-a-server-is-one-org.md)).
 - `--sandbox on`: agents run only with their own sandbox on, and fail rather than run without one. Silt's sandbox (below) also counts.
 - `--hide-other-workspaces on`: the sandbox also keeps the agent away from Silt's data and other workspaces' folders. It turns the agent's own sandbox on too. Silt's own sandbox always does. It isn't needed to keep history apart: Silt's history tools never show an agent another workspace's threads.
 - `--silt-sandbox on`: agents run in Silt's own sandbox (below).
@@ -205,9 +206,22 @@ silt org unclaim 'gitlab.acme.dev/**'
 
 - A project a claim matches is in the org's workspace on every member's machine, whatever folder it's cloned in. Putting it in another workspace is refused, and so is a workspace's own rule that would take it.
 - Its threads sync with the org's server, or stay on the machine (`silt project home local`), and never go to another server.
-- The server sets the workspace's name, its server and its claims. They show read-only in Settings › Workspaces, and `silt workspace remove` refuses the workspace. Its defaults, variables, rules of your own and stricter policy are yours to change.
+- The server sets the workspace's name, its server and its claims. They show read-only in Settings › Workspaces, and `silt workspace remove` refuses the workspace. Its variables, rules of your own and stricter policy are yours to change.
+- The org's admins preselect what its new threads start with: the agent, the permissions, chats' permissions and the design system (`silt org defaults`, or Settings › the org › Policy). They're only preselected: change one in the workspace and it stays yours, while those you left follow the org's. Settings › Workspaces says which are the org's.
 - One server's claims never overlap. Two servers' can: the project is in the workspace of the server signed in to first, and both orgs' policies apply to it, the stricter of each.
 - Signing out keeps the workspace and the last policy and claims it fetched, so signing out never loosens the rules.
+
+## Leaving an org
+```bash
+silt org leave
+silt org leave --server https://silt.acme.dev
+```
+Or **Leave** on the org's workspace in Settings › Workspaces. Leaving takes effect on this machine at once, online or not:
+- the org's policy stops applying here, and its workspace becomes yours: its claims become your own rules, and you can change or remove it;
+- this machine forgets its sign-in to the server, so nothing more of yours goes there. What it hadn't pushed stays on it, and what the server holds of your threads stays there;
+- the machine keeps the leave, and tells the server when it next reaches it. The server then signs out your other devices and browsers, and shows its admins that you left.
+
+An admin removing you does the same, and each of your machines frees the workspace at its next fetch.
 
 ## Agent accounts
 ```bash

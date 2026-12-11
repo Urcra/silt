@@ -86,6 +86,7 @@ export const keys = {
   found: ['projects', 'found'] as const,
   subfolders: (dir: string) => ['subfolders', dir] as const,
   org: ['org'] as const,
+  people: ['org', 'people'] as const,
   devices: ['devices'] as const,
   lan: ['lan'] as const,
   links: (thread: string) => ['links', thread] as const,

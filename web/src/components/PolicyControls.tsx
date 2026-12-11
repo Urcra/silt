@@ -1,4 +1,4 @@
-import type { Preset } from '../api'
+import type { Policy, Preset } from '../api'
 import { PRESETS } from '../agentState'
 import { KNOWN_AGENTS, PRESET_LABELS } from '../rules'
 import { Icon, cx } from '../ui'
@@ -65,6 +65,49 @@ export function PresetSteps({
         <span className="text-2xs text-fg-2">
           {chosen.label}: {chosen.says}
         </span>
+      )}
+    </span>
+  )
+}
+
+/**
+ * The cap on an agent in Silt's sandbox (ADR 0172): unset, the one outside a sandbox holds there too, and Full access
+ * here is a choice of its own rather than no cap.
+ */
+export function SandboxedCap({
+  label,
+  policy,
+  onChange,
+  refused,
+  disabled = false,
+}: {
+  label: string
+  policy: Policy
+  onChange: (cap: Preset | null) => void
+  refused?: (preset: Preset) => string | undefined
+  disabled?: boolean
+}) {
+  return (
+    <span className="flex min-w-0 flex-col gap-1">
+      <PresetSteps
+        label={label}
+        value={policy.max_preset_sandboxed ?? policy.max_preset ?? null}
+        onChange={(cap) => onChange(cap ?? 'full_access')}
+        refused={refused}
+        disabled={disabled}
+      />
+      {policy.max_preset_sandboxed ? (
+        !disabled && (
+          <button
+            type="button"
+            className="self-start text-2xs text-accent-fg underline-offset-2 hover:underline"
+            onClick={() => onChange(null)}
+          >
+            Same as outside a sandbox
+          </button>
+        )
+      ) : (
+        <span className="text-2xs text-fg-3">Same as outside a sandbox</span>
       )}
     </span>
   )

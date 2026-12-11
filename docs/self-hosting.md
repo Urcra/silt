@@ -24,15 +24,15 @@ sudo apt-get update && sudo apt-get install -y git
 Create the server's config and its first admin. Use the URL your team will reach it at. The server listens on this machine only, behind a proxy that answers HTTPS: Caddy does it in two lines with `packaging/Caddyfile`, answering on `https://silt.example.com` and forwarding to port 7450.
 
 ```sh server
-silt server init --data /var/lib/silt --listen 127.0.0.1:7450 --public-url https://silt.example.com
+silt server init --data /var/lib/silt --listen 127.0.0.1:7450 --public-url https://silt.example.com --take-threads
 ```
 
-This writes `/var/lib/silt/server.toml` and prints the admin's password, once.
+This writes `/var/lib/silt/server.toml` and prints the admin's password, once. `--take-threads` has the server take your team's threads, so they hand work off and review each other's; without it, a server takes only its org's policy, and members' threads stay on their machines ([What reaches the server](#what-reaches-the-server)).
 
 To try Silt on a private network without a proxy, listen on every interface instead. Passwords and tokens then cross the network unencrypted, so never do this on a network you don't control:
 
 ```sh server
-silt server init --data /var/lib/silt --listen 0.0.0.0:7450 --public-url https://silt.example.com
+silt server init --data /var/lib/silt --listen 0.0.0.0:7450 --public-url https://silt.example.com --take-threads
 ```
 
 ### Run it
@@ -40,7 +40,7 @@ As a systemd service, under its own user. The unit keeps the service out of home
 
 ```sh systemd
 sudo useradd --system --home-dir /var/lib/silt --shell /usr/sbin/nologin silt
-sudo silt server init --data /var/lib/silt --listen 127.0.0.1:7450 --public-url https://silt.example.com --systemd /etc/systemd/system/silt-server.service --force
+sudo silt server init --data /var/lib/silt --listen 127.0.0.1:7450 --public-url https://silt.example.com --take-threads --systemd /etc/systemd/system/silt-server.service --force
 sudo chown -R silt:silt /var/lib/silt
 sudo systemctl daemon-reload && sudo systemctl enable --now silt-server
 ```
@@ -183,9 +183,31 @@ In order:
 
 Admins claim the org's projects by their remotes, with `silt org claim 'github.com/acme/*'`. On every member's machine, a claimed project is in the org's workspace and under its policy, wherever it's cloned ([An org's workspace](guide/workspaces.md#an-org-s-workspace)). One server's claims can't overlap.
 
+Admins run the org from the web UI, where Settings has a group of its own named after it ([ADR 0172](adr/0172-a-server-is-one-org.md)):
+- **Members:** invite links, which make an account and sign it in whatever the sign-up policy, for a member or an admin; each person's role and machines, and whether each machine runs the current policy; making and unmaking admins, resetting a password, signing someone out everywhere, disabling an account, and removing a member, which signs out their devices and browsers and frees the org's workspace on their machines. The org always keeps an admin who can sign in.
+- **Policy**, **Claimed projects** and **Sync**: the org's name and default visibility, what new threads in its workspace start with on members' machines (`silt org defaults --agent claude-acp --preset ask_before_commands`), its policy, its claims, and [what reaches the server](#what-reaches-the-server).
+
+`silt org members`, `silt org invite [--admin]` and `silt org remove <user>` do the same from a terminal. On the server's host, `silt server user` and `silt server invite` stay as a way back in.
+
 Someone who works with several orgs signs in to each one's server ([several servers](guide/servers.md)).
 
 A fork without its own setting follows its source. A private thread reaches others only through the merge requests it offers. `silt fork --private <thread>` makes a fork that is private from the start; making a fork private afterwards leaves a moment in which others can pull it.
+
+## What reaches the server
+A server takes its org's policy, and by default nothing more: members' machines fetch the policy and its claims, and keep their threads ([ADR 0172](adr/0172-a-server-is-one-org.md)). Admins turn on more in Settings › Org › Sync, or with `silt org sync`:
+
+```sh
+silt org sync --threads on --unclaimed off
+silt org sync --agent-status on --last-seen off
+```
+
+- `--threads`: members' whole threads, with their files, transcripts, artifacts, merge requests and comments. Handoff between machines, forks across people, merge requests and search need it.
+- `--unclaimed`: with threads, those of projects the org doesn't claim too. Chats come with threads.
+- `--artifacts`: artifact versions members publish on purpose, without their threads (whole threads take them anyway). A member publishes one with **Publish to the server** in the artifact's menu, or `silt thread publish <thread> <artifact>`; its page, at `/p/<token>`, opens for anyone with the link while the org allows read-only links, sandboxed as a link's artifact is.
+- `--agent-status`: machines' reports of their agents, which phones and remote control need. They carry the text of permission requests and agents' questions. A thread the server doesn't hold is reported with its title and project, and only its person's own devices see its agent.
+- `--last-seen`: admins see when each member's machine last reached the server; off by default.
+
+The server refuses whatever is above its level, and members' machines don't send it. Lowering it lists what goes, and asks before going ahead (`--yes` to the CLI): the threads above it move to the trash, and are purged after the trash period. Turning it back on before then brings them back. On the server's host, `silt server sync` does the same without signing in, and shows the level with no flags.
 
 ## Artifacts' libraries and fonts
 

@@ -234,6 +234,7 @@ impl Core {
 
     pub(crate) fn workspaces_view(&self) -> WorkspacesView {
         let all = self.workspaces();
+        let leaving = crate::leave::pending(&self.data_dir);
         let mut projects: BTreeSet<String> = self.clones.keys().cloned().collect();
         projects.extend(self.threads.values().map(|record| record.repo.clone()).filter(|repo| !repo.is_empty()));
         let placed: Vec<(String, Workspace, Why)> = projects
@@ -255,6 +256,10 @@ impl Core {
                         workspace: workspace.clone(),
                         org_policy: rules.orgs.first().and_then(|org| org.as_ref().ok().map(|org| (*org).clone())),
                         waiting_for_policy: rules.orgs.iter().any(Result::is_err),
+                        leave_pending: workspace
+                            .left
+                            .as_ref()
+                            .is_some_and(|left| leaving.iter().any(|leave| leave.config.url == left.server)),
                         effective: rules.effective(),
                         projects: placed
                             .iter()
@@ -391,8 +396,15 @@ impl Core {
 
     /// Keeps the org policy and claims `server` answered with, and its
     /// org's workspace, made at the first fetch (ADR 0172).
-    pub(crate) async fn org_policy_fetched(&mut self, server: &str, org: String, policy: Policy, claims: Vec<String>) {
-        self.keep_org_workspace(server, &org, claims);
+    pub(crate) async fn org_policy_fetched(
+        &mut self,
+        server: &str,
+        org: String,
+        policy: Policy,
+        claims: Vec<String>,
+        defaults: silt_workspace::Defaults,
+    ) {
+        self.keep_org_workspace(server, &org, claims, defaults);
         if self.org_policies.get(server).is_some_and(|kept| kept.org == org && kept.policy == policy) {
             return;
         }
@@ -408,15 +420,31 @@ impl Core {
         self.install_org_plugins();
     }
 
+    /// Keeps what `server`'s org takes, for both sides of the daemon and
+    /// after a restart (ADR 0172).
+    pub(crate) async fn org_sync_fetched(&mut self, server: &str, sync: silt_proto::OrgSync, claims: Vec<String>) {
+        let kept = (sync, claims);
+        if self.org_syncs.get(server) == Some(&kept) {
+            return;
+        }
+        let json = serde_json::to_string(&kept).unwrap_or_default();
+        if let Err(error) = self.store.set_org_sync(server, &json).await {
+            tracing::warn!(%error, "could not keep what an org takes");
+        }
+        self.org_syncs.insert(server.to_owned(), kept);
+        self.store.records_changed();
+        self.drive_sync();
+    }
+
     /// Makes or updates `server`'s org workspace. Saved workspaces are
     /// made from the ones this machine had until now.
-    fn keep_org_workspace(&mut self, server: &str, org: &str, claims: Vec<String>) {
+    fn keep_org_workspace(&mut self, server: &str, org: &str, claims: Vec<String>, defaults: silt_workspace::Defaults) {
         if self.workspaces.is_none() && unreadable(&self.data_dir) {
             tracing::warn!("{FILE} doesn't read, so {server}'s org gets no workspace until it's fixed");
             return;
         }
         let mut all = self.workspaces();
-        if !all.keep_org(server, org, claims) {
+        if !all.keep_org(server, org, claims, defaults) {
             return;
         }
         if let Err(error) = save(&self.data_dir, &all) {
@@ -478,6 +506,13 @@ impl Core {
                 let policy = serde_json::from_str::<Policy>(&policy).ok()?;
                 Some((server.clone(), OrgPolicy { org, server, policy }))
             })
+            .collect();
+        self.org_syncs = self
+            .store
+            .org_syncs()
+            .await?
+            .into_iter()
+            .filter_map(|(server, sync)| Some((server, serde_json::from_str(&sync).ok()?)))
             .collect();
         Ok(())
     }
@@ -736,7 +771,7 @@ impl Core {
         let support = if ours { silt_agents::SandboxSupport::Isolate } else { silt_agents::SandboxSupport::None };
         rules.check_agent(&choice, support).map_err(refused)?;
         rules.check_model(&choice, on_local_model).map_err(refused)?;
-        let preset = match (preset, policy.max_preset) {
+        let preset = match (preset, policy.run_cap()) {
             (Some(preset), Some(cap)) if !chosen && !preset.within(cap) => Some(cap),
             (preset, _) => preset,
         };
@@ -752,13 +787,17 @@ impl Core {
     /// The preset Silt answers a thread's agent with: its own, held to its
     /// workspace's cap.
     pub(crate) fn capped_preset(&self, thread: silt_types::ThreadId, preset: Preset) -> Preset {
-        let Some(family) = self.threads.get(&thread).map(|record| record.family) else {
-            return preset;
-        };
-        match self.effective_policy(&self.family_workspace(family)).max_preset {
+        match self.thread_policy(thread).and_then(|policy| policy.run_cap()) {
             Some(cap) if !preset.within(cap) => cap,
             _ => preset,
         }
+    }
+
+    /// The rules in effect for a thread's agent, with its own choice of
+    /// Silt's sandbox, which decides which cap holds it (ADR 0172).
+    pub(crate) fn thread_policy(&self, thread: silt_types::ThreadId) -> Option<Policy> {
+        let family = self.threads.get(&thread)?.family;
+        Some(self.effective_policy(&choosing(&self.family_workspace(family), self.sandbox_choice(thread))))
     }
 
     /// The rules of a thread's workspace, for a change to its running agent.
@@ -770,7 +809,7 @@ impl Core {
         let Some(family) = self.threads.get(&thread).map(|record| record.family) else {
             return Ok(());
         };
-        let workspace = self.family_workspace(family);
+        let workspace = choosing(&self.family_workspace(family), self.sandbox_choice(thread));
         check(&self.rules(&workspace)).map_err(|refusal| CoreError::Invalid(refusal.to_string()))
     }
 }

@@ -1,0 +1,158 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT name, default_visibility, links AS \"links: bool\", links_off_ms, policy,\n                  sync_threads AS \"sync_threads: bool\", sync_unclaimed AS \"sync_unclaimed: bool\",\n                  sync_agent_status AS \"sync_agent_status: bool\", show_last_seen AS \"show_last_seen: bool\", policy_ms,\n                  sync_artifacts AS \"sync_artifacts: bool\", defaults\n           FROM org WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "name",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "default_visibility",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "default_visibility"
+          }
+        }
+      },
+      {
+        "name": "links: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "links"
+          }
+        }
+      },
+      {
+        "name": "links_off_ms",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "links_off_ms"
+          }
+        }
+      },
+      {
+        "name": "policy",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "policy"
+          }
+        }
+      },
+      {
+        "name": "sync_threads: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "sync_threads"
+          }
+        }
+      },
+      {
+        "name": "sync_unclaimed: bool",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "sync_unclaimed"
+          }
+        }
+      },
+      {
+        "name": "sync_agent_status: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "sync_agent_status"
+          }
+        }
+      },
+      {
+        "name": "show_last_seen: bool",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "show_last_seen"
+          }
+        }
+      },
+      {
+        "name": "policy_ms",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "policy_ms"
+          }
+        }
+      },
+      {
+        "name": "sync_artifacts: bool",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "sync_artifacts"
+          }
+        }
+      },
+      {
+        "name": "defaults",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org",
+            "name": "defaults"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7715c169a4cba8bb5220215d2f578b29b587c06580a9dc58329c59263db539de"
+}

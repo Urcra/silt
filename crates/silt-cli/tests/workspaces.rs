@@ -252,6 +252,53 @@ fn an_org_claims_its_projects_on_its_members_machines() {
     assert!(failed_with(&laptop.run(&["workspace", "remove", "Acme"]), "is the workspace of"), "the org's workspace stays");
     assert!(laptop.run(&["project", "home", "local"]).status.success(), "a claimed project may stay on this machine");
 
+    // Ask before commands outside Silt's sandbox, Full access in it (ADR 0172).
+    laptop.silt(&["org", "policy", "--max-preset", "ask_before_commands", "--max-preset-sandboxed", "full_access"]);
+    assert!(
+        common::eventually(|| laptop.stdout(&["workspace", "which"]).contains("in sandbox   any, up to Full access")),
+        "{}",
+        laptop.stdout(&["workspace", "which"])
+    );
+    assert!(
+        failed_with(
+            &laptop.run(&["claude", "--dangerously-skip-permissions"]),
+            "--dangerously-skip-permissions stops Claude Code asking before it acts, which Acme doesn't allow"
+        ),
+        "outside a sandbox, the outside cap holds"
+    );
+
+    // Its admins see each member's machines, and whether they run the current policy.
+    assert!(
+        common::eventually(|| {
+            let members = laptop.stdout(&["org", "members"]);
+            members.contains("owner (admin, you)") && members.contains("laptop: runs the current policy")
+        }),
+        "{}",
+        laptop.stdout(&["org", "members"])
+    );
+    assert!(laptop.stdout(&["org", "invite", "--days", "2"]).contains("/signup?invite="));
+
+    // What the admins preselect fills the org's workspace, until its member changes it.
+    laptop.silt(&["org", "defaults", "--agent", "claude-acp", "--preset", "plan"]);
+    let acme_defaults = || {
+        let saved = fs::read_to_string(laptop.silt_home.join("workspaces.json")).unwrap_or_default();
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap_or_default();
+        saved["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|workspace| workspace["name"] == "Acme")
+            .map(|workspace| workspace["defaults"].clone())
+    };
+    assert!(
+        common::eventually(
+            || acme_defaults().is_some_and(|defaults| defaults["agent"] == "claude-acp" && defaults["preset"] == "plan")
+        ),
+        "{:?}",
+        acme_defaults()
+    );
+    assert!(laptop.stdout(&["org", "members"]).contains("invite …"), "listed by its last characters");
+
     laptop.silt(&["org", "unclaim", "github.com/acme/*"]);
     assert!(
         common::eventually(|| laptop.stdout(&["workspace", "which"]).starts_with("Default")),
@@ -259,4 +306,53 @@ fn an_org_claims_its_projects_on_its_members_machines() {
         laptop.stdout(&["workspace", "which"])
     );
     assert!(laptop.stdout(&["workspace", "list"]).contains("\nAcme  ["), "the org's workspace stays while they're a member");
+}
+
+#[test]
+fn leaving_an_org_frees_its_workspace_at_once_and_the_server_hears_later() {
+    let root = common::temp_root("silt-leave");
+    let origin = origin(root.path());
+    let mut server = Server::start(&root.path().join("server"));
+    server.admin(&["user", "admin", "owner"]);
+    let laptop = Machine::new(root.path(), "laptop", &origin, &server);
+    git(&laptop.repo, &["remote", "set-url", "origin", "https://github.com/acme/app.git"]);
+    laptop.silt(&["org", "name", "Acme"]);
+    laptop.silt(&["org", "claim", "github.com/acme/*"]);
+    let desk = Machine::new_for(root.path(), "desk", "bob", &origin, &server);
+    git(&desk.repo, &["remote", "set-url", "origin", "https://github.com/acme/app.git"]);
+    for machine in [&laptop, &desk] {
+        assert!(
+            common::eventually(|| machine.stdout(&["workspace", "which"]).starts_with("Acme (its org claims")),
+            "{}",
+            machine.stdout(&["workspace", "which"])
+        );
+    }
+
+    // An admin removes Bob: his machine hears it at its next fetch, and the workspace is his own.
+    laptop.silt(&["org", "remove", "bob"]);
+    assert!(
+        common::eventually(|| !desk.stdout(&["workspace", "list"]).contains("the org's workspace")),
+        "{}",
+        desk.stdout(&["workspace", "list"])
+    );
+    let which = desk.stdout(&["workspace", "which"]);
+    assert!(which.starts_with("Acme (by rule remote github.com/acme/*)") && which.contains("this machine only"), "{which}");
+
+    // The laptop leaves with the server down: at once here, and the server hears when it's back.
+    server.stop();
+    let said = laptop.stdout(&["org", "leave"]);
+    assert!(said.starts_with("left Acme"), "{said}");
+    let which = laptop.stdout(&["workspace", "which"]);
+    assert!(which.starts_with("Acme (by rule remote github.com/acme/*)"), "{which}");
+    assert!(laptop.silt(&["workspace", "remove", "Acme"]).status.success(), "it's the person's own to remove");
+    assert!(server.admin(&["user", "list"]).lines().any(|line| line.starts_with("owner") && !line.contains("disabled")));
+    server.run();
+    assert!(
+        common::eventually(|| server
+            .admin(&["user", "list"])
+            .lines()
+            .any(|line| line.starts_with("owner") && line.contains("disabled"))),
+        "the server hears the leave: {}",
+        server.admin(&["user", "list"])
+    );
 }

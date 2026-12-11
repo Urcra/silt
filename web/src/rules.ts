@@ -64,11 +64,21 @@ export function agentRefused(view: WorkspaceView | undefined, agent: string): st
   return `Not allowed in ${view.workspace.name} · ${whose(view, (policy) => Boolean(policy.agents && !policy.agents.includes(agentKey(agent))))}`
 }
 
+/**
+ * The most an agent may do without asking under `policy`: in Silt's sandbox, its own cap when one is set, else the one
+ * outside it (ADR 0172). `sandboxed` is whether this agent runs there, by the rules unless a thread chose.
+ */
+export function capOf(policy: Policy, sandboxed: boolean = policy.silt_sandbox ?? false): Preset | null | undefined {
+  return sandboxed ? (policy.max_preset_sandboxed ?? policy.max_preset) : policy.max_preset
+}
+
 /** Why `preset` isn't allowed in the workspace, or nothing when it is. */
-export function presetRefused(view: WorkspaceView | undefined, preset: Preset): string | undefined {
-  const cap = view?.effective.max_preset
-  if (!view || within(preset, cap)) return undefined
-  const source = whose(view, (policy) => !within(preset, policy.max_preset))
+export function presetRefused(view: WorkspaceView | undefined, preset: Preset, sandboxed?: boolean): string | undefined {
+  if (!view) return undefined
+  const inside = sandboxed ?? view.effective.silt_sandbox ?? false
+  const cap = capOf(view.effective, inside)
+  if (within(preset, cap)) return undefined
+  const source = whose(view, (policy) => !within(preset, capOf(policy, inside)))
   return `${source === 'your rules' ? 'Your rules allow' : `${source.replace("'s policy", '')} allows`} at most ${PRESET_LABELS[cap!]}`
 }
 
@@ -94,8 +104,11 @@ export function rulesLine(policy: Policy): string {
     parts.push(names.length === 0 ? 'no agent' : `${names.join(', ')} only`)
   }
   if (policy.max_preset && policy.max_preset !== 'full_access') parts.push(`at most ${PRESET_LABELS[policy.max_preset]}`)
+  const inside =
+    policy.max_preset_sandboxed && policy.max_preset_sandboxed !== policy.max_preset ? policy.max_preset_sandboxed : null
   if (policy.custom_agents === false) parts.push('no custom agents')
-  if (policy.silt_sandbox) parts.push("in Silt's sandbox")
+  if (policy.silt_sandbox) parts.push(inside ? `in Silt's sandbox, up to ${PRESET_LABELS[inside]}` : "in Silt's sandbox")
+  else if (inside) parts.push(`up to ${PRESET_LABELS[inside]} in Silt's sandbox`)
   if (policy.isolated) parts.push("other workspaces' files hidden")
   else if (policy.sandbox) parts.push("agent's sandbox required")
   if (policy.home_locked) parts.push('home locked')
@@ -122,12 +135,17 @@ function modePreset(mode: string): Preset | undefined {
 }
 
 /** Why the agent's `mode` isn't allowed in the workspace, or nothing when it is. Copilot's modes say how it works, not what it asks (ADR 0124). */
-export function modeRefused(view: WorkspaceView | undefined, agent: string, mode: string): string | undefined {
-  const cap = view?.effective.max_preset
+export function modeRefused(
+  view: WorkspaceView | undefined,
+  agent: string,
+  mode: string,
+  sandboxed?: boolean,
+): string | undefined {
+  const cap = view && capOf(view.effective, sandboxed)
   if (!view || !cap || cap === 'full_access') return undefined
   const preset = modePreset(mode)
-  if (preset) return presetRefused(view, preset)
+  if (preset) return presetRefused(view, preset, sandboxed)
   return agentKey(agent) === 'copilot'
     ? undefined
-    : `Not known to Silt; ${presetRefused(view, 'full_access')?.toLowerCase() ?? 'refused'}`
+    : `Not known to Silt; ${presetRefused(view, 'full_access', sandboxed)?.toLowerCase() ?? 'refused'}`
 }

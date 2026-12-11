@@ -15,16 +15,16 @@ import {
 } from '../api'
 import type { AskPolicy } from '../api.generated'
 import { keys, message } from '../query'
-import { PRESET_LABELS, rulesLine, serverLine, within } from '../rules'
+import { PRESET_LABELS, capOf, rulesLine, serverLine, within } from '../rules'
 import { serverName } from '../served'
 import { SETTINGS_HEADING } from '../settingsContext'
-import { Button, EmptyState, Icon, Input, Select, cx, toast } from '../ui'
+import { Button, Dialog, EmptyState, Icon, Input, Select, cx, toast } from '../ui'
 import { settingLabel } from '../agentSettings'
 import { parseLimit } from '../recordLimit'
 import { WorkspaceRecordLimit } from './RecordLimit'
 import { ReachSettings, WorkspacePlugins } from './Sandbox'
 import { WorkspaceBadge } from './WorkspaceSwitcher'
-import { AgentMarks, AgentToggles, CapText, PresetSteps } from './PolicyControls'
+import { AgentMarks, AgentToggles, CapText, PresetSteps, SandboxedCap } from './PolicyControls'
 
 /** A workspace's id from its name, as `silt workspace new` makes it. */
 function slug(name: string): string {
@@ -56,6 +56,7 @@ export function WorkspacesSettings() {
   const [limitTexts, setLimitTexts] = useState<Record<string, string>>({})
   const limitInvalid = Object.values(limitTexts).some((text) => !parseLimit(text).ok)
   const [newName, setNewName] = useState('')
+  const [leaving, setLeaving] = useState(false)
   if (!view.data)
     return (
       <section aria-label="Workspaces" className="text-sm text-fg-2">
@@ -105,6 +106,13 @@ export function WorkspacesSettings() {
   const claims = workspace.org?.claims ?? []
   const setBy = `Set by ${workspace.name}`
   const effective = shown?.effective ?? workspace.policy
+  // Whose a default is, in an org's workspace: its admins' until the member changes it (ADR 0172).
+  const orgSays = <T,>(mine: T | null | undefined, theirs: T | null | undefined, name: (value: T) => string) =>
+    held && theirs != null ? (
+      <span className={cx(SUB, mine !== theirs && 'text-accent-fg')}>
+        {mine === theirs ? `${workspace.name}'s default` : `Changed from ${name(theirs)}`}
+      </span>
+    ) : null
   return (
     <section aria-label="Workspaces" className="flex flex-col gap-5">
       <div className="flex flex-col gap-1">
@@ -152,6 +160,15 @@ export function WorkspacesSettings() {
         </form>
       </div>
 
+      {workspace.left && (
+        <p role="note" className="rounded-md bg-surface-2 px-3 py-2 text-sm text-fg-1">
+          {workspace.left.removed
+            ? `An admin removed you from this org on ${new Date(workspace.left.at_ms).toLocaleDateString()}.`
+            : `You left this org on ${new Date(workspace.left.at_ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.`}{' '}
+          {shown?.leave_pending ? `${serverName(workspace.left.server)} will be told when this machine next reaches it.` : ''} Its
+          patterns are now your own rules, and this workspace is yours to change or remove.
+        </p>
+      )}
       {held && (
         <p role="note" className="rounded-md bg-info-tint px-3 py-2 text-sm text-info">
           {shown?.waiting_for_policy
@@ -182,6 +199,11 @@ export function WorkspacesSettings() {
               : 'new · not saved yet'}
           </span>
         </div>
+        {held && !draft && (
+          <Button variant="ghost" onClick={() => setLeaving(true)}>
+            Leave {workspace.name}…
+          </Button>
+        )}
         {workspace.id !== file.default && (
           <>
             <Button onClick={() => setDraft({ ...file, default: workspace.id })}>Make default</Button>
@@ -199,6 +221,47 @@ export function WorkspacesSettings() {
           </>
         )}
       </div>
+
+      <Dialog open={leaving} onClose={() => setLeaving(false)} title={`Leave ${workspace.name}?`}>
+        <div className="flex flex-col gap-3 text-sm">
+          <p>
+            {workspace.name}'s rules stop applying on this machine. The {workspace.name} workspace and its{' '}
+            {shown ? `${shown.projects.length} ${shown.projects.length === 1 ? 'project' : 'projects'}` : 'projects'} stay here,
+            as yours.
+          </p>
+          <ul className="flex flex-col gap-1 rounded-md bg-surface-2 p-2.5 text-xs">
+            <li>
+              Takes effect at once, even offline. {serverName(workspace.server?.url ?? '')} is told when this machine next reaches
+              it, and signs out your other machines.
+            </li>
+            <li>What hasn't synced yet stays on this machine</li>
+            <li>Threads already on {serverName(workspace.server?.url ?? '')} stay there</li>
+          </ul>
+          <p className="text-xs text-fg-2">To stop syncing but keep {workspace.name}'s rules, sign out instead.</p>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setLeaving(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setLeaving(false)
+                api.leaveOrg(workspace.server?.url ?? '').then(
+                  (said) => {
+                    toast(said, 'ok')
+                    void queries.invalidateQueries({ queryKey: keys.workspaces })
+                    void queries.invalidateQueries({ queryKey: keys.status })
+                    void queries.invalidateQueries({ queryKey: keys.org })
+                  },
+                  (failure: unknown) => setError(message(failure)),
+                )
+              }}
+            >
+              Leave {workspace.name}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
 
       <Section title="Where its threads sync">
         <div className={ROW}>
@@ -284,7 +347,14 @@ export function WorkspacesSettings() {
 
       <Section title="New threads start with">
         <div className={ROW}>
-          <span>Agent</span>
+          <span className="flex flex-col gap-0.5">
+            <span>Agent</span>
+            {orgSays(
+              workspace.defaults.agent,
+              workspace.org?.defaults?.agent,
+              (id) => (agents.data?.agents ?? []).find((agent) => agent.id === id)?.name ?? id,
+            )}
+          </span>
           <Select
             aria-label="default agent"
             value={workspace.defaults.agent ?? ''}
@@ -299,7 +369,10 @@ export function WorkspacesSettings() {
           </Select>
         </div>
         <div className={ROW}>
-          <span>Permissions</span>
+          <span className="flex flex-col gap-0.5">
+            <span>Permissions</span>
+            {orgSays(workspace.defaults.preset, workspace.org?.defaults?.preset, (preset) => PRESET_LABELS[preset])}
+          </span>
           <PresetSelect
             label="default permissions"
             value={workspace.defaults.preset ?? null}
@@ -454,6 +527,23 @@ export function WorkspacesSettings() {
                 }
                 theirs={org?.policy.max_preset ? <CapText cap={org.policy.max_preset} /> : '—'}
                 effect={<CapText cap={effective.max_preset} />}
+              />
+              <Rule
+                name="Inside Silt's sandbox"
+                mine={
+                  <SandboxedCap
+                    label="most it may do in Silt's sandbox"
+                    policy={workspace.policy}
+                    onChange={(max_preset_sandboxed) => changePolicy({ max_preset_sandboxed })}
+                    refused={(preset) =>
+                      org && !within(preset, capOf(org.policy, true))
+                        ? `${org.org} caps it at ${PRESET_LABELS[capOf(org.policy, true)!]} there`
+                        : undefined
+                    }
+                  />
+                }
+                theirs={org && capOf(org.policy, true) ? <CapText cap={capOf(org.policy, true)} /> : '—'}
+                effect={<CapText cap={capOf(effective, true)} />}
               />
               <AskRules
                 mine={workspace.policy.asks ?? {}}
