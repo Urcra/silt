@@ -44,7 +44,9 @@ async function startIn(page: Page, project: RegExp, prompt: string) {
   await stopAgent(page)
 }
 
-test('each server is a workspace, and the sidebar shows only the threads of the one chosen', async ({ page }) => {
+test("signing in to a server makes its org's workspace, and the sidebar shows only the threads of the one chosen", async ({
+  page,
+}) => {
   await page.goto(fixture.ada)
   const switcher = page.getByRole('button', { name: /^workspace: / })
   const choose = async (name: string | RegExp) => {
@@ -52,9 +54,10 @@ test('each server is a workspace, and the sidebar shows only the threads of the 
     await page.getByRole('dialog', { name: 'Switch workspace' }).getByRole('button', { name }).click()
   }
   await switcher.click()
-  const workspaces = page.getByRole('dialog', { name: 'Switch workspace' })
-  await expect(workspaces.getByRole('region', { name: /^On / })).toHaveCount(2)
-  await expect(workspaces.getByRole('region', { name: /^On / }).first()).toHaveAccessibleName(`On ${host(fixture.work)}`)
+  const workspaces = page.getByRole('dialog', { name: 'Switch workspace' }).getByRole('region', { name: 'Workspaces' })
+  // Default, which keeps the first server, and one for each server's org, named by its host until the org has a name.
+  await expect(workspaces.getByRole('button')).toHaveCount(3)
+  await expect(workspaces.getByRole('button', { name: new RegExp(`^${host(fixture.oss)}`) })).toBeVisible()
   await page.keyboard.press('Escape')
 
   // The tools project's threads go to the open-source server; the app's to work, the default.
@@ -68,19 +71,18 @@ test('each server is a workspace, and the sidebar shows only the threads of the 
   const sidebar = page.getByRole('navigation', { name: 'projects' })
   await expect(sidebar).toContainText('work on the app')
   await expect(sidebar).toContainText('work on the tools')
+  // Neither project is claimed, so both are in Default, wherever their threads sync.
   await choose(new RegExp(`^${host(fixture.oss)}`))
-  await expect(sidebar).toContainText('work on the tools')
-  await expect(sidebar).not.toContainText('work on the app')
-  await choose(new RegExp(`^${host(fixture.work)}`))
-  await expect(sidebar).toContainText('work on the app')
-  await expect(sidebar).not.toContainText('work on the tools')
-  await choose(/^This machine/)
   await expect(sidebar).not.toContainText('work on the')
+  await choose(/^Default/)
+  await expect(sidebar).toContainText('work on the app')
+  await expect(sidebar).toContainText('work on the tools')
+  await choose(new RegExp(`^${host(fixture.oss)}`))
 
   // The choice holds for the tab, across a reload.
   await page.reload()
-  await expect(switcher).toHaveAccessibleName('workspace: this machine')
-  await choose(/^Everything/)
+  await expect(switcher).toHaveAccessibleName(`workspace: the ${host(fixture.oss)} workspace`)
+  await choose(/^All workspaces/)
   await expect(sidebar).toContainText('work on the tools')
 
   await switcher.click()
@@ -124,7 +126,8 @@ test("workspaces keep work and personal apart, with the org's rules on work (ADR
   const switcher = page.getByRole('button', { name: /^workspace: / })
   await switcher.click()
   const workspaces = page.getByRole('dialog', { name: 'Switch workspace' })
-  await expect(workspaces.getByRole('region', { name: 'Workspaces' }).getByRole('button')).toHaveCount(2)
+  // Work and Personal, and the two orgs' own.
+  await expect(workspaces.getByRole('region', { name: 'Workspaces' }).getByRole('button')).toHaveCount(4)
   await expect(workspaces.getByRole('button', { name: /^Work/ })).toContainText("acme's rules")
   await shoot(page, '1-switcher')
   await workspaces.getByRole('button', { name: /^Work/ }).click()
@@ -145,7 +148,8 @@ test("workspaces keep work and personal apart, with the org's rules on work (ADR
   await expect(page.getByRole('region', { name: 'Personal projects' })).toContainText('tools')
   await shoot(page, '4-projects')
 
-  await page.getByRole('link', { name: 'Org', exact: true }).click()
+  // An admin's org has a group of its own in Settings (ADR 0172).
+  await page.getByRole('link', { name: 'Policy', exact: true }).click()
   await expect(page.getByRole('region', { name: "acme's policy" })).toContainText(
     'GitHub Copilot only · at most Ask before commands · home locked',
   )

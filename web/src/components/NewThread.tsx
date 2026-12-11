@@ -14,7 +14,7 @@ import {
   type ThreadSummary,
   type WorkspaceView,
 } from '../api'
-import { agentName, agentRefused, modeRefused, presetRefused, rulesLine, serverLine, within, workspaceOf } from '../rules'
+import { agentName, agentRefused, capOf, modeRefused, presetRefused, rulesLine, serverLine, within, workspaceOf } from '../rules'
 import { threadDoing } from '../threadLook'
 import { useNow } from '../now'
 import { projectName, shortPath } from '../projects'
@@ -769,7 +769,8 @@ export function NewThread() {
     PRESETS.find((choice) => choice.id === defaults?.default_preset)?.id ??
     workspace?.workspace.defaults.preset ??
     'ask_before_commands'
-  const cap = workspace?.effective.max_preset
+  const sandboxed = sandbox ? sandbox.on : undefined
+  const cap = workspace && capOf(workspace.effective, sandboxed)
   const capped: Preset = within(wanted, cap) ? wanted : cap!
   const branches = useQuery({
     queryKey: keys.branches(project),
@@ -787,11 +788,11 @@ export function NewThread() {
     startingValue(setting, chosenSettings[setting.id], agentDefaults?.settings?.[setting.id])
   // The preset is the one control for every agent; the agent starts in the mode that does what it says (ADR 0114).
   // One without an auto mode has Silt check its commands on Auto (ADR 0132).
-  const refusedPreset = (id: Preset) => presetRefused(workspace, id)
+  const refusedPreset = (id: Preset) => presetRefused(workspace, id, sandboxed)
   const preset: Preset = refusedPreset(capped) && capped === 'auto' ? 'ask_before_commands' : capped
   const own = ownModes(seen?.modes)
   const inOwn = own.find((mode) => mode.id === chosenMode)?.id
-  const refusedOwn = (mode: string) => modeRefused(workspace, agent, mode)
+  const refusedOwn = (mode: string) => modeRefused(workspace, agent, mode, sandboxed)
   const { attached, add, remove, clear, busy, failure } = useAttachments()
   // A start asked for while files upload, which goes once they're there (ADR 0121).
   const startOnceUploaded = useRef<boolean | null>(null)

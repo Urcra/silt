@@ -15,8 +15,9 @@ use sha2::Digest;
 use silt_crdt::{InodeKind, Parent};
 use silt_log::{Author, Content, Family, Op};
 use silt_proto::{
-    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgInfo, OrgRole,
-    PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PushRequest, ThreadInfo, Visibility, VisibilityRequest,
+    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgInfo, OrgPeople,
+    OrgRole, OrgSync, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PeopleChange, PeopleReply, PublishRequest, Published,
+    PushRequest, SyncLowering, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_server::config::{Oidc, SignupPolicy};
 use silt_server::{Admin, Config, Server};
@@ -654,4 +655,301 @@ async fn the_server_s_one_org_decides_who_sees_a_project() {
     );
     let seen_by_root = org(&root).await;
     assert_eq!((seen_by_root.role, seen_by_root.may_change), (OrgRole::Admin, true));
+
+    let claim = |claims: &[&str]| OrgChange::Claims { claims: claims.iter().map(|claim| (*claim).to_owned()).collect() };
+    assert_eq!(change(&base, &alice, claim(&["github.com/acme/*"])).await, StatusCode::FORBIDDEN, "admins claim");
+    assert_eq!(
+        change(&base, &root, claim(&["github.com/acme/*", "github.com/acme/app"])).await,
+        StatusCode::BAD_REQUEST,
+        "one server's claims don't overlap"
+    );
+    assert_eq!(change(&base, &root, claim(&["GitHub.com/Acme/*", "gitlab.acme.dev/**"])).await, StatusCode::NO_CONTENT);
+    assert_eq!(org(&bob).await.claims, ["github.com/acme/*", "gitlab.acme.dev/**"], "members fetch them with the policy");
+    assert_eq!(change(&base, &root, claim(&[])).await, StatusCode::NO_CONTENT);
+    assert!(org(&bob).await.claims.is_empty());
+
+    // What the org's admins preselect reaches its members with the policy.
+    let defaults = silt_workspace::Defaults { agent: Some("claude-acp".into()), ..silt_workspace::Defaults::default() };
+    let set_defaults = || OrgChange::Defaults { defaults: Box::new(defaults.clone()) };
+    assert_eq!(change(&base, &alice, set_defaults()).await, StatusCode::FORBIDDEN, "admins preselect");
+    assert_eq!(change(&base, &root, set_defaults()).await, StatusCode::NO_CONTENT);
+    assert_eq!(org(&bob).await.defaults, defaults);
+
+    // Only the policy: the thread goes to the trash, and nothing more comes in (ADR 0172).
+    let everything = OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false, artifacts: false };
+    assert_eq!(org(&bob).await.sync, everything, "a server made before org sync keeps taking what it took");
+    let policy_only = OrgSync::default();
+    let preview = |token: &str, sync: OrgSync| {
+        let request =
+            api(&http, reqwest::Method::POST, format!("{base}/v1/org/sync/preview")).bearer_auth(token.to_owned()).json(&sync);
+        async move { request.send().await.expect("sends") }
+    };
+    assert_eq!(preview(&alice, policy_only).await.status(), StatusCode::FORBIDDEN, "admins see what would go");
+    let going: SyncLowering = preview(&root, policy_only).await.json().await.expect("the lowering");
+    assert_eq!(
+        (going.threads, going.projects.clone(), going.agent_status),
+        (1, vec![("github.com/acme/app".to_owned(), 1)], true)
+    );
+    assert_eq!(change(&base, &root, OrgChange::Sync { sync: policy_only }).await, StatusCode::NO_CONTENT);
+    assert!(listing(&base, &alice).await.threads.is_empty(), "the thread is in the trash");
+    let register = |thread: &ThreadInfo| {
+        api(&http, reqwest::Method::POST, format!("{base}/v1/threads")).bearer_auth(alice.clone()).json(thread).send()
+    };
+    let another = ThreadInfo { id: ThreadId(79), family: FamilyId(80), ..thread.clone() };
+    assert_eq!(register(&another).await.expect("sends").status(), StatusCode::FORBIDDEN, "no threads taken");
+    let pushed_again = api(&http, reqwest::Method::POST, format!("{base}/v1/families/{FAMILY}/deltas"))
+        .bearer_auth(&alice)
+        .json(&PushRequest { deltas: vec![] })
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(pushed_again.status(), StatusCode::FORBIDDEN);
+    let restored =
+        api(&http, reqwest::Method::POST, format!("{base}/v1/threads/{THREAD}/restore")).bearer_auth(&alice).send().await;
+    assert_eq!(restored.expect("sends").status(), StatusCode::FORBIDDEN, "nor restored from the trash by its owner");
+
+    // Raised again, the trash gives it back; outside the claims, a project's threads wait for the admin's say.
+    let claimed_only = OrgSync { threads: true, unclaimed: false, agent_status: false, last_seen: true, artifacts: false };
+    assert_eq!(change(&base, &root, claim(&["github.com/acme/*"])).await, StatusCode::NO_CONTENT);
+    assert_eq!(change(&base, &root, OrgChange::Sync { sync: claimed_only }).await, StatusCode::NO_CONTENT);
+    assert_eq!(listing(&base, &alice).await.threads.len(), 1, "back from the trash");
+    let elsewhere = ThreadInfo { id: ThreadId(81), family: FamilyId(82), repo: "github.com/other/app".into(), ..thread.clone() };
+    assert_eq!(register(&elsewhere).await.expect("sends").status(), StatusCode::FORBIDDEN, "not claimed");
+    let chat = ThreadInfo { id: ThreadId(83), family: FamilyId(84), repo: "silt:chats".into(), ..thread.clone() };
+    assert_eq!(register(&chat).await.expect("sends").status(), StatusCode::NO_CONTENT, "chats come with whole threads");
+    let reported = api(&http, reqwest::Method::PUT, format!("{base}/v1/control/agents"))
+        .bearer_auth(&alice)
+        .json(&silt_proto::AgentsReport { agents: vec![], startable: vec![] })
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(reported.status(), StatusCode::FORBIDDEN, "agent status is off");
+    assert_eq!(org(&bob).await.sync, claimed_only);
+}
+
+#[tokio::test]
+async fn admins_run_the_orgs_people_from_the_web_ui() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let admin = Admin::open(data.path()).await.expect("opens");
+    for (name, is_admin) in [("root", true), ("alice", false), ("bob", false)] {
+        admin.add_user(name, Some("correct horse battery"), is_admin).await.expect("adds");
+    }
+    let base = start(data.path(), |_| Config::default()).await;
+    let [root, alice, bob] = [
+        token(&base, "root", "correct horse battery").await,
+        token(&base, "alice", "correct horse battery").await,
+        token(&base, "bob", "correct horse battery").await,
+    ];
+    let http = browser();
+    let people = |token: &str| {
+        let request = api(&http, reqwest::Method::GET, format!("{base}/v1/org/people")).bearer_auth(token.to_owned());
+        async move { request.send().await.expect("sends") }
+    };
+    let change = |token: &str, change: PeopleChange| {
+        let request =
+            api(&http, reqwest::Method::POST, format!("{base}/v1/org/people")).bearer_auth(token.to_owned()).json(&change);
+        async move { request.send().await.expect("sends") }
+    };
+    assert_eq!(people(&alice).await.status(), StatusCode::FORBIDDEN, "members don't manage people");
+    assert_eq!(change(&alice, PeopleChange::SignOut { user: "bob".into() }).await.status(), StatusCode::FORBIDDEN);
+
+    // An invite that makes an admin; its link shows once, and the list tells it by its last characters.
+    let invited: PeopleReply = change(&root, PeopleChange::Invite { days: 7, admin: true }).await.json().await.expect("reply");
+    let link = invited.link.expect("a link");
+    assert!(link.starts_with(&format!("{base}/signup?invite=")), "{link}");
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    let invite = listed.invites.first().expect("listed").clone();
+    assert!(invite.admin && link.ends_with(&invite.hint) && invite.created_by.as_deref() == Some("root"), "{invite:?}");
+    assert_eq!(change(&root, PeopleChange::RevokeInvite { id: invite.id }).await.status(), StatusCode::OK);
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    assert!(listed.invites.is_empty());
+    assert!(listed.people.iter().any(|person| person.user == "root" && person.you));
+
+    // Machines show the policy they last fetched.
+    let fetch_org = |token: &str| api(&http, reqwest::Method::GET, format!("{base}/v1/org")).bearer_auth(token.to_owned()).send();
+    assert_eq!(fetch_org(&bob).await.expect("sends").status(), StatusCode::OK);
+    let policy =
+        OrgChange::Policy { policy: Box::new(silt_workspace::Policy { sandbox: true, ..silt_workspace::Policy::default() }) };
+    assert_eq!(org_change(&base, &root, policy).await, StatusCode::NO_CONTENT);
+    let machine_of = |listed: &OrgPeople, user: &str| {
+        listed
+            .people
+            .iter()
+            .find(|person| person.user == user)
+            .and_then(|person| person.machines.first().cloned())
+            .expect("a machine")
+    };
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    let bobs = machine_of(&listed, "bob");
+    assert!(bobs.policy_ms.is_some_and(|fetched| fetched < listed.policy_ms), "not up to date: {bobs:?}");
+    assert_eq!(bobs.last_seen_ms, None, "last seen is hidden unless the org shows it");
+    assert_eq!(fetch_org(&bob).await.expect("sends").status(), StatusCode::OK);
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    assert_eq!(machine_of(&listed, "bob").policy_ms, Some(listed.policy_ms), "up to date");
+
+    // Roles and accounts, never leaving the org without an admin.
+    assert_eq!(change(&root, PeopleChange::Role { user: "owner".into(), admin: false }).await.status(), StatusCode::OK);
+    assert_eq!(change(&root, PeopleChange::Role { user: "root".into(), admin: false }).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(change(&root, PeopleChange::Role { user: "bob".into(), admin: true }).await.status(), StatusCode::OK);
+    let reset: PeopleReply =
+        change(&root, PeopleChange::ResetPassword { user: "alice".into() }).await.json().await.expect("reply");
+    let password = reset.password.expect("a password");
+    assert_eq!(password_login(&base, "alice", "correct horse battery").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(password_login(&base, "alice", &password).await.status(), StatusCode::OK);
+
+    // Removing a member signs them out everywhere, and lists them as former.
+    assert_eq!(change(&bob, PeopleChange::Remove { user: "alice".into() }).await.status(), StatusCode::OK);
+    let refused = fetch_org(&alice).await.expect("sends");
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let reply: silt_proto::ErrorReply = refused.json().await.expect("a reply");
+    assert_eq!(reply, silt_proto::ErrorReply::Departed, "her machine hears she's no longer a member, not just signed out");
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    assert!(listed.people.iter().all(|person| person.user != "alice"));
+    assert_eq!(
+        listed.former.first().map(|former| (former.user.as_str(), former.removed_by.as_deref())),
+        Some(("alice", Some("bob")))
+    );
+    assert_eq!(
+        change(&root, PeopleChange::SignOut { user: "alice".into() }).await.status(),
+        StatusCode::BAD_REQUEST,
+        "no longer a member"
+    );
+
+    // A member leaves from their machine, which may have left before it could say so.
+    let left = api(&http, reqwest::Method::POST, format!("{base}/v1/org/leave"))
+        .bearer_auth(&bob)
+        .json(&silt_proto::LeaveRequest { left_ms: 1_700_000_000_000 })
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(left.status(), StatusCode::NO_CONTENT);
+    let reply: silt_proto::ErrorReply = fetch_org(&bob).await.expect("sends").json().await.expect("a reply");
+    assert_eq!(reply, silt_proto::ErrorReply::Departed);
+    let listed: OrgPeople = people(&root).await.json().await.expect("people");
+    let bob_left = listed.former.iter().find(|former| former.user == "bob").expect("listed");
+    assert_eq!((bob_left.removed_by.as_deref(), bob_left.at_ms), (None, 1_700_000_000_000), "left, when the machine says");
+}
+
+/// [`change`], where a test's own `change` closure hides it.
+async fn org_change(base: &str, token: &str, org_change: OrgChange) -> StatusCode {
+    change(base, token, org_change).await
+}
+
+#[tokio::test]
+async fn without_threads_a_server_takes_published_artifacts_and_agent_status_if_its_org_does() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let admin = Admin::open(data.path()).await.expect("opens");
+    for (name, is_admin) in [("root", true), ("alice", false), ("bob", false)] {
+        admin.add_user(name, Some("correct horse battery"), is_admin).await.expect("adds");
+    }
+    let base = start(data.path(), |_| Config::default()).await;
+    let [root, alice, bob] = [
+        token(&base, "root", "correct horse battery").await,
+        token(&base, "alice", "correct horse battery").await,
+        token(&base, "bob", "correct horse battery").await,
+    ];
+    let http = browser();
+    let sync = |artifacts: bool| OrgSync { threads: false, unclaimed: false, agent_status: true, last_seen: false, artifacts };
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(false) }).await, StatusCode::NO_CONTENT);
+
+    // A page, published from a thread the server doesn't hold.
+    let html = b"<!doctype html><title>Plan</title><p>The plan</p>".to_vec();
+    let hash = silt_store::BlobStore::hash(&html);
+    let put =
+        || api(&http, reqwest::Method::PUT, format!("{base}/v1/blobs/{hash}")).bearer_auth(&alice).body(html.clone()).send();
+    assert_eq!(put().await.expect("sends").status(), StatusCode::FORBIDDEN, "policy only takes no blobs");
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(true) }).await, StatusCode::NO_CONTENT);
+    assert_eq!(put().await.expect("sends").status(), StatusCode::NO_CONTENT);
+    let request = PublishRequest {
+        thread: ThreadId(501),
+        artifact: "plan".into(),
+        version: 3,
+        title: "The plan".into(),
+        kind: "html".into(),
+        media_type: "text/html".into(),
+        blob: hash.to_string(),
+        style: None,
+    };
+    let published: Published = api(&http, reqwest::Method::POST, format!("{base}/v1/published"))
+        .bearer_auth(&alice)
+        .json(&request)
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("published");
+    let url = published.url.clone().expect("its page");
+    let page = http.get(&url).send().await.expect("sends");
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.text().await.expect("text").contains("published by alice"));
+    let content = http.get(format!("{url}/content")).send().await.expect("sends");
+    assert!(
+        content.headers()[reqwest::header::CONTENT_SECURITY_POLICY].to_str().expect("text").starts_with("sandbox allow-scripts")
+    );
+    assert!(content.text().await.expect("text").contains("The plan"));
+    let listed: Vec<Published> = api(&http, reqwest::Method::GET, format!("{base}/v1/published"))
+        .bearer_auth(&alice)
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("listed");
+    assert_eq!(listed.iter().map(|one| (one.title.as_str(), one.version)).collect::<Vec<_>>(), [("The plan", 3)]);
+
+    // Lowering takes it down, after saying so; raising brings it back.
+    let going: SyncLowering = api(&http, reqwest::Method::POST, format!("{base}/v1/org/sync/preview"))
+        .bearer_auth(&root)
+        .json(&sync(false))
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("the lowering");
+    assert_eq!(going.artifacts, 1);
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(false) }).await, StatusCode::NO_CONTENT);
+    assert_eq!(http.get(&url).send().await.expect("sends").status(), StatusCode::NOT_FOUND);
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(true) }).await, StatusCode::NO_CONTENT);
+    assert_eq!(http.get(&url).send().await.expect("sends").status(), StatusCode::OK);
+    let unpublish = |token: &str| {
+        api(&http, reqwest::Method::POST, format!("{base}/v1/published/{}/unpublish", published.id))
+            .bearer_auth(token.to_owned())
+            .send()
+    };
+    assert_eq!(unpublish(&bob).await.expect("sends").status(), StatusCode::NOT_FOUND, "only its publisher takes it down");
+    assert_eq!(unpublish(&alice).await.expect("sends").status(), StatusCode::NO_CONTENT);
+    assert_eq!(http.get(&url).send().await.expect("sends").status(), StatusCode::NOT_FOUND);
+
+    // An agent in a thread the server doesn't hold: its person's other devices see it, with its title.
+    let report = silt_proto::AgentsReport {
+        agents: vec![silt_proto::AgentReport {
+            title: Some("Fix the login".into()),
+            project: Some("github.com/acme/app".into()),
+            thread: ThreadId(502),
+            agent: "Claude Code".into(),
+            agent_id: "claude-acp".into(),
+            state: silt_proto::AgentState::Working,
+            permissions: Vec::new(),
+            questions: Vec::new(),
+            queued: 0,
+            preset: String::new(),
+            sign_in: None,
+            background: 0,
+            terminal: false,
+        }],
+        startable: Vec::new(),
+    };
+    let reported =
+        api(&http, reqwest::Method::PUT, format!("{base}/v1/control/agents")).bearer_auth(&alice).json(&report).send().await;
+    assert_eq!(reported.expect("sends").status(), StatusCode::NO_CONTENT);
+    let phone = token(&base, "alice", "correct horse battery").await;
+    let running = listing(&base, &phone).await.running;
+    assert_eq!(
+        running.iter().map(|elsewhere| elsewhere.agent.title.as_deref()).collect::<Vec<_>>(),
+        [Some("Fix the login")],
+        "her phone sees the agent, named"
+    );
+    assert!(listing(&base, &bob).await.running.is_empty(), "nobody else does");
 }

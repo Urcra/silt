@@ -1176,6 +1176,25 @@ impl Store {
             .collect())
     }
 
+    /// What each server's org takes beyond its policy, as JSON, for those
+    /// fetched (ADR 0172).
+    pub async fn org_syncs(&self) -> Result<Vec<(String, String)>, StoreError> {
+        Ok(sqlx::query!(r#"SELECT server, sync AS "sync!" FROM org_policies WHERE sync IS NOT NULL"#)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|row| (row.server, row.sync))
+            .collect())
+    }
+
+    /// Keeps what `server`'s org takes, beside the policy kept for it.
+    pub async fn set_org_sync(&self, server: &str, sync: &str) -> Result<(), StoreError> {
+        let mut tx = self.write_transaction().await?;
+        sqlx::query!("UPDATE org_policies SET sync = ? WHERE server = ?", sync, server).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Keeps `server`'s org policy in place of any it had, such as one
     /// kept under the org's earlier name.
     pub async fn set_org_policy(&self, server: &str, org: &str, policy: &str, now_ms: i64) -> Result<(), StoreError> {

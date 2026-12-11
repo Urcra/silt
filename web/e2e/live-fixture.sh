@@ -32,7 +32,7 @@ git clone -q --bare "$work/tools-seed" "$work/tools.git"
 # A third that nobody has cloned yet.
 git clone -q --bare "$work/tools-seed" "$work/docs.git"
 
-printf '%s\n' "$password" | "$silt" server init --data "$work/server" --listen "127.0.0.1:$port" --public-url "$url" --password-stdin > /dev/null
+printf '%s\n' "$password" | "$silt" server init --data "$work/server" --listen "127.0.0.1:$port" --public-url "$url" --password-stdin --take-threads > /dev/null
 for user in alice bob; do
     printf '%s\n' "$password" | "$silt" server user add "$user" --password-stdin --data "$work/server" > /dev/null
 done
@@ -74,6 +74,12 @@ thread=$("$silt" log | awk 'NR == 1 { print $1 }')
 # takes an admin of the org.
 "$silt" server user admin alice --data "$work/server" > /dev/null
 "$silt" project set --agent plain > /dev/null
+# The org has a name, so its workspace, made at sign-in, has the same one on every run.
+"$silt" org name Acme > /dev/null
+for _ in $(seq 1 100); do
+    "$silt" workspace list | grep -q '^Acme  \[' && break
+    sleep 0.2
+done
 "$silt" server user admin alice --revoke --data "$work/server" > /dev/null
 alice_url=$("$silt" open --no-browser)
 git clone -q "$work/tools.git" "$work/alice/tools"

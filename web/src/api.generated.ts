@@ -102,7 +102,100 @@ export type Startable = { id: string, name: string, };
 
 export type InboxRead = { ids: Array<number>, all: boolean, };
 
-export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
+export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "claims", claims: Array<string>, } | { "change": "defaults", defaults: Defaults, } | { "change": "sync", sync: OrgSync, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
+
+export type OrgSync = { 
+/**
+ * Whole threads: their deltas and blobs, with merge requests and
+ * comments.
+ */
+threads: boolean, 
+/**
+ * With whole threads, those of projects the claims leave out; chats
+ * come with whole threads whatever this says.
+ */
+unclaimed: boolean, 
+/**
+ * Machines' reports of their agents, and the notifications they bring.
+ */
+agent_status: boolean, 
+/**
+ * Artifact versions members publish on purpose, without the threads
+ * they came from; whole threads take them anyway.
+ */
+artifacts: boolean, 
+/**
+ * Admins see when each member's machine last reached the server.
+ */
+last_seen: boolean, };
+
+export type SyncLowering = { 
+/**
+ * Each project's threads that would go, by project, then how many.
+ */
+projects: Array<[string, number]>, threads: number, 
+/**
+ * Published artifacts that would go.
+ */
+artifacts: number, 
+/**
+ * Machines' agent reports would no longer be taken.
+ */
+agent_status: boolean, 
+/**
+ * Days the trash keeps them before they're purged.
+ */
+trash_days: number, };
+
+export type OrgPeople = { people: Array<Person>, invites: Array<InviteInfo>, former: Array<FormerMember>, 
+/**
+ * When the policy last changed: a machine that fetched it since runs
+ * it.
+ */
+policy_ms: number, 
+/**
+ * Admins see when machines were last seen.
+ */
+last_seen: boolean, };
+
+export type Person = { user: string, display_name: string | null, role: OrgRole, disabled: boolean, 
+/**
+ * The admin asking.
+ */
+you: boolean, machines: Array<Machine>, };
+
+export type Machine = { name: string, 
+/**
+ * When it last reached the server, only where the org shows it.
+ */
+last_seen_ms: number | null, 
+/**
+ * The policy it last fetched, by when that policy changed; none
+ * before its first fetch.
+ */
+policy_ms: number | null, };
+
+export type InviteInfo = { id: string, 
+/**
+ * Its link's last characters.
+ */
+hint: string, admin: boolean, created_by: string | null, expires_ms: number, };
+
+export type FormerMember = { user: string, 
+/**
+ * The admin who removed them.
+ */
+removed_by: string | null, at_ms: number, };
+
+export type PeopleChange = { "change": "invite", days: number, admin: boolean, } | { "change": "revoke_invite", id: string, } | { "change": "role", user: string, admin: boolean, } | { "change": "reset_password", user: string, } | { "change": "sign_out", user: string, } | { "change": "disable", user: string, disabled: boolean, } | { "change": "remove", user: string, };
+
+export type PeopleReply = { link: string | null, password: string | null, };
+
+export type Published = { id: number, artifact: string, version: number, title: string, created_ms: number, 
+/**
+ * Its page, given once, when it's published.
+ */
+url: string | null, };
 
 export type OrgInfo = { 
 /**
@@ -121,7 +214,16 @@ links: boolean,
  * What agents started in its projects may do, on every member's
  * machine (ADR 0065).
  */
-policy: Policy, };
+policy: Policy, 
+/**
+ * The remote patterns it claims: members' clones of a matching project
+ * are in its workspace, under its policy (ADR 0172).
+ */
+claims: Array<string>, sync: OrgSync, 
+/**
+ * What its admins preselect for new threads in its workspace.
+ */
+defaults: Defaults, };
 
 export type OrgMember = { user: string, role: OrgRole, };
 
@@ -2403,7 +2505,11 @@ waiting_for_policy: boolean,
 /**
  * Its own rules and its org's, together.
  */
-effective: Policy, projects: Array<WorkspaceProject>, };
+effective: Policy, projects: Array<WorkspaceProject>, 
+/**
+ * Its person left its org, and the server hasn't heard yet.
+ */
+leave_pending: boolean, };
 
 export type BackendView = { backend: Backend, 
 /**
@@ -2422,7 +2528,17 @@ server: ServerBinding | null, rules: Array<MatchRule>, defaults: Defaults,
  * Given to every agent started in it, such as its own
  * `CLAUDE_CONFIG_DIR`.
  */
-env: { [key in string]: string }, policy: Policy, };
+env: { [key in string]: string }, policy: Policy, 
+/**
+ * Set when its server made it for its org: what the server sets here,
+ * read-only on this machine (ADR 0172).
+ */
+org?: OrgPart | null, 
+/**
+ * The org whose workspace this was, once the person left it or was
+ * removed from it.
+ */
+left?: LeftOrg | null, };
 
 export type FolderRule = { 
 /**
@@ -2504,6 +2620,19 @@ default: WorkspaceId, workspaces: Array<Workspace>, };
 
 export type ServerBinding = { url: string, };
 
+export type OrgPart = { claims: Array<string>, 
+/**
+ * What the org's admins preselect for new threads, as last fetched: a
+ * default the member hasn't changed follows it (ADR 0172).
+ */
+defaults?: Defaults, };
+
+export type LeftOrg = { server: string, at_ms: number, 
+/**
+ * An admin removed them, rather than they left.
+ */
+removed: boolean, };
+
 export type MatchRule = { "kind": "remote", "pattern": string } | { "kind": "folder", "pattern": string };
 
 export type Defaults = { agent?: string | null, preset?: Preset | null, chats_preset?: Preset | null, 
@@ -2539,9 +2668,15 @@ agents?: Array<AgentKey> | null,
  */
 custom_agents?: boolean | null, 
 /**
- * The most an agent may do without asking.
+ * The most an agent may do without asking, outside Silt's sandbox.
  */
 max_preset?: Preset | null, 
+/**
+ * The most an agent in Silt's sandbox may do without asking;
+ * `max_preset` when unset (ADR 0172). An agent's own sandbox, which
+ * Silt can't check, earns only `max_preset`.
+ */
+max_preset_sandboxed?: Preset | null, 
 /**
  * The agent runs only with its own sandbox on, which Silt's sandbox
  * also answers.
@@ -2687,7 +2822,7 @@ export type SandboxChoice = { on: boolean, network: Network, devices: Devices, g
 
 export type OrgPolicy = { org: string, server: string, policy: Policy, };
 
-export type Why = { "kind": "chosen" } | { "kind": "rule", "rule": MatchRule } | { "kind": "default" };
+export type Why = { "kind": "chosen" } | { "kind": "claim", "rule": string } | { "kind": "rule", "rule": MatchRule } | { "kind": "default" };
 
 export type WorkspaceId = string;
 

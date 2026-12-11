@@ -228,6 +228,14 @@ struct Board {
 }
 
 impl Board {
+    fn forget_reports(&mut self) {
+        for heard in self.devices.values_mut() {
+            heard.agents.clear();
+            heard.startable.clear();
+            heard.reported = false;
+        }
+    }
+
     /// Notes the device was heard from, with its report if it sent one, and
     /// gives the report before, if there was one.
     fn hear(&mut self, device: DeviceId, user: UserId, report: Option<AgentsReport>) -> Option<Vec<AgentReport>> {
@@ -392,14 +400,34 @@ async fn take(server: &Server, device: DeviceId) -> Result<Vec<ControlCommand>, 
 
 /// Takes the calling device's running agents, limited to threads its
 /// person sees.
+/// Whether the server holds `thread`, deleted or not.
+async fn held(server: &Server, thread: ThreadId) -> Result<bool, sqlx::Error> {
+    let id = crate::id_bytes(thread.0);
+    Ok(sqlx::query_scalar!("SELECT 1 FROM threads WHERE id = ?", id).fetch_optional(server.db()).await?.is_some())
+}
+
+/// Drops every machine's agent reports, once the org takes them no longer.
+pub(crate) async fn forget_reports(server: &Server) {
+    server.shared.control.board.lock().await.forget_reports();
+}
+
 pub(crate) async fn report(
     State(server): State<Server>,
     Extension(caller): Extension<Caller>,
     Json(report): Json<AgentsReport>,
 ) -> Result<StatusCode, ApiError> {
+    if !crate::orgs::settings(server.db()).await?.sync.agent_status {
+        return Err(crate::forbidden("this server's org doesn't take agent status; its admins can turn it on"));
+    }
     let viewer = server.viewer(caller.user).await?;
-    let agents: Vec<AgentReport> =
-        report.agents.into_iter().filter(|agent| viewer.sees_thread(agent.thread)).take(MAX_AGENTS).collect();
+    // A thread the server doesn't hold is the reporter's own, kept on their
+    // machines: only they see its agent (ADR 0172).
+    let mut agents: Vec<AgentReport> = Vec::new();
+    for agent in report.agents.into_iter().take(MAX_AGENTS) {
+        if viewer.sees_thread(agent.thread) || !held(&server, agent.thread).await? {
+            agents.push(agent);
+        }
+    }
     let startable = report.startable.into_iter().take(MAX_AGENTS).collect();
     let now = agents.clone();
     let before =
@@ -451,6 +479,11 @@ impl Change {
                 let text = format!("{} on {device} stopped with an error", agent.agent);
                 ("errored", agent, text, None)
             }
+        };
+        // A thread the server doesn't hold is named in the note itself.
+        let text = match &agent.title {
+            Some(title) => format!("{title}: {text}"),
+            None => text,
         };
         crate::inbox::PersonNote { user, kind, thread: agent.thread, actor: device, text, action }
     }
@@ -825,6 +858,8 @@ mod tests {
         assert!(!server.shared.control.online(device).await);
 
         let agent = |thread| AgentReport {
+            title: None,
+            project: None,
             thread,
             agent: "claude".into(),
             agent_id: String::new(),
@@ -837,16 +872,17 @@ mod tests {
             background: 0,
             terminal: false,
         };
-        // A thread Alice doesn't see isn't hers to report.
+        // A thread the server doesn't hold is hers, kept on her machines (ADR 0172).
         let report = AgentsReport { agents: vec![agent(ThreadId(7)), agent(ThreadId(99))], startable: Vec::new() };
         let sent = laptop.request(reqwest::Method::PUT, "/v1/control/agents").json(&report).send().await.expect("sends");
         assert_eq!(sent.status(), StatusCode::NO_CONTENT);
         assert!(server.shared.control.online(device).await);
         let running = server.shared.control.running().await;
-        assert_eq!(running.len(), 1);
+        assert_eq!(running.len(), 2);
         assert_eq!(running[&ThreadId(7)], (device, agent(ThreadId(7))));
         assert_eq!(server.shared.control.runs(ThreadId(7)).await, Some((device, true, agent(ThreadId(7)))));
-        assert_eq!(server.shared.control.runs(ThreadId(99)).await, None);
+        assert_eq!(server.shared.control.runs(ThreadId(99)).await, Some((device, true, agent(ThreadId(99)))));
+        assert_eq!(server.shared.control.runs(ThreadId(98)).await, None);
 
         if let Some(heard) = server.shared.control.board.lock().await.devices.get_mut(&device) {
             heard.at = heard.at.checked_sub(OFFLINE_AFTER).expect("the clock has run this long");
@@ -861,6 +897,8 @@ mod tests {
 
     fn report(state: AgentState, asked: Option<u64>, queued: u32) -> AgentReport {
         AgentReport {
+            title: None,
+            project: None,
             thread: ThreadId(7),
             agent: "Fake agent".into(),
             agent_id: String::new(),

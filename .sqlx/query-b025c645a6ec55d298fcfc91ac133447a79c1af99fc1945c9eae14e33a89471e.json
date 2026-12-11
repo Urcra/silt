@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE users SET admin = 1 WHERE id = ? AND EXISTS (SELECT 1 FROM invites WHERE token_hash = ? AND admin = 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b025c645a6ec55d298fcfc91ac133447a79c1af99fc1945c9eae14e33a89471e"
+}
