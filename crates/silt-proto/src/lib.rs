@@ -750,6 +750,9 @@ pub enum ErrorReply {
     ProtocolMismatch {
         supported: Vec<u32>,
     },
+    /// The device's person left the server's org or was removed from it
+    /// (ADR 0172).
+    Departed,
 }
 
 impl std::fmt::Display for ErrorReply {
@@ -760,6 +763,7 @@ impl std::fmt::Display for ErrorReply {
             Self::Conflict { delta } => write!(formatter, "the server holds a different {delta}"),
             Self::Invalid { message } | Self::Forbidden { message } => formatter.write_str(message),
             Self::Unauthorized => formatter.write_str("not signed in, or the sign-in was revoked; run `silt auth login`"),
+            Self::Departed => formatter.write_str("no longer a member of this server's org"),
             Self::NotFound => formatter.write_str("not found"),
             Self::ProtocolMismatch { supported } => write!(formatter, "the server speaks protocol {supported:?}"),
         }
@@ -1005,6 +1009,9 @@ pub struct OrgInfo {
     pub claims: Vec<String>,
     #[serde(default)]
     pub sync: OrgSync,
+    /// What its admins preselect for new threads in its workspace.
+    #[serde(default)]
+    pub defaults: silt_workspace::Defaults,
 }
 
 /// What reaches an org's server beyond its policy (ADR 0172). The server
@@ -1023,17 +1030,180 @@ pub struct OrgSync {
     /// Machines' reports of their agents, and the notifications they bring.
     #[serde(default)]
     pub agent_status: bool,
+    /// Artifact versions members publish on purpose, without the threads
+    /// they came from; whole threads take them anyway.
+    #[serde(default)]
+    pub artifacts: bool,
     /// Admins see when each member's machine last reached the server.
     #[serde(default)]
     pub last_seen: bool,
 }
 
 impl OrgSync {
+    /// Whether the server takes published artifacts.
+    pub fn takes_artifacts(&self) -> bool {
+        self.threads || self.artifacts
+    }
+
     /// Whether the server takes a thread of `project`, as `claims` cover it.
     pub fn takes_thread(&self, project: &str, claims: &[String]) -> bool {
         self.threads
             && (self.unclaimed || silt_types::is_personal(project) || silt_workspace::claim_matching(claims, project).is_some())
     }
+}
+
+/// The org's people, its invites and its former members, as its admins
+/// see them (ADR 0172).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct OrgPeople {
+    pub people: Vec<Person>,
+    pub invites: Vec<InviteInfo>,
+    pub former: Vec<FormerMember>,
+    /// When the policy last changed: a machine that fetched it since runs
+    /// it.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub policy_ms: i64,
+    /// Admins see when machines were last seen.
+    pub last_seen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Person {
+    pub user: String,
+    pub display_name: Option<String>,
+    pub role: OrgRole,
+    pub disabled: bool,
+    /// The admin asking.
+    pub you: bool,
+    pub machines: Vec<Machine>,
+}
+
+/// One of a member's signed-in machines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Machine {
+    pub name: String,
+    /// When it last reached the server, only where the org shows it.
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub last_seen_ms: Option<i64>,
+    /// The policy it last fetched, by when that policy changed; none
+    /// before its first fetch.
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub policy_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct InviteInfo {
+    pub id: String,
+    /// Its link's last characters.
+    pub hint: String,
+    pub admin: bool,
+    pub created_by: Option<String>,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub expires_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct FormerMember {
+    pub user: String,
+    /// The admin who removed them.
+    pub removed_by: Option<String>,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub at_ms: i64,
+}
+
+/// What an admin changes of the org's people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum PeopleChange {
+    /// A link that makes an account and signs it in, whatever the sign-up
+    /// policy, for one person.
+    Invite {
+        days: u32,
+        admin: bool,
+    },
+    RevokeInvite {
+        id: String,
+    },
+    Role {
+        user: String,
+        admin: bool,
+    },
+    /// A new password, shown once to the admin.
+    ResetPassword {
+        user: String,
+    },
+    /// Signs out every device and browser of theirs.
+    SignOut {
+        user: String,
+    },
+    Disable {
+        user: String,
+        disabled: bool,
+    },
+    /// Ends their membership: their devices and browsers are signed out,
+    /// and their machines free the org's workspace.
+    Remove {
+        user: String,
+    },
+}
+
+/// One version of an artifact, published to the server on purpose, without
+/// its thread (ADR 0172). Its blob, and its style's, are uploaded first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PublishRequest {
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
+    pub thread: ThreadId,
+    pub artifact: String,
+    pub version: u32,
+    pub title: String,
+    pub kind: String,
+    pub media_type: String,
+    pub blob: String,
+    #[serde(default)]
+    pub style: Option<String>,
+}
+
+/// A published artifact, as its publisher sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Published {
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub id: i64,
+    pub artifact: String,
+    pub version: u32,
+    pub title: String,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub created_ms: i64,
+    /// Its page, given once, when it's published.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// A member leaving the org from their machine, sent when it next reaches
+/// the server (ADR 0172).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct LeaveRequest {
+    /// When they left, on their machine.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub left_ms: i64,
+}
+
+/// What a people change hands back: an invite's link, or a password.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PeopleReply {
+    #[serde(default)]
+    pub link: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 /// What lowering an org's sync to some level would move to the trash.
@@ -1043,6 +1213,9 @@ pub struct SyncLowering {
     /// Each project's threads that would go, by project, then how many.
     pub projects: Vec<(String, u32)>,
     pub threads: u32,
+    /// Published artifacts that would go.
+    #[serde(default)]
+    pub artifacts: u32,
     /// Machines' agent reports would no longer be taken.
     pub agent_status: bool,
     /// Days the trash keeps them before they're purged.
@@ -1222,6 +1395,11 @@ pub enum OrgChange {
     /// The remote patterns the org claims, all of them (ADR 0172).
     Claims {
         claims: Vec<String>,
+    },
+    /// What new threads in the org's workspace start with, on members'
+    /// machines, until a member changes it there.
+    Defaults {
+        defaults: Box<silt_workspace::Defaults>,
     },
     /// What reaches the server. Lowering it moves what's above it to the
     /// trash, which raising it again brings back.
@@ -1405,6 +1583,12 @@ pub struct AgentReport {
     /// Commands and subagents it left running, which go on after its turn.
     #[serde(default)]
     pub background: u32,
+    /// The thread's title and project, for a thread its server doesn't hold,
+    /// so the person's other devices can say what it is (ADR 0172).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// It runs in a terminal, mid-turn, where it's answered: nothing is
     /// passed on to it (ADR 0026).
     #[serde(default)]

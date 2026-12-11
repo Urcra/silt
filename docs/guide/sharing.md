@@ -41,6 +41,7 @@ Or use "Make a link" in the Share dialog.
 - **Ending it:** revoke a link from the Share dialog at any time. Making the thread private ends its links too.
 - **Turned off:** the org's admins can turn links off for the whole org.
 - **One artifact:** **Share › Read-only link…** on an open artifact makes a link to it alone, at the version you see or following new ones; nothing else of the thread shows. Its page runs sandboxed, as in Silt. To send an artifact without a server, **Share › Download as one HTML file** makes a file that opens in any browser ([ADR 0068](../adr/0068-artifacts.md)).
+- **Without the thread:** **Share › Publish to the server** (`silt thread publish <thread> <artifact>`) puts one version on the server for anyone with its link, even from a thread kept on your machine, where the org takes published artifacts ([What reaches the server](../self-hosting.md#what-reaches-the-server)).
 
 ## Projects
 A project is a repository, known by its normalized origin URL. The web UI's Settings, under Projects, lists the org's projects, with this machine's clone of each, and clones one that isn't here. In a clone:

@@ -265,6 +265,13 @@ Let someone edit a thread of yours with you, or stop it with --remove
 - `<USER>`
 - `--remove`
 
+### `silt thread publish`
+
+Publish one version of a thread's artifact to its server, without the thread, and print its page's link (ADR 0172)
+
+- `<THREAD>`
+- `<ARTIFACT>`
+
 ### `silt thread link`
 
 Make a read-only link to a thread of yours, for anyone holding it
@@ -346,6 +353,38 @@ Stop claiming remote patterns (admins)
 
 - `<PATTERNS>`
 
+### `silt org defaults`
+
+Set what new threads in the org's workspace start with on members' machines, until a member changes it there (admins); `none` clears one
+
+- `--agent <AGENT>`: The agent, by its id, such as claude-acp
+- `--preset <PRESET>`: The preset: ask_for_everything, plan, ask_before_commands, auto or full_access
+- `--chats-preset <CHATS_PRESET>`: The preset chats start with
+- `--design-system <DESIGN_SYSTEM>`: The design system artifacts are styled with
+
+### `silt org members`
+
+List the org's members, their machines and the policy each runs, its invites and former members (admins)
+
+### `silt org invite`
+
+Print a link that makes an account in the org and signs it in (admins)
+
+- `--days <DAYS>`
+- `--admin`: The account it makes is an admin
+
+### `silt org remove`
+
+Remove a member: their devices and browsers are signed out, and their machines free the org's workspace (admins)
+
+- `<USER>`
+
+### `silt org leave`
+
+Leave the org: its policy stops applying on this machine at once, even offline, and its workspace becomes your own; the server hears of it when this machine next reaches it
+
+- `--server <SERVER>`: The server whose org to leave; the default server's otherwise
+
 ### `silt org sync`
 
 Show or set what reaches the server beyond the org's policy (admins); lowering it moves what's above it to the trash, once you agree
@@ -354,6 +393,7 @@ Show or set what reaches the server beyond the org's policy (admins); lowering i
 - `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
 - `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
 - `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
+- `--artifacts <ARTIFACTS>`: Artifact versions members publish on purpose, without their threads
 - `--yes`: Lower it without asking, whatever goes to the trash
 
 ### `silt org policy`
@@ -977,6 +1017,7 @@ Show or set what reaches the server beyond its org's policy, on its host; loweri
 - `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
 - `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
 - `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
+- `--artifacts <ARTIFACTS>`: Artifact versions members publish on purpose, without their threads
 
 ## `silt sync`
 

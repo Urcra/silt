@@ -234,6 +234,7 @@ impl Core {
 
     pub(crate) fn workspaces_view(&self) -> WorkspacesView {
         let all = self.workspaces();
+        let leaving = crate::leave::pending(&self.data_dir);
         let mut projects: BTreeSet<String> = self.clones.keys().cloned().collect();
         projects.extend(self.threads.values().map(|record| record.repo.clone()).filter(|repo| !repo.is_empty()));
         let placed: Vec<(String, Workspace, Why)> = projects
@@ -255,6 +256,10 @@ impl Core {
                         workspace: workspace.clone(),
                         org_policy: rules.orgs.first().and_then(|org| org.as_ref().ok().map(|org| (*org).clone())),
                         waiting_for_policy: rules.orgs.iter().any(Result::is_err),
+                        leave_pending: workspace
+                            .left
+                            .as_ref()
+                            .is_some_and(|left| leaving.iter().any(|leave| leave.config.url == left.server)),
                         effective: rules.effective(),
                         projects: placed
                             .iter()
@@ -391,8 +396,15 @@ impl Core {
 
     /// Keeps the org policy and claims `server` answered with, and its
     /// org's workspace, made at the first fetch (ADR 0172).
-    pub(crate) async fn org_policy_fetched(&mut self, server: &str, org: String, policy: Policy, claims: Vec<String>) {
-        self.keep_org_workspace(server, &org, claims);
+    pub(crate) async fn org_policy_fetched(
+        &mut self,
+        server: &str,
+        org: String,
+        policy: Policy,
+        claims: Vec<String>,
+        defaults: silt_workspace::Defaults,
+    ) {
+        self.keep_org_workspace(server, &org, claims, defaults);
         if self.org_policies.get(server).is_some_and(|kept| kept.org == org && kept.policy == policy) {
             return;
         }
@@ -426,13 +438,13 @@ impl Core {
 
     /// Makes or updates `server`'s org workspace. Saved workspaces are
     /// made from the ones this machine had until now.
-    fn keep_org_workspace(&mut self, server: &str, org: &str, claims: Vec<String>) {
+    fn keep_org_workspace(&mut self, server: &str, org: &str, claims: Vec<String>, defaults: silt_workspace::Defaults) {
         if self.workspaces.is_none() && unreadable(&self.data_dir) {
             tracing::warn!("{FILE} doesn't read, so {server}'s org gets no workspace until it's fixed");
             return;
         }
         let mut all = self.workspaces();
-        if !all.keep_org(server, org, claims) {
+        if !all.keep_org(server, org, claims, defaults) {
             return;
         }
         if let Err(error) = save(&self.data_dir, &all) {

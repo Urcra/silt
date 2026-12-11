@@ -101,6 +101,7 @@ impl Core {
 
     /// Starts any push, pull or listing that is due.
     pub(crate) fn drive_sync(&mut self) {
+        self.drive_leaves();
         if self.remotes.is_empty() {
             return;
         }
@@ -117,13 +118,18 @@ impl Core {
                     let listing = remote.listing().await.map_err(|error| error.to_string());
                     let _ = events.send(Event::Listed { server: server.clone(), listing, requested });
                     // The server's org policy, with each listing (ADR 0065, ADR 0172).
-                    if let Ok(org) = remote.org().await {
+                    let org = remote.org().await;
+                    if let Err(RemoteError::Refused(silt_proto::ErrorReply::Departed)) = org {
+                        let _ = events.send(Event::Departed { server: server.clone() });
+                    }
+                    if let Ok(org) = org {
                         let _ = events.send(Event::OrgPolicy {
                             server,
                             org: org.name,
                             policy: Box::new(org.policy),
                             claims: org.claims,
                             sync: org.sync,
+                            defaults: Box::new(org.defaults),
                         });
                     }
                 });

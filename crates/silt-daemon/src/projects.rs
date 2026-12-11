@@ -267,6 +267,23 @@ impl Core {
         })
     }
 
+    pub(crate) fn people(
+        &self,
+    ) -> Result<impl Future<Output = Result<silt_proto::OrgPeople, CoreError>> + Send + 'static, CoreError> {
+        let remote = self.signed_in()?;
+        Ok(async move { remote.people().await.map_err(|source| CoreError::Server { doing: "read the org's people", source }) })
+    }
+
+    pub(crate) fn people_change(
+        &self,
+        change: silt_proto::PeopleChange,
+    ) -> Result<impl Future<Output = Result<silt_proto::PeopleReply, CoreError>> + Send + 'static, CoreError> {
+        let remote = self.signed_in()?;
+        Ok(async move {
+            remote.people_change(&change).await.map_err(|source| CoreError::Server { doing: "change the org's people", source })
+        })
+    }
+
     pub(crate) fn sync_lowering(
         &self,
         sync: silt_proto::OrgSync,

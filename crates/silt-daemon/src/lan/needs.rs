@@ -287,6 +287,10 @@ impl Request {
             | Self::DeviceRevoke { .. }
             | Self::OrgChange { .. }
             | Self::SyncLowering { .. }
+            | Self::People
+            | Self::LeaveOrg { .. }
+            | Self::PublishToServer { .. }
+            | Self::PeopleChange { .. }
             | Self::AddClone { .. }
             | Self::CloneProject { .. }
             | Self::NewProject { .. }

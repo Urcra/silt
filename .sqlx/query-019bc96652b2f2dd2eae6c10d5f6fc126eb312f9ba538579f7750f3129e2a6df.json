@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE org SET sync_threads = ?, sync_unclaimed = ?, sync_agent_status = ?, show_last_seen = ?, sync_artifacts = ?\n         WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "019bc96652b2f2dd2eae6c10d5f6fc126eb312f9ba538579f7750f3129e2a6df"
+}
