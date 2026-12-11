@@ -253,6 +253,18 @@ pub enum Focus {
 pub struct Line {
     pub kind: LineKind,
     pub text: String,
+    /// Highlighted match in the command palette (`LineKind::Command`).
+    pub pick: usize,
+    /// Whether the user has moved or completed in the command palette.
+    pub moved: bool,
+    /// The text typed before `Tab` cycled through completions.
+    pub base: Option<String>,
+}
+
+impl Line {
+    pub(crate) fn new(kind: LineKind, text: String) -> Self {
+        Self { kind, text, pick: 0, moved: false, base: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,14 +562,14 @@ impl App {
         }
         match action {
             Action::Quit => self.quit = true,
-            Action::Command => self.line = Some(Line { kind: LineKind::Command, text: String::new() }),
+            Action::Command => self.line = Some(Line::new(LineKind::Command, String::new())),
             Action::Keys => {
                 self.keys_open = true;
                 self.keys_top = 0;
             }
             Action::Filter => {
                 self.focus = Focus::Threads;
-                self.line = Some(Line { kind: LineKind::Filter, text: self.filter.clone() });
+                self.line = Some(Line::new(LineKind::Filter, self.filter.clone()));
             }
             Action::Back => {
                 if !self.problems.is_empty() {
@@ -596,10 +608,9 @@ impl App {
     }
 
     fn line_key(&mut self, event: KeyEvent) {
-        let Some(line) = &mut self.line else { return };
+        let Some(kind) = self.line.as_ref().map(|line| line.kind) else { return };
         match event.code {
             KeyCode::Esc => {
-                let kind = line.kind;
                 self.line = None;
                 if kind == LineKind::Filter {
                     self.set_filter(String::new());
@@ -608,20 +619,40 @@ impl App {
             KeyCode::Enter => {
                 let line = self.line.take().expect("a line is being written");
                 if line.kind == LineKind::Command {
-                    self.command(line.text.trim());
+                    self.run_command_line(line);
                 }
             }
+            KeyCode::Down if kind == LineKind::Command => self.move_palette(1),
+            KeyCode::Up if kind == LineKind::Command => self.move_palette(-1),
+            KeyCode::Char('n' | 'j') if kind == LineKind::Command && event.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_palette(1);
+            }
+            KeyCode::Char('p' | 'k') if kind == LineKind::Command && event.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_palette(-1);
+            }
+            KeyCode::Tab if kind == LineKind::Command => self.complete_command(1),
+            KeyCode::BackTab if kind == LineKind::Command => self.complete_command(-1),
             KeyCode::Backspace => {
+                let Some(line) = &mut self.line else { return };
                 if line.text.pop().is_none() {
                     self.line = None;
-                } else if line.kind == LineKind::Filter {
-                    let text = line.text.clone();
-                    self.set_filter(text);
+                } else {
+                    line.base = None;
+                    line.pick = 0;
+                    line.moved = false;
+                    if kind == LineKind::Filter {
+                        let text = line.text.clone();
+                        self.set_filter(text);
+                    }
                 }
             }
             KeyCode::Char(c) if !event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                let Some(line) = &mut self.line else { return };
                 line.text.push(c);
-                if line.kind == LineKind::Filter {
+                line.base = None;
+                line.pick = 0;
+                line.moved = false;
+                if kind == LineKind::Filter {
                     let text = line.text.clone();
                     self.set_filter(text);
                 }
@@ -630,13 +661,78 @@ impl App {
         }
     }
 
+    fn move_palette(&mut self, by: isize) {
+        let Some(matches) = self.palette() else { return };
+        if matches.is_empty() {
+            return;
+        }
+        let Some(line) = &mut self.line else { return };
+        let len = matches.len();
+        line.pick = if !line.moved && line.text.trim().is_empty() {
+            if by >= 0 { 0 } else { len - 1 }
+        } else if by >= 0 {
+            (line.pick + 1) % len
+        } else {
+            (line.pick + len - 1) % len
+        };
+        line.moved = true;
+    }
+
+    fn complete_command(&mut self, by: isize) {
+        let query = match &mut self.line {
+            Some(line) if line.kind == LineKind::Command => line.base.get_or_insert_with(|| line.text.clone()).clone(),
+            _ => return,
+        };
+        let matches = command_matches(&query);
+        if matches.is_empty() {
+            return;
+        }
+        let Some(line) = &mut self.line else { return };
+        let len = matches.len();
+        let current = line.pick.min(len - 1);
+        if line.moved && line.text == matches[current].name() {
+            line.pick = if by >= 0 { (current + 1) % len } else { (current + len - 1) % len };
+        } else if by < 0 && !line.moved {
+            line.pick = len - 1;
+        } else {
+            line.pick = current;
+        }
+        line.text = matches[line.pick].name().to_owned();
+        line.moved = true;
+    }
+
+    fn run_command_line(&mut self, line: Line) {
+        let trimmed = line.text.trim();
+        if trimmed.is_empty() && !line.moved {
+            return;
+        }
+        if !line.moved
+            && let Some(action) = command_alias(trimmed).or_else(|| Action::from_name(trimmed))
+        {
+            self.act(action);
+            return;
+        }
+        let query = line.base.as_deref().unwrap_or(trimmed);
+        let matches = command_matches(query);
+        if let Some(action) = matches.get(line.pick.min(matches.len().saturating_sub(1))).copied() {
+            self.act(action);
+            return;
+        }
+        self.command(trimmed);
+    }
+
+    /// Actions matching the command line, for the palette.
+    pub fn palette(&self) -> Option<Vec<Action>> {
+        let line = self.line.as_ref().filter(|line| line.kind == LineKind::Command)?;
+        let query = line.base.as_deref().unwrap_or(&line.text);
+        Some(command_matches(query))
+    }
+
     /// Runs what was written after `:`: an action by name, or vim's `q`.
     fn command(&mut self, command: &str) {
         let action = match command {
             "" => return,
-            "q" | "q!" | "qa" | "quit" => Some(Action::Quit),
-            "keys" | "help" | "h" => Some(Action::Keys),
-            name => Action::from_name(name),
+            name => command_alias(name).or_else(|| Action::from_name(name)),
         };
         match action {
             Some(action) => self.act(action),
@@ -644,7 +740,7 @@ impl App {
         }
     }
 
-    fn set_filter(&mut self, filter: String) {
+    pub(crate) fn set_filter(&mut self, filter: String) {
         let chosen = self.chosen().map(|thread| thread.id.clone());
         self.filter = filter;
         self.keep_choice(chosen.as_deref());
@@ -811,6 +907,46 @@ pub fn needs_you(thread: &ThreadSummary) -> bool {
     matches!(thread.agent_state, Some(AgentState::AwaitingPermission | AgentState::AwaitingInput))
 }
 
+fn command_alias(command: &str) -> Option<Action> {
+    match command {
+        "q" | "q!" | "qa" | "quit" => Some(Action::Quit),
+        "keys" | "help" | "h" => Some(Action::Keys),
+        _ => None,
+    }
+}
+
+/// Actions matching `query`, ranked from exact/prefix down to description.
+pub fn command_matches(query: &str) -> Vec<Action> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Action::ALL.to_vec();
+    }
+    let alias = command_alias(&q);
+    let mut ranked: Vec<(u8, usize, Action)> = Action::ALL
+        .iter()
+        .enumerate()
+        .filter_map(|(order, &action)| {
+            let name = action.name();
+            let rank = if name == q || alias == Some(action) {
+                0
+            } else if name.starts_with(&q) {
+                1
+            } else if name.split(['.', '-']).any(|part| part.starts_with(&q)) {
+                2
+            } else if name.contains(&q) {
+                3
+            } else if action.about().to_ascii_lowercase().contains(&q) {
+                4
+            } else {
+                return None;
+            };
+            Some((rank, order, action))
+        })
+        .collect();
+    ranked.sort_by_key(|&(rank, order, _)| (rank, order));
+    ranked.into_iter().map(|(_, _, action)| action).collect()
+}
+
 pub fn title(thread: &ThreadSummary) -> &str {
     thread.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).unwrap_or("Untitled")
 }
@@ -952,5 +1088,46 @@ mod tests {
         assert_eq!(age(NOW, NOW - 5 * minute), "5m");
         assert_eq!(age(NOW, NOW - 3 * 60 * minute), "3h");
         assert_eq!(age(NOW, NOW - 90 * testing::DAY), "3mo");
+    }
+
+    #[test]
+    fn the_command_line_completes_and_runs_from_the_palette() {
+        let mut app = app(Preset::Vim, 100, 24);
+        // Pressing enter on an empty command line does nothing (doesn't quit).
+        press(&mut app, ":<enter>");
+        assert!(!app.quit);
+        assert!(app.line.is_none());
+
+        // Typing a fragment ranks matching actions and Tab cycles through them.
+        press(&mut app, ":fold");
+        let matches = app.palette().unwrap();
+        assert_eq!(matches[0], Action::Fold);
+        assert!(matches.contains(&Action::FoldAll));
+        assert!(matches.contains(&Action::UnfoldAll));
+
+        press(&mut app, "<tab>");
+        assert_eq!(app.line.as_ref().unwrap().text, "steps.fold");
+        press(&mut app, "<tab>");
+        assert_eq!(app.line.as_ref().unwrap().text, "steps.fold-all");
+        press(&mut app, "<tab>");
+        assert_eq!(app.line.as_ref().unwrap().text, "steps.unfold-all");
+        press(&mut app, "<esc>");
+        assert!(app.line.is_none());
+
+        // Down/Up picks from the palette without Tab and Enter runs it.
+        press(&mut app, ":keys");
+        press(&mut app, "<enter>");
+        assert!(app.keys_open);
+        press(&mut app, "<esc>");
+        assert!(!app.keys_open);
+
+        // Selecting down from an empty palette picks and runs the chosen action.
+        press(&mut app, ":<down><down><down><enter>");
+        assert!(app.keys_open);
+        press(&mut app, "<esc>");
+
+        // An unknown command still reports an error notice.
+        press(&mut app, ":nonexistent<enter>");
+        assert!(app.notice.as_ref().is_some_and(|n| n.error && n.text == "no action nonexistent"));
     }
 }

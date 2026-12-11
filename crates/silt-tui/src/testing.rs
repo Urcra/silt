@@ -106,6 +106,9 @@ pub fn press(app: &mut App, keys: &str) -> Vec<Effect> {
             Some("esc") => (KeyCode::Esc, KeyModifiers::NONE, 5),
             Some("enter") => (KeyCode::Enter, KeyModifiers::NONE, 7),
             Some("tab") => (KeyCode::Tab, KeyModifiers::NONE, 5),
+            Some("s-tab") => (KeyCode::BackTab, KeyModifiers::SHIFT, 7),
+            Some("down") => (KeyCode::Down, KeyModifiers::NONE, 6),
+            Some("up") => (KeyCode::Up, KeyModifiers::NONE, 4),
             Some("bs") => (KeyCode::Backspace, KeyModifiers::NONE, 4),
             Some(ctrl) if ctrl.len() == 3 && ctrl.starts_with("c-") => {
                 (KeyCode::Char(ctrl.chars().nth(2).unwrap()), KeyModifiers::CONTROL, 5)

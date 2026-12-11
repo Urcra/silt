@@ -373,7 +373,15 @@ impl App {
 
     pub(crate) fn paste(&mut self, text: &str) {
         if let Some(line) = &mut self.line {
+            let kind = line.kind;
             line.text.push_str(&text.replace(['\r', '\n'], " "));
+            line.base = None;
+            line.pick = 0;
+            line.moved = false;
+            if kind == crate::app::LineKind::Filter {
+                let filter = line.text.clone();
+                self.set_filter(filter);
+            }
         } else if let Some(Dialog::NewThread(new)) = &mut self.dialog {
             if !new.starting && !new.loading {
                 new.focus = NewField::Prompt;

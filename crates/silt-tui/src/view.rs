@@ -60,6 +60,9 @@ pub fn draw(app: &App, frame: &mut Frame) {
     if app.keys_open {
         keys(app, frame, area);
     }
+    if app.line.as_ref().is_some_and(|line| line.kind == LineKind::Command) {
+        command_palette(app, frame, area);
+    }
 }
 
 fn top_bar(app: &App, frame: &mut Frame, area: Rect) {
@@ -840,7 +843,7 @@ fn keys(app: &App, frame: &mut Frame, area: Rect) {
     let rows: Vec<(String, bool, &Action)> = Action::ALL
         .iter()
         .map(|action| {
-            let mut changed = false;
+            let mut changed = app.keymap.action_changed(*action);
             let mut names: Vec<String> = Vec::new();
             for mode in [Mode::Normal, Mode::Insert] {
                 for keys in app.keymap.keys_for(mode, *action) {
@@ -881,6 +884,71 @@ fn keys(app: &App, frame: &mut Frame, area: Rect) {
     if top + shown < rows.len() {
         let more = format!("↓ {} more", rows.len() - top - shown);
         right(frame, inner.right() - 1, inner.bottom() - 1, &more, Style::new().fg(pal.fg3));
+    }
+}
+
+/// Matching actions above the `:` command line, doubling as the command palette.
+fn command_palette(app: &App, frame: &mut Frame, area: Rect) {
+    let (Some(line), Some(matches)) = (&app.line, app.palette()) else { return };
+    if area.height < 5 || area.width < 24 {
+        return;
+    }
+    let pal = &app.palette;
+    let max_rows = usize::from(area.height.saturating_sub(4)).min(10);
+    if max_rows == 0 {
+        return;
+    }
+    let visible = matches.len().clamp(1, max_rows);
+    let height = u16::try_from(visible + 2).unwrap_or(3);
+    let width = area.width.saturating_sub(2).min(84);
+    let popup = Rect { x: area.x + 1, y: area.bottom() - 1 - height, width, height };
+    frame.render_widget(Clear, popup);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(pal.accent))
+        .title(Span::styled(" Command ", Style::new().fg(pal.fg1).add_modifier(Modifier::BOLD)))
+        .style(pal.panel());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let hint = "tab complete · ↑/↓ pick · ⏎ run";
+    if usize::from(popup.width) > hint.width() + 16 {
+        right(frame, popup.right().saturating_sub(2), popup.y, &format!(" {hint} "), Style::new().fg(pal.fg3));
+    }
+
+    if matches.is_empty() {
+        put(frame, inner.x + 2, inner.y, "No matching action", pal.panel().fg(pal.fg3));
+        return;
+    }
+
+    let active = line.moved || !line.text.trim().is_empty();
+    let pick = line.pick.min(matches.len() - 1);
+    let start = list_offset(pick, visible, matches.len());
+    let name_w = 23usize;
+    let mode = app.mode();
+    for (idx, action) in matches.iter().enumerate().skip(start).take(visible) {
+        let y = inner.y + u16::try_from(idx - start).unwrap_or(0);
+        let chosen = active && idx == pick;
+        let row = Rect { x: inner.x, y, width: inner.width, height: 1 };
+        if chosen {
+            frame.buffer_mut().set_style(row, pal.selected());
+            put(frame, inner.x, y, "▌", Style::new().fg(pal.accent));
+        }
+        let key = app.keymap.hint_in(mode, *action).or_else(|| app.keymap.hint(*action)).unwrap_or_default();
+        let key_w = if key.is_empty() { 0 } else { key.width() + 2 };
+        let name_style =
+            if chosen { Style::new().fg(pal.accent_fg).add_modifier(Modifier::BOLD) } else { Style::new().fg(pal.accent_fg) };
+        let about_style = if chosen { Style::new().fg(pal.fg1) } else { Style::new().fg(pal.fg2) };
+        put(frame, inner.x + 2, y, &trunc(action.name(), name_w - 1), name_style);
+        let about_x = inner.x + 2 + u16::try_from(name_w).unwrap_or(0);
+        let about_w = usize::from(inner.width).saturating_sub(2 + name_w + key_w + 1);
+        if about_w > 0 {
+            put(frame, about_x, y, &trunc(action.about(), about_w), about_style);
+        }
+        if !key.is_empty() && inner.right() > about_x + u16::try_from(key_w).unwrap_or(0) {
+            right(frame, inner.right().saturating_sub(1), y, &key, Style::new().fg(pal.fg3));
+        }
     }
 }
 
@@ -1004,8 +1072,10 @@ mod tests {
     fn keys_lists_every_action_and_marks_those_changed() {
         let mut app = app(Preset::Vim, 100, 30);
         app.keymap.bind(crate::keymap::Mode::Normal, "ctrl+j".parse().unwrap(), crate::keymap::Action::Down);
+        app.keymap.unbind(crate::keymap::Mode::Normal, "q".parse().unwrap());
         press(&mut app, "?");
         let screen = screen(&app);
+        assert!(screen.contains("│ •                     app.quit               Quit"), "{screen}");
         assert!(screen.contains("│ • ctrl+j  j  down     list.down              Move or scroll down"), "{screen}");
         assert!(screen.contains("│   gg  home            list.top               Go to the top"), "{screen}");
         assert!(screen.contains("│   ⏎                   prompt.send            Send the prompt"), "{screen}");
@@ -1150,5 +1220,22 @@ mod tests {
             fork_screen.contains("Latest") && fork_screen.contains("Turn 1") && fork_screen.contains("Initial prompt"),
             "{fork_screen}"
         );
+    }
+
+    #[test]
+    fn command_palette_renders_matches_and_tab_completes() {
+        let mut app = app(Preset::Vim, 100, 20);
+        press(&mut app, ":fold");
+        let before = screen(&app);
+        assert!(before.contains(" Command "), "{before}");
+        assert!(before.contains("▌ steps.fold"), "{before}");
+        assert!(before.contains("steps.fold-all"), "{before}");
+        assert!(before.contains("steps.unfold-all"), "{before}");
+        assert!(before.contains("COMMAND  :fold"), "{before}");
+
+        press(&mut app, "<tab><tab>");
+        let after = screen(&app);
+        assert!(after.contains("▌ steps.fold-all"), "{after}");
+        assert!(after.contains("COMMAND  :steps.fold-all"), "{after}");
     }
 }

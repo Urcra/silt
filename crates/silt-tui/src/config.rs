@@ -51,6 +51,10 @@ pub fn read(text: &str) -> Config {
                 "terminal" => colors = ColorsSetting::Terminal,
                 other => problems.push((at, format!("colors is \"theme\" or \"terminal\", not \"{other}\""))),
             },
+            ("keys", DeValue::String(name)) => match Preset::from_name(name) {
+                Some(named) => preset = named,
+                None => problems.push((at, format!("no preset {name}; vim and plain are"))),
+            },
             ("keys", DeValue::Table(keys)) => {
                 for (key, value) in keys {
                     let at = line(key.span().start);
@@ -146,5 +150,17 @@ mod tests {
         let config = read("colors = \nkeys = 3\n");
         assert_eq!(config.keymap, Keymap::new(Preset::Vim));
         assert!(config.problems.first().is_some_and(|problem| problem.starts_with("tui.toml line 1:")), "{config:?}");
+    }
+
+    #[test]
+    fn keys_as_a_string_picks_the_preset() {
+        let plain = read("keys = \"plain\"\ncolors = \"terminal\"\n");
+        assert_eq!(plain.problems, Vec::<String>::new());
+        assert_eq!(plain.keymap, Keymap::new(Preset::Plain));
+        assert_eq!(plain.colors, ColorsSetting::Terminal);
+
+        let bad = read("keys = \"emacs\"\n");
+        assert_eq!(bad.keymap, Keymap::new(Preset::Vim));
+        assert_eq!(bad.problems, vec!["tui.toml line 1: no preset emacs; vim and plain are"]);
     }
 }

@@ -29,7 +29,8 @@ pub enum TuiError {
 pub fn run(socket: &Path, home: &Path) -> Result<(), TuiError> {
     let config = match std::fs::read_to_string(home.join("tui.toml")) {
         Ok(text) => config::read(&text),
-        Err(_) => config::Config::default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => config::Config::default(),
+        Err(error) => config::Config { problems: vec![format!("couldn't read tui.toml: {error}")], ..Default::default() },
     };
     let colors = match config.colors {
         ColorsSetting::Terminal => Colors::Terminal,

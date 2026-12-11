@@ -343,6 +343,8 @@ pub struct Keymap {
     bindings: HashMap<(Mode, Keys), (Action, usize)>,
     /// The bindings `tui.toml` changed.
     changed: HashSet<(Mode, Keys)>,
+    /// Actions whose bindings `tui.toml` added, replaced or removed.
+    changed_actions: HashSet<Action>,
 }
 
 impl Keymap {
@@ -351,17 +353,22 @@ impl Keymap {
         for (rank, (mode, keys, action)) in preset.bindings().into_iter().enumerate() {
             bindings.entry((mode, keys.parse().expect("a preset's keys parse"))).or_insert((action, rank + 1));
         }
-        Self { preset, bindings, changed: HashSet::new() }
+        Self { preset, bindings, changed: HashSet::new(), changed_actions: HashSet::new() }
     }
 
     pub fn bind(&mut self, mode: Mode, keys: Keys, action: Action) {
         self.changed.insert((mode, keys.clone()));
+        self.changed_actions.insert(action);
         // The person's own key is the one hints show.
-        self.bindings.insert((mode, keys), (action, 0));
+        if let Some((previous, _)) = self.bindings.insert((mode, keys), (action, 0)) {
+            self.changed_actions.insert(previous);
+        }
     }
 
     pub fn unbind(&mut self, mode: Mode, keys: Keys) {
-        self.bindings.remove(&(mode, keys.clone()));
+        if let Some((previous, _)) = self.bindings.remove(&(mode, keys.clone())) {
+            self.changed_actions.insert(previous);
+        }
         self.changed.insert((mode, keys));
     }
 
@@ -372,6 +379,11 @@ impl Keymap {
     /// Whether `tui.toml` changed what `keys` do.
     pub fn changed(&self, mode: Mode, keys: &Keys) -> bool {
         self.changed.contains(&(mode, keys.clone()))
+    }
+
+    /// Whether `tui.toml` changed any binding for `action`.
+    pub fn action_changed(&self, action: Action) -> bool {
+        self.changed_actions.contains(&action)
     }
 
     /// What `keys`, pressed one after another in `mode`, do.
