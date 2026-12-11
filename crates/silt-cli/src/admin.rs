@@ -404,6 +404,39 @@ pub fn org() -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
+/// Changes what the org preselects for new threads; `none` clears one.
+pub fn org_defaults(
+    agent: Option<String>,
+    preset: Option<String>,
+    chats_preset: Option<String>,
+    design_system: Option<String>,
+) -> Result<(), Exn<CliError>> {
+    fn text(value: Option<String>, kept: Option<String>) -> Option<String> {
+        match value.as_deref() {
+            Some("none" | "") => None,
+            Some(_) => value,
+            None => kept,
+        }
+    }
+    let parse = |value: Option<String>, kept: Option<silt_workspace::Preset>| match value.as_deref() {
+        Some("none" | "") => Ok(None),
+        Some(name) => silt_workspace::Preset::parse(name).map(Some).ok_or_else(|| fail(format!("no preset {name}"))),
+        None => Ok(kept),
+    };
+    let remote = remote_client()?;
+    let runtime = runtime()?;
+    let mut defaults = runtime.block_on(remote.org()).map_err(|error| fail(error.to_string()))?.defaults;
+    defaults.agent = text(agent, defaults.agent);
+    defaults.design_system = text(design_system, defaults.design_system);
+    defaults.preset = parse(preset, defaults.preset)?;
+    defaults.chats_preset = parse(chats_preset, defaults.chats_preset)?;
+    runtime
+        .block_on(remote.org_change(&OrgChange::Defaults { defaults: Box::new(defaults) }))
+        .map_err(|error| fail(error.to_string()))?;
+    println!("done");
+    Ok(())
+}
+
 /// The org's people, as its admins see them.
 pub fn org_members() -> Result<(), Exn<CliError>> {
     let remote = remote_client()?;

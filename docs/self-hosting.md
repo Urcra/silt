@@ -185,7 +185,7 @@ Admins claim the org's projects by their remotes, with `silt org claim 'github.c
 
 Admins run the org from the web UI, where Settings has a group of its own named after it ([ADR 0172](adr/0172-a-server-is-one-org.md)):
 - **Members:** invite links, which make an account and sign it in whatever the sign-up policy, for a member or an admin; each person's role and machines, and whether each machine runs the current policy; making and unmaking admins, resetting a password, signing someone out everywhere, disabling an account, and removing a member, which signs out their devices and browsers and frees the org's workspace on their machines. The org always keeps an admin who can sign in.
-- **Policy**, **Claimed projects** and **Sync**: the org's name and defaults, its policy, its claims, and [what reaches the server](#what-reaches-the-server).
+- **Policy**, **Claimed projects** and **Sync**: the org's name and default visibility, what new threads in its workspace start with on members' machines (`silt org defaults --agent claude-acp --preset ask_before_commands`), its policy, its claims, and [what reaches the server](#what-reaches-the-server).
 
 `silt org members`, `silt org invite [--admin]` and `silt org remove <user>` do the same from a terminal. On the server's host, `silt server user` and `silt server invite` stay as a way back in.
 

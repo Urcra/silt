@@ -126,6 +126,7 @@ pub enum Event {
         policy: Box<silt_workspace::Policy>,
         claims: Vec<String>,
         sync: silt_proto::OrgSync,
+        defaults: Box<silt_workspace::Defaults>,
     },
     /// What the server took of this person's thread states and seen marks,
     /// and all it holds of them (ADR 0024).

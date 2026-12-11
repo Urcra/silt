@@ -92,7 +92,7 @@ pub async fn keep_org_policy(data_dir: &Path, config: &RemoteConfig) -> Result<(
         let first = load_sign_ins(data_dir).into_iter().next();
         silt_workspace::Workspaces::single(first.map(|sign_in| silt_workspace::ServerBinding { url: sign_in.url }))
     });
-    if all.keep_org(&config.url, &org.name, org.claims) {
+    if all.keep_org(&config.url, &org.name, org.claims, org.defaults) {
         crate::workspaces::save(data_dir, &all).map_err(|error| error.to_string())?;
     }
     Ok(())

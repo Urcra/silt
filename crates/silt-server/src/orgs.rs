@@ -56,6 +56,7 @@ pub(crate) struct Settings {
     pub sync: OrgSync,
     /// When the policy last changed.
     pub policy_ms: i64,
+    pub defaults: silt_workspace::Defaults,
 }
 
 pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sqlx::Error> {
@@ -63,7 +64,7 @@ pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sq
         r#"SELECT name, default_visibility, links AS "links: bool", links_off_ms, policy,
                   sync_threads AS "sync_threads: bool", sync_unclaimed AS "sync_unclaimed: bool",
                   sync_agent_status AS "sync_agent_status: bool", show_last_seen AS "show_last_seen: bool", policy_ms,
-                  sync_artifacts AS "sync_artifacts: bool"
+                  sync_artifacts AS "sync_artifacts: bool", defaults
            FROM org WHERE id = 1"#
     )
     .fetch_optional(db)
@@ -83,6 +84,7 @@ pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sq
                 artifacts: row.sync_artifacts,
             },
             policy_ms: row.policy_ms,
+            defaults: serde_json::from_str(&row.defaults).unwrap_or_default(),
         },
         None => Settings {
             name: String::new(),
@@ -92,6 +94,7 @@ pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sq
             policy: silt_workspace::Policy::default(),
             sync: OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false, artifacts: false },
             policy_ms: 0,
+            defaults: silt_workspace::Defaults::default(),
         },
     })
 }
@@ -125,6 +128,7 @@ pub(crate) async fn info(server: &Server, caller: UserId) -> Result<OrgInfo, Api
     Ok(OrgInfo {
         claims,
         sync: settings.sync,
+        defaults: settings.defaults,
         name: shown_name(server, settings.name),
         role: if admin { OrgRole::Admin } else { OrgRole::Member },
         may_change: admin,
@@ -325,6 +329,13 @@ pub(crate) async fn change(
                 sqlx::query!("INSERT INTO org_claims (pattern) VALUES (?)", claim).execute(&mut *tx).await?;
             }
             tx.commit().await?;
+        }
+        OrgChange::Defaults { defaults } => {
+            if let Some(mib) = defaults.record_limit_mib {
+                silt_workspace::check_record_limit(mib).map_err(|bad| bad_request(bad.to_string()))?;
+            }
+            let defaults = serde_json::to_string(&defaults).map_err(|error| bad_request(error.to_string()))?;
+            sqlx::query!("UPDATE org SET defaults = ? WHERE id = 1", defaults).execute(db).await?;
         }
         OrgChange::Sync { sync } => {
             set_sync(db, sync, now_ms()).await?;

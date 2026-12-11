@@ -1009,6 +1009,9 @@ pub struct OrgInfo {
     pub claims: Vec<String>,
     #[serde(default)]
     pub sync: OrgSync,
+    /// What its admins preselect for new threads in its workspace.
+    #[serde(default)]
+    pub defaults: silt_workspace::Defaults,
 }
 
 /// What reaches an org's server beyond its policy (ADR 0172). The server
@@ -1392,6 +1395,11 @@ pub enum OrgChange {
     /// The remote patterns the org claims, all of them (ADR 0172).
     Claims {
         claims: Vec<String>,
+    },
+    /// What new threads in the org's workspace start with, on members'
+    /// machines, until a member changes it there.
+    Defaults {
+        defaults: Box<silt_workspace::Defaults>,
     },
     /// What reaches the server. Lowering it moves what's above it to the
     /// trash, which raising it again brings back.

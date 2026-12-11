@@ -206,7 +206,8 @@ silt org unclaim 'gitlab.acme.dev/**'
 
 - A project a claim matches is in the org's workspace on every member's machine, whatever folder it's cloned in. Putting it in another workspace is refused, and so is a workspace's own rule that would take it.
 - Its threads sync with the org's server, or stay on the machine (`silt project home local`), and never go to another server.
-- The server sets the workspace's name, its server and its claims. They show read-only in Settings › Workspaces, and `silt workspace remove` refuses the workspace. Its defaults, variables, rules of your own and stricter policy are yours to change.
+- The server sets the workspace's name, its server and its claims. They show read-only in Settings › Workspaces, and `silt workspace remove` refuses the workspace. Its variables, rules of your own and stricter policy are yours to change.
+- The org's admins preselect what its new threads start with: the agent, the permissions, chats' permissions and the design system (`silt org defaults`, or Settings › the org › Policy). They're only preselected: change one in the workspace and it stays yours, while those you left follow the org's. Settings › Workspaces says which are the org's.
 - One server's claims never overlap. Two servers' can: the project is in the workspace of the server signed in to first, and both orgs' policies apply to it, the stricter of each.
 - Signing out keeps the workspace and the last policy and claims it fetched, so signing out never loosens the rules.
 

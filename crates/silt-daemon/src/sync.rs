@@ -129,6 +129,7 @@ impl Core {
                             policy: Box::new(org.policy),
                             claims: org.claims,
                             sync: org.sync,
+                            defaults: Box::new(org.defaults),
                         });
                     }
                 });

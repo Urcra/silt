@@ -353,6 +353,15 @@ Stop claiming remote patterns (admins)
 
 - `<PATTERNS>`
 
+### `silt org defaults`
+
+Set what new threads in the org's workspace start with on members' machines, until a member changes it there (admins); `none` clears one
+
+- `--agent <AGENT>`: The agent, by its id, such as claude-acp
+- `--preset <PRESET>`: The preset: ask_for_everything, plan, ask_before_commands, auto or full_access
+- `--chats-preset <CHATS_PRESET>`: The preset chats start with
+- `--design-system <DESIGN_SYSTEM>`: The design system artifacts are styled with
+
 ### `silt org members`
 
 List the org's members, their machines and the policy each runs, its invites and former members (admins)

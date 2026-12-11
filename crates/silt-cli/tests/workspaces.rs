@@ -277,6 +277,26 @@ fn an_org_claims_its_projects_on_its_members_machines() {
         laptop.stdout(&["org", "members"])
     );
     assert!(laptop.stdout(&["org", "invite", "--days", "2"]).contains("/signup?invite="));
+
+    // What the admins preselect fills the org's workspace, until its member changes it.
+    laptop.silt(&["org", "defaults", "--agent", "claude-acp", "--preset", "plan"]);
+    let acme_defaults = || {
+        let saved = fs::read_to_string(laptop.silt_home.join("workspaces.json")).unwrap_or_default();
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap_or_default();
+        saved["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|workspace| workspace["name"] == "Acme")
+            .map(|workspace| workspace["defaults"].clone())
+    };
+    assert!(
+        common::eventually(
+            || acme_defaults().is_some_and(|defaults| defaults["agent"] == "claude-acp" && defaults["preset"] == "plan")
+        ),
+        "{:?}",
+        acme_defaults()
+    );
     assert!(laptop.stdout(&["org", "members"]).contains("invite …"), "listed by its last characters");
 
     laptop.silt(&["org", "unclaim", "github.com/acme/*"]);
