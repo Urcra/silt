@@ -10,13 +10,14 @@ use silt_store::Store;
 use silt_types::ActorId;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::capture_lock::CaptureLock;
 use crate::core::{Core, CoreError, Event};
 use crate::front::FrontDoor;
 use crate::log_hub::{LogHub, Side};
 use crate::protocol::{Request, Response};
+use crate::pulse::{SLOW, Steps, Watchdog};
 use crate::route::{Door, Doors};
 use crate::sides::Role;
 
@@ -28,9 +29,6 @@ const IDLE_TICK: Duration = Duration::from_secs(2);
 const SHUTDOWN_REPLY_WAIT: Duration = Duration::from_secs(2);
 /// The stack of the files' side's thread: a request's handling nests deep.
 const FILES_STACK: usize = 32 << 20;
-/// How long one event may hold the core before it's logged: every other
-/// event waits behind it, a thread being opened in the web UI too.
-const SLOW_EVENT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -65,6 +63,7 @@ pub fn holds_lock(data_dir: &Path) -> bool {
 
 /// Runs the daemon for the data in `data_dir` until asked to shut down.
 pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
+    let started = Instant::now();
     // The data dir holds the device's token and everyone's work. Closing it
     // to other users covers every file in it, whatever its own mode; a
     // process-wide umask would also reach files written into checkouts.
@@ -90,7 +89,28 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
             fs::TryLockError::Error(error) => return Err(error.into()),
         }
     }
+    let stopped_before = Running::start(data_dir);
+    info!(
+        version = silt_update::VERSION,
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        data_dir = %data_dir.display(),
+        store_mb = fs::metadata(data_dir.join("silt.sqlite")).map_or(0, |store| store.len() >> 20),
+        two_sides = two_sides(),
+        stopped_before,
+        lock_wait_ms = started.elapsed().as_millis(),
+        "daemon starting"
+    );
+    if !stopped_before {
+        warn!("the daemon before this one didn't stop as asked: it was killed, it crashed, or its machine stopped");
+    }
+    if crate::log_files::forget_old_log(data_dir) {
+        info!("removed daemon.log, which an older build wrote; the log is logs/daemon.jsonl now");
+    }
+    let watchdog = Watchdog::start();
+    let opening = Instant::now();
     let store = Store::open_long_lived(data_dir).await?;
+    info!(ms = opening.elapsed().as_millis(), "store opened");
     let actor = load_actor(data_dir)?;
     let (events, inbox) = mpsc::unbounded_channel();
     let capture_lock = CaptureLock::open(data_dir)?;
@@ -140,6 +160,9 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         }
         None => (None, None),
     };
+    for role in role.iter().chain(&files_role) {
+        watchdog.watch(&role.pulse);
+    }
     let mut core = match Core::load_behind(front.clone(), store.clone(), actor, data_dir, events.clone(), role).await {
         Ok(core) => core,
         Err(error) => {
@@ -147,6 +170,9 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
             return Err(error.into());
         }
     };
+    if files_role.is_none() {
+        watchdog.watch(&core.pulse);
+    }
     // After the requests that came during the load: rows a crash left
     // unwritten, then a store from an older Silt compacted.
     core.views = views;
@@ -168,7 +194,7 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         // As deep as the main thread's, which the one core ran on.
         let thread = std::thread::Builder::new().name("silt-files".to_owned()).stack_size(FILES_STACK).spawn(move || {
             let _ending = ending;
-            runtime.block_on(files_side(front, store, actor, data_dir, files_events, files_inbox, files_views, role))
+            runtime.block_on(files_side(front, store, actor, data_dir, files_events, files_inbox, files_views, role, started))
         });
         (ticked, thread)
     });
@@ -189,8 +215,9 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         }
     });
 
-    let shutdown = turns(&mut core, inbox, &capture_lock, Some(&idle)).await?;
+    let shutdown = turns(&mut core, inbox, &capture_lock, Some(&idle), started).await?;
     if let Some(reply) = shutdown {
+        info!(up_s = started.elapsed().as_secs(), "daemon stopping, as asked");
         let _turn = capture_lock.turn_of(core.side).await?;
         // The files' side stops what it's writing first.
         stopping.store(true, Ordering::Relaxed);
@@ -212,14 +239,45 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
             warn!(%error, "could not copy the WAL into the database");
         }
         remove_sockets(socket, data_dir);
+        Running::stopped(data_dir);
+        info!(up_s = started.elapsed().as_secs(), "daemon stopped");
         let _ = reply.send(Response::ok("shutting down"));
         let _ = tokio::time::timeout(SHUTDOWN_REPLY_WAIT, answered_rx.recv()).await;
         hold_until_exit(lock);
         return Ok(());
     }
     remove_sockets(socket, data_dir);
+    Running::stopped(data_dir);
+    info!(up_s = started.elapsed().as_secs(), "daemon stopped: nothing can reach it any more");
     hold_until_exit(lock);
     Ok(())
+}
+
+/// Left in the data dir while a daemon runs. Found as one starts, the one
+/// before it was killed, crashed or went down with its machine: what it
+/// keeps as it stops, as the families' digests, is then stale.
+struct Running;
+
+impl Running {
+    fn path(data_dir: &Path) -> std::path::PathBuf {
+        crate::paths::logs_dir_in(data_dir).join("daemon.running")
+    }
+
+    /// Notes that a daemon runs, and whether the one before stopped.
+    fn start(data_dir: &Path) -> bool {
+        let path = Self::path(data_dir);
+        let stopped = !path.exists();
+        let noted =
+            path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, std::process::id().to_string()));
+        if let Err(error) = noted {
+            warn!(%error, "could not note that the daemon runs; the next one won't know whether this one stopped");
+        }
+        stopped
+    }
+
+    fn stopped(data_dir: &Path) {
+        let _ = fs::remove_file(Self::path(data_dir));
+    }
 }
 
 /// Ends the daemon when its files' side ends without being told to, as a
@@ -254,6 +312,7 @@ async fn files_side(
     inbox: mpsc::UnboundedReceiver<Event>,
     views: crate::core::Views,
     role: Role,
+    started: Instant,
 ) {
     let lock = match CaptureLock::open(&data_dir) {
         Ok(lock) => lock,
@@ -265,7 +324,7 @@ async fn files_side(
     };
     core.views = views;
     core.defers_files = true;
-    match turns(&mut core, inbox, &lock, None).await {
+    match turns(&mut core, inbox, &lock, None, started).await {
         Ok(Some(reply)) => {
             core.writing.stop_all();
             core.stop_recordings();
@@ -284,7 +343,9 @@ async fn turns(
     mut inbox: mpsc::UnboundedReceiver<Event>,
     lock: &CaptureLock,
     idle: Option<&AtomicBool>,
+    started: Instant,
 ) -> Result<Option<oneshot::Sender<Response>>, RunError> {
+    let mut answered = false;
     loop {
         // What a page shows comes first: a thread switched to waits for no
         // capture queued before it.
@@ -296,23 +357,36 @@ async fn turns(
                 None => return Ok(None),
             },
         };
-        let began = Instant::now();
+        let queued = inbox.len() + core.views.receiver.len();
         let what = label(&event);
         if let Some(idle) = idle {
             idle.store(core.idle(), Ordering::Relaxed);
         }
-        if let Some(reply) = turn(core, event, lock).await? {
+        let mut steps = core.pulse.begin(what.clone(), "lock");
+        let stop = turn(core, event, lock, &mut steps).await;
+        let timed = steps.end();
+        if let Some(reply) = stop? {
             return Ok(Some(reply));
         }
-        let took = began.elapsed();
-        let (side, named) = match core.side {
-            Some(Side::Agent) => ("agent", "the agent's side"),
-            Some(Side::Files) => ("files", "the files' side"),
-            None => ("daemon", "the daemon"),
-        };
-        core.front.took(side, &what, took);
-        if took >= SLOW_EVENT {
-            warn!(event = %what, ms = took.as_millis(), side = named, "an event held its side; what else it had to do waited");
+        let side = core.pulse.side();
+        core.pulse.turned(&what, &timed, queued);
+        core.front.took(side, &what, timed.total);
+        if timed.total >= SLOW {
+            warn!(
+                event = %what,
+                ms = timed.ms(),
+                side,
+                parts = %timed.parts(),
+                notes = timed.notes(),
+                waited_loads = timed.loads.waited,
+                waited_load_ms = timed.loads.waited_for.as_millis(),
+                queued,
+                "an event held its side; what else it had to do waited"
+            );
+        }
+        if !answered {
+            answered = true;
+            info!(side, since_start_ms = started.elapsed().as_millis(), "first turn taken; requests are answered");
         }
     }
 }
@@ -325,6 +399,7 @@ pub(crate) async fn turn(
     core: &mut Core,
     event: Event,
     lock: &CaptureLock,
+    steps: &mut Steps,
 ) -> Result<Option<oneshot::Sender<Response>>, RunError> {
     let _turn = lock.turn_of(core.side).await?;
     // The agent's side's copy of a log is in the store's order: nothing
@@ -333,17 +408,20 @@ pub(crate) async fn turn(
         Some(Side::Agent) => Some(core.log.order().await),
         _ => None,
     };
+    steps.then("catch_up");
     if let Err(error) = core.catch_up_with_store().await {
         warn!(%error, "could not take in what was recorded elsewhere");
     }
-    if core.is_agents()
-        && let Err(error) = core.capture_spooled().await
-    {
-        warn!(%error, "could not record a hook left for later");
+    if core.is_agents() {
+        steps.then("spooled_hooks");
+        if let Err(error) = core.capture_spooled().await {
+            warn!(%error, "could not record a hook left for later");
+        }
     }
     let Some(event) = core.unless_loading(event) else {
         return Ok(None);
     };
+    steps.then("event");
     match event {
         Event::Request(Request::Shutdown, reply) => return Ok(Some(reply)),
         Event::Request(request, reply) => core.request(request, reply).await,
@@ -398,8 +476,10 @@ pub(crate) async fn turn(
     // What the event asked of checkouts: its own deltas are recorded
     // and told already.
     if core.is_files() {
+        steps.then("files");
         let _ = core.work_through_files().await;
     }
+    steps.then("tell");
     if core.is_agents() {
         core.tell_front();
     }
@@ -407,21 +487,41 @@ pub(crate) async fn turn(
         Some(Side::Agent) => core.tell_files(),
         Some(Side::Files) | None => core.tell_agents(),
     }
+    steps.then("end_turn");
     if let Err(error) = core.end_turn().await {
         warn!(%error, "could not note what the store holds");
     }
     Ok(None)
 }
 
+/// An agent waits for its hook's answer, as long as the daemon takes to
+/// record what the hook asked: this long is worth a line, longer a warning,
+/// as an agent CLI gives up on a hook after a while.
+const SLOW_HOOK: Duration = Duration::from_secs(1);
+const VERY_SLOW_HOOK: Duration = Duration::from_secs(10);
+
+fn hook_answered(event: &str, took: Duration) {
+    let ms = took.as_millis();
+    if took >= VERY_SLOW_HOOK {
+        warn!(event, ms, "a hook waited long for its answer; its agent may have given up on it");
+    } else if took >= SLOW_HOOK {
+        info!(event, ms, "a hook waited for its answer");
+    }
+}
+
+/// A request's name alone, to log: its fields may hold a secret, or a
+/// hook's whole payload.
+fn request_name(request: &Request) -> String {
+    let mut name = Name(String::new());
+    let _ = write!(name, "{request:?}");
+    name.0
+}
+
 /// What kind of event it is, to log. Only a request's name: its fields
 /// may hold a secret, or a hook's whole payload.
 fn label(event: &Event) -> String {
     let name = match event {
-        Event::Request(request, _) => {
-            let mut name = Name(String::new());
-            let _ = write!(name, "{request:?}");
-            return name.0;
-        }
+        Event::Request(request, _) => return request_name(request),
         Event::Digests => "Digests",
         Event::Loaded { .. } => "Loaded",
         Event::HistoryRead { .. } => "HistoryRead (whole)",
@@ -606,12 +706,20 @@ async fn serve_as(
                     }
                     continue;
                 }
-                let hook = matches!(request, Request::Hook { .. });
+                let hook = match &request {
+                    Request::Hook { event, .. } => Some(event.clone()),
+                    _ => None,
+                };
+                let asked = Instant::now();
+                let answering = crate::pulse::requests().open(match &hook {
+                    Some(event) => format!("hook {event}"),
+                    None => format!("silt {}", request_name(&request)),
+                });
                 let (reply, response) = oneshot::channel();
                 if !queues.doors.send(request, reply) {
                     break;
                 }
-                let answer = if hook {
+                let answer = if hook.is_some() {
                     // A hook's connection carries it alone and closes once the
                     // hook stops waiting, which the daemon then leaves to it.
                     tokio::select! {
@@ -621,6 +729,10 @@ async fn serve_as(
                 } else {
                     response.await
                 };
+                drop(answering);
+                if let Some(event) = hook {
+                    hook_answered(&event, asked.elapsed());
+                }
                 answer.unwrap_or_else(|_| Response::error("the daemon stopped"))
             }
             Err(error) => Response::error(format!("invalid request: {error}")),

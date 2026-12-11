@@ -41,6 +41,8 @@ pub(crate) struct Role {
     pub(crate) media_files: crate::media::MediaFiles,
     /// Who each thread is shared with.
     pub(crate) collaborators: crate::activity::Collaborators,
+    /// What the side tells its log of its time, watched before it loads.
+    pub(crate) pulse: crate::pulse::Pulse,
 }
 
 impl Role {
@@ -65,6 +67,7 @@ impl Role {
             files: asked.clone(),
             media_files: shown.clone(),
             collaborators: shared_with.clone(),
+            pulse: crate::pulse::Pulse::new(Some(side)),
         };
         (role(Side::Agent, files), role(Side::Files, agents))
     }
@@ -352,7 +355,8 @@ pub(crate) mod tests {
             // The tasks that carry a request from side to side go on first.
             tokio::task::yield_now().await;
             while let Ok(event) = core.views.receiver.try_recv().or_else(|_| inbox.try_recv()) {
-                assert!(turn(core, event, lock).await.expect("takes its turn").is_none(), "nothing asks it to stop");
+                let mut steps = core.pulse.begin("test", "lock");
+                assert!(turn(core, event, lock, &mut steps).await.expect("takes its turn").is_none(), "nothing asks it to stop");
                 taken += 1;
                 tokio::task::yield_now().await;
             }

@@ -2212,6 +2212,94 @@ pub struct Eviction {
     pub budget: u64,
 }
 
+/// Settings › Logs (ADR 0173): what this machine's daemon log says of its
+/// latest run, read from its files rather than asked of the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LogsView {
+    /// The runs the kept files hold.
+    pub runs: usize,
+    pub kept_bytes: u64,
+    /// The most the log keeps, its files rotated out included.
+    pub keeps_at_most_bytes: u64,
+    /// None until a daemon of this build has started.
+    pub current: Option<LogRun>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LogRun {
+    /// When it started, as logged: RFC 3339 in UTC.
+    pub started: String,
+    pub version: Option<String>,
+    /// Whether the daemon before it stopped as asked, rather than being
+    /// killed or crashing.
+    pub stopped_before: bool,
+    /// From its start until the agent's side answered requests.
+    pub answered_after_ms: Option<u64>,
+    /// The slowest step of the agent's side's start.
+    pub slowest_step: Option<LogStep>,
+    /// Its warnings and errors.
+    pub warnings: usize,
+    /// The busiest side in the latest health lines.
+    pub busiest: Option<LogBusiest>,
+    /// Its last few warnings and errors, the newest first.
+    pub latest_warnings: Vec<LogWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LogStep {
+    pub step: String,
+    pub ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LogBusiest {
+    pub side: String,
+    pub busy_pct: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LogWarning {
+    /// RFC 3339 in UTC.
+    pub ts: String,
+    pub level: String,
+    /// What logged it: a side of the daemon (`agent`, `files`), or `page`,
+    /// `web`, `agents`, `gateway`, `daemon`.
+    pub from: String,
+    pub message: String,
+    /// What it was about, where it names one: an event, a request, a view.
+    pub subject: Option<String>,
+    /// How long it took or has waited, where it says.
+    pub ms: Option<u64>,
+    /// Its other fields, as `name=value`.
+    pub detail: String,
+}
+
+/// What a page tells the daemon's log of itself (ADR 0173): how long a view
+/// took to show, and errors the page didn't catch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClientEvent {
+    /// A view shown, `ms` after it was asked for: a thread switched to, the
+    /// Changes tab opened.
+    Shown { view: String, ms: u64, thread: Option<String> },
+    /// An error nothing in the page caught.
+    Error { message: String, source: Option<String>, stack: Option<String> },
+    /// The page's event socket connected again, after `ms` without it.
+    Reconnected { ms: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ClientLog {
+    pub events: Vec<ClientEvent>,
+}
+
 /// Settings › Storage (ADR 0155): how much the blobs kept as files take of
 /// their budget, and the last check. Cheap: no delta is read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3608,6 +3696,13 @@ mod tests {
             HeldThread::decl(&config),
             StorageKept::decl(&config),
             Eviction::decl(&config),
+            LogsView::decl(&config),
+            LogRun::decl(&config),
+            LogStep::decl(&config),
+            LogBusiest::decl(&config),
+            LogWarning::decl(&config),
+            ClientEvent::decl(&config),
+            ClientLog::decl(&config),
             WorkspacesView::decl(&config),
             WorkspaceView::decl(&config),
             BackendView::decl(&config),

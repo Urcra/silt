@@ -247,4 +247,5 @@ Replace the binary on the server and on every machine, then restart the server (
 ## Troubleshooting
 - **"the server speaks protocol …"**: the machine and the server run different Silt versions.
 - **"not signed in, or the sign-in was revoked"**: run `silt auth login` again. `silt auth logout` signs a machine out.
-- **The server's log:** `journalctl -u silt-server`, or the terminal it runs in. Set `SILT_LOG=debug` for more.
+- **The server's log:** `journalctl -u silt-server`, or the terminal it runs in. Set `SILT_LOG=debug` for more, and `SILT_LOG_FORMAT=json` for a JSON object a line, for a log collector.
+- **A machine's daemon log:** `silt daemon logs` on the machine shows its last run; `silt daemon logs --report` writes a zip of its last runs to attach to an issue.

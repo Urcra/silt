@@ -70,6 +70,7 @@ export const keys = {
   storage: ['storage'] as const,
   largeScans: ['large-scans'] as const,
   storageKept: ['storage', 'kept'] as const,
+  logs: ['logs'] as const,
   themes: ['themes'] as const,
   themeDetail: (id: string) => ['themes', 'detail', id] as const,
   themeCss: ['themes', 'css'] as const,
