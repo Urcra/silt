@@ -203,7 +203,8 @@ silt org sync --agent-status on --last-seen off
 
 - `--threads`: members' whole threads, with their files, transcripts, artifacts, merge requests and comments. Handoff between machines, forks across people, merge requests and search need it.
 - `--unclaimed`: with threads, those of projects the org doesn't claim too. Chats come with threads.
-- `--agent-status`: machines' reports of their agents, which phones and remote control need. They carry the text of permission requests and agents' questions.
+- `--artifacts`: artifact versions members publish on purpose, without their threads (whole threads take them anyway). A member publishes one with **Publish to the server** in the artifact's menu, or `silt thread publish <thread> <artifact>`; its page, at `/p/<token>`, opens for anyone with the link while the org allows read-only links, sandboxed as a link's artifact is.
+- `--agent-status`: machines' reports of their agents, which phones and remote control need. They carry the text of permission requests and agents' questions. A thread the server doesn't hold is reported with its title and project, and only its person's own devices see its agent.
 - `--last-seen`: admins see when each member's machine last reached the server; off by default.
 
 The server refuses whatever is above its level, and members' machines don't send it. Lowering it lists what goes, and asks before going ahead (`--yes` to the CLI): the threads above it move to the trash, and are purged after the trash period. Turning it back on before then brings them back. On the server's host, `silt server sync` does the same without signing in, and shows the level with no flags.
