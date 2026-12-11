@@ -16,6 +16,7 @@ function work(org: boolean): WorkspaceView {
     },
     org_policy: org ? { org: 'acme', server: 'https://silt.acme.dev', policy } : null,
     waiting_for_policy: false,
+    leave_pending: false,
     effective: policy,
     projects: [],
   }

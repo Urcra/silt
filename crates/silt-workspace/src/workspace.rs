@@ -231,11 +231,27 @@ pub struct Workspace {
     /// read-only on this machine (ADR 0172).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<OrgPart>,
+    /// The org whose workspace this was, once the person left it or was
+    /// removed from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<LeftOrg>,
     /// The other servers that claim the project this was resolved for, whose
     /// policies apply too. Never saved.
     #[serde(skip)]
     #[cfg_attr(feature = "ts", ts(skip))]
     pub also_claimed_by: Vec<String>,
+}
+
+/// An org a workspace was made for, which the person no longer belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct LeftOrg {
+    pub server: String,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub at_ms: i64,
+    /// An admin removed them, rather than they left.
+    #[serde(default)]
+    pub removed: bool,
 }
 
 /// The part of an org's workspace its server sets: its name and server, and
@@ -245,6 +261,34 @@ pub struct Workspace {
 pub struct OrgPart {
     #[serde(default)]
     pub claims: Vec<String>,
+    /// What the org's admins preselect for new threads, as last fetched: a
+    /// default the member hasn't changed follows it (ADR 0172).
+    #[serde(default, skip_serializing_if = "Defaults::is_unset")]
+    pub defaults: Defaults,
+}
+
+impl Defaults {
+    /// Whether it sets nothing.
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Takes `now` for each default still as `was` had it, keeping those
+    /// the person changed since.
+    pub fn follow(&mut self, was: &Self, now: &Self) {
+        fn one<T: Clone + PartialEq>(mine: &mut T, was: &T, now: &T) {
+            if mine == was {
+                mine.clone_from(now);
+            }
+        }
+        one(&mut self.agent, &was.agent, &now.agent);
+        one(&mut self.preset, &was.preset, &now.preset);
+        one(&mut self.chats_preset, &was.chats_preset, &now.chats_preset);
+        one(&mut self.agents, &was.agents, &now.agents);
+        one(&mut self.design_system, &was.design_system, &now.design_system);
+        one(&mut self.auto_judge, &was.auto_judge, &now.auto_judge);
+        one(&mut self.record_limit_mib, &was.record_limit_mib, &now.record_limit_mib);
+    }
 }
 
 impl Workspace {
@@ -258,6 +302,7 @@ impl Workspace {
             env: BTreeMap::new(),
             policy: Policy::default(),
             org: None,
+            left: None,
             also_claimed_by: Vec::new(),
         }
     }
@@ -535,11 +580,14 @@ impl Workspaces {
 
     /// Makes or updates `server`'s org workspace, as its server says it is;
     /// whether anything changed. A new one goes last, so overlapping claims
-    /// stay with the server signed in to first.
-    pub fn keep_org(&mut self, server: &str, name: &str, claims: Vec<String>) -> bool {
-        let part = OrgPart { claims };
+    /// stay with the server signed in to first. The org's defaults replace
+    /// those the member hasn't changed.
+    pub fn keep_org(&mut self, server: &str, name: &str, claims: Vec<String>, defaults: Defaults) -> bool {
+        let part = OrgPart { claims, defaults };
         if let Some(workspace) = self.workspaces.iter_mut().find(|workspace| workspace.org_server() == Some(server)) {
             let changed = workspace.name != name || workspace.org.as_ref() != Some(&part);
+            let was = workspace.org.as_ref().map(|org| org.defaults.clone()).unwrap_or_default();
+            workspace.defaults.follow(&was, &part.defaults);
             workspace.name = name.to_owned();
             workspace.org = Some(part);
             return changed;
@@ -554,9 +602,35 @@ impl Workspaces {
                 .expect("a free id");
         let mut workspace = Workspace::new(id, name);
         workspace.server = Some(ServerBinding { url: server.to_owned() });
+        workspace.defaults = part.defaults.clone();
         workspace.org = Some(part);
         self.workspaces.push(workspace);
         true
+    }
+
+    /// Frees `server`'s org workspace once the person left the org or was
+    /// removed from it (ADR 0172): it stays, with its threads, as the
+    /// person's own, the server's claims becoming their rules; and no
+    /// workspace syncs with that server any more. Whether there was one.
+    pub fn leave_org(&mut self, server: &str, at_ms: i64, removed: bool) -> bool {
+        let mut freed = false;
+        for workspace in &mut self.workspaces {
+            if workspace.org_server() == Some(server) {
+                let claims = workspace.org.take().map(|org| org.claims).unwrap_or_default();
+                for claim in claims {
+                    let rule = MatchRule::Remote(claim);
+                    if !workspace.rules.contains(&rule) {
+                        workspace.rules.push(rule);
+                    }
+                }
+                workspace.left = Some(LeftOrg { server: server.to_owned(), at_ms, removed });
+                freed = true;
+            }
+            if workspace.server.as_ref().is_some_and(|binding| binding.url == server) {
+                workspace.server = None;
+            }
+        }
+        freed
     }
 
     /// `self`, replacing `before`, with what servers set in their org
@@ -791,11 +865,12 @@ mod tests {
 
     fn with_orgs() -> Workspaces {
         let mut all = sample();
-        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()]));
+        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()], Defaults::default()));
         assert!(all.keep_org(
             "https://silt.partner.dev",
             "Partner",
-            vec!["github.com/acme/web".into(), "github.com/partner/*".into()]
+            vec!["github.com/acme/web".into(), "github.com/partner/*".into()],
+            Defaults::default()
         ));
         all
     }
@@ -820,8 +895,11 @@ mod tests {
     #[test]
     fn a_servers_part_of_its_workspace_is_its_own() {
         let mut all = with_orgs();
-        assert!(!all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()]), "nothing changed");
-        assert!(all.keep_org("https://silt.acme.dev", "Acme Corp", vec!["github.com/acme/**".into()]));
+        assert!(
+            !all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()], Defaults::default()),
+            "nothing changed"
+        );
+        assert!(all.keep_org("https://silt.acme.dev", "Acme Corp", vec!["github.com/acme/**".into()], Defaults::default()));
         let acme = all.org_workspace("https://silt.acme.dev").unwrap();
         assert_eq!((acme.id.as_str(), acme.name.as_str()), ("acme", "Acme Corp"));
         let before = all.clone();
@@ -837,7 +915,10 @@ mod tests {
         assert_eq!(stale.keeping_org_parts(&before), Ok(before.clone()), "the server's parts are its own");
         for change in [
             (|all: &mut Workspaces| all.workspaces.retain(|workspace| workspace.id != id("acme"))) as fn(&mut Workspaces),
-            |all| all.get_mut(&id("work")).unwrap().org = Some(OrgPart { claims: vec!["github.com/x/*".into()] }),
+            |all| {
+                all.get_mut(&id("work")).unwrap().org =
+                    Some(OrgPart { claims: vec!["github.com/x/*".into()], defaults: Defaults::default() })
+            },
         ] {
             let mut changed = all.clone();
             change(&mut changed);
@@ -849,6 +930,41 @@ mod tests {
         let mut serverless = all.clone();
         serverless.get_mut(&id("acme")).unwrap().server = None;
         assert_eq!(serverless.validate(), Err(InvalidWorkspaces::OrgWithoutServer(id("acme"))));
+        let json = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Workspaces>(&json).unwrap(), all);
+    }
+
+    #[test]
+    fn leaving_an_org_frees_its_workspace() {
+        let mut all = with_orgs();
+        all.get_mut(&id("personal")).unwrap().server = Some(ServerBinding { url: "https://silt.acme.dev".into() });
+        assert!(all.leave_org("https://silt.acme.dev", 1_700_000_000_000, false));
+        let acme = all.get(&id("acme")).unwrap();
+        assert_eq!((acme.org.clone(), acme.server.clone()), (None, None), "the person's own, on this machine only");
+        assert_eq!(acme.rules, vec![MatchRule::Remote("github.com/acme/*".into())], "its claims are their rules");
+        assert_eq!(acme.left, Some(LeftOrg { server: "https://silt.acme.dev".into(), at_ms: 1_700_000_000_000, removed: false }));
+        assert_eq!(all.get(&id("personal")).unwrap().server, None, "nothing syncs with the server left");
+        assert_eq!(all.resolve("github.com/acme/billing", None, Some(&id("work"))).workspace.id, id("work"), "no claim holds it");
+        assert_eq!(all.validate(), Ok(()));
+        assert!(!all.leave_org("https://silt.acme.dev", 0, false), "nothing more to free");
+        let mut removable = all.clone();
+        removable.workspaces.retain(|workspace| workspace.id != id("acme"));
+        assert_eq!(removable.keeping_org_parts(&all).map(|_| ()), Ok(()), "and it can be removed");
+    }
+
+    #[test]
+    fn the_orgs_defaults_preselect_and_the_member_may_change_them() {
+        let mut all = sample();
+        let claude =
+            Defaults { agent: Some("claude-acp".into()), preset: Some(Preset::AskBeforeCommands), ..Defaults::default() };
+        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec![], claude.clone()));
+        assert_eq!(all.get(&id("acme")).unwrap().defaults, claude, "a new org workspace starts with them");
+        all.get_mut(&id("acme")).unwrap().defaults.preset = Some(Preset::Plan);
+        let codex = Defaults { agent: Some("codex-acp".into()), preset: Some(Preset::Auto), ..Defaults::default() };
+        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec![], codex));
+        let defaults = &all.get(&id("acme")).unwrap().defaults;
+        assert_eq!(defaults.agent.as_deref(), Some("codex-acp"), "one the member left follows the org");
+        assert_eq!(defaults.preset, Some(Preset::Plan), "one they changed stays theirs");
         let json = serde_json::to_string(&all).unwrap();
         assert_eq!(serde_json::from_str::<Workspaces>(&json).unwrap(), all);
     }

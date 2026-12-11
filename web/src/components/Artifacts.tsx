@@ -172,6 +172,8 @@ export function ArtifactViewer({
   const [anchor, setAnchor] = useState<string | null>(null)
   const revealing = useRef<((anchor: string) => void) | null>(null)
   const [sharing, setSharing] = useState(false)
+  // A published version's page, shown once (ADR 0172).
+  const [publishedUrl, setPublishedUrl] = useState<string>()
   // What a page asks the person to agree to, such as saving a file, until they answer.
   const [asking, setAsking] = useState<{
     title: string
@@ -367,6 +369,20 @@ export function ArtifactViewer({
     : []
   const shareItems: MenuItem[] = [
     { label: 'Read-only link…', icon: 'lock', hint: 'no account needed', onSelect: () => setSharing(true) },
+    ...(hosted()
+      ? []
+      : [
+          {
+            label: 'Publish to the server',
+            icon: 'arrowUp',
+            hint: 'this version, without the thread',
+            onSelect: () =>
+              void api.publishToServer(thread, artifact.id, artifact.version).then(
+                (published) => setPublishedUrl(published.url ?? undefined),
+                (failure: unknown) => toast(message(failure), 'danger'),
+              ),
+          } satisfies MenuItem,
+        ]),
     {
       label: 'Copy link',
       icon: 'link',
@@ -633,6 +649,29 @@ export function ArtifactViewer({
       </div>
       <Dialog open={sharing} onClose={() => setSharing(false)} title={`Share ${artifact.title}`}>
         {sharing && <Links thread={thread} artifact={{ id: artifact.id, version: artifact.version }} />}
+      </Dialog>
+      <Dialog open={Boolean(publishedUrl)} onClose={() => setPublishedUrl(undefined)} title={`Published ${artifact.title}`}>
+        <div className="flex flex-col gap-3 text-sm">
+          <p className="text-xs text-fg-2">
+            Version {artifact.version} is on the server, without its thread, for anyone with this link. The link shows once.
+          </p>
+          <code className="rounded-md bg-surface-2 p-2 font-mono text-xs break-all">{publishedUrl}</code>
+          <div className="flex justify-end gap-2">
+            <Button
+              onClick={() =>
+                void navigator.clipboard.writeText(publishedUrl ?? '').then(
+                  () => toast('Link copied', 'ok'),
+                  () => toast("Couldn't copy; select it instead", 'danger'),
+                )
+              }
+            >
+              Copy
+            </Button>
+            <Button variant="ghost" onClick={() => setPublishedUrl(undefined)}>
+              Done
+            </Button>
+          </div>
+        </div>
       </Dialog>
       {phone && (
         <AskForChange

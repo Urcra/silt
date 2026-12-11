@@ -218,7 +218,7 @@ fn pausing(server: &Server) -> bool {
 }
 
 /// Never cached, followed from, or indexed (ADR 0027).
-fn private_page(status: StatusCode, html: String) -> Response {
+pub(crate) fn private_page(status: StatusCode, html: String) -> Response {
     let mut response = (status, Html(html)).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -227,7 +227,7 @@ fn private_page(status: StatusCode, html: String) -> Response {
     response
 }
 
-fn shell(title: &str, body: &str) -> String {
+pub(crate) fn shell(title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -244,7 +244,7 @@ h1 {{ font-size: 1.35rem; margin-bottom: .2rem; }} .meta {{ color: #59636e; font
     )
 }
 
-fn gone() -> String {
+pub(crate) fn gone() -> String {
     shell("Not available", "<h1>Not available</h1><p>This link expired, was revoked, or never existed.</p>")
 }
 
@@ -486,7 +486,7 @@ async fn read_content(State(server): State<Server>, Path(token): Path<String>) -
 /// An HTML version as a link's frame gets it: its design system's CSS
 /// after its doctype, as every surface composes it, with the policy sent as
 /// a header rather than a `<meta>` (ADR 0071).
-fn framed(html: &str, css: Option<&str>, vendor: Option<&str>, frozen: Option<&str>) -> String {
+pub(crate) fn framed(html: &str, css: Option<&str>, vendor: Option<&str>, frozen: Option<&str>) -> String {
     use silt_design::frame::{FrameParts, compose};
     compose(html, &FrameParts { style: css, probe: false, vendor, policy_meta: false, frozen, ..FrameParts::default() })
 }

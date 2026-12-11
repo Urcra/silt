@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO departed_devices (token_hash, user_id, departed_ms) SELECT token_hash, user_id, ? FROM devices WHERE user_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "08c54da25c23ec912b70e9107722d4f9db1f0b573926b79fa96641c71eaf0f92"
+}
