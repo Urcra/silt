@@ -21,6 +21,13 @@ use crate::protocol::Request;
 #[derive(Default)]
 pub(crate) struct Waiting(HashMap<FamilyId, Vec<Event>>, Vec<Event>, HashMap<ThreadId, Vec<Event>>);
 
+impl Waiting {
+    /// Whether the family is being loaded for events that wait for it.
+    pub(crate) fn loads(&self, family: &FamilyId) -> bool {
+        self.0.contains_key(family)
+    }
+}
+
 impl Core {
     /// The event, if it can be handled now; else it waits for the families
     /// it names to load.
@@ -47,7 +54,8 @@ impl Core {
                 return None;
             }
             Event::Request(request, _) => self.families_named(request),
-            Event::Changed { checkout, .. } | Event::FirstCapture { checkout } => {
+            Event::JobFor { family, .. } => std::iter::once(*family).collect(),
+            Event::Changed { checkout, .. } | Event::FirstCapture { checkout } | Event::LargeChange { checkout } => {
                 self.checkouts.get(checkout).map(|held| held.family).into_iter().collect()
             }
             _ => return Some(event),
@@ -171,6 +179,7 @@ impl Core {
 
     /// Lets the requests that waited for the stale digests go on.
     pub(crate) fn digests_taken(&mut self) {
+        tracing::info!(waited = self.waiting.1.len(), "stale digests taken; the requests that waited go on");
         for event in std::mem::take(&mut self.waiting.1) {
             self.send_on(event);
         }

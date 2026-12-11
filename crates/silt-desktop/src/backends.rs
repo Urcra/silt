@@ -49,6 +49,14 @@ impl Backend {
         }
     }
 
+    /// The distribution's or the machine's name; this computer has none.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Native => None,
+            Self::Wsl(name) | Self::Ssh(name) => Some(name),
+        }
+    }
+
     /// `native`, `wsl` or `ssh`, as the page tells them apart.
     pub fn kind(&self) -> &'static str {
         match self {

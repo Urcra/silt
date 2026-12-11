@@ -24,8 +24,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::Value;
 
 use crate::host::{
-    Changing, Command, Event, HostError, Located, Permission, Question, Shared, StopReason, TaskNews, ToolImage, Update,
-    answered, image_of, label,
+    Changing, Command, Event, HostError, Located, Milestone, Permission, Question, Shared, StopReason, TaskNews, ToolImage,
+    Update, answered, image_of, label,
 };
 use crate::modes::{Setting, commands_v2, modes_in, settings_v2, with_change};
 use crate::prompt::{Accepts, blocks_v2};
@@ -121,6 +121,7 @@ impl ConnectTo<Agent> for V2 {
                 )
                 .capabilities(capabilities);
                 let init = connection.send_request(request).block_task().await?;
+                let _ = events.send(Event::Milestone(Milestone::Initialized));
                 let extension = crate::steering::supported(init.meta.as_ref());
                 // Claude Code adds a prompt sent while it works to the turn
                 // at its next step, so a steer is a prompt there.
@@ -212,6 +213,7 @@ impl ConnectTo<Agent> for V2 {
                                 .map_err(agent_client_protocol::Error::into_internal_error)?;
                             let failed = events.clone();
                             let methods = methods.clone();
+                            let _ = events.send(Event::Milestone(Milestone::Prompted));
                             // Sent here rather than in the task, so a mode set
                             // just before reaches the agent first.
                             let sent = connection.send_request(PromptRequest::new(session.clone(), prompt));

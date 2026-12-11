@@ -318,8 +318,9 @@ async fn copy_for_agent(blobs: &silt_store::BlobStore, blob: BlobHash, to: &Path
     Ok(())
 }
 
-/// The blobs a file page shows, by thread.
-pub(crate) type MediaFiles = std::sync::Mutex<HashSet<(ThreadId, BlobHash)>>;
+/// The blobs a file page shows, by thread. Shared by a daemon's sides: the
+/// files' side shows the page, and the agent's side is asked for its blob.
+pub(crate) type MediaFiles = std::sync::Arc<std::sync::Mutex<HashSet<(ThreadId, BlobHash)>>>;
 
 /// What a tool's image, or its preview `edge` px long, is attached to its
 /// session as: named by its blob, as the call's id is the agent's to choose.

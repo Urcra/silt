@@ -32,9 +32,18 @@ pub(crate) fn fail(message: impl Into<String>) -> Exn<CliError> {
     Exn::new(CliError(message.into()))
 }
 
+/// How long a command waits for what it asks a running daemon before its
+/// own request. A daemon answers those without a turn of its core (ADR
+/// 0169); one that doesn't is an older build at work, and isn't waited for.
+const STARTUP_WAIT: Duration = Duration::from_secs(5);
+
 /// Sends a request to the running daemon and decodes its answer.
 pub(crate) fn call<T: DeserializeOwned>(request: &Request) -> Result<T, Exn<CliError>> {
-    let response = client::send(&paths::socket_path(), request, None)
+    call_within(request, None)
+}
+
+fn call_within<T: DeserializeOwned>(request: &Request, timeout: Option<Duration>) -> Result<T, Exn<CliError>> {
+    let response = client::send(&paths::socket_path(), request, timeout)
         .or_raise(|| CliError("could not get an answer from the Silt daemon; check `silt daemon status`".into()))?;
     match response {
         Response::Ok { data } => serde_json::from_value(data).or_raise(|| CliError("unexpected answer from the daemon".into())),
@@ -69,25 +78,28 @@ pub fn ensure_daemon() -> Result<bool, Exn<CliError>> {
 
 /// Starts the daemon in the background, without waiting for it.
 fn spawn_daemon() -> Result<(), Exn<CliError>> {
-    fs::create_dir_all(paths::data_dir()).or_raise(|| CliError("cannot create the Silt data directory".into()))?;
-    let log = OpenOptions::new()
+    fs::create_dir_all(paths::logs_dir()).or_raise(|| CliError("cannot create the Silt data directory".into()))?;
+    // A daemon running still writes to the one moved aside, which is no harm.
+    let _ = silt_daemon::log_files::rotate_stderr(&paths::logs_dir());
+    // What the daemon writes past its log, as an abort's last words.
+    let stderr = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(paths::log_path())
-        .or_raise(|| CliError("cannot open the daemon log".into()))?;
-    let log_err = log.try_clone().or_raise(|| CliError("cannot open the daemon log".into()))?;
+        .open(paths::stderr_log_path())
+        .or_raise(|| CliError("cannot open the daemon's stderr log".into()))?;
+    let stdout = stderr.try_clone().or_raise(|| CliError("cannot open the daemon's stderr log".into()))?;
     let exe = env::current_exe().or_raise(|| CliError("cannot find the silt executable".into()))?;
     // The daemon outlives this command: it starts from `/`, not from
-    // wherever this ran. On Windows it gets no handles, and writes its log
-    // itself.
+    // wherever this ran. On Windows it gets no handles, and has its log
+    // alone.
     silt_os::spawn_detached(
         Command::new(exe)
             .args(["daemon", "run"])
-            .env(DAEMON_LOG, paths::log_path())
+            .env(IN_BACKGROUND, "1")
             .current_dir("/")
             .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(log_err),
+            .stdout(stdout)
+            .stderr(stderr),
     )
     .or_raise(|| CliError("cannot start the Silt daemon".into()))?;
     Ok(())
@@ -97,7 +109,7 @@ fn spawn_daemon() -> Result<(), Exn<CliError>> {
 /// is the environment of the command that started it. Says so when this
 /// command's agent homes differ, as its sessions would then go unseen.
 fn warn_of_other_agent_homes() {
-    let Ok(homes) = call::<Vec<(String, Option<String>)>>(&Request::AgentHomes) else {
+    let Ok(homes) = call_within::<Vec<(String, Option<String>)>>(&Request::AgentHomes, Some(STARTUP_WAIT)) else {
         return;
     };
     for (name, daemons) in homes {
@@ -118,7 +130,7 @@ fn warn_of_other_agent_homes() {
 /// when it's this program: running another build beside it never swaps it.
 /// Says whether it stopped it.
 fn stop_replaced_daemon() -> Result<bool, Exn<CliError>> {
-    let Ok(build) = call::<DaemonBuild>(&Request::DaemonBuild) else {
+    let Ok(build) = call_within::<DaemonBuild>(&Request::DaemonBuild, Some(STARTUP_WAIT)) else {
         return Ok(false);
     };
     if !build.replaced {
@@ -219,26 +231,12 @@ fn wait_for_busy_daemon() -> Result<Waited, Exn<CliError>> {
     Err(fail(format!("the Silt daemon runs but does not answer; see {}", paths::log_path().display())))
 }
 
-/// Set for a daemon started in the background: where it logs when it has
-/// no stderr of its own.
-const DAEMON_LOG: &str = "SILT_DAEMON_LOG";
+/// Set for a daemon started in the background, which then logs to its log
+/// file alone.
+const IN_BACKGROUND: &str = "SILT_DAEMON_IN_BACKGROUND";
 
 pub fn daemon_run() -> Result<(), Exn<CliError>> {
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("SILT_LOG").unwrap_or_else(|_| "info".into()));
-    let log = env::var_os(DAEMON_LOG)
-        .filter(|_| cfg!(windows))
-        .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
-    match log {
-        Some(log) => subscriber.with_ansi(false).with_writer(std::sync::Mutex::new(log)).init(),
-        None => subscriber.with_writer(io::stderr).init(),
-    }
-    // Panics go to the log too, which on Windows is all the daemon has.
-    let report = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("{info}");
-        report(info);
-    }));
+    crate::logs::init_daemon(&paths::logs_dir(), env::var_os(IN_BACKGROUND).is_some());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(DAEMON_STACK)
@@ -304,6 +302,58 @@ pub fn daemon_status() -> Result<(), Exn<CliError>> {
         println!("running, but busy");
     } else {
         println!("not running");
+    }
+    Ok(())
+}
+
+/// What `silt daemon logs` shows of the log.
+pub enum LogsShown {
+    Text,
+    Json,
+    Paths,
+    /// A report of the runs, written to this directory.
+    Report(PathBuf),
+}
+
+/// Prints the daemon's log: its last `runs` runs as text or as stored, or
+/// where its files are, or writes a report of them.
+pub fn daemon_logs(runs: Option<usize>, shown: LogsShown) -> Result<(), Exn<CliError>> {
+    use silt_daemon::log_files;
+    let logs = paths::logs_dir();
+    let files = log_files::daemon_logs(&logs);
+    if files.is_empty() {
+        return Err(fail(format!("no daemon log in {} yet", logs.display())));
+    }
+    let json = match shown {
+        LogsShown::Paths => {
+            for file in &files {
+                println!("{}", file.display());
+            }
+            return Ok(());
+        }
+        LogsShown::Report(into) => {
+            let runs = runs.unwrap_or(log_files::REPORT_RUNS);
+            let redaction = log_files::Redaction::here(&paths::data_dir());
+            let report = log_files::write_report(&paths::data_dir(), &into, runs, &redaction)
+                .or_raise(|| CliError("cannot write the report".into()))?;
+            println!(
+                "Wrote {} ({} KB, the daemon's last {} runs). Your home directory, the data dir and your user name are replaced in it; look it over, then attach it to an issue.",
+                report.path.display(),
+                report.bytes.div_ceil(1024),
+                report.runs
+            );
+            return Ok(());
+        }
+        LogsShown::Json => true,
+        LogsShown::Text => false,
+    };
+    let lines = log_files::read_lines(&logs).or_raise(|| CliError(format!("cannot read the log in {}", logs.display())))?;
+    let mut out = io::stdout().lock();
+    for line in log_files::last_runs(&lines, runs.unwrap_or(1)) {
+        let shown = if json { line.clone() } else { log_files::render(line) };
+        if io::Write::write_fmt(&mut out, format_args!("{shown}\n")).is_err() {
+            break;
+        }
     }
     Ok(())
 }
@@ -1110,10 +1160,16 @@ fn hook_input(agent: Option<&str>, event: &str, mut input: serde_json::Value) {
         let session = input.get("sessionId").cloned().unwrap_or_default();
         input = serde_json::json!({ "session_id": session, "hook_event_name": event });
     }
-    let reply = match forwarded(event, &input) {
-        Some(reply) => reply,
-        None => captured_here(event, input),
+    let began = std::time::Instant::now();
+    let (reply, how) = match forwarded(event, &input) {
+        Some(reply) => (reply, "forwarded to the daemon"),
+        None => (captured_here(event, input), "recorded here, without the daemon"),
     };
+    let took = began.elapsed();
+    if took >= SLOW_HOOK {
+        crate::logs::init_hook(&paths::logs_dir());
+        tracing::info!(event, ms = took.as_millis(), how, "a hook took a while; its agent waited for it");
+    }
     if let HookReply { additional_context: Some(context) } = reply {
         let output = if copilot {
             serde_json::json!({ "additionalContext": context })
@@ -1124,6 +1180,16 @@ fn hook_input(agent: Option<&str>, event: &str, mut input: serde_json::Value) {
         };
         println!("{output}");
     }
+}
+
+/// A hook this slow is logged in `logs/hooks.jsonl`: its agent waited.
+const SLOW_HOOK: Duration = Duration::from_secs(1);
+
+/// What a hook process logs, in `logs/hooks.jsonl` (ADR 0173); it's set up
+/// only once there's something to say.
+fn hook_logs(say: impl FnOnce()) {
+    crate::logs::init_hook(&paths::logs_dir());
+    say();
 }
 
 /// The running daemon's answer to the hook, unless no daemon runs, it
@@ -1138,10 +1204,12 @@ fn forwarded(event: &str, input: &serde_json::Value) -> Option<HookReply> {
             Ok(Response::Ok { data }) => serde_json::from_value(data).unwrap_or_default(),
             Ok(Response::Error { message }) => {
                 eprintln!("silt: the {event} hook wasn't recorded: {message}");
+                hook_logs(|| tracing::warn!(event, %message, "a sandboxed run's hook wasn't recorded"));
                 HookReply::default()
             }
             Err(error) => {
                 eprintln!("silt: the {event} hook couldn't reach Silt from the sandbox: {error}");
+                hook_logs(|| tracing::warn!(event, %error, "a sandboxed run's hook couldn't reach Silt"));
                 HookReply::default()
             }
         });
@@ -1155,7 +1223,12 @@ fn forwarded(event: &str, input: &serde_json::Value) -> Option<HookReply> {
         // It answered, so it captured what it could; capturing here too
         // would find the same.
         Ok(_) => Some(HookReply::default()),
-        Err(_) => None,
+        Err(error) => {
+            hook_logs(
+                || tracing::warn!(event, %error, timeout_ms = HOOK_TIMEOUT.as_millis(), "the daemon runs but didn't answer a hook; it's recorded here instead"),
+            );
+            None
+        }
     }
 }
 
@@ -1172,6 +1245,7 @@ fn captured_here(event: &str, input: serde_json::Value) -> HookReply {
         Ok(captured) => {
             if captured.deferred {
                 eprintln!("silt: another process kept Silt's data busy; the {event} hook is recorded once it lets go");
+                hook_logs(|| tracing::warn!(event, "another process kept Silt's data busy; the hook was left for later"));
             }
             if let (Some(thread), "Stop") = (&captured.thread, event) {
                 push_in_background(thread);
@@ -1182,7 +1256,9 @@ fn captured_here(event: &str, input: serde_json::Value) -> HookReply {
             captured.reply
         }
         Err(error) => {
-            eprintln!("silt: could not record the {event} hook: {}", silt_daemon::protocol::error_chain(&error));
+            let chain = silt_daemon::protocol::error_chain(&error);
+            eprintln!("silt: could not record the {event} hook: {chain}");
+            hook_logs(|| tracing::warn!(event, error = %chain, "could not record a hook"));
             HookReply::default()
         }
     }

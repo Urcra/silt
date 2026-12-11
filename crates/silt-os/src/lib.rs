@@ -377,6 +377,27 @@ pub fn total_memory() -> io::Result<u64> {
     Ok(system.total_memory())
 }
 
+/// What this process uses of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub resident_bytes: u64,
+    /// CPU time since it started, over all its threads.
+    pub cpu_ms: u64,
+}
+
+pub fn own_usage() -> io::Result<Usage> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(std::process::id());
+    let mut system = System::new().map_err(io::Error::other)?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_memory().with_cpu(),
+    );
+    let process = system.process(pid).ok_or_else(|| io::Error::other("this process isn't listed"))?;
+    Ok(Usage { resident_bytes: process.memory(), cpu_ms: process.accumulated_cpu_time() })
+}
+
 /// Whether this process runs as the superuser.
 pub fn is_root() -> bool {
     imp::is_root()
@@ -392,6 +413,12 @@ pub fn needs_polling(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_process_says_what_it_uses() {
+        let usage = own_usage().expect("reads");
+        assert!(usage.resident_bytes > 1 << 20, "{usage:?}");
+    }
 
     #[test]
     fn a_stat_says_a_file_could_run_as_its_metadata_does() {

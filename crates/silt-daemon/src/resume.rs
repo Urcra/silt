@@ -68,9 +68,15 @@ impl Core {
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let (repo, base) = self.prepare_thread(source, cwd, here).await?;
         let here = here || repo.is_folder();
-        let at = turn
-            .map(|turn| self.turn_point(source, turn).ok_or_else(|| CoreError::Invalid(format!("the thread has no turn {turn}"))))
-            .transpose()?;
+        // A fork starts from the source's files as they are.
+        self.files_recorded(source).await;
+        let at = match turn {
+            Some(turn) => {
+                let ended = self.turn_ended(source, turn).await?;
+                Some(ended.ok_or_else(|| CoreError::Invalid(format!("the thread has no turn {turn}")))?.point)
+            }
+            None => None,
+        };
         let fork = self.fork_thread_at(source, at, private.then_some(silt_proto::Visibility::Private)).await?;
         if chat_folder.is_some() {
             self.bind_chat_folder(fork, repo.root()).await?;
@@ -185,8 +191,7 @@ impl Core {
     /// (ADR 0016).
     async fn warn_of_others_work(&self, source: ThreadId, thread: ThreadId) {
         let record = &self.threads[&source];
-        let others =
-            record.owner != self.own_user(source) || self.collaborators.get(&source).is_some_and(|people| !people.is_empty());
+        let others = record.owner != self.own_user(source) || !self.collaborators.of(source).is_empty();
         if others {
             let owner = if record.owner.is_empty() { "someone else".to_owned() } else { record.owner.clone() };
             self.notify(
@@ -277,7 +282,7 @@ impl Core {
         let checkout_id = self.attach_checkout(thread, &checkout_path, !here).await?;
         self.materialize(checkout_id).await?;
 
-        let restored = self.restore_session(thread, family, &checkout_path, as_fork, target).await?;
+        let restored = self.restore_session(thread, family, (checkout_id, &checkout_path), as_fork, target).await?;
         let (agent, agent_cwd, start) = match restored {
             Some(restored) => (Some(restored.agent), restored.agent_cwd, Some(restored.start)),
             None => (target, checkout_path.clone(), None),
@@ -358,6 +363,11 @@ impl Core {
     /// Each page applied moves the family's pull cursor, so the background
     /// sync doesn't fetch it again.
     pub(crate) async fn catch_up(&mut self, family: FamilyId) -> Result<(), CoreError> {
+        // Syncing is the agent's side's; what it pulls reaches this one as
+        // anything it commits does.
+        if self.side == Some(crate::log_hub::Side::Files) {
+            return self.on_agent(move |agents| Box::pin(async move { agents.catch_up(family).await })).await?;
+        }
         let Some(remote) = self.remote_of(family).cloned() else {
             return Ok(());
         };
@@ -515,10 +525,27 @@ impl Core {
             crate::load::Loaded::Projected { family: Box::new(family), covered: 0, outdated: false },
             Some(repo.root().to_owned()),
         );
+        // The daemon's other side holds the family as deltas too, and is
+        // about to be asked for what needs it projected.
+        if let Some(other) = &self.other {
+            let root = repo.root().to_owned();
+            other.send(move |core| {
+                Box::pin(async move {
+                    let projected =
+                        Repo::discover(&root).map_err(CoreError::from).and_then(|repo| core.project_family(family_id, &repo));
+                    if let Err(error) = projected {
+                        warn!(%error, family = %family_id, "could not project the family on the daemon's other side");
+                    }
+                })
+            });
+        }
         Ok(())
     }
 
     pub(crate) async fn take_lease(&mut self, thread: ThreadId) -> Result<(), CoreError> {
+        if self.side == Some(crate::log_hub::Side::Files) {
+            return self.on_agent(move |agents| Box::pin(async move { agents.take_lease(thread).await })).await?;
+        }
         let Some(remote) = self.remote_for(thread).cloned() else {
             return Ok(());
         };
@@ -586,10 +613,23 @@ impl Core {
         &mut self,
         thread: ThreadId,
         family_id: FamilyId,
-        checkout: &Path,
+        (checkout_id, checkout): (CheckoutId, &Path),
         as_fork: bool,
         target: Option<&'static dyn Agent>,
     ) -> Result<Option<Restored>, CoreError> {
+        // Sessions are the agent's side's (ADR 0169). The checkout is
+        // named by who attached it: the agent's side may not have read its
+        // row yet.
+        if self.side == Some(crate::log_hub::Side::Files) {
+            let checkout = checkout.to_owned();
+            return self
+                .on_agent(move |agents| {
+                    Box::pin(
+                        async move { agents.restore_session(thread, family_id, (checkout_id, &checkout), as_fork, target).await },
+                    )
+                })
+                .await?;
+        }
         let history = kept_history(&self.families[&family_id], thread);
         let Some(session) = history.iter().rev().find_map(|delta| match &delta.op {
             Op::Conv(ConvOp::Native { session, .. }) => Some(session.clone()),
@@ -615,12 +655,6 @@ impl Core {
             })
             .unwrap_or_default();
         let agent_cwd = if relative.as_os_str().is_empty() { checkout.to_owned() } else { checkout.join(relative) };
-        let checkout_id = self
-            .checkouts
-            .values()
-            .find(|candidate| candidate.record.path == checkout && candidate.record.thread == thread)
-            .map(|candidate| candidate.record.id)
-            .expect("attached above");
         let same = if target.id() == source.id() {
             let recorded = self.recorded_session(family_id, &history, &session, as_fork, target).await?;
             let recorded = recorded.checked().map_err(|source| CoreError::Agent { doing: "restore the session", source })?;

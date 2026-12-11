@@ -19,8 +19,8 @@ use agent_client_protocol::{Agent, Client, ConnectTo};
 use serde_json::Value;
 
 use crate::host::{
-    Changing, Command, Event, HostError, Located, Permission, Question, Shared, StopReason, TaskNews, ToolImage, Update,
-    answered, image_of, label,
+    Changing, Command, Event, HostError, Located, Milestone, Permission, Question, Shared, StopReason, TaskNews, ToolImage,
+    Update, answered, image_of, label,
 };
 use crate::modes::{commands_of, modes_of, settings_of, with_change};
 use crate::prompt::{Accepts, blocks};
@@ -164,6 +164,7 @@ impl ConnectTo<Agent> for V1 {
             .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
                 let request = initialize().map_err(agent_client_protocol::Error::into_internal_error)?;
                 let init = connection.send_request(request).block_task().await?;
+                let _ = events.send(Event::Milestone(Milestone::Initialized));
                 let steers = crate::steering::supported(init.meta.as_ref());
                 let Some(mut commands) = commands.lock().expect("lock").take() else {
                     return Ok(());
@@ -260,6 +261,7 @@ impl ConnectTo<Agent> for V1 {
                             let ended = events.clone();
                             let methods = methods.clone();
                             let asking = connection.clone();
+                            let _ = events.send(Event::Milestone(Milestone::Prompted));
                             // Sent here rather than in the task, so a mode set
                             // just before reaches the agent first.
                             let sent = connection.send_request(request);

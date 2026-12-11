@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use silt_agents::{Agent, Capture, Found, Mark, Reader, complete_lines_ending};
 use silt_checkout::{ImportFile, import};
 use silt_git::{FileMode, Repo};
-use silt_log::{Author, ConvOp, Delta, Family, GitOp, Op, SessionFile, SessionRef, TurnMark};
+use silt_log::{Author, ConvOp, Delta, Family, Op, SessionFile, SessionRef, TurnMark};
 use silt_store::{CheckoutId, SearchRow, SessionFileOffset, SessionRead, SessionRecord, ThreadRecord};
 use silt_types::{ActorId, CloudSessionId, FamilyId, ThreadId};
 use tracing::warn;
@@ -154,6 +154,21 @@ pub(crate) struct CreatedThread {
     pub(crate) head: Option<silt_types::GitOid>,
 }
 
+/// A new thread and its checkout, as the files' side made them for a
+/// session the agent's side then registers (ADR 0169).
+#[derive(Debug, Clone)]
+pub(crate) struct Placed {
+    pub(crate) thread: ThreadId,
+    pub(crate) family: FamilyId,
+    pub(crate) checkout_id: CheckoutId,
+    pub(crate) checkout: PathBuf,
+    pub(crate) agent_cwd: PathBuf,
+    /// The clone the thread was made in.
+    pub(crate) clone: PathBuf,
+    pub(crate) head: Option<silt_types::GitOid>,
+    pub(crate) mount: Option<crate::protocol::Mount>,
+}
+
 /// Where a session to register came from.
 pub(crate) struct NewSession {
     pub(crate) agent: &'static dyn Agent,
@@ -265,58 +280,102 @@ impl Core {
         isolated: bool,
         already_ran: bool,
     ) -> Result<SessionStarted, CoreError> {
-        let agent = resolve_agent(agent)?;
+        if let Some(known) = self.session_known(agent, session_id, already_ran)? {
+            return Ok(known);
+        }
+        let placed = self.place_session(cwd, isolated, already_ran).await?;
+        let started = self.session_placed(agent, session_id, &placed).await?;
+        self.bundle_placed(&placed).await?;
+        Ok(started)
+    }
+
+    /// The agent's side's first part of starting a session: one that
+    /// already ran and is known is where it was, as a `SessionStart` hook
+    /// runs again when a session resumes or clears.
+    pub(crate) fn session_known(
+        &mut self,
+        agent: &str,
+        session_id: Option<&str>,
+        already_ran: bool,
+    ) -> Result<Option<SessionStarted>, CoreError> {
+        resolve_agent(agent)?;
         if let Some(id) = session_id.filter(|_| already_ran) {
             self.read_log_of(id);
         }
-        // A `SessionStart` hook runs again when a session resumes or clears.
-        if let Some(session) = session_id.and_then(|id| self.session(id))
-            && already_ran
-        {
-            return Ok(SessionStarted {
-                thread: session.record.thread.to_string(),
-                session_id: Some(session.record.session_id.clone()),
-                mount: None,
-                checkout: self.checkout(session.record.checkout_id)?.record.path.clone(),
-                agent_cwd: session.agent_cwd.clone(),
-            });
-        }
+        let Some(session) = session_id.and_then(|id| self.session(id)).filter(|_| already_ran) else {
+            return Ok(None);
+        };
+        Ok(Some(SessionStarted {
+            thread: session.record.thread.to_string(),
+            session_id: Some(session.record.session_id.clone()),
+            mount: None,
+            checkout: self.checkout(session.record.checkout_id)?.record.path.clone(),
+            agent_cwd: session.agent_cwd.clone(),
+        }))
+    }
+
+    /// The files' side's part: a new thread for the clone at `cwd`, with
+    /// its checkout.
+    pub(crate) async fn place_session(&mut self, cwd: &Path, isolated: bool, already_ran: bool) -> Result<Placed, CoreError> {
         let created = self.create_thread(cwd, isolated, already_ran, None).await?;
+        Ok(Placed {
+            mount: isolated.then(|| self.mount(&created.repo)),
+            clone: created.repo.root().to_owned(),
+            thread: created.thread,
+            family: created.family,
+            checkout_id: created.checkout_id,
+            checkout: created.checkout,
+            agent_cwd: created.agent_cwd,
+            head: created.head,
+        })
+    }
+
+    /// The agent's side's second part: the session, or the wait for it, in
+    /// the thread made for it.
+    pub(crate) async fn session_placed(
+        &mut self,
+        agent: &str,
+        session_id: Option<&str>,
+        placed: &Placed,
+    ) -> Result<SessionStarted, CoreError> {
+        let agent = resolve_agent(agent)?;
         match session_id {
             Some(id) => {
                 let new = NewSession {
                     agent,
                     id: id.to_owned(),
-                    thread: created.thread,
-                    family: created.family,
-                    checkout_id: created.checkout_id,
-                    transcript: agent.transcript(&created.agent_cwd, id),
-                    agent_cwd: created.agent_cwd.clone(),
-                    checkout_root: created.checkout.clone(),
+                    thread: placed.thread,
+                    family: placed.family,
+                    checkout_id: placed.checkout_id,
+                    transcript: agent.transcript(&placed.agent_cwd, id),
+                    agent_cwd: placed.agent_cwd.clone(),
+                    checkout_root: placed.checkout.clone(),
                     restored: Vec::new(),
                     restored_side: Vec::new(),
                 };
                 self.register_session(new).await?;
             }
-            None => self.await_session(
-                agent,
-                created.thread,
-                created.family,
-                created.checkout_id,
-                &created.agent_cwd,
-                &created.checkout,
-            ),
-        }
-        if let Some(commit) = created.head {
-            self.record_bundle(created.family, created.thread, &created.repo, commit, &[]).await?;
+            None => {
+                self.await_session(agent, placed.thread, placed.family, placed.checkout_id, &placed.agent_cwd, &placed.checkout);
+            }
         }
         Ok(SessionStarted {
-            thread: created.thread.to_string(),
+            thread: placed.thread.to_string(),
             session_id: session_id.map(str::to_owned),
-            mount: isolated.then(|| self.mount(&created.repo)),
-            checkout: created.checkout,
-            agent_cwd: created.agent_cwd,
+            mount: placed.mount.clone(),
+            checkout: placed.checkout.clone(),
+            agent_cwd: placed.agent_cwd.clone(),
         })
+    }
+
+    /// The files' side's last part: the clone's HEAD kept as a bundle, for
+    /// another machine to get from the server (ADR 0009).
+    pub(crate) async fn bundle_placed(&mut self, placed: &Placed) -> Result<(), CoreError> {
+        let Some(commit) = placed.head else {
+            return Ok(());
+        };
+        let repo = Repo::discover(&placed.clone)?;
+        self.record_bundle(placed.family, placed.thread, &repo, commit, &[]).await
     }
 
     /// Records that the session runs in the cloud, once per thread.
@@ -425,7 +484,9 @@ impl Core {
         let mut family = Family::new();
         let deltas =
             import(&mut family, self.thread_actor(thread), thread, head.map(|commit| (commit, branch)), &files, now_ms())?;
-        self.store.append_deltas(family_id, &deltas).await?;
+        // Held projected here from its first delta on.
+        let by = crate::log_hub::By { side: self.side, projected: true };
+        self.log.commit(by, family_id, &deltas, self.store.append_deltas(family_id, &deltas)).await?;
         self.families.insert(family_id, family);
         self.announce_family(family_id, &deltas);
 
@@ -912,9 +973,7 @@ impl Core {
         }
         // Once for all the thread's sessions, with their last marks read.
         for checkout in &checkouts {
-            if self.checkouts.contains_key(checkout) {
-                self.rescan(*checkout).await?;
-            }
+            self.scan_ended_here(*checkout).await?;
         }
         for id in &ids {
             self.close_open_tool(id).await?;
@@ -964,7 +1023,7 @@ impl Core {
                 continue;
             };
             if !self.awaits_tool_marks(checkout, Instant::now()) {
-                self.rescan(checkout).await?;
+                self.scan_ended_here(checkout).await?;
             } else if self.resident {
                 let path = held.record.path.clone();
                 self.settle_changes(checkout, vec![path], Instant::now());
@@ -990,8 +1049,8 @@ impl Core {
             checkouts.extend(self.session(id).map(|session| session.record.checkout_id));
         }
         for checkout in checkouts {
-            if self.checkouts.contains_key(&checkout) && !self.holds_for_marks(checkout) {
-                self.rescan(checkout).await?;
+            if self.holds_checkout(checkout) && !self.holds_for_marks(checkout) {
+                self.scan_ended_here(checkout).await?;
             }
         }
         Ok(())
@@ -1372,8 +1431,8 @@ impl Core {
         // As a hook does when a tool or turn ends (ADR 0018): what changed
         // was made by it, however late a busy machine's watcher would tell.
         let (checkout, agent) = (session.record.checkout_id, session.record.agent.clone());
-        if matches!(mark, TurnMark::ToolFinished { .. } | TurnMark::Stopped) && self.checkouts.contains_key(&checkout) {
-            self.rescan(checkout).await?;
+        if matches!(mark, TurnMark::ToolFinished { .. } | TurnMark::Stopped) {
+            self.scan_ended_here(checkout).await?;
         }
         match mark {
             TurnMark::PromptSubmitted => self.store.session_idle(&agent, session_id, false).await?,
@@ -1466,6 +1525,9 @@ impl Core {
     /// Whether a running agent on `checkout` marks its turns only in its
     /// transcript.
     pub(crate) fn marks_from_transcripts(&self, checkout: CheckoutId) -> bool {
+        if self.side == Some(crate::log_hub::Side::Files) {
+            return self.told.now().marks_from_transcripts(checkout);
+        }
         self.pending.iter().any(|pending| pending.checkout_id == checkout)
             || self.sessions.iter().any(|session| {
                 session.record.checkout_id == checkout && session.live && session.agent.capture() != Capture::Hooks
@@ -1484,6 +1546,9 @@ impl Core {
     /// Who made an edit at `checkout`, from every session working at its
     /// path: two agents may share a clone, each with a checkout (ADR 0089).
     pub(crate) fn author_for(&self, checkout: CheckoutId) -> Author {
+        if let Some(author) = &self.recording_as {
+            return author.clone();
+        }
         self.author_noticed(checkout, self.change_noticed.unwrap_or_else(Instant::now))
     }
 
@@ -1498,9 +1563,16 @@ impl Core {
             return false;
         };
         let here: HashSet<CheckoutId> = self.rows_at(&held.record.path).collect();
-        let transcript_agent = self.sessions.iter().any(|session| {
-            here.contains(&session.record.checkout_id) && session.live && session.agent.capture() == Capture::Transcript
-        });
+        let transcript_agent = if self.side == Some(crate::log_hub::Side::Files) {
+            let told = self.told.now();
+            told.sessions
+                .iter()
+                .any(|session| here.contains(&session.checkout) && session.live && session.capture == Capture::Transcript)
+        } else {
+            self.sessions.iter().any(|session| {
+                here.contains(&session.record.checkout_id) && session.live && session.agent.capture() == Capture::Transcript
+            })
+        };
         transcript_agent
             && noticed.elapsed() < attribution::MARK_SETTLE
             && matches!(self.author_noticed(checkout, noticed), Author::User | Author::Agent { tool_use_id: None, .. })
@@ -1512,6 +1584,21 @@ impl Core {
         };
         let thread = held.record.thread;
         let here: HashSet<CheckoutId> = self.rows_at(&held.record.path).collect();
+        // The files' side of a daemon goes by what the agent's side told.
+        if self.side == Some(crate::log_hub::Side::Files) {
+            let told = self.told.now();
+            let (mut sessions, pending) = (told.states(&here, thread), told.starting(&here, thread));
+            // Which tool a session has open is in the log, which this side
+            // holds for a checkout it records: the agent's side may have
+            // told before it held the family, as right after it started.
+            if let Some(family) = self.families().get(&held.family) {
+                for state in &mut sessions {
+                    let session = SessionRef { agent: state.agent.to_owned(), id: state.session.to_owned() };
+                    state.open_tool = family.open_tool(&session).or(state.open_tool);
+                }
+            }
+            return attribution::author(self.importing, &sessions, self.deciding.as_deref(), pending, noticed);
+        }
         let sessions: Vec<attribution::SessionState<'_>> = self
             .sessions
             .iter()
@@ -1602,79 +1689,9 @@ impl Core {
         if self.families().get(&family).is_some_and(|loaded| loaded.has_turn_mark(&reference, &mark)) {
             return Ok(());
         }
-        self.note_git(session_id, &mark).await?;
+        self.tool_git(session_id, &mark).await?;
         let author = agent_author(&reference);
         self.append_conv(family, thread, author, ConvOp::Turn { session: reference, mark }).await?;
-        Ok(())
-    }
-
-    /// The files of `thread`, as it has them now, that the session's tool
-    /// call edited.
-    fn paths_edited_by(&self, family: FamilyId, thread: ThreadId, session: &SessionRef, tool_use_id: &str) -> Vec<String> {
-        let Some(family) = self.families().get(&family) else {
-            return Vec::new();
-        };
-        let by_tool = |author: &Author| matches!(author, Author::Agent { session: id, tool_use_id: Some(tool), .. } if *id == session.id && tool == tool_use_id);
-        let inodes: HashSet<silt_crdt::InodeId> = family
-            .log()
-            .iter()
-            .rev()
-            .filter(|delta| delta.thread == thread && by_tool(&delta.author))
-            .filter_map(crate::core::touched_inode)
-            .collect();
-        family
-            .thread_view(thread)
-            .paths()
-            .iter()
-            .filter(|(_, inode)| inodes.contains(inode))
-            .map(|(path, _)| path.clone())
-            .collect()
-    }
-
-    /// Keeps the git state a tool call starts at, and records when it ends
-    /// whether git rewrote the worktree meanwhile, so the edits credited to
-    /// it read as git's (ADR 0069). In the shared step, as a hook's process
-    /// may see the start and another the end (ADR 0018).
-    async fn note_git(&mut self, session_id: &str, mark: &TurnMark) -> Result<(), CoreError> {
-        let Some(session) = self.session(session_id) else {
-            return Ok(());
-        };
-        let (reference, family, thread, checkout) =
-            (session.reference(), session.family, session.record.thread, session.record.checkout_id);
-        let Some(repo) = self.checkouts.get(&checkout).map(|checkout| &checkout.repo) else {
-            return Ok(());
-        };
-        let ended = match mark {
-            TurnMark::ToolStarted { tool_use_id, .. } => {
-                let state = repo.git_state().to_string();
-                self.store.put_tool_git_state(&reference.agent, &reference.id, tool_use_id, &state).await?;
-                return Ok(());
-            }
-            TurnMark::ToolFinished { tool_use_id } => Some(tool_use_id.clone()),
-            TurnMark::Stopped => self.open_tool(session_id).map(str::to_owned),
-            TurnMark::PromptSubmitted => return Ok(()),
-        };
-        let started = match &ended {
-            Some(tool) => self.store.take_tool_git_state(&reference.agent, &reference.id, tool).await?,
-            None => None,
-        };
-        if matches!(mark, TurnMark::Stopped) {
-            self.store.forget_tool_git_states(&reference.agent, &reference.id).await?;
-        }
-        let (Some(tool_use_id), Some(started)) = (ended, started) else {
-            return Ok(());
-        };
-        let Ok(started) = started.parse::<silt_git::GitState>() else {
-            return Ok(());
-        };
-        let repo = &self.checkouts[&checkout].repo;
-        let rewritten = repo.rewritten_since(&started)
-            || (started.has_stash() && repo.applied_from_stash(&self.paths_edited_by(family, thread, &reference, &tool_use_id)));
-        if !rewritten {
-            return Ok(());
-        }
-        let head = self.families()[&family].thread_head(thread);
-        self.append_op(family, thread, head, Op::Git(GitOp::Rewrote { session: reference, tool_use_id })).await?;
         Ok(())
     }
 
