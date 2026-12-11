@@ -130,7 +130,7 @@ impl Request {
             | Self::CloudLaunches { .. }
             | Self::Projects { .. }
             | Self::ThreadState { .. }
-            | Self::Orgs { .. }
+            | Self::Org { .. }
             | Self::NotificationSettings { .. }
             | Self::NotificationSetting { .. }
             | Self::Devices { .. }
@@ -286,6 +286,11 @@ impl Request {
             | Self::DeviceChange { .. }
             | Self::DeviceRevoke { .. }
             | Self::OrgChange { .. }
+            | Self::SyncLowering { .. }
+            | Self::People
+            | Self::LeaveOrg { .. }
+            | Self::PublishToServer { .. }
+            | Self::PeopleChange { .. }
             | Self::AddClone { .. }
             | Self::CloneProject { .. }
             | Self::NewProject { .. }

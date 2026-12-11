@@ -255,8 +255,12 @@ fn api_routes() -> Router<Web> {
         .route("/api/cloud", get(cloud_launches).post(cloud_start))
         .route("/api/threads/{id}/cloud/send", post(cloud_send))
         .route("/api/projects", get(projects).post(add_clone))
-        .route("/api/orgs", get(orgs))
-        .route("/api/orgs/change", post(org_change))
+        .route("/api/org", get(org))
+        .route("/api/org/change", post(org_change))
+        .route("/api/org/sync/preview", post(sync_lowering))
+        .route("/api/org/people", get(people).post(people_change))
+        .route("/api/org/leave", post(leave_org))
+        .route("/api/threads/{id}/artifacts/{artifact}/publish-to-server", post(publish_to_server))
         .route("/api/me/notifications", get(notification_settings).put(notification_setting))
         .route("/api/devices", get(devices))
         .route("/api/pair", post(pair_phone))
@@ -2318,8 +2322,8 @@ impl OnServer {
     }
 }
 
-async fn orgs(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
-    ask(&web, on.ask(Request::Orgs)).await
+async fn org(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
+    ask(&web, on.ask(Request::Org)).await
 }
 
 async fn org_change(
@@ -2328,6 +2332,49 @@ async fn org_change(
     Json(change): Json<silt_proto::OrgChange>,
 ) -> HttpResponse {
     ask(&web, on.ask(Request::OrgChange { change })).await
+}
+
+#[derive(Deserialize)]
+struct LeaveOrg {
+    server: String,
+}
+
+#[derive(Deserialize)]
+struct PublishVersion {
+    #[serde(default)]
+    version: Option<u32>,
+}
+
+async fn publish_to_server(
+    State(web): State<Web>,
+    Path((id, artifact)): Path<(String, String)>,
+    Json(publish): Json<PublishVersion>,
+) -> HttpResponse {
+    ask(&web, Request::PublishToServer { thread: id, artifact, version: publish.version }).await
+}
+
+async fn leave_org(State(web): State<Web>, Json(leave): Json<LeaveOrg>) -> HttpResponse {
+    ask(&web, Request::LeaveOrg { server: Some(leave.server) }).await
+}
+
+async fn people(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
+    ask(&web, on.ask(Request::People)).await
+}
+
+async fn people_change(
+    State(web): State<Web>,
+    Query(on): Query<OnServer>,
+    Json(change): Json<silt_proto::PeopleChange>,
+) -> HttpResponse {
+    ask(&web, on.ask(Request::PeopleChange { change })).await
+}
+
+async fn sync_lowering(
+    State(web): State<Web>,
+    Query(on): Query<OnServer>,
+    Json(sync): Json<silt_proto::OrgSync>,
+) -> HttpResponse {
+    ask(&web, on.ask(Request::SyncLowering { sync })).await
 }
 
 async fn projects(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {

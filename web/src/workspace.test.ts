@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
-import type { Project, ThreadSummary } from './api'
-import { inWorkspace, orgsOf, workspaceOf, workspaceValue } from './workspace'
+import type { ThreadSummary } from './api'
+import { inWorkspace, workspaceOf, workspaceValue } from './workspace'
 
 const WORK = 'https://work.example'
 const OSS = 'https://oss.example'
@@ -51,40 +51,16 @@ function thread(
   }
 }
 
-function project(server: string, repo: string, org: string | null): Project {
-  return {
-    repo,
-    name: repo,
-    org,
-    origin_url: null,
-    visibility: null,
-    default_agent: null,
-    default_preset: null,
-    git_notes: 'off',
-    forge_comments: false,
-    threads: 0,
-    open_mrs: 0,
-    clone: null,
-    home: null,
-    server,
-    workspace: null,
-    workspace_why: null,
-    no_git: false,
-  }
-}
-
-test('a workspace holds the threads of its server and org, or of this machine', () => {
-  const orgs = orgsOf([project(WORK, 'acme/app', 'acme'), project(WORK, 'acme/tools', 'tools'), project(OSS, 'acme/app', null)])
+test('a workspace holds the threads of its server, which is one org, or of this machine', () => {
   const app = thread('a', WORK, 'acme/app')
   const tools = thread('b', WORK, 'acme/tools')
   const open = thread('c', OSS, 'acme/app')
   const kept = thread('d', null, 'acme/app', true)
   const shown = (workspace: Parameters<typeof inWorkspace>[1]) =>
-    [app, tools, open, kept].filter((each) => inWorkspace(each, workspace, orgs)).map((each) => each.id)
+    [app, tools, open, kept].filter((each) => inWorkspace(each, workspace)).map((each) => each.id)
   expect(shown({ kind: 'all' })).toEqual(['a', 'b', 'c', 'd'])
-  expect(shown({ kind: 'server', server: WORK, org: null })).toEqual(['a', 'b'])
-  expect(shown({ kind: 'server', server: WORK, org: 'acme' })).toEqual(['a'])
-  expect(shown({ kind: 'server', server: OSS, org: null })).toEqual(['c'])
+  expect(shown({ kind: 'server', server: WORK })).toEqual(['a', 'b'])
+  expect(shown({ kind: 'server', server: OSS })).toEqual(['c'])
   expect(shown({ kind: 'local' })).toEqual(['d'])
 })
 
@@ -92,8 +68,7 @@ test('a workspace reads back from its select value', () => {
   for (const workspace of [
     { kind: 'all' } as const,
     { kind: 'local' } as const,
-    { kind: 'server', server: WORK, org: null } as const,
-    { kind: 'server', server: WORK, org: 'acme' } as const,
+    { kind: 'server', server: WORK } as const,
     { kind: 'workspace', id: 'work', server: WORK } as const,
     { kind: 'workspace', id: 'experiments', server: null } as const,
   ]) {
@@ -105,7 +80,7 @@ test("one of this machine's workspaces holds the threads made in it (ADR 0065)",
   const work = thread('w', WORK, 'acme/app', false, 'work')
   const mine = thread('p', OSS, 'me/silt', false, 'personal')
   const shown = [work, mine]
-    .filter((each) => inWorkspace(each, { kind: 'workspace', id: 'work', server: WORK }, new Map()))
+    .filter((each) => inWorkspace(each, { kind: 'workspace', id: 'work', server: WORK }))
     .map((each) => each.id)
   expect(shown).toEqual(['w'])
 })

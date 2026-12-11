@@ -117,7 +117,7 @@ done
 rm -rf "$SEED"
 
 say "2. set up the server"
-guide server "silt server init --data /var/lib/silt --listen 0.0.0.0:7450 --public-url https://silt.example.com" >/dev/null
+guide server "silt server init --data /var/lib/silt --listen 0.0.0.0:7450 --public-url https://silt.example.com --take-threads" >/dev/null
 docker exec -d "$RUN-server" bash -lc "silt server run --data /var/lib/silt > /var/log/silt-server.log 2>&1"
 grep -qF -- "silt server run --data /var/lib/silt &" "$GUIDE"
 

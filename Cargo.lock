@@ -6732,6 +6732,7 @@ dependencies = [
  "silt-types",
  "silt-vendor",
  "silt-web",
+ "silt-workspace",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",

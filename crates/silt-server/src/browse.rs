@@ -70,7 +70,7 @@ pub(crate) fn routes() -> Router<Server> {
         .route("/app/api/inbox", get(inbox))
         .route("/app/api/inbox/read", post(inbox_read))
         .route("/app/api/me/notifications", get(notification_settings).put(change_notification_setting))
-        .route("/app/api/orgs", get(orgs))
+        .route("/app/api/org", get(org))
         .route("/app/api/projects", get(projects))
 }
 
@@ -2303,12 +2303,11 @@ async fn change_notification_setting(
     crate::inbox::change_setting(State(server), Extension(browser.caller()), Json(setting)).await
 }
 
-async fn orgs(
+async fn org(
     State(server): State<Server>,
     Extension(browser): Extension<Browser>,
-) -> Result<Json<Vec<silt_proto::OrgInfo>>, ApiError> {
-    let Json(reply) = crate::orgs::list(State(server), Extension(browser.caller())).await?;
-    Ok(Json(reply.orgs))
+) -> Result<Json<silt_proto::OrgInfo>, ApiError> {
+    Ok(Json(crate::orgs::info(&server, browser.user).await?))
 }
 
 async fn projects(State(server): State<Server>, Extension(browser): Extension<Browser>) -> Result<Json<Vec<Project>>, ApiError> {
@@ -2329,7 +2328,6 @@ async fn projects(State(server): State<Server>, Extension(browser): Extension<Br
                     open_mrs: u32::try_from(open).unwrap_or(u32::MAX),
                     repo: info.repo,
                     name: info.name,
-                    org: info.org,
                     origin_url: info.origin_url,
                     visibility: info.visibility,
                     default_agent: info.default_agent,

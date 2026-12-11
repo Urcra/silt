@@ -120,6 +120,7 @@ impl Core {
 
     /// Starts any push, pull or listing that is due.
     pub(crate) fn drive_sync(&mut self) {
+        self.drive_leaves();
         if self.remotes.is_empty() {
             return;
         }
@@ -135,14 +136,23 @@ impl Core {
                 let requested = Instant::now();
                 self.last_listings.insert(server.clone(), requested);
                 let events = self.events.clone();
-                let bound = self.binds_an_org(&server);
                 tokio::spawn(async move {
                     let listing = remote.listing().await.map_err(|error| error.to_string());
                     let _ = events.send(Event::Listed { server: server.clone(), listing, requested });
-                    // The policies of orgs a workspace is bound to, with each listing (ADR 0065).
-                    if bound && let Ok(orgs) = remote.orgs().await {
-                        let policies = orgs.orgs.into_iter().map(|org| (org.name, org.policy)).collect();
-                        let _ = events.send(Event::OrgPolicies { server, policies });
+                    // The server's org policy, with each listing (ADR 0065, ADR 0172).
+                    let org = remote.org().await;
+                    if let Err(RemoteError::Refused(silt_proto::ErrorReply::Departed)) = org {
+                        let _ = events.send(Event::Departed { server: server.clone() });
+                    }
+                    if let Ok(org) = org {
+                        let _ = events.send(Event::OrgPolicy {
+                            server,
+                            org: org.name,
+                            policy: Box::new(org.policy),
+                            claims: org.claims,
+                            sync: org.sync,
+                            defaults: Box::new(org.defaults),
+                        });
                     }
                 });
             }
@@ -689,10 +699,19 @@ impl Core {
         state
     }
 
+    /// Whether `server`'s org takes threads of `repo`, as last fetched;
+    /// before the first fetch it's for the server to say (ADR 0172).
+    pub(crate) fn server_takes(&self, server: &str, repo: &str) -> bool {
+        self.org_syncs.get(server).is_none_or(|(sync, claims)| sync.takes_thread(repo, claims))
+    }
+
     pub(crate) fn register_thread(&self, thread: &ThreadRecord) {
         let Some(remote) = self.remote_of(thread.family).cloned() else {
             return;
         };
+        if !self.server_takes(&remote.config.url, &thread.repo) {
+            return;
+        }
         let info = thread_info(thread);
         let origin = origin_url(thread);
         tokio::spawn(async move {
@@ -719,6 +738,9 @@ impl Core {
             return Ok(());
         };
         let record = &self.threads[&thread];
+        if !self.server_takes(&remote.config.url, &record.repo) {
+            return Ok(());
+        }
         let body = silt_proto::RegisterThread {
             thread: thread_info(record),
             visibility: None,

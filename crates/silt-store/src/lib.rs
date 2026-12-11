@@ -1165,7 +1165,8 @@ impl Store {
             .transpose()
     }
 
-    /// Each org policy as last fetched: server, org, the policy's JSON.
+    /// Each server's org policy as last fetched: server, org, the policy's
+    /// JSON. A server is one org (ADR 0172), so there's one row a server.
     pub async fn org_policies(&self) -> Result<Vec<(String, String, String)>, StoreError> {
         Ok(sqlx::query!("SELECT server, org, policy FROM org_policies")
             .fetch_all(&self.pool)
@@ -1175,7 +1176,30 @@ impl Store {
             .collect())
     }
 
+    /// What each server's org takes beyond its policy, as JSON, for those
+    /// fetched (ADR 0172).
+    pub async fn org_syncs(&self) -> Result<Vec<(String, String)>, StoreError> {
+        Ok(sqlx::query!(r#"SELECT server, sync AS "sync!" FROM org_policies WHERE sync IS NOT NULL"#)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|row| (row.server, row.sync))
+            .collect())
+    }
+
+    /// Keeps what `server`'s org takes, beside the policy kept for it.
+    pub async fn set_org_sync(&self, server: &str, sync: &str) -> Result<(), StoreError> {
+        let mut tx = self.write_transaction().await?;
+        sqlx::query!("UPDATE org_policies SET sync = ? WHERE server = ?", sync, server).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Keeps `server`'s org policy in place of any it had, such as one
+    /// kept under the org's earlier name.
     pub async fn set_org_policy(&self, server: &str, org: &str, policy: &str, now_ms: i64) -> Result<(), StoreError> {
+        let mut tx = self.write_transaction().await?;
+        sqlx::query!("DELETE FROM org_policies WHERE server = ? AND org != ?", server, org).execute(&mut *tx).await?;
         sqlx::query!(
             "INSERT INTO org_policies (server, org, policy, fetched_ms) VALUES (?, ?, ?, ?) ON CONFLICT (server, org) DO UPDATE SET policy = excluded.policy, fetched_ms = excluded.fetched_ms",
             server,
@@ -1183,8 +1207,9 @@ impl Store {
             policy,
             now_ms
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 

@@ -1406,6 +1406,15 @@ pub fn thread_erase(thread: String, yes: bool) -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
+/// Publishes an artifact version to its thread's server, printing its
+/// page's link (ADR 0172).
+pub fn publish_artifact(thread: String, artifact: String, version: Option<u32>) -> Result<(), Exn<CliError>> {
+    ensure_daemon()?;
+    let published: silt_proto::Published = call(&Request::PublishToServer { thread, artifact, version })?;
+    println!("{}", published.url.unwrap_or_else(|| format!("published version {}", published.version)));
+    Ok(())
+}
+
 pub fn thread_link(thread: String, days: u32, frozen: bool) -> Result<(), Exn<CliError>> {
     ensure_daemon()?;
     let link: silt_daemon::protocol::ThreadLink =
