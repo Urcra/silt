@@ -9,6 +9,10 @@ use serde_json::{Map, Value};
 
 use crate::color::Rgba;
 use crate::font::{FontFile, MOST_FACES};
+use crate::style::{
+    BadgeStyle, BorderStyle, CaretStyle, Chrome, ChromeCasing, CornerStyle, Effects, Glow, Hazard, HeaderStyle, IconStroke,
+    IconStyle, Icons, IndicatorStyle, MAX_PATHS_PER_ICON, SelectionStyle, SvgPath, Texture, is_icon_name,
+};
 use crate::token::{ColorToken, SyntaxTag};
 
 /// Where editors find the format's schema.
@@ -236,6 +240,12 @@ pub struct Theme {
     pub fonts: Fonts,
     #[serde(skip_serializing_if = "Radii::is_empty")]
     pub radii: Radii,
+    #[serde(skip_serializing_if = "Effects::is_empty")]
+    pub effects: Effects,
+    #[serde(skip_serializing_if = "Chrome::is_empty")]
+    pub chrome: Chrome,
+    #[serde(skip_serializing_if = "Icons::is_empty")]
+    pub icons: Icons,
 }
 
 /// A theme file: a family of themes, with who made them.
@@ -378,7 +388,9 @@ fn theme(value: &Value, path: &str, warnings: &mut Vec<Warning>) -> Option<Theme
         return None;
     };
     for key in map.keys() {
-        if !["id", "name", "appearance", "colors", "syntax", "fonts", "radii"].contains(&key.as_str()) {
+        if !["id", "name", "appearance", "colors", "syntax", "fonts", "radii", "effects", "chrome", "icons"]
+            .contains(&key.as_str())
+        {
             warn(warnings, pointer(path, key), "isn't part of a theme; ignored");
         }
     }
@@ -420,6 +432,9 @@ fn theme(value: &Value, path: &str, warnings: &mut Vec<Warning>) -> Option<Theme
         syntax: syntax(map.get("syntax"), &pointer(path, "syntax"), warnings),
         fonts: fonts(map.get("fonts"), &pointer(path, "fonts"), warnings),
         radii: radii(map.get("radii"), &pointer(path, "radii"), warnings),
+        effects: effects(map.get("effects"), &pointer(path, "effects"), warnings),
+        chrome: chrome(map.get("chrome"), &pointer(path, "chrome"), warnings),
+        icons: icons(map.get("icons"), &pointer(path, "icons"), warnings),
     })
 }
 
@@ -640,6 +655,126 @@ fn radii(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Radi
     radii
 }
 
+fn closed<T>(
+    value: &Value,
+    path: String,
+    parse: fn(&str) -> Option<T>,
+    choices: &[&str],
+    warnings: &mut Vec<Warning>,
+) -> Option<T> {
+    match value.as_str().and_then(parse) {
+        Some(parsed) => Some(parsed),
+        None => {
+            warn(warnings, path, format!("should be one of {}; ignored", choices.join(", ")));
+            None
+        }
+    }
+}
+
+fn effects(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Effects {
+    let mut effects = Effects::default();
+    let Some(value) = value else { return effects };
+    let Some(map) = value.as_object() else {
+        warn(warnings, path.to_owned(), "should be an object of effects; left out");
+        return effects;
+    };
+    for (key, value) in map {
+        let here = pointer(path, key);
+        match key.as_str() {
+            "texture" => effects.texture = closed(value, here, Texture::parse, Texture::NAMES, warnings),
+            "glow" => effects.glow = closed(value, here, Glow::parse, Glow::NAMES, warnings),
+            "hazard" => effects.hazard = closed(value, here, Hazard::parse, Hazard::NAMES, warnings),
+            _ => warn(warnings, here, "isn't an effect Silt has; ignored"),
+        }
+    }
+    effects
+}
+
+fn chrome(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Chrome {
+    let mut chrome = Chrome::default();
+    let Some(value) = value else { return chrome };
+    let Some(map) = value.as_object() else {
+        warn(warnings, path.to_owned(), "should be an object of chrome styles; left out");
+        return chrome;
+    };
+    for (key, value) in map {
+        let here = pointer(path, key);
+        match key.as_str() {
+            "headers" => chrome.headers = closed(value, here, HeaderStyle::parse, HeaderStyle::NAMES, warnings),
+            "corners" => chrome.corners = closed(value, here, CornerStyle::parse, CornerStyle::NAMES, warnings),
+            "borders" => chrome.borders = closed(value, here, BorderStyle::parse, BorderStyle::NAMES, warnings),
+            "badges" => chrome.badges = closed(value, here, BadgeStyle::parse, BadgeStyle::NAMES, warnings),
+            "indicators" => chrome.indicators = closed(value, here, IndicatorStyle::parse, IndicatorStyle::NAMES, warnings),
+            "casing" => chrome.casing = closed(value, here, ChromeCasing::parse, ChromeCasing::NAMES, warnings),
+            "selection" => chrome.selection = closed(value, here, SelectionStyle::parse, SelectionStyle::NAMES, warnings),
+            "caret" => chrome.caret = closed(value, here, CaretStyle::parse, CaretStyle::NAMES, warnings),
+            _ => warn(warnings, here, "isn't a chrome style Silt has; ignored"),
+        }
+    }
+    chrome
+}
+
+fn icons(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Icons {
+    let mut icons = Icons::default();
+    let Some(value) = value else { return icons };
+    let Some(map) = value.as_object() else {
+        warn(warnings, path.to_owned(), "should be an object of icon settings; left out");
+        return icons;
+    };
+    for (key, value) in map {
+        let here = pointer(path, key);
+        match key.as_str() {
+            "style" => icons.style = closed(value, here, IconStyle::parse, IconStyle::NAMES, warnings),
+            "stroke" => icons.stroke = closed(value, here, IconStroke::parse, IconStroke::NAMES, warnings),
+            "overrides" => icons.overrides = icon_overrides(value, &here, warnings),
+            _ => warn(warnings, here, "isn't an icon setting Silt has; ignored"),
+        }
+    }
+    icons
+}
+
+fn icon_overrides(value: &Value, path: &str, warnings: &mut Vec<Warning>) -> BTreeMap<String, Vec<SvgPath>> {
+    let mut overrides = BTreeMap::new();
+    let Some(map) = value.as_object() else {
+        warn(warnings, path.to_owned(), "should be an object mapping icon names to SVG paths; left out");
+        return overrides;
+    };
+    for (key, value) in map {
+        let here = pointer(path, key);
+        if !is_icon_name(key) {
+            warn(warnings, here, "isn't an icon Silt has; ignored");
+            continue;
+        }
+        let mut paths = Vec::new();
+        match value {
+            Value::String(raw) => match SvgPath::parse(raw) {
+                Some(path) => paths.push(path),
+                None => warn(warnings, here, "should be an SVG path starting with M/m and using only path commands; ignored"),
+            },
+            Value::Array(list) => {
+                for (index, item) in list.iter().enumerate() {
+                    let at = format!("{here}/{index}");
+                    if paths.len() == MAX_PATHS_PER_ICON {
+                        warn(warnings, at, format!("an icon has at most {MAX_PATHS_PER_ICON} paths; the rest left out"));
+                        break;
+                    }
+                    match item.as_str().and_then(SvgPath::parse) {
+                        Some(path) => paths.push(path),
+                        None => {
+                            warn(warnings, at, "should be an SVG path starting with M/m and using only path commands; left out")
+                        }
+                    }
+                }
+            }
+            _ => warn(warnings, here, "should be an SVG path string or list of paths; ignored"),
+        }
+        if !paths.is_empty() {
+            overrides.insert(key.clone(), paths);
+        }
+    }
+    overrides
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,5 +868,65 @@ mod tests {
         assert_eq!(ThemeId::from_name("Rosé Pine Dawn").expect("id").as_str(), "rose-pine-dawn");
         assert_eq!(ThemeId::from_name("  Tokyo Night (Storm) ").expect("id").as_str(), "tokyo-night-storm");
         assert!(ThemeId::from_name("!!!").is_none());
+    }
+
+    #[test]
+    fn effects_chrome_and_icons_parse_roundtrip_and_warn_leniently() {
+        let json = r##"{
+            "name": "Retro",
+            "themes": [{
+                "id": "retro-crt",
+                "name": "Retro CRT",
+                "appearance": "dark",
+                "colors": { "bg": "#030202", "fg-1": "#ffad42", "accent": "#ff8c1a" },
+                "effects": { "texture": "crt", "glow": "phosphor", "hazard": "stripes", "fog": "dense" },
+                "chrome": {
+                    "headers": "plate",
+                    "corners": "brackets",
+                    "borders": "crisp",
+                    "badges": "solid",
+                    "indicators": "lamp",
+                    "casing": "caps",
+                    "selection": "solid",
+                    "shadow": "huge"
+                },
+                "icons": {
+                    "style": "hud",
+                    "stroke": "bold",
+                    "overrides": {
+                        "agent": "M2 2h12v12H2z",
+                        "alert": ["M8 2 14 13H2z", "M8 6v4", "M8 11.5h.01"],
+                        "unknownIcon": "M0 0h1",
+                        "check": "M0 0\" onclick=\"evil()"
+                    }
+                }
+            }]
+        }"##;
+        let (family, warnings) = parse(json).expect("parses");
+        let paths: Vec<_> = warnings.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/themes/0/effects/fog",
+                "/themes/0/chrome/shadow",
+                "/themes/0/icons/overrides/check",
+                "/themes/0/icons/overrides/unknownIcon",
+            ]
+        );
+        let theme = &family.themes[0];
+        assert_eq!(theme.effects.texture, Some(Texture::Crt));
+        assert_eq!(theme.effects.glow, Some(Glow::Phosphor));
+        assert_eq!(theme.effects.hazard, Some(Hazard::Stripes));
+        assert_eq!(theme.chrome.headers, Some(HeaderStyle::Plate));
+        assert_eq!(theme.chrome.corners, Some(CornerStyle::Brackets));
+        assert_eq!(theme.chrome.selection, Some(SelectionStyle::Solid));
+        assert_eq!(theme.icons.style, Some(IconStyle::Hud));
+        assert_eq!(theme.icons.stroke, Some(IconStroke::Bold));
+        assert_eq!(theme.icons.overrides.len(), 2);
+        assert_eq!(theme.icons.overrides["alert"].len(), 3);
+
+        let (again, roundtrip_warnings) = parse(&family.to_json()).expect("round-trips");
+        assert!(roundtrip_warnings.is_empty(), "{roundtrip_warnings:?}");
+        assert_eq!(again, family);
     }
 }

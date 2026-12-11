@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from 'vitest'
 import { endPreview, injectThemeCss, previewTheme, startTheme } from './theme'
+import { getActiveIcons, setThemeIcons } from './ui/iconTheme'
 
 afterEach(() => {
   document.head.innerHTML = ''
   delete document.documentElement.dataset.theme
+  setThemeIcons(undefined, undefined)
+  endPreview()
   localStorage.clear()
 })
 
@@ -53,4 +56,20 @@ test("the hosted app starts in the theme this browser last showed; a daemon's pa
   startTheme()
   expect(document.getElementById('silt-theme')?.textContent).toBe(':root{--bg:#f6f1e8;}')
   expect(document.documentElement.dataset.theme).toBe('light')
+})
+
+test('icon themes follow light/dark selection and roll back after a preview', () => {
+  document.documentElement.dataset.theme = 'dark'
+  injectThemeCss(
+    ':root{}',
+    { style: 'nous', stroke: 'regular', overrides: {} },
+    { style: 'hud', stroke: 'bold', overrides: { agent: ['M2 2h12v12H2z'] } },
+  )
+  expect(getActiveIcons().style).toBe('hud')
+  expect(getActiveIcons().overrides?.agent).toEqual(['M2 2h12v12H2z'])
+
+  previewTheme(':root{}', 'light', { style: 'sharp', stroke: 'thin', overrides: {} })
+  expect(getActiveIcons().style).toBe('sharp')
+  endPreview()
+  expect(getActiveIcons().style).toBe('hud')
 })

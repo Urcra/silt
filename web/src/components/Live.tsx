@@ -50,8 +50,17 @@ const NOUS = EditorView.theme({
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.6' },
   '.cm-gutters': { backgroundColor: 'var(--bg-elevated)', color: 'var(--fg-2)', border: 'none' },
   '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--accent-tint)' },
-  '.cm-cursor': { borderLeftColor: 'var(--fg-1)' },
-  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': { backgroundColor: 'var(--accent-tint)' },
+  '.cm-cursor': {
+    borderLeftColor: 'var(--ch-cm-cursor-color, var(--fg-1))',
+    borderLeftWidth: 'var(--ch-cm-cursor-width, 1.2px)',
+  },
+  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
+    backgroundColor: 'var(--ch-cm-selection-bg, var(--accent-tint))',
+  },
+  '::selection': {
+    backgroundColor: 'var(--ch-selection-bg, var(--accent-tint))',
+    color: 'var(--ch-selection-fg, var(--fg-1))',
+  },
   '&.cm-focused': { outline: 'none' },
   '.cm-remote-line': { backgroundColor: 'var(--info-tint)' },
   '.cm-remote-line::after': {

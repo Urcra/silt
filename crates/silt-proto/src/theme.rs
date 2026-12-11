@@ -186,7 +186,40 @@ pub struct ThemeCheckView {
     pub derived: bool,
 }
 
-/// A theme's page: every token as shown, its checks, fonts and radii.
+/// A theme's atmospheric surface effects, resolved with defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ThemeEffectsView {
+    pub texture: String,
+    pub glow: String,
+    pub hazard: String,
+}
+
+/// A theme's structural UI chrome choices, resolved with defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ThemeChromeView {
+    pub headers: String,
+    pub corners: String,
+    pub borders: String,
+    pub badges: String,
+    pub indicators: String,
+    pub casing: String,
+    pub selection: String,
+    pub caret: String,
+}
+
+/// A theme's icon style, stroke weight and custom 16x16 SVG path overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ThemeIconsView {
+    pub style: String,
+    pub stroke: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub overrides: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// A theme's page: every token as shown, its checks, fonts, radii and expressive styles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ThemeDetail {
@@ -198,17 +231,25 @@ pub struct ThemeDetail {
     pub mono_font: String,
     /// sm, md and lg, in pixels.
     pub radii: Vec<u8>,
+    pub effects: ThemeEffectsView,
+    pub chrome: ThemeChromeView,
+    pub icons: ThemeIconsView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copyright: Option<String>,
 }
 
-/// The CSS a page gets after `nous.css`.
+/// The CSS a page gets after `nous.css`, alongside the icon settings for its
+/// light and dark themes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ThemeCss {
     pub css: String,
+    #[serde(default)]
+    pub light_icons: ThemeIconsView,
+    #[serde(default)]
+    pub dark_icons: ThemeIconsView,
 }
 
 /// What importing a theme or starting one from another made.
@@ -334,9 +375,45 @@ impl ThemeEntry {
             ui_font: names(&self.theme.fonts.ui, "IBM Plex Sans"),
             mono_font: names(&self.theme.fonts.mono, "IBM Plex Mono"),
             radii: vec![radii.sm.unwrap_or(2), radii.md.unwrap_or(4), radii.lg.unwrap_or(8)],
+            effects: effects_view(&self.theme.effects),
+            chrome: chrome_view(&self.theme.chrome),
+            icons: icons_view(&self.theme.icons),
             source_url: self.source_url.clone(),
             copyright: self.copyright.clone(),
         }
+    }
+}
+
+pub fn effects_view(effects: &silt_theme::Effects) -> ThemeEffectsView {
+    ThemeEffectsView {
+        texture: effects.texture.unwrap_or_default().as_str().to_owned(),
+        glow: effects.glow.unwrap_or_default().as_str().to_owned(),
+        hazard: effects.hazard.unwrap_or_default().as_str().to_owned(),
+    }
+}
+
+pub fn chrome_view(chrome: &silt_theme::Chrome) -> ThemeChromeView {
+    ThemeChromeView {
+        headers: chrome.headers.unwrap_or_default().as_str().to_owned(),
+        corners: chrome.corners.unwrap_or_default().as_str().to_owned(),
+        borders: chrome.borders.unwrap_or_default().as_str().to_owned(),
+        badges: chrome.badges.unwrap_or_default().as_str().to_owned(),
+        indicators: chrome.indicators.unwrap_or_default().as_str().to_owned(),
+        casing: chrome.casing.unwrap_or_default().as_str().to_owned(),
+        selection: chrome.selection.unwrap_or_default().as_str().to_owned(),
+        caret: chrome.caret.unwrap_or_default().as_str().to_owned(),
+    }
+}
+
+pub fn icons_view(icons: &silt_theme::Icons) -> ThemeIconsView {
+    ThemeIconsView {
+        style: icons.style.unwrap_or_default().as_str().to_owned(),
+        stroke: icons.stroke.unwrap_or_default().as_str().to_owned(),
+        overrides: icons
+            .overrides
+            .iter()
+            .map(|(name, paths)| (name.clone(), paths.iter().map(|path| path.as_str().to_owned()).collect()))
+            .collect(),
     }
 }
 
@@ -419,12 +496,19 @@ fn nous(appearance: Appearance) -> &'static Theme {
     themes.iter().find(|theme| theme.appearance == appearance).expect("Nous has a light and a dark theme")
 }
 
+/// The picked themes' CSS, then the text and layout over them (ADR 0107),
+/// plus each slot's icon settings.
+pub fn bundle(entries: &[ThemeEntry], settings: &AppearanceSettings) -> ThemeCss {
+    let light = pick(entries, &settings.light, Appearance::Light);
+    let dark = pick(entries, &settings.dark, Appearance::Dark);
+    let css = silt_theme::theme_css(light, dark) + &silt_theme::text::css(&settings.text);
+    ThemeCss { css, light_icons: icons_view(&light.icons), dark_icons: icons_view(&dark.icons) }
+}
+
 /// The CSS for the light and dark themes `settings` pick.
 /// The picked themes' CSS, then the text and layout over them (ADR 0107).
 pub fn css(entries: &[ThemeEntry], settings: &AppearanceSettings) -> String {
-    let themes =
-        silt_theme::theme_css(pick(entries, &settings.light, Appearance::Light), pick(entries, &settings.dark, Appearance::Dark));
-    themes + &silt_theme::text::css(&settings.text)
+    bundle(entries, settings).css
 }
 
 /// `settings`, refused when a slot names a theme of the other appearance.
@@ -520,5 +604,33 @@ mod tests {
         let detail = bundled_entries()[0].detail();
         assert_eq!(detail.colors.len(), ColorToken::ALL.len());
         assert_eq!(detail.radii, [2, 4, 8]);
+        assert_eq!(detail.effects.texture, "none");
+        assert_eq!(detail.chrome.headers, "plain");
+        assert_eq!(detail.icons.style, "nous");
+    }
+
+    #[test]
+    fn bundle_carries_light_and_dark_icons_independently() {
+        let json = r##"{ "name": "Retro", "themes": [
+            { "id": "retro-dark", "name": "Retro Dark", "appearance": "dark",
+              "colors": { "bg": "#030202", "fg-1": "#ffad42", "accent": "#ff8c1a" },
+              "effects": { "texture": "crt", "glow": "phosphor", "hazard": "stripes" },
+              "chrome": { "headers": "plate", "corners": "brackets", "selection": "solid" },
+              "icons": { "style": "hud", "stroke": "bold", "overrides": { "agent": "M2 2h12v12H2z" } } }
+        ] }"##;
+        let all = merge(bundled_entries(), yours(json));
+        let detail = all.iter().find(|entry| entry.theme.id.as_str() == "retro-dark").expect("retro").detail();
+        assert_eq!(detail.effects.texture, "crt");
+        assert_eq!(detail.chrome.headers, "plate");
+        assert_eq!(detail.icons.style, "hud");
+        assert_eq!(detail.icons.overrides["agent"], vec!["M2 2h12v12H2z"]);
+
+        let settings = AppearanceSettings { dark: "retro-dark".into(), ..AppearanceSettings::default() };
+        let bundled = bundle(&all, &settings);
+        assert_eq!(bundled.light_icons.style, "nous");
+        assert!(bundled.light_icons.overrides.is_empty());
+        assert_eq!(bundled.dark_icons.style, "hud");
+        assert_eq!(bundled.dark_icons.stroke, "bold");
+        assert_eq!(bundled.dark_icons.overrides["agent"], vec!["M2 2h12v12H2z"]);
     }
 }

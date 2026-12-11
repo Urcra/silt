@@ -6,12 +6,12 @@ import { cx } from './cx'
 import { Icon } from './icons'
 
 const DOT = {
-  ok: 'bg-ok',
-  warn: 'bg-warn',
-  danger: 'bg-danger',
-  info: 'bg-info',
-  accent: 'bg-accent',
-  idle: 'bg-fg-3',
+  ok: 'bg-ok text-ok',
+  warn: 'bg-warn text-warn',
+  danger: 'bg-danger text-danger',
+  info: 'bg-info text-info',
+  accent: 'bg-accent text-accent',
+  idle: 'bg-fg-3 text-fg-3',
 }
 
 export type DotTone = keyof typeof DOT
@@ -24,7 +24,7 @@ export function Dot({ tone, label, className }: { tone: DotTone; label?: string;
       aria-label={label}
       aria-hidden={label ? undefined : true}
       title={label}
-      className={cx('inline-block h-1.5 w-1.5 shrink-0 rounded-full', DOT[tone], className)}
+      className={cx('silt-dot inline-block h-1.5 w-1.5 shrink-0 rounded-full', DOT[tone], className)}
     />
   )
 }
@@ -38,7 +38,7 @@ export function Spinner({ label, className }: { label?: string; className?: stri
       aria-hidden={label ? undefined : true}
       title={label}
       className={cx(
-        'inline-block h-[9px] w-[9px] shrink-0 animate-spin rounded-full border-[1.5px] border-accent border-r-transparent motion-reduce:animate-none',
+        'silt-spinner inline-block h-[9px] w-[9px] shrink-0 animate-spin rounded-full border-[1.5px] border-accent border-r-transparent motion-reduce:animate-none',
         className,
       )}
     />
@@ -50,7 +50,7 @@ export function Pill({ children, className, ...props }: HTMLAttributes<HTMLSpanE
   return (
     <span
       className={cx(
-        'inline-flex items-center gap-1.5 rounded-sm border border-line-subtle bg-surface-1 px-2 py-0.5 font-mono text-2xs text-fg-2',
+        'silt-pill inline-flex items-center gap-1.5 rounded-sm border border-line-subtle bg-surface-1 px-2 py-0.5 font-mono text-2xs text-fg-2',
         className,
       )}
       {...props}
@@ -65,7 +65,7 @@ export function SectionLabel({ children, aside, className }: { children: ReactNo
   return (
     <div
       className={cx(
-        'flex items-center justify-between gap-2 px-3 pt-2.5 pb-1 font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase',
+        'silt-section-label flex items-center justify-between gap-2 px-3 pt-2.5 pb-1 font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase',
         className,
       )}
     >
@@ -78,7 +78,7 @@ export function SectionLabel({ children, aside, className }: { children: ReactNo
 /** A bordered box on the raised surface. */
 export function Card({ children, className, ...props }: HTMLAttributes<HTMLDivElement>) {
   return (
-    <div className={cx('rounded-md border border-line bg-elevated', className)} {...props}>
+    <div className={cx('silt-card rounded-md border border-line bg-elevated', className)} {...props}>
       {children}
     </div>
   )
@@ -120,11 +120,14 @@ export function DiffBlock({
   return (
     <section
       id={id}
-      className={cx('scroll-mt-[var(--sticky-top,0px)] overflow-clip rounded-md border border-line bg-elevated', className)}
+      className={cx(
+        'silt-diff scroll-mt-[var(--sticky-top,0px)] overflow-clip rounded-md border border-line bg-elevated',
+        className,
+      )}
     >
       <header
         className={cx(
-          'sticky top-[var(--sticky-top,0px)] z-[5] flex items-center gap-2 bg-surface-1 px-3 py-1.5 font-mono text-2xs text-fg-2',
+          'silt-diff-header sticky top-[var(--sticky-top,0px)] z-[5] flex items-center gap-2 bg-surface-1 px-3 py-1.5 font-mono text-2xs text-fg-2',
           !folded && 'border-b border-line',
         )}
       >
@@ -139,7 +142,7 @@ export function DiffBlock({
             <Icon name="chevronDown" className={cx('h-3 w-3 transition-transform', folded && '-rotate-90')} />
           </button>
         )}
-        <span className="min-w-0 truncate text-fg-1">{path}</span>
+        <span className="silt-diff-path min-w-0 truncate text-fg-1">{path}</span>
         {(added !== undefined || removed !== undefined) && (
           <Counts added={added ?? 0} removed={removed ?? 0} className="ml-auto" />
         )}

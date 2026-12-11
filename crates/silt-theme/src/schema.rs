@@ -6,6 +6,10 @@ use serde_json::{Map, Value, json};
 
 use crate::font::MOST_FACES;
 use crate::model::{MAX_RADIUS, SCHEMA_URL};
+use crate::style::{
+    BadgeStyle, BorderStyle, CaretStyle, ChromeCasing, CornerStyle, Glow, Hazard, HeaderStyle, ICON_NAMES, IconStroke, IconStyle,
+    IndicatorStyle, MAX_PATH_LEN, MAX_PATHS_PER_ICON, SelectionStyle, Texture,
+};
 use crate::token::{ColorToken, SyntaxTag};
 
 pub fn schema() -> Value {
@@ -25,6 +29,53 @@ pub fn schema() -> Value {
         })
         .collect();
     let radius = json!({ "type": "number", "minimum": 0, "maximum": MAX_RADIUS, "description": "Pixels." });
+    let effects_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Atmospheric surface effects; all respect reduced motion.",
+        "properties": {
+            "texture": { "enum": Texture::NAMES, "description": "Screen raster, CRT vignette, grid or dot pattern." },
+            "glow": { "enum": Glow::NAMES, "description": "Phosphor bloom derived from the theme's own accent and status colours." },
+            "hazard": { "enum": Hazard::NAMES, "description": "Diagonal warning and danger stripes on alert banners." },
+        },
+    });
+    let chrome_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Structural UI chrome styling.",
+        "properties": {
+            "headers": { "enum": HeaderStyle::NAMES, "description": "Section and diff header bars." },
+            "corners": { "enum": CornerStyle::NAMES, "description": "Corner ticks, brackets or beveled cuts on cards and banners." },
+            "borders": { "enum": BorderStyle::NAMES, "description": "Hairline, crisp or double-lined frames." },
+            "badges": { "enum": BadgeStyle::NAMES, "description": "Tinted, inverted solid or outlined tags." },
+            "indicators": { "enum": IndicatorStyle::NAMES, "description": "Round dots, glowing LED lamps or square terminal blocks." },
+            "casing": { "enum": ChromeCasing::NAMES, "description": "Normal or tracked uppercase on chrome labels and buttons." },
+            "selection": { "enum": SelectionStyle::NAMES, "description": "Soft tint or high-contrast solid inverted text selection." },
+            "caret": { "enum": CaretStyle::NAMES, "description": "Default caret, glowing accent bar, or retro terminal block cursor." },
+        },
+    });
+    let icon_override = json!({
+        "anyOf": [
+            { "$ref": "#/$defs/svgPath" },
+            { "type": "array", "minItems": 1, "maxItems": MAX_PATHS_PER_ICON, "items": { "$ref": "#/$defs/svgPath" } },
+        ],
+    });
+    let icon_overrides: Map<String, Value> = ICON_NAMES.iter().map(|name| ((*name).to_owned(), icon_override.clone())).collect();
+    let icons_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Icon style, stroke weight and optional per-icon vector path overrides.",
+        "properties": {
+            "style": { "enum": IconStyle::NAMES, "description": "Built-in icon set." },
+            "stroke": { "enum": IconStroke::NAMES, "description": "Icon stroke weight." },
+            "overrides": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Custom 16x16 SVG path data per Silt icon name.",
+                "properties": icon_overrides,
+            },
+        },
+    });
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": SCHEMA_URL,
@@ -68,6 +119,12 @@ pub fn schema() -> Value {
                     "style": { "enum": ["normal", "italic"], "default": "normal" },
                 },
             },
+            "svgPath": {
+                "type": "string",
+                "maxLength": MAX_PATH_LEN,
+                "pattern": "^[Mm][MmLlHhVvCcSsQqTtAaZz0-9.,+ -]*$",
+                "description": "SVG path d attribute drawn inside a 16x16 viewBox.",
+            },
             "syntaxStyle": {
                 "type": "object",
                 "additionalProperties": false,
@@ -106,6 +163,9 @@ pub fn schema() -> Value {
                         "additionalProperties": false,
                         "properties": { "sm": radius.clone(), "md": radius.clone(), "lg": radius },
                     },
+                    "effects": effects_schema,
+                    "chrome": chrome_schema,
+                    "icons": icons_schema,
                 },
             },
         },

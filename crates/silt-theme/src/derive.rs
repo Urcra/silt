@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::color::{Rgba, solve};
 use crate::model::{Appearance, FontFace, FontName, FontStyle, Radii, SyntaxStyle, Theme, ThemeId};
+use crate::style::{Chrome, Effects, Icons};
 use crate::token::{ColorToken, SyntaxTag};
 
 /// What text needs on its ground (WCAG 2, AA).
@@ -23,6 +24,9 @@ pub struct Palette {
     pub ui_font: Option<Vec<FontName>>,
     pub mono_font: Option<Vec<FontName>>,
     pub radii: Radii,
+    pub effects: Effects,
+    pub chrome: Chrome,
+    pub icons: Icons,
     /// The faces it ships, loaded from `theme-fonts/<id>/`.
     pub faces: Vec<FontFace>,
     /// The tokens the theme left out.
@@ -103,6 +107,9 @@ pub fn derive(theme: &Theme) -> Palette {
         ui_font: theme.fonts.ui.clone(),
         mono_font: theme.fonts.mono.clone(),
         radii: theme.radii,
+        effects: theme.effects,
+        chrome: theme.chrome,
+        icons: theme.icons.clone(),
         faces: theme.fonts.faces.clone(),
         derived,
     }

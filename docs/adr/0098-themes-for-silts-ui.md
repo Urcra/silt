@@ -5,6 +5,7 @@
 - Amends: [ADR 0039](0039-the-web-ui-as-designed.md) (Nous stays the default, no longer the only look)
 - Amended by: [ADR 0099](0099-themes-sync-ship-fonts-and-reach-the-window.md) (sync, fonts, the desktop window, `warn-fg`)
 - Amended by: [ADR 0107](0107-text-and-layout.md): Text and layout
+- Amended by: [ADR 0174](0174-expressive-themes.md): Expressive themes (effects, chrome, and icons)
 
 ## Context
 Silt's UI has one look, Nous, light and dark (`web/src/nous.css`). The light, dark or system pick is kept per browser. People want to pick a look from a gallery, write their own, and bring along a theme they already use in their editor.

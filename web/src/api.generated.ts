@@ -1776,13 +1776,19 @@ export type ThemeCheckView = { pair: string, fore: string, back: string, ratio: 
  */
 mark: boolean, derived: boolean, };
 
+export type ThemeEffectsView = { texture: string, glow: string, hazard: string, };
+
+export type ThemeChromeView = { headers: string, corners: string, borders: string, badges: string, indicators: string, casing: string, selection: string, caret: string, };
+
+export type ThemeIconsView = { style: string, stroke: string, overrides?: { [key in string]: Array<string> }, };
+
 export type ThemeDetail = { summary: ThemeSummary, colors: Array<ThemeColorView>, syntax: Array<ThemeSyntaxView>, checks: Array<ThemeCheckView>, ui_font: string, mono_font: string, 
 /**
  * sm, md and lg, in pixels.
  */
-radii: Array<number>, source_url?: string | null, copyright?: string | null, };
+radii: Array<number>, effects: ThemeEffectsView, chrome: ThemeChromeView, icons: ThemeIconsView, source_url?: string | null, copyright?: string | null, };
 
-export type ThemeCss = { css: string, };
+export type ThemeCss = { css: string, light_icons: ThemeIconsView, dark_icons: ThemeIconsView, };
 
 export type ThemeSaved = { 
 /**

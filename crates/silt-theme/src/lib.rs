@@ -11,6 +11,7 @@ pub mod font;
 pub mod import;
 pub mod model;
 pub mod schema;
+pub mod style;
 pub mod text;
 pub mod token;
 
@@ -19,6 +20,10 @@ pub use color::Rgba;
 pub use css::compile;
 pub use derive::{Palette, derive};
 pub use model::{Appearance, Family, FontName, Theme, ThemeError, ThemeId, Warning, parse};
+pub use style::{
+    BadgeStyle, BorderStyle, CaretStyle, Chrome, ChromeCasing, CornerStyle, Effects, Glow, Hazard, HeaderStyle, IconStroke,
+    IconStyle, Icons, IndicatorStyle, SelectionStyle, SvgPath, Texture,
+};
 pub use text::TextSettings;
 pub use token::{ColorToken, SyntaxTag};
 

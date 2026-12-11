@@ -73,6 +73,25 @@ A theme needs only three colours; Silt works out the rest:
 - **`syntax`** styles code by highlight tag: `keyword`, `string`, `string-special`, `number`, `constant`, `comment`, `type`, `macro`, `variable`, `definition`, `property`, `operator`, `punctuation`, `meta`, `heading`, `link`, `emphasis`, `strong`. Each is a colour, or `{ "color", "font_style", "font_weight" }`.
 - **`fonts`** name fonts, first choice first, in `ui` and `mono`: installed ones, or ones the theme ships in `faces` (below). Silt adds a generic family if you give none.
 - **`radii`** are the small, medium and large corners in pixels, from 0 to 24.
+- **`effects`** add optional surface atmosphere:
+  - `texture`: `none`, `scanlines`, `grid`, `dots` or `crt` (scanlines sit on the sidebar and plated headers, with only a faint raster behind conversation text, and never over artifacts);
+  - `glow`: `none`, `subtle` or `phosphor`;
+  - `hazard`: `none` or `stripes` (diagonal hazard stripes on warning and danger banners).
+- **`chrome`** sets structural UI framing:
+  - `headers`: `plain`, `rule` or `plate` (solid accent section and diff headers);
+  - `corners`: `plain`, `ticks`, `brackets` or `chamfer`;
+  - `borders`: `hairline`, `crisp` or `double`;
+  - `badges`: `soft`, `outline` or `solid`;
+  - `indicators`: `dot` (round dots and ring spinner), `lamp` (glowing LED bars and 2×2 chasing LED spinner) or `block` (crisp pixel blocks and 2×2 pixel chaser);
+  - `casing`: `normal` or `caps`;
+  - `selection`: `tint` or `solid`;
+  - `caret`: `auto`, `accent` or `block`.
+- **`icons`** sets the UI's vector icon style:
+  - `style`: `nous`, `hud` (retro angular console set) or `sharp` (Nous geometry with square caps and miter joins);
+  - `stroke`: `thin`, `regular` or `bold`;
+  - `overrides`: a map from icon name to a non-empty array of SVG `d` path strings on a 16×16 viewBox (up to 8 paths per icon, validated to path commands and coordinates only).
+
+See [ADR 0174](https://github.com/Urcra/silt/blob/main/docs/adr/0174-expressive-themes.md).
 
 A family can hold several themes, as Catppuccin does. Give a theme the id of one of Silt's to replace it.
 

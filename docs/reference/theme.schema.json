@@ -45,6 +45,12 @@
       },
       "type": "array"
     },
+    "svgPath": {
+      "description": "SVG path d attribute drawn inside a 16x16 viewBox.",
+      "maxLength": 512,
+      "pattern": "^[Mm][MmLlHhVvCcSsQqTtAaZz0-9.,+ -]*$",
+      "type": "string"
+    },
     "syntaxStyle": {
       "additionalProperties": false,
       "properties": {
@@ -73,6 +79,76 @@
             "light",
             "dark"
           ]
+        },
+        "chrome": {
+          "additionalProperties": false,
+          "description": "Structural UI chrome styling.",
+          "properties": {
+            "badges": {
+              "description": "Tinted, inverted solid or outlined tags.",
+              "enum": [
+                "soft",
+                "solid",
+                "outline"
+              ]
+            },
+            "borders": {
+              "description": "Hairline, crisp or double-lined frames.",
+              "enum": [
+                "hairline",
+                "crisp",
+                "double"
+              ]
+            },
+            "caret": {
+              "description": "Default caret, glowing accent bar, or retro terminal block cursor.",
+              "enum": [
+                "auto",
+                "accent",
+                "block"
+              ]
+            },
+            "casing": {
+              "description": "Normal or tracked uppercase on chrome labels and buttons.",
+              "enum": [
+                "normal",
+                "caps"
+              ]
+            },
+            "corners": {
+              "description": "Corner ticks, brackets or beveled cuts on cards and banners.",
+              "enum": [
+                "plain",
+                "ticks",
+                "brackets",
+                "chamfer"
+              ]
+            },
+            "headers": {
+              "description": "Section and diff header bars.",
+              "enum": [
+                "plain",
+                "plate",
+                "rule"
+              ]
+            },
+            "indicators": {
+              "description": "Round dots, glowing LED lamps or square terminal blocks.",
+              "enum": [
+                "dot",
+                "lamp",
+                "block"
+              ]
+            },
+            "selection": {
+              "description": "Soft tint or high-contrast solid inverted text selection.",
+              "enum": [
+                "tint",
+                "solid"
+              ]
+            }
+          },
+          "type": "object"
         },
         "colors": {
           "additionalProperties": false,
@@ -189,6 +265,38 @@
           ],
           "type": "object"
         },
+        "effects": {
+          "additionalProperties": false,
+          "description": "Atmospheric surface effects; all respect reduced motion.",
+          "properties": {
+            "glow": {
+              "description": "Phosphor bloom derived from the theme's own accent and status colours.",
+              "enum": [
+                "none",
+                "subtle",
+                "phosphor"
+              ]
+            },
+            "hazard": {
+              "description": "Diagonal warning and danger stripes on alert banners.",
+              "enum": [
+                "none",
+                "stripes"
+              ]
+            },
+            "texture": {
+              "description": "Screen raster, CRT vignette, grid or dot pattern.",
+              "enum": [
+                "none",
+                "scanlines",
+                "crt",
+                "grid",
+                "dots"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "fonts": {
           "additionalProperties": false,
           "properties": {
@@ -205,6 +313,1056 @@
             },
             "ui": {
               "$ref": "#/$defs/fontList"
+            }
+          },
+          "type": "object"
+        },
+        "icons": {
+          "additionalProperties": false,
+          "description": "Icon style, stroke weight and optional per-icon vector path overrides.",
+          "properties": {
+            "overrides": {
+              "additionalProperties": false,
+              "description": "Custom 16x16 SVG path data per Silt icon name.",
+              "properties": {
+                "agent": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "alert": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "arrowUp": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "attach": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "audio": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "bell": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "branch": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "check": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "chevronDown": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "chevronLeft": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "chevronRight": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "clock": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "cloud": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "collapse": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "comment": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "copy": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "download": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "edit": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "expand": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "external": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "eye": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "file": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "folder": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "fork": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "fullscreen": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "graph": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "grid": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "handoff": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "image": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "inbox": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "info": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "keyboard": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "laptop": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "link": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "list": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "lock": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "loop": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "merge": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "mic": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "minus": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "monitor": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "moon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "more": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "muted": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "panel": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "pause": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "phone": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "pip": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "play": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "playSolid": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "plus": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "reload": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "revert": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "search": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "selector": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "settings": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "shield": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "shieldAlert": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "shieldCheck": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "sliders": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "sound": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "stop": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "sun": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "terminal": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "thread": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "video": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "x": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "stroke": {
+              "description": "Icon stroke weight.",
+              "enum": [
+                "regular",
+                "thin",
+                "bold"
+              ]
+            },
+            "style": {
+              "description": "Built-in icon set.",
+              "enum": [
+                "nous",
+                "hud",
+                "sharp"
+              ]
             }
           },
           "type": "object"
