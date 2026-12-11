@@ -92,7 +92,7 @@ pub async fn keep_org_policy(data_dir: &Path, config: &RemoteConfig) -> Result<(
         let first = load_sign_ins(data_dir).into_iter().next();
         silt_workspace::Workspaces::single(first.map(|sign_in| silt_workspace::ServerBinding { url: sign_in.url }))
     });
-    if all.keep_org(&config.url, &org.name, org.claims) {
+    if all.keep_org(&config.url, &org.name, org.claims, org.defaults) {
         crate::workspaces::save(data_dir, &all).map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -501,6 +501,11 @@ impl Remote {
     /// The server's org: a server is one org (ADR 0172).
     pub async fn org(&self) -> Result<OrgInfo, RemoteError> {
         Ok(checked(self.request(reqwest::Method::GET, "/v1/org").send().await?).await?.json().await?)
+    }
+
+    /// Publishes one artifact version, its blobs uploaded (ADR 0172).
+    pub async fn publish(&self, request: &silt_proto::PublishRequest) -> Result<silt_proto::Published, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::POST, "/v1/published").json(request).send().await?).await?.json().await?)
     }
 
     /// Tells the server its person left its org at `left_ms` (ADR 0172).

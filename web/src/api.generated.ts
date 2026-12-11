@@ -102,7 +102,7 @@ export type Startable = { id: string, name: string, };
 
 export type InboxRead = { ids: Array<number>, all: boolean, };
 
-export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "claims", claims: Array<string>, } | { "change": "sync", sync: OrgSync, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
+export type OrgChange = { "change": "name", name: string, } | { "change": "default_visibility", visibility: Visibility, } | { "change": "links", on: boolean, } | { "change": "policy", policy: Policy, } | { "change": "claims", claims: Array<string>, } | { "change": "defaults", defaults: Defaults, } | { "change": "sync", sync: OrgSync, } | { "change": "project_settings", repo: string, name: string | null, default_agent: string | null, default_preset: string | null, git_notes: GitNotes | null, forge_comments: boolean | null, };
 
 export type OrgSync = { 
 /**
@@ -120,6 +120,11 @@ unclaimed: boolean,
  */
 agent_status: boolean, 
 /**
+ * Artifact versions members publish on purpose, without the threads
+ * they came from; whole threads take them anyway.
+ */
+artifacts: boolean, 
+/**
  * Admins see when each member's machine last reached the server.
  */
 last_seen: boolean, };
@@ -129,6 +134,10 @@ export type SyncLowering = {
  * Each project's threads that would go, by project, then how many.
  */
 projects: Array<[string, number]>, threads: number, 
+/**
+ * Published artifacts that would go.
+ */
+artifacts: number, 
 /**
  * Machines' agent reports would no longer be taken.
  */
@@ -182,6 +191,12 @@ export type PeopleChange = { "change": "invite", days: number, admin: boolean, }
 
 export type PeopleReply = { link: string | null, password: string | null, };
 
+export type Published = { id: number, artifact: string, version: number, title: string, created_ms: number, 
+/**
+ * Its page, given once, when it's published.
+ */
+url: string | null, };
+
 export type OrgInfo = { 
 /**
  * Its name, else the server's host.
@@ -204,7 +219,11 @@ policy: Policy,
  * The remote patterns it claims: members' clones of a matching project
  * are in its workspace, under its policy (ADR 0172).
  */
-claims: Array<string>, sync: OrgSync, };
+claims: Array<string>, sync: OrgSync, 
+/**
+ * What its admins preselect for new threads in its workspace.
+ */
+defaults: Defaults, };
 
 export type OrgMember = { user: string, role: OrgRole, };
 
@@ -2601,7 +2620,12 @@ default: WorkspaceId, workspaces: Array<Workspace>, };
 
 export type ServerBinding = { url: string, };
 
-export type OrgPart = { claims: Array<string>, };
+export type OrgPart = { claims: Array<string>, 
+/**
+ * What the org's admins preselect for new threads, as last fetched: a
+ * default the member hasn't changed follows it (ADR 0172).
+ */
+defaults?: Defaults, };
 
 export type LeftOrg = { server: string, at_ms: number, 
 /**

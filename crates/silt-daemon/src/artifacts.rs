@@ -152,6 +152,70 @@ impl Core {
         self.put_version(thread, &workspace, reference, Some(checkout), new, Recorded::ByRun).await
     }
 
+    /// Publishes one version of an artifact to its thread's server, the
+    /// default one for a thread kept here, without the thread (ADR 0172):
+    /// its blobs go first, then what the page shows. Answers its page's
+    /// link.
+    pub(crate) fn publish_to_server(
+        &self,
+        thread: &str,
+        id: &str,
+        version: Option<u32>,
+    ) -> Result<impl std::future::Future<Output = Result<silt_proto::Published, CoreError>> + Send + 'static, CoreError> {
+        if !valid_id(id) {
+            return Err(CoreError::Invalid(format!("{id} isn't an artifact id")));
+        }
+        let thread = self.find_thread(thread)?;
+        let entries = self.history_entries(thread);
+        let versions: Vec<&ArtifactView> =
+            entries.iter().filter_map(|(_, entry)| entry.artifact.as_ref()).filter(|artifact| artifact.id == id).collect();
+        let wanted = version.unwrap_or_else(|| latest_version(versions.iter().copied(), id));
+        let artifact = versions
+            .into_iter()
+            .find(|artifact| artifact.version == wanted)
+            .cloned()
+            .ok_or_else(|| CoreError::Invalid(format!("this thread has no version {wanted} of artifact {id}")))?;
+        let record = &self.threads[&thread];
+        let remote = match self.homes.get(&record.family) {
+            Some(crate::homes::Home::Server(url)) => self.remotes.iter().find(|remote| remote.config.url == *url),
+            _ => self.default_remote(),
+        }
+        .cloned()
+        .ok_or_else(|| CoreError::Invalid("not signed in to a server to publish to; use `silt auth login`".into()))?;
+        if self.org_syncs.get(&remote.config.url).is_some_and(|(sync, _)| !sync.takes_artifacts()) {
+            return Err(CoreError::Invalid(format!(
+                "{}'s org doesn't take published artifacts; its admins can turn them on",
+                remote.config.url
+            )));
+        }
+        let parse =
+            |blob: &str| blob.parse::<BlobHash>().map_err(|_| CoreError::Invalid("the version's blob doesn't read".into()));
+        let blobs: Vec<BlobHash> =
+            std::iter::once(parse(&artifact.blob)?).chain(artifact.style.as_deref().map(parse).transpose()?).collect();
+        let store = self.store.clone();
+        let request = silt_proto::PublishRequest {
+            thread,
+            artifact: artifact.id.clone(),
+            version: artifact.version,
+            title: artifact.title.clone(),
+            kind: artifact.kind.clone(),
+            media_type: artifact.media_type.clone(),
+            blob: artifact.blob.clone(),
+            style: artifact.style.clone(),
+        };
+        Ok(async move {
+            let doing = "publish the artifact";
+            for hash in blobs {
+                let blob = store
+                    .blobs()
+                    .open(hash)
+                    .map_err(|_| CoreError::Invalid("this machine doesn't hold the version's content".into()))?;
+                remote.upload_blob(hash, blob).await.map_err(|source| CoreError::Server { doing, source })?;
+            }
+            remote.publish(&request).await.map_err(|source| CoreError::Server { doing, source })
+        })
+    }
+
     /// A version a page saved itself as, for this machine's person (ADR 0072),
     /// recorded in the session that recorded the artifact's latest version.
     pub(crate) async fn publish_artifact(

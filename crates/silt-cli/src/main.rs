@@ -636,6 +636,15 @@ enum ThreadCommand {
         #[arg(long)]
         remove: bool,
     },
+    /// Publish one version of a thread's artifact to its server, without the
+    /// thread, and print its page's link (ADR 0172)
+    Publish {
+        thread: String,
+        artifact: String,
+        /// The version; the latest by default
+        #[arg(long)]
+        version: Option<u32>,
+    },
     /// Make a read-only link to a thread of yours, for anyone holding it
     Link {
         thread: String,
@@ -703,6 +712,22 @@ enum OrgCommand {
     Unclaim {
         #[arg(required = true)]
         patterns: Vec<String>,
+    },
+    /// Set what new threads in the org's workspace start with on members'
+    /// machines, until a member changes it there (admins); `none` clears one
+    Defaults {
+        /// The agent, by its id, such as claude-acp
+        #[arg(long)]
+        agent: Option<String>,
+        /// The preset: ask_for_everything, plan, ask_before_commands, auto or full_access
+        #[arg(long)]
+        preset: Option<String>,
+        /// The preset chats start with
+        #[arg(long)]
+        chats_preset: Option<String>,
+        /// The design system artifacts are styled with
+        #[arg(long)]
+        design_system: Option<String>,
     },
     /// List the org's members, their machines and the policy each runs,
     /// its invites and former members (admins)
@@ -934,6 +959,9 @@ struct SyncFlags {
     /// Admins see when each member's machine last reached the server
     #[arg(long, value_parser = admin::parse_on_off)]
     last_seen: Option<bool>,
+    /// Artifact versions members publish on purpose, without their threads
+    #[arg(long, value_parser = admin::parse_on_off)]
+    artifacts: Option<bool>,
 }
 
 impl SyncFlags {
@@ -943,11 +971,16 @@ impl SyncFlags {
             unclaimed: self.unclaimed.unwrap_or(sync.unclaimed),
             agent_status: self.agent_status.unwrap_or(sync.agent_status),
             last_seen: self.last_seen.unwrap_or(sync.last_seen),
+            artifacts: self.artifacts.unwrap_or(sync.artifacts),
         }
     }
 
     fn any(&self) -> bool {
-        self.threads.is_some() || self.unclaimed.is_some() || self.agent_status.is_some() || self.last_seen.is_some()
+        self.threads.is_some()
+            || self.unclaimed.is_some()
+            || self.agent_status.is_some()
+            || self.last_seen.is_some()
+            || self.artifacts.is_some()
     }
 }
 
@@ -1132,6 +1165,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 commands::thread_change(Request::ThreadShare { thread, user, remove })
             }
             ThreadCommand::Link { thread, days, frozen } => commands::thread_link(thread, days, frozen),
+            ThreadCommand::Publish { thread, artifact, version } => commands::publish_artifact(thread, artifact, version),
         },
         Command::Inbox { all, command } => match command {
             None => commands::inbox(all),
@@ -1149,6 +1183,9 @@ fn run() -> Result<(), Exn<CliError>> {
             OrgCommand::Claim { patterns } => admin::org_claims(patterns, true),
             OrgCommand::Unclaim { patterns } => admin::org_claims(patterns, false),
             OrgCommand::Members => admin::org_members(),
+            OrgCommand::Defaults { agent, preset, chats_preset, design_system } => {
+                admin::org_defaults(agent, preset, chats_preset, design_system)
+            }
             OrgCommand::Invite { days, admin } => admin::org_people(silt_proto::PeopleChange::Invite { days, admin }),
             OrgCommand::Remove { user } => admin::org_people(silt_proto::PeopleChange::Remove { user }),
             OrgCommand::Leave { server } => admin::org_leave(server),

@@ -112,7 +112,15 @@ pub fn server_init(options: InitOptions) -> Result<(), Exn<CliError>> {
             // (ADR 0172); replacing a config leaves what it takes alone.
             let all = options.take_threads;
             if fresh || all {
-                admin.set_sync(silt_proto::OrgSync { threads: all, unclaimed: all, agent_status: all, last_seen: false }).await?;
+                admin
+                    .set_sync(silt_proto::OrgSync {
+                        threads: all,
+                        unclaimed: all,
+                        agent_status: all,
+                        last_seen: false,
+                        artifacts: false,
+                    })
+                    .await?;
             }
             Ok::<(), silt_server::AccountError>(())
         })
@@ -396,6 +404,39 @@ pub fn org() -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
+/// Changes what the org preselects for new threads; `none` clears one.
+pub fn org_defaults(
+    agent: Option<String>,
+    preset: Option<String>,
+    chats_preset: Option<String>,
+    design_system: Option<String>,
+) -> Result<(), Exn<CliError>> {
+    fn text(value: Option<String>, kept: Option<String>) -> Option<String> {
+        match value.as_deref() {
+            Some("none" | "") => None,
+            Some(_) => value,
+            None => kept,
+        }
+    }
+    let parse = |value: Option<String>, kept: Option<silt_workspace::Preset>| match value.as_deref() {
+        Some("none" | "") => Ok(None),
+        Some(name) => silt_workspace::Preset::parse(name).map(Some).ok_or_else(|| fail(format!("no preset {name}"))),
+        None => Ok(kept),
+    };
+    let remote = remote_client()?;
+    let runtime = runtime()?;
+    let mut defaults = runtime.block_on(remote.org()).map_err(|error| fail(error.to_string()))?.defaults;
+    defaults.agent = text(agent, defaults.agent);
+    defaults.design_system = text(design_system, defaults.design_system);
+    defaults.preset = parse(preset, defaults.preset)?;
+    defaults.chats_preset = parse(chats_preset, defaults.chats_preset)?;
+    runtime
+        .block_on(remote.org_change(&OrgChange::Defaults { defaults: Box::new(defaults) }))
+        .map_err(|error| fail(error.to_string()))?;
+    println!("done");
+    Ok(())
+}
+
 /// The org's people, as its admins see them.
 pub fn org_members() -> Result<(), Exn<CliError>> {
     let remote = remote_client()?;
@@ -463,6 +504,9 @@ fn sync_text(sync: silt_proto::OrgSync) -> String {
     if sync.threads {
         parts.push(if sync.unclaimed { "whole threads".into() } else { "whole threads of the projects it claims".into() });
     }
+    if sync.artifacts && !sync.threads {
+        parts.push("published artifacts".into());
+    }
     if sync.agent_status {
         parts.push("agent status".into());
     }
@@ -494,11 +538,14 @@ pub fn org_sync(change: Option<impl FnOnce(silt_proto::OrgSync) -> silt_proto::O
     if let Some(change) = change {
         sync = change(sync);
         let going = runtime.block_on(remote.sync_lowering(sync)).map_err(|error| fail(error.to_string()))?;
-        if (going.threads > 0 || going.agent_status) && !yes {
+        if (going.threads > 0 || going.artifacts > 0 || going.agent_status) && !yes {
             let mut said = String::new();
             if going.threads > 0 {
                 let projects: Vec<String> = going.projects.iter().map(|(repo, count)| format!("{repo} ({count})")).collect();
                 said.push_str(&format!("{} threads go to the trash: {}. ", going.threads, projects.join(", ")));
+            }
+            if going.artifacts > 0 {
+                said.push_str(&format!("{} published artifacts are taken down. ", going.artifacts));
             }
             if going.agent_status {
                 said.push_str("Machines' agent reports stop. ");

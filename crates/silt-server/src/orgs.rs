@@ -56,13 +56,15 @@ pub(crate) struct Settings {
     pub sync: OrgSync,
     /// When the policy last changed.
     pub policy_ms: i64,
+    pub defaults: silt_workspace::Defaults,
 }
 
 pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sqlx::Error> {
     let row = sqlx::query!(
         r#"SELECT name, default_visibility, links AS "links: bool", links_off_ms, policy,
                   sync_threads AS "sync_threads: bool", sync_unclaimed AS "sync_unclaimed: bool",
-                  sync_agent_status AS "sync_agent_status: bool", show_last_seen AS "show_last_seen: bool", policy_ms
+                  sync_agent_status AS "sync_agent_status: bool", show_last_seen AS "show_last_seen: bool", policy_ms,
+                  sync_artifacts AS "sync_artifacts: bool", defaults
            FROM org WHERE id = 1"#
     )
     .fetch_optional(db)
@@ -79,8 +81,10 @@ pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sq
                 unclaimed: row.sync_unclaimed,
                 agent_status: row.sync_agent_status,
                 last_seen: row.show_last_seen,
+                artifacts: row.sync_artifacts,
             },
             policy_ms: row.policy_ms,
+            defaults: serde_json::from_str(&row.defaults).unwrap_or_default(),
         },
         None => Settings {
             name: String::new(),
@@ -88,8 +92,9 @@ pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sq
             links: true,
             links_off_ms: 0,
             policy: silt_workspace::Policy::default(),
-            sync: OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false },
+            sync: OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false, artifacts: false },
             policy_ms: 0,
+            defaults: silt_workspace::Defaults::default(),
         },
     })
 }
@@ -123,6 +128,7 @@ pub(crate) async fn info(server: &Server, caller: UserId) -> Result<OrgInfo, Api
     Ok(OrgInfo {
         claims,
         sync: settings.sync,
+        defaults: settings.defaults,
         name: shown_name(server, settings.name),
         role: if admin { OrgRole::Admin } else { OrgRole::Member },
         may_change: admin,
@@ -151,6 +157,16 @@ pub(crate) async fn require_thread(db: &SqlitePool, project: &str) -> Result<(),
         )));
     }
     Ok(())
+}
+
+/// Refuses blobs when the org takes neither threads nor published
+/// artifacts.
+pub(crate) async fn require_blobs(db: &SqlitePool) -> Result<(), ApiError> {
+    if settings(db).await?.sync.takes_artifacts() {
+        Ok(())
+    } else {
+        Err(forbidden("this server takes only its org's policy, not threads or artifacts; its admins can turn them on"))
+    }
 }
 
 /// Refuses deltas and blobs when the org takes no threads.
@@ -193,6 +209,14 @@ pub(crate) async fn lowering(server: &Server, sync: OrgSync) -> Result<SyncLower
         threads: u32::try_from(going.len()).unwrap_or(u32::MAX),
         projects,
         agent_status: settings(db).await?.sync.agent_status && !sync.agent_status,
+        artifacts: if sync.takes_artifacts() {
+            0
+        } else {
+            u32::try_from(
+                sqlx::query_scalar!("SELECT COUNT(*) FROM published_artifacts WHERE removed_ms IS NULL").fetch_one(db).await?,
+            )
+            .unwrap_or(u32::MAX)
+        },
         trash_days: server.config().trash_days,
     })
 }
@@ -217,16 +241,27 @@ pub async fn set_sync(db: &SqlitePool, sync: OrgSync, now: i64) -> Result<(), sq
             .execute(&mut *tx)
             .await?;
     }
+    if sync.takes_artifacts() {
+        sqlx::query!("UPDATE published_artifacts SET removed_ms = NULL, removed_by_sync = 0 WHERE removed_by_sync = 1")
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query!("UPDATE published_artifacts SET removed_ms = ?, removed_by_sync = 1 WHERE removed_ms IS NULL", now)
+            .execute(&mut *tx)
+            .await?;
+    }
     let trashed = sqlx::query!("SELECT id, repo FROM threads WHERE sync_trashed = 1").fetch_all(&mut *tx).await?;
     for row in trashed.iter().filter(|row| sync.takes_thread(&row.repo, &claims)) {
         sqlx::query!("UPDATE threads SET deleted_ms = NULL, sync_trashed = 0 WHERE id = ?", row.id).execute(&mut *tx).await?;
     }
     sqlx::query!(
-        "UPDATE org SET sync_threads = ?, sync_unclaimed = ?, sync_agent_status = ?, show_last_seen = ? WHERE id = 1",
+        "UPDATE org SET sync_threads = ?, sync_unclaimed = ?, sync_agent_status = ?, show_last_seen = ?, sync_artifacts = ?
+         WHERE id = 1",
         sync.threads,
         sync.unclaimed,
         sync.agent_status,
         sync.last_seen,
+        sync.artifacts,
     )
     .execute(&mut *tx)
     .await?;
@@ -294,6 +329,13 @@ pub(crate) async fn change(
                 sqlx::query!("INSERT INTO org_claims (pattern) VALUES (?)", claim).execute(&mut *tx).await?;
             }
             tx.commit().await?;
+        }
+        OrgChange::Defaults { defaults } => {
+            if let Some(mib) = defaults.record_limit_mib {
+                silt_workspace::check_record_limit(mib).map_err(|bad| bad_request(bad.to_string()))?;
+            }
+            let defaults = serde_json::to_string(&defaults).map_err(|error| bad_request(error.to_string()))?;
+            sqlx::query!("UPDATE org SET defaults = ? WHERE id = 1", defaults).execute(db).await?;
         }
         OrgChange::Sync { sync } => {
             set_sync(db, sync, now_ms()).await?;

@@ -185,7 +185,7 @@ Admins claim the org's projects by their remotes, with `silt org claim 'github.c
 
 Admins run the org from the web UI, where Settings has a group of its own named after it ([ADR 0172](adr/0172-a-server-is-one-org.md)):
 - **Members:** invite links, which make an account and sign it in whatever the sign-up policy, for a member or an admin; each person's role and machines, and whether each machine runs the current policy; making and unmaking admins, resetting a password, signing someone out everywhere, disabling an account, and removing a member, which signs out their devices and browsers and frees the org's workspace on their machines. The org always keeps an admin who can sign in.
-- **Policy**, **Claimed projects** and **Sync**: the org's name and defaults, its policy, its claims, and [what reaches the server](#what-reaches-the-server).
+- **Policy**, **Claimed projects** and **Sync**: the org's name and default visibility, what new threads in its workspace start with on members' machines (`silt org defaults --agent claude-acp --preset ask_before_commands`), its policy, its claims, and [what reaches the server](#what-reaches-the-server).
 
 `silt org members`, `silt org invite [--admin]` and `silt org remove <user>` do the same from a terminal. On the server's host, `silt server user` and `silt server invite` stay as a way back in.
 
@@ -203,7 +203,8 @@ silt org sync --agent-status on --last-seen off
 
 - `--threads`: members' whole threads, with their files, transcripts, artifacts, merge requests and comments. Handoff between machines, forks across people, merge requests and search need it.
 - `--unclaimed`: with threads, those of projects the org doesn't claim too. Chats come with threads.
-- `--agent-status`: machines' reports of their agents, which phones and remote control need. They carry the text of permission requests and agents' questions.
+- `--artifacts`: artifact versions members publish on purpose, without their threads (whole threads take them anyway). A member publishes one with **Publish to the server** in the artifact's menu, or `silt thread publish <thread> <artifact>`; its page, at `/p/<token>`, opens for anyone with the link while the org allows read-only links, sandboxed as a link's artifact is.
+- `--agent-status`: machines' reports of their agents, which phones and remote control need. They carry the text of permission requests and agents' questions. A thread the server doesn't hold is reported with its title and project, and only its person's own devices see its agent.
 - `--last-seen`: admins see when each member's machine last reached the server; off by default.
 
 The server refuses whatever is above its level, and members' machines don't send it. Lowering it lists what goes, and asks before going ahead (`--yes` to the CLI): the threads above it move to the trash, and are purged after the trash period. Turning it back on before then brings them back. On the server's host, `silt server sync` does the same without signing in, and shows the level with no flags.

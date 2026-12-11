@@ -16,8 +16,8 @@ use silt_crdt::{InodeKind, Parent};
 use silt_log::{Author, Content, Family, Op};
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, Listing, LoginReply, OrgChange, OrgInfo, OrgPeople,
-    OrgRole, OrgSync, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PeopleChange, PeopleReply, PushRequest, SyncLowering,
-    ThreadInfo, Visibility, VisibilityRequest,
+    OrgRole, OrgSync, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PeopleChange, PeopleReply, PublishRequest, Published,
+    PushRequest, SyncLowering, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_server::config::{Oidc, SignupPolicy};
 use silt_server::{Admin, Config, Server};
@@ -668,8 +668,15 @@ async fn the_server_s_one_org_decides_who_sees_a_project() {
     assert_eq!(change(&base, &root, claim(&[])).await, StatusCode::NO_CONTENT);
     assert!(org(&bob).await.claims.is_empty());
 
+    // What the org's admins preselect reaches its members with the policy.
+    let defaults = silt_workspace::Defaults { agent: Some("claude-acp".into()), ..silt_workspace::Defaults::default() };
+    let set_defaults = || OrgChange::Defaults { defaults: Box::new(defaults.clone()) };
+    assert_eq!(change(&base, &alice, set_defaults()).await, StatusCode::FORBIDDEN, "admins preselect");
+    assert_eq!(change(&base, &root, set_defaults()).await, StatusCode::NO_CONTENT);
+    assert_eq!(org(&bob).await.defaults, defaults);
+
     // Only the policy: the thread goes to the trash, and nothing more comes in (ADR 0172).
-    let everything = OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false };
+    let everything = OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false, artifacts: false };
     assert_eq!(org(&bob).await.sync, everything, "a server made before org sync keeps taking what it took");
     let policy_only = OrgSync::default();
     let preview = |token: &str, sync: OrgSync| {
@@ -702,7 +709,7 @@ async fn the_server_s_one_org_decides_who_sees_a_project() {
     assert_eq!(restored.expect("sends").status(), StatusCode::FORBIDDEN, "nor restored from the trash by its owner");
 
     // Raised again, the trash gives it back; outside the claims, a project's threads wait for the admin's say.
-    let claimed_only = OrgSync { threads: true, unclaimed: false, agent_status: false, last_seen: true };
+    let claimed_only = OrgSync { threads: true, unclaimed: false, agent_status: false, last_seen: true, artifacts: false };
     assert_eq!(change(&base, &root, claim(&["github.com/acme/*"])).await, StatusCode::NO_CONTENT);
     assert_eq!(change(&base, &root, OrgChange::Sync { sync: claimed_only }).await, StatusCode::NO_CONTENT);
     assert_eq!(listing(&base, &alice).await.threads.len(), 1, "back from the trash");
@@ -826,4 +833,123 @@ async fn admins_run_the_orgs_people_from_the_web_ui() {
 /// [`change`], where a test's own `change` closure hides it.
 async fn org_change(base: &str, token: &str, org_change: OrgChange) -> StatusCode {
     change(base, token, org_change).await
+}
+
+#[tokio::test]
+async fn without_threads_a_server_takes_published_artifacts_and_agent_status_if_its_org_does() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let admin = Admin::open(data.path()).await.expect("opens");
+    for (name, is_admin) in [("root", true), ("alice", false), ("bob", false)] {
+        admin.add_user(name, Some("correct horse battery"), is_admin).await.expect("adds");
+    }
+    let base = start(data.path(), |_| Config::default()).await;
+    let [root, alice, bob] = [
+        token(&base, "root", "correct horse battery").await,
+        token(&base, "alice", "correct horse battery").await,
+        token(&base, "bob", "correct horse battery").await,
+    ];
+    let http = browser();
+    let sync = |artifacts: bool| OrgSync { threads: false, unclaimed: false, agent_status: true, last_seen: false, artifacts };
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(false) }).await, StatusCode::NO_CONTENT);
+
+    // A page, published from a thread the server doesn't hold.
+    let html = b"<!doctype html><title>Plan</title><p>The plan</p>".to_vec();
+    let hash = silt_store::BlobStore::hash(&html);
+    let put =
+        || api(&http, reqwest::Method::PUT, format!("{base}/v1/blobs/{hash}")).bearer_auth(&alice).body(html.clone()).send();
+    assert_eq!(put().await.expect("sends").status(), StatusCode::FORBIDDEN, "policy only takes no blobs");
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(true) }).await, StatusCode::NO_CONTENT);
+    assert_eq!(put().await.expect("sends").status(), StatusCode::NO_CONTENT);
+    let request = PublishRequest {
+        thread: ThreadId(501),
+        artifact: "plan".into(),
+        version: 3,
+        title: "The plan".into(),
+        kind: "html".into(),
+        media_type: "text/html".into(),
+        blob: hash.to_string(),
+        style: None,
+    };
+    let published: Published = api(&http, reqwest::Method::POST, format!("{base}/v1/published"))
+        .bearer_auth(&alice)
+        .json(&request)
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("published");
+    let url = published.url.clone().expect("its page");
+    let page = http.get(&url).send().await.expect("sends");
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.text().await.expect("text").contains("published by alice"));
+    let content = http.get(format!("{url}/content")).send().await.expect("sends");
+    assert!(
+        content.headers()[reqwest::header::CONTENT_SECURITY_POLICY].to_str().expect("text").starts_with("sandbox allow-scripts")
+    );
+    assert!(content.text().await.expect("text").contains("The plan"));
+    let listed: Vec<Published> = api(&http, reqwest::Method::GET, format!("{base}/v1/published"))
+        .bearer_auth(&alice)
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("listed");
+    assert_eq!(listed.iter().map(|one| (one.title.as_str(), one.version)).collect::<Vec<_>>(), [("The plan", 3)]);
+
+    // Lowering takes it down, after saying so; raising brings it back.
+    let going: SyncLowering = api(&http, reqwest::Method::POST, format!("{base}/v1/org/sync/preview"))
+        .bearer_auth(&root)
+        .json(&sync(false))
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("the lowering");
+    assert_eq!(going.artifacts, 1);
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(false) }).await, StatusCode::NO_CONTENT);
+    assert_eq!(http.get(&url).send().await.expect("sends").status(), StatusCode::NOT_FOUND);
+    assert_eq!(org_change(&base, &root, OrgChange::Sync { sync: sync(true) }).await, StatusCode::NO_CONTENT);
+    assert_eq!(http.get(&url).send().await.expect("sends").status(), StatusCode::OK);
+    let unpublish = |token: &str| {
+        api(&http, reqwest::Method::POST, format!("{base}/v1/published/{}/unpublish", published.id))
+            .bearer_auth(token.to_owned())
+            .send()
+    };
+    assert_eq!(unpublish(&bob).await.expect("sends").status(), StatusCode::NOT_FOUND, "only its publisher takes it down");
+    assert_eq!(unpublish(&alice).await.expect("sends").status(), StatusCode::NO_CONTENT);
+    assert_eq!(http.get(&url).send().await.expect("sends").status(), StatusCode::NOT_FOUND);
+
+    // An agent in a thread the server doesn't hold: its person's other devices see it, with its title.
+    let report = silt_proto::AgentsReport {
+        agents: vec![silt_proto::AgentReport {
+            title: Some("Fix the login".into()),
+            project: Some("github.com/acme/app".into()),
+            thread: ThreadId(502),
+            agent: "Claude Code".into(),
+            agent_id: "claude-acp".into(),
+            state: silt_proto::AgentState::Working,
+            permissions: Vec::new(),
+            questions: Vec::new(),
+            queued: 0,
+            preset: String::new(),
+            sign_in: None,
+            background: 0,
+            terminal: false,
+        }],
+        startable: Vec::new(),
+    };
+    let reported =
+        api(&http, reqwest::Method::PUT, format!("{base}/v1/control/agents")).bearer_auth(&alice).json(&report).send().await;
+    assert_eq!(reported.expect("sends").status(), StatusCode::NO_CONTENT);
+    let phone = token(&base, "alice", "correct horse battery").await;
+    let running = listing(&base, &phone).await.running;
+    assert_eq!(
+        running.iter().map(|elsewhere| elsewhere.agent.title.as_deref()).collect::<Vec<_>>(),
+        [Some("Fix the login")],
+        "her phone sees the agent, named"
+    );
+    assert!(listing(&base, &bob).await.running.is_empty(), "nobody else does");
 }
