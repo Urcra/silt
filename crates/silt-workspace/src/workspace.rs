@@ -261,6 +261,34 @@ pub struct LeftOrg {
 pub struct OrgPart {
     #[serde(default)]
     pub claims: Vec<String>,
+    /// What the org's admins preselect for new threads, as last fetched: a
+    /// default the member hasn't changed follows it (ADR 0172).
+    #[serde(default, skip_serializing_if = "Defaults::is_unset")]
+    pub defaults: Defaults,
+}
+
+impl Defaults {
+    /// Whether it sets nothing.
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Takes `now` for each default still as `was` had it, keeping those
+    /// the person changed since.
+    pub fn follow(&mut self, was: &Self, now: &Self) {
+        fn one<T: Clone + PartialEq>(mine: &mut T, was: &T, now: &T) {
+            if mine == was {
+                mine.clone_from(now);
+            }
+        }
+        one(&mut self.agent, &was.agent, &now.agent);
+        one(&mut self.preset, &was.preset, &now.preset);
+        one(&mut self.chats_preset, &was.chats_preset, &now.chats_preset);
+        one(&mut self.agents, &was.agents, &now.agents);
+        one(&mut self.design_system, &was.design_system, &now.design_system);
+        one(&mut self.auto_judge, &was.auto_judge, &now.auto_judge);
+        one(&mut self.record_limit_mib, &was.record_limit_mib, &now.record_limit_mib);
+    }
 }
 
 impl Workspace {
@@ -552,11 +580,14 @@ impl Workspaces {
 
     /// Makes or updates `server`'s org workspace, as its server says it is;
     /// whether anything changed. A new one goes last, so overlapping claims
-    /// stay with the server signed in to first.
-    pub fn keep_org(&mut self, server: &str, name: &str, claims: Vec<String>) -> bool {
-        let part = OrgPart { claims };
+    /// stay with the server signed in to first. The org's defaults replace
+    /// those the member hasn't changed.
+    pub fn keep_org(&mut self, server: &str, name: &str, claims: Vec<String>, defaults: Defaults) -> bool {
+        let part = OrgPart { claims, defaults };
         if let Some(workspace) = self.workspaces.iter_mut().find(|workspace| workspace.org_server() == Some(server)) {
             let changed = workspace.name != name || workspace.org.as_ref() != Some(&part);
+            let was = workspace.org.as_ref().map(|org| org.defaults.clone()).unwrap_or_default();
+            workspace.defaults.follow(&was, &part.defaults);
             workspace.name = name.to_owned();
             workspace.org = Some(part);
             return changed;
@@ -571,6 +602,7 @@ impl Workspaces {
                 .expect("a free id");
         let mut workspace = Workspace::new(id, name);
         workspace.server = Some(ServerBinding { url: server.to_owned() });
+        workspace.defaults = part.defaults.clone();
         workspace.org = Some(part);
         self.workspaces.push(workspace);
         true
@@ -833,11 +865,12 @@ mod tests {
 
     fn with_orgs() -> Workspaces {
         let mut all = sample();
-        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()]));
+        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()], Defaults::default()));
         assert!(all.keep_org(
             "https://silt.partner.dev",
             "Partner",
-            vec!["github.com/acme/web".into(), "github.com/partner/*".into()]
+            vec!["github.com/acme/web".into(), "github.com/partner/*".into()],
+            Defaults::default()
         ));
         all
     }
@@ -862,8 +895,11 @@ mod tests {
     #[test]
     fn a_servers_part_of_its_workspace_is_its_own() {
         let mut all = with_orgs();
-        assert!(!all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()]), "nothing changed");
-        assert!(all.keep_org("https://silt.acme.dev", "Acme Corp", vec!["github.com/acme/**".into()]));
+        assert!(
+            !all.keep_org("https://silt.acme.dev", "Acme", vec!["github.com/acme/*".into()], Defaults::default()),
+            "nothing changed"
+        );
+        assert!(all.keep_org("https://silt.acme.dev", "Acme Corp", vec!["github.com/acme/**".into()], Defaults::default()));
         let acme = all.org_workspace("https://silt.acme.dev").unwrap();
         assert_eq!((acme.id.as_str(), acme.name.as_str()), ("acme", "Acme Corp"));
         let before = all.clone();
@@ -879,7 +915,10 @@ mod tests {
         assert_eq!(stale.keeping_org_parts(&before), Ok(before.clone()), "the server's parts are its own");
         for change in [
             (|all: &mut Workspaces| all.workspaces.retain(|workspace| workspace.id != id("acme"))) as fn(&mut Workspaces),
-            |all| all.get_mut(&id("work")).unwrap().org = Some(OrgPart { claims: vec!["github.com/x/*".into()] }),
+            |all| {
+                all.get_mut(&id("work")).unwrap().org =
+                    Some(OrgPart { claims: vec!["github.com/x/*".into()], defaults: Defaults::default() })
+            },
         ] {
             let mut changed = all.clone();
             change(&mut changed);
@@ -911,5 +950,22 @@ mod tests {
         let mut removable = all.clone();
         removable.workspaces.retain(|workspace| workspace.id != id("acme"));
         assert_eq!(removable.keeping_org_parts(&all).map(|_| ()), Ok(()), "and it can be removed");
+    }
+
+    #[test]
+    fn the_orgs_defaults_preselect_and_the_member_may_change_them() {
+        let mut all = sample();
+        let claude =
+            Defaults { agent: Some("claude-acp".into()), preset: Some(Preset::AskBeforeCommands), ..Defaults::default() };
+        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec![], claude.clone()));
+        assert_eq!(all.get(&id("acme")).unwrap().defaults, claude, "a new org workspace starts with them");
+        all.get_mut(&id("acme")).unwrap().defaults.preset = Some(Preset::Plan);
+        let codex = Defaults { agent: Some("codex-acp".into()), preset: Some(Preset::Auto), ..Defaults::default() };
+        assert!(all.keep_org("https://silt.acme.dev", "Acme", vec![], codex));
+        let defaults = &all.get(&id("acme")).unwrap().defaults;
+        assert_eq!(defaults.agent.as_deref(), Some("codex-acp"), "one the member left follows the org");
+        assert_eq!(defaults.preset, Some(Preset::Plan), "one they changed stays theirs");
+        let json = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Workspaces>(&json).unwrap(), all);
     }
 }

@@ -9,9 +9,11 @@ import {
   type PeopleChange,
   type Person,
   type Policy,
+  type Preset,
   type SyncLowering,
 } from '../api'
 import { rulesLine } from '../rules'
+import { PRESETS } from '../agentState'
 import { keys, message } from '../query'
 import { Button, Dialog, Icon, Input, Menu, Select, Skeleton, Tag, toast } from '../ui'
 import { Link } from '@tanstack/react-router'
@@ -533,6 +535,75 @@ export function Orgs() {
   return <OrgPage title="Org">{(org) => <Org org={org} />}</OrgPage>
 }
 
+/** What new threads in the org's workspace start with on members' machines, until a member changes it (ADR 0172). */
+function OrgDefaultsForm({ org }: { org: OrgInfo }) {
+  const change = useOrgChange()
+  const agents = useQuery({ queryKey: keys.agents, queryFn: api.agents })
+  const defaults = org.defaults
+  const set = (next: Partial<typeof defaults>) =>
+    void change({ change: 'defaults', defaults: { ...defaults, ...next } }, 'Defaults saved')
+  const presets = (label: string, value: Preset | null | undefined, onChange: (preset: Preset | null) => void) => (
+    <Select
+      aria-label={label}
+      disabled={!org.may_change}
+      value={value ?? ''}
+      onChange={(event) => onChange((event.target.value || null) as Preset | null)}
+      className="text-xs"
+    >
+      <option value="">No default</option>
+      {PRESETS.map((preset) => (
+        <option key={preset.id} value={preset.id}>
+          {preset.label}
+        </option>
+      ))}
+    </Select>
+  )
+  return (
+    <section aria-label={`${org.name}'s defaults`} className="space-y-2 rounded-md border border-line p-3">
+      <h4 className="font-mono text-label tracking-wider text-fg-3 uppercase">New threads start with</h4>
+      <p className="text-xs text-fg-2">
+        Preselected in {org.name}'s workspace on members' machines. A member can change each there, within the policy.
+      </p>
+      <div className="grid grid-cols-1 items-center gap-2 text-xs md:grid-cols-[180px_minmax(0,1fr)]">
+        <span>Agent</span>
+        <Select
+          aria-label={`${org.name}'s default agent`}
+          disabled={!org.may_change}
+          value={defaults.agent ?? ''}
+          onChange={(event) => set({ agent: event.target.value || null })}
+          className="text-xs"
+        >
+          <option value="">The project's, else the first installed</option>
+          {(agents.data?.agents ?? []).map((agent) => (
+            <option key={agent.id} value={agent.id}>
+              {agent.name}
+            </option>
+          ))}
+          {defaults.agent && !(agents.data?.agents ?? []).some((agent) => agent.id === defaults.agent) && (
+            <option value={defaults.agent}>{defaults.agent}</option>
+          )}
+        </Select>
+        <span>Permissions</span>
+        {presets(`${org.name}'s default permissions`, defaults.preset, (preset) => set({ preset }))}
+        <span>Chats' permissions</span>
+        {presets(`${org.name}'s default permissions for chats`, defaults.chats_preset, (chats_preset) => set({ chats_preset }))}
+        <span>Design system</span>
+        <Input
+          aria-label={`${org.name}'s default design system`}
+          disabled={!org.may_change}
+          defaultValue={defaults.design_system ?? ''}
+          placeholder="The project's, else none"
+          onBlur={(event) => {
+            const named = event.target.value.trim() || null
+            if (named !== (defaults.design_system ?? null)) set({ design_system: named })
+          }}
+          className="text-xs"
+        />
+      </div>
+    </section>
+  )
+}
+
 /** Settings › the org › Policy, for its admins. */
 export function OrgPolicyPage() {
   return (
@@ -540,6 +611,7 @@ export function OrgPolicyPage() {
       {(org) => (
         <section aria-label={org.name} className="space-y-3 rounded-md border border-line bg-elevated p-4 text-sm">
           <OrgHeader org={org} />
+          <OrgDefaultsForm org={org} />
           <OrgPolicyForm org={org} />
         </section>
       )}

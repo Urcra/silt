@@ -106,6 +106,13 @@ export function WorkspacesSettings() {
   const claims = workspace.org?.claims ?? []
   const setBy = `Set by ${workspace.name}`
   const effective = shown?.effective ?? workspace.policy
+  // Whose a default is, in an org's workspace: its admins' until the member changes it (ADR 0172).
+  const orgSays = <T,>(mine: T | null | undefined, theirs: T | null | undefined, name: (value: T) => string) =>
+    held && theirs != null ? (
+      <span className={cx(SUB, mine !== theirs && 'text-accent-fg')}>
+        {mine === theirs ? `${workspace.name}'s default` : `Changed from ${name(theirs)}`}
+      </span>
+    ) : null
   return (
     <section aria-label="Workspaces" className="flex flex-col gap-5">
       <div className="flex flex-col gap-1">
@@ -340,7 +347,14 @@ export function WorkspacesSettings() {
 
       <Section title="New threads start with">
         <div className={ROW}>
-          <span>Agent</span>
+          <span className="flex flex-col gap-0.5">
+            <span>Agent</span>
+            {orgSays(
+              workspace.defaults.agent,
+              workspace.org?.defaults?.agent,
+              (id) => (agents.data?.agents ?? []).find((agent) => agent.id === id)?.name ?? id,
+            )}
+          </span>
           <Select
             aria-label="default agent"
             value={workspace.defaults.agent ?? ''}
@@ -355,7 +369,10 @@ export function WorkspacesSettings() {
           </Select>
         </div>
         <div className={ROW}>
-          <span>Permissions</span>
+          <span className="flex flex-col gap-0.5">
+            <span>Permissions</span>
+            {orgSays(workspace.defaults.preset, workspace.org?.defaults?.preset, (preset) => PRESET_LABELS[preset])}
+          </span>
           <PresetSelect
             label="default permissions"
             value={workspace.defaults.preset ?? null}

@@ -668,6 +668,13 @@ async fn the_server_s_one_org_decides_who_sees_a_project() {
     assert_eq!(change(&base, &root, claim(&[])).await, StatusCode::NO_CONTENT);
     assert!(org(&bob).await.claims.is_empty());
 
+    // What the org's admins preselect reaches its members with the policy.
+    let defaults = silt_workspace::Defaults { agent: Some("claude-acp".into()), ..silt_workspace::Defaults::default() };
+    let set_defaults = || OrgChange::Defaults { defaults: Box::new(defaults.clone()) };
+    assert_eq!(change(&base, &alice, set_defaults()).await, StatusCode::FORBIDDEN, "admins preselect");
+    assert_eq!(change(&base, &root, set_defaults()).await, StatusCode::NO_CONTENT);
+    assert_eq!(org(&bob).await.defaults, defaults);
+
     // Only the policy: the thread goes to the trash, and nothing more comes in (ADR 0172).
     let everything = OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false, artifacts: false };
     assert_eq!(org(&bob).await.sync, everything, "a server made before org sync keeps taking what it took");

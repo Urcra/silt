@@ -394,8 +394,8 @@ pub(crate) async fn turn(
                 tracing::warn!(%error, "could not free the workspace of an org this person is no longer in");
             }
         }
-        Event::OrgPolicy { server, org, policy, claims, sync } => {
-            core.org_policy_fetched(&server, org, *policy, claims.clone()).await;
+        Event::OrgPolicy { server, org, policy, claims, sync, defaults } => {
+            core.org_policy_fetched(&server, org, *policy, claims.clone(), *defaults).await;
             core.org_sync_fetched(&server, sync, claims).await;
         }
         Event::Personal(synced) => core.personal_synced(*synced).await,

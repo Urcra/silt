@@ -713,6 +713,22 @@ enum OrgCommand {
         #[arg(required = true)]
         patterns: Vec<String>,
     },
+    /// Set what new threads in the org's workspace start with on members'
+    /// machines, until a member changes it there (admins); `none` clears one
+    Defaults {
+        /// The agent, by its id, such as claude-acp
+        #[arg(long)]
+        agent: Option<String>,
+        /// The preset: ask_for_everything, plan, ask_before_commands, auto or full_access
+        #[arg(long)]
+        preset: Option<String>,
+        /// The preset chats start with
+        #[arg(long)]
+        chats_preset: Option<String>,
+        /// The design system artifacts are styled with
+        #[arg(long)]
+        design_system: Option<String>,
+    },
     /// List the org's members, their machines and the policy each runs,
     /// its invites and former members (admins)
     Members,
@@ -1167,6 +1183,9 @@ fn run() -> Result<(), Exn<CliError>> {
             OrgCommand::Claim { patterns } => admin::org_claims(patterns, true),
             OrgCommand::Unclaim { patterns } => admin::org_claims(patterns, false),
             OrgCommand::Members => admin::org_members(),
+            OrgCommand::Defaults { agent, preset, chats_preset, design_system } => {
+                admin::org_defaults(agent, preset, chats_preset, design_system)
+            }
             OrgCommand::Invite { days, admin } => admin::org_people(silt_proto::PeopleChange::Invite { days, admin }),
             OrgCommand::Remove { user } => admin::org_people(silt_proto::PeopleChange::Remove { user }),
             OrgCommand::Leave { server } => admin::org_leave(server),
