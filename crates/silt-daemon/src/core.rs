@@ -1362,6 +1362,7 @@ impl Core {
         let response = match request {
             Request::OnServer { .. } => Response::error("a request names one server at a time"),
             Request::Escalate { .. } => Response::error("an escalation is answered above"),
+            Request::Events { .. } => Response::error("only the daemon's socket streams events"),
             Request::EscalationAnswer { thread, id, allow, words } => match self.find_thread(&thread) {
                 Ok(thread) => to_response(self.escalation_answer(thread, id, allow, words.as_deref()).await),
                 Err(error) => Response::error(error),

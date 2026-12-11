@@ -1,0 +1,1 @@
+- `silt tui` opens a thread: its turns with their steps folded, the agent's words as it streams them, and a prompt box. `i` writes a prompt and `⏎` sends it, starting the thread's agent when none runs; `alt+⏎` starts a new line, `ctrl+g` writes the prompt in `$EDITOR`, and `ctrl+c` stops the agent's turn. `}` and `{` move between turns, and `za` folds a turn's steps.

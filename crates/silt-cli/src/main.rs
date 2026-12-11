@@ -319,6 +319,8 @@ enum Command {
         #[arg(long)]
         no_browser: bool,
     },
+    /// Threads and chat in the terminal: follow and answer agents without a browser
+    Tui,
     /// A thread's full history as numbered entries, across compactions and forks
     History {
         thread: String,
@@ -1308,6 +1310,7 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Blame { file, notes } => commands::blame(&file, notes),
         Command::History { thread, offset, limit } => commands::history(&thread, offset, limit),
         Command::Open { no_browser } => commands::open(no_browser),
+        Command::Tui => commands::tui(),
         Command::Comment { thread, file, lines, entry, base: _, hide_git: _, hide_others: _, reply: Some(comment), text }
             if file.is_none() && lines.is_none() && entry.is_none() =>
         {

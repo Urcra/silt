@@ -1599,6 +1599,12 @@ pub fn blame(file: &str, notes_only: bool) -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
+/// `silt tui`: the terminal UI, on this machine's daemon (ADR 0171).
+pub fn tui() -> Result<(), Exn<CliError>> {
+    ensure_daemon()?;
+    silt_tui::run(&paths::socket_path(), &paths::data_dir()).or_raise(|| CliError("the terminal UI failed".into()))
+}
+
 pub fn open(no_browser: bool) -> Result<(), Exn<CliError>> {
     let cwd = env::current_dir().ok();
     // `--no-browser` is how the app itself asks, so it never opens the app.

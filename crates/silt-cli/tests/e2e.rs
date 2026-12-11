@@ -1626,6 +1626,38 @@ fn browsers_hear_of_new_threads_and_of_changes_to_the_ones_they_watch() {
 }
 
 #[test]
+fn the_daemons_socket_streams_the_events_a_browser_hears() {
+    use silt_daemon::protocol::{BusEvent, BusSubscription};
+    let env = Env::new();
+    let api = Api::open(&env);
+    let socket = silt_daemon::paths::socket_path_in(&env.silt_home);
+    let (mut events, mut topics) = silt_daemon::client::events(&socket, vec!["threads".into()]).expect("listens");
+    let (heard, hearing) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(Some(event)) = events.recv() {
+            if heard.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let next_where = |wanted: &dyn Fn(&BusEvent) -> bool| loop {
+        let event = hearing.recv_timeout(Duration::from_secs(30)).expect("the event came");
+        if wanted(&event) {
+            return event;
+        }
+    };
+    env.silt(&["claude"]);
+    next_where(&|event| matches!(event, BusEvent::Threads));
+
+    let thread = api.ok("GET", "/api/threads", None)[0]["id"].as_str().expect("a thread").to_owned();
+    topics.change(&BusSubscription { subscribe: vec![format!("thread:{thread}")], unsubscribe: vec![] }).expect("subscribes");
+    let comment = serde_json::json!({ "on": { "on": "entry", "index": 0 }, "text": "nice" });
+    api.ok("POST", &format!("/api/threads/{thread}/comments"), Some(comment));
+    let changed = next_where(&|event| matches!(event, BusEvent::Thread { .. }));
+    assert!(matches!(changed, BusEvent::Thread { thread: changed, deltas } if changed == thread && deltas > 0));
+}
+
+#[test]
 fn a_quiet_events_socket_still_beats() {
     let env = Env::new();
     let api = Api::open(&env);

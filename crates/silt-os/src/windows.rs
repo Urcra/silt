@@ -432,11 +432,11 @@ pub mod pipe {
     use std::ffi::OsStr;
     use std::fs;
     use std::io;
-    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::io::{AsRawHandle as _, RawHandle};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
@@ -477,19 +477,36 @@ pub mod pipe {
     /// Opens the pipe, waiting while every instance is busy, and refuses one
     /// whose server runs as someone else.
     pub fn connect(name: &Path) -> io::Result<fs::File> {
+        let file = open_retry(|| fs::OpenOptions::new().read(true).write(true).open(name))?;
+        verify_server(file.as_raw_handle(), name)?;
+        Ok(file)
+    }
+
+    /// Opens the pipe for overlapped I/O so one connection can read and write
+    /// at the same time (ADR 0171). Must run inside a Tokio runtime.
+    pub fn connect_async(name: &Path) -> io::Result<NamedPipeClient> {
+        let client = open_retry(|| ClientOptions::new().open(name))?;
+        verify_server(client.as_raw_handle(), name)?;
+        Ok(client)
+    }
+
+    fn open_retry<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         let deadline = Instant::now() + BUSY_WAIT;
-        let file = loop {
-            match fs::OpenOptions::new().read(true).write(true).open(name) {
-                Ok(file) => break file,
+        loop {
+            match open() {
+                Ok(pipe) => return Ok(pipe),
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(error) => return Err(error),
             }
-        };
+        }
+    }
+
+    fn verify_server(handle: RawHandle, name: &Path) -> io::Result<()> {
         let mut pid = 0;
-        // SAFETY: the handle is the open pipe's; `pid` is written on success.
-        if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+        // SAFETY: `handle` is the open pipe's; `pid` is written on success.
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let impostor = || io::Error::new(io::ErrorKind::PermissionDenied, format!("{} belongs to another user", name.display()));
@@ -502,7 +519,7 @@ pub mod pipe {
         if token_user(process.0).ok() != Some(current_user()?) {
             return Err(impostor());
         }
-        Ok(file)
+        Ok(())
     }
 }
 
