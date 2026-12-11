@@ -120,6 +120,11 @@ unclaimed: boolean,
  */
 agent_status: boolean, 
 /**
+ * Artifact versions members publish on purpose, without the threads
+ * they came from; whole threads take them anyway.
+ */
+artifacts: boolean, 
+/**
  * Admins see when each member's machine last reached the server.
  */
 last_seen: boolean, };
@@ -129,6 +134,10 @@ export type SyncLowering = {
  * Each project's threads that would go, by project, then how many.
  */
 projects: Array<[string, number]>, threads: number, 
+/**
+ * Published artifacts that would go.
+ */
+artifacts: number, 
 /**
  * Machines' agent reports would no longer be taken.
  */
@@ -181,6 +190,12 @@ removed_by: string | null, at_ms: number, };
 export type PeopleChange = { "change": "invite", days: number, admin: boolean, } | { "change": "revoke_invite", id: string, } | { "change": "role", user: string, admin: boolean, } | { "change": "reset_password", user: string, } | { "change": "sign_out", user: string, } | { "change": "disable", user: string, disabled: boolean, } | { "change": "remove", user: string, };
 
 export type PeopleReply = { link: string | null, password: string | null, };
+
+export type Published = { id: number, artifact: string, version: number, title: string, created_ms: number, 
+/**
+ * Its page, given once, when it's published.
+ */
+url: string | null, };
 
 export type OrgInfo = { 
 /**

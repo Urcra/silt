@@ -265,6 +265,13 @@ Let someone edit a thread of yours with you, or stop it with --remove
 - `<USER>`
 - `--remove`
 
+### `silt thread publish`
+
+Publish one version of a thread's artifact to its server, without the thread, and print its page's link (ADR 0172)
+
+- `<THREAD>`
+- `<ARTIFACT>`
+
 ### `silt thread link`
 
 Make a read-only link to a thread of yours, for anyone holding it
@@ -377,6 +384,7 @@ Show or set what reaches the server beyond the org's policy (admins); lowering i
 - `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
 - `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
 - `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
+- `--artifacts <ARTIFACTS>`: Artifact versions members publish on purpose, without their threads
 - `--yes`: Lower it without asking, whatever goes to the trash
 
 ### `silt org policy`
@@ -1000,6 +1008,7 @@ Show or set what reaches the server beyond its org's policy, on its host; loweri
 - `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
 - `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
 - `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
+- `--artifacts <ARTIFACTS>`: Artifact versions members publish on purpose, without their threads
 
 ## `silt sync`
 

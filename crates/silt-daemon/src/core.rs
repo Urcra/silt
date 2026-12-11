@@ -1994,6 +1994,9 @@ impl Core {
             Request::OrgChange { change } => return answer_later(reply, self.org_change(change)),
             Request::SyncLowering { sync } => return answer_later(reply, self.sync_lowering(sync)),
             Request::People => return answer_later(reply, self.people()),
+            Request::PublishToServer { thread, artifact, version } => {
+                return answer_later(reply, self.publish_to_server(&thread, &artifact, version));
+            }
             Request::LeaveOrg { server } => to_response(self.leave_org(server).await),
             Request::PeopleChange { change } => return answer_later(reply, self.people_change(change)),
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),

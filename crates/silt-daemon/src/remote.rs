@@ -503,6 +503,11 @@ impl Remote {
         Ok(checked(self.request(reqwest::Method::GET, "/v1/org").send().await?).await?.json().await?)
     }
 
+    /// Publishes one artifact version, its blobs uploaded (ADR 0172).
+    pub async fn publish(&self, request: &silt_proto::PublishRequest) -> Result<silt_proto::Published, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::POST, "/v1/published").json(request).send().await?).await?.json().await?)
+    }
+
     /// Tells the server its person left its org at `left_ms` (ADR 0172).
     pub async fn leave(&self, left_ms: i64) -> Result<(), RemoteError> {
         checked(self.request(reqwest::Method::POST, "/v1/org/leave").json(&silt_proto::LeaveRequest { left_ms }).send().await?)
