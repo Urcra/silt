@@ -3,7 +3,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { checkedBySilt, nextPermission, ownModes, presetForOwnMode, startSettings, startingValue } from '../agentState'
 import { type AgentSetting, api, type Preset, type SandboxChoice } from '../api'
-import { agentRefused, modeRefused, presetRefused, within } from '../rules'
+import { agentRefused, capOf, modeRefused, presetRefused, within } from '../rules'
 import { useWorkspace } from '../workspace'
 import { ATTACH, useAttachments } from '../attachments'
 import { NEW_CHAT_DRAFT, useDraft } from '../drafts'
@@ -63,14 +63,16 @@ export function NewChat() {
   const seen = agents.find((candidate) => candidate.id === agent)
   const agentName = seen?.name ?? ''
   const wanted: Preset = chosenPreset ?? workspace?.workspace.defaults.chats_preset ?? chatSettings.data?.preset ?? 'full_access'
-  const capped: Preset = within(wanted, workspace?.effective.max_preset) ? wanted : workspace!.effective.max_preset!
+  const sandboxed = sandbox ? sandbox.on : undefined
+  const cap = workspace && capOf(workspace.effective, sandboxed)
+  const capped: Preset = within(wanted, cap) ? wanted : cap!
   const modes = seen?.modes?.available
   // The preset is the one control for every agent; the agent starts in the mode that does what it says (ADR 0114).
-  const refusedPreset = (id: Preset) => presetRefused(workspace, id)
+  const refusedPreset = (id: Preset) => presetRefused(workspace, id, sandboxed)
   const preset: Preset = refusedPreset(capped) && capped === 'auto' ? 'ask_before_commands' : capped
   const own = ownModes(seen?.modes)
   const inOwn = own.find((mode) => mode.id === chosenMode)?.id
-  const refusedOwn = (mode: string) => modeRefused(workspace, agent, mode)
+  const refusedOwn = (mode: string) => modeRefused(workspace, agent, mode, sandboxed)
   const settings = startSettings(seen?.settings ?? [], modes)
   const settingValue = (setting: AgentSetting) =>
     startingValue(setting, chosenSettings[setting.id], workspace?.workspace.defaults.agents?.[agent]?.settings?.[setting.id])

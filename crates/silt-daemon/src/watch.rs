@@ -243,6 +243,14 @@ impl Watchers {
         Watched { watchers: Arc::clone(self), id, root: root.to_owned(), next_rescan: None }
     }
 
+    /// How many roots are watched as the OS tells of changes, polled, or
+    /// rescanned whole for want of either, for the log's health lines.
+    pub(crate) fn modes(&self) -> (u64, u64, u64) {
+        let shared = lock(&self.shared);
+        let count = |mode: WatchMode| shared.roots.values().filter(|root| root.mode == mode).count() as u64;
+        (count(WatchMode::Native), count(WatchMode::Polled), count(WatchMode::Rescan))
+    }
+
     /// Waits for the watches asked for so far to be registered.
     #[cfg(test)]
     fn settled(&self) {

@@ -57,7 +57,8 @@ impl Remembered {
             return;
         };
         if let Err(error) = file.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(file, text)) {
-            eprintln!("silt-desktop: could not remember {}'s UI: {error}", target.backend.label());
+            let (kind, name) = (target.backend.kind(), target.backend.name());
+            tracing::warn!(kind, name, %error, "could not remember a backend's UI");
         }
     }
 }

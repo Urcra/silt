@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT removed_ms FROM users WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "removed_ms",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "removed_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "420689913bed9aa731a2ffaf83206433a7402c64d7a1b3c0ea36f537642b7d3b"
+}

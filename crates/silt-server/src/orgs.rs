@@ -1,68 +1,15 @@
-//! Orgs, their members and teams, and which org each project belongs to
-//! (ADR 0013).
+//! The server's org: a server is one org (ADR 0172). Every account is a
+//! member, and the users' `admin` flag is the admin role.
 
 use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
-use silt_proto::{ErrorReply, OrgChange, OrgInfo, OrgMember, OrgRole, OrgsReply, TeamInfo, Visibility};
+use silt_proto::{ErrorReply, OrgChange, OrgInfo, OrgMember, OrgRole, OrgSync, SyncLowering, Visibility};
+use sqlx::SqliteExecutor;
 use sqlx::sqlite::SqlitePool;
-use sqlx::{SqliteConnection, SqliteExecutor};
 
-use crate::accounts::{self, valid_name};
+use crate::accounts;
 use crate::{ApiError, Caller, Server, UserId, bad_request, forbidden, now_ms};
-
-/// The org new users join unless an invite names another; it holds what
-/// existed before orgs.
-pub(crate) const DEFAULT_ORG: &str = "default";
-
-pub(crate) async fn join_default_org(db: impl SqliteExecutor<'_>, user: UserId) -> Result<(), sqlx::Error> {
-    let role = OrgRole::Member.as_str();
-    sqlx::query!(
-        "INSERT OR IGNORE INTO org_members (org_id, user_id, role) SELECT id, ?, ? FROM orgs WHERE name = ?",
-        user,
-        role,
-        DEFAULT_ORG,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-pub(crate) async fn add_member(db: impl SqliteExecutor<'_>, org: &str, user: UserId, owner: bool) -> Result<bool, sqlx::Error> {
-    let role = if owner { OrgRole::Owner } else { OrgRole::Member }.as_str();
-    let added = sqlx::query!(
-        "INSERT INTO org_members (org_id, user_id, role) SELECT id, ?, ? FROM orgs WHERE name = ?
-         ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role",
-        user,
-        role,
-        org,
-    )
-    .execute(db)
-    .await?
-    .rows_affected();
-    Ok(added > 0)
-}
-
-/// Puts a project nobody placed yet into its first thread's owner's org:
-/// their only org, or else the first they joined.
-pub(crate) async fn place_project(db: &SqlitePool, repo: &str, owner: UserId) -> Result<(), sqlx::Error> {
-    sqlx::query!(
-        "INSERT OR IGNORE INTO projects (repo, org_id)
-         SELECT ?, org_id FROM org_members WHERE user_id = ? ORDER BY rowid LIMIT 1",
-        repo,
-        owner,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-async fn org_id(db: &SqlitePool, name: &str) -> Result<i64, ApiError> {
-    sqlx::query_scalar!(r#"SELECT id AS "id!" FROM orgs WHERE name = ?"#, name)
-        .fetch_optional(db)
-        .await?
-        .ok_or_else(|| bad_request(format!("no org named {name}")))
-}
 
 /// The id of the user `asker` named. Unknown names count against the asker,
 /// so nobody signed in can use this to list the server's accounts.
@@ -88,91 +35,249 @@ pub(crate) async fn is_admin(db: &SqlitePool, user: UserId) -> Result<bool, ApiE
     Ok(accounts::user_by_id(db, user).await?.is_some_and(|user| user.admin))
 }
 
-/// What a stored role says; an unknown one counts as a plain member.
-fn stored_role(text: &str) -> OrgRole {
-    text.parse().unwrap_or(OrgRole::Member)
+/// Fails unless `user` administers the server's org.
+pub(crate) async fn require_admin(db: &SqlitePool, user: UserId) -> Result<(), ApiError> {
+    if is_admin(db, user).await? { Ok(()) } else { Err(forbidden("only the org's admins can change it")) }
 }
 
-async fn role(db: &SqlitePool, org: i64, user: UserId) -> Result<Option<OrgRole>, sqlx::Error> {
-    Ok(sqlx::query_scalar!("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org, user)
-        .fetch_optional(db)
-        .await?
-        .map(|role| stored_role(&role)))
+/// Records a project the first time one of its threads reaches the server.
+pub(crate) async fn note_project(db: impl SqliteExecutor<'_>, repo: &str) -> Result<(), sqlx::Error> {
+    sqlx::query!("INSERT OR IGNORE INTO projects (repo) VALUES (?)", repo).execute(db).await?;
+    Ok(())
 }
 
-async fn owns(db: &SqlitePool, org: i64, user: UserId) -> Result<bool, ApiError> {
-    Ok(role(db, org, user).await? == Some(OrgRole::Owner) || is_admin(db, user).await?)
+/// The org's settings, from its one row.
+pub(crate) struct Settings {
+    pub name: String,
+    pub default_visibility: Visibility,
+    pub links: bool,
+    pub links_off_ms: i64,
+    pub policy: silt_workspace::Policy,
+    pub sync: OrgSync,
+    /// When the policy last changed.
+    pub policy_ms: i64,
+    pub defaults: silt_workspace::Defaults,
 }
 
-/// Fails unless `user` owns `org` or administers the server.
-pub(crate) async fn require_owner(db: &SqlitePool, org: i64, user: UserId) -> Result<(), ApiError> {
-    if owns(db, org, user).await? { Ok(()) } else { Err(forbidden("only the org's owners and server admins can change it")) }
-}
-
-async fn team_id(db: &SqlitePool, org: i64, name: &str) -> Result<i64, ApiError> {
-    sqlx::query_scalar!(r#"SELECT id AS "id!" FROM teams WHERE org_id = ? AND name = ?"#, org, name)
-        .fetch_optional(db)
-        .await?
-        .ok_or_else(|| bad_request(format!("no team named {name}")))
-}
-
-pub(crate) async fn list(
-    State(server): State<Server>,
-    Extension(caller): Extension<Caller>,
-) -> Result<Json<OrgsReply>, ApiError> {
-    let db = server.db();
-    let admin = is_admin(db, caller.user).await?;
-    let rows = sqlx::query!(
-        r#"SELECT o.id AS "id!", o.name, o.default_visibility, o.links AS "links: bool", o.policy, m.role AS "role?" FROM orgs o
-         LEFT JOIN org_members m ON m.org_id = o.id AND m.user_id = ?
-         ORDER BY o.name"#,
-        caller.user,
+pub(crate) async fn settings(db: impl SqliteExecutor<'_>) -> Result<Settings, sqlx::Error> {
+    let row = sqlx::query!(
+        r#"SELECT name, default_visibility, links AS "links: bool", links_off_ms, policy,
+                  sync_threads AS "sync_threads: bool", sync_unclaimed AS "sync_unclaimed: bool",
+                  sync_agent_status AS "sync_agent_status: bool", show_last_seen AS "show_last_seen: bool", policy_ms,
+                  sync_artifacts AS "sync_artifacts: bool", defaults
+           FROM org WHERE id = 1"#
     )
-    .fetch_all(db)
+    .fetch_optional(db)
     .await?;
-    let mut orgs = Vec::new();
-    for row in rows {
-        let role = match (row.role, admin) {
-            (Some(role), _) => stored_role(&role),
-            (None, true) => OrgRole::Admin,
-            (None, false) => continue,
-        };
-        let members = sqlx::query!(
-            "SELECT u.name, m.role FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY u.name",
-            row.id,
-        )
+    Ok(match row {
+        Some(row) => Settings {
+            name: row.name,
+            default_visibility: row.default_visibility.parse().unwrap_or(Visibility::Org),
+            links: row.links,
+            links_off_ms: row.links_off_ms,
+            policy: serde_json::from_str(&row.policy).unwrap_or_default(),
+            sync: OrgSync {
+                threads: row.sync_threads,
+                unclaimed: row.sync_unclaimed,
+                agent_status: row.sync_agent_status,
+                last_seen: row.show_last_seen,
+                artifacts: row.sync_artifacts,
+            },
+            policy_ms: row.policy_ms,
+            defaults: serde_json::from_str(&row.defaults).unwrap_or_default(),
+        },
+        None => Settings {
+            name: String::new(),
+            default_visibility: Visibility::Org,
+            links: true,
+            links_off_ms: 0,
+            policy: silt_workspace::Policy::default(),
+            sync: OrgSync { threads: true, unclaimed: true, agent_status: true, last_seen: false, artifacts: false },
+            policy_ms: 0,
+            defaults: silt_workspace::Defaults::default(),
+        },
+    })
+}
+
+/// What the org is called: its name, else the server's host.
+fn shown_name(server: &Server, name: String) -> String {
+    if !name.is_empty() {
+        return name;
+    }
+    let url = server.config().public_url();
+    url.split_once("://").map_or(url.as_str(), |(_, rest)| rest).to_owned()
+}
+
+pub(crate) async fn info(server: &Server, caller: UserId) -> Result<OrgInfo, ApiError> {
+    let db = server.db();
+    let admin = is_admin(db, caller).await?;
+    let settings = settings(db).await?;
+    let members = sqlx::query!(r#"SELECT name, admin AS "admin: bool" FROM users WHERE disabled = 0 ORDER BY name"#)
         .fetch_all(db)
         .await?
         .into_iter()
-        .map(|member| OrgMember { user: member.name, role: stored_role(&member.role) })
+        .map(|row| OrgMember { user: row.name, role: if row.admin { OrgRole::Admin } else { OrgRole::Member } })
         .collect();
-        let mut teams = Vec::new();
-        for team in
-            sqlx::query!(r#"SELECT id AS "id!", name FROM teams WHERE org_id = ? ORDER BY name"#, row.id).fetch_all(db).await?
-        {
-            let members = sqlx::query_scalar!(
-                "SELECT u.name FROM team_members t JOIN users u ON u.id = t.user_id WHERE t.team_id = ? ORDER BY u.name",
-                team.id,
-            )
-            .fetch_all(db)
-            .await?;
-            teams.push(TeamInfo { name: team.name, members });
-        }
-        let projects =
-            sqlx::query_scalar!("SELECT repo FROM projects WHERE org_id = ? ORDER BY repo", row.id).fetch_all(db).await?;
-        orgs.push(OrgInfo {
-            name: row.name,
-            may_change: admin || role == OrgRole::Owner,
-            role,
-            default_visibility: row.default_visibility.parse().unwrap_or(Visibility::Org),
-            members,
-            teams,
-            projects,
-            links: row.links,
-            policy: serde_json::from_str(&row.policy).unwrap_or_default(),
-        });
+    let projects = sqlx::query_scalar!("SELECT repo FROM projects WHERE repo != '' ORDER BY repo")
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .filter(|repo| !silt_types::is_personal(repo))
+        .collect();
+    let claims = claims(db).await?;
+    Ok(OrgInfo {
+        claims,
+        sync: settings.sync,
+        defaults: settings.defaults,
+        name: shown_name(server, settings.name),
+        role: if admin { OrgRole::Admin } else { OrgRole::Member },
+        may_change: admin,
+        default_visibility: settings.default_visibility,
+        members,
+        projects,
+        links: settings.links,
+        policy: settings.policy,
+    })
+}
+
+/// The remote patterns the org claims (ADR 0172).
+pub(crate) async fn claims(db: impl SqliteExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar!("SELECT pattern FROM org_claims ORDER BY pattern").fetch_all(db).await
+}
+
+/// Refuses a thread of `project` the org's sync level doesn't take.
+pub(crate) async fn require_thread(db: &SqlitePool, project: &str) -> Result<(), ApiError> {
+    let sync = settings(db).await?.sync;
+    if !sync.threads {
+        return Err(forbidden("this server takes only its org's policy, not threads; its admins can turn threads on"));
     }
-    Ok(Json(OrgsReply { orgs }))
+    if !sync.takes_thread(project, &claims(db).await?) {
+        return Err(forbidden(format!(
+            "this server takes threads only of the projects its org claims, and {project} isn't one of them"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses blobs when the org takes neither threads nor published
+/// artifacts.
+pub(crate) async fn require_blobs(db: &SqlitePool) -> Result<(), ApiError> {
+    if settings(db).await?.sync.takes_artifacts() {
+        Ok(())
+    } else {
+        Err(forbidden("this server takes only its org's policy, not threads or artifacts; its admins can turn them on"))
+    }
+}
+
+/// Refuses deltas and blobs when the org takes no threads.
+pub(crate) async fn require_threads(db: &SqlitePool) -> Result<(), ApiError> {
+    if settings(db).await?.sync.threads {
+        Ok(())
+    } else {
+        Err(forbidden("this server takes only its org's policy, not threads; its admins can turn threads on"))
+    }
+}
+
+/// The threads `sync` wouldn't take that the server holds now.
+async fn not_taken(db: &SqlitePool, sync: OrgSync) -> Result<Vec<(Vec<u8>, String)>, sqlx::Error> {
+    let claims = claims(db).await?;
+    let held = sqlx::query!("SELECT id, repo FROM threads WHERE deleted_ms IS NULL").fetch_all(db).await?;
+    Ok(held.into_iter().filter(|row| !sync.takes_thread(&row.repo, &claims)).map(|row| (row.id, row.repo)).collect())
+}
+
+/// What lowering the sync level to `sync` would move to the trash.
+pub(crate) async fn lowering(server: &Server, sync: OrgSync) -> Result<SyncLowering, ApiError> {
+    let db = server.db();
+    let mut projects: Vec<(String, u32)> = Vec::new();
+    let going = not_taken(db, sync).await?;
+    for (_, repo) in &going {
+        // People's own threads count together, not by their folders.
+        let shown = if silt_types::is_memory(repo) {
+            "memory"
+        } else if silt_types::is_personal(repo) {
+            "chats"
+        } else {
+            repo.as_str()
+        };
+        match projects.iter_mut().find(|(kept, _)| kept == shown) {
+            Some((_, count)) => *count += 1,
+            None => projects.push((shown.to_owned(), 1)),
+        }
+    }
+    projects.sort_by(|one, other| other.1.cmp(&one.1).then_with(|| one.0.cmp(&other.0)));
+    Ok(SyncLowering {
+        threads: u32::try_from(going.len()).unwrap_or(u32::MAX),
+        projects,
+        agent_status: settings(db).await?.sync.agent_status && !sync.agent_status,
+        artifacts: if sync.takes_artifacts() {
+            0
+        } else {
+            u32::try_from(
+                sqlx::query_scalar!("SELECT COUNT(*) FROM published_artifacts WHERE removed_ms IS NULL").fetch_one(db).await?,
+            )
+            .unwrap_or(u32::MAX)
+        },
+        trash_days: server.config().trash_days,
+    })
+}
+
+pub(crate) async fn preview_sync(
+    State(server): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Json(sync): Json<OrgSync>,
+) -> Result<Json<SyncLowering>, ApiError> {
+    require_admin(server.db(), caller.user).await?;
+    Ok(Json(lowering(&server, sync).await?))
+}
+
+/// Sets what reaches the server: what `sync` no longer takes goes to the
+/// trash, and what it takes again comes back from it (ADR 0172).
+pub async fn set_sync(db: &SqlitePool, sync: OrgSync, now: i64) -> Result<(), sqlx::Error> {
+    let going = not_taken(db, sync).await?;
+    let claims = claims(db).await?;
+    let mut tx = crate::write_transaction(db).await?;
+    for (id, _) in &going {
+        sqlx::query!("UPDATE threads SET deleted_ms = ?, sync_trashed = 1 WHERE id = ? AND deleted_ms IS NULL", now, id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if sync.takes_artifacts() {
+        sqlx::query!("UPDATE published_artifacts SET removed_ms = NULL, removed_by_sync = 0 WHERE removed_by_sync = 1")
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query!("UPDATE published_artifacts SET removed_ms = ?, removed_by_sync = 1 WHERE removed_ms IS NULL", now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let trashed = sqlx::query!("SELECT id, repo FROM threads WHERE sync_trashed = 1").fetch_all(&mut *tx).await?;
+    for row in trashed.iter().filter(|row| sync.takes_thread(&row.repo, &claims)) {
+        sqlx::query!("UPDATE threads SET deleted_ms = NULL, sync_trashed = 0 WHERE id = ?", row.id).execute(&mut *tx).await?;
+    }
+    sqlx::query!(
+        "UPDATE org SET sync_threads = ?, sync_unclaimed = ?, sync_agent_status = ?, show_last_seen = ?, sync_artifacts = ?
+         WHERE id = 1",
+        sync.threads,
+        sync.unclaimed,
+        sync.agent_status,
+        sync.last_seen,
+        sync.artifacts,
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+pub(crate) async fn get(State(server): State<Server>, Extension(caller): Extension<Caller>) -> Result<Json<OrgInfo>, ApiError> {
+    let info = info(&server, caller.user).await?;
+    // A machine fetching the policy runs it from now on, which its admins see.
+    if caller.device != silt_types::DeviceId(0) {
+        let (device, policy_ms) = (crate::id_bytes(caller.device.0), settings(server.db()).await?.policy_ms);
+        sqlx::query!("UPDATE devices SET policy_ms = ? WHERE id = ? AND policy_ms IS NOT ?", policy_ms, device, policy_ms)
+            .execute(server.db())
+            .await?;
+    }
+    Ok(Json(info))
 }
 
 pub(crate) async fn change(
@@ -181,216 +286,67 @@ pub(crate) async fn change(
     Json(change): Json<OrgChange>,
 ) -> Result<StatusCode, ApiError> {
     let db = server.db();
+    if let OrgChange::ProjectSettings { repo, .. } = &change
+        && silt_types::is_personal(repo)
+    {
+        return Err(bad_request("chats and memory have no settings of a project"));
+    }
+    require_admin(db, caller.user).await?;
     match change {
-        OrgChange::Create { org } => {
-            if !is_admin(db, caller.user).await? {
-                return Err(forbidden("only server admins create orgs"));
+        OrgChange::Name { name } => {
+            let name = name.trim();
+            if name.chars().count() > 100 || name.chars().any(char::is_control) {
+                return Err(bad_request("an org's name is at most 100 characters, on one line"));
             }
-            if !valid_name(&org) {
-                return Err(bad_request("org names follow the rules for user names"));
-            }
-            let mut tx = crate::write_transaction(db).await?;
-            let now = now_ms();
-            let created = sqlx::query_scalar!(
-                r#"INSERT INTO orgs (name, created_ms) VALUES (?, ?) ON CONFLICT (name) DO NOTHING RETURNING id AS "id!""#,
-                org,
-                now,
-            )
-            .fetch_optional(&mut *tx)
-            .await?;
-            let id = created.ok_or_else(|| bad_request(format!("an org named {org} exists")))?;
-            let role = OrgRole::Owner.as_str();
-            sqlx::query!("INSERT INTO org_members (org_id, user_id, role) VALUES (?, ?, ?)", id, caller.user, role)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
+            sqlx::query!("UPDATE org SET name = ? WHERE id = 1", name).execute(db).await?;
         }
-        OrgChange::AddMember { org, user, owner } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            let user = named_user(&server, caller.user, &user).await?;
-            let mut tx = crate::write_transaction(db).await?;
-            add_member(&mut *tx, &org, user, owner).await?;
-            keep_an_owner(&mut tx, org_id).await?;
-            tx.commit().await?;
-        }
-        OrgChange::RemoveMember { org, user } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            let user = named_user(&server, caller.user, &user).await?;
-            let mut tx = crate::write_transaction(db).await?;
-            sqlx::query!(
-                "DELETE FROM team_members WHERE user_id = ? AND team_id IN (SELECT id FROM teams WHERE org_id = ?)",
-                user,
-                org_id,
-            )
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query!("DELETE FROM org_members WHERE org_id = ? AND user_id = ?", org_id, user).execute(&mut *tx).await?;
-            keep_an_owner(&mut tx, org_id).await?;
-            tx.commit().await?;
-        }
-        OrgChange::CreateTeam { org, team } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            if !valid_name(&team) {
-                return Err(bad_request("team names follow the rules for user names"));
-            }
-            sqlx::query!("INSERT OR IGNORE INTO teams (org_id, name) VALUES (?, ?)", org_id, team).execute(db).await?;
-        }
-        OrgChange::RemoveTeam { org, team } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            let id = team_id(db, org_id, &team).await?;
-            let mut tx = crate::write_transaction(db).await?;
-            sqlx::query!("DELETE FROM teams WHERE id = ?", id).execute(&mut *tx).await?;
-            forget_team_visibility(&mut tx, org_id, &Visibility::Team(team).to_string()).await?;
-            tx.commit().await?;
-        }
-        OrgChange::AddToTeam { org, team, user } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            let team = team_id(db, org_id, &team).await?;
-            let user = named_user(&server, caller.user, &user).await?;
-            if role(db, org_id, user).await?.is_none() {
-                return Err(bad_request("add the user to the org first"));
-            }
-            sqlx::query!("INSERT OR IGNORE INTO team_members (team_id, user_id) VALUES (?, ?)", team, user).execute(db).await?;
-        }
-        OrgChange::RemoveFromTeam { org, team, user } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            let team = team_id(db, org_id, &team).await?;
-            let user = named_user(&server, caller.user, &user).await?;
-            sqlx::query!("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", team, user).execute(db).await?;
-        }
-        OrgChange::DefaultVisibility { org, visibility } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            if let Visibility::Team(team) = &visibility {
-                team_id(db, org_id, team).await?;
-            }
+        OrgChange::DefaultVisibility { visibility } => {
             let visibility = visibility.to_string();
-            sqlx::query!("UPDATE orgs SET default_visibility = ? WHERE id = ?", visibility, org_id).execute(db).await?;
+            sqlx::query!("UPDATE org SET default_visibility = ? WHERE id = 1", visibility).execute(db).await?;
         }
-        OrgChange::Links { org, on } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
-            // Turned off, every link of the org's threads made until now stops for good.
+        OrgChange::Links { on } => {
+            // Turned off, every link made until now stops for good.
             let now = now_ms();
             sqlx::query!(
-                "UPDATE orgs SET links = ?, links_off_ms = CASE WHEN ? THEN links_off_ms ELSE ? END WHERE id = ?",
+                "UPDATE org SET links = ?, links_off_ms = CASE WHEN ? THEN links_off_ms ELSE ? END WHERE id = 1",
                 on,
                 on,
                 now,
-                org_id
             )
             .execute(db)
             .await?;
         }
-        OrgChange::Policy { org, policy } => {
-            let org_id = org_id(db, &org).await?;
-            require_owner(db, org_id, caller.user).await?;
+        OrgChange::Policy { policy } => {
             let policy = serde_json::to_string(&policy).map_err(|error| bad_request(error.to_string()))?;
-            sqlx::query!("UPDATE orgs SET policy = ? WHERE id = ?", policy, org_id).execute(db).await?;
+            let now = now_ms();
+            sqlx::query!("UPDATE org SET policy = ?, policy_ms = ? WHERE id = 1", policy, now).execute(db).await?;
         }
-        OrgChange::MoveProject { repo, .. } | OrgChange::ProjectSettings { repo, .. } if silt_types::is_personal(&repo) => {
-            return Err(bad_request("chats and memory belong to no org and have no settings of a project"));
-        }
-        OrgChange::MoveProject { repo, org } => {
-            let target = org_id(db, &org).await?;
-            require_owner(db, target, caller.user).await?;
-            let current =
-                sqlx::query_scalar!("SELECT org_id FROM projects WHERE repo = ?", repo).fetch_optional(db).await?.flatten();
-            if let Some(current) = current.filter(|current| *current != target) {
-                require_owner(db, current, caller.user).await?;
-            }
+        OrgChange::Claims { claims } => {
+            let claims = silt_workspace::check_claims(&claims).map_err(|bad| bad_request(bad.to_string()))?;
             let mut tx = crate::write_transaction(db).await?;
-            sqlx::query!(
-                "INSERT INTO projects (repo, org_id) VALUES (?, ?) ON CONFLICT (repo) DO UPDATE SET org_id = excluded.org_id",
-                repo,
-                target,
-            )
-            .execute(&mut *tx)
-            .await?;
-            if current != Some(target) {
-                // Team names belong to an org; the new org's team of the same
-                // name are different people.
-                sqlx::query!("UPDATE projects SET visibility = 'private' WHERE repo = ? AND visibility LIKE 'team:%'", repo)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query!("UPDATE threads SET visibility = 'private' WHERE repo = ? AND visibility LIKE 'team:%'", repo)
-                    .execute(&mut *tx)
-                    .await?;
+            sqlx::query!("DELETE FROM org_claims").execute(&mut *tx).await?;
+            for claim in &claims {
+                sqlx::query!("INSERT INTO org_claims (pattern) VALUES (?)", claim).execute(&mut *tx).await?;
             }
             tx.commit().await?;
         }
+        OrgChange::Defaults { defaults } => {
+            if let Some(mib) = defaults.record_limit_mib {
+                silt_workspace::check_record_limit(mib).map_err(|bad| bad_request(bad.to_string()))?;
+            }
+            let defaults = serde_json::to_string(&defaults).map_err(|error| bad_request(error.to_string()))?;
+            sqlx::query!("UPDATE org SET defaults = ? WHERE id = 1", defaults).execute(db).await?;
+        }
+        OrgChange::Sync { sync } => {
+            set_sync(db, sync, now_ms()).await?;
+            if !sync.agent_status {
+                crate::control::forget_reports(&server).await;
+            }
+        }
         OrgChange::ProjectSettings { repo, name, default_agent, default_preset, git_notes, forge_comments } => {
             let change = crate::projects::SettingsChange { name, default_agent, default_preset, git_notes, forge_comments };
-            crate::projects::change_settings(db, caller.user, &repo, change).await?;
+            crate::projects::change_settings(db, &repo, change).await?;
         }
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Fails unless `org` still has an owner. It runs after the change in the
-/// same transaction, which then holds the write lock, so two concurrent
-/// changes can't both remove an owner.
-async fn keep_an_owner(tx: &mut SqliteConnection, org: i64) -> Result<(), ApiError> {
-    let role = OrgRole::Owner.as_str();
-    let owners = sqlx::query_scalar!("SELECT COUNT(*) FROM org_members WHERE org_id = ? AND role = ?", org, role)
-        .fetch_one(&mut *tx)
-        .await?;
-    if owners == 0 {
-        return Err(bad_request("an org keeps at least one owner"));
-    }
-    Ok(())
-}
-
-/// Makes what a removed team could see private, so a later team of the same
-/// name doesn't inherit it.
-async fn forget_team_visibility(tx: &mut SqliteConnection, org: i64, team: &str) -> Result<(), sqlx::Error> {
-    sqlx::query!("UPDATE orgs SET default_visibility = 'private' WHERE id = ? AND default_visibility = ?", org, team)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("UPDATE projects SET visibility = 'private' WHERE org_id = ? AND visibility = ?", org, team)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!(
-        "UPDATE threads SET visibility = 'private' WHERE visibility = ? AND repo IN (SELECT repo FROM projects WHERE org_id = ?)",
-        team,
-        org,
-    )
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
-}
-
-pub(crate) async fn is_placed(db: &SqlitePool, repo: &str) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query_scalar!("SELECT 1 FROM projects WHERE repo = ? AND org_id IS NOT NULL", repo)
-        .fetch_optional(db)
-        .await?
-        .is_some())
-}
-
-/// Whether placing a project in `user`'s first org would let them decide
-/// its visibility: they own that org, or administer the server.
-pub(crate) async fn may_place_project(db: &SqlitePool, user: UserId) -> Result<bool, ApiError> {
-    let first = sqlx::query_scalar!("SELECT org_id FROM org_members WHERE user_id = ? ORDER BY rowid LIMIT 1", user)
-        .fetch_optional(db)
-        .await?;
-    match first {
-        Some(org) => owns(db, org, user).await,
-        None => is_admin(db, user).await,
-    }
-}
-
-/// Whether `user` may set the visibility of every thread of `repo`: an
-/// owner of its org or a server admin.
-pub(crate) async fn may_set_project(db: &SqlitePool, repo: &str, user: UserId) -> Result<bool, ApiError> {
-    let org = sqlx::query_scalar!("SELECT org_id FROM projects WHERE repo = ?", repo).fetch_optional(db).await?.flatten();
-    match org {
-        Some(org) => owns(db, org, user).await,
-        None => is_admin(db, user).await,
-    }
 }

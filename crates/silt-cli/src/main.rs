@@ -5,6 +5,7 @@ mod commands;
 mod credential;
 mod design;
 mod desktop;
+mod logs;
 mod mcp;
 mod model;
 mod plugin;
@@ -186,15 +187,11 @@ enum Command {
         #[command(subcommand)]
         command: LanCommand,
     },
-    /// Orgs on the server: who is in them and what they default to
+    /// The server's org: a server is one org, with its members, defaults
+    /// and policy
     Org {
         #[command(subcommand)]
         command: OrgCommand,
-    },
-    /// Teams within an org, for `team:<name>` visibility
-    Team {
-        #[command(subcommand)]
-        command: TeamCommand,
     },
     /// The project (repository, or folder without git) here
     Project {
@@ -513,6 +510,23 @@ enum DaemonCommand {
     /// they fit the budget in storage.json. The daemon does it every few
     /// hours by itself.
     Evict,
+    /// Show the daemon's log: its last run, as text to read
+    Logs {
+        /// How many of its last runs to show; 1, or 3 for a report
+        #[arg(long)]
+        runs: Option<usize>,
+        /// The lines as stored, a JSON object each, for a program to read
+        #[arg(long, conflicts_with_all = ["path", "report"])]
+        json: bool,
+        /// Print where the log's files are instead, oldest first
+        #[arg(long, conflicts_with = "report")]
+        path: bool,
+        /// Write a report to attach to an issue instead: a zip of the last
+        /// runs, with the home directory, the data dir and the user name
+        /// replaced, in this directory
+        #[arg(long)]
+        report: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -642,6 +656,15 @@ enum ThreadCommand {
         #[arg(long)]
         remove: bool,
     },
+    /// Publish one version of a thread's artifact to its server, without the
+    /// thread, and print its page's link (ADR 0172)
+    Publish {
+        thread: String,
+        artifact: String,
+        /// The version; the latest by default
+        #[arg(long)]
+        version: Option<u32>,
+    },
     /// Make a read-only link to a thread of yours, for anyone holding it
     Link {
         thread: String,
@@ -689,30 +712,77 @@ enum InboxCommand {
 #[expect(clippy::large_enum_variant, reason = "parsed once, from the command line")]
 #[derive(Debug, Subcommand)]
 enum OrgCommand {
-    /// List your orgs with their members, teams and projects
-    List,
-    /// Create an org (server admins)
-    Create { org: String },
-    /// Add a user to an org, or change their role
-    Add {
-        org: String,
-        user: String,
-        /// Make them an owner, who manages the org
-        #[arg(long)]
-        owner: bool,
-    },
-    /// Remove a user from an org
-    Remove { org: String, user: String },
-    /// What new projects of the org default to: `private`, `org` or `team:<name>`
+    /// Show the server's org: its members, projects and defaults
+    Show,
+    /// Name the org (admins); an empty name shows the server's address
+    Name { name: String },
+    /// What the org's projects default to: `private` or `org` (admins)
     Default {
-        org: String,
         #[arg(value_parser = admin::parse_visibility)]
         visibility: silt_proto::Visibility,
     },
-    /// Set the org's policy for agents started in its projects on members'
-    /// machines (owners); rules not given restrict nothing
+    /// Claim remote patterns, such as github.com/acme/*, for the org
+    /// (admins): members' clones of a matching project are in the org's
+    /// workspace, under its policy
+    Claim {
+        #[arg(required = true)]
+        patterns: Vec<String>,
+    },
+    /// Stop claiming remote patterns (admins)
+    Unclaim {
+        #[arg(required = true)]
+        patterns: Vec<String>,
+    },
+    /// Set what new threads in the org's workspace start with on members'
+    /// machines, until a member changes it there (admins); `none` clears one
+    Defaults {
+        /// The agent, by its id, such as claude-acp
+        #[arg(long)]
+        agent: Option<String>,
+        /// The preset: ask_for_everything, plan, ask_before_commands, auto or full_access
+        #[arg(long)]
+        preset: Option<String>,
+        /// The preset chats start with
+        #[arg(long)]
+        chats_preset: Option<String>,
+        /// The design system artifacts are styled with
+        #[arg(long)]
+        design_system: Option<String>,
+    },
+    /// List the org's members, their machines and the policy each runs,
+    /// its invites and former members (admins)
+    Members,
+    /// Print a link that makes an account in the org and signs it in (admins)
+    Invite {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// The account it makes is an admin
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Remove a member: their devices and browsers are signed out, and their
+    /// machines free the org's workspace (admins)
+    Remove { user: String },
+    /// Leave the org: its policy stops applying on this machine at once, even
+    /// offline, and its workspace becomes your own; the server hears of it
+    /// when this machine next reaches it
+    Leave {
+        /// The server whose org to leave; the default server's otherwise
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Show or set what reaches the server beyond the org's policy (admins);
+    /// lowering it moves what's above it to the trash, once you agree
+    Sync {
+        #[command(flatten)]
+        change: SyncFlags,
+        /// Lower it without asking, whatever goes to the trash
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Set the org's policy for agents started on members' machines
+    /// (admins); rules not given restrict nothing
     Policy {
-        org: String,
         /// The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode)
         #[arg(long)]
         agents: Option<String>,
@@ -722,6 +792,9 @@ enum OrgCommand {
         /// The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto or full_access
         #[arg(long)]
         max_preset: Option<String>,
+        /// The most an agent in Silt's sandbox may do without asking; `--max-preset` when not given
+        #[arg(long)]
+        max_preset_sandboxed: Option<String>,
         /// Agents run only with their own sandbox on
         #[arg(long)]
         sandbox: bool,
@@ -777,18 +850,7 @@ enum OrgCommand {
 }
 
 #[derive(Debug, Subcommand)]
-enum TeamCommand {
-    Create { org: String, team: String },
-    Delete { org: String, team: String },
-    Add { org: String, team: String, user: String },
-    Remove { org: String, team: String, user: String },
-}
-
-#[derive(Debug, Subcommand)]
 enum ProjectCommand {
-    /// Move the project here into an org; one without a remote needs a
-    /// server home first
-    Move { org: String },
     /// Name the project here and say what its new threads start with;
     /// an empty value clears a setting
     Set {
@@ -841,6 +903,10 @@ enum ServerCommand {
         /// Replace an existing config
         #[arg(long)]
         force: bool,
+        /// Take members' whole threads, with their agent status, rather than
+        /// only the org's policy; `silt server sync` changes it later
+        #[arg(long)]
+        take_threads: bool,
     },
     /// Serve the sync API and the sign-in pages
     Run {
@@ -885,12 +951,57 @@ enum ServerCommand {
     Invite {
         #[arg(long)]
         data: Option<PathBuf>,
-        /// Org the person joins
-        #[arg(long)]
-        org: Option<String>,
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
+    /// Show or set what reaches the server beyond its org's policy, on its
+    /// host; lowering it moves what's above it to the trash
+    Sync {
+        #[arg(long)]
+        data: Option<PathBuf>,
+        #[command(flatten)]
+        change: SyncFlags,
+    },
+}
+
+/// What reaches a server (ADR 0172), each `on` or `off`; one not given stays.
+#[derive(Debug, clap::Args)]
+struct SyncFlags {
+    /// Members' whole threads: their files, transcripts, artifacts, merge requests and comments
+    #[arg(long, value_parser = admin::parse_on_off)]
+    threads: Option<bool>,
+    /// With threads, those of projects the org doesn't claim
+    #[arg(long, value_parser = admin::parse_on_off)]
+    unclaimed: Option<bool>,
+    /// Machines' reports of their agents, and the notifications they bring
+    #[arg(long, value_parser = admin::parse_on_off)]
+    agent_status: Option<bool>,
+    /// Admins see when each member's machine last reached the server
+    #[arg(long, value_parser = admin::parse_on_off)]
+    last_seen: Option<bool>,
+    /// Artifact versions members publish on purpose, without their threads
+    #[arg(long, value_parser = admin::parse_on_off)]
+    artifacts: Option<bool>,
+}
+
+impl SyncFlags {
+    fn over(&self, sync: silt_proto::OrgSync) -> silt_proto::OrgSync {
+        silt_proto::OrgSync {
+            threads: self.threads.unwrap_or(sync.threads),
+            unclaimed: self.unclaimed.unwrap_or(sync.unclaimed),
+            agent_status: self.agent_status.unwrap_or(sync.agent_status),
+            last_seen: self.last_seen.unwrap_or(sync.last_seen),
+            artifacts: self.artifacts.unwrap_or(sync.artifacts),
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.threads.is_some()
+            || self.unclaimed.is_some()
+            || self.agent_status.is_some()
+            || self.last_seen.is_some()
+            || self.artifacts.is_some()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1074,6 +1185,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 commands::thread_change(Request::ThreadShare { thread, user, remove })
             }
             ThreadCommand::Link { thread, days, frozen } => commands::thread_link(thread, days, frozen),
+            ThreadCommand::Publish { thread, artifact, version } => commands::publish_artifact(thread, artifact, version),
         },
         Command::Inbox { all, command } => match command {
             None => commands::inbox(all),
@@ -1087,16 +1199,24 @@ fn run() -> Result<(), Exn<CliError>> {
             LanCommand::Revoke { phone } => commands::lan_revoke(&phone),
         },
         Command::Org { command } => match command {
-            OrgCommand::List => admin::orgs(),
-            OrgCommand::Create { org } => admin::org_change(OrgChange::Create { org }),
-            OrgCommand::Add { org, user, owner } => admin::org_change(OrgChange::AddMember { org, user, owner }),
-            OrgCommand::Remove { org, user } => admin::org_change(OrgChange::RemoveMember { org, user }),
-            OrgCommand::Default { org, visibility } => admin::org_change(OrgChange::DefaultVisibility { org, visibility }),
+            OrgCommand::Show => admin::org(),
+            OrgCommand::Claim { patterns } => admin::org_claims(patterns, true),
+            OrgCommand::Unclaim { patterns } => admin::org_claims(patterns, false),
+            OrgCommand::Members => admin::org_members(),
+            OrgCommand::Defaults { agent, preset, chats_preset, design_system } => {
+                admin::org_defaults(agent, preset, chats_preset, design_system)
+            }
+            OrgCommand::Invite { days, admin } => admin::org_people(silt_proto::PeopleChange::Invite { days, admin }),
+            OrgCommand::Remove { user } => admin::org_people(silt_proto::PeopleChange::Remove { user }),
+            OrgCommand::Leave { server } => admin::org_leave(server),
+            OrgCommand::Sync { change, yes } => admin::org_sync(change.any().then_some(|sync| change.over(sync)), yes),
+            OrgCommand::Name { name } => admin::org_change(OrgChange::Name { name }),
+            OrgCommand::Default { visibility } => admin::org_change(OrgChange::DefaultVisibility { visibility }),
             OrgCommand::Policy {
-                org,
                 agents,
                 no_custom_agents,
                 max_preset,
+                max_preset_sandboxed,
                 sandbox,
                 silt_sandbox,
                 backend,
@@ -1125,17 +1245,21 @@ fn run() -> Result<(), Exn<CliError>> {
                     refuse_reach,
                 )?;
                 let reach = workspace::parse_reach(network.as_deref(), devices.as_deref(), refuse.as_deref())?;
-                let max_preset = match max_preset.as_deref().map(|name| silt_workspace::Preset::parse(name).ok_or(name)) {
-                    Some(Err(name)) => return Err(commands::fail(format!("no preset {name}"))),
-                    Some(Ok(preset)) => Some(preset),
-                    None => None,
-                };
+                let preset =
+                    |name: Option<String>| match name.as_deref().map(|name| silt_workspace::Preset::parse(name).ok_or(name)) {
+                        Some(Err(name)) => Err(commands::fail(format!("no preset {name}"))),
+                        Some(Ok(preset)) => Ok(Some(preset)),
+                        None => Ok(None),
+                    };
+                let max_preset = preset(max_preset)?;
+                let max_preset_sandboxed = preset(max_preset_sandboxed)?;
                 let policy = silt_workspace::Policy {
                     agents: agents.map(|list| {
                         list.split(',').map(str::trim).filter(|key| !key.is_empty()).map(silt_workspace::AgentKey::new).collect()
                     }),
                     custom_agents: no_custom_agents.then_some(false),
                     max_preset,
+                    max_preset_sandboxed,
                     sandbox,
                     silt_sandbox,
                     backend,
@@ -1152,18 +1276,9 @@ fn run() -> Result<(), Exn<CliError>> {
                     // A Local only workspace has no server, so no org's policy reaches it.
                     ..silt_workspace::Policy::default()
                 };
-                admin::org_change(OrgChange::Policy { org, policy: Box::new(policy) })
+                admin::org_change(OrgChange::Policy { policy: Box::new(policy) })
             }
         },
-        Command::Team { command } => admin::org_change(match command {
-            TeamCommand::Create { org, team } => OrgChange::CreateTeam { org, team },
-            TeamCommand::Delete { org, team } => OrgChange::RemoveTeam { org, team },
-            TeamCommand::Add { org, team, user } => OrgChange::AddToTeam { org, team, user },
-            TeamCommand::Remove { org, team, user } => OrgChange::RemoveFromTeam { org, team, user },
-        }),
-        Command::Project { command: ProjectCommand::Move { org } } => {
-            admin::server_project_here().and_then(|repo| admin::org_change(OrgChange::MoveProject { repo, org }))
-        }
         Command::Project { command: ProjectCommand::Home { home } } => {
             admin::project_here().and_then(|repo| commands::project_home(repo, home))
         }
@@ -1209,18 +1324,27 @@ fn run() -> Result<(), Exn<CliError>> {
             commands::comments(&thread, resolve.as_deref(), base, Hide { git: hide_git, others: hide_others })
         }
         Command::Server { command } => match command {
-            ServerCommand::Init { data, listen, public_url, admin, password_stdin, systemd, service_user, force } => {
-                admin::server_init(admin::InitOptions {
-                    data,
-                    listen,
-                    public_url,
-                    admin,
-                    password_stdin,
-                    systemd,
-                    service_user,
-                    force,
-                })
-            }
+            ServerCommand::Init {
+                data,
+                listen,
+                public_url,
+                admin,
+                password_stdin,
+                systemd,
+                service_user,
+                force,
+                take_threads,
+            } => admin::server_init(admin::InitOptions {
+                data,
+                listen,
+                public_url,
+                admin,
+                password_stdin,
+                systemd,
+                service_user,
+                force,
+                take_threads,
+            }),
             ServerCommand::Run { listen, data } => admin::server_run(listen, data),
             ServerCommand::Pair { data, user } => admin::server_pair(data, &user),
             ServerCommand::User { data, command } => match command {
@@ -1233,7 +1357,8 @@ fn run() -> Result<(), Exn<CliError>> {
                 UserCommand::Disable { name, enable } => admin::user_disable(data, &name, !enable),
                 UserCommand::SignOut { name } => admin::user_sign_out(data, &name),
             },
-            ServerCommand::Invite { data, org, days } => admin::invite(data, org, days),
+            ServerCommand::Invite { data, days } => admin::invite(data, days),
+            ServerCommand::Sync { data, change } => admin::server_sync(data, change.any().then_some(|sync| change.over(sync))),
             ServerCommand::Backup { dest, data } => admin::backup(data, &dest),
             ServerCommand::Restore { backup, data, replace } => admin::restore(&backup, data, replace),
         },
@@ -1250,6 +1375,15 @@ fn run() -> Result<(), Exn<CliError>> {
             DaemonCommand::Status => commands::daemon_status(),
             DaemonCommand::Compact => commands::daemon_compact(),
             DaemonCommand::Evict => commands::daemon_evict(),
+            DaemonCommand::Logs { runs, json, path, report } => {
+                let shown = match (json, path, report) {
+                    (_, _, true) => commands::LogsShown::Report(std::env::current_dir().unwrap_or_else(|_| ".".into())),
+                    (_, true, _) => commands::LogsShown::Paths,
+                    (true, _, _) => commands::LogsShown::Json,
+                    _ => commands::LogsShown::Text,
+                };
+                commands::daemon_logs(runs, shown)
+            }
         },
         Command::Mcp { thread, checkout, token, ui } => mcp::serve(&thread, checkout, token, ui),
         Command::SampleTools { file } => mcp::serve_page_tools(&file),

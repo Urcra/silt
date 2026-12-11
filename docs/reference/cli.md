@@ -265,6 +265,13 @@ Let someone edit a thread of yours with you, or stop it with --remove
 - `<USER>`
 - `--remove`
 
+### `silt thread publish`
+
+Publish one version of a thread's artifact to its server, without the thread, and print its page's link (ADR 0172)
+
+- `<THREAD>`
+- `<ARTIFACT>`
+
 ### `silt thread link`
 
 Make a read-only link to a thread of yours, for anyone holding it
@@ -316,48 +323,87 @@ Sign a paired phone out
 
 ## `silt org`
 
-Orgs on the server: who is in them and what they default to
+The server's org: a server is one org, with its members, defaults and policy
 
-### `silt org list`
+### `silt org show`
 
-List your orgs with their members, teams and projects
+Show the server's org: its members, projects and defaults
 
-### `silt org create`
+### `silt org name`
 
-Create an org (server admins)
+Name the org (admins); an empty name shows the server's address
 
-- `<ORG>`
-
-### `silt org add`
-
-Add a user to an org, or change their role
-
-- `<ORG>`
-- `<USER>`
-- `--owner`: Make them an owner, who manages the org
-
-### `silt org remove`
-
-Remove a user from an org
-
-- `<ORG>`
-- `<USER>`
+- `<NAME>`
 
 ### `silt org default`
 
-What new projects of the org default to: `private`, `org` or `team:<name>`
+What the org's projects default to: `private` or `org` (admins)
 
-- `<ORG>`
 - `<VISIBILITY>`
+
+### `silt org claim`
+
+Claim remote patterns, such as github.com/acme/*, for the org (admins): members' clones of a matching project are in the org's workspace, under its policy
+
+- `<PATTERNS>`
+
+### `silt org unclaim`
+
+Stop claiming remote patterns (admins)
+
+- `<PATTERNS>`
+
+### `silt org defaults`
+
+Set what new threads in the org's workspace start with on members' machines, until a member changes it there (admins); `none` clears one
+
+- `--agent <AGENT>`: The agent, by its id, such as claude-acp
+- `--preset <PRESET>`: The preset: ask_for_everything, plan, ask_before_commands, auto or full_access
+- `--chats-preset <CHATS_PRESET>`: The preset chats start with
+- `--design-system <DESIGN_SYSTEM>`: The design system artifacts are styled with
+
+### `silt org members`
+
+List the org's members, their machines and the policy each runs, its invites and former members (admins)
+
+### `silt org invite`
+
+Print a link that makes an account in the org and signs it in (admins)
+
+- `--days <DAYS>`
+- `--admin`: The account it makes is an admin
+
+### `silt org remove`
+
+Remove a member: their devices and browsers are signed out, and their machines free the org's workspace (admins)
+
+- `<USER>`
+
+### `silt org leave`
+
+Leave the org: its policy stops applying on this machine at once, even offline, and its workspace becomes your own; the server hears of it when this machine next reaches it
+
+- `--server <SERVER>`: The server whose org to leave; the default server's otherwise
+
+### `silt org sync`
+
+Show or set what reaches the server beyond the org's policy (admins); lowering it moves what's above it to the trash, once you agree
+
+- `--threads <THREADS>`: Members' whole threads: their files, transcripts, artifacts, merge requests and comments
+- `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
+- `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
+- `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
+- `--artifacts <ARTIFACTS>`: Artifact versions members publish on purpose, without their threads
+- `--yes`: Lower it without asking, whatever goes to the trash
 
 ### `silt org policy`
 
-Set the org's policy for agents started in its projects on members' machines (owners); rules not given restrict nothing
+Set the org's policy for agents started on members' machines (admins); rules not given restrict nothing
 
-- `<ORG>`
 - `--agents <AGENTS>`: The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode)
 - `--no-custom-agents`: Refuse the agents of a machine's agents.json
 - `--max-preset <MAX_PRESET>`: The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto or full_access
+- `--max-preset-sandboxed <MAX_PRESET_SANDBOXED>`: The most an agent in Silt's sandbox may do without asking; `--max-preset` when not given
 - `--sandbox`: Agents run only with their own sandbox on
 - `--silt-sandbox`: Agents run in Silt's own sandbox, and don't start on a machine that can't make one
 - `--backend <BACKEND>`: What makes Silt's sandbox on members' machines: bubblewrap (the only one so far)
@@ -376,45 +422,9 @@ Set the org's policy for agents started in its projects on members' machines (ow
 - `--refuse-opaque`: No plugin call may have an effect Silt can't check, such as TCP, SSH or a local MCP server's
 - `--refuse-reach`: No plugin may widen an agent's sandbox, as Folders does
 
-## `silt team`
-
-Teams within an org, for `team:<name>` visibility
-
-### `silt team create`
-
-
-- `<ORG>`
-- `<TEAM>`
-
-### `silt team delete`
-
-
-- `<ORG>`
-- `<TEAM>`
-
-### `silt team add`
-
-
-- `<ORG>`
-- `<TEAM>`
-- `<USER>`
-
-### `silt team remove`
-
-
-- `<ORG>`
-- `<TEAM>`
-- `<USER>`
-
 ## `silt project`
 
 The project (repository, or folder without git) here
-
-### `silt project move`
-
-Move the project here into an org; one without a remote needs a server home first
-
-- `<ORG>`
 
 ### `silt project set`
 
@@ -481,8 +491,7 @@ List the workspaces, their servers, rules and projects
 Make a workspace
 
 - `<NAME>`
-- `--server <SERVER>`: The server its threads sync with, one signed in to
-- `--org <ORG>`: The org on that server its projects belong to, whose policy then applies
+- `--server <SERVER>`: The server its threads sync with, one signed in to; its org's policy applies there
 - `--local`: Keep its threads on this machine
 - `--local-only`: Keep its threads on this machine, with only local models answering
 - `--remote <REMOTES>`: Put projects whose remote matches in it, such as `github.com/acme/*`; repeatable
@@ -527,6 +536,7 @@ Change a workspace's rules; those its org sets apply as well
 - `--agents <AGENTS>`: The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode), or `any`
 - `--custom-agents <CUSTOM_AGENTS>`: Whether agents from agents.json are allowed: on or off
 - `--max-preset <MAX_PRESET>`: The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto, full_access, or `any`
+- `--max-preset-sandboxed <MAX_PRESET_SANDBOXED>`: The most an agent in Silt's sandbox may do without asking, or `same` for `--max-preset`'s
 - `--sandbox <SANDBOX>`: Agents run only with their own sandbox on: on or off
 - `--silt-sandbox <SILT_SANDBOX>`: Agents run in Silt's own sandbox, and don't start on a machine that can't make one: on or off
 - `--backend <BACKEND>`: What makes Silt's sandbox once it's on: bubblewrap, the only one so far
@@ -920,6 +930,7 @@ Write the server's config and create its first admin
 - `--systemd <SYSTEMD>`: Also write a systemd unit for the server to this path
 - `--service-user <SERVICE_USER>`: The system user the unit runs the server as
 - `--force`: Replace an existing config
+- `--take-threads`: Take members' whole threads, with their agent status, rather than only the org's policy; `silt server sync` changes it later
 
 ### `silt server run`
 
@@ -999,8 +1010,18 @@ Put a backup in place as the server's data; stop the server first
 Print a sign-up link for one person
 
 - `--data <DATA>`
-- `--org <ORG>`: Org the person joins
 - `--days <DAYS>`
+
+### `silt server sync`
+
+Show or set what reaches the server beyond its org's policy, on its host; lowering it moves what's above it to the trash
+
+- `--data <DATA>`
+- `--threads <THREADS>`: Members' whole threads: their files, transcripts, artifacts, merge requests and comments
+- `--unclaimed <UNCLAIMED>`: With threads, those of projects the org doesn't claim
+- `--agent-status <AGENT_STATUS>`: Machines' reports of their agents, and the notifications they bring
+- `--last-seen <LAST_SEEN>`: Admins see when each member's machine last reached the server
+- `--artifacts <ARTIFACTS>`: Artifact versions members publish on purpose, without their threads
 
 ## `silt sync`
 
@@ -1048,6 +1069,15 @@ Give back the space a store from an older Silt holds: compress its old chunks an
 ### `silt daemon evict`
 
 Evict the files the server has, least recently read first, until they fit the budget in storage.json. The daemon does it every few hours by itself
+
+### `silt daemon logs`
+
+Show the daemon's log: its last run, as text to read
+
+- `--runs <RUNS>`: How many of its last runs to show; 1, or 3 for a report
+- `--json`: The lines as stored, a JSON object each, for a program to read
+- `--path`: Print where the log's files are instead, oldest first
+- `--report`: Write a report to attach to an issue instead: a zip of the last runs, with the home directory, the data dir and the user name replaced, in this directory
 
 ## Run for you
 

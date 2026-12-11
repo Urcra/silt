@@ -59,17 +59,10 @@ async fn owned_thread(server: &Server, user: UserId, selector: &str) -> Result<(
     }
 }
 
-/// Whether the thread's org lets its threads have links made at `made_ms`.
-async fn org_allows(server: &Server, thread: ThreadId, made_ms: i64) -> Result<bool, sqlx::Error> {
-    let id = id_bytes(thread.0);
-    let org = sqlx::query!(
-        r#"SELECT o.links AS "links: bool", o.links_off_ms FROM threads t
-         JOIN projects p ON p.repo = t.repo JOIN orgs o ON o.id = p.org_id WHERE t.id = ?"#,
-        id
-    )
-    .fetch_optional(server.db())
-    .await?;
-    Ok(org.is_none_or(|org| org.links && made_ms > org.links_off_ms))
+/// Whether the org lets threads have links made at `made_ms`.
+async fn org_allows(server: &Server, made_ms: i64) -> Result<bool, sqlx::Error> {
+    let org = crate::orgs::settings(server.db()).await?;
+    Ok(org.links && made_ms > org.links_off_ms)
 }
 
 async fn list(server: &Server, user: UserId, selector: &str) -> Result<Vec<ThreadLink>, ApiError> {
@@ -114,7 +107,7 @@ async fn make(server: &Server, user: UserId, selector: &str, new: NewLink) -> Re
         }
     }
     let now = now_ms();
-    if !org_allows(server, thread, now + 1).await? {
+    if !org_allows(server, now + 1).await? {
         return Err(forbidden("read-only links are turned off for this thread's org"));
     }
     let frozen_at = match (new.frozen, server.room(family).await) {
@@ -225,7 +218,7 @@ fn pausing(server: &Server) -> bool {
 }
 
 /// Never cached, followed from, or indexed (ADR 0027).
-fn private_page(status: StatusCode, html: String) -> Response {
+pub(crate) fn private_page(status: StatusCode, html: String) -> Response {
     let mut response = (status, Html(html)).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -234,7 +227,7 @@ fn private_page(status: StatusCode, html: String) -> Response {
     response
 }
 
-fn shell(title: &str, body: &str) -> String {
+pub(crate) fn shell(title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -251,7 +244,7 @@ h1 {{ font-size: 1.35rem; margin-bottom: .2rem; }} .meta {{ color: #59636e; font
     )
 }
 
-fn gone() -> String {
+pub(crate) fn gone() -> String {
     shell("Not available", "<h1>Not available</h1><p>This link expired, was revoked, or never existed.</p>")
 }
 
@@ -344,7 +337,7 @@ async fn opened(server: &Server, token: &str) -> Result<Option<Opened>, sqlx::Er
         && link.expires_ms > now
         && link.deleted_ms.is_none()
         && link.visibility.as_deref() != Some("private")
-        && org_allows(server, thread, link.created_ms).await?;
+        && org_allows(server, link.created_ms).await?;
     if !works {
         return Ok(None);
     }
@@ -493,7 +486,7 @@ async fn read_content(State(server): State<Server>, Path(token): Path<String>) -
 /// An HTML version as a link's frame gets it: its design system's CSS
 /// after its doctype, as every surface composes it, with the policy sent as
 /// a header rather than a `<meta>` (ADR 0071).
-fn framed(html: &str, css: Option<&str>, vendor: Option<&str>, frozen: Option<&str>) -> String {
+pub(crate) fn framed(html: &str, css: Option<&str>, vendor: Option<&str>, frozen: Option<&str>) -> String {
     use silt_design::frame::{FrameParts, compose};
     compose(html, &FrameParts { style: css, probe: false, vendor, policy_meta: false, frozen, ..FrameParts::default() })
 }

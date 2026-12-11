@@ -26,8 +26,11 @@ use crate::protocol::{
 };
 use crate::sessions::NewSession;
 
+mod lifecycle;
 mod sign_in;
 mod transcript;
+
+pub(crate) use lifecycle::without_urls;
 
 pub(crate) struct AcpRun {
     run: u64,
@@ -71,6 +74,8 @@ pub(crate) struct AcpRun {
     pub(crate) asking: Vec<Permission>,
     /// Questions the agent asked and waits on.
     questions: Vec<Question>,
+    /// When each of `asking` and `questions` was put to the person.
+    waits: lifecycle::Waits,
     context: Option<ContextUse>,
     error: Option<String>,
     /// Each running tool call's output so far, to tell browsers what's new.
@@ -277,6 +282,33 @@ impl AcpRun {
     /// Which of the thread's runs this is.
     pub(crate) fn run_number(&self) -> u64 {
         self.run
+    }
+
+    /// Leaves `permission` for the person to answer.
+    pub(crate) fn ask_person(&mut self, permission: Permission) {
+        self.waits.asked(lifecycle::Asked::Permission, permission.id, Instant::now());
+        self.asking.push(permission);
+    }
+
+    fn ask_question(&mut self, question: Question) {
+        self.waits.asked(lifecycle::Asked::Question, question.id, Instant::now());
+        self.questions.push(question);
+    }
+
+    /// Logs how long the request `id` waited on the person, now `outcome`.
+    fn wait_ended(&mut self, thread: ThreadId, asked: lifecycle::Asked, id: u64, outcome: &str) {
+        if let Some(waited) = self.waits.ended(asked, id, Instant::now()) {
+            lifecycle::waited(&self.info.id, thread, asked, outcome, waited);
+        }
+    }
+
+    /// Logs how long the permission requests still open waited, as the
+    /// agent no longer waits on them.
+    fn permissions_dropped(&mut self, thread: ThreadId) {
+        self.asking.clear();
+        for waited in self.waits.all_ended(lifecycle::Asked::Permission, Instant::now()) {
+            lifecycle::waited(&self.info.id, thread, lifecycle::Asked::Permission, "cancelled", waited);
+        }
     }
 
     /// The model it runs on, by its id and name, where it says.
@@ -592,16 +624,21 @@ impl Core {
         let asking = std::env::var_os("SILT_ASK_AGENTS").is_none_or(|value| value != "0");
         while self.probes.try_join_next().is_some() {}
         // One that didn't answer isn't asked again before then either, rather than on every look.
-        for agent in installed.iter().filter(|agent| agent.id != registry::LOCAL_AGENT) {
-            if asking
-                && seen.get(&agent.id).is_none_or(|seen| now - seen.seen_ms > ASK_AGAIN_MS)
-                && self.asked.get(&agent.id).is_none_or(|asked| now - asked > ASK_AGAIN_MS)
-            {
-                self.asked.insert(agent.id.clone(), now);
-                let (events, info, data_dir, ending) =
-                    (self.events.clone(), agent.clone(), self.data_dir.clone(), self.ending.subscribe());
-                self.probes.spawn(probe_agent(events, info, data_dir, ending));
-            }
+        let to_ask: Vec<&AgentInfo> = installed
+            .iter()
+            .filter(|agent| {
+                agent.id != registry::LOCAL_AGENT
+                    && asking
+                    && seen.get(&agent.id).is_none_or(|seen| now - seen.seen_ms > ASK_AGAIN_MS)
+                    && self.asked.get(&agent.id).is_none_or(|asked| now - asked > ASK_AGAIN_MS)
+            })
+            .collect();
+        let round = std::sync::Arc::new(std::sync::Mutex::new(lifecycle::Round::new(to_ask.len(), Instant::now())));
+        for agent in to_ask {
+            self.asked.insert(agent.id.clone(), now);
+            let (events, info, data_dir, ending) =
+                (self.events.clone(), agent.clone(), self.data_dir.clone(), self.ending.subscribe());
+            self.probes.spawn(probe_agent(events, info, data_dir, ending, round.clone()));
         }
         AgentChoices {
             agents: installed
@@ -703,8 +740,26 @@ impl Core {
         thread: Option<&str>,
         clone: Option<&Path>,
         agent: &str,
-        mut options: StartOptions,
+        options: StartOptions,
     ) -> Result<String, CoreError> {
+        let plan = self.acp_start_plan(thread, clone, agent, options)?;
+        let placed = match self.placed_already(&plan.place).await? {
+            Some(placed) => placed,
+            None => self.place_agent(plan.place.clone()).await?,
+        };
+        self.acp_start_placed(plan, placed).await
+    }
+
+    /// The agent's side's first part of starting an agent: what's asked is
+    /// checked, and where the agent is to run is named for the files' side
+    /// to make ready (ADR 0169).
+    pub(crate) fn acp_start_plan(
+        &mut self,
+        thread: Option<&str>,
+        clone: Option<&Path>,
+        agent: &str,
+        mut options: StartOptions,
+    ) -> Result<StartPlan, CoreError> {
         let info = std::iter::once(registry::local_agent(&silt_exe()))
             .chain(registry::all(&self.data_dir))
             .find(|candidate| candidate.id == agent)
@@ -744,7 +799,7 @@ impl Core {
         {
             return Err(CoreError::Invalid("a chat starts in a folder of its own, not in a thread or clone".into()));
         }
-        let (thread, checkout_id, checkout) = match (thread, clone) {
+        let place = match (thread, clone) {
             (Some(selector), _) => {
                 if options.base.is_some() || options.here || options.visibility.is_some() || continues.is_some() {
                     return Err(CoreError::Invalid(
@@ -755,35 +810,69 @@ impl Core {
                 if self.acp.get(&thread).is_some_and(|run| run.state.running()) {
                     return Err(CoreError::Invalid("an agent is already running in this thread".into()));
                 }
+                Place::Thread(thread)
+            }
+            (None, Some(clone)) => Place::Clone { clone: clone.to_owned(), here: options.here, base: options.base.clone() },
+            (None, None) if options.chat => {
+                if options.preset.is_none() {
+                    options.preset = Some(crate::chats::settings(&self.data_dir).preset);
+                }
+                Place::Chat { prompt: options.prompt.clone().unwrap_or_default(), workspace: workspace.id.as_str().to_owned() }
+            }
+            (None, None) => return Err(CoreError::Invalid("pick a thread or a clone to start the agent in".into())),
+        };
+        Ok(StartPlan { info, options, workspace, attachments, continues, copy_to, reach, place })
+    }
+
+    /// The files' side's part of starting an agent: the thread's checkout,
+    /// with what changed in it meanwhile taken in, or a new thread's.
+    pub(crate) async fn place_agent(&mut self, place: Place) -> Result<AgentPlaced, CoreError> {
+        self.files_side()?;
+        let (thread, checkout_id, checkout) = match place {
+            Place::Thread(thread) => {
                 let (checkout_id, checkout) = self.checkout_for_agent(thread).await?;
                 self.take_in_what_changed_meanwhile(checkout_id).await?;
                 (thread, checkout_id, checkout)
             }
-            (None, Some(clone)) => {
-                let created = self.create_thread(clone, !options.here, false, options.base.as_deref()).await?;
+            Place::Clone { clone, here, base } => {
+                let created = self.create_thread(&clone, !here, false, base.as_deref()).await?;
                 if let Some(commit) = created.head {
                     self.record_bundle(created.family, created.thread, &created.repo, commit, &[]).await?;
                 }
-                if let Some(visibility) = options.visibility.clone() {
-                    self.register_thread_now(created.thread).await?;
-                    self.set_visibility(clone, Some(&created.thread.to_string()), visibility).await?;
-                }
                 (created.thread, created.checkout_id, created.checkout)
             }
-            (None, None) if options.chat => {
-                let folder = crate::chats::new_folder_in(
-                    &self.data_dir,
-                    options.prompt.as_deref().unwrap_or_default(),
-                    Some(workspace.id.as_str()),
-                )?;
+            Place::Chat { prompt, workspace } => {
+                let folder = crate::chats::new_folder_in(&self.data_dir, &prompt, Some(workspace.as_str()))?;
                 let created = self.create_thread(&folder, false, false, None).await?;
-                if options.preset.is_none() {
-                    options.preset = Some(crate::chats::settings(&self.data_dir).preset);
-                }
                 (created.thread, created.checkout_id, created.checkout)
             }
-            (None, None) => return Err(CoreError::Invalid("pick a thread or a clone to start the agent in".into())),
         };
+        Ok(AgentPlaced { thread, checkout_id, checkout })
+    }
+
+    /// The agent's place when it's a checkout the thread already has here,
+    /// which the agent's side of a daemon knows of and asks no one for.
+    pub(crate) async fn placed_already(&mut self, place: &Place) -> Result<Option<AgentPlaced>, CoreError> {
+        let Place::Thread(thread) = place else {
+            return Ok(None);
+        };
+        let Some(checkout) = self.checkouts.values().find(|checkout| checkout.record.thread == *thread) else {
+            return Ok(None);
+        };
+        let (checkout_id, checkout) = (checkout.record.id, checkout.record.path.clone());
+        self.take_in_what_changed_meanwhile(checkout_id).await?;
+        Ok(Some(AgentPlaced { thread: *thread, checkout_id, checkout }))
+    }
+
+    /// The agent's side's second part: the agent started where the files'
+    /// side made ready.
+    pub(crate) async fn acp_start_placed(&mut self, plan: StartPlan, placed: AgentPlaced) -> Result<String, CoreError> {
+        let StartPlan { info, mut options, workspace, attachments, continues, copy_to, reach, place } = plan;
+        let AgentPlaced { thread, checkout_id, checkout } = placed;
+        if let (Place::Clone { clone, .. }, Some(visibility)) = (&place, options.visibility.clone()) {
+            self.register_thread_now(thread).await?;
+            self.set_visibility(clone, Some(&thread.to_string()), visibility).await?;
+        }
         if let Some(chat) = continues
             && let (Some(to), Some(from)) = (&copy_to, self.chat_folder_here(chat))
         {
@@ -871,6 +960,7 @@ impl Core {
                 thought_ms: 0,
                 asking: Vec::new(),
                 questions: Vec::new(),
+                waits: lifecycle::Waits::default(),
                 context: None,
                 error: None,
                 tool_output: HashMap::new(),
@@ -1095,6 +1185,9 @@ impl Core {
         let run = self.acp.get_mut(&thread).expect("checked above");
         // Steering while the agent asks answers its question in your own words.
         let asked = std::mem::take(&mut run.questions);
+        for question in &asked {
+            run.wait_ended(thread, lifecycle::Asked::Question, question.id, "answered");
+        }
         let said = match asked.first() {
             Some(question) => format!("to your question \"{}\": {text}", question.message),
             None => text.to_owned(),
@@ -1354,6 +1447,7 @@ impl Core {
                 return Err(CoreError::Invalid("the agent didn't offer that option".into()));
             }
             run.asking.retain(|asked| asked.id != *id);
+            run.wait_ended(thread, lifecycle::Asked::Permission, *id, if option.is_some() { "answered" } else { "refused" });
             run.auto.unchecked.remove(id);
         }
         if matches!(command, Command::Cancel | Command::Interrupt) {
@@ -1439,8 +1533,7 @@ impl Core {
         let (checkout_id, cwd) = (run.checkout_id, run.checkout.clone());
         let ahead: Vec<PathBuf> = permission.locations.iter().map(|path| cwd.join(path)).collect();
         if !ahead.is_empty()
-            && self.checkouts.contains_key(&checkout_id)
-            && let Err(error) = self.capture_ahead(checkout_id, &ahead).await
+            && let Err(error) = self.read_ahead(checkout_id, &ahead).await
         {
             warn!(%error, "could not read the files a tool call asks to change");
         }
@@ -1474,10 +1567,10 @@ impl Core {
                 if let Some(unanswered) = self.auto_check(thread, permission, said).await
                     && let Some(run) = self.acp.get_mut(&thread)
                 {
-                    run.asking.push(unanswered);
+                    run.ask_person(unanswered);
                 }
             }
-            None => run.asking.push(permission),
+            None => run.ask_person(permission),
         }
     }
 
@@ -1487,7 +1580,7 @@ impl Core {
         self.flush_acp(thread).await?;
         let input = question_input(&question);
         self.record_acp(thread, &acp::tool_call(&question_call(question.id), "AskUserQuestion", "other", Some(&input))).await?;
-        self.acp.get_mut(&thread).expect("caller checked").questions.push(question);
+        self.acp.get_mut(&thread).expect("caller checked").ask_question(question);
         Ok(())
     }
 
@@ -1512,6 +1605,7 @@ impl Core {
             None => None,
         };
         run.questions.retain(|asked| asked.id != id);
+        run.wait_ended(thread, lifecycle::Asked::Question, id, if answers.is_some() { "answered" } else { "declined" });
         send(run, Command::AnswerQuestion { id, answers });
         let result = said.unwrap_or_else(|| "The question was declined.".to_owned());
         self.record_acp(thread, &acp::tool_result(&question_call(id), "completed", Some(&result))).await?;
@@ -1521,7 +1615,11 @@ impl Core {
 
     /// Closes the questions a turn left open, unanswered.
     async fn questions_dropped(&mut self, thread: ThreadId) -> Result<(), CoreError> {
-        let dropped = std::mem::take(&mut self.acp.get_mut(&thread).expect("caller checked").questions);
+        let run = self.acp.get_mut(&thread).expect("caller checked");
+        let dropped = std::mem::take(&mut run.questions);
+        for question in &dropped {
+            run.wait_ended(thread, lifecycle::Asked::Question, question.id, "cancelled");
+        }
         for question in dropped {
             let line = acp::tool_result(&question_call(question.id), "completed", Some("The question went unanswered."));
             self.record_acp(thread, &line).await?;
@@ -2039,7 +2137,7 @@ impl Core {
                     }
                     AgentState::Idle
                 };
-                run.asking.clear();
+                run.permissions_dropped(thread);
                 run.auto.turn_ended();
                 run.tool_kinds.clear();
                 run.tool_said.clear();
@@ -2059,6 +2157,7 @@ impl Core {
                 self.hand_over_reports(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Failed(error)) => run.error = Some(crate::protocol::error_chain(&*error)),
+            AcpEvent::Agent(silt_acp::Event::Milestone(_)) => {}
             AcpEvent::Agent(silt_acp::Event::Exited) => {
                 let run = self.acp.get_mut(&thread).expect("caller checked");
                 run.background.clear();
@@ -2085,7 +2184,7 @@ impl Core {
             self.stop_left_tasks(thread, Some(&session)).await?;
         }
         let run = self.acp.get_mut(&thread).expect("caller checked");
-        run.asking.clear();
+        run.permissions_dropped(thread);
         let session = run.session.clone();
         self.questions_dropped(thread).await?;
         if let Some(id) = session {
@@ -2992,19 +3091,37 @@ async fn probe_agent(
     info: AgentInfo,
     data_dir: PathBuf,
     ending: tokio::sync::watch::Receiver<bool>,
+    round: std::sync::Arc<std::sync::Mutex<lifecycle::Round>>,
 ) {
-    let offered = ask_agent(&info, &data_dir, ending).await;
+    let asked = Instant::now();
+    let (probe, offered) = ask_agent(&info, &data_dir, ending).await;
+    let took = asked.elapsed();
+    lifecycle::probed(&info.id, &probe, took);
+    let done = round.lock().unwrap_or_else(std::sync::PoisonError::into_inner).done(&info.id, &probe, took, Instant::now());
+    if let Some(done) = done {
+        done.log();
+    }
     let _ = events.send(Event::AgentProbed { agent: info.id, offered });
 }
 
-async fn ask_agent(info: &AgentInfo, data_dir: &Path, mut ending: tokio::sync::watch::Receiver<bool>) -> Option<Offered> {
+async fn ask_agent(
+    info: &AgentInfo,
+    data_dir: &Path,
+    mut ending: tokio::sync::watch::Receiver<bool>,
+) -> (lifecycle::Probe, Option<Offered>) {
+    use lifecycle::Probe;
     let command = tokio::select! {
-        command = registry::command(info, data_dir) => command.ok()?,
-        _ = ending.wait_for(|ending| *ending) => return None,
+        command = registry::command(info, data_dir) => match command {
+            Ok(command) => command,
+            Err(error) => return (Probe::Failed(crate::protocol::error_chain(&error)), None),
+        },
+        _ = ending.wait_for(|ending| *ending) => return (Probe::Ending, None),
     };
     let registry::AgentCommand { program, args, env } = command;
     let cwd = data_dir.join("asking-agents");
-    std::fs::create_dir_all(&cwd).ok()?;
+    if let Err(error) = std::fs::create_dir_all(&cwd) {
+        return (Probe::Failed(format!("could not make {}: {error}", cwd.display())), None);
+    }
     let start = Start {
         program,
         args,
@@ -3019,18 +3136,23 @@ async fn ask_agent(info: &AgentInfo, data_dir: &Path, mut ending: tokio::sync::w
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let handle = silt_acp::start(start, sender);
     let ready = tokio::time::timeout(PROBE_WAIT, async {
+        let mut probe = Probe::NothingOffered;
         while let Some(event) = receiver.recv().await {
             match event {
-                silt_acp::Event::Ready { modes, settings, accepts, .. } => return Some(Offered { modes, settings, accepts }),
-                silt_acp::Event::Exited => return None,
+                silt_acp::Event::Ready { modes, settings, accepts, .. } => {
+                    return (Probe::Offered, Some(Offered { modes, settings, accepts }));
+                }
+                silt_acp::Event::SignIn(_) => probe = Probe::NeedsSignIn,
+                silt_acp::Event::Failed(error) => probe = Probe::Failed(crate::protocol::error_chain(&*error)),
+                silt_acp::Event::Exited => break,
                 _ => {}
             }
         }
-        None
+        (probe, None)
     });
-    let offered = tokio::select! {
-        offered = ready => offered.ok().flatten(),
-        _ = ending.wait_for(|ending| *ending) => None,
+    let (probe, offered) = tokio::select! {
+        answered = ready => answered.unwrap_or((Probe::TimedOut, None)),
+        _ = ending.wait_for(|ending| *ending) => (Probe::Ending, None),
     };
     handle.send(Command::Stop);
     // Its processes are ended before it says it exited: `npx`'s `npm exec`
@@ -3043,7 +3165,7 @@ async fn ask_agent(info: &AgentInfo, data_dir: &Path, mut ending: tokio::sync::w
         }
     };
     let _ = tokio::time::timeout(PROBES_ENDING, exited).await;
-    offered
+    (probe, offered)
 }
 
 /// Each agent's modes and settings as kept, by its registry id; none where
@@ -3351,6 +3473,7 @@ pub(crate) fn spawn_agent(
         let registry::AgentCommand { program, args, env } = match registry::command(&info, &data_dir).await {
             Ok(command) => command,
             Err(error) => {
+                lifecycle::not_started(&info.id, thread, &crate::protocol::error_chain(&error));
                 let _ = events.send(Event::Acp { thread, run, event: AcpEvent::Started(Err(error.to_string())) });
                 return;
             }
@@ -3361,6 +3484,7 @@ pub(crate) fn spawn_agent(
         // The registry's and the workspace's variables are meant for the agent;
         // the rest come from the daemon's own environment.
         let given: Vec<(String, String)> = env.into_iter().chain(workspace_env).collect();
+        let mut log = lifecycle::RunLog::new(&info.id, thread, run_secrets(&given, start.mcp.as_ref()), data_dir.clone());
         let inherited = registry::agent_environment(&info.id, &data_dir);
         start.env = inherited.iter().chain(&given).cloned().collect();
         start.memory = memory_folder(&info.id, &start.env, &start.cwd, &data_dir);
@@ -3374,6 +3498,7 @@ pub(crate) fn spawn_agent(
                 Ok(started) => outside = started,
                 Err(error) => {
                     let message = format!("couldn't start {} in Silt's sandbox: {error}", info.name);
+                    lifecycle::not_started(&info.id, thread, &message);
                     let _ = events.send(Event::Acp { thread, run, event: AcpEvent::Started(Err(message)) });
                     return;
                 }
@@ -3384,12 +3509,29 @@ pub(crate) fn spawn_agent(
         let handle = silt_acp::start(start.for_agent(&info.id), sender);
         let _ = events.send(Event::Acp { thread, run, event: AcpEvent::Started(Ok(handle)) });
         while let Some(event) = receiver.recv().await {
+            log.saw(&event, Instant::now());
+            // Only the log reads them: each would cost the agent's side a turn.
+            if matches!(event, silt_acp::Event::Milestone(_)) {
+                continue;
+            }
             let exited = matches!(event, silt_acp::Event::Exited);
             if events.send(Event::Acp { thread, run, event: AcpEvent::Agent(event) }).is_err() || exited {
                 break;
             }
         }
     });
+}
+
+/// What a run's agent is given that the log must not show: its secret
+/// variables, and its token.
+fn run_secrets(given: &[(String, String)], mcp: Option<&silt_acp::McpStart>) -> Vec<String> {
+    let token = mcp.and_then(|mcp| mcp.args.windows(2).find(|pair| pair[0] == "--token").map(|pair| pair[1].clone()));
+    given
+        .iter()
+        .filter(|(name, value)| silt_redact::is_secret_variable(name, value))
+        .map(|(_, value)| value.clone())
+        .chain(token)
+        .collect()
 }
 
 /// How often a browser hears an agent's whole status while it streams
@@ -3408,12 +3550,60 @@ fn streamed_only(run: &AcpRun, event: &AcpEvent) -> Option<(AgentState, Option<S
     adds.then(|| (run.shown(), run.error.clone()))
 }
 
+/// Where an agent is to run, for the files' side to make ready.
+#[derive(Debug, Clone)]
+pub(crate) enum Place {
+    /// The thread's checkout, made from a clone if this machine has none.
+    Thread(ThreadId),
+    /// A new thread of `clone`, in the clone itself with `here`.
+    Clone { clone: PathBuf, here: bool, base: Option<String> },
+    /// A new chat, in a folder of its own.
+    Chat { prompt: String, workspace: String },
+}
+
+/// Where the files' side made an agent's place ready.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentPlaced {
+    pub(crate) thread: ThreadId,
+    pub(crate) checkout_id: CheckoutId,
+    pub(crate) checkout: PathBuf,
+}
+
+/// An agent's start as the agent's side checked it, to go on from once the
+/// files' side has made its place ready (ADR 0169).
+pub(crate) struct StartPlan {
+    info: silt_acp::registry::AgentInfo,
+    options: StartOptions,
+    workspace: silt_workspace::Workspace,
+    attachments: Given,
+    continues: Option<ThreadId>,
+    copy_to: Option<PathBuf>,
+    reach: Option<silt_workspace::Reach>,
+    pub(crate) place: Place,
+}
+
 #[cfg(test)]
 mod tests {
     use silt_store::{AgentRunRecord, Store, ThreadRecord};
     use silt_types::{ActorId, FamilyId};
 
     use super::*;
+
+    #[test]
+    fn a_runs_log_is_cleaned_of_its_secret_variables_and_its_token() {
+        let given = [
+            ("OPENAI_API_KEY".to_owned(), "sk-not-a-real-key-123".to_owned()),
+            ("EDITOR".to_owned(), "vim-but-longer".to_owned()),
+            ("GITHUB_TOKEN_PATH".to_owned(), "/run/secrets/github".to_owned()),
+        ];
+        let mcp = silt_acp::McpStart {
+            command: PathBuf::from("/bin/silt"),
+            args: ["mcp", "--thread", "t1", "--token", "run-token-0123456789"].map(str::to_owned).to_vec(),
+            env: Vec::new(),
+        };
+        assert_eq!(run_secrets(&given, Some(&mcp)), ["sk-not-a-real-key-123", "run-token-0123456789"]);
+        assert_eq!(run_secrets(&given, None), ["sk-not-a-real-key-123"]);
+    }
 
     #[test]
     fn claude_in_a_managed_checkout_keeps_its_clones_memory() {
