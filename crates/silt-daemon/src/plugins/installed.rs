@@ -217,6 +217,43 @@ pub struct PluginView {
     pub hosts: Vec<String>,
     /// A newer version from its git repository, waiting for the person.
     pub update: Option<super::updates::GitUpdate>,
+    /// Values its rules' fields can take, for the person to pick from.
+    #[serde(default)]
+    pub choices: Vec<FieldChoices>,
+}
+
+/// What one of an action's fields can be in an environment, as the API
+/// there says, such as the root fields of a GraphQL API's schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct FieldChoices {
+    pub action: String,
+    pub field: String,
+    pub environment: String,
+    pub values: Vec<String>,
+}
+
+/// The root fields GraphQL API's kept schemas list, per environment:
+/// Query's for `query`, Mutation's and Subscription's for `mutate`.
+fn graphql_choices(data_dir: &Path, installed: &Installed) -> Vec<FieldChoices> {
+    use silt_access::OperationKind;
+    let mut choices = Vec::new();
+    for environment in installed.environments.keys() {
+        let Some(schema) = super::schema_of(data_dir, environment) else { continue };
+        let changes = [OperationKind::Mutation, OperationKind::Subscription];
+        for (action, kinds) in [("query", &[OperationKind::Query][..]), ("mutate", &changes[..])] {
+            let mut values: Vec<String> = kinds.iter().flat_map(|kind| schema.roots(*kind)).collect();
+            values.sort();
+            values.dedup();
+            choices.push(FieldChoices {
+                action: action.into(),
+                field: "root_field".into(),
+                environment: environment.clone(),
+                values,
+            });
+        }
+    }
+    choices
 }
 
 /// Every plugin installed here, as the web UI shows them.
@@ -239,7 +276,9 @@ pub fn views(data_dir: &Path) -> Vec<PluginView> {
             }
             hosts.sort();
             hosts.dedup();
+            let choices = if installed.id == "silt.graphql" { graphql_choices(data_dir, &installed) } else { Vec::new() };
             PluginView {
+                choices,
                 update: updates.iter().find(|update| update.id == installed.id).cloned(),
                 readme: readme(data_dir, &installed.id),
                 trusted: manifest.as_ref().is_some_and(|manifest| trusted.contains(&manifest.publisher)),
@@ -251,14 +290,16 @@ pub fn views(data_dir: &Path) -> Vec<PluginView> {
         .collect()
 }
 
-/// Sets the person's rule for plugin `id`'s `action`, for calls whose
-/// `field` matches `pattern` when given; `None` takes theirs away.
+/// Sets the person's rule for plugin `id`'s `action`, for calls to
+/// `environment` when given, and whose `field` matches `pattern` when given;
+/// `None` takes theirs away.
 pub fn set_rule(
     data_dir: &Path,
     id: &str,
     action: &str,
     rule: Option<silt_plugin::Rule>,
     matching: Option<(String, String)>,
+    environment: Option<String>,
 ) -> Result<(), CoreError> {
     let manifest = manifest(data_dir, id)?;
     let spec = manifest.action(action).ok_or_else(|| CoreError::Invalid(format!("{id} has no action {action}")))?;
@@ -271,11 +312,17 @@ pub fn set_rule(
         }
         None => (None, None),
     };
+    if let Some(environment) = &environment
+        && manifest.environments.is_none()
+    {
+        return Err(CoreError::Invalid(format!("{id} has no environments, so no rule for {environment}")));
+    }
     update(data_dir, id, |record| {
         record.rules.retain(|existing| {
             !(existing.action == action
                 && existing.field == field
                 && existing.pattern == pattern
+                && existing.environment == environment
                 && existing.source == silt_plugin::RuleSource::Yours)
         });
         if let Some(rule) = rule {
@@ -283,6 +330,7 @@ pub fn set_rule(
                 action: action.to_owned(),
                 field,
                 pattern,
+                environment,
                 rule,
                 once: false,
                 source: silt_plugin::RuleSource::Yours,
@@ -478,5 +526,53 @@ mod tests {
         assert!(now.contains("tidewater") && !now.contains("silt"));
         set_trusted(dir.path(), "silt", true).unwrap();
         assert!(trusted(dir.path()).contains("silt"));
+    }
+
+    #[test]
+    fn graphql_rules_pick_from_the_root_fields_its_kept_schema_lists() {
+        let data = tempfile::tempdir().unwrap();
+        ensure_shipped(data.path()).unwrap();
+        update(data.path(), "silt.graphql", |record| {
+            record.environments.insert("staging".into(), Vec::new());
+            record.environments.insert("prod".into(), Vec::new());
+            Ok(())
+        })
+        .unwrap();
+        let object = |name: &str, fields: &[&str]| {
+            let fields: Vec<_> =
+                fields.iter().map(|field| serde_json::json!({"name": field, "type": {"kind": "SCALAR", "name": "ID"}})).collect();
+            serde_json::json!({"name": name, "kind": "OBJECT", "fields": fields})
+        };
+        let schema = serde_json::json!({"data": {"__schema": {
+            "queryType": {"name": "Query"},
+            "mutationType": {"name": "Mutation"},
+            "subscriptionType": {"name": "Subscription"},
+            "types": [
+                object("Query", &["unit"]),
+                object("Mutation", &["deleteUnit", "addUnitDebugCommand"]),
+                object("Subscription", &["unitMoved"]),
+            ],
+        }}});
+        let kept = dir(data.path(), "silt.graphql").join("data");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("staging.schema.json"), schema.to_string()).unwrap();
+        let view = views(data.path()).into_iter().find(|view| view.installed.id == "silt.graphql").unwrap();
+        let picks = |action: &str| {
+            view.choices.iter().find(|choices| choices.action == action && choices.environment == "staging").map(|c| &c.values)
+        };
+        assert_eq!(picks("mutate").unwrap(), &["addUnitDebugCommand", "deleteUnit", "unitMoved"]);
+        assert_eq!(picks("query").unwrap(), &["unit"]);
+        assert!(view.choices.iter().all(|choices| choices.environment != "prod"), "no schema fetched there yet");
+    }
+
+    #[test]
+    fn graphql_rules_never_match_the_operation_name_the_client_chose() {
+        let data = tempfile::tempdir().unwrap();
+        ensure_shipped(data.path()).unwrap();
+        let operation = || Some(("operation".to_string(), "addDebugCommands".to_string()));
+        for rule in [Some(silt_plugin::Rule::Allow), None] {
+            let refused = set_rule(data.path(), "silt.graphql", "mutate", rule, operation(), None).unwrap_err();
+            assert!(refused.to_string().contains("not operation"), "{refused}");
+        }
     }
 }

@@ -541,7 +541,11 @@ export type Effect = { "type": "http", method: string, url: string, body_sha256?
 
 export type EffectChannel = "sockets" | "ssh" | "mcp-process";
 
-export type ScopedRule = { action: string, field?: string | null, pattern?: Glob | null, rule: Rule, 
+export type ScopedRule = { action: string, field?: string | null, pattern?: Glob | null, 
+/**
+ * Only calls to this environment, by name.
+ */
+environment?: string | null, rule: Rule, 
 /**
  * Each call approved on its own; no grant covers it.
  */
@@ -653,7 +657,13 @@ hosts: Array<string>,
 /**
  * A newer version from its git repository, waiting for the person.
  */
-update: GitUpdate | null, };
+update: GitUpdate | null, 
+/**
+ * Values its rules' fields can take, for the person to pick from.
+ */
+choices: Array<FieldChoices>, };
+
+export type FieldChoices = { action: string, field: string, environment: string, values: Array<string>, };
 
 export type GitUpdate = { id: string, 
 /**

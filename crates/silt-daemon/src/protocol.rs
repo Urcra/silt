@@ -1040,6 +1040,9 @@ pub enum Request {
         field: Option<String>,
         #[serde(default)]
         pattern: Option<String>,
+        /// Only for calls to this environment.
+        #[serde(default)]
+        environment: Option<String>,
     },
     /// One of a plugin's settings; `null` resets it.
     PluginSet {
@@ -3535,6 +3538,7 @@ mod tests {
             crate::plugins::PluginActivity::decl(&config),
             crate::plugins::installed::Installed::decl(&config),
             crate::plugins::installed::PluginView::decl(&config),
+            crate::plugins::installed::FieldChoices::decl(&config),
             crate::plugins::updates::GitUpdate::decl(&config),
             crate::plugins::install::Preview::decl(&config),
             silt_plugin::Manifest::decl(&config),

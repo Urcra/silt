@@ -25,7 +25,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 
 pub use ca::Ca;
-pub use graphql::GraphqlRule;
+pub use graphql::{Changes, GraphqlRule};
 pub use rules::{Credential, Rules, matches};
 
 type Body = BoxBody<Bytes, hyper::Error>;

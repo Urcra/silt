@@ -2810,10 +2810,13 @@ struct PluginRuleBody {
     field: Option<String>,
     #[serde(default)]
     pattern: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 async fn plugin_rule(State(web): State<Web>, Path(id): Path<String>, Json(body): Json<PluginRuleBody>) -> HttpResponse {
-    ask(&web, Request::PluginRule { id, action: body.action, rule: body.rule, field: body.field, pattern: body.pattern }).await
+    let PluginRuleBody { action, rule, field, pattern, environment } = body;
+    ask(&web, Request::PluginRule { id, action, rule, field, pattern, environment }).await
 }
 
 #[derive(Deserialize)]

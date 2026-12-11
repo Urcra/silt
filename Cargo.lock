@@ -6495,6 +6495,7 @@ dependencies = [
  "serde_json",
  "silt-access",
  "silt-os",
+ "silt-plugin",
  "silt-workspace",
  "tempfile",
  "thiserror 2.0.21",

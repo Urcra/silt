@@ -693,6 +693,7 @@ Allow, ask or never one of a plugin's actions; with `--where field=pattern`, onl
 - `<ACTION>`
 - `<RULE>`: allow, ask or never; `reset` removes your rule
 - `--where <MATCHING>`
+- `--environment <ENVIRONMENT>`: Only for calls to this environment
 
 ### `silt plugin set`
 
