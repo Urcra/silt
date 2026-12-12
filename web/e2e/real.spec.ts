@@ -89,8 +89,6 @@ function ordinary(count: number) {
   return pool.filter((_, at) => at % step === 0).slice(0, count)
 }
 
-test.describe.configure({ mode: 'serial' })
-
 test('first load: the thread list, its scrolling and its filter', async ({ page }) => {
   test.setTimeout(5 * 60_000)
   await open(page, '/threads')
@@ -235,6 +233,59 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
   report('web.real.switch.behind_slow', behind.drawn, 'ms', 200, `small thread clicked 30 ms after the heaviest; ${behind.split}`)
 })
 
+/** Past this, a jump to a thread's ends is taken for a page that stopped answering. */
+const JUMP_DEADLINE_MS = 90_000
+
+/** `promise`'s value, or `undefined` once `ms` pass without one. */
+async function deadline<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), ms)))
+  try {
+    return await Promise.race([promise, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Scrolls an open thread to its very start, then back to its end, reporting how long each took. */
+async function jumpToEnds(page: Page, which: string): Promise<true> {
+  const history = page.getByTestId('history')
+  const scroller = history.locator('xpath=ancestor::*[contains(@class,"overflow-y-auto") or contains(@class,"overflow-auto")][1]')
+  await history.click({ position: { x: 5, y: 5 }, timeout: 2000 }).catch(() => undefined)
+  let jumpStart = await now(page)
+  await scroller.evaluate((el) => el.scrollTo({ top: 0 }))
+  const reachedTop = await page
+    .waitForFunction(
+      () => {
+        const el = document.querySelector('[data-testid="history"]')?.closest('.overflow-y-auto, .overflow-auto')
+        if (!el) return false
+        if (el.scrollTop > 50) el.scrollTo({ top: 0 })
+        return document.querySelector('[data-testid="history"] [data-index="0"]') !== null && el.scrollTop <= 50
+      },
+      undefined,
+      { timeout: 60_000, polling: 100 },
+    )
+    .then(() => true)
+    .catch(() => false)
+  const toTop = (await now(page)) - jumpStart
+  report(
+    `web.real.jump.top.${which}`,
+    reachedTop ? toTop : 60_000,
+    'ms',
+    1000,
+    reachedTop ? '' : 'never reached its start in 60 s',
+  )
+  jumpStart = await now(page)
+  await scroller.evaluate((el) => el.scrollTo({ top: el.scrollHeight }))
+  await page.keyboard.press('End')
+  await page.waitForTimeout(50)
+  await settled(page, 300)
+  const toEnd = (await now(page)) - jumpStart
+  const endBlocked = await blocked(page, jumpStart)
+  report(`web.real.jump.end.${which}`, endBlocked.total, 'ms', 200, `blocked; settled after ${toEnd.toFixed(0)} ms`)
+  return true
+}
+
 for (const which of ['heaviest', 'longest'] as const) {
   test(`opening the ${which} thread: first paint, scrolling, memory, and jumping to its ends`, async ({ page }) => {
     test.setTimeout(10 * 60_000)
@@ -298,40 +349,17 @@ for (const which of ['heaviest', 'longest'] as const) {
     report(`web.real.open.${which}.tab`, tabMb(), 'MB', 400, "the renderer's PSS")
     report(`web.real.open.${which}.dom`, after.nodes, 'nodes', 15_000)
 
-    // To its very start and back to its end, as Home and End do.
-    const scrollEl = scroller
-    await history.click({ position: { x: 5, y: 5 } }).catch(() => undefined)
-    let jumpStart = await now(page)
-    await scrollEl.evaluate((el) => el.scrollTo({ top: 0 }))
-    const reachedTop = await page
-      .waitForFunction(
-        () => {
-          const el = document.querySelector('[data-testid="history"]')?.closest('.overflow-y-auto, .overflow-auto')
-          if (!el) return false
-          if (el.scrollTop > 50) el.scrollTo({ top: 0 })
-          return document.querySelector('[data-testid="history"] [data-index="0"]') !== null && el.scrollTop <= 50
-        },
-        undefined,
-        { timeout: 60_000, polling: 100 },
+    // To its very start and back to its end, as Home and End do. A page that stops answering on the way is reported
+    // as that, rather than holding the run until its timeout and the specs after it.
+    const jumped = await deadline(jumpToEnds(page, which), JUMP_DEADLINE_MS)
+    if (jumped === undefined)
+      report(
+        `web.real.jump.top.${which}`,
+        JUMP_DEADLINE_MS,
+        'ms',
+        1000,
+        `the page stopped answering within ${JUMP_DEADLINE_MS / 1000} s`,
       )
-      .then(() => true)
-      .catch(() => false)
-    const toTop = (await now(page)) - jumpStart
-    report(
-      `web.real.jump.top.${which}`,
-      reachedTop ? toTop : 60_000,
-      'ms',
-      1000,
-      reachedTop ? '' : 'never reached its start in 60 s',
-    )
-    jumpStart = await now(page)
-    await scrollEl.evaluate((el) => el.scrollTo({ top: el.scrollHeight }))
-    await page.keyboard.press('End')
-    await page.waitForTimeout(50)
-    await settled(page, 300)
-    const toEnd = (await now(page)) - jumpStart
-    const endBlocked = await blocked(page, jumpStart)
-    report(`web.real.jump.end.${which}`, endBlocked.total, 'ms', 200, `blocked; settled after ${toEnd.toFixed(0)} ms`)
   })
 }
 
