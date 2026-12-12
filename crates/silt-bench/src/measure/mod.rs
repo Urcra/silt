@@ -1,7 +1,10 @@
 mod blobs;
 mod capture;
 mod daemon;
+mod handoff;
 mod hook;
+mod hosted;
+mod multi;
 mod pages;
 mod real_shape;
 mod rescan;
@@ -25,6 +28,17 @@ use crate::budgets::{
     REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT,
     REAL_START_FILES, REAL_THREADS, RECORD_HOOK, RECORD_HOOK_DAEMONLESS, RECORD_IMPORT, REPO_DISK, REPO_MEMORY, REPO_RESTART,
     REPO_START, REPO_VIEW, SHEET_EVAL, STORE_SIZE, SYNC_PULL, SYNC_PUSH,
+};
+// More than one machine, and the server (ADR 0180).
+use crate::budgets::{
+    APP_REAL_INBOX, APP_REAL_MR, APP_REAL_MRS, APP_REAL_OPEN_HEAVIEST, APP_REAL_OPEN_SMALL, APP_REAL_OPEN_TYPICAL,
+    APP_REAL_PROJECTS, APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE,
+    MULTI_MR_MERGE, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST,
+    MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL,
+    MULTI_NEW_SYNCED, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
+    MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
+    MULTI_SWITCH, SERVER_FANOUT, SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ,
+    SERVER_MEMORY_REAL, SERVER_START_REAL,
 };
 use crate::fixtures::{Fixtures, TreeSize};
 use crate::generate::Scale;
@@ -60,10 +74,14 @@ pub enum Scenario {
     Blobs,
     /// A store shaped like one person's real use (ADR 0175).
     RealShape,
+    /// That store moving between machines through a server (ADR 0180).
+    Handoff,
+    /// A server holding that store, for several people and machines (ADR 0180).
+    Hosted,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Hook,
         Self::Rescan,
         Self::Daemon,
@@ -75,6 +93,8 @@ impl Scenario {
         Self::LargeFolder,
         Self::Blobs,
         Self::RealShape,
+        Self::Handoff,
+        Self::Hosted,
     ];
 
     pub fn budgets(self) -> &'static [&'static str] {
@@ -115,6 +135,52 @@ impl Scenario {
                 REAL_MEMORY_SETTLED,
                 REAL_IDLE,
             ],
+            Self::Handoff => &[
+                MULTI_PUSH_FIRST,
+                MULTI_NEW_LISTED,
+                MULTI_NEW_SHOW_SMALL,
+                MULTI_NEW_SHOW_TYPICAL,
+                MULTI_NEW_SHOW_HEAVIEST,
+                MULTI_NEW_RESUME_SMALL,
+                MULTI_NEW_RESUME_TYPICAL,
+                MULTI_NEW_RESUME_HEAVIEST,
+                MULTI_NEW_SYNCED,
+                MULTI_NEW_MEMORY,
+                MULTI_LIVE,
+                MULTI_RESUME_CURRENT_SMALL,
+                MULTI_RESUME_CURRENT_TYPICAL,
+                MULTI_RESUME_CURRENT_HEAVIEST,
+                MULTI_PUSH_DAY,
+                MULTI_RESUME_BEHIND_SMALL,
+                MULTI_RESUME_BEHIND_TYPICAL,
+                MULTI_RESUME_BEHIND_HEAVIEST,
+                MULTI_CATCHUP,
+                MULTI_SWITCH,
+                MULTI_POLL,
+                MULTI_FORK,
+                MULTI_MR_REACH,
+                MULTI_MR_VIEW,
+                APP_REAL_MR,
+                MULTI_MR_MERGE,
+            ],
+            Self::Hosted => &[
+                SERVER_START_REAL,
+                SERVER_MEMORY_REAL,
+                APP_REAL_THREADS,
+                APP_REAL_OPEN_SMALL,
+                APP_REAL_OPEN_TYPICAL,
+                APP_REAL_OPEN_HEAVIEST,
+                APP_REAL_SEARCH,
+                APP_REAL_INBOX,
+                APP_REAL_MRS,
+                APP_REAL_PROJECTS,
+                APP_REAL_THREADS_OTHER,
+                SERVER_MEMORY_READ,
+                SERVER_FANOUT,
+                SERVER_FANOUT_CPU,
+                SERVER_FANOUT_MEMORY,
+                SERVER_LIVE_FANOUT,
+            ],
         }
     }
 
@@ -154,6 +220,8 @@ impl Scenario {
                 real_shape::measure(silt, root.path(), fixtures.root(), options.profile, options.scale, options.daemon_memory)
                     .await
             }
+            Self::Handoff => handoff::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::Hosted => hosted::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
         };
         if keep {
             eprintln!("silt-bench: kept {self:?} in {}", root.keep().display());
