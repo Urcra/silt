@@ -19,6 +19,11 @@ use crate::protocol::{BinaryConflict, MrDetails, MrFile, MrGuide, MrSide, MrSumm
 use crate::transcripts::native_entries;
 use crate::views::{ChangeToRead, FileChange, Only};
 
+/// Files a generated merge request summary names: one naming all 20,000
+/// of a build's files was 20,000 elements on the request's page, and went
+/// into the target's history with the merge.
+const NAMED_FILES: usize = 20;
+
 /// Longest agent message quoted in a generated merge request summary.
 const QUOTE_CHARS: usize = 600;
 
@@ -851,14 +856,23 @@ fn kept_side(now: Option<&FileView>, ours: &FileChange, theirs: &FileChange) -> 
 
 /// The files and the fork's last agent message, for a merge request whose
 /// author gave no summary.
-fn generated_summary(family: &Family, thread: ThreadId, files: &[String]) -> String {
+/// A generated summary's first line: the files it changes, the first
+/// [`NAMED_FILES`] by name.
+fn files_changed(files: &[String]) -> String {
     // As code, so a path such as `calc/__init__.py` isn't read as Markdown's bold.
-    let named: Vec<String> = files.iter().map(|file| format!("`{file}`")).collect();
-    let mut summary = match &named[..] {
+    let named: Vec<String> = files.iter().take(NAMED_FILES).map(|file| format!("`{file}`")).collect();
+    match &named[..] {
         [] => "No file changes.".to_owned(),
         [file] => format!("Changes {file}."),
-        files => format!("Changes {} files: {}.", files.len(), files.join(", ")),
-    };
+        named if files.len() > NAMED_FILES => {
+            format!("Changes {} files, among them {}, and {} more.", files.len(), named.join(", "), files.len() - NAMED_FILES)
+        }
+        named => format!("Changes {} files: {}.", files.len(), named.join(", ")),
+    }
+}
+
+fn generated_summary(family: &Family, thread: ThreadId, files: &[String]) -> String {
+    let mut summary = files_changed(files);
     let mut transcripts = Transcripts::default();
     let own: Vec<Entry> = family
         .history(thread)
@@ -1091,6 +1105,18 @@ fn mr_summary(request: &MergeRequest, fork_moved_ms: Option<i64>) -> MrSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generated_summary_names_the_first_files_of_many() {
+        let files = |count: usize| (0..count).map(|n| format!("f{n}")).collect::<Vec<_>>();
+        assert_eq!(files_changed(&files(0)), "No file changes.");
+        assert_eq!(files_changed(&files(1)), "Changes `f0`.");
+        assert_eq!(files_changed(&files(2)), "Changes 2 files: `f0`, `f1`.");
+        let many = files_changed(&files(20_001));
+        assert!(many.starts_with("Changes 20001 files, among them `f0`, `f1`,"), "{many}");
+        assert!(many.ends_with("`f19`, and 19981 more."), "{many}");
+        assert_eq!(many.matches('`').count(), 2 * NAMED_FILES);
+    }
 
     #[test]
     fn overlapping_edits_are_hinted_and_separate_ones_are_not() {

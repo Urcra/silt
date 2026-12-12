@@ -579,6 +579,27 @@ function Approval({
 
 type MrTab = 'changes' | 'conversation' | 'review'
 
+/** Characters of a request's summary shown before Show the whole summary. */
+const SUMMARY_SHOWN = 2000
+
+/** A request's summary: one written before summaries named only their first files named every file, as many
+ * elements as a build has files. */
+function Summary({ text }: { text: string }) {
+  const [whole, setWhole] = useState(false)
+  const long = text.length > SUMMARY_SHOWN
+  const shown = long && !whole ? `${text.slice(0, text.lastIndexOf(',', SUMMARY_SHOWN) + 1 || SUMMARY_SHOWN)} …` : text
+  return (
+    <div className="flex max-w-[720px] flex-col items-start gap-1">
+      <Markdown text={shown} />
+      {long && !whole && (
+        <Button variant="ghost" size="sm" onClick={() => setWhole(true)}>
+          Show the whole summary
+        </Button>
+      )}
+    </div>
+  )
+}
+
 /** A merge request's files one at a time, as a phone reviews them (the Phone — review a diff board). */
 function PhoneFiles({
   id,
@@ -876,7 +897,7 @@ export function MergeRequest({ id }: { id: string }) {
             {forkThread?.owner ?? 'Someone'} opened it <span data-volatile>{ago(Number(mr.opened_ms), now)}</span>
           </span>
         </p>
-        {mr.summary && <Markdown text={mr.summary} className="max-w-[720px]" />}
+        {mr.summary && <Summary text={mr.summary} />}
         {(open || details.data.guide) && (
           <ChangeGuide id={id} guide={details.data.guide} act={act} files={files.map((file) => file.path)} decided={!open} />
         )}
