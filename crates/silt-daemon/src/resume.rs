@@ -539,26 +539,24 @@ impl Core {
     /// lacks a git blob can try again later. A delta that can't apply is
     /// skipped, as at startup.
     pub(crate) fn project_family(&mut self, family_id: FamilyId, repo: &Repo) -> Result<(), CoreError> {
-        if !self.families.knows(&family_id) || self.families.contains_key(&family_id) {
+        if !self.project_here(family_id, repo)? {
             return Ok(());
         }
         // The daemon's other side holds the family as deltas too, and is
-        // about to be asked for what needs it projected: it projects its
-        // copy meanwhile, rather than after this one.
-        if let Some(other) = &self.other {
-            let root = repo.root().to_owned();
-            other.send(move |core| {
-                Box::pin(async move {
-                    let projected =
-                        Repo::discover(&root).map_err(CoreError::from).and_then(|repo| core.project_family(family_id, &repo));
-                    if let Err(error) = projected {
-                        warn!(%error, family = %family_id, "could not project the family on the daemon's other side");
-                    }
-                })
-            });
+        // about to be asked for what needs it projected: it's handed a copy
+        // of this projection rather than replay every delta itself (#666).
+        if let (Some(other), Some(family)) = (&self.other, self.families.loaded(&family_id)) {
+            let (family, root) = (Box::new(family.clone()), repo.root().to_owned());
+            other.send(move |core| Box::pin(async move { core.take_projection(family_id, family, &root) }));
         }
+        Ok(())
+    }
+
+    /// Projects the family held as deltas here, reading git blobs from
+    /// `repo`. Whether it did: it's projected already, or not here at all.
+    fn project_here(&mut self, family_id: FamilyId, repo: &Repo) -> Result<bool, CoreError> {
         let Some(deltas) = self.families.raw(&family_id) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut family = Family::new();
         for delta in deltas {
@@ -573,7 +571,28 @@ impl Core {
             crate::load::Loaded::Projected { family: Box::new(family), covered: 0, outdated: false },
             Some(repo.root().to_owned()),
         );
-        Ok(())
+        Ok(true)
+    }
+
+    /// Holds the other side's projection of a family this side holds as
+    /// deltas, when it was projected from exactly those: else this side
+    /// projects its own.
+    fn take_projection(&mut self, family_id: FamilyId, family: Box<Family>, root: &Path) {
+        let last = |log: &[Delta]| log.last().map(|delta| delta.span.first());
+        let Some(same) =
+            self.families.raw(&family_id).map(|deltas| deltas.len() == family.log_len() && last(deltas) == last(family.log()))
+        else {
+            return;
+        };
+        if same {
+            let loaded = crate::load::Loaded::Projected { family, covered: 0, outdated: false };
+            self.families.hold(family_id, loaded, Some(root.to_owned()));
+            return;
+        }
+        let projected = Repo::discover(root).map_err(CoreError::from).and_then(|repo| self.project_here(family_id, &repo));
+        if let Err(error) = projected {
+            warn!(%error, family = %family_id, "could not project the family on the daemon's other side");
+        }
     }
 
     pub(crate) async fn take_lease(&mut self, thread: ThreadId) -> Result<(), CoreError> {
