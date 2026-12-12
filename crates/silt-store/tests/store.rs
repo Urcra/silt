@@ -89,7 +89,7 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
         let to = usize::try_from(seqs.end).unwrap_or(usize::MAX).min(appended.len());
         let pooled = store.stored_deltas_in(FAMILY, seqs.clone()).await.expect("reads");
         let off_the_pool = store.delta_reader().stored_in(FAMILY, seqs.clone()).expect("reads off the pool");
-        assert_eq!(off_the_pool.len(), to - from, "{seqs:?}");
+        assert!(off_the_pool.len() >= to - from, "{seqs:?}: the chunk holding the last may hold more");
         assert_eq!(off_the_pool.len(), pooled.len(), "{seqs:?}");
         assert_eq!(off_the_pool.decode(0..to - from).expect("decodes"), appended[from..to], "{seqs:?}");
     }

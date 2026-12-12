@@ -280,6 +280,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_family_loaded_from_its_snapshot_reads_its_log_from_the_store_and_a_history_without_keeping_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path()).await.expect("opens");
+        let family_id = FamilyId(7);
+        let repo_dir = tempfile::tempdir().expect("temp dir");
+        let repo = Repo::init(repo_dir.path()).expect("inits");
+        let thread = silt_store::ThreadRecord {
+            id: ThreadId(1),
+            family: family_id,
+            repo_root: repo_dir.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let stored = typed(4);
+        store.append_deltas(family_id, &stored).await.expect("stores");
+        let (mut family, _) = replay(None, stored.clone(), &mut HashMap::new(), None);
+        save_snapshot(&store, family_id, &mut family).await.expect("saves");
+        let Loaded::Projected { family, covered, .. } = family_unread(&store, family_id, Some(&repo)).await.expect("loads")
+        else {
+            panic!("a family with a clone is projected");
+        };
+        assert_eq!(covered, 5);
+        assert!(!family.log_decoded(), "its log is left unread");
+        let held = family.held_bytes();
+        crate::history::read_whole(&family, ThreadId(1));
+        assert!(!family.log_decoded(), "and stays so once a history is read whole");
+        assert_eq!(family.held_bytes(), held);
+        assert_eq!(family.log(), stored, "read from the store when something reads it");
+        assert!(family.held_bytes() > held);
+    }
+
+    #[tokio::test]
     async fn a_family_whose_snapshot_names_a_file_not_stored_is_replayed() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Store::open(dir.path()).await.expect("opens");

@@ -89,11 +89,18 @@ impl Core {
         let Some(family) = self.families.get(&family_id) else {
             return self.diff_stats(thread, turns, base, hide);
         };
-        let log = family.log();
-        let (len, last) = (log.len(), log.last().map(|delta| delta.span));
+        // What's known of the log without reading it whole, which for a long
+        // family left read is gigabytes held (#650).
+        let len = family.log_len();
+        let last = len.checked_sub(1).and_then(|at| family.log_since(at)).and_then(|tail| tail.first()).map(|delta| delta.span);
         if let Some(kept) = self.kept_stats.0.get_mut(&asked) {
-            let grown_only = kept.len <= len && (kept.len == 0 || log.get(kept.len - 1).map(|delta| delta.span) == kept.last);
-            if grown_only && kept.at.elapsed() < KEPT_FOR && log[kept.len..].iter().all(changes_no_diff) {
+            let same_last = match kept.len.checked_sub(1) {
+                None => true,
+                Some(at) => family.log_since(at).and_then(|tail| tail.first()).map(|delta| delta.span) == kept.last,
+            };
+            let grown_only = kept.len <= len && same_last;
+            let added_no_diff = family.log_since(kept.len).is_some_and(|added| added.iter().all(changes_no_diff));
+            if grown_only && kept.at.elapsed() < KEPT_FOR && added_no_diff {
                 (kept.len, kept.last) = (len, last);
                 return Ok(kept.stats.clone());
             }
