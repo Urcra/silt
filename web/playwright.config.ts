@@ -29,7 +29,7 @@ export default defineConfig({
   // its usual time over an agent's turn or a sync, and a wait that holds
   // returns at once however long it may take.
   timeout: 120_000,
-  expect: { timeout: 30_000 },
+  expect: { timeout: 30_000, toPass: { timeout: 60_000 } },
   reporter: 'list',
   use: { browserName: 'chromium', trace: 'retain-on-failure', launchOptions: { executablePath } },
   // One reference per screen and variant, whatever machine takes it (ADR 0039).

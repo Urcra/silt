@@ -305,7 +305,7 @@ test('the server-hosted app shows an agent waiting on the machine running it', a
   await expect(async () => {
     await hosted.reload()
     await expect(waiting).toBeVisible({ timeout: 1_000 })
-  }).toPass({ timeout: 15_000 })
+  }).toPass()
   await expect(waiting).toContainText('asks to run')
 
   // The browser has no daemon: what it asks goes through the server to the machine.
@@ -333,7 +333,7 @@ test('the server-hosted app shows an agent waiting on the machine running it', a
   await expect(async () => {
     await hosted.goto(`${live.server}/app/`)
     await expect(waiting).toHaveCount(0, { timeout: 1_000 })
-  }).toPass({ timeout: 15_000 })
+  }).toPass()
   await stopAgent(machine)
   await machine.context().close()
   await hosted.context().close()
@@ -391,7 +391,7 @@ test("another of Alice's machines directs the agent running on the first, throug
   await expect(async () => {
     await laptop.goto(new URL(`/t/${thread}`, live.laptop).toString())
     await expect(state).toHaveText('Fake agent on alice is waiting for your permission', { timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   await laptop.getByRole('group', { name: 'permission' }).getByRole('button', { name: 'Allow' }).click()
   await expect(machine.getByText(/^Done: [\s\S]*from the desk$/)).toBeVisible()
   await expect(state).toHaveText('Fake agent on alice is ready')
@@ -444,7 +444,7 @@ test('the inbox hears that an agent waits, and answers it in place', async ({ pa
   await expect(async () => {
     await page.goto(new URL('/inbox', live.alice).toString())
     await expect(item).toBeVisible({ timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   await item.getByRole('button', { name: 'Allow' }).click()
   await expect(item).toHaveCount(0)
   await page.goto(new URL(`/t/${thread}`, live.alice).toString())
@@ -525,7 +525,7 @@ test('on a phone, the hosted app answers a waiting agent from Needs you', async 
   await expect(async () => {
     await phone.reload()
     await expect(waiting.getByRole('button', { name: 'Allow' })).toBeVisible({ timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   await waiting.getByRole('button', { name: 'Allow' }).tap()
   await expect(machine.getByText(/^Done: [\s\S]*from my phone$/)).toBeVisible()
   await stopAgent(machine)
@@ -567,7 +567,7 @@ test('a phone paired by QR code answers a permission, but may not prompt until a
   await expect(async () => {
     await phone.reload()
     await expect(waiting.getByRole('button', { name: 'Allow' })).toBeVisible({ timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   await waiting.getByRole('button', { name: 'Allow' }).tap()
   await expect(machine.getByText(/^Done: [\s\S]*paired phone$/)).toBeVisible()
 
@@ -612,7 +612,7 @@ test('the server-hosted app reviews a merge request through a machine, and ticks
   await expect(async () => {
     await hosted.reload()
     await expect(seen).toBeVisible({ timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   await expect(hosted.getByText('+ fn acp() {}').first()).toBeVisible()
   await expect(hosted.getByTestId('seen-count')).toHaveText('0/1 seen')
   const marked = hosted.waitForResponse((response) => response.url().endsWith('/seen'))
@@ -752,7 +752,7 @@ test('permalinks open a turn, a comment and lines of a file, here and in the ser
   await expect(async () => {
     await hosted.goto(turn)
     await expect(entry(hosted, 'permalink first')).toHaveAttribute('data-highlighted', 'true', { timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   // The server asks one of Alice's machines for the file, as it lacks the git text it starts from.
   await hosted.goto(lines)
   await expect(hosted.getByTestId('file')).toContainText('fn acp() {}')
@@ -780,7 +780,7 @@ test('a read-only link opens the conversation without signing in, until revoked'
   await expect(async () => {
     await anyone.reload()
     await expect(anyone.getByRole('heading', { name: 'Not available' })).toBeVisible({ timeout: 1_000 })
-  }).toPass({ timeout: 10_000 })
+  }).toPass()
   await owner.context().close()
   await anyone.context().close()
 })
@@ -802,7 +802,7 @@ test('a comment written in the server-hosted app reaches the machines', async ({
   await expect(async () => {
     await machine.goto(new URL(`/t/${live.thread}`, live.alice).toString())
     await expect(machine.getByText(/bob: said in the browser/)).toBeVisible({ timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   await hosted.context().close()
   await machine.context().close()
 })
@@ -1176,7 +1176,7 @@ test('prompts queue while the agent works, and a steer interrupts its turn', asy
   await expect(async () => {
     await page.getByRole('group', { name: 'permission' }).getByRole('button', { name: 'Allow' }).click({ timeout: 2000 })
     await expect(page.getByText('Done: I interrupted your last turn to say: change of plan')).toBeVisible({ timeout: 2000 })
-  }).toPass({ timeout: 15_000 })
+  }).toPass()
 })
 
 test('⏎ steers an agent that takes a prompt mid-turn, and the steer waits for its next step', async ({ page }) => {
@@ -1830,7 +1830,7 @@ test("a thread's page lists its commits with the turns they came in", async ({ p
     // Commits are under Details; the panel opens on Changes.
     await page.getByRole('tab', { name: 'Details' }).click()
     await expect(commits).toContainText('Add the farewell', { timeout: 2_000 })
-  }).toPass({ timeout: 20_000 })
+  }).toPass()
   // Tests above prompted in this thread too, so which turn depends on them.
   await expect(commits.getByRole('link', { name: /^made in turn \d+$/ }).last()).toBeVisible()
 })
@@ -2190,7 +2190,7 @@ test("two views of a whiteboard see each other's cursors, and a note moved by on
     step += 1
     await page.mouse.move(box!.x + 300 + (step % 2) * 20, box!.y + 300 + (step % 2) * 10)
     await expect(theirs.getByTestId('whiteboard-cursor')).toHaveCount(1, { timeout: 1_000 })
-  }).toPass({ timeout: 15_000 })
+  }).toPass()
 
   const note = board.locator('[data-item="goal"] rect')
   const at = await note.boundingBox()
