@@ -1,5 +1,5 @@
 import { expect, test, vi } from 'vitest'
-import { ago, agoWithSuffix, resetsAt } from './time'
+import { ago, resetsAt } from './time'
 
 test('times read as dense lists say them', () => {
   const now = Date.UTC(2026, 9, 22, 12)
@@ -12,19 +12,21 @@ test('times read as dense lists say them', () => {
   expect(ago(now + 5_000, now)).toBe('just now')
 })
 
-test('relative sidebar times get an ago suffix, but date-first locale dates do not', () => {
+test('relative sidebar times get an ago suffix, but date-first locale dates do not', async () => {
   const now = Date.UTC(2026, 9, 10)
   const date = Date.UTC(2026, 8, 10)
-  const original = Date.prototype.toLocaleDateString
-  const locale = vi.spyOn(Date.prototype, 'toLocaleDateString').mockImplementation(function (this: Date, _locales, options) {
-    return original.call(this, 'fr-FR', options)
+  const Original = Intl.DateTimeFormat
+  const locale = vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(function (_locales, options) {
+    return new Original('fr-FR', options)
   })
-
+  // The formatter is built once, on first use: a fresh copy of the module builds it in French.
+  vi.resetModules()
   try {
-    const calendarDate = ago(date, now)
+    const fresh = await import('./time')
+    const calendarDate = fresh.ago(date, now)
     expect(calendarDate).toMatch(/^\d/)
-    expect(agoWithSuffix(date, now)).toBe(calendarDate)
-    expect(agoWithSuffix(now - 4 * 60_000, now)).toBe('4m ago')
+    expect(fresh.agoWithSuffix(date, now)).toBe(calendarDate)
+    expect(fresh.agoWithSuffix(now - 4 * 60_000, now)).toBe('4m ago')
   } finally {
     locale.mockRestore()
   }
