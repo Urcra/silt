@@ -16,7 +16,7 @@ A hit needs three things its family's log has:
 Each thread's summary already parses every line of its own conversation as its family's log grows (`ThreadFold`, ADR 0117), and keeps what it read in the family's digest.
 
 ## Decision
-**A search row keeps its delta's time and its kind** beside its thread (`search_threads.time_ms`, `search_threads.kind`), written with the row. A row written before has neither: its hit is timed from its delta alone, read by id, and ranked by the index's own row as before.
+**A search row keeps its delta's time and its kind** beside its thread (`search_threads.time_ms`, `search_threads.kind`), written with the row. A row written before has neither: its hit goes untimed, and is ranked by the index's own row as before, until the background below writes both.
 
 The kind ranks the rows: what was said (the prompt, the answer) comes before the tools' input and output. Read from the index's own row, it sits after the row's text, so ranking a word in most rows read every matching row's text, tool results and screenshots' base64 included. On the `full` store, for a word in 142,000 of 220,000 rows, that query took 3.1 s from a cold page cache and 0.43 s warm. With the kind read beside the thread, it took 0.33 s and 0.12 s, with the same 50 rows in the same order.
 
@@ -24,7 +24,9 @@ The kind ranks the rows: what was said (the prompt, the answer) comes before the
 
 **The digest keeps each thread's placing** (`ThreadDigest::placing`). A search places a hit from its family's digest. For a held family whose log grew since its digest, it places it from the fold its thread list keeps anyway. Neither reads the log again.
 
-**A family is read only when its digest predates this.** A digest without placings or docs is read from the store off the core: a window of 512 deltas decoded at a time, each folded per thread and dropped, within 256 MiB of stored bytes that searches read at once (a larger family is read alone). The whole log is read only for a family with page data, as docs' and sheets' text needs it. What's read is written back into the digest, so each such family is read once, not at every search.
+**A search never reads a family.** A hit in a family that neither its digest nor a held family's fold places, as after an update, goes unplaced, and that family's docs go unsearched, until it's placed.
+
+**Families whose digests predate this are placed in the background.** The agent's side lists them as it reads its digests at start, and places them one family at a time, off the core: a page of a thousand deltas at a time (a stored chunk's worth, so a page holds at most two chunks, not the family's), each folded per thread and dropped. The whole log is read only for a family with page data, as docs' and sheets' text needs it. Each family's placings and docs are kept in its digest as it's read, and its older search rows get their times and kinds. Requests are answered meanwhile, and searches answer from what's placed so far. A first search after updating once read those families itself, the hits' two at a time: 28.7 s and a 4.19 GiB peak at `full` (#689).
 
 Placing differs from the history ADR 0176 read in one way: a compaction in work a pull brought in from upstream no longer marks the thread's hits before it as before a compaction. It was the upstream agent's context, not this thread's.
 
@@ -42,6 +44,6 @@ In a Claude Code cloud session (4 cores), on stores generated and warmed by this
 
 ## Consequences
 - A search reads no family when the digests hold placings: it costs the index's query, the servers', and picking the hits.
-- The first search on a store whose digests predate this reads the families its hits are in once, one window at a time; each digest keeps what was read.
+- On the first start after updating, searches answer at once, with fewer hits placed, timed and docs found until the background has placed every family. `real.search.upgraded` and `real.memory.upgraded` measure that start, on a copy of the store rewritten as an older build left it.
 - Each digest holds a few numbers per turn and compaction of each of its threads.
-- Hits whose index rows predate this read their own deltas to be timed, one at a time; rows written since need none.
+- The background reads every older family once, for as long as reading it takes; its memory is a page's chunks plus what's folded, until #676's streaming reader replaces the page reads.
