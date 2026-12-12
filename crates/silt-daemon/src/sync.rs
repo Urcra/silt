@@ -606,7 +606,7 @@ impl Core {
                 self.save_sync(family.id).await;
             }
         }
-        let before = self.heard().then(|| self.listed_state());
+        let before = self.listing_followed().then(|| self.listed_state());
         let remote_threads: HashSet<_> = listing.threads.iter().map(|thread| thread.id).collect();
         self.follow_trash(&deleted, &purged, &remote_threads, requested).await;
         let mut visibility: HashMap<ThreadId, silt_proto::Visibility> = self

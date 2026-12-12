@@ -479,6 +479,7 @@ pub struct Core {
     pub(crate) sample_stops: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What changed, for browsers listening (ADR 0021).
     pub(crate) bus: tokio::sync::broadcast::Sender<crate::protocol::BusEvent>,
+    pub(crate) listing: std::sync::Arc<crate::listing::Listing>,
     /// Phones on the local network (ADR 0112).
     pub(crate) lan: crate::lan::Lan,
     /// How each thread's agent stands as last stored (ADR 0022).
@@ -981,6 +982,7 @@ impl Core {
         });
         let models = std::sync::Arc::new(crate::models::LocalModelsHere::new(data_dir, store.clone()));
         let bus = front.bus().clone();
+        let listing = std::sync::Arc::clone(front.listing());
         let loader = if resident { Some(crate::families::Loader::start(data_dir, pulse.loads())?) } else { None };
         let mut core = Self {
             lan: crate::lan::Lan::new(data_dir, bus.clone()),
@@ -1083,6 +1085,7 @@ impl Core {
             page_clients: std::sync::Arc::default(),
             rooms: silt_proto::rooms::Hub::default(),
             bus,
+            listing,
             agent_runs: HashMap::new(),
             asks: crate::asks::Asks::load(data_dir),
             judges: crate::judges::Judges::load(data_dir),

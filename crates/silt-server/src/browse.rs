@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::routing::{get, patch, post};
+use axum::response::IntoResponse as _;
 use axum::{Json, Router};
 use serde::Deserialize;
 use silt_agents::history::HistoryReader;
@@ -414,27 +415,43 @@ async fn states(server: &Server, browser: Browser) -> Result<HashMap<ThreadId, T
     Ok(states.into_iter().map(|state| (state.thread, state)).collect())
 }
 
+/// The listing, answered `304 Not Modified` when the asker holds it, as
+/// the daemon's is (ADR 0189).
 async fn threads(
     State(server): State<Server>,
     Extension(browser): Extension<Browser>,
-) -> Result<Json<Vec<ThreadSummary>>, ApiError> {
-    let readable = Readable::load(&server, browser.user).await?;
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = listing(&server, browser).await?;
+    let body = serde_json::to_vec(&listing).map_err(crate::ServerError::from)?;
+    let etag = silt_proto::view::etag_of(&body);
+    let held = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| silt_proto::view::etag_matches(value, &etag));
+    let validators = [(axum::http::header::ETAG, etag), (axum::http::header::CACHE_CONTROL, "no-cache".to_owned())];
+    if held {
+        return Ok((axum::http::StatusCode::NOT_MODIFIED, validators).into_response());
+    }
+    Ok((validators, [(axum::http::header::CONTENT_TYPE, "application/json".to_owned())], body).into_response())
+}
+
+async fn listing(server: &Server, browser: Browser) -> Result<Vec<ThreadSummary>, ApiError> {
+    let readable = Readable::load(server, browser.user).await?;
     let requests = readable.requests();
-    let states = states(&server, browser).await?;
+    let states = states(server, browser).await?;
     let running = server.shared.control.running().await;
-    let conversations = conversations(&server, &readable).await;
+    let conversations = conversations(server, &readable).await;
     let machines: HashMap<DeviceId, String> = crate::accounts::devices_of(server.db(), browser.user)
         .await?
         .into_iter()
         .map(|device| (device.id, device.name))
         .collect();
-    Ok(Json(
-        readable
-            .rows
-            .iter()
-            .map(|row| summary(&readable, row, &conversations[&row.id], &requests, &states, &running, &machines))
-            .collect(),
-    ))
+    Ok(readable
+        .rows
+        .iter()
+        .map(|row| summary(&readable, row, &conversations[&row.id], &requests, &states, &running, &machines))
+        .collect())
 }
 
 /// What the listing shows of each thread's conversation, as the index keeps it.
