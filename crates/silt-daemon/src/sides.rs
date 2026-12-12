@@ -518,14 +518,52 @@ pub(crate) mod tests {
             assert_eq!(pair.agent_turns().await, 1);
             assert!(!answered(&mut prompt), "it waits for what it asked of its checkout");
 
-            // As when it has waited as long as a prompt does.
+            // As when it has waited as long as a hook does.
             let waited = *pair.agent.parked.keys().next().expect("the hook waits");
-            pair.agent.waited_enough(waited).await;
+            pair.agent.waited_enough(waited, SESSION.to_owned()).await;
             assert!(answered(&mut prompt));
             assert_eq!(pair.since(before), ["prompt"]);
 
             pair.settle().await;
             assert_eq!(pair.since(before), ["prompt", "created meanwhile.txt"], "what's recorded late shows under the new turn");
+            assert!(pair.agent.parked.is_empty());
+            pair.agree().await;
+        });
+    }
+
+    /// A tool's end waits no longer than a hook does for a files' side far
+    /// behind, as under a large change (#717): what's recorded after its
+    /// mark is still the tool's.
+    #[test]
+    fn a_tools_end_goes_ahead_of_a_files_side_far_behind_and_its_changes_stay_its() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let mut prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            assert!(answered(&mut prompt));
+            let mut started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            pair.settle().await;
+            assert!(answered(&mut started));
+
+            let before = pair.log().len();
+            std::fs::write(pair.root.join("made.txt"), "by the tool\n").expect("writes");
+            let mut ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            assert_eq!(pair.agent_turns().await, 1);
+            assert!(!answered(&mut ended), "it waits for what it asked of its checkout");
+
+            let waited = *pair.agent.parked.keys().next().expect("the hook waits");
+            pair.agent.waited_enough(waited, SESSION.to_owned()).await;
+            assert!(answered(&mut ended));
+            assert_eq!(pair.since(before), ["finished t1"]);
+
+            pair.settle().await;
+            assert_eq!(pair.since(before), ["finished t1", "created made.txt"]);
+            let made = pair.log()[before..].iter().find(|delta| matches!(delta.op, Op::Create { .. })).cloned().expect("made");
+            assert!(
+                matches!(&made.author, silt_log::Author::Agent { tool_use_id: Some(tool), .. } if tool == "t1"),
+                "the tool's, though recorded after its end: {:?}",
+                made.author
+            );
             assert!(pair.agent.parked.is_empty());
             pair.agree().await;
         });

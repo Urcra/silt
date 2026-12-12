@@ -117,6 +117,14 @@ pub(crate) struct Marked {
 /// late of the turn before shows under it.
 pub(crate) const PROMPT_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a hook waits for what it asked of its checkout. Past that its
+/// mark is recorded and it's answered, and what the files' side records
+/// late is still the tool's or the person's, as its author was fixed when
+/// asked. Well under the hook's own wait for the daemon (two seconds),
+/// past which the hook captures all of it again in its own process: in a
+/// checkout a large change rewrote, that took the agent 8 s a hook (#717).
+pub(crate) const HOOK_WAIT: Duration = Duration::from_secs(1);
+
 /// A hook whose answer waits for what it asked of its checkout.
 pub(crate) struct Parked {
     checkout: CheckoutId,
@@ -166,18 +174,11 @@ impl Core {
         if asked || behind || self.files.pending(marked.checkout) {
             let (waited, checkout) = (self.files.waited(), marked.checkout);
             let session_id = marked.session_id.clone();
-            self.parked.insert(waited, Parked { checkout, session_id, waits: Waits::ToMark(marked), reply });
+            self.parked.insert(waited, Parked { checkout, session_id: session_id.clone(), waits: Waits::ToMark(marked), reply });
             if let Err(error) = self.ask_files(checkout, Work::Reached(waited)).await {
                 tracing::warn!(%error, "could not wait for what a hook asked of its checkout");
             }
-            // A prompt goes ahead of a files' side that is far behind.
-            if self.side == Some(Side::Agent) && event == "UserPromptSubmit" {
-                let events = self.events.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(PROMPT_WAIT).await;
-                    let _ = events.send(Event::Job(Box::new(move |core| Box::pin(core.waited_enough(waited)))));
-                });
-            }
+            self.answer_by_then(waited, session_id);
             return;
         }
         self.mark_and_answer(marked, reply).await;
@@ -205,10 +206,12 @@ impl Core {
         // Whether it's still queued or the files' side is at it by now.
         if self.side == Some(Side::Agent) && std::mem::take(&mut self.git_asked) {
             let waited = self.files.waited();
-            self.parked.insert(waited, Parked { checkout, session_id, waits: Waits::ToAnswer(finished), reply });
+            self.parked
+                .insert(waited, Parked { checkout, session_id: session_id.clone(), waits: Waits::ToAnswer(finished), reply });
             if let Err(error) = self.ask_files(checkout, Work::Reached(waited)).await {
                 tracing::warn!(%error, "could not wait for what a hook's mark asked of its checkout");
             }
+            self.answer_by_then(waited, session_id);
             return;
         }
         self.answer(reply, finished);
@@ -237,18 +240,39 @@ impl Core {
         }
     }
 
-    /// A prompt's hook waited as long as a prompt does (ADR 0169): its mark
-    /// is recorded and it's answered now, after its session's earlier hooks
-    /// still waiting, so the session's marks stay in order. What's found
-    /// later of the turn before shows under the new one.
-    pub(crate) async fn waited_enough(&mut self, waited: Waited) {
-        let Some(session) = self.parked.get(&waited).map(|parked| parked.session_id.clone()) else {
+    /// A hook parked as `waited` goes ahead of a files' side that is far
+    /// behind once it has waited [`HOOK_WAIT`].
+    fn answer_by_then(&self, waited: Waited, session: String) {
+        if self.side != Some(Side::Agent) {
             return;
-        };
+        }
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(HOOK_WAIT).await;
+            let _ = events.send(Event::Job(Box::new(move |core| Box::pin(core.waited_enough(waited, session)))));
+        });
+    }
+
+    /// A hook waited [`HOOK_WAIT`] (ADR 0169): its mark is recorded and it's
+    /// answered now, after its session's earlier hooks still waiting, so
+    /// the session's marks stay in order. What's found later of the turn
+    /// before a prompt shows under the new one.
+    pub(crate) async fn waited_enough(&mut self, waited: Waited, session: String) {
         let mut earlier: Vec<Waited> =
             self.parked.iter().filter(|(id, parked)| **id <= waited && parked.session_id == session).map(|(id, _)| *id).collect();
         earlier.sort();
         for waited in earlier {
+            self.reached(waited).await;
+        }
+        // An answer its mark left waiting on what git did during the tool
+        // goes now too, whichever wait it's under by now.
+        let left: Vec<Waited> = self
+            .parked
+            .iter()
+            .filter(|(_, parked)| parked.session_id == session && matches!(parked.waits, Waits::ToAnswer(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        for waited in left {
             self.reached(waited).await;
         }
     }
