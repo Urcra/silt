@@ -16,3 +16,12 @@ CREATE TABLE blob_refs (
     PRIMARY KEY (blob, family_id, delta)
 );
 CREATE INDEX blob_refs_family ON blob_refs (family_id);
+
+-- A family's deltas through a stored seq, as its room held them, so a load
+-- reads one row and those stored since rather than every row.
+CREATE TABLE room_snapshots (
+    family_id BLOB PRIMARY KEY NOT NULL,
+    through INTEGER NOT NULL,
+    format INTEGER NOT NULL,
+    data BLOB NOT NULL
+);

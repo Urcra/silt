@@ -148,6 +148,8 @@ pub(crate) struct RoomSlot {
     pub(crate) browsed: Vec<(u64, Vec<bool>, Arc<browse::Browsed>, u64)>,
     /// The stored size of the room's deltas.
     stored: u64,
+    /// Through which stored `seq` the family's snapshot goes.
+    snapshotted: i64,
     /// What it weighs against the budget, as its entry reads it.
     weight: Arc<AtomicU64>,
 }
@@ -174,6 +176,10 @@ const VIEWS_KEPT: usize = 64;
 /// Copies of a family the hosted app reads, each for readers who may read
 /// the same deltas, kept per room.
 const BROWSED_KEPT: usize = 4;
+/// Deltas stored past a family's snapshot that make it kept anew.
+const SNAPSHOT_EVERY: usize = 1000;
+/// A room's load that takes longer is logged with what it read.
+const SLOW_LOAD: Duration = Duration::from_millis(100);
 /// How long a room may go unused before it's let go of.
 const ROOM_UNUSED: Duration = Duration::from_secs(10 * 60);
 /// How often unused rooms are looked for.
@@ -189,6 +195,7 @@ impl RoomSlot {
             views: HashMap::new(),
             browsed: Vec::new(),
             stored: 0,
+            snapshotted: 0,
             weight,
         }
     }
@@ -248,6 +255,10 @@ struct Loaded {
     stored: u64,
     /// The last stored `seq`.
     last: i64,
+    /// Through which stored `seq` the snapshot it was read from goes.
+    snapshotted: i64,
+    /// So many deltas were read past the snapshot that it's kept anew.
+    snapshot_due: bool,
 }
 
 struct Shared {
@@ -992,6 +1003,10 @@ async fn push(
     let indexed = server.observe(family, &mut slot_ref.index, &stored, through).await;
     slot_ref.stored += stored.iter().map(|delta| silt_log::stored_len(delta) as u64).sum::<u64>();
     slot_ref.weigh();
+    if usize::try_from(through - slot_ref.snapshotted).unwrap_or(usize::MAX) >= SNAPSHOT_EVERY {
+        server.snapshot(family, &slot_ref.room, through);
+        slot_ref.snapshotted = through;
+    }
     // Taken under the room's lock, so index writes keep the order of
     // their pushes and a purge can't come between.
     let indexing = Arc::clone(&server.shared.indexing).lock_owned().await;
@@ -1415,9 +1430,7 @@ impl Server {
     /// The family's room, locked, loaded if it isn't held; `None` for a
     /// family the server doesn't have, or that a purge dropped.
     pub(crate) async fn room(&self, family: FamilyId) -> Option<OwnedMutexGuard<RoomSlot>> {
-        if self.shared.index.lock().await.digest(family).is_none() {
-            return None;
-        }
+        self.shared.index.lock().await.digest(family)?;
         match self.held_room(family, false).await {
             Ok(slot) => slot,
             Err(error) => {
@@ -1476,33 +1489,71 @@ impl Server {
         }
     }
 
-    /// The family's stored deltas replayed into a room, with the index's rows
-    /// for those stored past `through`; `None` for a family with none.
+    /// The family's stored deltas replayed into a room, from its snapshot
+    /// and the rows stored since, with the index's rows for those stored
+    /// past `through`; `None` for a family with none.
     async fn replay(&self, family: FamilyId, through: i64) -> Result<Option<Loaded>, ServerError> {
+        let started = Instant::now();
         let family_id = id_bytes(family.0);
-        let rows = sqlx::query!("SELECT seq, format, data FROM deltas WHERE family_id = ? ORDER BY seq", family_id)
-            .fetch_all(&self.shared.db)
-            .await?;
-        let Some(last) = rows.last().map(|row| row.seq) else {
-            return Ok(None);
+        // A snapshot past what the index holds would hide deltas it lacks.
+        let snapshot = sqlx::query!(
+            "SELECT through, format, data FROM room_snapshots WHERE family_id = ? AND through <= ?",
+            family_id,
+            through
+        )
+        .fetch_optional(&self.shared.db)
+        .await?
+        .filter(|kept| kept.format == silt_log::DELTA_FORMAT);
+        let (snapshotted, mut stored, snapshot_size) = match snapshot {
+            Some(snapshot) => match postcard::from_bytes::<Vec<Delta>>(&snapshot.data) {
+                Ok(deltas) => {
+                    (snapshot.through, deltas.into_iter().map(|delta| (0, 0, delta)).collect(), snapshot.data.len() as u64)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %family, "reading a family's deltas rather than its snapshot");
+                    (0, Vec::new(), 0)
+                }
+            },
+            None => (0, Vec::new(), 0),
         };
-        let mut stored = Vec::with_capacity(rows.len());
+        let rows = sqlx::query!(
+            "SELECT seq, format, data FROM deltas WHERE family_id = ? AND seq > ? ORDER BY seq",
+            family_id,
+            snapshotted
+        )
+        .fetch_all(&self.shared.db)
+        .await?;
+        let since = rows.len();
+        let last = rows.last().map_or(snapshotted, |row| row.seq);
+        if stored.is_empty() && rows.is_empty() {
+            return Ok(None);
+        }
+        let fetched = started.elapsed();
         for row in &rows {
             stored.push((row.seq, row.data.len() as u64, silt_log::decode_stored(row.format, &row.data)?));
         }
         drop(rows);
-        let deltas: Vec<Delta> = stored.iter().map(|(.., delta)| delta.clone()).collect();
         // Purged threads' deltas stay only where a kept one builds on them,
         // as when they were purged.
-        let kept = silt_log::kept_after_purge(&deltas, &*self.shared.purged.lock().await);
-        drop(deltas);
+        let kept = {
+            let purged = self.shared.purged.lock().await;
+            match stored.iter().any(|(.., delta)| purged.contains(&delta.thread)) {
+                true => {
+                    let deltas: Vec<Delta> = stored.iter().map(|(.., delta)| delta.clone()).collect();
+                    silt_log::kept_after_purge(&deltas, &purged)
+                }
+                false => vec![true; stored.len()],
+            }
+        };
         let mut loaded = Loaded {
             room: Room::new(self.shared.generation),
             index: index::FamilyIndex::default(),
             digest: index::Digest::default(),
             rows: Vec::new(),
-            stored: 0,
+            stored: snapshot_size,
             last,
+            snapshotted,
+            snapshot_due: since >= SNAPSHOT_EVERY,
         };
         for ((seq, size, delta), kept) in stored.into_iter().zip(kept) {
             if !kept {
@@ -1516,12 +1567,58 @@ impl Server {
             loaded.rows.extend(loaded.digest.observe(&mut loaded.index, family, delta, seq > through));
             loaded.stored += size;
         }
+        let took = started.elapsed();
+        if took > SLOW_LOAD {
+            tracing::info!(
+                %family,
+                deltas = loaded.room.seq(),
+                since_snapshot = since,
+                read_ms = fetched.as_millis(),
+                took_ms = took.as_millis(),
+                "loaded a family's room slowly"
+            );
+        }
         Ok(Some(loaded))
+    }
+
+    /// Keeps the room's deltas, through stored `seq` `through`, as its
+    /// family's snapshot, off the caller's turn.
+    fn snapshot(&self, family: FamilyId, room: &Room, through: i64) {
+        let data = match postcard::to_allocvec(room.deltas()) {
+            Ok(data) => data,
+            Err(error) => {
+                tracing::warn!(%error, %family, "could not encode a family's snapshot");
+                return;
+            }
+        };
+        let db = self.shared.db.clone();
+        tokio::spawn(async move {
+            let family_id = id_bytes(family.0);
+            let kept = sqlx::query!(
+                "INSERT INTO room_snapshots (family_id, through, format, data) VALUES (?, ?, ?, ?)
+                 ON CONFLICT (family_id) DO UPDATE SET through = excluded.through, format = excluded.format, data = excluded.data
+                 WHERE excluded.through > room_snapshots.through",
+                family_id,
+                through,
+                silt_log::DELTA_FORMAT,
+                data,
+            )
+            .execute(&db)
+            .await;
+            if let Err(error) = kept {
+                tracing::warn!(%error, %family, "could not keep a family's snapshot");
+            }
+        });
     }
 
     /// Holds a replayed room, writing what the index lacked of it.
     async fn take_loaded(&self, family: FamilyId, slot: &mut RoomSlot, loaded: Loaded) {
-        let Loaded { room, index, digest, rows, stored, last } = loaded;
+        let Loaded { room, index, digest, rows, stored, last, snapshotted, snapshot_due } = loaded;
+        slot.snapshotted = snapshotted;
+        if snapshot_due && rows.is_empty() {
+            self.snapshot(family, &room, last);
+            slot.snapshotted = last;
+        }
         slot.room = room;
         slot.index = index;
         slot.loaded = true;

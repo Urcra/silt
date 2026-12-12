@@ -300,7 +300,6 @@ impl Readable {
             _ => Err(bad_request("that names several threads")),
         }
     }
-
 }
 
 /// A thread's history entries, each with the delta it came from: its own,
@@ -567,7 +566,9 @@ async fn artifact_content(
     };
     let media_type = match lineage_entries(&server, &viewer, row).await {
         Some(entries) => named(&entries),
-        None => server.room(row.family).await.and_then(|slot| slot.index.history(row.id).and_then(|history| named(&history.entries))),
+        None => {
+            server.room(row.family).await.and_then(|slot| slot.index.history(row.id).and_then(|history| named(&history.entries)))
+        }
     }
     .ok_or_else(not_found)?;
     let hash: silt_types::BlobHash = blob.parse().map_err(|_| bad_request("invalid blob hash"))?;
@@ -1537,7 +1538,9 @@ pub(crate) async fn readable_artifact(
     };
     let found = match lineage_entries(server, &viewer, row).await {
         Some(entries) => pick(&entries),
-        None => server.room(row.family).await.and_then(|slot| slot.index.history(row.id).and_then(|history| pick(&history.entries))),
+        None => {
+            server.room(row.family).await.and_then(|slot| slot.index.history(row.id).and_then(|history| pick(&history.entries)))
+        }
     };
     found.ok_or_else(not_found)
 }
@@ -2063,10 +2066,8 @@ pub(crate) async fn comments(
             _ => None,
         })
         .collect();
-    let docs: HashMap<_, _> = commented
-        .into_iter()
-        .map(|artifact| (artifact, silt_log::doc_crdt_in(log, browsed.graph(), row.id, artifact)))
-        .collect();
+    let docs: HashMap<_, _> =
+        commented.into_iter().map(|artifact| (artifact, silt_log::doc_crdt_in(log, browsed.graph(), row.id, artifact))).collect();
     let on_cells: BTreeSet<(silt_types::ArtifactId, u16)> = comments
         .iter()
         .filter_map(|comment| match comment.target {

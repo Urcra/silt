@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use silt_agents::Entry;
 use silt_agents::history::HistoryReader;
 use silt_crdt::{InodeId, InodeKind, Parent};
 use silt_log::{CommentOp, ConvOp, Delta, GitOp, MrOp, Op, TurnMark};
 use silt_types::{ActorId, BlobHash, DeltaId, FamilyId, Lamport, ThreadId};
-use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Sqlite, Transaction};
 
 /// One inode's latest placement.
@@ -165,12 +165,31 @@ impl History {
 /// A row to write for a delta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Row {
-    Text { thread: ThreadId, kind: String, body: String, time_ms: i64 },
-    Touch { thread: ThreadId, path: String, time_ms: i64 },
-    Activity { thread: ThreadId, time_ms: i64, branch: Option<String> },
-    Merged { thread: ThreadId },
+    Text {
+        thread: ThreadId,
+        kind: String,
+        body: String,
+        time_ms: i64,
+    },
+    Touch {
+        thread: ThreadId,
+        path: String,
+        time_ms: i64,
+    },
+    Activity {
+        thread: ThreadId,
+        time_ms: i64,
+        branch: Option<String>,
+    },
+    Merged {
+        thread: ThreadId,
+    },
     /// A delta that references a blob: whoever may read it may fetch the blob.
-    Blob { blob: BlobHash, family: FamilyId, delta: DeltaId },
+    Blob {
+        blob: BlobHash,
+        family: FamilyId,
+        delta: DeltaId,
+    },
 }
 
 impl Digest {
@@ -279,7 +298,9 @@ impl Digest {
                         rows.push(Row::Text { thread, kind: "merge".into(), body: format!("{title}\n{summary}"), time_ms });
                     }
                     MrOp::Approved { mr } if emit => {
-                        if let Some(fork) = self.requests.iter().find(|opened| opened.span.first() == *mr).map(|opened| opened.thread) {
+                        if let Some(fork) =
+                            self.requests.iter().find(|opened| opened.span.first() == *mr).map(|opened| opened.thread)
+                        {
                             rows.push(Row::Merged { thread: fork });
                         }
                     }
@@ -605,6 +626,7 @@ pub(crate) async fn forget(
     let family = crate::id_bytes(family.0);
     sqlx::query!("DELETE FROM blob_refs WHERE family_id = ?", family).execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM family_digests WHERE family_id = ?", family).execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM room_snapshots WHERE family_id = ?", family).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -615,6 +637,7 @@ pub(crate) async fn clear(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::
     sqlx::query!("DELETE FROM thread_activity").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM blob_refs").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM family_digests").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM room_snapshots").execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -642,10 +665,7 @@ pub(crate) async fn kept(db: &sqlx::SqlitePool) -> Result<Vec<Kept>, sqlx::Error
 pub(crate) async fn blob_references(db: &sqlx::SqlitePool, blob: BlobHash) -> Result<Vec<(FamilyId, DeltaId)>, sqlx::Error> {
     let hash = blob.0.to_vec();
     let rows = sqlx::query!("SELECT family_id, delta FROM blob_refs WHERE blob = ?", hash).fetch_all(db).await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| Some((FamilyId(crate::id_from(&row.family_id)), row.delta.parse().ok()?)))
-        .collect())
+    Ok(rows.into_iter().filter_map(|row| Some((FamilyId(crate::id_from(&row.family_id)), row.delta.parse().ok()?))).collect())
 }
 
 /// Every blob a delta references.

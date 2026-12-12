@@ -17,9 +17,11 @@ use tokio::sync::OwnedMutexGuard;
 use crate::index;
 use crate::visibility::Viewer;
 use crate::{
-    ApiError, Caller, RoomSlot, Server, ServerError, UserId, bad_request, forbidden, id_bytes, id_from, not_found,
-    now_ms,
+    ApiError, Caller, RoomSlot, Server, ServerError, UserId, bad_request, forbidden, id_bytes, id_from, not_found, now_ms,
 };
+
+/// A family's room after a purge, with its index, digest and stored size.
+type Rebuilt = (Room, index::FamilyIndex, index::Digest, u64);
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Blobs this new may belong to a push still on its way, so they stay.
@@ -156,7 +158,7 @@ impl Server {
         now_purged.extend(threads.iter().map(|(thread, _)| *thread));
         // What changes in memory is decided here and done only after the
         // commit: `None` drops the family's room.
-        let mut rebuilt: Vec<(FamilyId, Option<(Room, index::FamilyIndex, index::Digest, u64)>)> = Vec::new();
+        let mut rebuilt: Vec<(FamilyId, Option<Rebuilt>)> = Vec::new();
         let mut tx = crate::write_transaction(db).await?;
         for (thread, family) in threads {
             let (thread, family, now) = (id_bytes(thread.0), id_bytes(family.0), now_ms());
@@ -242,6 +244,7 @@ impl Server {
                         slot.room = room;
                         slot.index = held;
                         slot.stored = stored;
+                        slot.snapshotted = 0;
                         slot.views.clear();
                         slot.browsed.clear();
                         slot.weigh();

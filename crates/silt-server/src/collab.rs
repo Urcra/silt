@@ -95,8 +95,8 @@ pub(crate) async fn admit(
         ledger.me = silt_proto::page::person_id(&name);
         for (thread, artifact) in pages {
             // A version recorded in this same push declares them too.
-            let declared = pushed_capabilities(&own, thread, artifact)
-                .or_else(|| declared.get(&(thread, artifact)).cloned().flatten());
+            let declared =
+                pushed_capabilities(&own, thread, artifact).or_else(|| declared.get(&(thread, artifact)).cloned().flatten());
             ledger.pages.insert((thread, artifact), declared);
         }
     }

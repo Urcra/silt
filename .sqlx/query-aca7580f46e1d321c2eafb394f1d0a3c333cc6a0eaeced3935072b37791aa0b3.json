@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM room_snapshots",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "aca7580f46e1d321c2eafb394f1d0a3c333cc6a0eaeced3935072b37791aa0b3"
+}
