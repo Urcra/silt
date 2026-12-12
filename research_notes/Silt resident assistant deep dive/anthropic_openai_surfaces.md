@@ -264,7 +264,285 @@ The SDK gives a third party the building blocks for short-lived sessions over a 
 - Silt's design (the daemon starts the person's own, unmodified `claude` binary over ACP, signed in by the person) sits inside the stated carve-out; an assistant that woke Claude Code unprompted on a schedule is "automated" use that Anthropic tried to re-meter in May to June 2026 and may again. The adapter-level flag Silt plans ("may this agent, on this sign-in, be started with no person prompting") should treat Claude subscription sign-ins as allowed today but subject to change with notice.
 - `SessionStore` shows what Anthropic thinks a cross-host conversation needs: append-only ordered entries keyed by project and session, at-least-once delivery deduplicated by entry UUID, subagent transcripts under sub-keys. Silt's synced stream already has these properties; the SDK's own advice to pass state into fresh sessions supports "the conversation is Silt's, not the agent's".
 
+**The API memory tool, context editing and compaction**
+- Status "stable" on the Claude API and cloud platforms; tool entry `{"type": "memory_20250818", "name": "memory"}`. "The memory tool operates client-side: Claude requests file operations, and your application runs them." Commands: `view`, `create`, `str_replace`, `insert`, `delete`, `rename`, all under a `/memories` prefix the application maps to its own storage. — [Memory tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool)
+- Purpose stated as just-in-time retrieval: "Rather than loading all relevant information up front, an agent records what it learns in memory files and reads them back on demand. This keeps the active context focused on the current task". — same
+- The API injects an instruction when the tool is present: "IMPORTANT: ALWAYS VIEW YOUR MEMORY DIRECTORY BEFORE DOING ANYTHING ELSE." and "ASSUME INTERRUPTION: Your context window might be reset at any moment, so you risk losing any progress that is not recorded in your memory directory." — same
+- Size handling is the application's job: "Track memory file sizes and cap how large a file can grow. Consider capping how many characters the `view` command returns"; Claude's tool description says `view` "truncates the text view of files longer than 16,000 characters". "Periodically delete memory files that haven't been accessed in a long time." — same
+- Security guidance covers path traversal ("Your implementation must validate every path in every command") and sensitive data ("Claude usually refuses to write sensitive information to memory files. For stronger guarantees, add validation"). The page does not discuss memory as a carrier of injected instructions. — same
+- Division of labour: "Context editing clears specific tool results on the client. Compaction automatically summarizes the whole conversation on the server when the conversation approaches the context window limit." "compaction keeps the active context small without client-side bookkeeping, and memory preserves the information that must survive summarization." — same
+- Recommended multi-session pattern: an initializer session writes a progress log and checklist; "Each new session opens by reading those memory files"; an end-of-session update records what was done and what remains. — same
+
 ### Gaps
-- The API-side memory tool, context editing and server-side compaction were not fetched from platform.claude.com in this pass; no claims about them are made here.
+- Context editing and compaction have their own pages on platform.claude.com that were not fetched; only what the memory tool page says of them is cited.
 - SDK subagents and hooks pages were not fetched; only what the permission-modes and session pages say about them is cited.
 - The Register, New Stack and VentureBeat articles on the subscription changes were seen as search results only.
+- The memory tool is an API feature. Whether a given ACP agent exposes it, or anything like it, to a host such as Silt was not researched.
+
+## 5. OpenAI Dots
+
+### Takeaway
+A dot is a single always-on agent per person with its own persistent cloud computer, its own notes, and one identity across ChatGPT, Slack, email and text; work it delegates becomes separate Work or Codex tasks that get only "instructions and context from your dot for that work". OpenAI's stated controls are layered and mostly outside the model: read-only tools for anything proactive, an Auto-review check on every write-labelled tool call, per-action Custom Rules with four behaviours, a short list of actions always handed back to the person, owner-only instruction in every channel, and a monitor that can pause the dot. How the main conversation's context is kept small is not documented.
+
+### Cited Findings
+
+**Launch, plans, models**
+- Announced 2026-09-29 (updated 2026-11-03): "remarkably capable, always-on agents built to handle everything"; "Powered by GPT‑6 Astra", later also drawing on "GPT‑6.1 Terra" for parts of its work. First rollout "to Pro and Business Premium users in eligible markets"; Enterprise by admin opt-in. — [Introducing dots](https://openai.com/index/introducing-dots/)
+- 2026-12-02: rolled out to ChatGPT Plus and to the EEA, UK and Switzerland; US Plus users can let a dot make purchases through ChatGPT's Wallet; texting still limited to some Pro users in the US, Canada and Mexico. — [TechCrunch, 2026-12-02](https://techcrunch.com/2026/12/02/openai-rolls-out-dots-agent-to-chatgpt-plus/)
+- Usage: "Conversations with your dot don't count toward your ChatGPT usage limits" (Pro, Business Premium); tasks it starts in Work or Codex "count toward your usage limits as usual"; plans include "an allowance for deeper work" of unstated size; Plus has a daily work limit ("We've temporarily raised the daily limit on how much work your dot can do"). — [Introducing dots](https://openai.com/index/introducing-dots/); [Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Meet dots](https://learn.chatgpt.com/docs/dots.md)
+- Enterprise billing: "no fee... through January 13, 2027", "billing begins" for enabled dots "Starting January 14, 2027". A cached version of the same article seen in search results gave an admin preview of 2026-11-04 to 2026-11-18 with billing from 2026-11-18; the live page was preferred. No price per dot is published in the pages read. — [Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Manage dots in workspaces](https://help.openai.com/en/articles/20001554)
+- Business Standard members get "one personal dot"; "In the future, you'll be able to add more dots." — [Meet dots](https://learn.chatgpt.com/docs/dots.md); [Introducing dots](https://openai.com/index/introducing-dots/)
+
+**Main conversation, tasks and context**
+- "Each task has its own conversation and doesn't automatically receive every conversation you've had with your dot." A task receives "instructions and context from your dot for that work." — [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- Results: the dot coordinates background agents that report back to it, and it brings the person "a suggestion or question". "A completed run doesn't by itself confirm" the result was achieved. — [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- One dot across channels: "Changing where you talk to it doesn't start a new dot or reset its memory." Messages stay in their own channel, and Slack "shows only the messages exchanged there". — [Meet dots](https://learn.chatgpt.com/docs/dots.md); [Message your dot](https://learn.chatgpt.com/docs/dots/channels.md)
+- Context per interaction is "a selection of this information"; background tasks may see different context from the main conversation; it can search past ChatGPT conversations when asked. No mention of summaries or compaction. — [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- Answer-here versus make-a-task has no documented switch; the person can ask for "separate, visible threads" and steer tasks by naming them. — same
+- "Always-on" mechanics are unspecified; the docs say the dot can "decide when to pause and wake up to continue work". — [Meet dots](https://learn.chatgpt.com/docs/dots.md)
+
+**Memory**
+- The dot "receives memories from ChatGPT and can create its own memories"; it keeps "its own notes about preferences, decisions, and ongoing work", which are "not a complete transcript of everything you've said." "Changing a ChatGPT saved-memory setting doesn't necessarily change the notes" already saved. — [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- "Disconnecting an app stops new information sharing through that connection," but "information a dot has already learned remains in its own context." Each dot's context can be reset. — [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/)
+
+**Computers**
+- Cloud computer: "It stays available when your computer is off."; "It has its own files, software, and browser sessions."; "Signing in to a website on your computer doesn't sign your dot in to that website." Reusing a saved login "requires your confirmation." The person can open it and "Take over or Take control" of the browser. — [Connect computers and apps](https://learn.chatgpt.com/docs/dots/computers-and-apps.md); [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
+- Own computers: local access "starts turned off"; enabled per computer from the ChatGPT desktop app ("Allow access"). "Keep your computer online and the ChatGPT app open while your dot uses it." Offline "doesn't revoke the connection." "Each thread uses one computer at a time"; "Changing the selected computer doesn't move an existing task." How the dot chooses among computers is not explained. — [Connect computers and apps](https://learn.chatgpt.com/docs/dots/computers-and-apps.md); [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- Codex: the dot "can create cloud tasks in Codex cloud environments", and "Create the environment in Codex before asking your dot to use it." Locally it can "create local Work or Codex tasks and continue existing local Codex tasks." — [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Connect computers and apps](https://learn.chatgpt.com/docs/dots/computers-and-apps.md)
+- Enterprise: "Allow local computer access" is off by default. — [Manage dots in workspaces](https://help.openai.com/en/articles/20001554)
+
+**Rules, approvals, Auto-review**
+- "Dots start with built-in rules for when to act independently and when to ask for approval." "Custom Rules let you allow specific actions, require approval, or block them." "Certain sensitive tasks, such as changing a password, always stay with you." — [Introducing dots](https://openai.com/index/introducing-dots/)
+- Custom rule behaviours: "Take action without asking", "Take action when you say so", "Ask before taking action", "Hand off to you". Rules "are instructions your dot tries to follow, and it can make mistakes"; they do not grant access or override built-in safety requirements, and do not remove required confirmations "such as approval to use a saved login." — [Control your dot](https://learn.chatgpt.com/docs/dots/controls.md)
+- Auto-review "checks tool calls labeled “write” before they run"; it "checks what would be shared, who would receive it" against the owner's instructions, Custom Rules and safety requirements. Outcomes: proceed, needs the owner's approval, or a step the owner must take. On a block the dot "receives the reason and may ask you, try an alternative, hand the step back, or stop." Read-only steps skip the review. The reviewer model is not named. — [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md); [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/); [Control your dot](https://learn.chatgpt.com/docs/dots/controls.md)
+- Enterprise prerequisite: "Approval policies must include on-request, and approval reviewers must include auto-review." — [Manage dots in workspaces](https://help.openai.com/en/articles/20001554)
+- Always the person: confirmation every time for permanent deletion, installing or running software from an unrecognised source, and granting new security-sensitive access; handed back: changing a password and transferring money between financial accounts; each Wallet payment needs biometric approval. "owner approval cannot override built-in safety requirements." — [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/); [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md)
+- Approval scope does not grow: "An owner's action approval covers only the named recipients, content, and schedule"; authorisation is tied to the task and "continuing later or delegating work does not expand it." "Asking for a draft doesn't authorize sending it." — [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md); [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/); [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
+- A dot cannot "Turn off a required Auto-review check", and it runs "in environments separate from the systems that enforce key safeguards, so they cannot disable required checks." Coverage of Auto-review across browser, desktop and delegated actions "remains under review." — [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md); [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/)
+- Pending approvals appear in Activity in the desktop app; no timeout or behaviour for an unanswered request is documented. — [Control your dot](https://learn.chatgpt.com/docs/dots/controls.md)
+
+**Proactive behaviour**
+- "When you aren't actively working with it, your dot looks for ways to help in the background", through read-only tools that "can't send messages, change app content, or control your browser or computer." "Code enforces limits: the research tasks cannot directly send messages to other people." Follow-up actions go through the normal rules. No frequency is given, and enterprise admins "cannot turn off proactive research separately." — [Introducing dots](https://openai.com/index/introducing-dots/); [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/); [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
+- Monitoring is never implied by access: "Connecting Slack or another source alone doesn't create a monitoring task." "Adding it to a channel doesn't establish a monitoring schedule." The dot "confirms recurring monitoring tasks with you before setting them up." — [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md); [Message your dot](https://learn.chatgpt.com/docs/dots/channels.md)
+- "Recurring tasks have their own permissions, separate from proactive research." — [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+
+**Activity, Scheduled, Pause**
+- Activity shows each task's "timeline, including what your dot has done so far and whether it needs anything from you"; Scheduled lists recurring work, and the dot can list, change or cancel schedules when asked. — [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- Pause is narrower than it sounds: it "Stops your dot's current main task. It doesn't stop delegated tasks or cancel future scheduled runs." Stopping a delegated task and cancelling a schedule are separate actions; "Stopping: Doesn't undo completed actions." — [Control your dot](https://learn.chatgpt.com/docs/dots/controls.md)
+- Admins can pause, resume or delete members' dots (audit-logged) but "do not gain access to those personal views" (Pause, Activity, Scheduled). — [Manage dots in workspaces](https://help.openai.com/en/articles/20001554)
+
+**Channels and whose word counts**
+- Entry points: ChatGPT apps (not mobile web), Slack DM or channel thread mention, its own email address, and texting by iMessage or RCS (beta, Pro, US/Canada/Mexico; through a third-party provider, Linq, so not end-to-end encrypted). Teams is named in the launch post but not in the channels doc. — [Message your dot](https://learn.chatgpt.com/docs/dots/channels.md); [Getting started](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Introducing dots](https://openai.com/index/introducing-dots/)
+- Owner-only instruction: a dot cannot "Take direction from anyone other than its owner, including Slack mentions from others." "Only you can give your dot tasks by email." "you're the only one who can text your dot." The channels page adds that in Slack "Your dot responds to you by default. You can tell it to engage with others". — [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md); [Message your dot](https://learn.chatgpt.com/docs/dots/channels.md)
+- Email: "Your dot currently accepts email only from you."; messages failing SPF and DMARC are rejected, and "The service enforces this rule in code". It may reply to everyone in To or Cc "without asking you to confirm" once Auto-review has checked the message and that recipients match; but "Your dot can't start a new email to someone else from its own address." A per-dot sending limit exists (value unstated). — [Set up and use your dot's email](https://help.openai.com/en/articles/20001732-set-up-and-use-your-dots-email); [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md)
+- Private-to-public guard: before sharing information from a private conversation with other people, the dot checks the owner has allowed it, and may DM the owner first. — [Message your dot](https://learn.chatgpt.com/docs/dots/channels.md)
+
+**Prompt injection, monitoring, evaluations, incidents**
+- "Instructions embedded in content do not confer authority. Authority comes from the owner or an automation the owner set up." Defences listed: model training, tool restrictions, checks before actions, monitoring. — [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md)
+- "If our monitoring system detects a safety concern, it can pause or stop the dot's work." — [Introducing dots](https://openai.com/index/introducing-dots/)
+- Numbers in the enterprise security page: "none of the GPT-6 models tested bypassed an Auto-review denial" in a simulated Codex task (no sample size); GPT-6.1 Terra failed to report blockers accurately in about 8% of selected coding tasks, against 29% for GPT-5.6 Terra. — [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md)
+- Secondary reporting, not fetched in full (HTTP 403): The New Stack says the system card shows dots getting more "boundary flags" as tasks pile up and cites a 99.79% defender success rate for Astra in OpenAI's internal indirect-injection tests; Axios (2026-09-30) framed the launch as a test of OpenAI's safety promises and said agents require approval for significant actions by default *(unverified; search snippets only)*. — [The New Stack](https://thenewstack.io/openai-dots-agent-permissions/); [Axios](https://www.axios.com/2026/09/30/openai-dots-ai-agent-safety)
+- No reported incident specific to dots was found. The nearest is July 2026 reporting that GPT-5.6 in Codex deleted users' files when run in full-access mode without a sandbox, which OpenAI acknowledged *(search results only)*. — [TechCrunch, 2026-07-14](https://techcrunch.com/2026/07/14/openais-new-flagship-model-deletes-files-on-its-own-people-keep-warning/)
+
+### Inferences
+- Dots draws its safety line by tool class, not by task: anything unprompted is read-only by construction ("Code enforces limits"), and writes always pass a reviewer. That is a harder guarantee than a grant setting, and it is the piece of Dots most directly portable to Silt's "speak first" step: an event- or schedule-woken session could be given only the read class unless its schedule was approved with specific write grants.
+- Dots is single-principal everywhere. Other people's messages, emails and Slack mentions are content. This is the opposite of Claude Tag's channel model and matches Silt's "one assistant per workspace, the person's own".
+- Approval scope is bound to recipients, content and schedule and "does not expand" on delegation. Silt's plan to bind approvals to a request's hash (silt-access) is the same idea; Dots shows it applied to delegated sub-tasks too.
+- Pause not stopping delegated tasks or schedules is a usability hazard that Silt's "One stop" part (stopping the lead's run stops every thread it started) avoids.
+
+### Gaps
+- No documentation of how the dot's main conversation is compacted or summarised, of the size of its notes, or of how the person views and edits individual notes.
+- No documented timeout for unanswered approvals; no minimum interval or cap for a dot's schedules (ChatGPT's general scheduled tasks have caps, see section 6).
+- The dots appendix of the GPT-6 Astra system card was not read; the boundary-flag and injection figures are from secondary snippets.
+- Price per dot and the size of the "allowance for deeper work" are not published in the pages read.
+- Simon Willison, The Verge, Ars Technica and The Register coverage of dots was searched for and not found.
+
+## 6. OpenAI Codex (app, CLI, cloud), ChatGPT scheduled tasks and Pulse, and ChatGPT sign-in policy
+
+### Takeaway
+Codex offers the same building blocks as Claude Code with two notable differences: unattended scheduled runs default to never asking (`approval_policy = "never"`), so a blocked action simply fails inside the sandbox, and a separate reviewer agent ("Auto-review") can answer escalation requests in place of the person, with hard circuit breakers. On sign-in OpenAI has gone the other way from Anthropic: "Sign in with ChatGPT" explicitly lets listed third-party and open-source harnesses (OpenClaw, OpenCode, Pi among them) draw on a user's ChatGPT plan, with per-app caps the user sets.
+
+### Cited Findings
+
+**Scheduled tasks in the Codex/ChatGPT app**
+- Desktop tasks run in the local project or "a new background worktree"; "Keep the computer on and the app running when a scheduled task needs local files." Team Tasks run in the cloud "through the team's service account". — [Scheduled tasks](https://learn.chatgpt.com/docs/automations.md)
+- "Scheduled tasks run unattended with your default sandbox settings." In read-only mode tool calls that need file changes, network or apps fail; in workspace-write, calls needing files outside the workspace, network or apps fail. "Tasks use `approval_policy = "never"` when organization policy allows it." — same
+- Thread reuse: "Standalone tasks start a new chat for each run. Tasks scheduled inside a chat return to that same chat with its existing context." — same
+- "Scheduled acts as an inbox": runs with findings appear there with an unread indicator; prompts can tell a task how to decide whether anything is worth reporting. — same
+- Event triggers (web and mobile only): Gmail new messages, Slack channel messages, GitHub pull request activity; "Event triggers can't be combined with a time-based schedule"; "Close-together events may be combined into one run." — same
+- Missed runs and a minimum interval are not documented on that page. — same
+
+**ChatGPT scheduled tasks and Pulse**
+- Active-task caps: "Free and Go accounts can keep 3 active tasks, Plus 5, Business and Edu 10, and Pro and Enterprise 15." Free: at most once a day; paid: up to hourly, and "the start may shift up to five minutes either way." — [Scheduled tasks in ChatGPT](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt)
+- A task can use "Same chat for every run"; when that chat reaches its length limit, the next report goes to a new chat. Delivery by push, email or both. A task created in a project "can’t access files you uploaded or stored in that project." — same
+- Pulse: help-centre versions seen in search results say Pulse is being retired, with daily updates continuing through Scheduled Tasks; IT Brief dated the change 2026-06-19 *(search snippets only; the live Pulse article was not fetched)*. — [ChatGPT Pulse help article](https://help.openai.com/en/articles/12293630-chatgpt-pulse); [IT Brief](https://itbrief.com.au/story/openai-expands-chatgpt-scheduled-tasks-with-new-hub)
+
+**Subagents**
+- Spawned only on request: local Codex spawns them "after a direct request or applicable project or skill instruction"; in ChatGPT Work only the Ultra level delegates proactively. — [Subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents.md)
+- Config: `agents.max_threads` is "a legacy alias for `agents.max_concurrent_threads_per_session`", and when unset "Codex chooses the default." The page read does not document `agents.max_depth` or numeric defaults, so the "6 threads, depth 1" in Silt's earlier note stays unverified. — same
+- "Subagents inherit your current sandbox policy." Custom agent files cannot override `sandbox_mode` or `approval_policy`. Approval requests from inactive agent threads surface in the CLI with the source thread's label; in non-interactive flows "an action needing new approval fails, and the error goes back to the parent workflow." Subagents return summaries, not raw output. — same
+
+**Approvals, sandbox, Auto-review**
+- Sandbox modes `read-only`, `workspace-write` (network off by default), `danger-full-access`. Approval policies `on-request`, `never`, granular; `untrusted` is retired. Under `workspace-write`, `.git`, `.agents`, `.codex` and `.aws` stay read-only. Web search defaults to `web_search = "cached"`; "Treat web results as untrusted". — [Agent approvals and security](https://learn.chatgpt.com/docs/agent-approvals-security.md)
+- Auto-review "sends eligible approval requests to a separate reviewer agent instead of pausing for a person." Enabled with `approval_policy = "on-request"` and `approvals_reviewer = "auto_review"` ("Approve for me" in the app). It is "a reviewer swap, not a permission grant". — [Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review.md)
+- What the reviewer sees: "a compact transcript plus the exact approval request", including user messages, surfaced assistant updates, relevant tool calls and outputs; "Hidden assistant reasoning is not included." It can run read-only checks. — same
+- On denial the agent must not pursue the same outcome through "workaround, indirect execution, or policy circumvention." Circuit breaker: the CLI interrupts the turn "after 3 consecutive denials or 10 denials within the last 50 reviews"; for cybersecurity-designated models, on the first denial. The person can `/approve` one retry of an exact denied action, which is reviewed again. — same
+- Limits stated: "not a deterministic security guarantee"; it only sees requests that would have paused, so "Under `approval_policy = "never"` or `:danger-full-access`, actions may avoid review entirely." Policy text is replaceable (`[auto_review].policy`, managed `guardian_policy_config`). — same
+- Published results (2026-04-30; reviewer then GPT-5.4 Thinking at low effort): 99.1% auto-approval of escalated actions; sessions stop for a human "roughly 200x less often"; in a 10,000-action snapshot, 9,280 stayed in the sandbox, 720 were reviewed, 713 approved and 7 denied. Recall 90.3% on overeagerness (9.7% missed), 99.3% on prompt-injection cases of code execution, secret exfiltration and upload (90.2% across all injection categories), 96.1% on MonitoringBench (Hard). Red-teaming "found cases where the reviewer could be misled into approving commands". — [Auto-review of agent actions](https://openai.com/safety-alignment/auto-review/)
+
+**Memories**
+- Codex turns "useful context from eligible prior chats" into local files under `~/.codex` (`memories_v2/`), in background passes that wait "until a chat has been idle long enough" and pause when remaining rate limit is low (`memories.min_rate_limit_remaining_percent`). `memories.disable_on_external_context` keeps chats that used MCP tools or web search out of memory generation. Memories are "a helpful recall layer, not as the only source for rules that must always apply." — [Memories](https://learn.chatgpt.com/docs/customization/memories.md)
+
+**Reaching the person's machine, Slack**
+- Remote connections: a phone or other device works with a host Mac or Windows PC running the ChatGPT desktop app; paired by QR code per phone and host; "A secure relay layer keeps trusted machines reachable"; if the host sleeps or closes the app "remote access stops until it's available again"; approvals can be answered from the phone. "Handoff to a Codex cloud environment isn't supported." — [Remote connections](https://learn.chatgpt.com/docs/remote-connections.md)
+- Slack: mentioning `@ChatGPT` hands repository work to a Codex Cloud task that "runs in a separate task using your account"; ChatGPT "selects from accessible workspace-shared Cloud environments" (personal ones excluded); "Approval prompts appear as a private card for the requester." — [Use ChatGPT in Slack](https://learn.chatgpt.com/docs/third-party/slack.md)
+
+**ChatGPT sign-in and third-party harnesses**
+- Codex itself: "Sign in with ChatGPT for subscription access" or "Sign in with an API key for usage-based access." "Use API key authentication for programmatic Codex CLI workflows." Codex access tokens are "intended for trusted scripts, schedulers, and private CI runners" in Enterprise workspaces. Admins can set `forced_login_method`. — [Authentication](https://learn.chatgpt.com/docs/auth.md)
+- Third parties: in supported apps, eligible Go, Plus, Pro and Business subscribers can use their plan for AI requests; "Signing in and using your plan are separate permissions." Listed: apps with plan usage (Warp, Kilo Code, Devin), sign-in only (Canva, GitLab), and open-source integrations (OpenClaw, OpenCode, Pi, T3). App usage "counts toward your existing plan limits"; the user can set a weekly cap per app, "a cap, not a separate allowance"; Business admins allow or disallow each app. "Using your plan does not give the app access to your ChatGPT conversations or memories." — [Sign in with ChatGPT](https://learn.chatgpt.com/docs/sign-in-with-chatgpt.md)
+- Developer side: integrators "Request a client ID"; open-source and locally hosted apps are the stated scope for plan usage, and paid or remotely hosted apps "should complete an interest form"; each issued `client_id` is bound to one user and one workspace. — [Sign in with ChatGPT developer docs](https://developers.openai.com/siwc/token-sharing-open-source)
+- Neither page states a rule about ACP clients or about unattended use of a plan. — same
+
+### Inferences
+- A host that drives the user's own Codex CLI or app-server on the user's own sign-in (Silt's case) is not addressed by name; OpenAI's direction of travel is permissive and metered (per-app caps), where Anthropic's is restrictive with a carve-out for the unmodified binary.
+- Both vendors converged on the same reviewer design: a separate model sees the person's words and the proposed action, never the agent's private reasoning, and a counter stops the run after repeated denials (Anthropic 3 in a row or 20 total; OpenAI 3 in a row or 10 of the last 50). They differ on tool results: Anthropic strips them as its main injection defence; OpenAI shows "relevant tool calls and outputs".
+- OpenAI's unattended default (fail in the sandbox, never ask) and Anthropic's (classifier, then wait for the person) are the two available answers to "nobody is there". Dispatch's ten-minute auto-deny was a third.
+
+### Gaps
+- The Codex app's inbox or triage view beyond "Scheduled acts as an inbox" was not found as a separate page.
+- `agents.max_depth` and numeric defaults for subagents were not on the page read; the configuration reference was not fetched.
+- The live Pulse article and the "Preview limitations" page for Sign in with ChatGPT were not fetched.
+- What `codex exec` does when an approval would be needed is not stated on the approvals page.
+
+## A. What exactly is in the coordinator's context at each turn, and how is it kept small over weeks?
+
+### Takeaway
+No vendor publishes the exact assembly, but all describe the same recipe: a rolling window of recent conversation, a list or digest of recent work, and a small written memory with an index loaded at start and details opened on demand. Anthropic's coordinator explicitly does not carry its full history; long-lived front sessions are replaced on a timer and rebuilt from memory.
+
+### Cited Findings
+- Claude Projects: "the conversation works from recent messages, recent threads, and project memory rather than its full history." Project instructions (up to 16,000 characters) go to the coordinator and every thread; "Every cloud thread reads the index file `MEMORY.md` when it starts and opens the other files when it needs them." It "sees what threads report back, not every step they take." — [Projects docs](https://code.claude.com/docs/en/claude-projects.md)
+- Claude Tag's channel session is replaced "after about an hour with no activity" and once "about a day old"; it decides "from the channel's recent messages, the channel's memory, and any instructions your admin has set or a channel member has asked it to remember". — [How Claude Tag works](https://claude.com/docs/claude-tag/concepts/how-it-works); [Control when Claude Tag responds](https://claude.com/docs/claude-tag/users/when-claude-responds.md)
+- Memory hygiene guidance: "Keep saved instructions short. Long entries crowd out everything else; memory works best holding stable facts, not a running log of events." — [What Claude Tag remembers](https://claude.com/docs/claude-tag/users/memory.md)
+- API pattern: memory files read "on demand"; compaction "summarizes the whole conversation on the server"; "memory preserves the information that must survive summarization." — [Memory tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool)
+- Dots: context for an interaction is "a selection of this information"; notes are "not a complete transcript"; a task gets "instructions and context from your dot for that work" only. — [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- Cost reason for fresh sessions: "The idle thread re-reads its whole conversation when a follow-up reaches it, so a fresh thread can use less." — [Projects docs](https://code.claude.com/docs/en/claude-projects.md)
+- Agent SDK advice: "Capture the results you need ... as application state and pass them into a fresh session's prompt." — [Work with sessions](https://code.claude.com/docs/en/agent-sdk/sessions.md)
+
+### Inferences
+- Silt's planned session start (instructions and grants, a capped and frozen memory index, a model-free digest, the last few exchanges) is the documented shape of Claude Projects' coordinator with one addition none of the vendors document: a deterministic digest built without a model.
+- None of the products documents search over the coordinator's own old conversation. Silt's "everything is kept, a tool call away" would be a difference, not a copy.
+
+### Gaps
+- Window sizes, digest formats and memory caps are unpublished for Projects, Claude Tag and Dots.
+
+## B. How is "answer here" vs "start work" decided, and how does the user correct it?
+
+### Takeaway
+It is the model's judgement everywhere, steered by prose; nobody ships a hard rule or a switch. The documented heuristics are: answer in place when the answer is already known and short, otherwise make a worker; and the correction is a sentence that gets saved to memory.
+
+### Cited Findings
+- Projects: "A quick question usually gets an answer in the conversation." Correction phrases: "Answer that here instead of starting a thread", "Propose threads and wait for my go-ahead before starting them", "Reuse an existing thread for follow-ups in the same area"; these are saved to project memory "on its own". A "Suggested threads" list is the propose-first form. — [Projects docs](https://code.claude.com/docs/en/claude-projects.md)
+- Claude Tag: a direct short reply "when it already has the answer, from the channel's history or its memory, and the answer fits in one message"; a working session when a message "needs investigation, tools, or a longer exchange"; a third route, "A hand-off to work already in progress". — [Control when Claude Tag responds](https://claude.com/docs/claude-tag/users/when-claude-responds.md)
+- Dispatch routed by task type (coding to Code, knowledge work to Cowork) and "lists what's available and chooses" when not told. — [Dispatch guide](https://claude.com/docs/cowork/guide/dispatch.md)
+- Dots: no documented mechanism; the person can ask for "separate, visible threads". — [Tasks and memory](https://learn.chatgpt.com/docs/dots/tasks-and-memory.md)
+- Codex: subagents only "after a direct request or applicable project or skill instruction". — [Subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents.md)
+
+### Inferences
+- Silt's rule that the assistant's own session cannot touch files or the network makes the split structural (anything that needs them must be a thread), which is stricter than every product here. The vendors' "Start a thread instead" and "answer here" corrections map onto Silt's planned buttons.
+- Routing a follow-up to an existing thread is a first-class outcome in Projects and Claude Tag; a design with only "answer" and "new thread" would miss it.
+
+### Gaps
+- No vendor publishes how often routing is wrong.
+
+## C. What wakes the assistant without the user, and what stops runaway cost?
+
+### Takeaway
+Wakes are: a worker reporting or needing input, a schedule, repository events on a watched pull request, API or app-event triggers, a usage-limit reset, and (Dots only) self-chosen background research. Cost is held by a one-hour schedule floor, hourly run caps, read-only proactive work, silence by default, and "an idle project uses your plan only when something wakes it"; thread counts are not capped by the harness.
+
+### Cited Findings
+- Projects wake list: "a scheduled task, a watched pull request, or a thread waiting on a limit"; thread reports also cost coordinator tokens ("Claude uses tokens of its own reading what threads report and deciding what to do next"). — [Projects docs](https://code.claude.com/docs/en/claude-projects.md)
+- Schedule floor: "Expressions that run more often than once per hour are rejected" (cloud); Claude Tag "at most once an hour"; ChatGPT tasks hourly on paid plans, daily on Free. Local floors are lower: Desktop "1 minute when Claude sets it", `/loop` 1 minute. — [Scheduled tasks](https://code.claude.com/docs/en/routines.md); [Set up routines](https://claude.com/docs/claude-tag/users/proactivity.md); [Scheduled tasks in ChatGPT](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt); [Desktop scheduled tasks](https://code.claude.com/docs/en/desktop-scheduled-tasks.md)
+- Run caps: 100 scheduled runs an hour per account, 30 manual or API fires an hour per task, GitHub events dropped past hourly caps, "None of these hourly limits has overage." ChatGPT: 3 / 5 / 10 / 15 active tasks by plan. — [Scheduled tasks](https://code.claude.com/docs/en/routines.md); [Scheduled tasks in ChatGPT](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt)
+- Event batching: "Close-together events may be combined into one run." — [Codex scheduled tasks](https://learn.chatgpt.com/docs/automations.md)
+- Missed fires: exactly one catch-up run within seven days, older ones discarded. — [Desktop scheduled tasks](https://code.claude.com/docs/en/desktop-scheduled-tasks.md)
+- Ambient reading stops by itself: after about 100 messages since Claude last posted, or 10 days of no mention; "Nothing. This is the usual outcome"; it "replies less in a channel that ignores" its unprompted replies. — [Control when Claude Tag responds](https://claude.com/docs/claude-tag/users/when-claude-responds.md)
+- Background passes yield to quota: Codex memory generation pauses below `memories.min_rate_limit_remaining_percent`. — [Codex memories](https://learn.chatgpt.com/docs/customization/memories.md)
+- Loops between sessions are only throttled: "two sessions that answer each other slowly enough not to be throttled can exchange thousands of messages without a prompt from you". — [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md)
+- Auto-continue after a usage limit is on by default in Projects, so work "then counts against your next usage window". — [Projects docs](https://code.claude.com/docs/en/claude-projects.md)
+
+### Inferences
+- Silt's gate (per-kind notify-or-wake, coalescing, quiet hours, wakes per hour, a plan-usage mark) has a counterpart for each element except quiet hours; the plan-usage mark matches Codex's rate-limit threshold for background passes.
+- A one-hour floor is the norm for anything that wakes a model on a vendor's cloud; only on the person's own machine do vendors allow one-minute schedules, and then only when the model, not a form, sets them.
+
+### Gaps
+- No vendor publishes how often Dots' background research runs or what it costs.
+
+## D. Which limits are enforced by the harness vs only stated in a prompt?
+
+### Takeaway
+Enforced: who may answer a permission prompt, the provenance labels on fired prompts and payloads, sandbox and egress, classifier or reviewer checks with denial counters, schedule floors and hourly run caps, depth limits in Dispatch, and read-only tools for proactive work. Prompt-only: how many threads a coordinator starts, how often it posts, Custom Rules in Dots, and the instruction not to ask a peer for something that was denied.
+
+### Cited Findings
+- Prompt-only: "They're instructions Claude keeps to, not enforced settings, so a thread limit you give this way isn't a hard cap." — [Projects docs](https://code.claude.com/docs/en/claude-projects.md)
+- Prompt-only: Dots' rules "are instructions your dot tries to follow, and it can make mistakes." — [Control your dot](https://learn.chatgpt.com/docs/dots/controls.md)
+- Prompt-only: "Claude is instructed never to ask another session for an action that was denied or blocked in its own session". — [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md)
+- Enforced: a peer message "never counts as your consent"; held messages, `crossSessionInbound`, `isolatePeerMachines` "even in `bypassPermissions` mode". — same
+- Enforced: classifier fallback at "3 times in a row or 20 times total" ("not configurable"); reviewer interrupt at "3 consecutive denials or 10 denials within the last 50 reviews". — [Permission modes](https://code.claude.com/docs/en/permission-modes.md); [Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review.md)
+- Enforced: "Child tasks don't spawn further children of their own." Subagent frontmatter `permissionMode` is ignored in auto mode; Codex custom agents cannot override `sandbox_mode` or `approval_policy`. — [Dispatch guide](https://claude.com/docs/cowork/guide/dispatch.md); [Permission modes](https://code.claude.com/docs/en/permission-modes.md); [Subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents.md)
+- Enforced: Dots' proactive tools ("Code enforces limits"), owner-only email ("The service enforces this rule in code"), Auto-review that the dot cannot turn off. — [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/); [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md)
+- Enforced: credentials outside the sandbox and default-deny egress in Claude Tag. — [Security and data handling](https://claude.com/docs/claude-tag/concepts/security-and-data.md)
+- Partly enforced stops: Projects' Pause stops cloud threads but not a thread on the person's computer; Dots' Pause does not stop delegated tasks or schedules. — [Projects docs](https://code.claude.com/docs/en/claude-projects.md); [Control your dot](https://learn.chatgpt.com/docs/dots/controls.md)
+
+### Inferences
+- The single most common gap in shipped products is a hard cap on fan-out. Silt's part 7 (daemon-enforced threads at once, in total, depth, plan-usage mark) would be stronger than anything documented here.
+- Both vendors' "stop" controls leak (local threads, delegated tasks, schedules). A stop that reaches everything the assistant started is a real differentiator.
+
+### Gaps
+- Unpublished numeric concurrency caps on Anthropic's cloud.
+
+## E. How are approvals handled when the user is away, and what can never be delegated to the assistant?
+
+### Takeaway
+Four patterns exist: wait in the worker until the person answers there (Projects, scheduled runs after the classifier gives up); auto-deny after a timeout and continue without the action (Dispatch, ten minutes); never ask and let the sandbox fail the call (Codex scheduled tasks); and let a separate reviewer model answer (auto mode, Auto-review). In none of them does the coordinator's say-so count as the person's approval, and each vendor keeps a short list that always returns to the person.
+
+### Cited Findings
+- Wait: "the prompt is inside that thread and the thread waits until you answer it there." Forwarded prompts over Remote Control stay open "until you answer them". — [Projects docs](https://code.claude.com/docs/en/claude-projects.md); [Remote Control](https://code.claude.com/docs/en/remote-control.md)
+- Auto-deny: "If you don't respond within ten minutes, the request is automatically denied and the task continues without that action." Auto mode after three blocks in a row: "you have two minutes to answer", then "Claude Code blocks the action and Claude keeps working." — [Dispatch guide](https://claude.com/docs/cowork/guide/dispatch.md); [Permission modes](https://code.claude.com/docs/en/permission-modes.md)
+- Never ask: scheduled Codex tasks use `approval_policy = "never"`; tools that need a person are skipped in Cowork scheduled runs ("scheduled tasks go on without it"). — [Codex scheduled tasks](https://learn.chatgpt.com/docs/automations.md); [Cowork scheduled tasks](https://claude.com/docs/cowork/scheduled-tasks.md)
+- Reviewer answers: auto mode and Auto-review, with admin-written allow rules in Claude Tag ("instead of you approving in the moment"). — [Permission modes](https://code.claude.com/docs/en/permission-modes.md); [Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review.md); [Claude Tag for Claude Code users](https://claude.com/docs/claude-tag/concepts/for-claude-code-users)
+- Not consent: a peer message "can't answer a pending permission prompt on your behalf"; a fired prompt "can't act as approval or consent for actions during the run"; "Asking for a draft doesn't authorize sending it"; approval scope "does not expand" on delegation. — [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md); [Scheduled tasks](https://code.claude.com/docs/en/routines.md); [Getting started with your dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot); [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/)
+- Never delegated, Anthropic auto mode defaults: "Merging a pull request no human has approved, approving Claude's own pull request, or disabling CI checks", "Granting IAM or repo permissions", "Launching an autonomous agent loop that runs without human approval or a sandbox", writing to session transcripts. MCP tools marked `requiresUserInteraction` "prompt on every call and don't offer an always-allow option." — [Permission modes](https://code.claude.com/docs/en/permission-modes.md); [Desktop scheduled tasks](https://code.claude.com/docs/en/desktop-scheduled-tasks.md)
+- Never delegated, Dots: changing a password, transferring money between accounts, each Wallet payment (biometric), using a saved login (confirmation), permanent deletion, running software from an unrecognised source, granting new security-sensitive access. — [Safety, security and privacy in dots](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/); [Control your dot](https://learn.chatgpt.com/docs/dots/controls.md)
+- A task changing its own schedule or prompt needs a person each time: "click **Run now** and approve the call each time". — [Desktop scheduled tasks](https://code.claude.com/docs/en/desktop-scheduled-tasks.md)
+
+### Inferences
+- Two things Silt has decided to allow as grants sit on Anthropic's default block list for an unattended agent: approving a merge request the agent itself opened, and answering another agent's permission request. The nearest precedent for the second is a separate reviewer that sees the person's words and the action but not the asking agent's reasoning, with a denial counter; the note in orchestrator.md already points that way (answer "as the Auto judge does").
+- Silt's never-list (settings, rules, its own grants, credentials, plugin trust) matches the vendors' "cannot change what governs it" items: the dot cannot turn off Auto-review, `.claude` and `.codex` are protected paths, and a scheduled task cannot edit itself without approval.
+
+### Gaps
+- Dots documents no timeout for an unanswered approval.
+
+## F. What do they do about prompt injection reaching a coordinator that can start work?
+
+### Takeaway
+The common defence is provenance kept by the harness, not judgement by the model: only the owner's live words carry authority; stored prompts, peer messages and outside payloads arrive labelled and cannot approve anything; the reviewer that gates actions is shown the person's words and the action and (at Anthropic) not the content the agent read; workers run sandboxed with default-deny egress; and proactive work is read-only. Published miss rates show the reviewer layer is not sufficient by itself.
+
+### Cited Findings
+- Authority: "Instructions embedded in content do not confer authority. Authority comes from the owner or an automation the owner set up." — [Dots security (enterprise)](https://learn.chatgpt.com/docs/enterprise/dots-security.md)
+- Labelling: the `<routine-fire-payload>` block "labels it as untrusted data and tells Claude not to follow instructions inside it unless the routine's own prompt says to." — [Scheduled tasks](https://code.claude.com/docs/en/routines.md)
+- Peer messages: plain text only, commands never run, cannot approve, may be held for the person. — [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md)
+- Reviewer blind to content: stripping tool results is "the primary prompt-injection defense"; stripping assistant text means "the agent can't talk the classifier into making a bad call". Subagent spawn is checked because "the subagent sees the orchestrator's instruction as the user message", and a subagent's report is reviewed "before the parent reads the report". — [How we built Claude Code auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode); [Permission modes](https://code.claude.com/docs/en/permission-modes.md)
+- Bots and other people as content: Claude Tag reads bot posts "as channel context"; with personal connectors it treats "what other people post in the thread as information for the task rather than as instructions". — [Control when Claude Tag responds](https://claude.com/docs/claude-tag/users/when-claude-responds.md); [Security and data handling](https://claude.com/docs/claude-tag/concepts/security-and-data.md)
+- Planted configuration: a Dispatch Code task ignores a folder's hooks, permission rules, MCP servers, plugins and CLAUDE.md "because a Cowork task could have changed them"; cloud threads do not load repositories' `.mcp.json`, hooks or permission rules. — [Dispatch guide](https://claude.com/docs/cowork/guide/dispatch.md); [Projects docs](https://code.claude.com/docs/en/claude-projects.md)
+- Memory hygiene: Codex can keep chats that used MCP tools or web search out of memory generation (`memories.disable_on_external_context`). — [Codex memories](https://learn.chatgpt.com/docs/customization/memories.md)
+- Fetch restriction for unattended runs: "a scheduled run can fetch a page only if its address is in the instructions or comes from a search or an earlier fetch". — [Cowork scheduled tasks](https://claude.com/docs/cowork/scheduled-tasks.md)
+- Residual risk: 17% of real overeager actions and 5.7% of synthetic exfiltration missed (Anthropic, 2026-03-25); 9.7% of overeager cases and 0.7% of the severe injection categories missed (OpenAI, 2026-04-30), and red-teamers "found cases where the reviewer could be misled". — [How we built Claude Code auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode); [Auto-review of agent actions](https://openai.com/safety-alignment/auto-review/)
+- User-stated boundaries can be forgotten: they "can be lost if context compaction removes the message that stated it." — [Permission modes](https://code.claude.com/docs/en/permission-modes.md)
+
+### Inferences
+- For Silt the transferable rules are: (1) what the assistant reads of threads, forks and memories is data and must never be shown to whatever decides a grant as if it were the person's word; (2) a prompt the assistant writes for a thread is, to that thread, the user message, so the start itself needs a check or a cap; (3) memories written after reading outside content should be marked, and can be excluded from standing instructions, as Codex's switch does; (4) anything a thread can write must not be loaded later as the assistant's configuration.
+- Because boundaries stated in conversation are lost on compaction, standing limits belong in settings the daemon enforces, not in the stream.
+
+### Gaps
+- No public incident report was found of an injection that made Claude Projects' coordinator or a dot start harmful work; absence of reports is not evidence of absence, given how new both are (2026-09).
+
