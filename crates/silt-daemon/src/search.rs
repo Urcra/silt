@@ -340,13 +340,14 @@ impl Core {
         let events = self.events.clone();
         tokio::spawn(async move {
             let found = found(&store, &remotes, &asked).await;
-            let _ = events.send(Event::Job(Box::new(move |core| {
+            let job: crate::sides::Job = Box::new(move |core| {
                 Box::pin(async move {
                     let unscoped = std::mem::replace(&mut core.scope, asked.scope.clone());
                     core.searched(asked, found, reply);
                     core.scope = unscoped;
                 })
-            })));
+            });
+            let _ = events.send(Event::Job { name: "Searched", job });
         });
     }
 
@@ -607,7 +608,7 @@ mod tests {
             tokio::select! {
                 response = &mut answer => break response.expect("answered"),
                 Some(event) = inbox.recv() => {
-                    if let Event::Job(job) = event {
+                    if let Event::Job { job, .. } = event {
                         job(core).await;
                     }
                 }
@@ -651,7 +652,7 @@ mod tests {
             tokio::select! {
                 response = &mut answer => break response.expect("answered"),
                 Some(event) = inbox.recv() => {
-                    if let Event::Job(job) = event {
+                    if let Event::Job { job, .. } = event {
                         job(&mut core).await;
                     }
                 }
