@@ -1409,6 +1409,8 @@ impl Server {
 
     /// Whether `user` may read a delta that refers to blob `hash`.
     pub(crate) async fn readable_blob(&self, user: UserId, hash: BlobHash) -> Result<bool, ApiError> {
+        // A push's references are written once it's answered.
+        self.indexed().await;
         let references = index::blob_references(&self.shared.db, hash).await?;
         let viewer = self.viewer(user).await?;
         for (family, id) in references {
