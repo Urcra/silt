@@ -62,6 +62,14 @@ impl Core {
             }
             Event::Request(request, _) => self.families_named(request),
             Event::JobFor { family, .. } => std::iter::once(*family).collect(),
+            // What a watcher or a rescan heard is compared with the checkout's
+            // entries first, and waits for the family only when something
+            // differs (ADR 0194), behind any event waiting for it already.
+            Event::Changed { checkout, .. }
+                if self.checkouts.get(checkout).is_some_and(|held| !self.waiting.0.contains_key(&held.family)) =>
+            {
+                return Some(event);
+            }
             Event::Changed { checkout, .. } | Event::FirstCapture { checkout } | Event::LargeChange { checkout } => {
                 self.checkouts.get(checkout).map(|held| held.family).into_iter().collect()
             }
@@ -220,7 +228,7 @@ impl Core {
     }
 
     /// Whether the family is known here but not held, and can be loaded.
-    fn unheld(&self, family: FamilyId) -> bool {
+    pub(crate) fn unheld(&self, family: FamilyId) -> bool {
         self.families.knows(&family) && !self.families.is_loaded(&family) && self.families.loader().is_some()
     }
 
