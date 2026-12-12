@@ -896,6 +896,8 @@ fn gather(state: &State, silts: &Silts) {
     let mut told = String::new();
     // When each backend may next be looked for again, and how many times it failed.
     let mut again: HashMap<String, (Instant, u32)> = HashMap::new();
+    // Each backend's listing as it last answered, which it then needn't send again.
+    let mut held: HashMap<String, elsewhere::Listed> = HashMap::new();
     loop {
         notice_stopped_distributions(state);
         let all = state.view.lock().expect("lock").list == List::All;
@@ -933,12 +935,15 @@ fn gather(state: &State, silts: &Silts) {
                     loading.insert(id.clone(), Listing::Loading);
                     tell_threads(state, &loading, &mut told);
                 }
-                let listing = match elsewhere::threads_of(&ui) {
-                    Some(threads) => {
+                let listing = match elsewhere::threads_of(&ui, held.get(&id)) {
+                    Some(listed) => {
                         again.remove(&id);
+                        let threads = listed.threads.clone();
+                        held.insert(id.clone(), listed);
                         Listing::Ready(threads)
                     }
                     None => {
+                        held.remove(&id);
                         state.uis.lock().expect("lock").remove(&id);
                         if let Backend::Wsl(distribution) = &backend {
                             stand(state, distribution, wsl::Standing::Idle);

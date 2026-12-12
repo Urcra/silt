@@ -112,7 +112,7 @@ impl Read {
 
     fn encode(tree: &FileTree, index: &[(InodeId, BlobHash)], rest: &Written<'_>) -> Result<Vec<u8>, postcard::Error> {
         let mut encoded = Vec::new();
-        for part in [postcard::to_allocvec(tree)?, postcard::to_allocvec(index)?] {
+        for part in [tree.encode()?, postcard::to_allocvec(index)?] {
             encoded.extend_from_slice(&(part.len() as u64).to_le_bytes());
             encoded.extend_from_slice(&part);
         }
@@ -150,7 +150,7 @@ fn framed(bytes: &[u8]) -> Result<(&[u8], &[u8]), postcard::Error> {
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>, Decoded<Files>, Decoded<Rest>) {
     std::thread::scope(|scope| {
-        let tree = scope.spawn(|| postcard::from_bytes(tree));
+        let tree = scope.spawn(|| FileTree::decode(tree));
         let files = scope.spawn(|| files.decode());
         let rest = postcard::from_bytes(rest);
         (tree.join().expect("decoding doesn't panic"), files.join().expect("decoding doesn't panic"), rest)
@@ -160,7 +160,7 @@ fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>
 /// A browser's replica has no threads to decode on.
 #[cfg(target_arch = "wasm32")]
 fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>, Decoded<Files>, Decoded<Rest>) {
-    (postcard::from_bytes(tree), files.decode(), postcard::from_bytes(rest))
+    (FileTree::decode(tree), files.decode(), postcard::from_bytes(rest))
 }
 
 /// A delta of the log, told apart from a different one stored under the
@@ -210,6 +210,7 @@ impl Family {
             log: &self.logged,
         };
         let files = self.files.unstored()?;
+        self.tree.seal();
         let data = Read::encode(&self.tree, &self.files.index(&files), &rest)?;
         Ok(TakenSnapshot { data, files })
     }
@@ -223,7 +224,10 @@ impl Family {
 
     /// Lets go of the files unused since the last call that are as stored,
     /// to read them again when used; returns how many.
+    /// Also encodes the tree's newest moves, as a snapshot holds them
+    /// (ADR 0188).
     pub fn release_files(&mut self) -> usize {
+        self.tree.seal();
         self.files.release()
     }
 
@@ -326,7 +330,9 @@ impl Family {
     }
 
     fn restored(read: Read, log: Log) -> Self {
-        let Read { tree, files, rest } = read;
+        let Read { tree, files, mut rest } = read;
+        // Decoded a part at a time, which grew it to up to twice its length.
+        rest.log.shrink_to_fit();
         Self {
             graph: rest.graph,
             tree,

@@ -62,6 +62,8 @@ impl Log {
             let read = self.unread.lock().unwrap_or_else(PoisonError::into_inner).take().expect("unread until the log is known");
             let mut deltas = read();
             assert_eq!(deltas.len(), self.covered, "the deltas a snapshot covers read back as many as it covers");
+            // Read to its length; extending it would double what it holds.
+            deltas.reserve_exact(self.after.len());
             deltas.extend(self.after.iter().cloned());
             self.bytes.store(deltas.iter().map(Delta::held_bytes).sum(), Ordering::Relaxed);
             deltas
