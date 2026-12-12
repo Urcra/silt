@@ -263,6 +263,9 @@ impl Readable {
     /// The threads the person sees, without their families' deltas, for
     /// what the index answers.
     async fn rows(server: &Server, user: UserId, viewer: &Arc<Viewer>) -> Result<Self, ApiError> {
+        // What the person reads is worked out from the index, which takes
+        // pushes in after they're answered (#756).
+        server.indexed().await;
         let rows = sqlx::query!(
             r#"SELECT t.id, t.family_id, t.repo, t.created_ms, t.visibility, u.name AS owner,
                COALESCE(l.device_id, t.made_on) AS "holder?: Vec<u8>"

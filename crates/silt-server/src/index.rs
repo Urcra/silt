@@ -241,7 +241,6 @@ impl Digest {
     /// the rows it adds to the index, when `emit`: a delta indexed before
     /// is taken in again only to work out what the room holds.
     pub(crate) fn observe(&mut self, held: &mut FamilyIndex, family: FamilyId, delta: &Delta, emit: bool) -> Vec<Row> {
-        self.seq += 1;
         let thread = delta.thread;
         let time_ms = delta.time_ms;
         let mut rows = Vec::new();
@@ -433,6 +432,23 @@ impl Digest {
             rows.push(Row::Touch { thread, path, time_ms });
         }
         rows
+    }
+
+    /// Takes in what a push stored as it's answered, before its deltas are
+    /// read for the index: the room's `seq`, the threads the listing's view
+    /// is worked out from, and the forks visibility follows. Whether it
+    /// forked a thread.
+    pub(crate) fn note_stored(&mut self, deltas: &[Delta], seq: u64) -> bool {
+        self.seq = seq;
+        let mut forked = false;
+        for delta in deltas {
+            let own = self.threads.entry(delta.thread).or_default();
+            if let Op::Fork { from } = delta.op {
+                own.forked_from.get_or_insert(from);
+                forked = true;
+            }
+        }
+        forked
     }
 
     /// The family's merge requests, as its deltas tell them.

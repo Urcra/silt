@@ -153,8 +153,14 @@ impl Server {
             }
         }
         // What pushes to these families queued is written before they're
-        // indexed again; none can queue more while their rooms are held.
-        self.indexed().await;
+        // indexed again; none can queue more while their rooms are held, and
+        // what they haven't taken into the index yet is, as they're rebuilt.
+        let mut dropped_pushes = 0;
+        for slot in slots.values_mut() {
+            dropped_pushes += std::mem::take(&mut slot.unindexed).len();
+        }
+        self.took_in_pushes(dropped_pushes);
+        self.written().await;
         let mut purged = self.shared.purged.lock().await;
         let mut now_purged = purged.clone();
         now_purged.extend(threads.iter().map(|(thread, _)| *thread));
@@ -227,6 +233,7 @@ impl Server {
             crate::insert_deltas(&mut tx, &family_id, 1, &kept).await?;
             let mut held = index::FamilyIndex::default();
             let mut digest = index::Digest::default();
+            digest.seq = room.seq();
             let rows: Vec<index::Row> =
                 room.deltas().iter().flat_map(|delta| digest.observe(&mut held, family, delta, true)).collect();
             let through = i64::try_from(kept.len()).unwrap_or(i64::MAX);

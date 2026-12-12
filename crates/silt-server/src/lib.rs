@@ -158,6 +158,8 @@ pub(crate) struct RoomSlot {
     snapshotted: i64,
     /// The last stored `seq` the room holds.
     last: i64,
+    /// Pushes answered whose deltas aren't in the index yet, in order (#756).
+    unindexed: Vec<Unindexed>,
     /// What it weighs against the budget, as its entry reads it.
     weight: Arc<AtomicU64>,
     /// What every room held weighs.
@@ -207,6 +209,7 @@ impl RoomSlot {
             stored: 0,
             snapshotted: 0,
             last: 0,
+            unindexed: Vec::new(),
             weight,
             held,
         }
@@ -262,6 +265,14 @@ impl RoomSlot {
 }
 
 pub(crate) type SharedRoom = Arc<Mutex<RoomSlot>>;
+
+/// A push answered whose deltas are read for the index after.
+struct Unindexed {
+    deltas: Vec<Delta>,
+    /// The last stored `seq` they reach.
+    through: i64,
+    caller: Caller,
+}
 
 /// What the server's writer is asked to do.
 enum IndexJob {
@@ -392,6 +403,11 @@ struct Shared {
     /// they're answered, several at once; whoever reads or purges the index
     /// waits for what was queued first ([`Server::indexed`]).
     indexer: tokio::sync::mpsc::Sender<IndexJob>,
+    /// Pushes answered and pushes taken into the index, counted, so a reader
+    /// waits for those before it (#756).
+    pushes_answered: AtomicU64,
+    pushes_indexed: AtomicU64,
+    took_in: Notify,
     /// Each user's latest visibility snapshot, with when it was taken.
     viewers: Mutex<HashMap<UserId, (VisibilityAt, Arc<Viewer>)>>,
     viewer_serial: std::sync::atomic::AtomicU64,
@@ -470,6 +486,9 @@ impl Server {
                 waiters: Waiters::default(),
                 index: Mutex::new(index),
                 indexer,
+                pushes_answered: AtomicU64::new(0),
+                pushes_indexed: AtomicU64::new(0),
+                took_in: Notify::new(),
                 viewers: Mutex::new(HashMap::new()),
                 viewer_serial: std::sync::atomic::AtomicU64::new(0),
                 data_dir: data_dir.to_owned(),
@@ -1128,13 +1147,25 @@ async fn push(
     let last = answer.await.map_err(|_| gone())??;
     let outcome = prepared.commit();
     let through = last + i64::try_from(stored.len()).unwrap_or(i64::MAX);
-    let indexed = server.observe(family, &mut slot_ref.index, &stored, through).await;
+    // What the listing and visibility read is current as the push is
+    // answered; its deltas are read for the index after (#756).
+    {
+        let mut index = server.shared.index.lock().await;
+        let digest = index.digest_mut(family);
+        if digest.note_stored(&stored, slot_ref.room.seq()) {
+            let digest = digest.clone();
+            index.absorb(family, digest);
+        }
+    }
     slot_ref.stored += stored.iter().map(|delta| silt_log::stored_len(delta) as u64).sum::<u64>();
     slot_ref.weigh();
     slot_ref.last = through;
-    // Queued under the room's lock, so index writes keep the order of
-    // their pushes and a purge can't come between.
-    server.queue_index(indexed).await;
+    if !stored.is_empty() {
+        slot_ref.unindexed.push(Unindexed { deltas: stored.clone(), through, caller });
+        server.shared.pushes_answered.fetch_add(1, Ordering::Relaxed);
+        let server = server.clone();
+        tokio::spawn(async move { server.index_pushed(family).await });
+    }
     drop(slot);
     if server.shared.held.load(Ordering::Relaxed) > server.shared.room_budget {
         let server = server.clone();
@@ -1146,9 +1177,6 @@ async fn push(
             let _ = bridge.send(family);
         }
         server.note_senders(&stored, caller).await;
-        if let Err(error) = server.notify(&stored, caller).await {
-            tracing::warn!(%error, "could not write notifications");
-        }
     }
     Ok(Json(PushReply { accepted: u64::try_from(outcome.accepted).unwrap_or(u64::MAX), seq: outcome.seq }))
 }
@@ -1695,6 +1723,7 @@ impl Server {
             loaded.rows.extend(loaded.digest.observe(&mut loaded.index, family, delta, seq > through));
             loaded.stored += size;
         }
+        loaded.digest.seq = loaded.room.seq();
         let took = started.elapsed();
         if took > SLOW_LOAD {
             tracing::info!(
@@ -1804,6 +1833,11 @@ impl Server {
                 continue;
             }
             let Ok(mut slot) = entry.slot.try_lock() else { continue };
+            // Its pushes' deltas aren't in the index yet; a load would read
+            // them again as if they were.
+            if !slot.unindexed.is_empty() {
+                continue;
+            }
             slot.retired = true;
             if slot.snapshot_due() {
                 let (room, last) = (std::mem::take(&mut slot.room), slot.last);
@@ -1960,8 +1994,53 @@ impl Server {
         indexed
     }
 
+    /// Takes the deltas of the family's pushes answered so far into its
+    /// index, in order, then notifies whoever they concern.
+    async fn index_pushed(&self, family: FamilyId) {
+        let Some(mut slot) = self.room(family).await else { return };
+        let pending = std::mem::take(&mut slot.unindexed);
+        if pending.is_empty() {
+            return;
+        }
+        let mut notes = Vec::with_capacity(pending.len());
+        for Unindexed { deltas, through, caller } in pending {
+            let indexed = self.observe(family, &mut slot.index, &deltas, through).await;
+            // Queued under the room's lock, so index writes keep the order of
+            // their pushes and a purge can't come between.
+            self.queue_index(indexed).await;
+            notes.push((deltas, caller));
+        }
+        drop(slot);
+        self.took_in_pushes(notes.len());
+        for (deltas, caller) in notes {
+            if let Err(error) = self.notify(&deltas, caller).await {
+                tracing::warn!(%error, "could not write notifications");
+            }
+        }
+    }
+
+    fn took_in_pushes(&self, count: usize) {
+        self.shared.pushes_indexed.fetch_add(count as u64, Ordering::Relaxed);
+        self.shared.took_in.notify_waiters();
+    }
+
     /// Waits for the index rows of every push answered so far.
     pub(crate) async fn indexed(&self) {
+        let answered = self.shared.pushes_answered.load(Ordering::Relaxed);
+        loop {
+            let took_in = self.shared.took_in.notified();
+            tokio::pin!(took_in);
+            took_in.as_mut().enable();
+            if self.shared.pushes_indexed.load(Ordering::Relaxed) >= answered {
+                break;
+            }
+            took_in.await;
+        }
+        self.written().await;
+    }
+
+    /// Waits for the writer to write what was queued so far.
+    pub(crate) async fn written(&self) {
         let (written, wait) = tokio::sync::oneshot::channel();
         if self.shared.indexer.send(IndexJob::Flush(written)).await.is_ok() {
             let _ = wait.await;
