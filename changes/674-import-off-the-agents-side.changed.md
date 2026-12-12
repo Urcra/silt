@@ -1,0 +1,1 @@
+- Importing a long session no longer holds up the web UI, `silt` commands or hooks while it's read and stored: the daemon does that work aside and takes in the thread at the end ([ADR 0185](docs/adr/0185-a-sessions-import-is-made-off-the-agents-side.md)).
