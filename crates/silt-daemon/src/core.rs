@@ -63,7 +63,9 @@ pub enum Event {
     },
     /// The store keeps no history of the thread to read on from, so it's
     /// read whole off the core.
-    HistoryNotKept { thread: ThreadId },
+    HistoryNotKept {
+        thread: ThreadId,
+    },
     /// Paths in a checkout may have changed, as the watcher noticed at
     /// `noticed`; `settled` once the agents' transcripts have had time to
     /// catch up.

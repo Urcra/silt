@@ -66,7 +66,13 @@ impl KeptHistory {
         }
         let first = first_difference(&self.entries, &read.entries);
         self.note_change(version, first);
-        Self { version, bytes: entries_bytes(&read.entries), entries: Arc::new(read.entries), turns: Arc::new(read.turns), ..self }
+        Self {
+            version,
+            bytes: entries_bytes(&read.entries),
+            entries: Arc::new(read.entries),
+            turns: Arc::new(read.turns),
+            ..self
+        }
     }
 
     fn note_change(&mut self, version: usize, first: usize) {
