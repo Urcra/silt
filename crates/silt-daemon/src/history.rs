@@ -1313,81 +1313,10 @@ impl Core {
     }
 }
 
-/// The history in order, marking where its own turns started and where its
-/// agent compacted its context, to place a search hit.
-pub(crate) fn timeline_of<'a>(items: impl IntoIterator<Item = silt_log::HistoryItem<'a>>) -> Timeline {
-    let mut reader = HistoryReader::default();
-    let items = items
-        .into_iter()
-        .map(|item| Moment {
-            delta: item.delta.span.first(),
-            time_ms: item.delta.time_ms,
-            prompt: item.source == HistorySource::Own
-                && matches!(item.delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })),
-            said: matches!(item.delta.op, Op::Conv(ConvOp::Native { .. })),
-            compaction: entry_texts(&mut reader, item.delta)
-                .iter()
-                .any(|shown| shown.kind == "compaction" && shown.side.is_none()),
-        })
-        .collect();
-    Timeline { items }
-}
-
 /// The history's entries, each with the delta it came from, cut as a page
 /// carries them.
 pub(crate) fn entries_of<'a>(items: impl IntoIterator<Item = silt_log::HistoryItem<'a>>) -> Vec<(DeltaId, HistoryEntry)> {
     read_items(items.into_iter().map(|item| (item.delta, item.source, item.rewound))).0.entries
-}
-
-#[derive(Debug)]
-struct Moment {
-    delta: silt_types::DeltaId,
-    time_ms: i64,
-    prompt: bool,
-    /// A line of the agent's session: something said.
-    said: bool,
-    compaction: bool,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct Timeline {
-    items: Vec<Moment>,
-}
-
-impl Timeline {
-    /// How many moments it holds, as what keeping it costs.
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    /// When the delta was recorded, if it's in the history.
-    pub(crate) fn time_of(&self, delta: silt_types::DeltaId) -> Option<i64> {
-        self.items.iter().find(|moment| moment.delta == delta).map(|moment| moment.time_ms)
-    }
-
-    /// Where a hit is: at its delta when known, else after the last thing
-    /// said by its time.
-    fn position(&self, delta: Option<silt_types::DeltaId>, at: i64) -> Option<usize> {
-        delta
-            .and_then(|delta| self.items.iter().position(|moment| moment.delta == delta))
-            .or_else(|| self.items.iter().rposition(|moment| moment.time_ms <= at))
-    }
-
-    /// The turn a hit belongs to, counted as `silt diff --turn` counts
-    /// them, and whether the agent compacted its context after it. A
-    /// prompt starts its turn whichever comes first, its line or the turn's
-    /// mark: hooks mark the turn first, ACP agents after the prompt's line.
-    pub(crate) fn place(&self, delta: Option<silt_types::DeltaId>, at: i64, prompt: bool) -> (Option<usize>, bool) {
-        let Some(position) = self.position(delta, at) else {
-            return (None, false);
-        };
-        let marked_after =
-            || self.items[position + 1..].iter().find(|moment| moment.prompt || moment.said).is_some_and(|moment| moment.prompt);
-        let started =
-            self.items[..=position].iter().filter(|moment| moment.prompt).count() + usize::from(prompt && marked_after());
-        let compacted = self.items[position + 1..].iter().any(|moment| moment.compaction);
-        ((started > 0).then_some(started), compacted)
-    }
 }
 
 /// The history entries one delta contributes, as kind and text.

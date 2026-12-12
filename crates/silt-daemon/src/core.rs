@@ -519,8 +519,6 @@ pub struct Core {
     /// Threads' history entries, as of the length of the family's log they
     /// were read at, and where they changed between the readings before.
     pub(crate) history_cache: Mutex<HashMap<ThreadId, crate::history::Kept>>,
-    /// Threads read for searches, off the core (ADR 0176).
-    pub(crate) search_reads: crate::search::SharedReads,
     watchers: Arc<Watchers>,
     /// A listing of a checkout's whole worktree taken while the hook that
     /// will compare it loads, for that comparison to take.
@@ -1110,7 +1108,6 @@ impl Core {
             settling: HashSet::new(),
             draining: HashSet::new(),
             history_cache: Mutex::default(),
-            search_reads: Arc::default(),
             views,
             prelisted: None,
             listed_unchanged: None,
@@ -3666,7 +3663,10 @@ impl Core {
         let time = self.recorded_at.unwrap_or_else(now_ms);
         let delta = family.delta(actor, thread, author, time, family.thread_head(thread), Op::Conv(op));
         family.apply(delta.clone(), &mut HashMap::new())?;
-        let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body }).collect();
+        let rows = texts
+            .into_iter()
+            .map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body, time_ms: delta.time_ms })
+            .collect();
         Ok((delta, rows))
     }
 

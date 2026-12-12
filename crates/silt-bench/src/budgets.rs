@@ -183,6 +183,8 @@ pub const REAL_THREADS: &str = "real.threads";
 pub const REAL_PROJECTS: &str = "real.projects";
 pub const REAL_SEARCH: &str = "real.search";
 pub const REAL_SEARCH_THREADS: &str = "real.search.threads";
+pub const REAL_SEARCH_UPGRADED: &str = "real.search.upgraded";
+pub const REAL_MEMORY_UPGRADED: &str = "real.memory.upgraded";
 pub const REAL_INBOX: &str = "real.inbox";
 pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
@@ -705,6 +707,22 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: REAL_MEMORY_HEAVIEST,
         measures: "its resident memory once the heaviest thread and its changes were opened",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SEARCH_UPGRADED,
+        measures: "the first search after updating, on the store as an older build left it: digests without placings, search rows without times (ADR 0191)",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(8_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_MEMORY_UPGRADED,
+        measures: "the daemon's highest resident memory on that store, until the families its digests didn't place were placed in the background",
         dev: Limit::Bytes(1536 * MIB),
         cloud: Limit::Bytes(1536 * MIB),
         ci: Limit::Bytes(1536 * MIB),

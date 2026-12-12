@@ -363,6 +363,7 @@ impl Core {
                             delta: delta.span.first(),
                             kind: entry.kind().to_owned(),
                             body,
+                            time_ms: delta.time_ms,
                         });
                     }
                 }

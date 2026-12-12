@@ -275,6 +275,8 @@ pub struct SearchRow {
     pub delta: DeltaId,
     pub kind: String,
     pub body: String,
+    /// When its delta was recorded.
+    pub time_ms: i64,
 }
 
 /// How far a session file has been read with the deltas stored alongside.
@@ -291,6 +293,9 @@ pub struct SearchHit {
     pub delta: DeltaId,
     pub kind: String,
     pub snippet: String,
+    /// When its delta was recorded; unknown for a row written before rows
+    /// kept it.
+    pub time_ms: Option<i64>,
 }
 
 /// Pages a commit in a long-lived process may leave in the WAL before it
@@ -2266,6 +2271,43 @@ impl Store {
         Ok(())
     }
 
+    /// Writes the time and kind of the thread's search rows written before
+    /// rows kept them, for those whose deltas are in `times`; returns how
+    /// many. Reading a row's delta id reads its text, so it's for work in
+    /// the background, a thread at a time.
+    pub async fn keep_search_times(&self, thread: ThreadId, times: &HashMap<DeltaId, i64>) -> Result<usize, StoreError> {
+        // Checked at runtime, as `search` is: an FTS5 table.
+        let rows = sqlx::query(
+            "SELECT search.rowid AS row_id, search.actor, search.lamport, search.kind
+             FROM search_threads JOIN search ON search.rowid = search_threads.row_id
+             WHERE search_threads.thread_id = ? AND search_threads.time_ms IS NULL",
+        )
+        .bind(id_bytes(thread.0))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let delta = DeltaId::new(
+                ActorId(id_from(row.get("actor"))?),
+                Lamport(u64::try_from(row.get::<i64, _>("lamport")).unwrap_or_default()),
+            );
+            if let Some(time) = times.get(&delta) {
+                kept.push((row.get::<i64, _>("row_id"), *time, row.get::<String, _>("kind")));
+            }
+        }
+        let mut tx = self.write_transaction().await?;
+        for (row_id, time, kind) in &kept {
+            sqlx::query("UPDATE search_threads SET time_ms = ?, kind = ? WHERE row_id = ?")
+                .bind(time)
+                .bind(kind)
+                .bind(row_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(kept.len())
+    }
+
     /// Full-text search; `query` uses SQLite FTS5 syntax and words are
     /// matched as prefixes.
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>, StoreError> {
@@ -2277,11 +2319,15 @@ impl Store {
         // macro crashes the compiler on this one.
         // What was said, the prompt or the answer, before the tools' input and
         // output it matches as well: bm25's rank is negative, so a larger
-        // weight ranks a row higher.
+        // weight ranks a row higher. The kind is read beside the row's
+        // thread, not from the index's row, where it follows the text.
         let rows = sqlx::query(
-            "SELECT thread_id, actor, lamport, kind, snippet(search, 0, '[', ']', '…', 12) AS snippet
-             FROM search WHERE search MATCH ?
-             ORDER BY rank * CASE kind WHEN 'user' THEN 3.0 WHEN 'assistant' THEN 3.0 WHEN 'compaction' THEN 2.0 ELSE 1.0 END
+            "SELECT search.thread_id, search.actor, search.lamport, COALESCE(search_threads.kind, search.kind) AS kind,
+                    snippet(search, 0, '[', ']', '…', 12) AS snippet, search_threads.time_ms AS time_ms
+             FROM search LEFT JOIN search_threads ON search_threads.row_id = search.rowid
+             WHERE search MATCH ?
+             ORDER BY search.rank * CASE COALESCE(search_threads.kind, search.kind)
+                 WHEN 'user' THEN 3.0 WHEN 'assistant' THEN 3.0 WHEN 'compaction' THEN 2.0 ELSE 1.0 END
              LIMIT ?",
         )
         .bind(query)
@@ -2298,6 +2344,7 @@ impl Store {
                     ),
                     kind: row.get("kind"),
                     snippet: row.get("snippet"),
+                    time_ms: row.get("time_ms"),
                 })
             })
             .collect()
@@ -2487,9 +2534,9 @@ async fn insert_search_rows_in(tx: &mut sqlx::SqliteConnection, rows: &[SearchRo
                 .push_bind(row.kind.as_str());
         });
         insert.build().execute(&mut *tx).await?;
-        let mut threads = sqlx::QueryBuilder::new("INSERT INTO search_threads (row_id, thread_id) ");
+        let mut threads = sqlx::QueryBuilder::new("INSERT INTO search_threads (row_id, thread_id, time_ms, kind) ");
         threads.push_values(batch, |mut values, (row_id, row)| {
-            values.push_bind(*row_id).push_bind(id_bytes(row.thread.0));
+            values.push_bind(*row_id).push_bind(id_bytes(row.thread.0)).push_bind(row.time_ms).push_bind(row.kind.as_str());
         });
         threads.build().execute(&mut *tx).await?;
     }
