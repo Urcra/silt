@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT family_id, seq, written FROM family_positions WHERE written > ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "family_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "family_positions",
+            "name": "family_id"
+          }
+        }
+      },
+      {
+        "name": "seq",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "family_positions",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "name": "written",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "family_positions",
+            "name": "written"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "47be2a9a3e86087c71d7fab121905e7b88b747650fecb21c12b7b7a28f0887e5"
+}
