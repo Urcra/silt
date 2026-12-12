@@ -1699,6 +1699,8 @@ test('each person pins, snoozes and settles threads for themselves, and sees wha
   await expect(sidebar(alice).getByRole('region', { name: 'pinned' })).toContainText('Add a farewell')
   await expect(sidebar(bob).getByRole('region', { name: 'pinned' })).toHaveCount(0)
   await act(alice, 'Unpin')
+  // Until the list has it unpinned, the pinned row is still there to be acted on, and goes as its menu opens.
+  await expect(sidebar(alice).getByRole('region', { name: 'pinned' })).toHaveCount(0)
   await act(alice, 'Snooze until something happens')
   // Snoozed threads fold behind a count under their project.
   const more = sidebar(alice).getByRole('button', { name: 'Show 1 snoozed' })
