@@ -499,9 +499,9 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: REAL_START_FILES,
         measures: "the same starts to a small thread's file changes (`diff/stats`), the files' side's first answer",
-        dev: millis(3_000),
-        cloud: millis(13_000),
-        ci: millis(8_000),
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {
@@ -539,9 +539,9 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: REAL_OPEN_HEAVIEST,
         measures: "the thread of the family with the most deltas: its first page of messages, the first time it's opened after a start",
-        dev: millis(750),
-        cloud: millis(3_200),
-        ci: millis(2_000),
+        dev: millis(250),
+        cloud: millis(1_100),
+        ci: millis(670),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {
@@ -619,17 +619,17 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: REAL_MEMORY,
         measures: "the daemon's resident memory once started and both sides answered",
-        dev: Limit::Bytes(1536 * MIB),
-        cloud: Limit::Bytes(1536 * MIB),
-        ci: Limit::Bytes(1536 * MIB),
+        dev: Limit::Bytes(400 * MIB),
+        cloud: Limit::Bytes(400 * MIB),
+        ci: Limit::Bytes(400 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {
         name: REAL_MEMORY_HEAVIEST,
         measures: "its resident memory once the heaviest thread and its changes were opened",
-        dev: Limit::Bytes(2048 * MIB),
-        cloud: Limit::Bytes(2048 * MIB),
-        ci: Limit::Bytes(2048 * MIB),
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {

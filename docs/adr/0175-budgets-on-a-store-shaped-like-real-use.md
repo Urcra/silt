@@ -54,7 +54,7 @@ What it doesn't reproduce: lines are all Claude Code's, though some families are
 
 Threads are opened first, while their families are unread: a search reads every family.
 
-**They're reported until measured on each machine** (ADR 0145): pending, `check` measures and prints them and never fails on them. Their dev limits are set from three runs on the development machine at the `ci` scale, with about twice the worst of them; the cloud's and CI's are scaled from them as `checkout.rescan`'s are (ADR 0037, ADR 0126). Memory isn't throughput, so it has one limit everywhere. A budget turns enforced as ADR 0145 says.
+**They're reported until measured on each machine** (ADR 0145): pending, `check` measures and prints them and never fails on them. Their dev limits are set from three runs on the development machine at the `ci` scale, with about twice the worst of them. Those whose time #644 and #647 took away (`real.start.files`, `real.open.heaviest`, and the memory) are set from runs with both, at about three times what they measured, so that losing either fails them: on the same store, `real.start.files` was 1.53 s without #644 and 152 ms with it, `real.open.heaviest` 341 ms without #647 and 77 ms with it, and `real.memory` 691 MiB against 84 MiB; the cloud's and CI's are scaled from them as `checkout.rescan`'s are (ADR 0037, ADR 0126). Memory isn't throughput, so it has one limit everywhere. A budget turns enforced as ADR 0145 says.
 
 **When one is over, the daemon says why.** The run keeps each start's lines of `logs/daemon.jsonl` that say where the time went (its loads, its first turns, slow turns with their parts and the families they waited for, warnings, ADR 0173), and prints them with the budgets over their limits.
 
