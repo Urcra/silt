@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM graph_events",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "e177f1a36db87f846beaa19670ffb8a8fb082ed26dcb74877e59b59bafdd303c"
+}

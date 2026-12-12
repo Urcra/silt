@@ -76,11 +76,13 @@ pub(crate) struct ThreadDigest {
     pub(crate) cloud: Option<String>,
     /// It pulled from another thread.
     pub(crate) pulled: bool,
+    /// Its turns so far.
+    pub(crate) turns: usize,
 }
 
 /// The version of what [`Digest`] holds; a digest of another is worked out
 /// again from its family's deltas.
-pub(crate) const DIGEST_VERSION: i64 = 2;
+pub(crate) const DIGEST_VERSION: i64 = 3;
 
 /// What a title shows of a first prompt.
 pub(crate) fn first_line(prompt: &str) -> String {
@@ -209,6 +211,24 @@ pub(crate) enum Row {
         thread: ThreadId,
         deltas: Vec<DeltaId>,
     },
+    /// A turn, commit, fork, merge request or merge, as the graph shows it.
+    Graph(Box<GraphEvent>),
+}
+
+/// One event of the history graph (ADR 0029), as `silt_log::graph_of` finds
+/// it and the hosted app shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GraphEvent {
+    pub(crate) family: FamilyId,
+    pub(crate) thread: ThreadId,
+    pub(crate) delta: DeltaId,
+    pub(crate) time_ms: i64,
+    pub(crate) kind: &'static str,
+    pub(crate) turn: Option<usize>,
+    pub(crate) text: String,
+    pub(crate) other: Option<String>,
+    /// A request's id, whose status is read as the graph is.
+    pub(crate) mr: Option<DeltaId>,
 }
 
 impl Digest {
@@ -356,9 +376,39 @@ impl Digest {
             }
             _ => None,
         };
+        let graph = |kind, turn, text, other, mr| {
+            Row::Graph(Box::new(GraphEvent { family, thread, delta: delta.span.first(), time_ms, kind, turn, text, other, mr }))
+        };
+        let event = match &delta.op {
+            Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) => {
+                let own = self.threads.entry(thread).or_default();
+                own.turns += 1;
+                // The latest prompt said at or before the mark, as `/turns` finds it.
+                let prompt = held.histories.get(&thread).and_then(|history| {
+                    history.entries.iter().rev().find(|(_, entry)| {
+                        silt_proto::view::opens_turn(&entry.kind) && entry.side.is_none() && entry.time_ms <= time_ms
+                    })
+                });
+                let text = prompt.map(|(_, entry)| entry.text.lines().next().unwrap_or_default().chars().take(120).collect());
+                Some(graph("turn", Some(own.turns), text.unwrap_or_default(), None, None))
+            }
+            Op::Git(GitOp::Committed { commit, .. }) => {
+                let turns = self.threads.get(&thread).map_or(0, |own| own.turns);
+                Some(graph("commit", (turns > 0).then_some(turns), commit.to_string(), None, None))
+            }
+            Op::Fork { from } => Some(graph("fork", None, format!("forked from {}", from.short()), Some(from.to_string()), None)),
+            Op::Mr(MrOp::Opened { target, title, .. }) => {
+                Some(graph("request", None, title.clone(), Some(target.to_string()), Some(delta.span.first())))
+            }
+            Op::Conv(ConvOp::Merged { from, title, .. }) => {
+                Some(graph("merge", None, title.clone(), Some(from.to_string()), None))
+            }
+            _ => None,
+        };
         if !emit {
             return rows;
         }
+        rows.extend(event);
         if let Some(history) = held.histories.get(&thread) {
             for (index, (id, entry)) in history.entries.iter().enumerate().skip(entries_before) {
                 rows.push(Row::Entry { thread, index, delta: *id, entry: Box::new(entry.clone()) });
@@ -555,6 +605,7 @@ struct Folded<'a> {
     blobs: Vec<(BlobHash, FamilyId, DeltaId)>,
     entries: Vec<(ThreadId, usize, DeltaId, &'a silt_proto::view::HistoryEntry)>,
     rewound: Vec<(ThreadId, DeltaId)>,
+    graph: Vec<&'a GraphEvent>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -582,6 +633,7 @@ fn fold(rows: &[Row]) -> Folded<'_> {
             Row::Blob { blob, family, delta } => folded.blobs.push((*blob, *family, *delta)),
             Row::Entry { thread, index, delta, entry } => folded.entries.push((*thread, *index, *delta, entry)),
             Row::Rewound { thread, deltas } => folded.rewound.extend(deltas.iter().map(|delta| (*thread, *delta))),
+            Row::Graph(event) => folded.graph.push(event),
         }
     }
     folded
@@ -644,6 +696,23 @@ pub(crate) async fn write(tx: &mut Transaction<'_, Sqlite>, rows: &[Row]) -> Res
         });
         insert.build().execute(&mut **tx).await?;
     }
+    for graph in folded.graph.chunks(ROWS_PER_INSERT / 2) {
+        let mut insert = QueryBuilder::<Sqlite>::new(
+            "INSERT OR REPLACE INTO graph_events (family_id, delta, thread_id, time_ms, kind, turn, text, other, mr) ",
+        );
+        insert.push_values(graph, |mut row, event| {
+            row.push_bind(crate::id_bytes(event.family.0))
+                .push_bind(event.delta.to_string())
+                .push_bind(crate::id_bytes(event.thread.0))
+                .push_bind(event.time_ms)
+                .push_bind(event.kind)
+                .push_bind(event.turn.map(|turn| i64::try_from(turn).unwrap_or(i64::MAX)))
+                .push_bind(&event.text)
+                .push_bind(&event.other)
+                .push_bind(event.mr.map(|mr| mr.to_string()));
+        });
+        insert.build().execute(&mut **tx).await?;
+    }
     for (thread, delta) in &folded.rewound {
         let (thread, delta) = (crate::id_bytes(thread.0), delta.to_string());
         sqlx::query!("UPDATE history_entries SET rewound = 1 WHERE thread_id = ? AND delta = ?", thread, delta)
@@ -703,6 +772,7 @@ pub(crate) async fn forget(
     }
     let family = crate::id_bytes(family.0);
     sqlx::query!("DELETE FROM blob_refs WHERE family_id = ?", family).execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM graph_events WHERE family_id = ?", family).execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM family_digests WHERE family_id = ?", family).execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM room_snapshots WHERE family_id = ?", family).execute(&mut **tx).await?;
     Ok(())
@@ -717,6 +787,7 @@ pub(crate) async fn clear(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::
     sqlx::query!("DELETE FROM family_digests").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM room_snapshots").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM history_entries").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM graph_events").execute(&mut **tx).await?;
     Ok(())
 }
 

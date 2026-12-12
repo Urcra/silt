@@ -1933,7 +1933,7 @@ pub(crate) fn id_bytes(id: u128) -> Vec<u8> {
 }
 
 /// Bytes as SQLite's `hex()` writes them.
-fn hex_upper(bytes: &[u8]) -> String {
+pub(crate) fn hex_upper(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 

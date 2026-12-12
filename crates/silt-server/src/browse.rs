@@ -11,9 +11,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use silt_agents::history::HistoryReader;
-use silt_log::{
-    CommentTarget, ConvOp, Delta, GraphEvent, MergeRequest, MrStatus, Op, SessionFile, TurnMark, comments_in, merge_requests_in,
-};
+use silt_log::{CommentTarget, ConvOp, Delta, MergeRequest, MrStatus, Op, SessionFile, comments_in, merge_requests_in};
 use silt_proto::view::{
     ArtifactContent, ArtifactView, CommentLocation, CommentView, GraphQuery, GraphRow, HistoryEntry, HistoryPage, InboxEntry,
     Mine, MrDetails, MrGuide, MrSummary, Project, ReplyView, SearchResult, ShowLine, StateChange, ThreadSummary, TurnInfo,
@@ -1768,10 +1766,11 @@ fn indexed_turns(history: &crate::index::History) -> Vec<TurnInfo> {
         .collect()
 }
 
+#[cfg(test)]
 fn turn_infos(log: &[Delta], thread: ThreadId, history: &[(DeltaId, HistoryEntry)]) -> Vec<TurnInfo> {
     let mut turns = Vec::new();
     for delta in log.iter().filter(|delta| delta.thread == thread) {
-        if let Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) = delta.op {
+        if let Op::Conv(ConvOp::Turn { mark: silt_log::TurnMark::PromptSubmitted, .. }) = delta.op {
             // The latest prompt said at or before the mark.
             let prompt = history
                 .iter()
@@ -1787,14 +1786,6 @@ fn turn_infos(log: &[Delta], thread: ThreadId, history: &[(DeltaId, HistoryEntry
     turns
 }
 
-/// The command of the agent that recorded the thread's latest session.
-fn agent_of(own: &[&Delta]) -> Option<String> {
-    own.iter().rev().find_map(|delta| match &delta.op {
-        Op::Conv(ConvOp::Native { session, .. }) => Some(agent_command(&session.agent)),
-        _ => None,
-    })
-}
-
 /// The command of the agent a transcript names.
 fn agent_command(agent: &str) -> String {
     silt_agents::agent(agent).map_or_else(|| agent.to_owned(), |known| known.command().to_owned())
@@ -1808,91 +1799,96 @@ async fn graph(
 ) -> Result<Json<Vec<GraphRow>>, ApiError> {
     let readable = Readable::load(&server, browser.user).await?;
     let states = states(&server, browser).await?;
-    let mut rows = Vec::new();
     let thread_family = match &query.thread {
         Some(wanted) => match readable.rows.iter().find(|row| row.id.to_string() == *wanted) {
             Some(row) => Some(row.family),
-            None => return Ok(Json(rows)),
+            None => return Ok(Json(Vec::new())),
         },
         None => None,
     };
-    for family in readable.families() {
-        if query.family.as_ref().is_some_and(|wanted| *wanted != family.to_string())
-            || thread_family.is_some_and(|wanted| wanted != family)
-        {
-            continue;
-        }
-        let browsed = readable.family(&server, family).await;
-        let family = &family;
-        let log = browsed.log.as_slice();
-        let requests = browsed.requests();
-        let threads: HashMap<ThreadId, &Row> =
-            readable.rows.iter().filter(|row| row.family == *family).map(|row| (row.id, row)).collect();
-        let mut turns: HashMap<ThreadId, Vec<TurnInfo>> = HashMap::new();
-        let mut agents: HashMap<ThreadId, Option<String>> = HashMap::new();
-        for item in silt_log::graph_of(log) {
-            let thread = match &item.event {
-                GraphEvent::Turn { thread, .. }
-                | GraphEvent::Commit { thread, .. }
-                | GraphEvent::Fork { thread, .. }
-                | GraphEvent::Request { thread, .. }
-                | GraphEvent::Merged { thread, .. } => *thread,
-            };
-            let Some(row) = threads.get(&thread) else {
-                continue;
-            };
-            if query.project.as_ref().is_some_and(|project| *project != row.repo) || (query.mine && row.owner != readable.me) {
-                continue;
-            }
-            let (kind, turn, text, other, status) = match &item.event {
-                GraphEvent::Turn { number, .. } => {
-                    let turns = turns.entry(thread).or_insert_with(|| turn_infos(log, thread, &browsed.entries(thread)));
-                    let prompt = turns
-                        .get(number - 1)
-                        .map(|turn| turn.prompt.lines().next().unwrap_or_default().chars().take(120).collect());
-                    ("turn", Some(*number), prompt.unwrap_or_default(), None, None)
-                }
-                GraphEvent::Commit { commit, turn, .. } => ("commit", *turn, commit.to_string(), None, None),
-                GraphEvent::Fork { from, .. } => {
-                    ("fork", None, format!("forked from {}", from.short()), Some(from.to_string()), None)
-                }
-                GraphEvent::Request { target, mr, title, .. } => {
-                    let status = requests.iter().find(|request| request.id == *mr).map(|request| match request.status {
-                        MrStatus::Open => "open",
-                        MrStatus::Approved => "approved",
-                        MrStatus::Declined { .. } => "declined",
-                    });
-                    ("request", None, title.clone(), Some(target.to_string()), status.map(str::to_owned))
-                }
-                GraphEvent::Merged { from, title, .. } => ("merge", None, title.clone(), Some(from.to_string()), None),
-            };
-            if !query.shows(kind) {
-                continue;
-            }
-            let agent = agents
-                .entry(thread)
-                .or_insert_with(|| agent_of(&log.iter().filter(|delta| delta.thread == thread).collect::<Vec<_>>()))
-                .clone();
-            let commit = match &item.event {
-                GraphEvent::Commit { commit, .. } => Some(commit.to_string()),
-                _ => None,
-            };
-            rows.push(GraphRow {
-                commit,
-                id: item.delta.to_string(),
-                kind: kind.to_owned(),
-                thread: thread.to_string(),
-                family: family.to_string(),
-                time_ms: item.time_ms,
-                turn,
-                text,
-                other,
-                status,
-                owner: row.owner.clone(),
-                agent,
-                settled: Mine::of(states.get(&thread)).settled,
+    let shown: HashMap<ThreadId, &Row> = readable
+        .rows
+        .iter()
+        .filter(|row| {
+            query.family.as_ref().is_none_or(|wanted| *wanted == row.family.to_string())
+                && thread_family.is_none_or(|wanted| wanted == row.family)
+                && query.project.as_ref().is_none_or(|project| *project == row.repo)
+                && (!query.mine || row.owner == readable.me)
+                && (query.settled || !Mine::of(states.get(&row.id)).settled)
+        })
+        .map(|row| (row.id, row))
+        .collect();
+    // Families the index has nothing of yet, as after an update, are
+    // indexed as their rooms load.
+    let pending: Vec<FamilyId> = {
+        let index = server.shared.index.lock().await;
+        shown
+            .values()
+            .map(|row| row.family)
+            .filter(|family| index.is_pending(*family))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    for family in pending {
+        drop(server.room(family).await);
+    }
+    server.indexed().await;
+    let threads: Vec<String> = shown.keys().map(|thread| crate::hex_upper(&crate::id_bytes(thread.0))).collect();
+    let threads = serde_json::to_string(&threads).map_err(ServerError::from)?;
+    let kinds = query
+        .kinds
+        .as_deref()
+        .map(|kinds| serde_json::to_string(&kinds.split(',').map(str::trim).collect::<Vec<_>>()))
+        .transpose()
+        .map_err(ServerError::from)?;
+    let limit = i64::try_from(query.limit.unwrap_or(GraphQuery::PAGE).min(GraphQuery::PAGE)).unwrap_or(i64::MAX);
+    // The rows the graph keeps of the threads shown, newest first, as
+    // `GraphQuery::page` orders them (ADR 0183).
+    let events = sqlx::query!(
+        r#"SELECT family_id, delta, thread_id, time_ms, kind, turn, text, other, mr FROM graph_events
+         WHERE hex(thread_id) IN (SELECT value FROM json_each(?1))
+           AND (?2 IS NULL OR kind IN (SELECT value FROM json_each(?2)))
+           AND (?3 IS NULL OR time_ms < ?3)
+         ORDER BY time_ms DESC, delta DESC
+         LIMIT ?4"#,
+        threads,
+        kinds,
+        query.before,
+        limit
+    )
+    .fetch_all(server.db())
+    .await?;
+    let requests: HashMap<DeltaId, MrStatus> = match events.iter().any(|event| event.mr.is_some()) {
+        true => readable.requests(&server).await.into_iter().map(|(_, request, _)| (request.id, request.status)).collect(),
+        false => HashMap::new(),
+    };
+    let digests = readable.digests(&server).await;
+    let mut rows = Vec::with_capacity(events.len());
+    for event in events {
+        let thread = ThreadId(id_from(&event.thread_id));
+        let Some(row) = shown.get(&thread) else { continue };
+        let status =
+            event.mr.and_then(|mr| mr.parse::<DeltaId>().ok()).and_then(|mr| requests.get(&mr)).map(|status| match status {
+                MrStatus::Open => "open",
+                MrStatus::Approved => "approved",
+                MrStatus::Declined { .. } => "declined",
             });
-        }
+        rows.push(GraphRow {
+            commit: (event.kind == "commit").then(|| event.text.clone()),
+            id: event.delta,
+            kind: event.kind,
+            thread: thread.to_string(),
+            family: FamilyId(id_from(&event.family_id)).to_string(),
+            time_ms: event.time_ms,
+            turn: event.turn.and_then(|turn| usize::try_from(turn).ok()),
+            text: event.text,
+            other: event.other,
+            status: status.map(str::to_owned),
+            owner: row.owner.clone(),
+            agent: digests.get(&thread).and_then(|own| own.agent.as_deref()).map(agent_command),
+            settled: Mine::of(states.get(&thread)).settled,
+        });
     }
     let mut rows = query.page(rows);
     // Only the page's commits are looked up in the mirror.
@@ -2592,6 +2588,8 @@ pub(crate) async fn projected_files(
 
 #[cfg(test)]
 mod tests {
+    use silt_log::TurnMark;
+
     use super::*;
 
     #[test]
