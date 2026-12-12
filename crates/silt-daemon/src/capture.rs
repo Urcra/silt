@@ -123,7 +123,7 @@ pub(crate) const PROMPT_WAIT: Duration = Duration::from_secs(2);
 /// asked. Well under the hook's own wait for the daemon (two seconds),
 /// past which the hook captures all of it again in its own process: in a
 /// checkout a large change rewrote, that took the agent 8 s a hook (#717).
-pub(crate) const HOOK_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const HOOK_WAIT: Duration = Duration::from_millis(500);
 
 /// A hook whose answer waits for what it asked of its checkout.
 pub(crate) struct Parked {
