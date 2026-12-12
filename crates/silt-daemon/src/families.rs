@@ -467,9 +467,17 @@ impl Lane {
 }
 
 /// The family a lane is on, if any.
-type OnLane = Arc<std::sync::Mutex<Option<FamilyId>>>;
+type OnLane = Arc<std::sync::Mutex<LaneState>>;
 
-fn on_lane(on: &OnLane) -> std::sync::MutexGuard<'_, Option<FamilyId>> {
+/// The family a lane is loading, and the threads whose histories those
+/// who joined the load want read in it.
+#[derive(Default)]
+struct LaneState {
+    family: Option<FamilyId>,
+    joined: Vec<ThreadId>,
+}
+
+fn on_lane(on: &OnLane) -> std::sync::MutexGuard<'_, LaneState> {
     on.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -535,7 +543,7 @@ impl Loader {
                     if let Ok(store) = &store
                         && lane_of(store, queued.job.family).await == Lane::Large
                     {
-                        let behind = *on_lane(&large);
+                        let behind = on_lane(&large).family;
                         let _ = passed.send(Queued { job: queued.job, behind });
                         continue;
                     }
@@ -563,10 +571,19 @@ impl Loader {
         Ok(Self { urgent, later, small_on, large_on, asked, loads })
     }
 
-    /// Whether a lane is loading the family now, so whoever wants it next
-    /// waits for that load rather than asking for another.
-    pub(crate) fn loading_now(&self, family: FamilyId) -> bool {
-        [&self.small_on, &self.large_on].into_iter().any(|on| *on_lane(on) == Some(family))
+    /// Joins the family's load if a lane is on it now, to have `threads`'
+    /// histories read in it too: whoever wants it next waits for that load
+    /// rather than asking for another, and its history read in yet another
+    /// copy (#713). False when no lane is on it.
+    pub(crate) fn join(&self, family: FamilyId, threads: &[ThreadId]) -> bool {
+        for on in [&self.small_on, &self.large_on] {
+            let mut state = on_lane(on);
+            if state.family == Some(family) {
+                state.joined.extend_from_slice(threads);
+                return true;
+            }
+        }
+        false
     }
 
     fn ask(&self) -> u64 {
@@ -586,7 +603,7 @@ impl Loader {
             asked: self.ask(),
             queued: Instant::now(),
         };
-        let behind = *on_lane(&self.small_on);
+        let behind = on_lane(&self.small_on).family;
         self.urgent.send(Queued { job, behind }).map_err(|_| CoreError::Invalid("the loader stopped".into()))?;
         let fetched = answer.recv().map_err(|_| CoreError::Invalid("the loader stopped".into()));
         let waited = began.elapsed();
@@ -609,7 +626,7 @@ impl Loader {
         let urgent = waits == Waits::Someone;
         let (queue, on) = if urgent { (&self.urgent, &self.small_on) } else { (&self.later, &self.large_on) };
         let job = Job { family, root, threads, reply: Reply::Later(reply), urgent, asked: self.ask(), queued: Instant::now() };
-        let behind = *on_lane(on);
+        let behind = on_lane(on).family;
         let _ = queue.send(Queued { job, behind });
         answer
     }
@@ -629,7 +646,7 @@ async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queu
         return;
     }
     let queued = job.queued.elapsed();
-    *on_lane(on) = Some(job.family);
+    on_lane(on).family = Some(job.family);
     shared.counted.loading(job.family);
     let began = Instant::now();
     let loaded = match store {
@@ -639,12 +656,26 @@ async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queu
         }
         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
     };
-    let (histories, to_store) = match (store, &loaded) {
-        (Ok(store), Ok(Loaded::Projected { family, .. })) if !job.threads.is_empty() => {
-            read_histories(store, job.family, family, &job.threads).await
+    // The threads asked for, then those of whoever joined the load, until
+    // none is left to join: the lane is let go of with none left.
+    let (mut histories, mut to_store) = (Vec::new(), Vec::new());
+    let mut threads = job.threads.clone();
+    loop {
+        if let (Ok(store), Ok(Loaded::Projected { family, .. })) = (store, &loaded)
+            && !threads.is_empty()
+        {
+            let (read, keep) = read_histories(store, job.family, family, &threads).await;
+            histories.extend(read);
+            to_store.extend(keep);
         }
-        _ => (Vec::new(), Vec::new()),
-    };
+        let mut state = on_lane(on);
+        threads = std::mem::take(&mut state.joined);
+        threads.retain(|thread| !histories.iter().any(|whole: &WholeRead| whole.thread == *thread));
+        if threads.is_empty() {
+            state.family = None;
+            break;
+        }
+    }
     let took = began.elapsed();
     let (family, lane_name, queued_ms, ms) = (job.family, lane.name(), queued.as_millis(), took.as_millis());
     if took >= SLOW_LOAD {
@@ -664,7 +695,6 @@ async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queu
     }
     let fetched = Fetched { result: loaded, histories };
     shared.counted.idle(job.family);
-    *on_lane(on) = None;
     match job.reply {
         Reply::Waiting(reply) => {
             let _ = reply.send(fetched);

@@ -231,10 +231,10 @@ impl Core {
         let Some(loader) = self.families.loader() else {
             return;
         };
-        // A load no one waited for that's under way answers this too, and
-        // sooner than another would: the longest family's took seconds
-        // twice over (#713).
-        if asked_already && loader.loading_now(family) {
+        // A load no one waited for that's under way answers this too, with
+        // the histories asked for read in it, and sooner than another would:
+        // the longest family's took seconds twice over (#713).
+        if asked_already && loader.join(family, &threads) {
             return;
         }
         if waits == Waits::Someone {
