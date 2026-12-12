@@ -31,5 +31,13 @@ The alternatives were a page that doesn't carry absolute numbers until the rest 
 At the `ci` scale, on a 4-core cloud machine, four runs: `real.open.longest` from 88 to 94 ms before to 27 to 31 ms. Its history is 7,435 deltas of transcript lines. The `full` scale wasn't run there: it needs more memory than the machine has. There, the 3.28 s were parsing 2.55 GB, and the history kept is cut, so expect the page to take about as long as reading back the kept history.
 - The store holds a second copy of each long thread's history, cut: 1.6 MB for the longest at the `ci` scale.
 - `real.open.heaviest` didn't change: the heaviest family's 104,000 deltas hold a history of 130 entries, too short to keep, and its first page costs its load.
-- A long thread an agent is working in grows its log, so its history is read whole again after each restart, then kept. Keeping the transcripts' reading state would let it read on instead.
+- A long thread an agent is working in grows its log; after a restart its first page reads only what was added since its history was kept (#688).
 - The format is the daemon's (`STORED_FORMAT`): a history in another one is read whole and kept again, so a change to entries needs no migration.
+
+### As amended (#688)
+On the same machine, at the `ci` scale, alternating with `main` three runs each: `real.open.longest` 30 to 35 ms reopened against 87 to 96 ms, and 76 to 83 ms the first time, read from the store a window at a time; `real.open.heaviest` 116 to 132 ms against 160 to 192 ms, its first page reading its 258 conversation deltas rather than its 104,000; `real.memory.heaviest` 499 MiB against 573 to 613 MiB.
+
+At the `full` scale, with #687's bench merged in to run it in a cloud session, one run: `real.open.longest` 186 ms against the 3.28 s #650 found, and `real.open.heaviest` 629 ms. `real.memory.heaviest` was 4.06 GiB, most of it the heaviest family's log the Changes tab decodes (#654), and the daemon was killed while searching on two of the three starts, as on `main` (ADR 0182).
+- A transcript reader that can't say what it remembers, a new agent's until it does, leaves its histories to be read whole again once their logs grow.
+- Reading a history the first time reads the store a window at a time, rather than every chunk at once on several threads: a window is read ahead on a blocking thread, which keeps a long thread's first page as quick as before at the `ci` scale.
+- The budget lets go of a long history that isn't read; reading it back from the store parses it again, a few milliseconds for the longest at the `ci` scale.
