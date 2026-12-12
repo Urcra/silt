@@ -6,7 +6,7 @@ use std::sync::Arc;
 use silt_git::Repo;
 use silt_log::{BaseText, Delta, Family, ReadCovered, ReadFile, SNAPSHOT_FORMAT, is_readable_format, snapshot_files};
 use silt_store::{Snapshot, Store, StoredDeltas};
-use silt_types::FamilyId;
+use silt_types::{BlobHash, FamilyId};
 use tracing::warn;
 
 use crate::core::{CoreError, RepoBases};
@@ -41,12 +41,30 @@ pub(crate) fn file_reader(store: &Store) -> ReadFile {
     Arc::new(move |hash| states.read(hash).ok())
 }
 
+/// How many of the file states a snapshot names are looked up as it's
+/// loaded. Each is stored with its snapshot in one transaction, and the
+/// sweep keeps every state a snapshot names (ADR 0151), so they're there
+/// unless something went wrong. Looking up every one is a random read of the
+/// store each, 190,000 for a long family: minutes on Windows (#645). A few,
+/// spread over the snapshot, catch states lost wholesale; one lost alone is
+/// found as it's read, and the family replayed then (`files_unreadable`).
+const STATES_LOOKED_UP: usize = 256;
+
+/// The states of `hashes` to look up: all of a few, else
+/// [`STATES_LOOKED_UP`] spread evenly over them.
+fn states_to_look_up(hashes: &[BlobHash]) -> Vec<BlobHash> {
+    if hashes.len() <= STATES_LOOKED_UP {
+        return hashes.to_vec();
+    }
+    (0..STATES_LOOKED_UP).map(|index| hashes[index * hashes.len() / STATES_LOOKED_UP]).collect()
+}
+
 /// The snapshot, if it can be read: in a format this build reads, with
-/// every file state it names stored.
+/// the file states it names stored, as far as a look at some says.
 fn usable(store: &Store, snapshot: Option<Snapshot>) -> Option<Snapshot> {
     let snapshot = snapshot.filter(|snapshot| is_readable_format(snapshot.format))?;
     match snapshot_files(&snapshot.data, snapshot.format) {
-        Ok(hashes) if hashes.iter().all(|hash| store.file_states().contains(*hash)) => Some(snapshot),
+        Ok(hashes) if store.file_states().contains_all(&states_to_look_up(&hashes)) => Some(snapshot),
         Ok(_) => {
             warn!("replaying the family instead of reading its snapshot, whose files aren't all stored");
             None
@@ -169,6 +187,16 @@ mod tests {
     use silt_log::MemoryFiles;
 
     use super::*;
+
+    #[test]
+    fn a_long_familys_states_are_looked_up_a_few_spread_over_it() {
+        let hashes: Vec<BlobHash> = (0..100_000_u32).map(|n| BlobHash(*blake3::hash(&n.to_le_bytes()).as_bytes())).collect();
+        let looked_up = states_to_look_up(&hashes);
+        assert_eq!(looked_up.len(), STATES_LOOKED_UP);
+        assert_eq!(looked_up[0], hashes[0]);
+        assert!(looked_up.contains(&hashes[99_609]), "as far as its end, not its first few");
+        assert_eq!(states_to_look_up(&hashes[..10]), hashes[..10], "a short family's are all looked up");
+    }
 
     /// A file created and then typed into, one character per delta.
     fn typed(characters: usize) -> Vec<Delta> {
