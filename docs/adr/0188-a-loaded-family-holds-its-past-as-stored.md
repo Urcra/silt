@@ -28,7 +28,19 @@ Holding transcript lines as references into the store was the other option consi
 **What's decoded to a known length is held at that length:** the log read whole, and the snapshot's fingerprints.
 
 ## Consequences
-- What a loaded family holds of its tree is its current placements and its moves encoded: about a fifth of what it was for the heaviest family. The files' slots cost about an eighth.
-- An operation that arrives out of order on a long family decodes its move log for a few minutes; that's another machine's concurrent work, which is rare, and the log is sealed at the next tick.
+Measured on a 4-core, 16 GiB cloud machine, on `main` with #655, #657 and #687 merged (#689):
+
+| | before | after |
+|---|---|---|
+| `real.memory.heaviest`, `ci` (three starts each, two runs after) | 486, 470, 465 MiB | 354, 354 MiB |
+| `real.memory.peak`, `ci` | 777, 741, 759 MiB | 644, 654 MiB |
+| `real.memory.heaviest`, `full` | 1.79 GiB | 1.57 GiB |
+| live heap once the heaviest thread and its Changes tab were opened, `ci` (heaptrack) | 373 MiB | 231 MiB |
+| the same, `full` | 1,888 MiB | 1,322 MiB |
+
+At `full`, the heaviest family's tree, with the snapshot's fingerprints, went from 515 to 278 MiB, and its files from 465 to 300 MiB, most of that the states the Changes tab decoded, which go after 5 minutes unused. The times didn't move beyond their noise: `real.open.heaviest` 150 ms after against 161 to 171 ms, `real.changes.heaviest` 587 to 593 ms against 584 to 655 ms at `ci`. `real.memory.peak` at `full` is search's (#653, #676), 11.11 GiB before and 10.56 GiB after.
+- What a loaded family holds of its tree is its current placements and its moves as stored; the placements, an entry per inode ever created, are now most of it.
+- An operation that arrives out of order on a long family decodes its move log for a few minutes: that's another machine's concurrent work, and the log is sealed at the next tick.
 - Decoding a snapshot still checks every move log entry, so a damaged one is replayed as before.
 - `silt-crdt` depends on postcard, as `silt-log` already did; it does no I/O and builds for wasm32.
+- What stays is mostly owned elsewhere: the log read whole for the diff base (#654), kept histories (ADR 0181), and memory freed but not handed back (#677). A delta decoded takes 416 bytes before its strings (#698).
