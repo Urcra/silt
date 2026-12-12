@@ -19,6 +19,7 @@ use crate::core::{Core, CoreError, Event, now_ms, to_response};
 use crate::homes::Home;
 use crate::protocol::{BusEvent, FoundFolder, FoundSessions, ImportCandidate, ImportedThread, Response, Sent, error_chain};
 use crate::remote::Remote;
+use crate::views::FamilyFold;
 use crate::sessions::{ReadLine, agent_author, read_line, resolve_agent};
 
 /// An import from the web UI under way: the sessions still to import, how
@@ -281,13 +282,14 @@ impl Core {
         family_id: FamilyId,
         built: Built,
     ) -> Result<ImportedThread, CoreError> {
-        let Built { started, project, clone_root, checkout_root, record, family, covers, lines, secrets } = built;
+        let Built { started, project, clone_root, checkout_root, record, family, fold, covers, lines, secrets } = built;
         self.homes.insert(family_id, Home::Local);
         let (workspace, _) = self.project_workspace(&project, clone_root.as_deref());
         self.pin_workspace(family_id, &workspace.id).await?;
         self.register_thread(&record);
         self.threads.insert(thread, record);
         self.families.insert(family_id, family);
+        self.summary_folds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(family_id, fold);
         if let Some(covers) = covers {
             self.families.set_snapshotted(&family_id, covers);
         }
@@ -490,6 +492,7 @@ struct Built {
     checkout_root: PathBuf,
     record: ThreadRecord,
     family: Family,
+    fold: FamilyFold,
     /// How much of its log a snapshot stored covers.
     covers: Option<usize>,
     lines: usize,
@@ -571,7 +574,7 @@ impl Job {
             owner: String::new(),
         };
         store.create_thread(&record).await?;
-        let Building { mut family, batches, .. } = building;
+        let Building { mut family, batches, fold, .. } = building;
         for (deltas, rows) in batches {
             log.commit(by, family_id, &deltas, store.append_deltas_with(family_id, &deltas, &rows, None)).await?;
         }
@@ -593,6 +596,7 @@ impl Job {
             checkout_root: place.checkout_root,
             record,
             family,
+            fold,
             covers,
             lines,
             secrets,
@@ -638,6 +642,8 @@ struct Building {
     actor: ActorId,
     family: Family,
     batches: Vec<(Vec<Delta>, Vec<SearchRow>)>,
+    /// Its summary's fold, as the thread listing would fold it.
+    fold: FamilyFold,
     /// The time the next delta is stamped with: the last record's.
     time: i64,
     /// Whether the session's own files were read, rather than an export.
@@ -653,6 +659,7 @@ impl Building {
             actor,
             family: Family::new(),
             batches: vec![(Vec::new(), Vec::new())],
+            fold: FamilyFold::default(),
             time: started,
             read_files: false,
         }
@@ -660,6 +667,7 @@ impl Building {
 
     fn genesis(&mut self, base: Option<silt_types::GitOid>) -> Result<(), CoreError> {
         let deltas = import(&mut self.family, self.actor, self.thread, base.map(|commit| (commit, None)), &[], self.time)?;
+        deltas.iter().for_each(|delta| self.fold.push(delta));
         self.batches[0].0.extend(deltas);
         Ok(())
     }
@@ -748,6 +756,7 @@ impl Building {
         if self.batches.last().is_none_or(|(deltas, _)| deltas.len() >= BATCH) {
             self.batches.push((Vec::new(), Vec::new()));
         }
+        self.fold.push(&delta);
         let (deltas, batch_rows) = self.batches.last_mut().expect("pushed above");
         deltas.push(delta);
         batch_rows.extend(rows);
