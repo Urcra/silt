@@ -284,6 +284,14 @@ export function blobUrl(id: string, blob: string, options: { preview?: number; d
   return apiUrl(`${thread(id)}/blobs/${blob}`) + (search ? `?${search}` : '')
 }
 
+/** The picture history entry `index`, recorded at `time`, carried: a page of history leaves it out (#682). */
+export function historyImageUrl(id: string, index: number, time: number): string {
+  const query = new URLSearchParams({ time: String(time) })
+  const given = token()
+  if (given) query.set('token', given)
+  return `${apiUrl(`${thread(id)}/history/${index}/image`)}?${query}`
+}
+
 /** What the daemon reads of each file a prompt carries, and nothing the page keeps beside it. */
 function sentFiles(files: PromptAttachment[]): PromptAttachment[] {
   return files.map(({ name, mime, data, upload }) => ({ name, mime, data, upload: upload ?? null }))

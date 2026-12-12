@@ -79,6 +79,11 @@ export class Bus {
     return () => this.listeners.delete(listener)
   }
 
+  /** Whether something subscribes to `topic` already, so what it covers has been kept current. */
+  holds(topic: string): boolean {
+    return this.topics.has(topic)
+  }
+
   /** Subscribes to `topic` until the returned function is called. */
   subscribe(topic: string): () => void {
     const count = this.topics.get(topic) ?? 0
@@ -260,11 +265,19 @@ export function useTopic(topic: string | null) {
   const queries = useQueryClient()
   useEffect(() => {
     if (!topic) return undefined
+    const held = bus.holds(topic)
     const unsubscribe = bus.subscribe(topic)
-    // A view subscribes once it has what it shows, so whatever changed in
-    // between was announced to no one: fetch it again. A fetch under way
-    // goes on rather than start over: a large diff's stats take seconds.
-    for (const queryKey of topicKeys(topic)) void queries.invalidateQueries({ queryKey }, { cancelRefetch: false })
+    // A view subscribes once it has what it shows, so whatever changed in between was announced to no one: fetch it
+    // again. Not when the topic was held all along, as a thread kept warm or the sidebar's threads are, and not a read
+    // still under way, which answers after the subscription.
+    if (!held) {
+      for (const queryKey of topicKeys(topic)) {
+        void queries.invalidateQueries(
+          { queryKey, predicate: (query) => query.state.fetchStatus !== 'fetching' },
+          { cancelRefetch: false },
+        )
+      }
+    }
     return unsubscribe
   }, [topic, queries])
 }

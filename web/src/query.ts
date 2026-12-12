@@ -1,11 +1,22 @@
 import { QueryClient } from '@tanstack/react-query'
 import type { DiffSpec, Hidden } from './api'
 
+/**
+ * The keys whose queries the event bus fetches again when they change (`bus.ts`, ADR 0021), and a hosted page every
+ * few seconds. Read again on each view that mounts them, a switch of thread sent dozens of requests for what no
+ * event said had changed (#682).
+ */
+const KEPT_BY_EVENTS = new Set(['threads', 'thread', 'projects', 'inbox', 'mrs', 'agents', 'asks', 'approvals', 'graph'])
+
 export const queryClient = new QueryClient({
   defaultOptions: {
     // The daemon is local: a failure is worth showing, not retrying, and
     // changes arrive over the event bus rather than on window focus.
-    queries: { retry: false, refetchOnWindowFocus: false },
+    queries: {
+      retry: false,
+      refetchOnWindowFocus: false,
+      staleTime: (query) => (KEPT_BY_EVENTS.has(String(query.queryKey[0])) ? Infinity : 0),
+    },
   },
 })
 
