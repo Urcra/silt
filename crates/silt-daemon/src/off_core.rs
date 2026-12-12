@@ -11,6 +11,8 @@ pub(crate) enum Done {
     Written(crate::large_writes::Written),
     /// A file over the record limit was read to record it.
     Recorded(Box<crate::record::Read>),
+    /// A diff's files were counted for its stats, or couldn't be.
+    Counted(Box<(crate::diff_kept::Counting, Option<crate::diff_kept::Counted>)>),
 }
 
 impl Core {
@@ -34,6 +36,10 @@ impl Core {
         match done {
             Done::Written(written) => self.written(written).await,
             Done::Recorded(read) => self.recorded(*read).await,
+            Done::Counted(counted) => {
+                let (counting, stats) = *counted;
+                self.counted(counting, stats);
+            }
         }
     }
 }
