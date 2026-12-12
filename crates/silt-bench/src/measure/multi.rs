@@ -109,9 +109,8 @@ fn counts(database: &Path) -> Result<Counts, Exn<BenchError>> {
     if !database.exists() {
         return Ok(Counts::new());
     }
-    let connection =
-        Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .or_raise(failed)?;
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .or_raise(failed)?;
     connection.busy_timeout(Duration::from_secs(30)).or_raise(failed)?;
     let mut statement = connection.prepare("SELECT family_id, COUNT(*) FROM deltas GROUP BY family_id").or_raise(failed)?;
     let rows = statement
@@ -299,7 +298,10 @@ impl Live {
         let mut seen: Vec<Option<Duration>> = vec![None; to.len()];
         while seen.iter().any(Option::is_none) {
             if start.elapsed() > Duration::from_secs(120) {
-                return Err(fail(format!("a live line never reached {}", to[seen.iter().position(Option::is_none).unwrap_or(0)].name)));
+                return Err(fail(format!(
+                    "a live line never reached {}",
+                    to[seen.iter().position(Option::is_none).unwrap_or(0)].name
+                )));
             }
             for (index, machine) in to.iter().enumerate() {
                 if seen[index].is_none() && machine.page(&self.thread).await?.to_string().contains(&text) {

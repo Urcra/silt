@@ -16,8 +16,8 @@ use super::real_shape::{Picks, copy, resident};
 use super::sync::{Browser, Server};
 use crate::budgets::{
     APP_REAL_INBOX, APP_REAL_MRS, APP_REAL_OPEN_HEAVIEST, APP_REAL_OPEN_SMALL, APP_REAL_OPEN_TYPICAL, APP_REAL_PROJECTS,
-    APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, Measured, SERVER_FANOUT, SERVER_FANOUT_CPU,
-    SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ, SERVER_MEMORY_REAL, SERVER_START_REAL, median,
+    APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, Measured, SERVER_FANOUT, SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY,
+    SERVER_LIVE_FANOUT, SERVER_MEMORY_READ, SERVER_MEMORY_REAL, SERVER_START_REAL, median,
 };
 use crate::generate::{self, Scale};
 use crate::shape::Profile;
@@ -96,7 +96,14 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
         let clients = &clients;
         let want = &want;
         peak = peak.max(resident(pid).unwrap_or(0));
-        async move { Ok(clients.iter().map(Machine::counts).collect::<Result<Vec<_>, _>>()?.iter().all(|have| super::multi::covers(have, want))) }
+        async move {
+            Ok(clients
+                .iter()
+                .map(Machine::counts)
+                .collect::<Result<Vec<_>, _>>()?
+                .iter()
+                .all(|have| super::multi::covers(have, want)))
+        }
     })
     .await?;
     let busy = cpu(pid)? - before;
@@ -129,7 +136,11 @@ fn add_user(silt: &Path, server: &Server, name: &str) -> Result<(), Exn<BenchErr
         .arg(&server.data)
         .output()
         .or_raise(|| BenchError(format!("cannot add {name}")))?;
-    if output.status.success() { Ok(()) } else { Err(fail(format!("adding {name} failed: {}", String::from_utf8_lossy(&output.stderr)))) }
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(fail(format!("adding {name} failed: {}", String::from_utf8_lossy(&output.stderr))))
+    }
 }
 
 async fn timed(browser: &Browser, path: &str) -> Result<(Value, Duration), Exn<BenchError>> {

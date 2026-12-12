@@ -15,9 +15,7 @@ use exn::{Exn, ResultExt};
 use serde_json::Value;
 use silt_daemon::protocol::{MrSummary, Request, Resumed};
 
-use super::multi::{
-    Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, until,
-};
+use super::multi::{Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, until};
 use super::real_shape::{Picks, copy};
 use super::sync::{Server, quiet_agent};
 use crate::budgets::{
@@ -116,7 +114,9 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     server_holds(&server, &held).await?;
     a.stop()?;
     machine_holds(&c, &server_counts(&server)?).await?;
-    for ((pick, _), name) in three.into_iter().zip([MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST]) {
+    for ((pick, _), name) in
+        three.into_iter().zip([MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST])
+    {
         out.push((name, Measured::Time(resume(&c, pick, &c_clones, &agent)?)));
     }
 
@@ -136,7 +136,9 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     let want = server_counts(&server)?;
     let start = Instant::now();
     c.start()?;
-    for ((pick, _), name) in three.into_iter().zip([MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_BEHIND_HEAVIEST]) {
+    for ((pick, _), name) in
+        three.into_iter().zip([MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_BEHIND_HEAVIEST])
+    {
         out.push((name, Measured::Time(resume(&c, pick, &c_clones, &agent)?)));
     }
     machine_holds(&c, &want).await?;
@@ -175,17 +177,13 @@ fn clones(
 ) -> Result<HashMap<String, PathBuf>, Exn<BenchError>> {
     let mut made: HashMap<String, PathBuf> = HashMap::new();
     for (thread, _) in threads {
-        let project =
-            projects.get(&thread.id).ok_or_else(|| fail(format!("thread {} is in no generated project", thread.id)))?;
+        let project = projects.get(&thread.id).ok_or_else(|| fail(format!("thread {} is in no generated project", thread.id)))?;
         if !made.contains_key(project) {
             let clone = clone_project(generated, project, &root.join("projects").join(project))?;
             made.insert(project.clone(), clone);
         }
     }
-    Ok(projects
-        .iter()
-        .filter_map(|(thread, project)| made.get(project).map(|clone| (thread.clone(), clone.clone())))
-        .collect())
+    Ok(projects.iter().filter_map(|(thread, project)| made.get(project).map(|clone| (thread.clone(), clone.clone()))).collect())
 }
 
 /// From a person asking for `thread` on `machine`: how long until its
@@ -209,7 +207,12 @@ async fn handoff(
     Ok((shown, resumed))
 }
 
-fn resume(machine: &Machine, thread: &GeneratedThread, clones: &HashMap<String, PathBuf>, agent: &Path) -> Result<Duration, Exn<BenchError>> {
+fn resume(
+    machine: &Machine,
+    thread: &GeneratedThread,
+    clones: &HashMap<String, PathBuf>,
+    agent: &Path,
+) -> Result<Duration, Exn<BenchError>> {
     let command = resume_command(machine, thread, clones, agent)?;
     let start = Instant::now();
     run(command)?;
@@ -281,7 +284,8 @@ async fn merge_request(
     clones: &HashMap<String, PathBuf>,
 ) -> Result<(Duration, String), Exn<BenchError>> {
     let clone = clones.get(&thread.id).ok_or_else(|| fail(format!("no clone for thread {}", thread.id)))?;
-    let request = Request::Fork { thread: thread.id.clone(), cwd: clone.clone(), here: false, agent: None, private: false, turn: None };
+    let request =
+        Request::Fork { thread: thread.id.clone(), cwd: clone.clone(), here: false, agent: None, private: false, turn: None };
     let start = Instant::now();
     let forked: Resumed = decode(machine.home.request(&request)?)?;
     let fork = start.elapsed();
