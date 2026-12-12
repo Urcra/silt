@@ -31,6 +31,7 @@ import { isChat } from '../chats'
 import { CloudSession } from './Cloud'
 import { useTopic, useWarm } from '../bus'
 import { readWhole } from '../diffParse'
+import { useDiffStats } from '../diffStats'
 import { useHideGit, useHideOthers, useShared } from '../hideGit'
 import { useHistory } from '../historyLoad'
 import { useShown } from '../pageLog'
@@ -993,12 +994,8 @@ function TurnBar({
   const [hideOthers] = useHideOthers()
   const of = { turn: turn.number, hideGit, hideOthers }
   // Counted from the files' stats; the lines are read only once asked for, and file by file when too many.
-  const stats = useQuery({
-    queryKey: settled ? keys.settledTurnStats(thread, of) : keys.diffStats(thread, of),
-    queryFn: () => api.diffStats(thread, of),
-    staleTime: Infinity,
-  })
-  const files = stats.data ?? null
+  const stats = useDiffStats({ thread, spec: of, settled })
+  const files = stats.data?.totals ?? null
   const whole = files !== null && readWhole(files)
   const diff = useQuery({
     queryKey: settled ? keys.settledTurnDiff(thread, of) : keys.diff(thread, of),
@@ -1012,7 +1009,7 @@ function TurnBar({
   const facts = [
     `turn ${turn.number}`,
     tools > 0 && `${tools} tool ${tools === 1 ? 'call' : 'calls'}`,
-    files && files.length > 0 && `${files.length} ${files.length === 1 ? 'file' : 'files'}`,
+    files && files.files > 0 && `${files.files.toLocaleString()} ${files.files === 1 ? 'file' : 'files'}`,
   ].filter(Boolean)
   const forkHere = () =>
     api.fork(thread, turn.number).then(
@@ -1037,19 +1034,16 @@ function TurnBar({
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-2">
         <span className="font-mono text-2xs">
           {facts.join(' · ')}
-          {files && files.length > 0 && (
+          {files && files.files > 0 && (
             <>
               {' · '}
-              <Counts
-                added={files.reduce((sum, file) => sum + file.added, 0)}
-                removed={files.reduce((sum, file) => sum + file.removed, 0)}
-              />
+              <Counts added={files.added} removed={files.removed} />
             </>
           )}
           {took && <> · {took}</>}
           {row.tokens > 0 && <> · {tokens(row.tokens)} tokens</>}
         </span>
-        {files && files.length > 0 && (
+        {files && files.files > 0 && (
           <button
             type="button"
             aria-label={`${open ? 'hide' : 'show'} what turn ${turn.number} changed`}
@@ -1116,7 +1110,7 @@ function TurnBar({
         </span>
       </div>
       {open && whole && diff.data !== undefined && <DiffView text={diff.data} viewFiles={thread} />}
-      {open && files !== null && !whole && <FilesByStats thread={thread} stats={files} of={of} />}
+      {open && files !== null && !whole && <FilesByStats thread={thread} of={of} settled={settled} />}
     </div>
   )
 }
@@ -2057,7 +2051,7 @@ function ThreadBody({
   const shared = useShared(thread)
   const hideOthers = hideOthersSetting && shared
   const statsOf = { base: '', hideGit, hideOthers }
-  const stats = useQuery({ queryKey: keys.diffStats(thread, statsOf), queryFn: () => api.diffStats(thread, statsOf) })
+  const stats = useDiffStats({ thread, spec: statsOf })
   const reloadComments = useCallback(() => queries.invalidateQueries({ queryKey: keys.comments(id) }), [queries, id])
   const summary = threads.data?.find((candidate) => candidate.id === thread)
   const askedHere = askedIn(useAsks(), thread)
@@ -2269,11 +2263,8 @@ function ThreadBody({
   const anchor = anchorNamed ?? NO_ANCHOR
   const unfold = useCallback(() => setUnfolded(thread), [thread])
   const codeComments = (comments.data ?? []).filter((comment) => comment.location.at !== 'entry' && comment.location.at !== 'doc')
-  const files = stats.data ?? null
-  const totals = files && {
-    added: files.reduce((sum, file) => sum + file.added, 0),
-    removed: files.reduce((sum, file) => sum + file.removed, 0),
-  }
+  const counted = stats.data?.totals
+  const totals = counted ? { added: counted.added, removed: counted.removed } : null
   const allComments = comments.data ?? NO_COMMENTS
   const entryProps = useMemo<EntryProps>(
     () => ({
@@ -2395,12 +2386,12 @@ function ThreadBody({
                                               {totals && (totals.added > 0 || totals.removed > 0) && (
                                                 <Counts added={totals.added} removed={totals.removed} />
                                               )}
-                                              {files && files.length > 0 && (
+                                              {counted && counted.files > 0 && (
                                                 <span
                                                   className="font-mono text-2xs font-normal text-fg-2"
-                                                  title={`${files.length} ${files.length === 1 ? 'file' : 'files'}`}
+                                                  title={`${counted.files} ${counted.files === 1 ? 'file' : 'files'}`}
                                                 >
-                                                  · {files.length}
+                                                  · {counted.files.toLocaleString()}
                                                 </span>
                                               )}
                                             </>

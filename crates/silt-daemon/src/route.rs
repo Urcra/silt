@@ -236,8 +236,15 @@ mod tests {
     fn a_request_is_answered_where_what_it_needs_is() {
         assert_eq!(Request::Threads.routed(), Routed::Agent);
         assert_eq!(Request::LargeScans.routed(), Routed::Files);
-        let stats =
-            Request::DiffStats { thread: "t".into(), turn: None, to_turn: None, base: None, hide_git: false, hide_others: false };
+        let stats = Request::DiffStats {
+            thread: "t".into(),
+            turn: None,
+            to_turn: None,
+            base: None,
+            hide_git: false,
+            hide_others: false,
+            page: Default::default(),
+        };
         assert_eq!(stats.routed(), Routed::Files, "a diff is read where the files are recorded");
         let of_a_turn = Request::DiffStats {
             thread: "t".into(),
@@ -246,6 +253,7 @@ mod tests {
             base: None,
             hide_git: false,
             hide_others: false,
+            page: Default::default(),
         };
         assert_eq!(of_a_turn.routed(), Routed::Agent, "where a turn ended is the agent's side's to say");
         let behind = Request::FilesBehind { thread: "t".into() };

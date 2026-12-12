@@ -32,12 +32,13 @@ export const keys = {
   queue: (id: string) => ['thread', id, 'queue'] as const,
   diff: (id: string, options: DiffSpec) => ['thread', id, 'diff', options] as const,
   diffPages: (id: string, spec: DiffSpec) => ['thread', id, 'diff-pages', spec] as const,
-  diffStats: (id: string, options: DiffSpec) => ['thread', id, 'diff-stats', options] as const,
+  diffStats: (id: string, options: DiffSpec, filter = '', page = 0) => ['thread', id, 'diff-stats', options, filter, page] as const,
   diffFile: (id: string, options: DiffSpec, path: string) => ['thread', id, 'diff-file', options, path] as const,
   diffTurns: (id: string, spec: DiffSpec) => ['thread', id, 'diff-turns', spec] as const,
   // Not under the thread: what a turn changed stays as it was once a later one began, so a thread event needn't fetch
   // it again for each turn shown.
-  settledTurnStats: (id: string, options: DiffSpec) => ['settled-turn', id, 'stats', options] as const,
+  settledTurnStats: (id: string, options: DiffSpec, filter = '', page = 0) =>
+    ['settled-turn', id, 'stats', options, filter, page] as const,
   settledTurnDiff: (id: string, options: DiffSpec) => ['settled-turn', id, 'diff', options] as const,
   threadSeen: (id: string, spec: DiffSpec) => ['thread', id, 'seen', spec] as const,
   mrs: ['mrs'] as const,

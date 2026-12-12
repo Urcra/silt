@@ -262,8 +262,9 @@ export function useTopic(topic: string | null) {
     if (!topic) return undefined
     const unsubscribe = bus.subscribe(topic)
     // A view subscribes once it has what it shows, so whatever changed in
-    // between was announced to no one: fetch it again.
-    for (const queryKey of topicKeys(topic)) void queries.invalidateQueries({ queryKey })
+    // between was announced to no one: fetch it again. A fetch under way
+    // goes on rather than start over: a large diff's stats take seconds.
+    for (const queryKey of topicKeys(topic)) void queries.invalidateQueries({ queryKey }, { cancelRefetch: false })
     return unsubscribe
   }, [topic, queries])
 }

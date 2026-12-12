@@ -1,0 +1,42 @@
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { type DiffSpec, api } from './api'
+import { MANY_FILES } from './diffParse'
+import { keys } from './query'
+
+/** Files in a page of a diff's stats: the daemon's first page, which holds every file of a diff read whole (ADR 0193). */
+export const STATS_PAGE = 300
+
+if (STATS_PAGE < MANY_FILES) throw new Error('a diff read whole must come in one page of stats')
+
+/** Which page of a diff's stats: its files whose path holds `filter`, from the `page`th page on. */
+export interface StatsAsk {
+  thread: string
+  spec: DiffSpec
+  /** A turn that ended, whose files no longer change. */
+  settled?: boolean
+  filter?: string
+  page?: number
+}
+
+export function statsKey({ thread, spec, settled = false, filter = '', page = 0 }: StatsAsk) {
+  return settled ? keys.settledTurnStats(thread, spec, filter, page) : keys.diffStats(thread, spec, filter, page)
+}
+
+/** A page of a diff's stats as a query: asked once however many components show it, and given up once none does. */
+export function statsQuery(ask: StatsAsk) {
+  const filter = ask.filter?.trim() ?? ''
+  const page = ask.page ?? 0
+  return {
+    queryKey: statsKey({ ...ask, filter, page }),
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      api.diffStats(ask.thread, ask.spec, { offset: page * STATS_PAGE, limit: STATS_PAGE, filter }, signal),
+    staleTime: ask.settled ? Infinity : undefined,
+    // A filter typed further shows the files it matched until those it matches now are in.
+    placeholderData: filter ? keepPreviousData : undefined,
+  }
+}
+
+/** A diff's totals and first page of files, which is every file of a diff read whole. */
+export function useDiffStats(ask: StatsAsk, enabled = true) {
+  return useQuery({ ...statsQuery(ask), enabled })
+}

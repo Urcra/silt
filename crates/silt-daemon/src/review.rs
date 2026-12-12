@@ -61,15 +61,26 @@ impl Core {
         base: Option<&str>,
         hide: Hide,
     ) -> Result<ThreadSeenView, CoreError> {
-        let changes = self.diff_changes(thread, turns, base, Only::default(), hide)?;
         let (_, family) = self.diff_family(thread)?;
+        if !self.personal.marked_any(thread) {
+            return Ok(ThreadSeenView { head: family.thread_head(thread).to_string(), files: Vec::new() });
+        }
+        // Which files the diff has, without reading their texts: of a
+        // thread's 200,000, only the few marked seen are read.
+        let paths: Vec<String> = match self.diff_changes_to_read(thread, turns, base, hide)? {
+            Some((_, changes)) => changes.iter().map(|change| change.path().to_owned()).collect(),
+            None => self
+                .diff_changes(thread, turns, base, Only::default(), hide)?
+                .iter()
+                .filter_map(|change| change.new_path.clone().or_else(|| change.old_path.clone()))
+                .collect(),
+        };
         let graph = family.graph();
         let range = diff_range(family, thread, turns, base)?;
         let to = range.to().clone();
         let shown = Shown::new(family, self.store.blobs(), &to, if range.is_versions() { hide } else { Hide::default() });
-        let files = changes
+        let files = paths
             .iter()
-            .filter_map(|change| change.new_path.as_deref().or(change.old_path.as_deref()))
             .filter_map(|path| {
                 let mark = self.personal.thread_mark(thread, path).filter(|mark| mark.seen)?;
                 let lines = shown.whole(path);

@@ -1050,6 +1050,9 @@ struct DiffQuery {
     /// `hide` leaves out other agents' edits (ADR 0089).
     #[serde(default)]
     others: Option<String>,
+    /// Of a diff's stats, only the files whose path holds this.
+    #[serde(default)]
+    filter: Option<String>,
 }
 
 impl DiffQuery {
@@ -1069,7 +1072,8 @@ async fn diff(State(web): State<Web>, Path(thread): Path<String>, Query(query): 
 async fn diff_stats(State(web): State<Web>, Path(thread): Path<String>, Query(query): Query<DiffQuery>) -> HttpResponse {
     let silt_log::Hide { git: hide_git, others: hide_others } = query.hide();
     let base = query.base.filter(|base| !base.is_empty());
-    ask(&web, Request::DiffStats { thread, turn: query.turn, to_turn: query.to_turn, base, hide_git, hide_others }).await
+    let page = silt_proto::view::StatsPage { offset: query.offset.unwrap_or(0), limit: query.limit, filter: query.filter };
+    ask(&web, Request::DiffStats { thread, turn: query.turn, to_turn: query.to_turn, base, hide_git, hide_others, page }).await
 }
 
 async fn thread_seen(State(web): State<Web>, Path(thread): Path<String>, Query(query): Query<DiffQuery>) -> HttpResponse {

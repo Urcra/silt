@@ -44,7 +44,7 @@ import type {
   DaemonStatus,
   DeviceChange,
   DeviceView,
-  DiffStat,
+  DiffStatsPage,
   FileAt,
   FileTurns,
   FoundFolder,
@@ -557,9 +557,20 @@ export const api = {
     if (options.path) params.set('path', options.path)
     return request<string>('GET', `${thread(id)}/diff?${params}`)
   },
-  /** The diff's files with their counts and sizes but not their lines, in the diff's order. */
-  diffStats: (id: string, options: DiffSpec = {}) =>
-    request<DiffStat[]>('GET', `${thread(id)}/diff/stats?${diffParams(options)}`),
+  /** A page of the diff's files with their counts and sizes but not their lines, in the diff's order, and what every
+   * file adds up to (ADR 0193). `filter` keeps the files whose path holds it. */
+  diffStats: (
+    id: string,
+    options: DiffSpec = {},
+    page: { offset?: number; limit?: number; filter?: string } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = diffParams(options)
+    if (page.offset) params.set('offset', String(page.offset))
+    if (page.limit !== undefined) params.set('limit', String(page.limit))
+    if (page.filter) params.set('filter', page.filter)
+    return request<DiffStatsPage>('GET', `${thread(id)}/diff/stats?${params}`, undefined, signal)
+  },
   /** The diff's files this person marked seen: each as they saw it, or changed since, with the lines new since (ADR 0067). */
   threadSeen: (id: string, options: DiffSpec = {}) => request<ThreadSeenView>('GET', `${thread(id)}/seen?${diffParams(options)}`),
   markThreadSeen: (id: string, mark: MarkSeen) => request<string>('PUT', `${thread(id)}/seen`, mark),

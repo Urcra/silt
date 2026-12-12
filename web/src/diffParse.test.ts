@@ -107,10 +107,10 @@ test("a file's size is the characters of its lines, so one minified line counts 
 })
 
 test('a diff of too many files, or too many bytes in all, is read a file at a time', () => {
-  const stat = (size: number) => ({ path: 'a', old_path: null, added: 1, removed: 0, binary: false, size })
-  expect(readWhole([stat(100), stat(200)])).toBe(true)
-  expect(readWhole(Array.from({ length: MANY_FILES + 1 }, () => stat(10)))).toBe(false)
-  expect(readWhole([stat(LARGE_TOTAL / 2), stat(LARGE_TOTAL / 2 + 1)])).toBe(false)
+  const totals = (files: number, size: number) => ({ files, added: files, removed: 0, size })
+  expect(readWhole(totals(2, 300))).toBe(true)
+  expect(readWhole(totals(MANY_FILES + 1, 10 * (MANY_FILES + 1)))).toBe(false)
+  expect(readWhole(totals(2, LARGE_TOTAL + 1))).toBe(false)
   expect([bytes(512), bytes(12_345), bytes(448 * 1024 * 1024)]).toEqual(['512 B', '12 KB', '448 MB'])
 })
 

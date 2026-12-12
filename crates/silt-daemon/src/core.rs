@@ -1129,9 +1129,9 @@ impl Core {
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
         }
-        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } = request {
+        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others, page } = request {
             let hide = Hide { git: hide_git, others: hide_others };
-            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, reply);
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, reply);
         }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();

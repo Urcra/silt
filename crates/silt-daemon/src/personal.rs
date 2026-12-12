@@ -50,6 +50,11 @@ impl Personal {
         self.thread_seen.get(&(thread, path.to_owned()))
     }
 
+    /// Whether this person marked any of the thread's files seen.
+    pub(crate) fn marked_any(&self, thread: ThreadId) -> bool {
+        self.thread_seen.iter().any(|((marked, _), mark)| *marked == thread && mark.seen)
+    }
+
     /// Drops what this person kept of a thread that's gone from here.
     pub(crate) fn forget(&mut self, thread: ThreadId) {
         self.states.remove(&thread);
