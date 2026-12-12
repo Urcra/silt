@@ -4623,7 +4623,7 @@ fn settled(mtime_ns: i64, now_ms: i64) -> bool {
 /// Whether a commit's check waits for its family to be loaded, in a turn
 /// of its own, rather than loading it in this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Defer {
+pub(crate) enum Defer {
     UntilLoaded,
     No,
 }
