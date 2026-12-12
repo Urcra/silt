@@ -105,7 +105,9 @@ impl Core {
         self.register_thread_now(fork).await?;
         self.take_lease(fork).await?;
         self.pulse.note_since("forked_ms", since);
-        Ok(ForkStarted { source, fork, root: repo.root().to_owned(), base, here, target })
+        let family = self.threads[&fork].family;
+        let paths = self.families[&family].thread_view(fork).paths().keys().cloned().collect();
+        Ok(ForkStarted { source, fork, root: repo.root().to_owned(), base, here, target, paths })
     }
 
     /// A fork's last part, once its checkout's place is made: the checkout
@@ -113,7 +115,7 @@ impl Core {
     pub(crate) async fn fork_finish(&mut self, started: ForkStarted, place: PathBuf) -> Result<Resumed, CoreError> {
         let ForkStarted { source, fork, root, here, target, .. } = started;
         let repo = Repo::discover(&root)?;
-        let mut resumed = self.check_out_at(fork, &repo, place, here, true, target).await?;
+        let mut resumed = self.check_out_at(fork, &repo, place, here, true, target, Stale::Removed).await?;
         let since = std::time::Instant::now();
         resumed.unrestored = self.bring_unread(source, fork).await?;
         resumed.unrestored.extend(self.not_kept_in(fork).await);
@@ -306,10 +308,11 @@ impl Core {
         target: Option<&'static dyn Agent>,
     ) -> Result<Resumed, CoreError> {
         let checkout_path = checkout_place(repo, thread, base, here)?;
-        self.check_out_at(thread, repo, checkout_path, here, as_fork, target).await
+        self.check_out_at(thread, repo, checkout_path, here, as_fork, target, Stale::Left).await
     }
 
     /// [`Self::check_out`] once its place, `checkout_path`, is made.
+    #[expect(clippy::too_many_arguments, reason = "a checkout's own settings, passed on")]
     async fn check_out_at(
         &mut self,
         thread: ThreadId,
@@ -318,6 +321,7 @@ impl Core {
         here: bool,
         as_fork: bool,
         target: Option<&'static dyn Agent>,
+        stale: Stale,
     ) -> Result<Resumed, CoreError> {
         let family = self.threads[&thread].family;
         let since = std::time::Instant::now();
@@ -327,7 +331,7 @@ impl Core {
         let checkout_id = self.attach_checkout(thread, &checkout_path, !here).await?;
         self.pulse.note_since("attach_ms", since);
         let since = std::time::Instant::now();
-        self.materialize(checkout_id).await?;
+        self.materialize_with(checkout_id, stale).await?;
         self.pulse.note_since("materialize_ms", since);
 
         let since = std::time::Instant::now();
@@ -630,6 +634,12 @@ impl Core {
     /// Writes the family's files into a fresh checkout and removes files the
     /// thread deleted, so the following rescan finds nothing to record.
     async fn materialize(&mut self, checkout_id: CheckoutId) -> Result<(), CoreError> {
+        self.materialize_with(checkout_id, Stale::Left).await
+    }
+
+    /// [`Self::materialize`], its files the thread doesn't have already
+    /// removed with `Stale::Removed`.
+    async fn materialize_with(&mut self, checkout_id: CheckoutId, stale: Stale) -> Result<(), CoreError> {
         let since = std::time::Instant::now();
         let checkout = &self.checkouts[&checkout_id];
         let (family_id, thread) = (checkout.family, checkout.record.thread);
@@ -647,15 +657,8 @@ impl Core {
         self.pulse.note_since("materialize_reconcile_ms", since);
         self.pulse.note("materialize_actions", actions.len() as u64);
         let since = std::time::Instant::now();
-        let root = checkout.record.path.clone();
-        let stale: Vec<String> = checkout
-            .repo
-            .worktree_files()?
-            .into_iter()
-            .filter(|path| !paths.contains_key(path) && !disk::is_internal(path))
-            .collect();
-        for path in stale {
-            disk::remove(&root, &path)?;
+        if stale == Stale::Left {
+            remove_stale(&checkout.repo, &checkout.record.path, |path| paths.contains_key(path))?;
         }
         self.pulse.note_since("materialize_stale_ms", since);
         let since = std::time::Instant::now();
@@ -953,6 +956,21 @@ fn checkout_place(repo: &Repo, thread: ThreadId, base: Option<GitOid>, here: boo
     Ok(repo.root().to_owned())
 }
 
+/// Whether a checkout's files its thread doesn't have are still to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    Left,
+    Removed,
+}
+
+/// Removes the files git has at `root` that `keeps` doesn't, but Silt's own.
+fn remove_stale(repo: &Repo, root: &Path, keeps: impl Fn(&str) -> bool) -> Result<(), CoreError> {
+    for path in repo.worktree_files()?.into_iter().filter(|path| !keeps(path) && !disk::is_internal(path)) {
+        disk::remove(root, &path)?;
+    }
+    Ok(())
+}
+
 /// A fork recorded, its checkout's place still to make.
 pub(crate) struct ForkStarted {
     source: ThreadId,
@@ -961,12 +979,20 @@ pub(crate) struct ForkStarted {
     base: Option<GitOid>,
     here: bool,
     target: Option<&'static dyn Agent>,
+    /// The fork's paths, which its checkout keeps of what git checks out.
+    paths: std::collections::HashSet<String>,
 }
 
 impl ForkStarted {
-    /// Makes the fork's checkout's place, blocking.
+    /// Makes the fork's checkout's place, blocking: what git checks out,
+    /// without the files the fork doesn't have, as listing a large
+    /// checkout takes a while too (#699).
     pub(crate) fn place(&self) -> Result<PathBuf, CoreError> {
-        checkout_place(&Repo::discover(&self.root)?, self.fork, self.base, self.here)
+        let repo = Repo::discover(&self.root)?;
+        let place = checkout_place(&repo, self.fork, self.base, self.here)?;
+        let checkout = if self.here { repo } else { Repo::discover(&place)? };
+        remove_stale(&checkout, &place, |path| self.paths.contains(path))?;
+        Ok(place)
     }
 }
 
