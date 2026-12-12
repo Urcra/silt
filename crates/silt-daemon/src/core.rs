@@ -331,6 +331,9 @@ pub struct Core {
     pub(crate) events: mpsc::UnboundedSender<Event>,
     /// The web UI's requests that only read what a page shows.
     pub(crate) views: Views,
+    /// Sync's work no one waits on, such as taking in a page of a first
+    /// sync: taken only when nothing else is queued (#745).
+    pub(crate) background: Views,
     pub(crate) data_dir: PathBuf,
     /// The servers this machine is signed in to, the default first (ADR 0032).
     pub(crate) remotes: Vec<Remote>,
@@ -1104,6 +1107,7 @@ impl Core {
             draining: HashSet::new(),
             history_cache: Mutex::default(),
             views,
+            background: Views::default(),
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -3690,7 +3694,7 @@ impl Core {
 
     pub(crate) fn queue_index_pending(&mut self) {
         if !self.index_queued {
-            self.index_queued = self.events.send(Event::IndexPending).is_ok();
+            self.index_queued = self.background.sender.send(Event::IndexPending).is_ok();
         }
     }
 

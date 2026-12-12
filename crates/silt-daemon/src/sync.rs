@@ -169,42 +169,56 @@ impl Core {
     /// the rest of its first sync, and its side isn't handed a page of
     /// every family at once (#665).
     fn drive_pulls(&mut self) {
+        // Where a family syncs is asked only of those with no pull under
+        // way: on a daemon that's caught up, none, as each waits for news.
         let mut catching_up = 0;
-        let mut behind = Vec::new();
-        let mut waits = Vec::new();
-        let mut remotes = self.remotes_of(self.families.ids());
-        for &family in remotes.keys() {
-            let sync = self.syncs.entry(family).or_default();
-            let is_behind = self.pulls.behind(family, sync.pulled());
-            if sync.pulling() {
-                catching_up += usize::from(is_behind);
+        let mut idle = Vec::new();
+        for family in self.families.ids() {
+            if let Some(sync) = self.syncs.get(&family)
+                && sync.pulling()
+            {
+                catching_up += usize::from(self.pulls.behind(family, sync.pulled()));
                 continue;
             }
             if self.pull_paused.get(&family).is_some_and(|(until, _)| Instant::now() < *until) {
                 continue;
             }
-            if is_behind {
-                behind.push(family);
-            } else {
-                waits.push(family);
-            }
+            idle.push(family);
         }
+        if idle.is_empty() {
+            return;
+        }
+        let mut remotes = self.remotes_of(idle.iter().copied());
+        let (mut behind, waits): (Vec<FamilyId>, Vec<FamilyId>) = idle
+            .into_iter()
+            .filter(|family| remotes.contains_key(family))
+            .partition(|family| self.pulls.behind(*family, self.syncs.get(family).map_or(0, ClientSync::pulled)));
         // Read once each: how long since a family was used moves while sorting.
         behind.sort_by_cached_key(|family| self.families.unused_for(family));
         behind.truncate(PULLS_CATCHING_UP.saturating_sub(catching_up));
-        for family in behind.into_iter().chain(waits) {
+        for family in behind {
             if let Some(remote) = remotes.remove(&family) {
-                self.start_pull(family, remote);
+                self.start_pull(family, remote, Behind::Yes);
+            }
+        }
+        for family in waits {
+            if let Some(remote) = remotes.remove(&family) {
+                self.start_pull(family, remote, Behind::No);
             }
         }
     }
 
-    fn start_pull(&mut self, family: FamilyId, remote: Remote) {
+    /// Pulls the family. What's pulled of one behind its server is taken in
+    /// once nothing else is queued (#745); news of one caught up at once.
+    fn start_pull(&mut self, family: FamilyId, remote: Remote, behind: Behind) {
         let epoch = self.sync_epoch(family);
         let Some(pull) = self.syncs.entry(family).or_default().next_pull() else {
             return;
         };
-        let events = self.events.clone();
+        let events = match behind {
+            Behind::Yes => self.background.sender.clone(),
+            Behind::No => self.events.clone(),
+        };
         tokio::spawn(async move {
             let (generation, outcome, error) = remote.pull(family, pull.after, pull.last, PULL_WAIT).await;
             let _ =
@@ -354,7 +368,9 @@ impl Core {
         let effects = self.syncs.entry(family).or_default().on_pull(generation, outcome);
         self.handle_effects(family, effects).await;
         self.save_sync(family).await;
-        self.drive_sync();
+        // Listings, uploads and the rest are a tick's to drive, not each answer's.
+        self.drive_pulls();
+        self.ask_to_push();
     }
 
     fn note_family_error(&mut self, family: FamilyId, error: Option<String>) {
@@ -1304,6 +1320,13 @@ pub(crate) struct Pushes {
 
 /// Most threads registered with their servers at once.
 const REGISTERING: usize = 8;
+
+/// Whether a family is behind what its server holds.
+#[derive(Debug, Clone, Copy)]
+enum Behind {
+    Yes,
+    No,
+}
 
 /// Most pulls under way at once of families the server holds more of than
 /// this machine: on a new machine, every family (#665).
