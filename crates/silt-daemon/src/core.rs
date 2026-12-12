@@ -309,9 +309,9 @@ pub struct Core {
     /// Set while a new thread takes in its clone's uncommitted changes,
     /// which are part of where it starts, not edits made in it.
     pub(crate) importing: bool,
-    /// The time the conversation deltas being staged carry, while a session
-    /// that ran before is imported (ADR 0043); else they carry now.
-    pub(crate) recorded_at: Option<i64>,
+    /// The sessions being imported off the core, as `(agent, id)`, which
+    /// aren't imported twice meanwhile.
+    pub(crate) sessions_importing: HashSet<(String, String)>,
     /// Whether an [`Event::IndexPending`] waits in the queue. One at a time,
     /// so a request queued behind a pull waits for one batch of rows, not
     /// one per page pulled.
@@ -1016,7 +1016,7 @@ impl Core {
             deciding: None,
             marks_awaited: HashMap::new(),
             importing: false,
-            recorded_at: None,
+            sessions_importing: HashSet::new(),
             index_queued: false,
             deleted: HashSet::new(),
             trash_changed: HashMap::new(),
@@ -1752,7 +1752,7 @@ impl Core {
             // Wrapped for a server, where its answer can't wait.
             Request::Hook { event, input } => self.hook(&event, input).await,
             Request::ImportCandidates { paths, agent } => to_response(self.import_candidates(&paths, agent.as_deref()).await),
-            Request::Import { candidate } => to_response(self.import_session(candidate).await),
+            Request::Import { candidate } => return self.import(candidate, crate::import::Then::Reply(reply)).await,
             Request::FoundFolders => return answer_later(reply, Ok(self.found_folders())),
             Request::ImportFound { paths } => return self.import_found(paths, reply),
             Request::Send { threads, project, server } => {
@@ -3663,8 +3663,7 @@ impl Core {
     ) -> Result<(Delta, Vec<SearchRow>), CoreError> {
         let actor = self.thread_actor(thread);
         let family = self.families.get_mut(&family_id).expect("session's family is loaded");
-        let time = self.recorded_at.unwrap_or_else(now_ms);
-        let delta = family.delta(actor, thread, author, time, family.thread_head(thread), Op::Conv(op));
+        let delta = family.delta(actor, thread, author, now_ms(), family.thread_head(thread), Op::Conv(op));
         family.apply(delta.clone(), &mut HashMap::new())?;
         let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body }).collect();
         Ok((delta, rows))

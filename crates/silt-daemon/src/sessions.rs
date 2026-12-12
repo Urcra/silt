@@ -67,6 +67,34 @@ pub(crate) struct StagedLine {
     pub(crate) prompt: Option<String>,
 }
 
+/// A transcript record read, before it's applied to a family.
+pub(crate) struct ReadLine {
+    pub(crate) op: ConvOp,
+    /// What it indexes, as `(kind, body)`.
+    pub(crate) texts: Vec<(String, String)>,
+    /// For an agent without Silt's hooks, the turn marks it carries.
+    pub(crate) marks: Vec<Mark>,
+    pub(crate) prompt: Option<String>,
+}
+
+/// Reads one record of the session's file `key` with that file's reader.
+pub(crate) fn read_line(agent: &dyn Agent, reader: &mut dyn Reader, reference: &SessionRef, key: &str, line: String) -> ReadLine {
+    let parsed = reader.push(&line);
+    let op = ConvOp::Native { session: reference.clone(), file: source_of(key), line };
+    let texts: Vec<(String, String)> = parsed
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let text = entry.indexed_text().filter(|text| !text.trim().is_empty())?;
+            Some((entry.kind().to_owned(), text))
+        })
+        .collect();
+    let unhooked = agent.capture() != Capture::Hooks && key == "main";
+    let prompt = texts.iter().find(|(kind, _)| kind == "user").map(|(_, text)| text.clone()).filter(|_| unhooked);
+    let marks = if unhooked { parsed.marks } else { Vec::new() };
+    ReadLine { op, texts, marks, prompt }
+}
+
 /// Records staged from one session file, to store in one write.
 #[derive(Default)]
 struct Batch {
@@ -1326,21 +1354,10 @@ impl Core {
             .session_mut(session_id)
             .ok_or_else(|| CoreError::Invalid(format!("session {session_id} is no longer recorded here")))?;
         let agent = session.agent;
-        let parsed = session.readers.entry(key.to_owned()).or_insert_with(|| agent.reader()).push(&line);
         let (family, thread, reference) = (session.family, session.record.thread, session.reference());
-        let op = ConvOp::Native { session: reference.clone(), file: source_of(key), line };
-        let texts: Vec<(String, String)> = parsed
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let text = entry.indexed_text().filter(|text| !text.trim().is_empty())?;
-                Some((entry.kind().to_owned(), text))
-            })
-            .collect();
-        let unhooked = agent.capture() != Capture::Hooks && key == "main";
-        let prompt = texts.iter().find(|(kind, _)| kind == "user").map(|(_, text)| text.clone()).filter(|_| unhooked);
+        let reader = session.readers.entry(key.to_owned()).or_insert_with(|| agent.reader());
+        let ReadLine { op, texts, marks, prompt } = read_line(agent, reader.as_mut(), &reference, key, line);
         let (delta, rows) = self.stage_conv(family, thread, agent_author(&reference), op, texts)?;
-        let marks = if unhooked { parsed.marks } else { Vec::new() };
         Ok(StagedLine { family, delta, rows, marks, prompt })
     }
 
