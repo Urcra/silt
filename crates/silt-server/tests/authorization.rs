@@ -2096,4 +2096,20 @@ async fn the_hosted_app_shows_a_merge_requests_changes_a_writers_device_handed_o
     assert_eq!(shown["diff"].as_str(), Some("+quiet\n"), "{shown}");
     assert_eq!(shown["files"][0]["path"].as_str(), Some("quiet.rs"));
     assert_eq!(shown["files"][0]["seen"], false);
+
+    // Too large to read whole, its diff is left out for its totals, and its
+    // files are asked for a page at a time (ADR 0193).
+    let many: String =
+        (0..301).map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n")).collect();
+    assert_eq!(bobs.send(keep(bobs, &many)).await, StatusCode::NO_CONTENT);
+    let (status, shown) = alice.get(&format!("/mrs/{mr}")).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!((shown["diff"].as_str(), shown["totals"]["files"].as_u64()), (Some(""), Some(301)), "{shown}");
+    let (status, page) = alice.get(&format!("/mrs/{mr}/diff/stats?offset=1&limit=2")).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let paths: Vec<&str> = page["stats"].as_array().expect("its files").iter().filter_map(|stat| stat["path"].as_str()).collect();
+    assert_eq!((paths, page["totals"]["added"].as_u64()), (vec!["f1", "f2"], Some(301)));
+    let (status, one) = alice.get(&format!("/mrs/{mr}/diff?path=f7")).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one.as_str(), Some("diff --git a/f7 b/f7\n--- /dev/null\n+++ b/f7\n@@ -0,0 +1 @@\n+7\n"));
 }
