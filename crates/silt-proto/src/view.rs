@@ -1954,6 +1954,47 @@ impl HandoffRun {
     }
 }
 
+/// What a thread's page reads as it opens, from one side of the daemon
+/// (ADR 0195): `threads/{id}/opened` holds the agent's side's parts, and
+/// `threads/{id}/opened/files` the files' side's. A part the answer can't
+/// give is left out, and the page reads it on its own. The parts only a
+/// daemon answers are its own types, carried as they're answered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ThreadOpened {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "LiveState"))]
+    pub live: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub turns: Option<Vec<TurnInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub comments: Option<Vec<CommentView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "Array<Queued>"))]
+    pub queue: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub behind: Option<FilesBehind>,
+    /// The thread's design system; `null` when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "ThreadDesign | null"))]
+    pub design: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "Array<ApprovalView>"))]
+    pub approvals: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub unwritten: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub waiting: Option<Vec<WaitingFile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub handoff: Option<HandoffView>,
+}
+
 /// The thread's Handoff section: what's only on which machine, and this
 /// machine's Hand off. Both serving modes answer with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

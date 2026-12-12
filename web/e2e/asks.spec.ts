@@ -111,6 +111,10 @@ test('the person stops an ask that runs past its caller, from the strip above th
   await expect(strip).toBeVisible({ timeout: 30_000 })
   await expect(strip).toContainText('Fake other')
   // Its caller's turn is over, but a running ask stays in sight outside the turn's fold, as a running subagent does.
+  // The fold draws what it holds once it's opened.
+  const worked = page.getByTestId('worked').first()
+  await worked.locator(':scope > summary').click()
+  await expect(worked.locator(':scope > div')).toBeVisible()
   await expect(page.getByTestId('worked').getByTestId('ask')).toHaveCount(0)
   await page
     .getByTestId('ask')
