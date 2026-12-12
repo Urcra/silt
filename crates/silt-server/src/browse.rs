@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Extension, Path, Query, State};
-use axum::routing::{get, patch, post};
 use axum::response::IntoResponse as _;
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use silt_agents::history::HistoryReader;
