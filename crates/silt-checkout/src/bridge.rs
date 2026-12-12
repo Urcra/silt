@@ -168,8 +168,9 @@ impl Bridge {
     }
 
     /// The thread's paths in `family` now, as listed for this bridge when
-    /// they still are.
-    fn listed_paths(&self, family: &Family) -> Arc<BTreeMap<String, InodeId>> {
+    /// they still are: recording a file changes the tree, and listing it
+    /// again walks all of it.
+    pub fn listed_paths(&self, family: &Family) -> Arc<BTreeMap<String, InodeId>> {
         match &self.paths {
             Some((listed, paths)) if *listed == family.view_key(self.thread) => Arc::clone(paths),
             _ => family.thread_view(self.thread).paths(),

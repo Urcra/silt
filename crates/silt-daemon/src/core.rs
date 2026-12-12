@@ -2973,10 +2973,10 @@ impl Core {
         let (root, entries, blobs) = (checkout.record.path.clone(), checkout.bridge.entries(), self.store.blobs().clone());
         // A file the thread still has as git has it is compared with git's
         // blob, so an unchanged one that isn't text isn't stored again.
-        let view = self.families.get(&checkout.family).map(|family| (family.thread_view(checkout.record.thread), family));
+        let listed = self.families.get(&checkout.family).map(|family| (checkout.bridge.listed_paths(family), family));
         let recorded_as = |path: &str| {
-            let (view, family) = view.as_ref()?;
-            family.file(*view.paths().get(path)?)
+            let (paths, family) = listed.as_ref()?;
+            family.file(*paths.get(path)?)
         };
         let modes_count = checkout.repo.tracks_file_mode();
         let looking = paths.into_iter().map(|path| {
@@ -3059,9 +3059,13 @@ impl Core {
             batch.again.push(path.to_owned());
             return Ok(());
         }
-        let (family_id, thread) = (checkout.family, checkout.record.thread);
-        let in_family =
-            || self.families.get(&family_id).is_some_and(|family| family.thread_view(thread).paths().contains_key(path));
+        let family_id = checkout.family;
+        let in_family = || {
+            self.families.get(&family_id).is_some_and(|family| {
+                let checkout = &self.checkouts[&checkout_id];
+                checkout.bridge.listed_paths(family).contains_key(path)
+            })
+        };
         let mut found = None;
         let mut stat = None;
         let disk_file = match scan {
