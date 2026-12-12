@@ -131,6 +131,17 @@ async fn deltas_are_read_by_id_from_chunks_and_rows_alike() {
 }
 
 #[tokio::test]
+async fn which_deltas_are_stored_is_told_by_their_ids_in_chunks_and_rows_alike() {
+    let (_dir, store) = store_with_thread().await;
+    let appended = titles(1_200);
+    store.append_deltas(FAMILY, &appended[..1_100]).await.expect("appends");
+    let ids: Vec<DeltaId> = [5, 999, 1_000, 1_099, 1_100, 1_199].map(|at| appended[at].span.first()).to_vec();
+    let stored = store.stored_ids(FAMILY, &ids).await.expect("reads");
+    assert_eq!(stored, ids[..4].iter().copied().collect(), "in a chunk and in rows after it, and not what isn't stored");
+    assert!(store.stored_ids(FamilyId(7), &ids).await.expect("reads").is_empty(), "another family's");
+}
+
+#[tokio::test]
 async fn search_rows_written_after_their_deltas_are_pending_until_written() {
     let (_dir, store) = store_with_thread().await;
     store.append_deltas(FAMILY, &titles(10)).await.expect("appends");
