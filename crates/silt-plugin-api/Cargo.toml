@@ -14,4 +14,4 @@ workspace = true
 serde = "1.0.229"
 serde_json = "1.0.154"
 silt-plugin = { path = "../silt-plugin" }
-wit-bindgen = "0.63.0"
+wit-bindgen = "0.64.0"
