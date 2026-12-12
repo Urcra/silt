@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use silt_crdt::{InodeId, InodeKind, Parent};
@@ -122,6 +122,9 @@ pub struct Bridge {
     actor: ActorId,
     thread: ThreadId,
     entries: BTreeMap<String, DiskEntry>,
+    /// The paths `entries` has each inode at, as reconciling looks files up
+    /// by inode: listing them for each batch cost the checkout's size.
+    on_disk: HashMap<InodeId, Vec<String>>,
     /// The thread's paths as last listed, and the view they were listed in.
     /// Listing them walks the whole tree, so recording a batch of new files
     /// listed them again for each: in a checkout of 50,000 files, 35 ms a
@@ -131,7 +134,46 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn new(actor: ActorId, thread: ThreadId, entries: BTreeMap<String, DiskEntry>) -> Self {
-        Self { actor, thread, entries, paths: None }
+        let mut on_disk: HashMap<InodeId, Vec<String>> = HashMap::with_capacity(entries.len());
+        for (path, entry) in &entries {
+            on_disk.entry(entry.inode).or_default().push(path.clone());
+        }
+        Self { actor, thread, entries, on_disk, paths: None }
+    }
+
+    fn insert_entry(&mut self, path: &str, entry: DiskEntry) {
+        let inode = entry.inode;
+        if let Some(old) = self.entries.insert(path.to_owned(), entry) {
+            if old.inode == inode {
+                return;
+            }
+            self.unlist(old.inode, path);
+        }
+        self.on_disk.entry(inode).or_default().push(path.to_owned());
+    }
+
+    fn remove_entry(&mut self, path: &str) {
+        if let Some(old) = self.entries.remove(path) {
+            self.unlist(old.inode, path);
+        }
+    }
+
+    fn unlist(&mut self, inode: InodeId, path: &str) {
+        if let Some(paths) = self.on_disk.get_mut(&inode) {
+            paths.retain(|listed| listed != path);
+            if paths.is_empty() {
+                self.on_disk.remove(&inode);
+            }
+        }
+    }
+
+    /// The thread's paths in `family` now, as listed for this bridge when
+    /// they still are.
+    fn listed_paths(&self, family: &Family) -> Arc<BTreeMap<String, InodeId>> {
+        match &self.paths {
+            Some((listed, paths)) if *listed == family.view_key(self.thread) => Arc::clone(paths),
+            _ => family.thread_view(self.thread).paths(),
+        }
     }
 
     /// The thread's paths in `family` now.
@@ -239,7 +281,7 @@ impl Bridge {
                 writer.tree_op(self.actor, Op::Delete { inode })?;
                 writer.listed.push(Listed::Removed(path.to_owned()));
             }
-            self.entries.remove(path);
+            self.remove_entry(path);
             let Writer { deltas, tree_ops, listed, .. } = writer;
             drop(paths);
             self.patch_paths(family, changes_before, tree_ops, listed);
@@ -282,8 +324,8 @@ impl Bridge {
                 moved_from: None,
             });
         }
-        self.entries.insert(
-            path.to_owned(),
+        self.insert_entry(
+            path,
             DiskEntry { inode, hash: disk.hash, size: disk.size, mtime_ns: disk.mtime_ns, executable: disk.executable, version },
         );
         let bases = match (based, disk.content) {
@@ -301,16 +343,35 @@ impl Bridge {
         bases: &mut dyn BaseText,
         inodes: impl IntoIterator<Item = InodeId>,
     ) -> Vec<DiskAction> {
+        let mut seen = HashSet::new();
+        let inodes: Vec<InodeId> = inodes.into_iter().filter(|inode| seen.insert(*inode)).collect();
+        if inodes.is_empty() {
+            return Vec::new();
+        }
         let view = family.thread_view(self.thread);
         // Paths as listed, with conflict names, rather than built from each
-        // file's own name.
-        let listed: HashMap<InodeId, String> = view.paths().iter().map(|(path, inode)| (*inode, path.clone())).collect();
-        let by_inode: HashMap<InodeId, &String> = self.entries.iter().map(|(path, entry)| (entry.inode, path)).collect();
+        // file's own name. Built from it, the path is the listed one when the
+        // listing has this inode there, as it has for all but conflicts.
+        let listed = self.listed_paths(family);
+        let mut by_listing: Option<HashMap<InodeId, &String>> = None;
+        let mut listed_path = |inode: InodeId| {
+            let path = view.tree().placed_path(inode)?;
+            if listed.get(&path) == Some(&inode) {
+                return Some(path);
+            }
+            let by_listing = by_listing.get_or_insert_with(|| listed.iter().map(|(path, inode)| (*inode, path)).collect());
+            by_listing.get(&inode).map(|path| (*path).clone())
+        };
         let version = view.version().clone();
         let mut actions = Vec::new();
         for inode in inodes {
-            let live_path = listed.get(&inode).cloned();
-            let moved_from = by_inode.get(&inode).filter(|old| Some(**old) != live_path.as_ref()).map(|old| (*old).clone());
+            let live_path = listed_path(inode);
+            let moved_from = self
+                .on_disk
+                .get(&inode)
+                .and_then(|paths| paths.iter().max())
+                .filter(|old| Some(*old) != live_path.as_ref())
+                .cloned();
             let Some(path) = live_path else {
                 actions.extend(moved_from.map(|path| DiskAction::Remove { path }));
                 continue;
@@ -377,9 +438,8 @@ impl Bridge {
         let mut writer = Writer::new(family, bases, self.thread, author, time_ms);
         let (parent, name) = writer.parent_for(self.actor, &paths, to)?;
         writer.tree_op(self.actor, Op::Move { inode, parent, name })?;
-        self.entries.remove(from);
-        self.entries
-            .insert(to.to_owned(), DiskEntry { inode, hash: disk.hash, size: disk.size, mtime_ns: disk.mtime_ns, ..entry });
+        self.remove_entry(from);
+        self.insert_entry(to, DiskEntry { inode, hash: disk.hash, size: disk.size, mtime_ns: disk.mtime_ns, ..entry });
         Ok(Some(Ingested { deltas: writer.deltas, ..Ingested::default() }))
     }
 
@@ -407,18 +467,18 @@ impl Bridge {
         let mut forgotten = Vec::with_capacity(ours.len());
         for (path, inode) in ours {
             writer.tree_op(self.actor, Op::Delete { inode })?;
-            self.entries.remove(&path);
+            self.remove_entry(&path);
             forgotten.push(path);
         }
         Ok(Forgotten { deltas: writer.deltas, paths: forgotten })
     }
 
     pub fn record_written(&mut self, path: &str, entry: DiskEntry) {
-        self.entries.insert(path.to_owned(), entry);
+        self.insert_entry(path, entry);
     }
 
     pub fn record_removed(&mut self, path: &str) {
-        self.entries.remove(path);
+        self.remove_entry(path);
     }
 }
 

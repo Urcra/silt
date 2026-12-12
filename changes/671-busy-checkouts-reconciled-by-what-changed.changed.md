@@ -1,0 +1,1 @@
+- With several agents recording at once, the daemon no longer walks each checkout's whole file tree every time it takes in the other side's work: a batch that touches no file is skipped, and one that does looks up only the files it touched. Hooks and the UI's Changes no longer queue behind that.
