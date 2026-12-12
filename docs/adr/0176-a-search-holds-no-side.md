@@ -23,7 +23,7 @@ The servers' search and the index's query were awaited in the same turn, too.
 
 **A family's digest holds its threads' docs and sheets** with their text (`ThreadDigest::edited`), taken with the rest of the digest just before the family is let go of. A family without page data has none, which is known without reading any history. A digest taken before this one has no such field: its threads are read in step 3, docs and sheets included, until the family is held and let go of again. The digest's format doesn't change, as taking every digest again on the first start after an update would hold every request meanwhile (ADR 0116).
 
-**Threads read for a search are kept** for the searches after, as typing a query searches again at each word: as of their family's log's length, up to about a million moments of their timelines in all (about 32 MiB), the least recently used let go of first.
+**Threads read for a search are kept** for the searches after, as typing a query searches again at each word: as of their family's log's length, up to about a million moments of their timelines in all (about 32 MiB), the least recently used let go of first. Their docs' and sheets' text is kept apart and never let go of, as it's small: a thread whose digest predates it is read once, not at every search.
 
 A family a search reads is decoded whole while read, and dropped after: the daemon holds no more families once a search is answered than before it.
 
