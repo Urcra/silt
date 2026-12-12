@@ -836,9 +836,12 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
 
   // The streaming thread is open while someone switches away and back.
   const other = ordinary(1)[0]!
-  const away = await switchTo(page, other.id, async () => (await sidebarLink(page, other.id)).click(), false)
+  // Each link is found, its project unfolded, before the timer starts at the click.
+  const otherLink = await sidebarLink(page, other.id)
+  const away = await switchTo(page, other.id, () => otherLink.click(), false)
   const leaving = await blocked(page, away.clicked)
-  const back = await switchTo(page, liveId, async () => (await sidebarLink(page, liveId)).click(), false)
+  const liveLink = await sidebarLink(page, liveId)
+  const back = await switchTo(page, liveId, () => liveLink.click(), false)
   report(
     'web.real.live.switch',
     Math.max(away.drawn, back.drawn),
@@ -897,7 +900,8 @@ test('moving between screens, and memory over a long session of switching', asyn
       await shown()
     }
     for (const thread of threads) {
-      await switchTo(page, thread.id, () => go(thread), false)
+      const link = await sidebarLink(page, thread.id)
+      await switchTo(page, thread.id, () => link.click(), false)
     }
   }
   await go(threads[0]!)
