@@ -26,7 +26,7 @@ One binary, `silt`, holds all of it ([ADR 0004](adr/0004-crate-boundaries.md)):
   Recording doesn't need it ([ADR 0018](adr/0018-daemon-optional-capture.md)).
   It holds a family only while it's used ([ADR 0116](adr/0116-memory-that-follows-the-work.md)):
   - `Families` loads one when something reads it: ahead, on the loader's thread, for a request or a watcher's change that names it (`loading.rs`), and otherwise there while the reader waits;
-  - it lets go of one unused for 30 minutes, or the least recently used while those held take more than `SILT_FAMILY_BUDGET_MB` as the store holds them, unless an agent works in it or it has deltas its server lacks (`memory.rs`);
+  - it lets go of one unused for 30 minutes, or the least recently used while those held take more than `SILT_FAMILY_BUDGET_MB` as each estimates what it holds in memory (ADR 0177), unless an agent works in it or it has deltas its server lacks (`memory.rs`);
   - the views across families read a family not held from its digest, taken from it by those views' own code just before it was let go of and kept in `family_digests` (`digest.rs`);
   - inside a family held, a file's state is decoded when first read and let go of after 5 minutes unused, from `file_states` (`FileStates`, a read-only connection of its own), and so is its log;
   - a viewed thread's history is read on from where it was, cut, with its turns (`history.rs`), and the thread list's summaries and the merge requests are folded on from what the log added (`views.rs`), so an agent working in a family doesn't read its log back ([ADR 0117](adr/0117-conversations-open-at-their-end.md));
