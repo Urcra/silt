@@ -240,6 +240,14 @@ impl Repo {
         Ok(name.map(|name| name.shorten().to_str_lossy().into_owned()))
     }
 
+    /// Whether the repository has no remote-tracking refs at all: a bundle
+    /// of a commit here holds its whole history, as it would in any other
+    /// such clone.
+    pub fn tracks_no_remote(&self) -> Result<bool, GitError> {
+        let references = self.repo.references().map_err(GitError::gix)?;
+        Ok(references.remote_branches().map_err(GitError::gix)?.next().is_none())
+    }
+
     /// Local branches, then remote-tracking ones such as `origin/main`, by
     /// their short names.
     pub fn branches(&self) -> Result<Vec<String>, GitError> {

@@ -1,0 +1,1 @@
+- Sessions started at the same commit share its git bundle rather than each having the daemon make it again, which took a quarter of a second for a large history and held up other sessions' hooks meanwhile.
