@@ -719,15 +719,55 @@ impl Core {
             self.announce(crate::protocol::BusEvent::Threads);
         }
         let homed = self.homed_threads(server);
+        let registering = self.pushes.registering.lock().expect("never poisoned").clone();
         let unregistered: Vec<ThreadRecord> = self
             .threads
             .values()
-            .filter(|thread| homed.contains(&thread.id) && !remote_threads.contains(&thread.id) && !self.deleted.contains(&thread.id))
+            .filter(|thread| {
+                homed.contains(&thread.id)
+                    && !remote_threads.contains(&thread.id)
+                    && !self.deleted.contains(&thread.id)
+                    && !registering.contains(&thread.id)
+            })
             .cloned()
             .collect();
-        for thread in unregistered {
-            self.register_thread(&thread);
+        self.register_threads(unregistered);
+    }
+
+    /// Registers the threads with their servers, a few at a time and off
+    /// the side: a store a machine first signs in with has every thread to
+    /// register, and its pushes wait on the same server (#664). A thread
+    /// being registered isn't again until its registration is answered.
+    fn register_threads(&self, threads: Vec<ThreadRecord>) {
+        let remotes = self.remotes_of();
+        let registering = std::sync::Arc::clone(&self.pushes.registering);
+        let threads: Vec<(Remote, ThreadRecord)> = threads
+            .into_iter()
+            .filter_map(|thread| {
+                let remote = remotes.get(&thread.family)?;
+                self.server_takes(&remote.config.url, &thread.repo).then(|| (remote.clone(), thread))
+            })
+            .collect();
+        if threads.is_empty() {
+            return;
         }
+        registering.lock().expect("never poisoned").extend(threads.iter().map(|(_, thread)| thread.id));
+        tokio::spawn(futures_util::StreamExt::for_each_concurrent(
+            futures_util::stream::iter(threads),
+            REGISTERING,
+            move |(remote, thread)| {
+                let registering = std::sync::Arc::clone(&registering);
+                async move {
+                    let id = thread.id;
+                    let info = thread_info(&thread);
+                    let origin = tokio::task::spawn_blocking(move || origin_url(&thread)).await.ok().flatten();
+                    if let Err(error) = remote.register_thread(&info, None, origin).await {
+                        warn!(%error, "could not register a thread with the server");
+                    }
+                    registering.lock().expect("never poisoned").remove(&id);
+                }
+            },
+        ));
     }
 
     /// What the server's listing tells this daemon, to see whether one
@@ -1200,7 +1240,12 @@ pub(crate) struct Pushes {
     awaiting: HashMap<FamilyId, u64>,
     /// The family the last push was started for, to take the next after it.
     last_started: Option<FamilyId>,
+    /// The threads being registered with their servers.
+    registering: std::sync::Arc<Mutex<HashSet<ThreadId>>>,
 }
+
+/// Most threads registered with their servers at once.
+const REGISTERING: usize = 8;
 
 /// A push to make: the family's stored deltas `from..to`, at most, to read,
 /// redact and send away from the daemon's sides.
