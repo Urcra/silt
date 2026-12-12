@@ -36,6 +36,11 @@ pub fn is_readable_format(format: i64) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
+    /// A snapshot taken before the marks were kept: they're found from
+    /// the log it covers, and handed to
+    /// [`Family::from_snapshot_unread_marked`].
+    #[error("the snapshot was taken before marks were kept")]
+    Unmarked,
     #[error("the snapshot could not be decoded")]
     Decode(#[from] postcard::Error),
     #[error("the stored deltas are not the ones the snapshot was taken of")]
@@ -334,10 +339,32 @@ impl Family {
             return Err(SnapshotError::Mismatch);
         }
         let covered = log.len();
-        // Marks found again from the log would read it.
+        // Marks found again from the log here would keep it.
         let Some(marks) = snapshot.marks.take() else {
-            return Err(SnapshotError::Format(format));
+            return Err(SnapshotError::Unmarked);
         };
+        Ok(Self::restored(snapshot, marks, Log::unread(covered, read)))
+    }
+
+    /// [`Self::from_snapshot_unread`] for a snapshot taken before marks
+    /// were kept, with `marks` found from the deltas it covers, read a
+    /// chunk at a time and let go of, so the log stays unread (#710).
+    pub fn from_snapshot_unread_marked(
+        snapshot: &[u8],
+        format: i64,
+        stored: usize,
+        last: DeltaId,
+        read: ReadCovered,
+        files: Option<ReadFile>,
+        marks: Marks,
+    ) -> Result<Self, SnapshotError> {
+        let snapshot = Read::decode(snapshot, format, files)?;
+        let log = &snapshot.rest.log;
+        if log.len() != stored || log.last().map(|logged| logged.id) != Some(last) {
+            return Err(SnapshotError::Mismatch);
+        }
+        let covered = log.len();
+        let marks = snapshot.marks.clone().unwrap_or(marks);
         Ok(Self::restored(snapshot, marks, Log::unread(covered, read)))
     }
 
@@ -438,9 +465,15 @@ mod tests {
 
         let last = stored[1].span.first();
         let covered = stored.clone();
-        let unread =
-            Family::from_snapshot_unread(&snapshot, SNAPSHOT_FORMAT, 2, last, Box::new(move || covered), Some(files.reader()))
-                .expect("the snapshot covers them");
+        let unread = Family::from_snapshot_unread(
+            &snapshot,
+            SNAPSHOT_FORMAT,
+            2,
+            last,
+            Box::new(move || covered.clone()),
+            Some(files.reader()),
+        )
+        .expect("the snapshot covers them");
         assert_eq!(unread.thread_marks(THREAD), Some(&marks));
         assert!(!unread.log_decoded(), "the marks are read without the log");
 
@@ -448,8 +481,21 @@ mod tests {
         let before = &snapshot[..snapshot.len() - without];
         let covered = stored.clone();
         let refused =
-            Family::from_snapshot_unread(before, BEFORE_MARKS, 2, last, Box::new(move || covered), Some(files.reader()));
-        assert!(refused.is_err(), "marks found again would read the log, so it's replayed");
+            Family::from_snapshot_unread(before, BEFORE_MARKS, 2, last, Box::new(move || covered.clone()), Some(files.reader()));
+        assert!(matches!(refused, Err(SnapshotError::Unmarked)), "marks found here would keep the log");
+        let covered = stored.clone();
+        let marked = Family::from_snapshot_unread_marked(
+            before,
+            BEFORE_MARKS,
+            2,
+            last,
+            Box::new(move || covered.clone()),
+            Some(files.reader()),
+            Marks::of(&stored),
+        )
+        .expect("the snapshot covers them");
+        assert_eq!(marked.thread_marks(THREAD), Some(&marks));
+        assert!(!marked.log_decoded(), "the marks handed over leave the log unread");
         let mut rest = stored;
         let replayed = Family::from_snapshot(before, BEFORE_MARKS, &mut rest, Some(files.reader())).expect("matches");
         assert_eq!(replayed.thread_marks(THREAD), Some(&marks));

@@ -118,12 +118,50 @@ fn unread(store: &Store, snapshot: &Snapshot, stored: &Arc<StoredDeltas>, repo: 
     let read: ReadCovered =
         Box::new(move || reading.decode(0..covered).expect("deltas that were read from the store decode again"));
     let files = Some(file_reader(store));
-    let Ok(mut family) = Family::from_snapshot_unread(&snapshot.data, snapshot.format, covered, last, read, files) else {
+    let family = match Family::from_snapshot_unread(&snapshot.data, snapshot.format, covered, last, read, files) {
+        Ok(family) => Ok(family),
+        // Taken before marks were kept: they're found from the deltas a
+        // chunk at a time, rather than keeping the whole log for them, and
+        // the snapshot is taken again as an outdated one is (#710).
+        Err(silt_log::SnapshotError::Unmarked) => {
+            let marks = marks_of(stored, covered)?;
+            let reading = Arc::clone(stored);
+            let read: ReadCovered =
+                Box::new(move || reading.decode(0..covered).expect("deltas that were read from the store decode again"));
+            Family::from_snapshot_unread_marked(
+                &snapshot.data,
+                snapshot.format,
+                covered,
+                last,
+                read,
+                Some(file_reader(store)),
+                marks,
+            )
+        }
+        Err(error) => Err(error),
+    };
+    let Ok(mut family) = family else {
         return Ok(None);
     };
     apply_stored(&mut family, stored.decode(covered..stored.len())?, &mut RepoBases::new(repo, store.blobs()));
     let outdated = is_outdated(Some(snapshot));
     Ok(Some(Loaded::Projected { family: Box::new(family), covered, outdated }))
+}
+
+/// How many stored deltas the marks of a snapshot taken before them are
+/// found from at a time: a long family's log decoded whole is gigabytes.
+const MARKED_AT_ONCE: usize = 4096;
+
+/// The marks of the first `covered` stored deltas, decoded a chunk at a
+/// time.
+fn marks_of(stored: &StoredDeltas, covered: usize) -> Result<silt_log::Marks, CoreError> {
+    let mut marks = silt_log::Marks::default();
+    for start in (0..covered).step_by(MARKED_AT_ONCE) {
+        for delta in stored.decode(start..(start + MARKED_AT_ONCE).min(covered))? {
+            marks.record(&delta);
+        }
+    }
+    Ok(marks)
 }
 
 /// Applies deltas read from the store, skipping those that no longer apply.
@@ -262,6 +300,48 @@ mod tests {
             assert_eq!(covered, 0);
             assert_eq!(text(&family), Some(FileView::Text("xxx".into())));
         }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_taken_before_marks_is_read_without_keeping_the_log() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path()).await.expect("opens");
+        let family_id = FamilyId(8);
+        let repo_dir = tempfile::tempdir().expect("temp dir");
+        let repo = Repo::init(repo_dir.path()).expect("inits");
+        let thread = silt_store::ThreadRecord {
+            id: ThreadId(1),
+            family: family_id,
+            repo_root: repo_dir.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let stored = typed(MARKED_AT_ONCE + 10);
+        store.append_deltas(family_id, &stored).await.expect("stores");
+        let (mut family, _) = replay(None, stored.clone(), &mut HashMap::new(), None);
+        save_snapshot(&store, family_id, &mut family).await.expect("saves");
+        // As format 7 wrote it: the same, without the marks after the rest.
+        let mut marks = silt_log::Marks::default();
+        for delta in &stored {
+            marks.record(delta);
+        }
+        let saved = store.snapshot(family_id).await.expect("reads").expect("saved");
+        let unmarked = saved.data.len() - postcard::to_allocvec(&marks).expect("encodes").len();
+        let before = Snapshot { format: SNAPSHOT_FORMAT - 1, covers: saved.covers, data: saved.data[..unmarked].to_vec() };
+        store.put_snapshot_with_states(family_id, &before, &[]).await.expect("stores");
+
+        let Loaded::Projected { family: loaded, covered, outdated } =
+            family_unread(&store, family_id, Some(&repo)).await.expect("loads")
+        else {
+            panic!("a family with a clone is projected");
+        };
+        assert_eq!((covered, outdated), (stored.len(), true), "read from its snapshot, to take again");
+        assert!(!loaded.log_decoded(), "the log is left unread");
+        let thread = ThreadId(1);
+        assert_eq!(loaded.thread_marks(thread), family.thread_marks(thread), "marks found from the log a chunk at a time");
+        assert_eq!(text(&loaded), Some(FileView::Text("x".repeat(MARKED_AT_ONCE + 10))));
     }
 
     #[tokio::test]

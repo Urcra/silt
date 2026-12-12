@@ -91,8 +91,11 @@ struct Touch {
     inode: InodeId,
 }
 
+/// A family's marks, found from its deltas as they're applied, or a
+/// chunk at a time from a store's for a snapshot taken before they were
+/// kept ([`super::Family::from_snapshot_unread_marked`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Marks {
+pub struct Marks {
     threads: BTreeMap<ThreadId, ThreadMarks>,
     commits: Vec<CommitMark>,
     mrs: BTreeMap<DeltaId, MrMarks>,
@@ -110,7 +113,8 @@ impl Marks {
         marks
     }
 
-    pub(super) fn record(&mut self, delta: &Delta) {
+    /// Takes in the next delta of the log.
+    pub fn record(&mut self, delta: &Delta) {
         let thread = self.threads.entry(delta.thread).or_default();
         thread.digest = thread.digest.wrapping_add(thread_digest(delta.span.first()));
         if delta.op.changes_files() {

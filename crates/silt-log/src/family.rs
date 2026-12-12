@@ -21,8 +21,7 @@ use files::Files;
 pub use files::{MemoryFiles, NewFile, ReadFile, file_hash};
 use log::Log;
 pub use log::ReadCovered;
-use marks::Marks;
-pub use marks::{CommitMark, MrMarks, ThreadMarks, thread_digest};
+pub use marks::{CommitMark, Marks, MrMarks, ThreadMarks, thread_digest};
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_files};
 use turns::Turns;
 
