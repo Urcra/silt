@@ -182,6 +182,7 @@ pub const REAL_CHANGES_HEAVIEST: &str = "real.changes.heaviest";
 pub const REAL_THREADS: &str = "real.threads";
 pub const REAL_PROJECTS: &str = "real.projects";
 pub const REAL_SEARCH: &str = "real.search";
+pub const REAL_SEARCH_THREADS: &str = "real.search.threads";
 pub const REAL_INBOX: &str = "real.inbox";
 pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
@@ -689,6 +690,14 @@ pub const BUDGETS: &[Budget] = &[
         dev: millis(3_000),
         cloud: millis(13_000),
         ci: millis(8_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SEARCH_THREADS,
+        measures: "the thread list asked while that search runs: a search holds no side (ADR 0176)",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {

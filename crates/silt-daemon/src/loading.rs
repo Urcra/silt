@@ -137,6 +137,30 @@ impl Core {
             });
             return;
         }
+        // A long history let go of is in the store, and read on from there
+        // with the log held here: cloning the items to read it whole would
+        // hold the thread twice over (#688).
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let kept = match store.history(thread).await {
+                Ok(Some(stored)) => WholeRead::from_store(thread, &stored).filter(WholeRead::reads_on),
+                _ => None,
+            };
+            let _ = match kept {
+                Some(whole) => events.send(Event::HistoryRead { thread, whole: Some(Box::new(whole)), copy: false }),
+                None => events.send(Event::HistoryNotKept { thread }),
+            };
+        });
+    }
+
+    /// Reads the thread's history whole on a blocking thread, the store
+    /// keeping none to read on from.
+    pub(crate) fn history_not_kept(&mut self, thread: ThreadId) {
+        if !self.threads.contains_key(&thread) {
+            self.history_read(thread, None, false);
+            return;
+        }
+        let events = self.events.clone();
         let to_read = self.history_to_read(thread);
         tokio::spawn(async move {
             let whole = tokio::task::spawn_blocking(move || to_read.read()).await.ok().map(Box::new);
@@ -218,34 +242,19 @@ impl Core {
         tokio::spawn(async move {
             let loaded = answer.await.unwrap_or_else(|_| Fetched {
                 result: Err(CoreError::Invalid("the loader stopped".into())),
-                size: None,
                 histories: Vec::new(),
             });
-            let _ = events.send(Event::Loaded {
-                family,
-                result: Box::new(loaded.result),
-                size: loaded.size,
-                histories: loaded.histories,
-            });
+            let _ = events.send(Event::Loaded { family, result: Box::new(loaded.result), histories: loaded.histories });
         });
     }
 
     /// Holds what the loader loaded of the family, unless something loaded
     /// it meanwhile, and lets what waited for it go on.
-    pub(crate) fn loaded(
-        &mut self,
-        family: FamilyId,
-        result: Result<Loaded, CoreError>,
-        size: Option<u64>,
-        histories: Vec<WholeRead>,
-    ) {
+    pub(crate) fn loaded(&mut self, family: FamilyId, result: Result<Loaded, CoreError>, histories: Vec<WholeRead>) {
         match result {
             Ok(loaded) if !self.families.is_loaded(&family) => {
                 let root = self.families.root(&family).map(ToOwned::to_owned);
                 self.families.hold(family, loaded, root);
-                if let Some(size) = size {
-                    self.families.set_size(&family, size);
-                }
                 // Read in the very family now held, so as it is now.
                 for whole in histories {
                     self.take_whole(whole);
