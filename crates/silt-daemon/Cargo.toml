@@ -41,6 +41,7 @@ silt-log = { path = "../silt-log" }
 silt-logging = { path = "../silt-logging" }
 silt-media = { path = "../silt-media", features = ["serve"] }
 silt-mcp = { path = "../silt-mcp" }
+silt-computer = { path = "../silt-computer" }
 silt-os = { path = "../silt-os" }
 silt-proto = { path = "../silt-proto", features = ["xlsx"] }
 silt-theme = { path = "../silt-theme" }

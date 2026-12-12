@@ -496,7 +496,20 @@ impl Core {
         if let Err(error) = crate::plugins::installed::ensure_shipped(&self.data_dir) {
             tracing::warn!(%error, "the plugins shipped with Silt couldn't be put in place");
         }
-        self.load_workspace_choices().await?;
+        self.load_workspace_choices().await
+    }
+
+    /// The workspaces, which projects and families are in which, and the
+    /// org policies last fetched: what a hook capturing on its own reads
+    /// before it decides by a workspace's rules.
+    pub(crate) async fn load_workspace_choices(&mut self) -> Result<(), CoreError> {
+        self.workspaces = load(&self.data_dir);
+        let ids = |text: String| WorkspaceId::new(text).ok();
+        self.project_workspaces =
+            self.store.project_workspaces().await?.into_iter().filter_map(|(repo, id)| Some((repo, ids(id)?))).collect();
+        self.family_workspaces =
+            self.store.family_workspaces().await?.into_iter().filter_map(|(family, id)| Some((family, ids(id)?))).collect();
+        self.project_settings = load_project_settings(&self.data_dir);
         self.org_policies = self
             .store
             .org_policies()
@@ -514,19 +527,6 @@ impl Core {
             .into_iter()
             .filter_map(|(server, sync)| Some((server, serde_json::from_str(&sync).ok()?)))
             .collect();
-        Ok(())
-    }
-
-    /// The workspaces, which projects and families are in, and projects'
-    /// settings.
-    async fn load_workspace_choices(&mut self) -> Result<(), CoreError> {
-        self.workspaces = load(&self.data_dir);
-        let ids = |text: String| WorkspaceId::new(text).ok();
-        self.project_workspaces =
-            self.store.project_workspaces().await?.into_iter().filter_map(|(repo, id)| Some((repo, ids(id)?))).collect();
-        self.family_workspaces =
-            self.store.family_workspaces().await?.into_iter().filter_map(|(family, id)| Some((family, ids(id)?))).collect();
-        self.project_settings = load_project_settings(&self.data_dir);
         self.workspace_choices_loaded = true;
         Ok(())
     }
@@ -588,8 +588,9 @@ impl Core {
         thread: silt_types::ThreadId,
         workspace: &WorkspaceId,
         project: Option<&str>,
+        sandboxed: bool,
     ) -> Result<String, CoreError> {
-        mint_run_token(&self.store, thread, workspace, project).await
+        mint_run_token(&self.store, thread, workspace, project, sandboxed).await
     }
 
     /// What a scoped request's token may read, if it asks only what history
@@ -733,6 +734,11 @@ impl Core {
             }
             None => Ok(all.default_workspace().clone()),
         }
+    }
+
+    /// Whether the thread added computer use (ADR 0161).
+    pub(crate) fn computer_added(&self, thread: silt_types::ThreadId) -> bool {
+        self.agent_runs.get(&thread).is_some_and(|run| run.computer)
     }
 
     /// The thread's own choice of Silt's sandbox, if it made one (ADR 0140).
@@ -889,6 +895,69 @@ pub struct RunRules {
     /// granted to the run are checked against at each start (ADR 0102).
     #[serde(default)]
     pub policy: Option<Policy>,
+    /// Whether its thread added computer use, without which it gets none
+    /// (ADR 0161).
+    #[serde(default)]
+    pub computer: bool,
+}
+
+/// What a run of `agent` started from a terminal with `args` gets for
+/// computer use (ADR 0161): nothing unless its thread `added` it, and its
+/// CLI's own only where it has one.
+pub fn terminal_computer(
+    policy: Option<&silt_workspace::Policy>,
+    agent: &dyn silt_agents::Agent,
+    args: &[String],
+    sandboxed: bool,
+    added: bool,
+) -> silt_workspace::RunComputer {
+    let rules = policy.map(silt_workspace::ComputerRules::of).unwrap_or_default().for_thread(added);
+    silt_agents::run_computer(&rules, agent, args, None, sandboxed, std::env::consts::OS)
+}
+
+/// What an ACP run of `agent`, by its registry id, gets for computer use
+/// (ADR 0161): nothing unless its thread `added` it. Never its CLI's own,
+/// which only an interactive session has: Claude Code's and Copilot's docs
+/// both say so.
+pub fn acp_computer(
+    policy: Option<&silt_workspace::Policy>,
+    agent: &str,
+    sandboxed: bool,
+    added: bool,
+) -> silt_workspace::RunComputer {
+    let rules = policy.map(silt_workspace::ComputerRules::of).unwrap_or_default().for_thread(added);
+    silt_workspace::ComputerRules { builtin: false, ..rules }.for_run(&silt_workspace::agent_key(agent), None, sandboxed)
+}
+
+/// The format of Silt's computer tools, when `run` gets them, and the most
+/// it may reach. Only Linux has a virtual desktop so far; macOS has only
+/// the person's own.
+pub fn computer_profile(run: silt_workspace::RunComputer) -> Option<(silt_workspace::ComputerProfile, silt_workspace::Desktop)> {
+    match run {
+        silt_workspace::RunComputer::Silt { profile, most } if cfg!(target_os = "linux") => Some((profile, most)),
+        silt_workspace::RunComputer::Silt { profile, most: most @ silt_workspace::Desktop::Host }
+            if cfg!(target_os = "macos") =>
+        {
+            Some((profile, most))
+        }
+        _ => None,
+    }
+}
+
+/// `silt mcp`'s arguments for the computer server of the run `token` of
+/// `thread` makes calls for; one that may reach the person's desktop is
+/// offered the tool that asks for it, which the daemon checks again.
+pub fn computer_args(
+    thread: &str,
+    (profile, most): (silt_workspace::ComputerProfile, silt_workspace::Desktop),
+    token: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> =
+        ["mcp", "--thread", thread, "--computer", profile.as_str(), "--token", token].map(str::to_owned).to_vec();
+    if most == silt_workspace::Desktop::Host {
+        args.push("--host".into());
+    }
+    args
 }
 
 async fn mint_run_token(
@@ -896,10 +965,11 @@ async fn mint_run_token(
     thread: silt_types::ThreadId,
     workspace: &WorkspaceId,
     project: Option<&str>,
+    sandboxed: bool,
 ) -> Result<String, CoreError> {
     let token = format!("{:032x}{:032x}", uuid::Uuid::new_v4().as_u128(), uuid::Uuid::new_v4().as_u128());
     let hash = blake3::hash(token.as_bytes());
-    store.add_run_token(hash.as_bytes(), thread, workspace.as_str(), project, crate::core::now_ms()).await?;
+    store.add_run_token(hash.as_bytes(), thread, workspace.as_str(), project, sandboxed, crate::core::now_ms()).await?;
     Ok(token)
 }
 
@@ -966,10 +1036,13 @@ pub async fn run_rules(
         Some(resolved) if matches!(resolved.why, Why::Claim(_)) => resolved.to_workspace(),
         _ => workspace,
     };
-    let choice = match &record {
-        Some(record) => sandbox_choice_of(store.agent_runs().await?.get(&record.id)),
-        None => None,
+    let runs = match &record {
+        Some(_) => store.agent_runs().await?,
+        None => std::collections::HashMap::new(),
     };
+    let run = record.as_ref().and_then(|record| runs.get(&record.id));
+    let choice = sandbox_choice_of(run);
+    let computer = run.is_some_and(|run| run.computer);
     let workspace = choosing(&workspace, choice);
     let kept: HashMap<String, OrgPolicy> = store
         .org_policies()
@@ -987,8 +1060,8 @@ pub async fn run_rules(
     let (locks, env, reach) = check_run(data_dir, &all, &workspace, &rules, agent, args)?;
     let policy = Some(rules.effective());
     let thread = record.as_ref().map_or(silt_types::ThreadId(0), |record| record.id);
-    let token = mint_run_token(&store, thread, &workspace.id, project.as_deref()).await?;
-    Ok(RunRules { workspace, locks, env, token, reach, args: None, policy })
+    let token = mint_run_token(&store, thread, &workspace.id, project.as_deref(), reach.is_some()).await?;
+    Ok(RunRules { workspace, locks, env, token, reach, args: None, policy, computer })
 }
 
 /// What a run is held to: the agent's own locks, the workspace's
@@ -1066,7 +1139,7 @@ impl Core {
                 Some((model, rest)) => Some((self.models.installed(&model).await?, rest)),
                 None => None,
             };
-        let token = self.mint_run_token(thread, &workspace.id, Some(&project)).await?;
+        let token = self.mint_run_token(thread, &workspace.id, Some(&project), reach.is_some()).await?;
         let args = match local {
             Some((model, rest)) => {
                 env.extend(crate::models::claude_env(&self.models.gateway().await?, &token, &model));
@@ -1074,7 +1147,7 @@ impl Core {
             }
             None => None,
         };
-        Ok(RunRules { workspace, locks, env, token, reach, args, policy })
+        Ok(RunRules { workspace, locks, env, token, reach, args, policy, computer: self.computer_added(thread) })
     }
 }
 

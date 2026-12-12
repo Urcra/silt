@@ -193,6 +193,11 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/behind", get(files_behind))
         .route("/api/threads/{id}/handoff", get(handoff).post(hand_off))
         .route("/api/threads/{id}/handoff/stop", post(stop_handoff))
+        .route("/api/threads/{id}/computer", get(computer).post(computer_control))
+        .route("/api/threads/{id}/computer/frame", get(computer_frame))
+        .route("/api/host-desktop", get(host_desktop))
+        .route("/api/host-desktop/asks/{id}", post(host_answer))
+        .route("/api/threads/{id}/computer/input", post(computer_input))
         .route("/api/graph", get(graph))
         .route("/api/threads/{id}/diff", get(diff))
         .route("/api/threads/{id}/diff/stats", get(diff_stats))
@@ -338,6 +343,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/agent/steer", post(agent_steer).layer(DefaultBodyLimit::max(PROMPT_BODY_BYTES)))
         .route("/api/threads/{id}/agent/preset", post(agent_preset))
         .route("/api/threads/{id}/agent/sandbox", post(agent_sandbox))
+        .route("/api/threads/{id}/agent/computer", post(agent_computer))
         .route("/api/threads/{id}/agent/mode", post(agent_mode))
         .route("/api/threads/{id}/agent/setting", post(agent_setting))
         .route("/api/threads/{id}/queue", get(queue).post(queue_add))
@@ -1023,6 +1029,61 @@ async fn hand_off(State(web): State<Web>, Path(thread): Path<String>) -> HttpRes
 
 async fn stop_handoff(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
     ask(&web, Request::StopHandoff { thread }).await
+}
+
+async fn computer(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::Computer { thread }).await
+}
+
+#[derive(Deserialize)]
+struct ComputerControlBody {
+    control: crate::protocol::ComputerControl,
+}
+
+async fn computer_control(
+    State(web): State<Web>,
+    Path(thread): Path<String>,
+    Json(body): Json<ComputerControlBody>,
+) -> HttpResponse {
+    ask(&web, Request::ComputerControl { thread, control: body.control }).await
+}
+
+#[derive(Deserialize)]
+struct HostDesktopQuery {
+    thread: Option<String>,
+}
+
+async fn host_desktop(State(web): State<Web>, Query(query): Query<HostDesktopQuery>) -> HttpResponse {
+    ask(&web, Request::HostDesktop { thread: query.thread }).await
+}
+
+#[derive(Deserialize)]
+struct HostAnswerBody {
+    grant: Vec<crate::protocol::HostGrant>,
+}
+
+async fn host_answer(State(web): State<Web>, Path(id): Path<u64>, Json(body): Json<HostAnswerBody>) -> HttpResponse {
+    ask(&web, Request::HostAnswer { id, grant: body.grant }).await
+}
+
+async fn computer_input(
+    State(web): State<Web>,
+    Path(thread): Path<String>,
+    Json(input): Json<crate::protocol::ComputerInput>,
+) -> HttpResponse {
+    ask(&web, Request::ComputerInput { thread, input }).await
+}
+
+/// The desktop's screen now, as the Computer panel's live view polls it.
+async fn computer_frame(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    use base64::Engine as _;
+    match answer(&web, Request::ComputerFrame { thread }).await {
+        Ok(data) => match data.as_str().map(|png| base64::engine::general_purpose::STANDARD.decode(png)) {
+            Some(Ok(png)) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store")], png).into_response(),
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        Err(failed) => failed.into_response(),
+    }
 }
 
 async fn commits(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
@@ -2660,6 +2721,15 @@ struct SandboxBody {
 
 async fn agent_sandbox(State(web): State<Web>, Path(thread): Path<String>, Json(body): Json<SandboxBody>) -> HttpResponse {
     ask(&web, Request::AgentSandbox { thread, sandbox: body.sandbox }).await
+}
+
+#[derive(Deserialize)]
+struct ComputerBody {
+    added: bool,
+}
+
+async fn agent_computer(State(web): State<Web>, Path(thread): Path<String>, Json(body): Json<ComputerBody>) -> HttpResponse {
+    ask(&web, Request::AgentComputer { thread, added: body.added }).await
 }
 
 #[derive(Deserialize)]

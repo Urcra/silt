@@ -27,6 +27,12 @@ fn gemini_dir() -> Option<PathBuf> {
     home().map(|home| home.join(".gemini"))
 }
 
+/// The directory holding the run's `.gemini`: its workspace's
+/// `GEMINI_CLI_HOME` or `HOME` where it gives one, else this process's.
+fn gemini_home(plan: &LaunchPlan) -> Option<PathBuf> {
+    plan.given("GEMINI_CLI_HOME").or_else(|| plan.given("HOME")).or_else(home)
+}
+
 /// The slug Gemini CLI derives from a project's directory name.
 pub fn base_slug(cwd: &Path) -> String {
     let name = cwd.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -675,7 +681,7 @@ impl Agent for Gemini {
         }
         // Registered before the run: Gemini's own registration replaces
         // the overlay's copy, which is dropped afterwards.
-        claim_chats_dir(&gemini_dir().ok_or(AgentError::NoHome)?, &plan.cwd)?;
+        claim_chats_dir(&gemini_home(plan).ok_or(AgentError::NoHome)?.join(".gemini"), &plan.cwd)?;
         let overlay = overlay_home(plan)?;
         launch.env("GEMINI_CLI_HOME", overlay);
         if plan.locks.sandbox {
@@ -697,7 +703,8 @@ impl Agent for Gemini {
 /// session's instructions, and the project registry, which Gemini replaces
 /// by renaming a new file over it. Sessions still land in the real home.
 fn overlay_home(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
-    let real = gemini_dir().ok_or(AgentError::NoHome)?;
+    let base = gemini_home(plan).ok_or(AgentError::NoHome)?;
+    let real = base.join(".gemini");
     fs::create_dir_all(&real)?;
     let overlay = plan.scratch.join("gemini-home");
     if overlay.exists() {
@@ -705,7 +712,7 @@ fn overlay_home(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
     }
     let dir = overlay.join(".gemini");
     fs::create_dir_all(&dir)?;
-    if let Some(agents) = home().map(|home| home.join(".agents")).filter(|path| path.exists()) {
+    if let Some(agents) = Some(base.join(".agents")).filter(|path| path.exists()) {
         crate::symlink(&agents, &overlay.join(".agents"))?;
     }
     for entry in fs::read_dir(&real)?.flatten() {
@@ -721,8 +728,10 @@ fn overlay_home(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
             crate::symlink(&path, &dir.join(shared))?;
         }
     }
-    if real.join("projects.json").exists() {
-        fs::copy(real.join("projects.json"), dir.join("projects.json"))?;
+    // Gemini replaces it by renaming a new file over it, so it may be gone.
+    match fs::copy(real.join("projects.json"), dir.join("projects.json")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
     }
     let mut settings: Value = fs::read_to_string(real.join("settings.json"))
         .ok()
@@ -731,7 +740,9 @@ fn overlay_home(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
         .unwrap_or_else(|| json!({}));
     let servers = settings.as_object_mut().expect("checked above").entry("mcpServers").or_insert_with(|| json!({}));
     if let Some(servers) = servers.as_object_mut() {
-        servers.insert("silt".into(), json!({"command": plan.mcp.command.to_string_lossy(), "args": plan.mcp.args}));
+        for (name, server) in plan.servers() {
+            servers.insert(name.into(), json!({"command": server.command.to_string_lossy(), "args": server.args}));
+        }
     }
     fs::write(dir.join("settings.json"), settings.to_string())?;
     let mut context = fs::read_to_string(real.join("GEMINI.md")).unwrap_or_default();

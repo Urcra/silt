@@ -282,6 +282,11 @@ pub struct Core {
     pub(crate) next_token: u64,
     /// Plugin calls waiting for, or answered by, the person (ADR 0093).
     pub(crate) approvals: crate::plugins::Approvals,
+    /// Each thread's virtual desktop, once its agent first calls the
+    /// computer tools (ADR 0161).
+    pub(crate) desktops: crate::computer_calls::Desktops,
+    /// The person's own desktop, which one run at a time drives (ADR 0161).
+    pub(crate) host_desktop: crate::computer_host::HostDesktop,
     /// Devices held for threads' sandboxes (ADR 0093).
     #[cfg(unix)]
     pub(crate) relays: crate::devices::Relays,
@@ -996,6 +1001,8 @@ impl Core {
             index_transcripts: silt_agents::Transcripts::default(),
             next_token: 0,
             approvals: crate::plugins::Approvals::default(),
+            desktops: crate::computer_calls::Desktops::default(),
+            host_desktop: crate::computer_host::HostDesktop::new(bus.clone(), data_dir),
             #[cfg(unix)]
             relays: crate::devices::Relays::default(),
             change_noticed: None,
@@ -1310,6 +1317,10 @@ impl Core {
                     self.plugin_wait(&token, approval, reply).await;
                     return;
                 }
+                Request::ComputerCall { profile, tool, arguments } => {
+                    self.computer_call(&token, &profile, &tool, arguments, reply).await;
+                    return;
+                }
                 _ => {}
             }
             let workspace = match self.scope_of(&token, &asking).await {
@@ -1323,6 +1334,18 @@ impl Core {
             Box::pin(self.request(*asking, reply)).await;
             self.scope = None;
             return;
+        }
+        if matches!(
+            request,
+            Request::Computer { .. }
+                | Request::ComputerFrame { .. }
+                | Request::ComputerControl { .. }
+                | Request::ComputerInput { .. }
+        ) {
+            return answer_later(reply, self.computer_request(request));
+        }
+        if matches!(request, Request::HostDesktop { .. } | Request::HostAnswer { .. }) {
+            return answer_later(reply, self.host_desktop_request(request));
         }
         match self.elsewhere(&request) {
             Some(crate::control::Elsewhere::PassOn(thread, command)) => {
@@ -1385,6 +1408,13 @@ impl Core {
             Request::PluginTools | Request::PluginCall { .. } | Request::PluginWait { .. } => {
                 Response::error("only an agent's run calls plugins, with its token")
             }
+            Request::ComputerCall { .. } => Response::error("only an agent's run calls the computer tools, with its token"),
+            Request::Computer { .. }
+            | Request::ComputerFrame { .. }
+            | Request::ComputerControl { .. }
+            | Request::ComputerInput { .. }
+            | Request::HostDesktop { .. }
+            | Request::HostAnswer { .. } => Response::error("the desktop is answered above"),
             Request::Plugins => Response::ok(crate::plugins::installed::views(&self.data_dir)),
             Request::PluginRule { id, action, rule, field, pattern } => {
                 let matching = field.zip(pattern);
@@ -2081,6 +2111,10 @@ impl Core {
             },
             Request::AgentSandbox { thread, sandbox } => match self.find_thread(&thread) {
                 Ok(thread) => to_response(self.set_sandbox(thread, sandbox).await),
+                Err(error) => Response::error(error),
+            },
+            Request::AgentComputer { thread, added } => match self.find_thread(&thread) {
+                Ok(thread) => to_response(self.set_computer(thread, added).await),
                 Err(error) => Response::error(error),
             },
             Request::AcpSteer { thread, text, attachments } => {

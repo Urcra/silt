@@ -125,6 +125,10 @@ import { SeasonalLights, ThreadSnow } from './Seasonal'
 // The panel's viewer and list load only once there is an artifact to show.
 // Drawn again only when what it shows changes: beside the conversation, every key typed and every word streamed
 // drew it, decoding and parsing the artifact each time.
+import { agentName as agentLabel } from '../rules'
+import { showsComputer } from '../computer'
+import { useComputer } from '../computerView'
+import { ComputerPanel, ComputerTabLabel, ComputerToolbar } from './Computer'
 const ArtifactViewer = lazy(() => import('./Artifacts').then((module) => ({ default: memo(module.ArtifactViewer) })))
 const ArtifactList = lazy(() => import('./Artifacts').then((module) => ({ default: module.ArtifactList })))
 const ThreadDesignPanel = lazy(() => import('./DesignSystems').then((module) => ({ default: module.ThreadDesignPanel })))
@@ -1805,7 +1809,7 @@ function Here({ people }: { people: { user: string; device: string }[] }) {
   )
 }
 
-type InspectorTab = 'design' | 'changes' | 'artifacts' | 'details'
+type InspectorTab = 'design' | 'changes' | 'artifacts' | 'computer' | 'details'
 
 const NO_PEOPLE: Presence[] = []
 const NO_TURNS: TurnInfo[] = []
@@ -2159,6 +2163,23 @@ function ThreadBody({
   ])
   const groups = useMemo(() => artifactsOf(entries), [entries])
   const images = useMemo(() => shownImagesOf(entries), [entries])
+  const computer = useComputer(thread)
+  const computerShown = useMemo(() => showsComputer(computer, entries), [computer, entries])
+  // A desktop that starts while the person watches shows itself, as a new artifact does.
+  const desktopUp = computer?.state === 'starting' || computer?.state === 'running'
+  const wasUp = useRef<boolean | null>(null)
+  useEffect(() => {
+    if (computer === undefined) return
+    const before = wasUp.current
+    wasUp.current = desktopUp
+    // oxlint-disable-next-line react/set-state-in-effect
+    if (before === false && desktopUp && desktop) setTab('computer')
+  }, [computer, desktopUp, desktop])
+  const openComputer = useCallback(() => {
+    setTab('computer')
+    if (window.matchMedia('(max-width: 1023px)').matches) setSheet(true)
+    else setPanel(true)
+  }, [])
   const openArtifact = useCallback(
     (id: string, version: number | null = null) => {
       const group = groups.find((candidate) => candidate.id === id)
@@ -2421,6 +2442,9 @@ function ThreadBody({
                                               },
                                             ]
                                           : []),
+                                        ...(computerShown
+                                          ? [{ id: 'computer' as const, label: <ComputerTabLabel view={computer} /> }]
+                                          : []),
                                         { id: 'details', label: 'Details' },
                                       ]}
                                       value={tab}
@@ -2438,6 +2462,14 @@ function ThreadBody({
                                       </Button>
                                     )}
                                   </div>
+                                  {tab === 'computer' && (
+                                    <ComputerToolbar
+                                      thread={thread}
+                                      view={computer}
+                                      agent={agentLabel(agent?.agent ?? summary?.agent ?? 'the agent')}
+                                      working={busy}
+                                    />
+                                  )}
                                   {/* What the diff compares, under the tabs, when it isn't the whole thread; filled by the diff. */}
                                   {tab === 'changes' && (
                                     <div
@@ -2459,6 +2491,13 @@ function ThreadBody({
                                       onOpen={(id) => openArtifact(id)}
                                     />
                                   </Suspense>
+                                ) : tab === 'computer' ? (
+                                  <ComputerPanel
+                                    thread={thread}
+                                    view={computer}
+                                    entries={entries}
+                                    agent={agent?.agent ?? summary?.agent}
+                                  />
                                 ) : tab === 'details' ? (
                                   <Details
                                     thread={thread}
@@ -2592,6 +2631,7 @@ function ThreadBody({
                                 onPeople={setPeople}
                                 onSent={() => list.current?.follow()}
                                 onSending={(text, files) => addSending(thread, text, files, total)}
+                                onOpenComputer={openComputer}
                               />
                             </div>
                           </div>

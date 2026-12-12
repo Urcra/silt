@@ -22,6 +22,7 @@ pub mod opencode;
 pub mod qudiks;
 mod render;
 mod rewrite;
+pub mod screenshot;
 pub mod sign_in;
 mod tail;
 pub mod time;
@@ -182,6 +183,12 @@ pub struct McpServer {
     pub args: Vec<String>,
 }
 
+/// The name agents see Silt's tools under: `mcp__silt__…`.
+pub const SILT_SERVER: &str = "silt";
+/// The name agents see the computer tools under, so they read as the
+/// family's own: `mcp__computer__left_click` (ADR 0161).
+pub const COMPUTER_SERVER: &str = "computer";
+
 /// Everything Silt adds to an agent run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -189,6 +196,8 @@ pub struct LaunchPlan {
     /// Where the agent runs.
     pub cwd: PathBuf,
     pub mcp: McpServer,
+    /// The computer tools' server, when the workspace allows computer use.
+    pub computer: Option<McpServer>,
     /// Shell command that forwards hook events: `<command> <Event>`.
     pub hook_command: String,
     /// The `silt` that command runs, for agents that can start a program
@@ -209,6 +218,59 @@ pub struct LaunchPlan {
     pub env: Vec<(String, String)>,
     /// Where it keeps what it remembers of the project, from [`Agent::memory`].
     pub memory: Option<PathBuf>,
+    /// Whether it may use its own computer use (ADR 0161). When not, an
+    /// adapter whose CLI has one denies it, in case the person turned it on.
+    pub own_computer: bool,
+}
+
+/// An agent CLI's own computer use (ADR 0161). Only the person can turn one
+/// on, in the CLI: none takes it from a flag, a setting or its environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnComputer {
+    /// What the CLI calls it.
+    pub name: &'static str,
+    /// The systems it runs on, as [`std::env::consts::OS`] names them.
+    pub systems: &'static [&'static str],
+    /// How the person turns it on.
+    pub turn_on: &'static str,
+}
+
+impl OwnComputer {
+    pub fn runs_on(&self, os: &str) -> bool {
+        self.systems.contains(&os)
+    }
+}
+
+/// What a run of `agent` with `args` on `os` gets for computer use: its
+/// CLI's own when the rules give it that and it has one there, else Silt's
+/// as the rules allow (ADR 0161).
+pub fn run_computer(
+    rules: &silt_workspace::ComputerRules,
+    agent: &dyn Agent,
+    args: &[String],
+    model: Option<&str>,
+    sandboxed: bool,
+    os: &str,
+) -> silt_workspace::RunComputer {
+    let key = silt_workspace::agent_key(agent.id());
+    match rules.for_run(&key, model, sandboxed) {
+        silt_workspace::RunComputer::Builtin if !agent.own_computer(args).is_some_and(|own| own.runs_on(os)) => {
+            silt_workspace::ComputerRules { builtin: false, ..*rules }.for_run(&key, model, sandboxed)
+        }
+        run => run,
+    }
+}
+
+impl LaunchPlan {
+    /// A variable the run's workspace gives it, such as its own agent home.
+    pub fn given(&self, name: &str) -> Option<PathBuf> {
+        self.env.iter().rev().find(|(key, _)| key == name).map(|(_, value)| PathBuf::from(value))
+    }
+
+    /// The MCP servers to write into the agent's configuration, by name.
+    pub fn servers(&self) -> impl Iterator<Item = (&'static str, &McpServer)> {
+        std::iter::once((SILT_SERVER, &self.mcp)).chain(self.computer.iter().map(|server| (COMPUTER_SERVER, server)))
+    }
 }
 
 /// The project's memory every agent shares while they share memory (ADR
@@ -431,6 +493,10 @@ pub trait Agent: Send + Sync {
     /// The first of `args` that stops the agent asking before it acts, such
     /// as Claude Code's `--dangerously-skip-permissions`.
     fn bypass_flag(&self, _args: &[String]) -> Option<String> {
+        None
+    }
+    /// Its CLI's own computer use, when a run with `args` can have it.
+    fn own_computer(&self, _args: &[String]) -> Option<OwnComputer> {
         None
     }
     /// Whether Silt can start it in its own sandbox, and deny it paths there.
@@ -846,6 +912,118 @@ pub(crate) fn derived_uuid(session: &str, index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_in(scratch: &Path, own_computer: bool) -> LaunchPlan {
+        LaunchPlan {
+            start: Start::New { id: None },
+            cwd: scratch.to_owned(),
+            mcp: McpServer { command: "silt".into(), args: vec!["mcp".into()] },
+            computer: None,
+            hook_command: "silt hook".into(),
+            hook_program: "silt".into(),
+            instructions: None,
+            scratch: scratch.to_owned(),
+            skills: Vec::new(),
+            args: Vec::new(),
+            locks: Locks::default(),
+            env: Vec::new(),
+            memory: None,
+            own_computer,
+        }
+    }
+
+    /// A CLI's own computer use is denied to every run not given it, as the
+    /// person may have turned it on in the CLI (ADR 0161).
+    #[test]
+    fn a_cli_s_own_computer_use_is_off_unless_given() {
+        for agent in AGENTS {
+            let scratch = tempfile::tempdir().expect("temp dir");
+            let args = |own: bool| -> String {
+                let launch = agent.launch(&plan_in(scratch.path(), own)).expect("launches");
+                launch.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n")
+            };
+            let (off, on) = (args(false), args(true));
+            let denied = |args: &str| args.contains("mcp__computer-use") || args.contains("--disable-mcp-server\ncomputer-use");
+            assert!(!denied(&on), "{}: {on}", agent.id());
+            assert_eq!(denied(&off), agent.own_computer(&[]).is_some(), "{}: {off}", agent.id());
+        }
+    }
+
+    #[test]
+    fn a_run_gets_its_cli_s_own_only_where_it_has_one() {
+        use silt_workspace::{Computer, ComputerProfile, ComputerRules, Desktop, Policy, RunComputer};
+        let rules = ComputerRules::of(&Policy { computer: Some(Computer::Virtual), computer_builtin: true, ..Policy::default() });
+        let claude = agent("claude").expect("claude");
+        let silt = |profile| RunComputer::Silt { most: Desktop::Virtual, profile };
+        assert_eq!(run_computer(&rules, claude, &[], None, false, "macos"), RunComputer::Builtin);
+        assert_eq!(run_computer(&rules, claude, &[], None, true, "macos"), silt(ComputerProfile::Claude), "not sandboxed");
+        assert_eq!(run_computer(&rules, claude, &[], None, false, "linux"), silt(ComputerProfile::Claude), "macOS only");
+        let print = ["-p".to_owned(), "hi".to_owned()];
+        assert_eq!(run_computer(&rules, claude, &print, None, false, "macos"), silt(ComputerProfile::Claude), "interactive only");
+        let copilot = agent("copilot").expect("copilot");
+        assert_eq!(run_computer(&rules, copilot, &[], None, false, "windows"), RunComputer::Builtin);
+        let codex = agent("codex").expect("codex");
+        assert_eq!(run_computer(&rules, codex, &[], None, false, "macos"), silt(ComputerProfile::OpenAi), "none in its CLI");
+        let builtin_only = ComputerRules::of(&Policy { computer_builtin: true, ..Policy::default() });
+        assert_eq!(run_computer(&builtin_only, codex, &[], None, false, "macos"), RunComputer::Off);
+    }
+
+    /// Every agent gets the computer tools beside Silt's, as their own
+    /// server, so they read as `mcp__computer__…` (ADR 0161).
+    #[test]
+    fn every_agent_gets_the_computer_server_beside_silt_s() {
+        fn texts(dir: &Path, into: &mut String) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    texts(&path, into);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    into.push_str(&text);
+                }
+            }
+        }
+        for agent in AGENTS {
+            let home = tempfile::tempdir().expect("temp home");
+            let scratch = tempfile::tempdir().expect("temp dir");
+            let plan = |computer: Option<McpServer>| LaunchPlan {
+                start: Start::New { id: None },
+                cwd: scratch.path().to_owned(),
+                mcp: McpServer { command: "silt".into(), args: vec!["mcp".into()] },
+                computer,
+                hook_command: "silt hook".into(),
+                hook_program: "silt".into(),
+                instructions: None,
+                scratch: scratch.path().to_owned(),
+                skills: Vec::new(),
+                args: Vec::new(),
+                locks: Locks::default(),
+                // Each adapter's home of its own: the real one is shared by tests
+                // running in parallel, and isn't a test's to write into.
+                env: ["HOME", "GEMINI_CLI_HOME", "CODEX_HOME", "COPILOT_HOME", "CLAUDE_CONFIG_DIR"]
+                    .map(|name| (name.to_owned(), home.path().to_string_lossy().into_owned()))
+                    .to_vec(),
+                memory: None,
+                own_computer: false,
+            };
+            let seen = |plan: &LaunchPlan| {
+                let launch = agent.launch(plan).expect("launches");
+                let mut seen: String = launch
+                    .args
+                    .iter()
+                    .chain(launch.envs.iter().map(|(_, value)| value))
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                texts(scratch.path(), &mut seen);
+                seen
+            };
+            let without = seen(&plan(None));
+            assert!(without.contains("mcp") && !without.contains("--computer"), "{}: {without}", agent.id());
+            let with = seen(&plan(Some(McpServer { command: "silt".into(), args: vec!["mcp".into(), "--computer".into()] })));
+            assert!(with.contains("\"computer\"") || with.contains("mcp_servers.computer."), "{}: {with}", agent.id());
+            assert!(with.contains("--computer"), "{}: {with}", agent.id());
+        }
+    }
 
     fn backups(dir: &Path) -> usize {
         std::fs::read_dir(dir)

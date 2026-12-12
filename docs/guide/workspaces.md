@@ -35,6 +35,13 @@ silt workspace policy Work --agents copilot --max-preset ask_before_commands --s
 - `--silt-sandbox on`: agents run in Silt's own sandbox (below).
 - `--home-locked on`: the workspace's projects keep its server, with no other and not this machine only.
 - `--connectors tracker,calendar`: the page connectors its artifacts' pages may call, by name, or `any`. A page calling another is refused. An org's list applies too, so a page may call only what both allow.
+- `--computer virtual`: agents may see and drive a computer ([ADR 0161](../adr/0161-computer-use.md)). `off` is the default; `virtual` gives each thread a desktop in a sandbox of its own, which you grant a run or the thread before an agent uses it; `host` allows your own desktop too, app by app, and never to a run in Silt's sandbox.
+  - `--computer-profile`: the format the computer tools mirror. `auto`, the default, gives each model the one it was trained on: Claude's, OpenAI's or Gemini's, and `agnostic` for the rest. `claude`, `openai`, `gemini` or `agnostic` gives every agent that one.
+  - `--computer-builtin on`: Claude Code and Copilot use their own computer use instead of Silt's. It drives your real desktop under the CLI's own rules, so it runs only outside Silt's sandbox.
+    - Only you can turn it on, in the CLI: in Claude Code with `/mcp` (select `computer-use`, then Enable; macOS only, not with `-p`), in Copilot with `/computer on` (macOS and Windows). `silt claude` and `silt copilot` remind you how when they start.
+    - Codex, Gemini CLI and the other agents have none, and get Silt's as the rules above allow. So do Claude Code and Copilot where theirs doesn't run, and runs in Silt's sandbox.
+    - With it off, Silt keeps theirs off too, even where you turned it on: Claude Code is denied the `computer-use` server's tools and Copilot runs with `--disable-mcp-server computer-use`.
+  - `--computer-sync-screenshots on`: screenshots sync with the thread like other images. Off, they stay on the machine that took them, since Silt can't redact what's on screen: other machines and the hosted app show "Only on laptop" in their place, and an agent resumed elsewhere reads a line of text saying where it is. The rule applies to screenshots taken while it's on.
 
 A workspace's defaults only preselect. In Settings › Workspaces, under **New threads start with**, choose the agent and permissions new threads and chats start with, and for each agent its model, effort and mode. Silt offers the choices an agent listed when it last ran on this machine, so run an agent once before setting its defaults.
 
@@ -192,7 +199,7 @@ An agent with no sandbox of its own is refused there where the rules require one
 Content the agent writes in the checkout is untrusted once it leaves the sandbox: review a `Makefile`, a script or a package's hooks before you run them outside it.
 
 ## An org's policy
-An org's admins can set the same rules on their server, in the Org page's Policy section, or with `silt org policy`. A server is one org, so they apply to every member's workspace bound to that server, together with the member's own rules: the stricter of each wins, so a member can add to the org's rules but never loosen them. A machine fetches the policy when it signs in and with each listing, and starts no agent in the workspace before it has.
+An org's admins can set the same rules on their server, in the Org page's Policy section, or with `silt org policy`. A server is one org, so they apply to every member's workspace bound to that server, together with the member's own rules: the stricter of each wins, so a member can add to the org's rules but never loosen them. Computer use stays each member's choice: `silt org policy --computer virtual` is the most a member may turn on, `--computer-profile` chooses the format for everyone, and `--refuse-computer-builtin` and `--refuse-screenshot-sync` refuse those two. A machine fetches the policy when it signs in and with each listing, and starts no agent in the workspace before it has.
 
 ## An org's workspace
 Signing in to a server makes a workspace for its org, named after it and bound to it. Each server gets its own. Default keeps the server it synced with before, and stays yours ([ADR 0172](../adr/0172-a-server-is-one-org.md)).

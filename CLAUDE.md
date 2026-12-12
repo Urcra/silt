@@ -25,6 +25,7 @@ Silt is an open-source (AGPL-3.0), self-hostable workspace for coding with agent
   - `silt-forge`: the forges' APIs as requests and answers, for the forge bridge and GitHub's plugin (ADR 0103);
   - `silt-access`: plugin calls classified, approvals bound to their request's hash, and data rules (ADR 0093);
   - `silt-plugin`: plugins' manifests, cards, effects, prepared calls and the rules that decide them (ADR 0104);
+  - `silt-computer`: computer use's actions, coordinate frame, the profiles that mirror each model family's tool through MCP, and the rules every call goes through; backends implement its `Computer` trait (ADR 0161);
   - `silt-wasm`: the browser's replica.
 - **Shell crates:**
   - `silt-store`: the SQLite log and blobs, with its own migrations;
@@ -89,7 +90,8 @@ Each one fails a test while it's out of date. Never edit them by hand.
   - `live-fixture.sh`: a server and two people;
   - `workspaces-fixture.sh`: two servers;
   - `binary-fixture.sh`: `fixture.sh`'s, and a merge request with a binary both sides changed;
-  - `local-fixture.sh`: a Local only workspace with a local model, and `fake-hub.py` standing in for Hugging Face.
+  - `local-fixture.sh`: a Local only workspace with a local model, and `fake-hub.py` standing in for Hugging Face;
+  - `computer-fixture.sh`: a workspace that allows computer use, and a thread with its virtual desktop running and `silt-fake-window` on it.
   They need `target/debug/silt`.
 - `web/e2e/probe-repo.sh`: the probe plugin as a third party's git repository, with the SDK inside it, and `bump` to tag a newer version; `crates/silt-cli/tests/git_plugins.rs` builds the same.
 - `silt-bench` fixtures are cached in `target/silt-bench`. The CRDT traces come from `scripts/fetch-traces.sh`, and tests skip without them.

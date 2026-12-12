@@ -385,6 +385,11 @@ stoppable: Array<string>,
  */
 sandbox: Reach | null, 
 /**
+ * Whether its thread had added computer use when it started, which it
+ * keeps until it starts again (ADR 0161).
+ */
+computer: boolean, 
+/**
  * Who checks its commands on Auto, for an agent without an auto mode of
  * its own (ADR 0132).
  */
@@ -1257,7 +1262,12 @@ export type StoredMedia = { blob: string, size: number,
 /**
  * The file's name as it was attached.
  */
-name?: string | null, width?: number | null, height?: number | null, previews?: Array<PreviewView>, };
+name?: string | null, width?: number | null, height?: number | null, previews?: Array<PreviewView>, 
+/**
+ * A computer's screenshot kept only on the machine that took it, by
+ * name, while it isn't here to show (ADR 0161).
+ */
+kept_on?: string | null, };
 
 export type PreviewView = { blob: string, media_type: string, width: number, height: number, size: number, };
 
@@ -1625,6 +1635,84 @@ rules: Array<RulesFileView>,
  * Whether the project's memory goes to Copilot Memory too.
  */
 copilot: CopilotMemoryView | null, };
+
+export type ComputerView = { 
+/**
+ * Whether the thread has computer use: it added it, and its
+ * workspace allows it (ADR 0161).
+ */
+allowed: boolean, state: DesktopState, 
+/**
+ * Why it didn't start, when it [`DesktopState::Failed`].
+ */
+error: string | null, 
+/**
+ * Whether the person has control, so the agent's input is refused.
+ */
+taken_over: boolean, width: number, height: number, 
+/**
+ * The format the workspace's rules choose; none for the agent's own.
+ */
+profile: ComputerProfile | null, 
+/**
+ * What the desktop's programs reach.
+ */
+network: Network, 
+/**
+ * Whether its screenshots sync as other images do, not only kept here.
+ */
+sync_screenshots: boolean, };
+
+export type ComputerControl = "start" | "take_over" | "return_control" | "stop";
+
+export type HostDesktopView = { asks: Array<HostAskView>, driving: HostDrivingView | null, };
+
+export type HostAskView = { id: number, thread: string, 
+/**
+ * The agent's name, such as Claude.
+ */
+agent: string, 
+/**
+ * What the agent says it will do.
+ */
+why: string | null, 
+/**
+ * The apps open now, and those it asked for: asked first, then the
+ * rest, then those never allowed.
+ */
+apps: Array<HostAppChoice>, created_ms: number, };
+
+export type HostAppChoice = { 
+/**
+ * Its window class, such as `Firefox`.
+ */
+class: string, 
+/**
+ * Its windows' titles now; none when it isn't open.
+ */
+windows: Array<string>, 
+/**
+ * The agent asked for it.
+ */
+asked: boolean, 
+/**
+ * A terminal or Silt, which no agent drives.
+ */
+never: boolean, 
+/**
+ * The hash of granting it to this run, which granting sends back.
+ */
+hash: string | null, };
+
+export type HostGrant = { app: string, hash: string, };
+
+export type HostDrivingView = { thread: string, apps: Array<string>, };
+
+export type DesktopState = "off" | "starting" | "running" | "failed";
+
+export type ComputerInput = { "kind": "move", x: number, y: number, } | { "kind": "press", x: number, y: number, button: PointerButton, } | { "kind": "release", x: number, y: number, button: PointerButton, } | { "kind": "wheel", x: number, y: number, dx: number, dy: number, } | { "kind": "keys", keys: string, } | { "kind": "text", text: string, };
+
+export type PointerButton = "left" | "middle" | "right";
 
 export type MemoryStoreView = { agent: string, 
 /**
@@ -2056,7 +2144,11 @@ preset: Preset,
  * The thread's own choice of Silt's sandbox for its next start; its
  * workspace's rules when unset (ADR 0140).
  */
-sandbox: SandboxChoice | null, };
+sandbox: SandboxChoice | null, 
+/**
+ * Whether the thread added computer use, for its next start (ADR 0161).
+ */
+computer: boolean, };
 
 export type Mine = { pinned: boolean, snoozed_until: number | null, 
 /**
@@ -2398,7 +2490,12 @@ workspace: string | null,
  * what it chose before, else its workspace's rules, when unset
  * (ADR 0140).
  */
-sandbox: SandboxChoice | null, };
+sandbox: SandboxChoice | null, 
+/**
+ * Whether the thread has computer use, kept for its later runs; what
+ * it chose before, else none, when unset (ADR 0161).
+ */
+computer: boolean | null, };
 
 export type ChatSettings = { 
 /**
@@ -2853,9 +2950,36 @@ asks?: AskPolicy,
  * Who checks commands on Auto for an agent without an auto mode,
  * whatever a thread or the workspace's defaults choose (ADR 0132).
  */
-auto_judge?: Judge | null, };
+auto_judge?: Judge | null, 
+/**
+ * The desktop agents may drive: the person's choice, off when unset
+ * (ADR 0161). An org's policy caps it with `max_computer` instead.
+ */
+computer?: Computer | null, 
+/**
+ * The most `computer` may be; any when unset.
+ */
+max_computer?: Computer | null, 
+/**
+ * The format the `computer` server mirrors; each model's own when
+ * unset.
+ */
+computer_profile?: ComputerProfile | null, 
+/**
+ * The CLI's own computer use in place of Silt's.
+ */
+computer_builtin?: boolean, refuse_computer_builtin?: boolean, 
+/**
+ * Screenshots sync like other images rather than staying on their
+ * machine.
+ */
+computer_sync_screenshots?: boolean, refuse_screenshot_sync?: boolean, };
 
 export type Network = "none" | "gateway" | "full" | "host";
+
+export type Computer = "off" | "virtual" | "host";
+
+export type ComputerProfile = "claude" | "openai" | "gemini" | "agnostic";
 
 export type Backend = "bubblewrap" | "seatbelt";
 
@@ -2991,7 +3115,13 @@ terminal: boolean,
  * The settings the agent the web UI last ran in it here ran with, for
  * it to start again with; none from a server.
  */
-agent_settings: KeptSettings | null, };
+agent_settings: KeptSettings | null, 
+/**
+ * It added computer use, which its agent gets at its next start when
+ * its workspace's rules allow it (ADR 0161); a server never runs
+ * agents, so it says no.
+ */
+computer: boolean, };
 
 export type KeptSettings = { 
 /**
