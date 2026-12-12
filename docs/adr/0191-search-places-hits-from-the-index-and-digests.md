@@ -26,7 +26,7 @@ The kind ranks the rows: what was said (the prompt, the answer) comes before the
 
 **A search never reads a family.** A hit in a family that neither its digest nor a held family's fold places, as after an update, goes unplaced, and that family's docs go unsearched, until it's placed.
 
-**Families whose digests predate this are placed in the background.** The agent's side lists them as it reads its digests at start, and places them one family at a time, off the core: a page of a thousand deltas at a time (a stored chunk's worth, so a page holds at most two chunks, not the family's), each folded per thread and dropped. The whole log is read only for a family with page data, as docs' and sheets' text needs it. Each family's placings and docs are kept in its digest as it's read, and its older search rows get their times and kinds. Requests are answered meanwhile, and searches answer from what's placed so far. A first search after updating once read those families itself, the hits' two at a time: 28.7 s and a 4.19 GiB peak at `full` (#689).
+**Families whose digests predate this are placed in the background.** The agent's side lists them as it reads its digests at start, and places them one family at a time, off the core: its deltas streamed from the store a page at a time (ADR 0190), each folded per thread and dropped, so a read holds a chunk, not the family's. The whole log is read only for a family with page data, as docs' and sheets' text needs it. Each family's placings and docs are kept in its digest as it's read, and its older search rows get their times and kinds. Requests are answered meanwhile, and searches answer from what's placed so far. A first search after updating once read those families itself, the hits' two at a time: 28.7 s and a 4.19 GiB peak at `full` (#689).
 
 Placing differs from the history ADR 0176 read in one way: a compaction in work a pull brought in from upstream no longer marks the thread's hits before it as before a compaction. It was the upstream agent's context, not this thread's.
 
@@ -49,4 +49,4 @@ In a Claude Code cloud session (4 cores), on stores generated and warmed by this
 - A search reads no family when the digests hold placings: it costs the index's query, the servers', and picking the hits.
 - On the first start after updating, searches answer at once, with fewer hits placed, timed and docs found until the background has placed every family. `real.search.upgraded` and `real.memory.upgraded` measure that start, on a copy of the store rewritten as an older build left it.
 - Each digest holds a few numbers per turn and compaction of each of its threads.
-- The background reads every older family once, for as long as reading it takes; its memory is a page's chunks plus what's folded, until #676's streaming reader replaces the page reads.
+- The background reads every older family once, for as long as reading it takes; its memory is a stored chunk plus what's folded.

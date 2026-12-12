@@ -7,7 +7,7 @@ use futures_util::{FutureExt as _, Stream, StreamExt as _};
 use silt_checkout::{Bridge, DiskAction, DiskContent, DiskEntry, DiskFile, TextBase};
 use silt_crdt::InodeId;
 use silt_git::{ListedFile, Repo};
-use silt_log::{Author, Base, BaseText, ConvOp, Delta, GitOp, Hide, Op, ThreadState, ThreadView};
+use silt_log::{Author, Base, BaseText, ConvOp, Delta, GitOp, Hide, Op, ThreadState};
 use silt_proto::{Listing, Visibility};
 use silt_redact::Redactor;
 use silt_store::{CheckoutId, CheckoutRecord, SearchRow, SessionRead, SessionRecord, Store, ThreadRecord};
@@ -309,9 +309,9 @@ pub struct Core {
     /// Set while a new thread takes in its clone's uncommitted changes,
     /// which are part of where it starts, not edits made in it.
     pub(crate) importing: bool,
-    /// The time the conversation deltas being staged carry, while a session
-    /// that ran before is imported (ADR 0043); else they carry now.
-    pub(crate) recorded_at: Option<i64>,
+    /// The sessions being imported off the core, as `(agent, id)`, which
+    /// aren't imported twice meanwhile.
+    pub(crate) sessions_importing: HashSet<(String, String)>,
     /// Whether an [`Event::IndexPending`] waits in the queue. One at a time,
     /// so a request queued behind a pull waits for one batch of rows, not
     /// one per page pulled.
@@ -1014,7 +1014,7 @@ impl Core {
             deciding: None,
             marks_awaited: HashMap::new(),
             importing: false,
-            recorded_at: None,
+            sessions_importing: HashSet::new(),
             index_queued: false,
             deleted: HashSet::new(),
             trash_changed: HashMap::new(),
@@ -1749,7 +1749,7 @@ impl Core {
             // Wrapped for a server, where its answer can't wait.
             Request::Hook { event, input } => self.hook(&event, input).await,
             Request::ImportCandidates { paths, agent } => to_response(self.import_candidates(&paths, agent.as_deref()).await),
-            Request::Import { candidate } => to_response(self.import_session(candidate).await),
+            Request::Import { candidate } => return self.import(candidate, crate::import::Then::Reply(reply)).await,
             Request::FoundFolders => return answer_later(reply, Ok(self.found_folders())),
             Request::ImportFound { paths } => return self.import_found(paths, reply),
             Request::Send { threads, project, server } => {
@@ -2558,8 +2558,9 @@ impl Core {
         let whole = probes.iter().any(|probe| matches!(probe, Probe::Root(_)));
         let unchanged = self.listed_unchanged.take_if(|(listed, _)| *listed == checkout_id && whole).map(|(_, paths)| paths);
         let checkout = self.checkout(checkout_id)?;
-        let view = self.families.get(&checkout.family).filter(|_| whole).map(|family| family.thread_view(checkout.record.thread));
-        let family_paths = view.as_ref().map(ThreadView::paths).unwrap_or_default();
+        let family = self.families.get(&checkout.family).filter(|_| whole);
+        let view = family.map(|family| family.thread_view(checkout.record.thread));
+        let family_paths = family.map(|family| checkout.bridge.listed_paths(family)).unwrap_or_default();
         let modes_count = checkout.repo.tracks_file_mode();
         let is_dir = |path: &str| {
             let kind = view.as_ref().zip(family_paths.get(path)).and_then(|(view, inode)| view.tree().kind(*inode));
@@ -2988,10 +2989,10 @@ impl Core {
         let (root, entries, blobs) = (checkout.record.path.clone(), checkout.bridge.entries(), self.store.blobs().clone());
         // A file the thread still has as git has it is compared with git's
         // blob, so an unchanged one that isn't text isn't stored again.
-        let view = self.families.get(&checkout.family).map(|family| (family.thread_view(checkout.record.thread), family));
+        let listed = self.families.get(&checkout.family).map(|family| (checkout.bridge.listed_paths(family), family));
         let recorded_as = |path: &str| {
-            let (view, family) = view.as_ref()?;
-            family.file(*view.paths().get(path)?)
+            let (paths, family) = listed.as_ref()?;
+            family.file(*paths.get(path)?)
         };
         let modes_count = checkout.repo.tracks_file_mode();
         let looking = paths.into_iter().map(|path| {
@@ -3074,9 +3075,13 @@ impl Core {
             batch.again.push(path.to_owned());
             return Ok(());
         }
-        let (family_id, thread) = (checkout.family, checkout.record.thread);
-        let in_family =
-            || self.families.get(&family_id).is_some_and(|family| family.thread_view(thread).paths().contains_key(path));
+        let family_id = checkout.family;
+        let in_family = || {
+            self.families.get(&family_id).is_some_and(|family| {
+                let checkout = &self.checkouts[&checkout_id];
+                checkout.bridge.listed_paths(family).contains_key(path)
+            })
+        };
         let mut found = None;
         let mut stat = None;
         let disk_file = match scan {
@@ -3660,8 +3665,7 @@ impl Core {
     ) -> Result<(Delta, Vec<SearchRow>), CoreError> {
         let actor = self.thread_actor(thread);
         let family = self.families.get_mut(&family_id).expect("session's family is loaded");
-        let time = self.recorded_at.unwrap_or_else(now_ms);
-        let delta = family.delta(actor, thread, author, time, family.thread_head(thread), Op::Conv(op));
+        let delta = family.delta(actor, thread, author, now_ms(), family.thread_head(thread), Op::Conv(op));
         family.apply(delta.clone(), &mut HashMap::new())?;
         let rows = texts
             .into_iter()
@@ -3758,9 +3762,7 @@ impl Core {
             return Ok(());
         };
         let to = from + INDEX_BATCH;
-        let stored = self.store.stored_deltas_in(family, from..to).await?;
-        let batch = usize::try_from(INDEX_BATCH).expect("a small batch");
-        let deltas = stored.decode(0..stored.len().min(batch))?;
+        let deltas = self.store.deltas_in(family, from..to).await?;
         let rows = self.search_rows(&deltas);
         self.store.write_pending_search(family, &rows, to - 1).await?;
         self.queue_index_pending();

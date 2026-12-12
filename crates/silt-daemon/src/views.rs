@@ -27,11 +27,13 @@ pub(crate) struct FamilyFold {
 }
 
 impl FamilyFold {
-    fn push(&mut self, delta: &Delta) {
+    /// Folds the next delta of the family's log.
+    pub(crate) fn push(&mut self, delta: &Delta) {
         if let Op::Mr(_) = delta.op {
             self.requests.push(delta.clone());
         }
         self.threads.entry(delta.thread).or_default().push(delta);
+        self.version += 1;
     }
 }
 

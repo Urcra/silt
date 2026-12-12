@@ -25,10 +25,6 @@ use crate::protocol::{HistoryEntry, Response, SearchFilters, SearchResult, Threa
 use crate::remote::Remote;
 use crate::transcripts::native_entries;
 
-/// Deltas read at once while a family's threads are placed in the
-/// background: a stored chunk's worth, so a page holds at most two chunks.
-const READ_PAGE: i64 = 1000;
-
 /// Families placed at once in the background (#676).
 static READING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -239,64 +235,36 @@ struct FamilyRead {
     threads: HashMap<ThreadId, ThreadRead>,
 }
 
-/// Folds what a family's threads need placing from a page of its deltas,
-/// on a blocking thread: parsing lines is no work for the core's.
-async fn fold_page(
-    store: &Store,
-    family: FamilyId,
-    seqs: std::ops::Range<i64>,
-    mut folds: HashMap<ThreadId, Folding>,
-) -> Result<(HashMap<ThreadId, Folding>, usize, bool), StoreError> {
-    let page = store.stored_deltas_in(family, seqs.clone()).await?;
-    let wanted = page.len().min(usize::try_from(seqs.end - seqs.start).unwrap_or(0));
-    let folded = tokio::task::spawn_blocking(move || {
-        let deltas = page.decode(0..wanted)?;
-        let paged = deltas.iter().any(|delta| matches!(delta.op, Op::Page(_)));
-        for delta in &deltas {
-            if let Some(fold) = folds.get_mut(&delta.thread) {
-                fold.push(delta);
-            }
-        }
-        Ok::<_, StoreError>((folds, deltas.len(), paged))
-    })
-    .await;
-    folded.unwrap_or_else(|_| Err(StoreError::Corrupt { what: "a page of a family read to place search hits" }))
-}
-
 /// Reads what placing a family's `threads` needs from the store, off the
-/// core: a page of its deltas at a time, each folded and dropped, so a read
-/// holds a page's chunks, not the family's. Docs' and sheets' text needs
-/// the whole log, read only for a family that has page data.
+/// core: its deltas streamed a page at a time (ADR 0190), each folded and
+/// dropped, so a read holds a chunk, not the family's. Docs' and sheets'
+/// text needs the whole log, read only for a family that has page data.
 async fn read_family(store: &Store, family: FamilyId, threads: Vec<ThreadId>) -> Result<FamilyRead, StoreError> {
     let _permit = READING.acquire().await.ok();
-    let last = store.position(family).await?.unwrap_or(-1);
-    let mut folds: HashMap<ThreadId, Folding> = threads.iter().map(|thread| (*thread, Folding::default())).collect();
-    let (mut read, mut paged) = (0, false);
-    let mut from = 0;
-    while from <= last {
-        let to = from + READ_PAGE;
-        let (folded, decoded, page_data) = fold_page(store, family, from..to, folds).await?;
-        (folds, read, paged) = (folded, read + decoded, paged || page_data);
-        if decoded == 0 {
-            break;
+    let reader = store.delta_reader().clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut folds: HashMap<ThreadId, Folding> = threads.iter().map(|thread| (*thread, Folding::default())).collect();
+        let (mut read, mut paged) = (0, false);
+        for delta in reader.deltas(family, 0..i64::MAX) {
+            let delta = delta?;
+            read += 1;
+            paged |= matches!(delta.op, Op::Page(_));
+            if let Some(fold) = folds.get_mut(&delta.thread) {
+                fold.push(&delta);
+            }
         }
-        from = to;
-    }
-    let mut edited = if paged {
-        let log = store.deltas(family).await?;
-        let threads = threads.clone();
-        tokio::task::spawn_blocking(move || edited_from_log(&log, &threads)).await.unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
-    let threads = folds
-        .into_iter()
-        .map(|(thread, fold)| {
-            let edited = edited.remove(&thread).unwrap_or_default();
-            (thread, ThreadRead { placing: fold.placing, edited, times: fold.times })
-        })
-        .collect();
-    Ok(FamilyRead { version: read, threads })
+        let mut edited = if paged { edited_from_log(&reader.read(family, 0..i64::MAX)?, &threads) } else { HashMap::new() };
+        let threads = folds
+            .into_iter()
+            .map(|(thread, fold)| {
+                let edited = edited.remove(&thread).unwrap_or_default();
+                (thread, ThreadRead { placing: fold.placing, edited, times: fold.times })
+            })
+            .collect();
+        Ok::<_, StoreError>(FamilyRead { version: read, threads })
+    })
+    .await;
+    read.unwrap_or_else(|_| Err(StoreError::Corrupt { what: "a family read to place search hits" }))
 }
 
 /// What was asked, and the workspace a scoped request may read, which
