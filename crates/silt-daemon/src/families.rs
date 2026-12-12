@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::core::CoreError;
-use crate::history::{WholeRead, read_whole, read_whole_in};
+use crate::history::{WholeRead, read_histories};
 use crate::load::{self, Loaded};
 use crate::pulse::Loads;
 
@@ -371,57 +371,6 @@ pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
     pub(crate) histories: Vec<WholeRead>,
 }
 
-/// The `threads`' histories in `family`, just loaded: as the store kept
-/// them, if they were read at its log's length (#650); else from its log
-/// read once through the store's pool for them all, which the family
-/// doesn't keep. With the histories read whole that are to be kept.
-async fn read_histories(
-    store: &Store,
-    id: FamilyId,
-    family: &Family,
-    threads: &[ThreadId],
-) -> (Vec<WholeRead>, Vec<(ThreadId, silt_store::StoredHistory)>) {
-    let version = family.log_len();
-    let mut histories = Vec::new();
-    let mut unread = Vec::new();
-    for thread in threads {
-        match store.history(*thread).await {
-            Ok(Some(stored)) if let Some(whole) = WholeRead::from_store(*thread, &stored, version) => histories.push(whole),
-            Ok(_) => unread.push(*thread),
-            Err(error) => {
-                warn!(%error, %thread, "could not read the history kept of the thread; it's read whole");
-                unread.push(*thread);
-            }
-        }
-    }
-    if unread.is_empty() {
-        return (histories, Vec::new());
-    }
-    // A stored delta that no longer applied when it was loaded leaves the
-    // log shorter than the store's; it's read as it's held then.
-    let read: Vec<WholeRead> = if !family.log_decoded()
-        && let Ok(stored) = store.stored_deltas(id).await
-        && stored.len() == family.log_len()
-        && let Ok(log) = stored.decode(0..stored.len())
-    {
-        unread.iter().map(|thread| read_whole_in(family, &log, *thread)).collect()
-    } else {
-        unread.iter().map(|thread| read_whole(family, *thread)).collect()
-    };
-    let to_store = read.iter().filter_map(|whole| Some((whole.thread, whole.to_store()?))).collect();
-    histories.extend(read);
-    (histories, to_store)
-}
-
-/// Keeps the histories read whole in the store.
-async fn keep_histories(store: &Store, family: FamilyId, histories: Vec<(ThreadId, silt_store::StoredHistory)>) {
-    for (thread, history) in histories {
-        if let Err(error) = store.put_history(family, thread, &history).await {
-            warn!(%error, %thread, "could not keep the thread's history");
-        }
-    }
-}
-
 impl Loader {
     pub(crate) fn start(data_dir: &Path, loads: Arc<Loads>) -> std::io::Result<Self> {
         let (urgent, mut urgent_queue) = mpsc::unbounded_channel::<Job>();
@@ -467,11 +416,11 @@ impl Loader {
                         }
                         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
                     };
-                    let (histories, to_store) = match (&store, &loaded) {
+                    let histories = match (&store, &loaded) {
                         (Ok(store), Ok(Loaded::Projected { family, .. })) if !job.threads.is_empty() => {
                             read_histories(store, job.family, family, &job.threads).await
                         }
-                        _ => (Vec::new(), Vec::new()),
+                        _ => Vec::new(),
                     };
                     let took = began.elapsed();
                     if took >= SLOW_LOAD {
@@ -494,10 +443,6 @@ impl Loader {
                             counted.ahead();
                             let _ = reply.send(fetched);
                         }
-                    }
-                    // Once the page that read them is answered.
-                    if let Ok(store) = &store {
-                        keep_histories(store, job.family, to_store).await;
                     }
                 }
             });

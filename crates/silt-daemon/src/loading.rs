@@ -137,22 +137,34 @@ impl Core {
             });
             return;
         }
-        let to_read = self.history_to_read(thread);
+        // A long history let go of is in the store, and read on from there
+        // with the log held here: cloning the items to read it whole would
+        // hold the thread twice over (#688).
         let store = self.store.clone();
         tokio::spawn(async move {
-            let read = tokio::task::spawn_blocking(move || {
-                let whole = to_read.read();
-                let kept = whole.to_store();
-                (whole, kept)
-            });
-            let (whole, kept) = read.await.ok().map_or((None, None), |(whole, kept)| (Some(Box::new(whole)), kept));
+            let kept = match store.history(thread).await {
+                Ok(Some(stored)) => WholeRead::from_store(thread, &stored).filter(WholeRead::reads_on),
+                _ => None,
+            };
+            let _ = match kept {
+                Some(whole) => events.send(Event::HistoryRead { thread, whole: Some(Box::new(whole)), copy: false }),
+                None => events.send(Event::HistoryNotKept { thread }),
+            };
+        });
+    }
+
+    /// Reads the thread's history whole on a blocking thread, the store
+    /// keeping none to read on from.
+    pub(crate) fn history_not_kept(&mut self, thread: ThreadId) {
+        if !self.threads.contains_key(&thread) {
+            self.history_read(thread, None, false);
+            return;
+        }
+        let events = self.events.clone();
+        let to_read = self.history_to_read(thread);
+        tokio::spawn(async move {
+            let whole = tokio::task::spawn_blocking(move || to_read.read()).await.ok().map(Box::new);
             let _ = events.send(Event::HistoryRead { thread, whole, copy: false });
-            // Once the page that read it is answered (#650).
-            if let Some(kept) = kept
-                && let Err(error) = store.put_history(family, thread, &kept).await
-            {
-                warn!(%error, %thread, "could not keep the thread's history");
-            }
         });
     }
 

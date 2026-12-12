@@ -1667,6 +1667,37 @@ pub struct DeviceChange {
     pub capabilities: Option<Capabilities>,
 }
 
+/// A strong validator of a view's JSON, for its `ETag`: the same view
+/// built again has the same one, so an asker holding it is answered
+/// `304 Not Modified` (ADR 0189).
+pub fn etag_of(body: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    body.hash(&mut hasher);
+    format!("\"{:016x}-{:x}\"", hasher.finish(), body.len())
+}
+
+/// Whether an `If-None-Match` header's value names `etag`.
+pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').map(str::trim).any(|tag| tag == "*" || tag.trim_start_matches("W/") == etag)
+}
+
+#[cfg(test)]
+mod etag_tests {
+    use super::*;
+
+    #[test]
+    fn if_none_match_names_the_tag_among_others() {
+        let etag = etag_of(b"[]");
+        assert_eq!(etag, etag_of(b"[]"));
+        assert_ne!(etag, etag_of(b"[1]"));
+        assert!(etag_matches(&etag, &etag));
+        assert!(etag_matches(&format!("\"other\", W/{etag}"), &etag));
+        assert!(etag_matches("*", &etag));
+        assert!(!etag_matches("\"other\"", &etag));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use silt_types::ThreadId;

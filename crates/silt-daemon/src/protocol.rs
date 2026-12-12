@@ -3406,6 +3406,11 @@ pub enum TextKind {
 }
 
 impl BusEvent {
+    /// Whether the thread listing may have changed with it.
+    pub(crate) fn changes_listing(&self) -> bool {
+        matches!(self, Self::Threads | Self::Thread { .. } | Self::Agent { .. } | Self::Mrs)
+    }
+
     /// The topic a socket subscribes to for it: `threads`, `thread:<id>`,
     /// `inbox`, `mrs` or `import`; none for what every socket hears.
     pub fn topic(&self) -> Option<String> {
