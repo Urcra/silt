@@ -325,6 +325,8 @@ pub(crate) struct Loader {
     /// The family the small lane is on, and the large lane.
     small_on: OnLane,
     large_on: OnLane,
+    /// What someone waits for, sent and not yet loaded or passed on.
+    urgent_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// Counts the jobs asked for, to tell which came before a load.
     asked: Arc<AtomicU64>,
     loads: Arc<Loads>,
@@ -519,6 +521,21 @@ struct Shared {
     counted: Arc<Loads>,
     asked: Arc<AtomicU64>,
     loaded_urgently: Arc<std::sync::Mutex<HashMap<FamilyId, u64>>>,
+    /// What someone waits for that the small lane hasn't loaded or passed
+    /// on yet. While there's any, the large lane starts nothing no one waits
+    /// for, as one loader did: a start's rescans would take the cores from
+    /// it, and leave what's passed on waiting behind them.
+    urgent: Arc<std::sync::atomic::AtomicUsize>,
+    /// Told when none is left.
+    settled: Arc<tokio::sync::Notify>,
+}
+
+impl Shared {
+    fn urgent_done(&self) {
+        if self.urgent.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.settled.notify_one();
+        }
+    }
 }
 
 impl Loader {
@@ -531,7 +548,14 @@ impl Loader {
         let (later, mut later_queue) = mpsc::unbounded_channel::<Queued>();
         let (passed, mut passed_queue) = mpsc::unbounded_channel::<Queued>();
         let asked = Arc::new(AtomicU64::new(0));
-        let shared = Shared { counted: Arc::clone(&loads), asked: Arc::clone(&asked), loaded_urgently: Arc::default() };
+        let urgent_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Shared {
+            counted: Arc::clone(&loads),
+            asked: Arc::clone(&asked),
+            loaded_urgently: Arc::default(),
+            urgent: Arc::clone(&urgent_pending),
+            settled: Arc::default(),
+        };
         let (small_on, large_on): (OnLane, OnLane) = (Arc::default(), Arc::default());
 
         let (dir, on, large, lane_shared) = (data_dir.to_owned(), Arc::clone(&small_on), Arc::clone(&large_on), shared.clone());
@@ -545,9 +569,11 @@ impl Loader {
                     {
                         let behind = on_lane(&large).family;
                         let _ = passed.send(Queued { job: queued.job, behind });
+                        lane_shared.urgent_done();
                         continue;
                     }
                     run_job(Lane::Small, &store, queued, &on, &lane_shared).await;
+                    lane_shared.urgent_done();
                 }
             });
         })?;
@@ -558,17 +584,25 @@ impl Loader {
             runtime.block_on(async move {
                 let store = Store::open(&dir).await;
                 loop {
-                    let queued = tokio::select! {
-                        biased;
-                        Some(queued) = passed_queue.recv() => queued,
-                        Some(queued) = later_queue.recv() => queued,
-                        else => break,
+                    let queued = if shared.urgent.load(Ordering::SeqCst) == 0 {
+                        tokio::select! {
+                            biased;
+                            Some(queued) = passed_queue.recv() => queued,
+                            Some(queued) = later_queue.recv() => queued,
+                            else => break,
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            Some(queued) = passed_queue.recv() => queued,
+                            () = shared.settled.notified() => continue,
+                        }
                     };
                     run_job(Lane::Large, &store, queued, &on, &shared).await;
                 }
             });
         })?;
-        Ok(Self { urgent, later, small_on, large_on, asked, loads })
+        Ok(Self { urgent, later, small_on, large_on, urgent_pending, asked, loads })
     }
 
     /// Joins the family's load if a lane is on it now, to have `threads`'
@@ -604,6 +638,7 @@ impl Loader {
             queued: Instant::now(),
         };
         let behind = on_lane(&self.small_on).family;
+        self.urgent_pending.fetch_add(1, Ordering::SeqCst);
         self.urgent.send(Queued { job, behind }).map_err(|_| CoreError::Invalid("the loader stopped".into()))?;
         let fetched = answer.recv().map_err(|_| CoreError::Invalid("the loader stopped".into()));
         let waited = began.elapsed();
@@ -627,6 +662,9 @@ impl Loader {
         let (queue, on) = if urgent { (&self.urgent, &self.small_on) } else { (&self.later, &self.large_on) };
         let job = Job { family, root, threads, reply: Reply::Later(reply), urgent, asked: self.ask(), queued: Instant::now() };
         let behind = on_lane(on).family;
+        if urgent {
+            self.urgent_pending.fetch_add(1, Ordering::SeqCst);
+        }
         let _ = queue.send(Queued { job, behind });
         answer
     }
