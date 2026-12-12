@@ -1237,7 +1237,7 @@ pub(crate) struct DeferredUploads {
 /// Most pushes under way at once, of every family: a first push of a whole
 /// store goes a few families at a time, rather than every family at once
 /// to a server that takes each in a transaction of its own (#664).
-const PUSHES_IN_FLIGHT: usize = 4;
+const PUSHES_IN_FLIGHT: usize = 8;
 
 #[derive(Debug, Default)]
 pub(crate) struct Pushes {
