@@ -19,7 +19,8 @@ use crate::fixtures::{Fixtures, SESSION_ID};
 use crate::measure::daemon::{place, recorded, session_transcript};
 use crate::{BenchError, fail};
 
-const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// A server holding a real-shaped store replays every delta before it listens.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const LISTING_TIMEOUT: Duration = Duration::from_secs(60);
 const BROWSER_PASSWORD: &str = "correct horse battery staple";
 
@@ -120,8 +121,9 @@ fn listed(home: &Home, thread: &str) -> Result<(), Exn<BenchError>> {
 /// A server on a free port, stopped when dropped.
 pub(super) struct Server {
     silt: PathBuf,
-    data: PathBuf,
-    url: String,
+    pub(super) data: PathBuf,
+    pub(super) url: String,
+    listen: String,
     child: Child,
 }
 
@@ -131,23 +133,51 @@ impl Server {
         let port = TcpListener::bind("127.0.0.1:0").or_raise(failed)?.local_addr().or_raise(failed)?.port();
         let listen = format!("127.0.0.1:{port}");
         fs::create_dir_all(data).or_raise(failed)?;
+        let child = Self::spawn(silt, data, &listen)?;
+        Ok(Self { silt: silt.to_owned(), data: data.to_owned(), url: format!("http://{listen}"), listen, child })
+    }
+
+    /// Stops the server and starts it again on its port, returning how long
+    /// it took to listen.
+    pub(super) fn restart(&mut self) -> Result<Duration, Exn<BenchError>> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let start = Instant::now();
+        self.child = Self::spawn(&self.silt, &self.data, &self.listen)?;
+        Ok(start.elapsed())
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Starts `silt server run` and waits until it says it listens.
+    fn spawn(silt: &Path, data: &Path, listen: &str) -> Result<Child, Exn<BenchError>> {
+        let failed = || BenchError("cannot start the server".into());
         let log_path = data.with_extension("log");
-        let log = fs::File::create(&log_path).or_raise(failed)?;
-        let child = Command::new(silt)
-            .args(["server", "run", "--listen", &listen, "--data"])
+        let log = fs::OpenOptions::new().create(true).append(true).open(&log_path).or_raise(failed)?;
+        let before = fs::metadata(&log_path).map_or(0, |log| log.len());
+        let mut child = Command::new(silt)
+            .args(["server", "run", "--listen", listen, "--data"])
             .arg(data)
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
             .or_raise(failed)?;
-        let server = Self { silt: silt.to_owned(), data: data.to_owned(), url: format!("http://{listen}"), child };
+        let announced = format!("listening on {listen}");
         let deadline = Instant::now() + LISTEN_TIMEOUT;
         while Instant::now() < deadline {
-            if fs::read_to_string(&log_path).is_ok_and(|log| log.contains(&format!("listening on {listen}"))) {
-                return Ok(server);
+            let log = fs::read(&log_path).unwrap_or_default();
+            let new = log.get(usize::try_from(before).unwrap_or(0)..).unwrap_or_default();
+            if String::from_utf8_lossy(new).contains(&announced) {
+                return Ok(child);
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = child.kill();
         Err(fail(format!("the server never listened: {}", fs::read_to_string(&log_path).unwrap_or_default())))
     }
 
@@ -187,8 +217,13 @@ impl Server {
 
     /// Signs `home` in to this server as its owner, under device `name`.
     pub(super) fn sign_in(&self, home: &Home, cwd: &Path, name: &str) -> Result<(), Exn<BenchError>> {
+        self.sign_in_as(home, cwd, name, "owner")
+    }
+
+    /// Signs `home` in to this server as `user`, under device `name`.
+    pub(super) fn sign_in_as(&self, home: &Home, cwd: &Path, name: &str, user: &str) -> Result<(), Exn<BenchError>> {
         let paired = Command::new(&self.silt)
-            .args(["server", "pair", "--user", "owner", "--data"])
+            .args(["server", "pair", "--user", user, "--data"])
             .arg(&self.data)
             .output()
             .or_raise(|| BenchError("cannot pair a device".into()))?;
