@@ -4,6 +4,7 @@
 //! which a family loaded from its snapshot leaves unread (ADR 0117, #654).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use silt_crdt::{InodeId, VersionVector};
@@ -178,5 +179,84 @@ impl Marks {
             .filter(|touch| differs(touch.first) || differs(DeltaId::new(touch.first.actor, touch.last)))
             .map(|touch| touch.inode)
             .collect()
+    }
+}
+
+/// Finds the marks of the deltas a snapshot covers, from where they're
+/// stored, for a snapshot taken before marks were kept. It may be called
+/// more than once.
+pub type ReadMarks = Arc<dyn Fn() -> Marks + Send + Sync>;
+
+/// A family's marks, or how to find those of the deltas its snapshot
+/// covers when it was taken before marks were kept: found the first time
+/// something asks, as reading every stored delta takes a while (#710).
+#[derive(Clone)]
+pub(super) struct LazyMarks {
+    known: OnceLock<Marks>,
+    /// The deltas the reader covers, and the reader.
+    unread: Option<(usize, ReadMarks)>,
+}
+
+impl Default for LazyMarks {
+    fn default() -> Self {
+        Self::known(Marks::default())
+    }
+}
+
+impl std::fmt::Debug for LazyMarks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("LazyMarks").field("known", &self.known.get().is_some()).finish()
+    }
+}
+
+impl LazyMarks {
+    pub(super) fn known(marks: Marks) -> Self {
+        Self { known: OnceLock::from(marks), unread: None }
+    }
+
+    /// Marks found by `read` for the first `covered` deltas, and those
+    /// after them taken from the log when they're first asked for.
+    pub(super) fn unread(covered: usize, read: ReadMarks) -> Self {
+        Self { known: OnceLock::new(), unread: Some((covered, read)) }
+    }
+
+    pub(super) fn is_known(&self) -> bool {
+        self.known.get().is_some()
+    }
+
+    /// The reader and what it covers, while the marks aren't known.
+    pub(super) fn reader(&self) -> Option<(usize, ReadMarks)> {
+        self.unread.clone().filter(|_| !self.is_known())
+    }
+
+    /// The marks, found with `after`, the deltas after those covered, the
+    /// first time.
+    pub(super) fn get<'a>(&self, after: impl FnOnce(usize) -> &'a [Delta]) -> &Marks {
+        self.known.get_or_init(|| {
+            let (covered, read) = self.unread.as_ref().expect("marks are known or can be read");
+            Self::with_after(read(), after(*covered))
+        })
+    }
+
+    /// Takes the marks found for the covered deltas elsewhere, unless
+    /// they're known by now.
+    pub(super) fn give<'a>(&mut self, covered: usize, marks: Marks, after: impl FnOnce(usize) -> &'a [Delta]) {
+        if self.is_known() || self.unread.as_ref().is_none_or(|(expected, _)| *expected != covered) {
+            return;
+        }
+        let _ = self.known.set(Self::with_after(marks, after(covered)));
+    }
+
+    fn with_after(mut marks: Marks, after: &[Delta]) -> Marks {
+        for delta in after {
+            marks.record(delta);
+        }
+        marks
+    }
+
+    pub(super) fn record(&mut self, delta: &Delta) {
+        if let Some(marks) = self.known.get_mut() {
+            marks.record(delta);
+        }
     }
 }

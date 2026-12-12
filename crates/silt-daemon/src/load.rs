@@ -121,10 +121,17 @@ fn unread(store: &Store, snapshot: &Snapshot, stored: &Arc<StoredDeltas>, repo: 
     let family = match Family::from_snapshot_unread(&snapshot.data, snapshot.format, covered, last, read, files) {
         Ok(family) => Ok(family),
         // Taken before marks were kept: they're found from the deltas a
-        // chunk at a time, rather than keeping the whole log for them, and
-        // the snapshot is taken again as an outdated one is (#710).
+        // chunk at a time when first needed, rather than keeping the whole
+        // log for them, and the snapshot is taken again once they are, as
+        // an outdated one is (#710).
         Err(silt_log::SnapshotError::Unmarked) => {
-            let marks = marks_of(stored, covered)?;
+            let marking = Arc::clone(stored);
+            let marks: silt_log::ReadMarks = Arc::new(move || {
+                marks_of(&marking, covered).unwrap_or_else(|error| {
+                    warn!(%error, "could not read the stored deltas to find a family's marks");
+                    silt_log::Marks::default()
+                })
+            });
             let reading = Arc::clone(stored);
             let read: ReadCovered =
                 Box::new(move || reading.decode(0..covered).expect("deltas that were read from the store decode again"));
@@ -332,16 +339,28 @@ mod tests {
         let before = Snapshot { format: SNAPSHOT_FORMAT - 1, covers: saved.covers, data: saved.data[..unmarked].to_vec() };
         store.put_snapshot_with_states(family_id, &before, &[]).await.expect("stores");
 
-        let Loaded::Projected { family: loaded, covered, outdated } =
-            family_unread(&store, family_id, Some(&repo)).await.expect("loads")
-        else {
-            panic!("a family with a clone is projected");
+        let load = || async {
+            let Loaded::Projected { family, covered, outdated } =
+                family_unread(&store, family_id, Some(&repo)).await.expect("loads")
+            else {
+                panic!("a family with a clone is projected");
+            };
+            (family, covered, outdated)
         };
-        assert_eq!((covered, outdated), (stored.len(), true), "read from its snapshot, to take again");
-        assert!(!loaded.log_decoded(), "the log is left unread");
         let thread = ThreadId(1);
-        assert_eq!(loaded.thread_marks(thread), family.thread_marks(thread), "marks found from the log a chunk at a time");
+        let (loaded, covered, outdated) = load().await;
+        assert_eq!((covered, outdated), (stored.len(), true), "read from its snapshot, to take again");
+        assert!(!loaded.marks_known(), "its marks are found when first asked for");
+        assert_eq!(loaded.thread_marks(thread), family.thread_marks(thread), "found from the store a chunk at a time");
+        assert!(!loaded.log_decoded(), "the log is left unread");
         assert_eq!(text(&loaded), Some(FileView::Text("x".repeat(MARKED_AT_ONCE + 10))));
+
+        // As a tick finds them, off the turn, and hands them over.
+        let (mut loaded, ..) = load().await;
+        let (marked, read) = loaded.marks_reader().expect("still to find");
+        loaded.give_marks(marked, read());
+        assert!(loaded.marks_known() && !loaded.log_decoded());
+        assert_eq!(loaded.thread_marks(thread), family.thread_marks(thread));
     }
 
     #[tokio::test]

@@ -236,6 +236,9 @@ impl Core {
         if let Some((covered, outdated)) = self.families.snapshotted(&family)
             && let Some(held) = self.families.loaded_mut(&family)
             && (outdated || held.log_len() >= covered + SNAPSHOT_ON_UNLOAD)
+            // Its marks would be found in the turn; it's taken again the
+            // next time it's held long enough to find them off it (#710).
+            && held.marks_known()
         {
             match crate::load::save_snapshot(&self.store, family, held).await {
                 Ok(covers) => self.families.set_snapshotted(&family, covers),

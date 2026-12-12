@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use silt_crdt::{CausalGraph, FileTree, InodeId};
 use silt_types::{BlobHash, DeltaId, ThreadId};
 
-use super::{Family, FileState, Files, Log, Marks, NewFile, ReadCovered, ReadFile, ThreadState, Turns};
+use super::{Family, FileState, Files, LazyMarks, Log, Marks, NewFile, ReadCovered, ReadFile, ReadMarks, ThreadState, Turns};
 use crate::delta::{Delta, SessionRef};
 
 /// The encoding of [`Family::snapshot`]: the tree, an index of the files'
@@ -230,7 +230,7 @@ impl Family {
             turns: &self.turns,
             session_cwds: &self.session_cwds,
             log: &self.logged,
-            marks: &self.marks,
+            marks: self.marks.get(|covered| self.log.since(covered).unwrap_or(&[])),
         };
         let files = self.files.unstored()?;
         let data = Read::encode(&self.tree, &self.files.index(&files), &rest)?;
@@ -318,7 +318,7 @@ impl Family {
             .filter_map(|(index, delta)| held.next_if_eq(&index).map(|_| delta))
             .collect();
         let marks = read.marks.take().unwrap_or_else(|| Marks::of(&log));
-        Ok(Self::restored(read, marks, Log::from(log)))
+        Ok(Self::restored(read, LazyMarks::known(marks), Log::from(log)))
     }
 
     /// The family `snapshot` was taken of, when the first `stored` deltas
@@ -343,12 +343,13 @@ impl Family {
         let Some(marks) = snapshot.marks.take() else {
             return Err(SnapshotError::Unmarked);
         };
-        Ok(Self::restored(snapshot, marks, Log::unread(covered, read)))
+        Ok(Self::restored(snapshot, LazyMarks::known(marks), Log::unread(covered, read)))
     }
 
     /// [`Self::from_snapshot_unread`] for a snapshot taken before marks
-    /// were kept, with `marks` found from the deltas it covers, read a
-    /// chunk at a time and let go of, so the log stays unread (#710).
+    /// were kept: `marks` finds those of the deltas it covers when they're
+    /// first asked for, or hands them over ([`Self::marks_reader`]), so the
+    /// log stays unread (#710).
     pub fn from_snapshot_unread_marked(
         snapshot: &[u8],
         format: i64,
@@ -356,19 +357,22 @@ impl Family {
         last: DeltaId,
         read: ReadCovered,
         files: Option<ReadFile>,
-        marks: Marks,
+        marks: ReadMarks,
     ) -> Result<Self, SnapshotError> {
-        let snapshot = Read::decode(snapshot, format, files)?;
+        let mut snapshot = Read::decode(snapshot, format, files)?;
         let log = &snapshot.rest.log;
         if log.len() != stored || log.last().map(|logged| logged.id) != Some(last) {
             return Err(SnapshotError::Mismatch);
         }
         let covered = log.len();
-        let marks = snapshot.marks.clone().unwrap_or(marks);
+        let marks = match snapshot.marks.take() {
+            Some(known) => LazyMarks::known(known),
+            None => LazyMarks::unread(covered, marks),
+        };
         Ok(Self::restored(snapshot, marks, Log::unread(covered, read)))
     }
 
-    fn restored(read: Read, marks: Marks, log: Log) -> Self {
+    fn restored(read: Read, marks: LazyMarks, log: Log) -> Self {
         let Read { tree, files, rest, .. } = read;
         Self {
             graph: rest.graph,
@@ -477,7 +481,7 @@ mod tests {
         assert_eq!(unread.thread_marks(THREAD), Some(&marks));
         assert!(!unread.log_decoded(), "the marks are read without the log");
 
-        let without = postcard::to_allocvec(&family.marks).expect("encodes").len();
+        let without = postcard::to_allocvec(family.marks()).expect("encodes").len();
         let before = &snapshot[..snapshot.len() - without];
         let covered = stored.clone();
         let refused =
@@ -491,11 +495,15 @@ mod tests {
             last,
             Box::new(move || covered.clone()),
             Some(files.reader()),
-            Marks::of(&stored),
+            {
+                let stored = stored.clone();
+                std::sync::Arc::new(move || Marks::of(&stored))
+            },
         )
         .expect("the snapshot covers them");
+        assert!(!marked.marks_known(), "found when first asked for");
         assert_eq!(marked.thread_marks(THREAD), Some(&marks));
-        assert!(!marked.log_decoded(), "the marks handed over leave the log unread");
+        assert!(!marked.log_decoded(), "the marks found from the store leave the log unread");
         let mut rest = stored;
         let replayed = Family::from_snapshot(before, BEFORE_MARKS, &mut rest, Some(files.reader())).expect("matches");
         assert_eq!(replayed.thread_marks(THREAD), Some(&marks));

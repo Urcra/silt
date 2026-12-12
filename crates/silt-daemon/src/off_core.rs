@@ -13,6 +13,8 @@ pub(crate) enum Done {
     Recorded(Box<crate::record::Read>),
     /// A diff's files were counted for its stats, or couldn't be.
     Counted(Box<(crate::diff_kept::Counting, Option<crate::diff_kept::Counted>)>),
+    /// The marks of the deltas a family's snapshot covers were found.
+    Marked { family: silt_types::FamilyId, covered: usize, marks: Option<Box<silt_log::Marks>> },
 }
 
 impl Core {
@@ -31,6 +33,16 @@ impl Core {
         });
     }
 
+    /// Finds the marks of the deltas `family`'s snapshot covers on a
+    /// blocking thread, once at a time, for a snapshot taken before marks
+    /// were kept: its next tick takes it again with them.
+    pub(crate) fn find_marks(&mut self, family: silt_types::FamilyId, covered: usize, read: silt_log::ReadMarks) {
+        if !self.marking.insert(family) {
+            return;
+        }
+        self.off_core(move || read(), move |marks| Done::Marked { family, covered, marks: marks.map(Box::new) });
+    }
+
     /// Applies a job's result.
     pub(crate) async fn done(&mut self, done: Done) {
         match done {
@@ -39,6 +51,12 @@ impl Core {
             Done::Counted(counted) => {
                 let (counting, stats) = *counted;
                 self.counted(counting, stats);
+            }
+            Done::Marked { family, covered, marks } => {
+                self.marking.remove(&family);
+                if let (Some(marks), Some(held)) = (marks, self.families.loaded_mut(&family)) {
+                    held.give_marks(covered, *marks);
+                }
             }
         }
     }

@@ -392,6 +392,8 @@ pub struct Core {
     pub(crate) digests: HashMap<FamilyId, crate::digest::Digest>,
     pub(crate) waiting: crate::loading::Waiting,
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
+    /// Families whose marks are being found off the turn (#710).
+    pub(crate) marking: HashSet<FamilyId>,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
     /// Where deltas are appended, and what others appended is noticed
@@ -1045,6 +1047,7 @@ impl Core {
             digests: HashMap::new(),
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
+            marking: HashSet::new(),
             stale_digests: Vec::new(),
             side,
             other,
@@ -3810,6 +3813,11 @@ impl Core {
         let Some((covered, outdated)) = self.families.snapshotted(&family_id) else {
             return;
         };
+        // Its marks are found off the turn first (#710).
+        if let Some((marked, read)) = self.families.loaded(&family_id).and_then(silt_log::Family::marks_reader) {
+            self.find_marks(family_id, marked, read);
+            return;
+        }
         let Some(family) = self.families.loaded_mut(&family_id) else {
             return;
         };
