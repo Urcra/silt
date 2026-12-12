@@ -1979,8 +1979,6 @@ impl Server {
         write_transaction(&self.shared.db).await
     }
 
-
-
     fn waiter(&self, family: FamilyId) -> Waiter<'_> {
         self.shared.waiters.subscribe(family)
     }
