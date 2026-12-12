@@ -94,6 +94,11 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
         assert_eq!(decoded, appended[from..to], "{seqs:?}");
     }
 
+    let (sender, visited) = std::sync::mpsc::channel();
+    let visit = move |delta| sender.send(delta).expect("received");
+    drop(store.visit_deltas(FAMILY, 0..i64::MAX, visit).await.expect("visits"));
+    assert_eq!(visited.into_iter().collect::<Vec<_>>(), appended, "visited in order");
+
     store.replace_deltas(FAMILY, &appended[..10]).await.expect("replaces");
     assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended[..10], "chunks of the replaced deltas are gone");
     assert_eq!(store.delta_reader().read(FAMILY, 0..i64::MAX).expect("reads"), appended[..10], "and read so off the pool too");

@@ -412,6 +412,24 @@ impl Store {
         let reader = self.delta_reader.clone();
         tokio::task::spawn_blocking(move || reader.read(family, seqs)).await.map_err(std::io::Error::other)?
     }
+
+    /// Hands each of the family's deltas at positions `seqs` to `visit`, in
+    /// order, on a blocking thread, each dropped after it, and gives `visit`
+    /// back with whatever it gathered.
+    pub async fn visit_deltas<F>(&self, family: FamilyId, seqs: Range<i64>, mut visit: F) -> Result<F, StoreError>
+    where
+        F: FnMut(Delta) + Send + 'static,
+    {
+        let reader = self.delta_reader.clone();
+        tokio::task::spawn_blocking(move || {
+            for delta in reader.deltas(family, seqs) {
+                visit(delta?);
+            }
+            Ok(visit)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
 }
 
 #[cfg(test)]
