@@ -6,17 +6,20 @@ use std::path::Path;
 
 use silt_agents::{Entry, Transcripts};
 use silt_crdt::{InodeId, VersionVector};
-use silt_log::{Author, Content, ConvOp, Delta, Family, FileView, HistorySource, MergeRequest, MrOp, MrStatus, Op, ThreadState};
-use silt_proto::Visibility;
+use silt_log::{
+    Author, Content, ConvOp, Delta, Family, FileView, Hidden, HistorySource, MergeRequest, MrOp, MrStatus, Op, ThreadState,
+};
+use silt_proto::{KeptMrView, Visibility};
 use silt_store::CheckoutId;
 use silt_types::{BlobHash, DeltaId, FamilyId, Frontier, ThreadId};
 use similar::{DiffTag, TextDiff};
+use tokio::sync::oneshot;
 use tracing::warn;
 
-use crate::core::{CanonicalCwd, Core, CoreError, now_ms, touched_inode};
-use crate::protocol::{BinaryConflict, MrDetails, MrFile, MrGuide, MrSide, MrSummary, Pulled};
+use crate::core::{CanonicalCwd, Core, CoreError, RepoBases, now_ms, to_response, touched_inode};
+use crate::protocol::{BinaryConflict, MrDetails, MrFile, MrGuide, MrSide, MrSummary, Pulled, Response};
 use crate::transcripts::native_entries;
-use crate::views::FileChange;
+use crate::views::{ChangeToRead, FileChange, Only};
 
 /// Longest agent message quoted in a generated merge request summary.
 const QUOTE_CHARS: usize = 600;
@@ -226,7 +229,7 @@ impl Core {
         Ok(files)
     }
 
-    /// Offers a fork's work back to its source.
+    /// Offers a fork's work back to its source, on a daemon's one side.
     pub(crate) async fn mr_create(
         &mut self,
         selector: Option<&str>,
@@ -234,6 +237,19 @@ impl Core {
         title: Option<String>,
         summary: Option<String>,
     ) -> Result<MrSummary, CoreError> {
+        let to_open = self.mr_to_open(selector, cwd, title, summary).await?;
+        self.mr_open(to_open).await
+    }
+
+    /// The files' side's part of opening a merge request: what's on disk
+    /// recorded, and what it changes summed up.
+    pub(crate) async fn mr_to_open(
+        &mut self,
+        selector: Option<&str>,
+        cwd: &Path,
+        title: Option<String>,
+        summary: Option<String>,
+    ) -> Result<MrToOpen, CoreError> {
         let thread = self.thread_at(selector, cwd)?;
         self.ensure_writer(thread)?;
         let since = std::time::Instant::now();
@@ -262,13 +278,34 @@ impl Core {
             }
         };
         self.pulse.note_since("summary_ms", since);
-        let delta = self.append_op(family_id, thread, head, Op::Mr(MrOp::Opened { target, title, summary })).await?;
-        let request = self.families[&family_id]
-            .merge_requests()
-            .into_iter()
-            .find(|request| request.id == delta.span.first())
-            .expect("just opened");
-        Ok(self.request_summary(family_id, &request))
+        Ok(MrToOpen { family: family_id, thread, head, target, title, summary })
+    }
+
+    /// The agent's side's part of opening a merge request: its delta, which
+    /// is the thread's actor's to write (ADR 0169).
+    pub(crate) async fn mr_open(&mut self, to_open: MrToOpen) -> Result<MrSummary, CoreError> {
+        let MrToOpen { family, thread, head, target, title, summary } = to_open;
+        let delta = self.append_op(family, thread, head, Op::Mr(MrOp::Opened { target, title, summary })).await?;
+        let mr = delta.span.first();
+        self.keep_view_on_server(&mr.to_string());
+        self.summary_of(family, mr)
+    }
+
+    /// Hands the server the request's view, read off the turn, for the
+    /// hosted app to show without asking a device (ADR 0192).
+    fn keep_view_on_server(&self, mr: &str) {
+        let Ok(mut to_read) = self.mr_view_to_read(mr, silt_log::Hide::default()) else {
+            return;
+        };
+        let Some(remote) = to_read.remote.take() else {
+            return;
+        };
+        let mr = to_read.mr.clone();
+        tokio::spawn(async move {
+            if let Ok((_, Some(kept))) = tokio::task::spawn_blocking(move || to_read.read()).await {
+                keep_on_server(&remote, &mr, &kept).await;
+            }
+        });
     }
 
     /// Records what's on disk in `thread`'s checkouts here now, so a request
@@ -345,63 +382,65 @@ impl Core {
         family_id: FamilyId,
         request: &MergeRequest,
     ) -> (VersionVector, VersionVector, Vec<FileChange>, Vec<FileChange>) {
-        let family = &self.families[&family_id];
-        let graph = family.graph();
-        let offered = graph.version_vector(&Frontier::single(request.id));
-        // A merged request shows what it brought, against the target as it was before.
-        let target =
-            graph.version_vector(&target_before_merge(family, request).unwrap_or_else(|| family.thread_head(request.target)));
-        let base = offered.intersection(&target);
+        let (base, offered, target) = request_versions(&self.families[&family_id], request);
         let ours = self.changes(family_id, &base, &target);
         let theirs = self.changes(family_id, &base, &offered);
         (base, offered, ours, theirs)
     }
 
-    /// A side's content's size in bytes, unless it's a blob this machine lacks.
-    fn content_size(&self, change: &FileChange) -> Option<u64> {
-        if let Some(unread) = change.new_unrecorded {
-            return Some(unread.size);
-        }
-        match change.new_blob {
-            Some(hash) => self.store.blobs().size(hash),
-            None => Some(change.new_text.len() as u64),
-        }
+    /// Answers `MrShow`: what changed is found in the turn, and the texts
+    /// read, the diff rendered and the view handed to the server on a
+    /// blocking thread, as a long fork's take a while (#667).
+    pub(crate) fn mr_show_asked(&self, selector: &str, hide: silt_log::Hide, reply: oneshot::Sender<Response>) {
+        let mut to_read = match self.mr_view_to_read(selector, hide) {
+            Ok(to_read) => to_read,
+            Err(error) => {
+                let _ = reply.send(Response::error(error));
+                return;
+            }
+        };
+        let (remote, mr) = (to_read.remote.take(), to_read.mr.clone());
+        tokio::spawn(async move {
+            let Ok((details, kept)) = tokio::task::spawn_blocking(move || to_read.read()).await else {
+                let _ = reply.send(Response::error("the merge request's changes couldn't be read"));
+                return;
+            };
+            let _ = reply.send(to_response(Ok::<_, CoreError>(details)));
+            if let (Some(remote), Some(kept)) = (remote, kept) {
+                keep_on_server(&remote, &mr, &kept).await;
+            }
+        });
     }
 
-    pub(crate) fn mr_show(&self, selector: &str, hide: silt_log::Hide) -> Result<MrDetails, CoreError> {
+    /// What a merge request's view needs of its family, without the texts
+    /// of git's and of blobs, which are read after.
+    fn mr_view_to_read(&self, selector: &str, hide: silt_log::Hide) -> Result<MrViewToRead, CoreError> {
         let since = std::time::Instant::now();
         let (family_id, request) = self.find_mr(selector)?;
         self.pulse.note_since("find_ms", since);
         let family = &self.families[&family_id];
         let since = std::time::Instant::now();
-        let (base, offered, ours, theirs) = self.request_sides(family_id, &request);
-        self.pulse.note_since("sides_ms", since);
-        let since = std::time::Instant::now();
-        let conflicts = conflicts(&ours, &theirs);
-        let merged = approval_of(family, &request).map(|approved| family.graph().version_vector(&Frontier::single(approved)));
-        let binary_conflicts = binary_conflicts(&ours, &theirs)
-            .into_iter()
-            .map(|(ours, theirs)| BinaryConflict {
-                path: theirs.path().to_owned(),
-                fork_size: self.content_size(theirs),
-                target_size: self.content_size(ours),
-                kept: merged.as_ref().and_then(|merged| {
-                    let now = family.file_at(theirs.inode?, merged);
-                    kept_side(now.as_ref(), ours, theirs)
-                }),
-                unrecorded: ours.new_unrecorded.is_some() && theirs.new_unrecorded.is_some(),
-            })
-            .collect();
-        let mr = request.id.to_string();
+        let (base, offered, target) = request_versions(family, &request);
+        let ours = self.changes_to_read(family_id, &base, &target, Only::default(), None);
+        let theirs = self.changes_to_read(family_id, &base, &offered, Only::default(), None);
         // Seen marks keep to the files as they are, git's edits and all.
-        let shown = if hide.any() { self.changes_hiding(family_id, &base, &offered, hide) } else { theirs.clone() };
-        let shown_paths: HashSet<&str> = shown.iter().map(FileChange::path).collect();
-        let files = file_hashes(&theirs)
-            .into_iter()
-            .filter(|(path, _)| shown_paths.contains(path.as_str()))
-            .map(|(path, hash)| MrFile { seen: self.personal.has_seen(&mr, &path, &hash), path })
-            .collect();
-        self.pulse.note_since("shown_ms", since);
+        let shown = hide.any().then(|| {
+            let hidden = Hidden::of(family.log(), hide);
+            self.changes_to_read(family_id, &base, &offered, Only::default(), hidden.as_ref())
+        });
+        self.pulse.note_since("sides_ms", since);
+        let merged = approval_of(family, &request).map(|approved| family.graph().version_vector(&Frontier::single(approved)));
+        let ours_inodes: HashSet<InodeId> = ours.iter().filter_map(|change| change.change().inode).collect();
+        let merged_views = merged
+            .map(|merged| {
+                theirs
+                    .iter()
+                    .filter_map(|change| change.change().inode)
+                    .filter(|inode| ours_inodes.contains(inode))
+                    .map(|inode| (inode, family.file_at(inode, &merged)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let since = std::time::Instant::now();
         let conversation = self.show_items(
             family,
@@ -413,17 +452,27 @@ impl Core {
                 .collect(),
         );
         self.pulse.note_since("conversation_ms", since);
-        let since = std::time::Instant::now();
-        let diff = crate::views::render_diff(&shown);
-        self.pulse.note_since("render_ms", since);
-        Ok(MrDetails {
-            mr: self.request_summary(family_id, &request),
-            diff,
-            conflicts,
-            conversation,
-            files,
+        let mr = request.id.to_string();
+        // A view with nothing left out is the one the server keeps.
+        let remote = self.remote_of(family_id).filter(|_| !hide.any()).cloned();
+        let keep = remote.is_some().then(|| {
+            let digest = family.thread_marks(request.target).map_or(0, silt_log::ThreadMarks::digest);
+            (digest, request.status == MrStatus::Open)
+        });
+        Ok(MrViewToRead {
+            summary: self.request_summary(family_id, &request),
             guide: request.guide.clone().map(|(text, by)| MrGuide { text, by }),
-            binary_conflicts,
+            conversation,
+            seen: self.personal.seen_in(&mr),
+            mr,
+            ours,
+            theirs,
+            shown,
+            merged_views,
+            root: self.family_repo(family_id).ok().map(|repo| repo.root().to_path_buf()),
+            blobs: self.store.blobs().clone(),
+            keep,
+            remote,
         })
     }
 
@@ -437,19 +486,33 @@ impl Core {
     }
 
     /// Merges a merge request into its target on the device that holds the
-    /// target, and tells the target's agent.
+    /// target, and tells the target's agent, on a daemon's one side.
     pub(crate) async fn mr_approve(&mut self, selector: &str, keep: &BTreeMap<String, MrSide>) -> Result<MrSummary, CoreError> {
-        let (family_id, request) = self.open_request(selector)?;
+        let to_merge = self.mr_to_merge(selector, keep).await?;
+        let merged = self.mr_merge(to_merge).await?;
+        self.mr_merged(merged).await
+    }
+
+    /// The files' side's part of merging a request: what's on disk in its
+    /// target recorded, and the side each binary conflict keeps.
+    pub(crate) async fn mr_to_merge(&mut self, selector: &str, keep: &BTreeMap<String, MrSide>) -> Result<MrToMerge, CoreError> {
+        let (family, request) = self.open_request(selector)?;
         let since = std::time::Instant::now();
         self.take_in_disk(request.target).await?;
         self.pulse.note_since("take_in_ms", since);
         let since = std::time::Instant::now();
         let picks = {
-            let (_, _, ours, theirs) = self.request_sides(family_id, &request);
+            let (_, _, ours, theirs) = self.request_sides(family, &request);
             picked_sides(&binary_conflicts(&ours, &theirs), keep)?
         };
         self.pulse.note_since("sides_ms", since);
-        let since = std::time::Instant::now();
+        Ok(MrToMerge { family, request, picks })
+    }
+
+    /// The agent's side's part of merging a request: the target's deltas
+    /// that merge it, which are the thread's actor's to write (ADR 0169).
+    pub(crate) async fn mr_merge(&mut self, to_merge: MrToMerge) -> Result<MrMerged, CoreError> {
+        let MrToMerge { family: family_id, request, picks } = to_merge;
         let family = &self.families[&family_id];
         let head = family.thread_head(request.target);
         let before = family.graph().version_vector(&head);
@@ -482,15 +545,22 @@ impl Core {
         let merged =
             ConvOp::Merged { from: request.fork, mr: request.id, title: request.title.clone(), summary: request.summary.clone() };
         self.append_conv(family_id, request.target, Author::User, merged).await?;
-        self.pulse.note_since("merged_ms", since);
-
-        let since = std::time::Instant::now();
         let family = &self.families[&family_id];
         let after = family.graph().version_vector(&family.thread_head(request.target));
-        let files: Vec<String> = self.changes(family_id, &before, &after).iter().map(|change| change.path().to_owned()).collect();
+        let summary = self.summary_of(family_id, request.id)?;
+        self.keep_view_on_server(&request.id.to_string());
+        Ok(MrMerged { family: family_id, request, before, after, summary })
+    }
+
+    /// The files' side's part of merging a request once merged: the
+    /// target's checkouts brought to it, and its agent told.
+    pub(crate) async fn mr_merged(&mut self, merged: MrMerged) -> Result<MrSummary, CoreError> {
+        let MrMerged { family, request, before, after, summary } = merged;
+        let since = std::time::Instant::now();
+        let files: Vec<String> = self.changes(family, &before, &after).iter().map(|change| change.path().to_owned()).collect();
         self.pulse.note_since("changes_ms", since);
         let since = std::time::Instant::now();
-        self.bring_checkouts_to(family_id, &before, &after).await?;
+        self.bring_checkouts_to(family, &before, &after).await?;
         self.pulse.note_since("checkouts_ms", since);
         self.notify(
             request.target,
@@ -505,7 +575,7 @@ impl Core {
             ),
         )
         .await;
-        Ok(self.summary_of(family_id, request.id))
+        Ok(summary)
     }
 
     pub(crate) async fn mr_decline(&mut self, selector: &str, reason: Option<String>) -> Result<MrSummary, CoreError> {
@@ -513,7 +583,8 @@ impl Core {
         let head = self.families[&family_id].thread_head(request.target);
         let declined = MrOp::Declined { mr: request.id, reason: reason.unwrap_or_default() };
         self.append_op(family_id, request.target, head, Op::Mr(declined)).await?;
-        Ok(self.summary_of(family_id, request.id))
+        self.keep_view_on_server(&request.id.to_string());
+        self.summary_of(family_id, request.id)
     }
 
     /// Keeps the request open and asks its fork for changes; its agent, if
@@ -527,7 +598,7 @@ impl Core {
         let asked = MrOp::ChangesRequested { mr: request.id, reason: reason.clone() };
         self.append_op(family_id, request.target, head, Op::Mr(asked)).await?;
         self.notify(request.fork, changes_requested_notice(&request.title, &reason)).await;
-        Ok(self.summary_of(family_id, request.id))
+        self.summary_of(family_id, request.id)
     }
 
     /// Records `guide` as the request's change guide, on its fork.
@@ -544,9 +615,12 @@ impl Core {
         Ok(())
     }
 
-    fn summary_of(&self, family_id: FamilyId, mr: silt_types::DeltaId) -> MrSummary {
-        let request = self.requests_in(family_id).into_iter().find(|(found, _)| found.id == mr).expect("still there");
-        request.1
+    fn summary_of(&self, family_id: FamilyId, mr: silt_types::DeltaId) -> Result<MrSummary, CoreError> {
+        self.requests_in(family_id)
+            .into_iter()
+            .find(|(found, _)| found.id == mr)
+            .map(|(_, summary)| summary)
+            .ok_or_else(|| CoreError::Invalid(format!("merge request {} is gone", short_mr(mr))))
     }
 
     /// An open merge request whose target this device may write to.
@@ -611,6 +685,132 @@ impl Core {
                 None
             }
         }
+    }
+}
+
+/// A merge request to open, as the files' side found it.
+pub(crate) struct MrToOpen {
+    family: FamilyId,
+    thread: ThreadId,
+    head: Frontier,
+    target: ThreadId,
+    title: String,
+    summary: String,
+}
+
+/// A merge request to merge, as the files' side found it.
+pub(crate) struct MrToMerge {
+    family: FamilyId,
+    request: MergeRequest,
+    picks: Vec<(InodeId, Picked)>,
+}
+
+/// A merge request the agent's side merged: its target before and after.
+pub(crate) struct MrMerged {
+    family: FamilyId,
+    request: MergeRequest,
+    before: VersionVector,
+    after: VersionVector,
+    summary: MrSummary,
+}
+
+/// A request's merge base, what it offers, and the target it's offered to:
+/// a merged one shows what it brought, against the target as it was before.
+fn request_versions(family: &Family, request: &MergeRequest) -> (VersionVector, VersionVector, VersionVector) {
+    let graph = family.graph();
+    let offered = graph.version_vector(&Frontier::single(request.id));
+    let target =
+        graph.version_vector(&target_before_merge(family, request).unwrap_or_else(|| family.thread_head(request.target)));
+    (offered.intersection(&target), offered, target)
+}
+
+/// A merge request's view as found in a turn, its texts still to read.
+pub(crate) struct MrViewToRead {
+    summary: MrSummary,
+    guide: Option<MrGuide>,
+    conversation: Vec<crate::protocol::ShowLine>,
+    mr: String,
+    /// The files of it marked seen, with the hash each was seen as.
+    seen: HashMap<String, String>,
+    ours: Vec<ChangeToRead>,
+    theirs: Vec<ChangeToRead>,
+    /// What's shown, when something is left out of it.
+    shown: Option<Vec<ChangeToRead>>,
+    /// Each file both sides changed as it is once merged, for a merged one.
+    merged_views: HashMap<InodeId, Option<FileView>>,
+    root: Option<std::path::PathBuf>,
+    blobs: silt_store::BlobStore,
+    /// The target's digest and whether the request is open, when the
+    /// server keeps the view.
+    keep: Option<(u64, bool)>,
+    remote: Option<crate::remote::Remote>,
+}
+
+impl MrViewToRead {
+    /// The view, and what the server keeps of it unless something was left
+    /// out of it.
+    fn read(self) -> (MrDetails, Option<KeptMrView>) {
+        let repo = self.root.and_then(|root| silt_git::Repo::discover(&root).ok());
+        let mut bases = RepoBases::maybe(repo.as_ref(), &self.blobs);
+        let ours: Vec<FileChange> = self.ours.into_iter().map(|change| change.read(&mut bases)).collect();
+        let theirs: Vec<FileChange> = self.theirs.into_iter().map(|change| change.read(&mut bases)).collect();
+        let shown: Option<Vec<FileChange>> =
+            self.shown.map(|shown| shown.into_iter().map(|change| change.read(&mut bases)).collect());
+        let content_size = |change: &FileChange| match (change.new_unrecorded, change.new_blob) {
+            (Some(unread), _) => Some(unread.size),
+            (None, Some(hash)) => self.blobs.size(hash),
+            (None, None) => Some(change.new_text.len() as u64),
+        };
+        let binary_conflicts: Vec<BinaryConflict> = binary_conflicts(&ours, &theirs)
+            .into_iter()
+            .map(|(ours, theirs)| BinaryConflict {
+                path: theirs.path().to_owned(),
+                fork_size: content_size(theirs),
+                target_size: content_size(ours),
+                kept: theirs
+                    .inode
+                    .and_then(|inode| self.merged_views.get(&inode))
+                    .and_then(|now| kept_side(now.as_ref(), ours, theirs)),
+                unrecorded: ours.new_unrecorded.is_some() && theirs.new_unrecorded.is_some(),
+            })
+            .collect();
+        let conflicts = conflicts(&ours, &theirs);
+        let hashes = file_hashes(&theirs);
+        let shown = shown.unwrap_or(theirs);
+        let shown_paths: HashSet<&str> = shown.iter().map(FileChange::path).collect();
+        let seen = |path: &str, hash: &str| self.seen.get(path).is_some_and(|seen| seen == hash);
+        let files = hashes
+            .iter()
+            .filter(|(path, _)| shown_paths.contains(path.as_str()))
+            .map(|(path, hash)| MrFile { seen: seen(path, hash), path: path.clone() })
+            .collect();
+        let diff = crate::views::render_diff(&shown);
+        let kept = self.keep.map(|(target_digest, open)| KeptMrView {
+            target_digest,
+            open,
+            diff: diff.clone(),
+            conflicts: conflicts.clone(),
+            binary_conflicts: binary_conflicts.clone(),
+            files: hashes,
+        });
+        let details = MrDetails {
+            mr: self.summary,
+            diff,
+            conflicts,
+            conversation: self.conversation,
+            files,
+            guide: self.guide,
+            binary_conflicts,
+        };
+        (details, kept)
+    }
+}
+
+/// Hands the server what this device computed of merge request `mr`. One
+/// it can't take, as an older server can't, is shown by asking a device.
+async fn keep_on_server(remote: &crate::remote::Remote, mr: &str, kept: &KeptMrView) {
+    if let Err(error) = remote.keep_mr_view(mr, kept).await {
+        tracing::debug!(%error, mr, "the server didn't keep the merge request's view");
     }
 }
 

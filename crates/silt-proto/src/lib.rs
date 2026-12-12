@@ -238,6 +238,25 @@ pub struct MrSeen {
     pub marks: Vec<SeenMark>,
 }
 
+/// What a device computed of a merge request, for the server to keep so
+/// the hosted app shows its changes without asking a device (ADR 0192).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptMrView {
+    /// The target thread's deltas the device held, summed as
+    /// [`silt_log::thread_digest`] does: the server holding the same ones
+    /// finds the same.
+    pub target_digest: u64,
+    /// Whether the request was open: a merged or declined one's changes
+    /// stay as they were.
+    pub open: bool,
+    pub diff: String,
+    pub conflicts: Vec<String>,
+    pub binary_conflicts: Vec<view::BinaryConflict>,
+    /// The files it changes, each with the hash of its text in it, which
+    /// the person's seen marks are of.
+    pub files: Vec<(String, String)>,
+}
+
 /// A person's own design system, as their devices sync it through each
 /// server they use (ADR 0071). The copy changed last wins; one removed
 /// stays as a tombstone so the removal reaches every device.

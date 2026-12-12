@@ -61,6 +61,22 @@ impl Core {
         private: bool,
         turn: Option<usize>,
     ) -> Result<Resumed, CoreError> {
+        let started = self.fork_start(selector, cwd, here, agent, private, turn).await?;
+        let place = started.place()?;
+        self.fork_finish(started, place).await
+    }
+
+    /// A fork's first part: its family ready in the clone and the fork
+    /// recorded, before its checkout is made.
+    pub(crate) async fn fork_start(
+        &mut self,
+        selector: &str,
+        cwd: &Path,
+        here: bool,
+        agent: Option<&str>,
+        private: bool,
+        turn: Option<usize>,
+    ) -> Result<ForkStarted, CoreError> {
         let target = agent.map(resolve_agent).transpose()?;
         let source = self.find_thread(selector)?;
         // A chat's fork gets a folder of its own (ADR 0059).
@@ -89,7 +105,15 @@ impl Core {
         self.register_thread_now(fork).await?;
         self.take_lease(fork).await?;
         self.pulse.note_since("forked_ms", since);
-        let mut resumed = self.check_out(fork, &repo, base, here, true, target).await?;
+        Ok(ForkStarted { source, fork, root: repo.root().to_owned(), base, here, target })
+    }
+
+    /// A fork's last part, once its checkout's place is made: the checkout
+    /// written and its agent's session restored.
+    pub(crate) async fn fork_finish(&mut self, started: ForkStarted, place: PathBuf) -> Result<Resumed, CoreError> {
+        let ForkStarted { source, fork, root, here, target, .. } = started;
+        let repo = Repo::discover(&root)?;
+        let mut resumed = self.check_out_at(fork, &repo, place, here, true, target).await?;
         let since = std::time::Instant::now();
         resumed.unrestored = self.bring_unread(source, fork).await?;
         resumed.unrestored.extend(self.not_kept_in(fork).await);
@@ -281,15 +305,21 @@ impl Core {
         as_fork: bool,
         target: Option<&'static dyn Agent>,
     ) -> Result<Resumed, CoreError> {
+        let checkout_path = checkout_place(repo, thread, base, here)?;
+        self.check_out_at(thread, repo, checkout_path, here, as_fork, target).await
+    }
+
+    /// [`Self::check_out`] once its place, `checkout_path`, is made.
+    async fn check_out_at(
+        &mut self,
+        thread: ThreadId,
+        repo: &Repo,
+        checkout_path: PathBuf,
+        here: bool,
+        as_fork: bool,
+        target: Option<&'static dyn Agent>,
+    ) -> Result<Resumed, CoreError> {
         let family = self.threads[&thread].family;
-        let checkout_path = if here {
-            if let Some(base) = base {
-                repo.git(&["checkout", "-q", "--detach", &base.to_string()], None)?;
-            }
-            repo.root().to_owned()
-        } else {
-            managed_checkout_path(repo, thread, base)?
-        };
         let since = std::time::Instant::now();
         self.import_tree_if_missing(thread, repo).await?;
         self.pulse.note_since("import_ms", since);
@@ -889,6 +919,37 @@ fn relative_cwd(cwd: &str, checkout_root: &str) -> PathBuf {
         relative.to_owned()
     } else {
         PathBuf::new()
+    }
+}
+
+/// Makes the place a thread is checked out in: a managed checkout at its
+/// base, or the clone itself detached at it with `here`. Checking out a
+/// large project's files takes a while, so a fork does it between its
+/// sides' turns (#667).
+fn checkout_place(repo: &Repo, thread: ThreadId, base: Option<GitOid>, here: bool) -> Result<PathBuf, CoreError> {
+    if !here {
+        return managed_checkout_path(repo, thread, base);
+    }
+    if let Some(base) = base {
+        repo.git(&["checkout", "-q", "--detach", &base.to_string()], None)?;
+    }
+    Ok(repo.root().to_owned())
+}
+
+/// A fork recorded, its checkout's place still to make.
+pub(crate) struct ForkStarted {
+    source: ThreadId,
+    fork: ThreadId,
+    root: PathBuf,
+    base: Option<GitOid>,
+    here: bool,
+    target: Option<&'static dyn Agent>,
+}
+
+impl ForkStarted {
+    /// Makes the fork's checkout's place, blocking.
+    pub(crate) fn place(&self) -> Result<PathBuf, CoreError> {
+        checkout_place(&Repo::discover(&self.root)?, self.fork, self.base, self.here)
     }
 }
 

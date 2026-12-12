@@ -28,11 +28,22 @@ impl Request {
     pub(crate) fn routed(&self) -> Routed {
         match self {
             Self::Scoped { asking, .. } | Self::OnServer { asking, .. } => match asking.routed() {
-                // Its wrapper is checked where its first part is.
-                Routed::Carried => Routed::Agent,
+                // Its wrapper is checked where its first part is, and one
+                // side does the whole of it.
+                Routed::Carried => match **asking {
+                    Self::Fork { .. } | Self::MrCreate { .. } | Self::MrApprove { .. } => Routed::Files,
+                    _ => Routed::Agent,
+                },
                 side => side,
             },
             Self::StartSession { .. } | Self::AcpStart { .. } | Self::DesignStart(_) => Routed::Carried,
+            // Recorded and compared by the files' side, written by the
+            // agent's, whose deltas they are, and a merge then written to
+            // the checkouts by the files' side (#667).
+            Self::MrCreate { .. } | Self::MrApprove { .. } => Routed::Carried,
+            // Its checkout's files are checked out between the files'
+            // side's turns.
+            Self::Fork { .. } => Routed::Carried,
             Self::AcpPrompt { .. } => Routed::Prompt,
             Self::Record { .. }
             | Self::Recording { .. }
@@ -55,12 +66,9 @@ impl Request {
             | Self::DiffStats { turn: None, .. }
             | Self::FileAt { .. }
             | Self::BrowserDeltas { .. }
-            | Self::Fork { .. }
             | Self::Resume { .. }
             | Self::Pull { .. }
-            | Self::Revert { .. }
-            | Self::MrCreate { .. }
-            | Self::MrApprove { .. } => Routed::Files,
+            | Self::Revert { .. } => Routed::Files,
             _ => Routed::Agent,
         }
     }
@@ -223,6 +231,44 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
             }
             .await;
             to_response(started)
+        }
+        Request::Fork { thread, cwd, here, agent, private, turn } => {
+            let forked = async {
+                let started = files
+                    .call(move |core| {
+                        Box::pin(async move { core.fork_start(&thread, &cwd, here, agent.as_deref(), private, turn).await })
+                    })
+                    .await??;
+                let (started, place) = tokio::task::spawn_blocking(move || {
+                    let place = started.place();
+                    (started, place)
+                })
+                .await
+                .map_err(|error| CoreError::Invalid(format!("making the fork's checkout stopped: {error}")))?;
+                let place = place?;
+                files.call(move |core| Box::pin(core.fork_finish(started, place))).await?
+            }
+            .await;
+            to_response(forked)
+        }
+        Request::MrCreate { thread, cwd, title, summary } => {
+            let opened = async {
+                let to_open = files
+                    .call(move |core| Box::pin(async move { core.mr_to_open(thread.as_deref(), &cwd, title, summary).await }))
+                    .await??;
+                agents.call(move |core| Box::pin(core.mr_open(to_open))).await?
+            }
+            .await;
+            to_response(opened)
+        }
+        Request::MrApprove { mr, keep } => {
+            let merged = async {
+                let to_merge = files.call(move |core| Box::pin(async move { core.mr_to_merge(&mr, &keep).await })).await??;
+                let merged = agents.call(move |core| Box::pin(core.mr_merge(to_merge))).await??;
+                files.call(move |core| Box::pin(core.mr_merged(merged))).await?
+            }
+            .await;
+            to_response(merged)
         }
         request => Response::error(format!("no side answers {request:?} alone")),
     }

@@ -2,6 +2,9 @@
 //! to the daemon whose reports say it runs the thread's agent, and answered
 //! with the daemon's answer, at the same paths as the daemon's own web API.
 
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Extension, Path, Query, State};
@@ -11,8 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use silt_proto::{AgentReport, Capabilities, ErrorReply, RelayRequest, RemoteCommand};
-use silt_types::{DeviceId, ThreadId};
+use silt_proto::{AgentReport, Capabilities, ErrorReply, KeptMrView, RelayRequest, RemoteCommand};
+use silt_types::{DeltaId, DeviceId, ThreadId};
 
 use crate::app::Browser;
 use crate::control::{self, Relay};
@@ -331,19 +334,32 @@ async fn mr_details(
         return Ok(Json(details));
     }
     let (_, request, _) = crate::browse::seen_request(&server, browser.user, &id).await?;
+    // A view with nothing left out is the one devices hand over.
+    let kept = if hide_git || hide_others { None } else { server.shared.kept_mr_views.lock().await.get(request.id) };
+    let holds = match &kept {
+        Some(_) => kept_view(&server, &request).await,
+        None => None,
+    };
     let key = MrView { user: browser.user, mr: request.id.to_string(), hide_git, hide_others };
     let cached =
         server.shared.mr_views.lock().await.get(&key).filter(|(at, _)| at.elapsed() < MR_VIEW_FOR).map(|(_, view)| view.clone());
-    let view = match cached {
-        Some(view) => Some(view),
-        None => {
+    let view = match (holds, cached) {
+        (Some(kept), _) => Some(kept_details(&server, browser.user, request.id, &kept).await?),
+        (None, Some(view)) => Some(view),
+        (None, None) => {
             let command = RemoteCommand::MrShow { mr: request.id.to_string(), hide_git, hide_others };
             let asked = ask_any_device(&server, browser, request.target, command).await;
-            let view = asked.ok();
-            if let Some(view) = &view {
-                server.shared.mr_views.lock().await.insert(key, (std::time::Instant::now(), view.clone()));
+            match asked {
+                Ok(view) => {
+                    server.shared.mr_views.lock().await.insert(key, (std::time::Instant::now(), view.clone()));
+                    Some(view)
+                }
+                // Changes a device computed earlier beat none.
+                Err(_) => match &kept {
+                    Some(kept) => Some(kept_details(&server, browser.user, request.id, kept).await?),
+                    None => None,
+                },
             }
-            view
         }
     };
     if let Some(view) = view {
@@ -382,9 +398,127 @@ async fn mr_seen(
 }
 
 /// For a daemon passing on what its own web UI asks of an agent running on
-/// another of the person's devices.
+/// another of the person's devices, and handing over what it computed of a
+/// merge request.
 pub(crate) fn device_routes() -> Router<Server> {
-    Router::new().route("/v1/threads/{id}/relay", post(device_relay))
+    Router::new()
+        .route("/v1/threads/{id}/relay", post(device_relay))
+        .route("/v1/mrs/{id}/view", axum::routing::put(keep_view).layer(axum::extract::DefaultBodyLimit::max(KEPT_VIEW_BYTES)))
+}
+
+/// The largest view of one merge request kept.
+const KEPT_VIEW_BYTES: usize = 32 << 20;
+/// How much the views kept take at most, together.
+const KEPT_VIEWS_BYTES: usize = 256 << 20;
+
+/// Merge requests' changes as a device last computed them, so the hosted
+/// app shows them without asking a device while they hold (ADR 0192).
+/// They're computed again from the deltas, so a restart only loses them
+/// until a device next hands them over.
+#[derive(Default)]
+pub(crate) struct KeptViews {
+    views: HashMap<DeltaId, (u64, Arc<KeptMrView>)>,
+    bytes: usize,
+    /// Advanced with each one kept, to let go of the oldest first.
+    next: u64,
+}
+
+impl KeptViews {
+    fn keep(&mut self, mr: DeltaId, view: KeptMrView) {
+        let size = view_size(&view);
+        if let Some((_, old)) = self.views.remove(&mr) {
+            self.bytes -= view_size(&old);
+        }
+        while self.bytes + size > KEPT_VIEWS_BYTES {
+            let Some(oldest) = self.views.iter().min_by_key(|(_, (at, _))| *at).map(|(mr, _)| *mr) else {
+                break;
+            };
+            let (_, old) = self.views.remove(&oldest).expect("just found");
+            self.bytes -= view_size(&old);
+        }
+        self.next += 1;
+        self.bytes += size;
+        self.views.insert(mr, (self.next, Arc::new(view)));
+    }
+
+    fn get(&self, mr: DeltaId) -> Option<Arc<KeptMrView>> {
+        self.views.get(&mr).map(|(_, view)| Arc::clone(view))
+    }
+}
+
+fn view_size(view: &KeptMrView) -> usize {
+    view.diff.len()
+        + view.conflicts.iter().map(String::len).sum::<usize>()
+        + view.files.iter().map(|(path, hash)| path.len() + hash.len()).sum::<usize>()
+        + view.binary_conflicts.len() * 64
+}
+
+/// Keeps what a device computed of a merge request whose fork or target its
+/// person writes: whoever reads the request sees these changes as its own.
+async fn keep_view(
+    State(server): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(view): Json<KeptMrView>,
+) -> Result<StatusCode, ApiError> {
+    let mr = DeltaId::from_str(&id).map_err(|_| crate::bad_request("invalid merge request id"))?;
+    let threads = {
+        let index = server.shared.index.lock().await;
+        [index.request_fork(mr), index.request_target(mr)]
+    };
+    let mut writes = false;
+    for thread in threads.into_iter().flatten() {
+        writes |= sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM threads t WHERE t.id = ?1 AND (t.owner_id = ?2
+             OR EXISTS (SELECT 1 FROM thread_collaborators c WHERE c.thread_id = t.id AND c.user_id = ?2))",
+        )
+        .bind(id_bytes(thread.0))
+        .bind(caller.user)
+        .fetch_optional(server.db())
+        .await?
+        .is_some();
+    }
+    if !writes {
+        return Err(crate::not_found());
+    }
+    server.shared.kept_mr_views.lock().await.keep(mr, view);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The view kept of `request`, when it's of the request as the server
+/// holds it: of its target's deltas while it's open, or once it no longer
+/// is.
+async fn kept_view(server: &Server, request: &silt_log::MergeRequest) -> Option<Arc<KeptMrView>> {
+    let kept = server.shared.kept_mr_views.lock().await.get(request.id)?;
+    let open = request.status == silt_log::MrStatus::Open;
+    let holds = if open {
+        kept.open && kept.target_digest == server.shared.index.lock().await.thread_digest(request.target)
+    } else {
+        !kept.open
+    };
+    holds.then_some(kept)
+}
+
+/// `kept`'s changes, with whether `user` looked at each file as it is now.
+async fn kept_details(server: &Server, user: UserId, mr: DeltaId, kept: &KeptMrView) -> Result<Value, Refused> {
+    let marks: Vec<(String, String, i64)> = sqlx::query_as("SELECT path, hash, seen FROM seen WHERE user_id = ? AND mr_id = ?")
+        .bind(user)
+        .bind(mr.to_string())
+        .fetch_all(server.db())
+        .await?;
+    let seen: HashSet<(&str, &str)> =
+        marks.iter().filter(|(_, _, seen)| *seen != 0).map(|(path, hash, _)| (path.as_str(), hash.as_str())).collect();
+    let files: Vec<silt_proto::view::MrFile> = kept
+        .files
+        .iter()
+        .map(|(path, hash)| silt_proto::view::MrFile { path: path.clone(), seen: seen.contains(&(path.as_str(), hash.as_str())) })
+        .collect();
+    Ok(json!({
+        "diff": kept.diff,
+        "conflicts": kept.conflicts,
+        "files": files,
+        "binary_conflicts": kept.binary_conflicts,
+    }))
 }
 
 impl From<Refused> for ApiError {
