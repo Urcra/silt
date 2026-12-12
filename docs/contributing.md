@@ -183,6 +183,14 @@ target/perf/silt-bench profile ~/.local/share/silt --out crates/silt-bench/profi
 ```
 It reads the store read-only, so it can run beside a daemon, and writes counts and sizes only: no names, titles, paths, ids or content. Look it over, then measure against it with `--profile crates/silt-bench/profiles/<name>.json --scale full`, and open a pull request with it if it shows a shape the committed profiles don't.
 
+### A busy machine, the CLI and the paths around the UI
+On the same store, other scenarios measure what a person hits beside one idle daemon answering one request ([ADR 0178](adr/0178-budgets-for-a-busy-machine-and-the-cli.md)). They need `silt-fake-agent` built beside `silt`: `cargo build --profile perf -p silt-cli -p silt-bench -p silt-fake-agent`.
+- `busy.*`: four `silt claude` sessions recording at once through `silt-fake-claude`'s `load` script, while the UI lists threads, opens threads and a live one's Changes: what the UI waits, the hooks as the agent sees them, each side's longest event, the WAL, the store's growth, and the daemon settling and idling after.
+- `churn.*`: a person's `git checkout` rewriting 20,000 files of a watched checkout between an agent's turns: the UI's longest wait, settling, and the hooks after.
+- `start.cold.*` and `open.*`: the daemon and `silt open --no-browser` with the page cache dropped (whole as root, else the data dir's and `silt`'s pages).
+- `cli.*`: `silt log`, `show`, `history`, `diff`, `search`, `claude`, `fork`, `resume` and `import`, with and without a daemon.
+- `acp.*`: a thread started and prompted from the web UI with an ACP agent that answers at once.
+
 ### The browser on that store
 The `web.real.*` budgets measure what a person sees in the browser on the same store ([ADR 0179](adr/0179-the-browser-on-a-store-shaped-like-real-use.md)): the first load and the thread list, switching threads, opening the heaviest and the longest, the Changes tab, search typed key by key, a live turn streaming into an open thread, the other screens, and the heap over a long session. They're reported, never failed:
 ```sh

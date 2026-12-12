@@ -111,6 +111,22 @@ pub fn return_freed_memory() {
     }
 }
 
+/// Drops the file's pages from the page cache where the OS lets a process
+/// ask, as Linux does, so the next read is from disk, as after a reboot.
+/// Elsewhere it does nothing and says so.
+pub fn forget_cached(file: &fs::File) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
 /// Makes a rename into `dir` durable, as a directory's fsync does on Unix.
 /// Windows can't open a directory as a file, and NTFS journals renames
 /// itself, so there it does nothing.

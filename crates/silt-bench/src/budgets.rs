@@ -187,6 +187,48 @@ pub const REAL_INBOX: &str = "real.inbox";
 pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
 pub const REAL_IDLE: &str = "real.idle";
+// A busy machine, the CLI and the UI's paths around it (ADR 0178).
+pub const BUSY_HOOK: &str = "busy.hook";
+pub const BUSY_HOOK_MAX: &str = "busy.hook.max";
+pub const BUSY_THREADS: &str = "busy.threads";
+pub const BUSY_OPEN: &str = "busy.open";
+pub const BUSY_LIVE: &str = "busy.live";
+pub const BUSY_CHANGES: &str = "busy.changes";
+pub const BUSY_AGENT_EVENT: &str = "busy.agent_event";
+pub const BUSY_FILES_EVENT: &str = "busy.files_event";
+pub const BUSY_SETTLE: &str = "busy.settle";
+pub const BUSY_WAL: &str = "busy.wal";
+pub const BUSY_MEMORY: &str = "busy.memory";
+pub const BUSY_RETAINED: &str = "busy.retained";
+pub const BUSY_GROWTH: &str = "busy.growth";
+pub const BUSY_IDLE: &str = "busy.idle";
+pub const CHURN_WAIT: &str = "churn.wait";
+pub const CHURN_SETTLE: &str = "churn.settle";
+pub const CHURN_PROMPT: &str = "churn.prompt";
+pub const CHURN_TOOL: &str = "churn.tool";
+pub const CHURN_FILES_EVENT: &str = "churn.files_event";
+pub const CHURN_MEMORY: &str = "churn.memory";
+pub const START_COLD_ANSWER: &str = "start.cold.answer";
+pub const START_COLD_THREADS: &str = "start.cold.threads";
+pub const START_COLD_PAGE: &str = "start.cold.page";
+pub const START_COLD_FILES: &str = "start.cold.files";
+pub const OPEN_COLD: &str = "open.cold";
+pub const OPEN_WARM: &str = "open.warm";
+pub const CLI_LOG: &str = "cli.log";
+pub const CLI_SHOW: &str = "cli.show";
+pub const CLI_HISTORY: &str = "cli.history";
+pub const CLI_DIFF: &str = "cli.diff";
+pub const CLI_SEARCH: &str = "cli.search";
+pub const CLI_LOG_NODAEMON: &str = "cli.log.nodaemon";
+pub const CLI_CLAUDE: &str = "cli.claude";
+pub const CLI_CLAUDE_NODAEMON: &str = "cli.claude.nodaemon";
+pub const CLI_FORK: &str = "cli.fork";
+pub const CLI_RESUME: &str = "cli.resume";
+pub const CLI_IMPORT: &str = "cli.import";
+pub const ACP_START: &str = "acp.start";
+pub const ACP_PROMPT: &str = "acp.prompt";
+pub const IDLE_CPU: &str = "idle.cpu";
+pub const IDLE_GROWTH: &str = "idle.growth";
 
 /// What turns the large working trees' budgets enforced (ADR 0145).
 const TREES_FIXED: &str = "until the stage 1 fixes of #324 land";
@@ -194,6 +236,14 @@ const TREES_FIXED: &str = "until the stage 1 fixes of #324 land";
 const SIDES_FIXED: &str = "until the end of a large change is recorded a bounded number of files a turn (#599)";
 /// What turns the real-shaped store's budgets enforced (ADR 0175).
 const REAL_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0175)";
+/// What turns the busy machine's and the CLI's budgets enforced (ADR 0178).
+const BUSY_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0178)";
+/// The busy machine's budgets that #658 found over, each until its fix.
+const BUSY_CATCH_UP: &str = "until a catch-up costs what changed, not the checkout (#671)";
+const CHURN_QUADRATIC: &str = "until a large change records in time linear in its files (#670)";
+const STORE_GROWTH: &str = "until a recording session's store stays near its transcript's size (#672)";
+const RETAINED: &str = "until recording leaves nothing held once it ends (#673)";
+const IMPORT_HELD: &str = "until an import holds no side for its length (#674)";
 /// Where the browser's budgets on the real-shaped store are measured (ADR 0179).
 const WEB_REAL: &str = "web/e2e/real.spec.ts on the perf build, reported only until each is met (ADR 0179)";
 const MIB: u64 = 1 << 20;
@@ -717,6 +767,335 @@ pub const BUDGETS: &[Budget] = &[
         cloud: Limit::CoreShare(0.012),
         ci: Limit::CoreShare(0.012),
         status: Status::Pending(REAL_MEASURED),
+    },
+    // A busy machine, the CLI and the UI's paths around it (ADR 0178).
+    Budget {
+        name: BUSY_HOOK,
+        measures: "a hook as the agent sees it while 4 Claude Code sessions record at once on the real-shaped store, p95 of all events",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_HOOK_MAX,
+        measures: "the slowest hook of those 4 sessions",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_THREADS,
+        measures: "the thread list while those 4 sessions record, p95",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_OPEN,
+        measures: "a thread's first page, the first time it's opened, while those 4 sessions record, p95",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_LIVE,
+        measures: "a recording thread's first page while those 4 sessions record, p95",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_CHANGES,
+        measures: "a recording thread's Changes (`diff/stats`) while those 4 sessions record, p95",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_AGENT_EVENT,
+        measures: "the longest event of the agent's side while those 4 sessions record",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_FILES_EVENT,
+        measures: "the longest event of the files' side while those 4 sessions record",
+        dev: millis(250),
+        cloud: millis(1060),
+        ci: millis(650),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_SETTLE,
+        measures: "from the last of those sessions ending until the daemon is idle",
+        dev: millis(2000),
+        cloud: millis(8500),
+        ci: millis(5200),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_WAL,
+        measures: "the store's WAL at its largest while those 4 sessions record",
+        dev: Limit::Bytes(64 * MIB),
+        cloud: Limit::Bytes(64 * MIB),
+        ci: Limit::Bytes(64 * MIB),
+        status: Status::Pending(STORE_GROWTH),
+    },
+    Budget {
+        name: BUSY_MEMORY,
+        measures: "the most the daemon held resident (VmHWM) from its start through those 4 sessions",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_RETAINED,
+        measures: "the daemon's resident memory once those sessions ended and it settled, over what it held before they began",
+        dev: Limit::Bytes(256 * MIB),
+        cloud: Limit::Bytes(256 * MIB),
+        ci: Limit::Bytes(256 * MIB),
+        status: Status::Pending(RETAINED),
+    },
+    Budget {
+        name: BUSY_GROWTH,
+        measures: "the data dir's growth over the transcript bytes those sessions wrote",
+        dev: Limit::Ratio(1.5),
+        cloud: Limit::Ratio(1.5),
+        ci: Limit::Ratio(1.5),
+        status: Status::Pending(STORE_GROWTH),
+    },
+    Budget {
+        name: BUSY_IDLE,
+        measures: "CPU of the daemon over 10 s once those sessions ended and it settled",
+        dev: Limit::CoreShare(0.006),
+        cloud: Limit::CoreShare(0.012),
+        ci: Limit::CoreShare(0.012),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CHURN_WAIT,
+        measures: "the longest the UI's requests wait while a person's `git checkout` rewrites 20,000 files of a watched 30,000-file checkout, a Bash call's rewrites them back, and the daemon takes both in",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_SETTLE,
+        measures: "from that `git checkout`, or the Bash call's after it, ending until the daemon is quiet, the longer of the two",
+        dev: millis(3000),
+        cloud: millis(12_750),
+        ci: millis(7800),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_PROMPT,
+        measures: "the agent's next prompt hook after that `git checkout`",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_TOOL,
+        measures: "a Bash call's `PostToolUse` hook when its `git checkout` rewrites those 20,000 files back",
+        dev: millis(500),
+        cloud: millis(2120),
+        ci: millis(1300),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_FILES_EVENT,
+        measures: "the longest event of the files' side through both checkouts",
+        dev: millis(250),
+        cloud: millis(1060),
+        ci: millis(650),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_MEMORY,
+        measures: "the most the daemon held resident (VmHWM) through both checkouts",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_ANSWER,
+        measures: "the daemon started on the real-shaped store with the page cache dropped, to its first answer",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_THREADS,
+        measures: "the same, to its thread list",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_PAGE,
+        measures: "the same, to a typical thread's first page",
+        dev: millis(1500),
+        cloud: millis(6380),
+        ci: millis(3900),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_FILES,
+        measures: "the same, to a small thread's `diff/stats`: the files' side's first answer",
+        dev: millis(3000),
+        cloud: millis(12_750),
+        ci: millis(7800),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: OPEN_COLD,
+        measures: "`silt open --no-browser` with no daemon and the page cache dropped, until the UI's page and its thread list are served",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: OPEN_WARM,
+        measures: "`silt open --no-browser` with the daemon running, until the UI's page and its thread list are served",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_LOG,
+        measures: "`silt log` on the real-shaped store, the daemon running",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_SHOW,
+        measures: "`silt show` of a typical thread, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_HISTORY,
+        measures: "`silt history --limit 50` of the heaviest thread, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_DIFF,
+        measures: "`silt diff` of a typical thread, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_SEARCH,
+        measures: "`silt search` for a word in most threads, the daemon running",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_LOG_NODAEMON,
+        measures: "`silt log` with no daemon running, which starts one",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_CLAUDE,
+        measures: "`silt claude` until Claude Code is started, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_CLAUDE_NODAEMON,
+        measures: "`silt claude` until Claude Code is started, with no daemon running",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_FORK,
+        measures: "`silt fork` of a typical thread until Claude Code is started in its checkout",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_RESUME,
+        measures: "`silt resume` of the heaviest thread until Claude Code is started in its checkout",
+        dev: millis(2000),
+        cloud: millis(8500),
+        ci: millis(5200),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_IMPORT,
+        measures: "`silt import` of a 100 MB transcript into the real-shaped store, the daemon running",
+        dev: millis(2000),
+        cloud: millis(8500),
+        ci: millis(5200),
+        status: Status::Pending(IMPORT_HELD),
+    },
+    Budget {
+        name: ACP_START,
+        measures: "a thread started from the web UI with an ACP agent whose turn takes 300 ms (`silt-fake-agent`), until its answer is on the thread's page, on the real-shaped store",
+        dev: millis(500),
+        cloud: millis(2_130),
+        ci: millis(1_300),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: ACP_PROMPT,
+        measures: "that thread's next prompt until its answer is on the page, the agent's 300 ms included",
+        dev: millis(400),
+        cloud: millis(1_700),
+        ci: millis(1_040),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: IDLE_CPU,
+        measures: "CPU of the daemon left alone for a minute on the real-shaped store, once the heaviest thread was opened",
+        dev: Limit::CoreShare(0.002),
+        cloud: Limit::CoreShare(0.004),
+        ci: Limit::CoreShare(0.004),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: IDLE_GROWTH,
+        measures: "how much the daemon's resident memory grew over that minute",
+        dev: Limit::Bytes(8 * MIB),
+        cloud: Limit::Bytes(8 * MIB),
+        ci: Limit::Bytes(8 * MIB),
+        status: Status::Pending(BUSY_MEASURED),
     },
 ];
 

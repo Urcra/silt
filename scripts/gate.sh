@@ -227,12 +227,13 @@ fi
 # cloud session's (ADR 0037) and a GitHub Actions runner's (ADR 0126). Any
 # other slower machine reports them with SILT_BENCH_ENFORCE=0. The `real.*`
 # budgets generate a store shaped like real use at the `ci` scale, the
-# default (ADR 0175).
+# default (ADR 0175); the busy machine's and the CLI's drive Claude Code's and
+# an ACP agent's stand-ins (ADR 0178).
 enforce_budgets=true
 [ "${SILT_BENCH_ENFORCE:-1}" = 0 ] && enforce_budgets=false
 if in_part perf; then
 step "perf build"
-cargo build --profile perf -p silt-cli -p silt-bench
+cargo build --profile perf -p silt-cli -p silt-bench -p silt-fake-agent
 step "performance budgets"
 # On a runner, keep bench fixtures outside target/ so rust-cache doesn't
 # spend time stripping their files and archiving empty directories.
