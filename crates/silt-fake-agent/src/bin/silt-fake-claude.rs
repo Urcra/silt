@@ -414,7 +414,7 @@ fn load(run: &Run) -> Step {
     if let Some(times) = env::var_os("FAKE_HOOK_TIMES") {
         append(Path::new(&times), &format!("{}\n", json!({"event": "exec", "at": silt_fake_agent::millis()})))?;
     }
-    fs::create_dir_all(&run.dir).map_err(io)?;
+    fs::create_dir_all(&run.dir).map_err(|error| Failed(1, format!("{}: {error}", run.dir.display())))?;
     let (turns, tools, files) = (number("FAKE_TURNS", 10), number("FAKE_TOOLS", 6), number("FAKE_EDIT_FILES", 40).max(1));
     let result_bytes = number("FAKE_RESULT_BYTES", 64 << 10);
     let step = Duration::from_millis(u64::try_from(number("FAKE_STEP_MS", 0)).unwrap_or(0));
