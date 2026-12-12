@@ -2632,8 +2632,11 @@ export function ThreadView({ id }: { id: string }) {
   const full = short ? threads.data?.find((thread) => thread.id.endsWith(id))?.id : id
   const history = useHistory(short && threads.isPending ? null : (full ?? id))
   useTopic('threads')
-  useWarm(history.data?.thread ?? null)
-  useTopic(history.data ? `thread:${history.data.thread}` : null)
+  // Subscribed before its reads go out, once its full id is known, so none of them needs reading again for what
+  // changed before the subscription (#682).
+  const subscribed = history.data?.thread ?? full ?? null
+  useWarm(subscribed)
+  useTopic(subscribed ? `thread:${subscribed}` : null)
   useShown('thread', history.data?.thread ?? null, history.data !== undefined, true)
   if (history.error) return <p className="p-6 text-danger">{message(history.error)}</p>
   if (!history.data)
