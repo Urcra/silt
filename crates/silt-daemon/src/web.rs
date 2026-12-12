@@ -31,6 +31,8 @@ pub(crate) struct Web {
     /// phones, each checked against what it may do (ADR 0112).
     lan: Option<Arc<crate::lan::Shared>>,
     bus: broadcast::Sender<BusEvent>,
+    /// The thread listing last sent, while nothing announced a change.
+    listing: Arc<crate::listing::Listing>,
     /// The person's themes, read here rather than in a turn of the core:
     /// the page itself is served with one (ADR 0169).
     themes: Arc<crate::front::Themes>,
@@ -110,6 +112,7 @@ fn project_query(project: Option<&std::path::Path>) -> String {
 pub(crate) async fn start(
     doors: crate::route::Doors,
     bus: broadcast::Sender<BusEvent>,
+    listing: Arc<crate::listing::Listing>,
     themes: Arc<crate::front::Themes>,
 ) -> std::io::Result<WebInfo> {
     let port = std::env::var("SILT_WEB_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(0);
@@ -121,6 +124,7 @@ pub(crate) async fn start(
         doors,
         lan: None,
         bus,
+        listing,
         themes,
         token: token.clone(),
         port,
@@ -185,6 +189,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/status", get(status))
         .route("/api/threads", get(threads))
         .route("/api/threads/{id}/history", get(history))
+        .route("/api/threads/{id}/history/{index}/image", get(history_image))
         .route("/api/threads/{id}/show", get(show))
         .route("/api/threads/{id}/turns", get(turns))
         .route("/api/threads/{id}/unwritten", get(unwritten))
@@ -963,8 +968,45 @@ async fn voice_dictate(State(web): State<Web>, upgrade: WebSocketUpgrade) -> Htt
     upgrade.max_message_size(voice::MOST_FRAME_BYTES).on_upgrade(move |socket| voice::dictate(socket, web.voice))
 }
 
-async fn threads(State(web): State<Web>) -> HttpResponse {
-    ask(&web, Request::Threads).await
+/// The thread listing, sent again only when it may have changed: an
+/// unchanged one takes no turn of the core, and one the asker holds is
+/// answered `304 Not Modified` (ADR 0189).
+async fn threads(State(web): State<Web>, headers: axum::http::HeaderMap) -> HttpResponse {
+    if let Some(lan) = &web.lan
+        && let Err(failed) = allowed_for_phone(lan, &Request::Threads)
+    {
+        return failed.into_response();
+    }
+    let kept = match web.listing.current() {
+        Some(kept) => kept,
+        None => {
+            let version = web.listing.version();
+            let data = match answer(&web, Request::Threads).await {
+                Ok(data) => data,
+                Err(failed) => return failed.into_response(),
+            };
+            let Ok(body) = serde_json::to_vec(&data) else {
+                let message = "could not encode the thread listing".to_owned();
+                return Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message }.into_response();
+            };
+            web.listing.keep(version, body.into())
+        }
+    };
+    listed(&headers, kept.etag, kept.body)
+}
+
+/// A listing's answer: `304` when `headers` say the asker holds it.
+fn listed(headers: &axum::http::HeaderMap, etag: String, body: axum::body::Bytes) -> HttpResponse {
+    let held = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| silt_proto::view::etag_matches(value, &etag));
+    // Asked again each time, as it changes without the URL changing.
+    let headers = [(header::ETAG, etag), (header::CACHE_CONTROL, "no-cache".to_owned())];
+    if held {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (headers, [(header::CONTENT_TYPE, "application/json".to_owned())], body).into_response()
 }
 
 /// A page of a thread's history; all of it unless asked for less.
@@ -991,6 +1033,44 @@ async fn history(State(web): State<Web>, Path(thread): Path<String>, Query(page)
         before: page.before,
     };
     ask(&web, request).await
+}
+
+/// Which recording of an entry its picture is asked of.
+#[derive(Deserialize)]
+struct ImageQuery {
+    time: i64,
+}
+
+/// The picture a history entry carried, as the image it is, which a page
+/// shows by its URL rather than read into its own memory (#682).
+async fn history_image(
+    State(web): State<Web>,
+    Path((thread, index)): Path<(String, usize)>,
+    Query(at): Query<ImageQuery>,
+) -> HttpResponse {
+    let request = Request::HistoryRead {
+        thread: thread.clone(),
+        offset: index,
+        limit: 1,
+        known: None,
+        cut: false,
+        tail: None,
+        before: None,
+    };
+    let page = match answer(&web, request).await.map(serde_json::from_value::<silt_proto::view::HistoryPage>) {
+        Ok(Ok(page)) => page,
+        Ok(Err(error)) => {
+            return Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response();
+        }
+        Err(failed) => return failed.into_response(),
+    };
+    let Some(bytes) =
+        page.entries.first().filter(|entry| entry.index == index).and_then(|entry| silt_proto::view::image_bytes(entry, at.time))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let size = bytes.len() as u64;
+    silt_media::serve::source(std::io::Cursor::new(bytes), size, &format!("{thread}-{index}-{}", at.time), None, None).await
 }
 
 async fn show(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
@@ -3157,6 +3237,7 @@ mod tests {
                 false,
             )),
             bus,
+            listing: Arc::default(),
             token: "secret".into(),
             port: 1,
             codes: codes.clone(),
@@ -3190,6 +3271,7 @@ mod tests {
             lan: None,
             themes: Arc::new(themes),
             bus,
+            listing: Arc::default(),
             token: "secret".into(),
             port: 1,
             codes: OneTimeCodes::default(),
@@ -3205,6 +3287,58 @@ mod tests {
         let body = axum::body::to_bytes(page.into_body(), usize::MAX).await.expect("a body");
         assert!(String::from_utf8_lossy(&body).contains("<style id=\"silt-theme\">"), "the theme is in the page");
         assert!(inbox.try_recv().is_err(), "and the core was asked nothing");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_listing_takes_no_turn_of_the_core() {
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let bus = broadcast::channel(1).0;
+        let themes = crate::front::Themes::new(std::path::Path::new("."), bus.clone(), crate::watch::Watchers::new(), false);
+        let listing: Arc<crate::listing::Listing> = Arc::default();
+        let web = Web {
+            doors: crate::route::Doors::one(crate::route::Door::new(events.clone(), events)),
+            lan: None,
+            themes: Arc::new(themes),
+            bus,
+            listing: Arc::clone(&listing),
+            token: "secret".into(),
+            port: 1,
+            codes: OneTimeCodes::default(),
+            voice: Arc::new(Voice::new()),
+            vendor: Arc::new(silt_vendor::Vendor::new(std::path::Path::new("vendor"))),
+            frames: Arc::default(),
+            room_peers: Arc::default(),
+            room_mux: Arc::default(),
+        };
+        // The core answers one listing.
+        let answering = tokio::spawn(async move {
+            let Some(crate::core::Event::Request(Request::Threads, reply)) = inbox.recv().await else {
+                panic!("asked for something else");
+            };
+            let _ = reply.send(Response::ok(vec!["listed"]));
+            inbox
+        });
+        let first = threads(State(web.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers()[header::ETAG].to_str().expect("a tag").to_owned();
+        assert_eq!(&axum::body::to_bytes(first.into_body(), usize::MAX).await.expect("a body")[..], br#"["listed"]"#);
+        let mut inbox = answering.await.expect("answered");
+
+        let again = threads(State(web.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let mut held = axum::http::HeaderMap::new();
+        held.insert(header::IF_NONE_MATCH, etag.parse().expect("a header"));
+        let unchanged = threads(State(web.clone()), held.clone()).await;
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert!(inbox.try_recv().is_err(), "the core was asked nothing");
+
+        listing.changed();
+        let asked = tokio::spawn(async move { threads(State(web), held).await });
+        let Some(crate::core::Event::Request(Request::Threads, reply)) = inbox.recv().await else {
+            panic!("a change asks the core again");
+        };
+        let _ = reply.send(Response::ok(vec!["listed"]));
+        assert_eq!(asked.await.expect("answered").status(), StatusCode::NOT_MODIFIED, "built again, but the same");
     }
 
     #[test]

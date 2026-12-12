@@ -309,7 +309,7 @@ impl Digest {
                             _ => {}
                         }
                     }
-                    if emit && let Some(body) = entry.searchable_text().filter(|body| !body.trim().is_empty()) {
+                    if emit && let Some(body) = entry.indexed_text().filter(|body| !body.trim().is_empty()) {
                         rows.push(Row::Text { thread, kind: entry.kind().to_owned(), body, time_ms });
                     }
                 });
