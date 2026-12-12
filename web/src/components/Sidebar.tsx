@@ -977,12 +977,14 @@ export const Sidebar = memo(function Sidebar() {
   const reviews = mine.filter((thread) => thread.review).length
   const unreadInbox = (inbox.data ?? []).filter((entry) => !entry.read).length
   const scroll = useSidebarScroll()
+  // No scroll anchoring: a long list's rows and spacers change as it's scrolled, and the browser kept the anchor it
+  // picked in place by moving the list far from where it was scrolled.
   return (
     <SidebarScroll.Provider value={scroll}>
       <nav
         ref={scroll.scroll}
         aria-label="projects"
-        className="flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-2.5 pb-2 text-ui [&>*]:shrink-0"
+        className="flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-2.5 pb-2 text-ui [overflow-anchor:none] [&>*]:shrink-0"
       >
         {/* The workspace is the sidebar's title: everything under it is in it (ADR 0115). */}
         <div className="flex items-center pb-2">

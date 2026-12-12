@@ -74,7 +74,12 @@ function Virtual<T>({
   at.current = ids
   useEffect(() => {
     const index = open === null ? undefined : at.current.get(open)
-    if (index !== undefined) virtual.scrollToIndex(index, { align: 'auto' })
+    if (index === undefined) return
+    // Drawn, it's brought into view once; the virtualizer's own scroll keeps correcting for frames after, and would
+    // pull the list back from where the person scrolls it meanwhile.
+    const drawn = list.current?.querySelector(`:scope > [data-index="${index}"]`)
+    if (drawn) drawn.scrollIntoView?.({ block: 'nearest' })
+    else virtual.scrollToIndex(index, { align: 'auto' })
   }, [open, virtual])
   const items = virtual.getVirtualItems()
   const before = items.length > 0 ? items[0]!.start - margin : 0
