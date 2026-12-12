@@ -38,6 +38,8 @@ In a Claude Code cloud session (4 cores), on stores generated and warmed by this
 | `real.search.threads`, `full` | 14.3 ms | 17.3 ms |
 | a search's peak memory, `full` | 11.7 to 13 GiB (#676, #687) | none: the daemon's high-water mark stayed at the 655 MB it reached at start, and a search took 0.12 s, measured by hand on a copy of the store |
 
+**The real-shaped store is kept for the build that warmed it** (amending ADR 0175, which kept it by profile, scale and generator version). A store warmed by an older `silt` has digests without placings and search rows without times or kinds, which the newer build takes as current: each start then measured the first search after an update, 444 ms at `ci` rather than 27 ms. The cached store's key now includes a hash of the `silt` binary, and a store of the same scale kept for another build is removed when a new one is generated.
+
 ## Consequences
 - A search reads no family when the digests hold placings: it costs the index's query, the servers', and picking the hits.
 - The first search on a store whose digests predate this reads the families its hits are in once, one window at a time; each digest keeps what was read.

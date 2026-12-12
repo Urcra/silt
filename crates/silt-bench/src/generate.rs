@@ -394,6 +394,11 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// first time it's asked for, then started once and stopped as a daemon
 /// leaves it: its digests and search index written, its checkouts scanned.
 /// Built in place, as the store names its clones by their paths.
+///
+/// It's kept for the `silt` that warmed it: another build may write
+/// digests or search rows another way, and a store warmed by an older one
+/// would measure its first start after an update, not its steady state.
+/// Stores of the same scale kept for another build are removed.
 pub async fn cached(
     fixtures: &Path,
     profile: &Profile,
@@ -402,11 +407,15 @@ pub async fn cached(
 ) -> Result<(PathBuf, Generated), Exn<BenchError>> {
     let failed = || BenchError("cannot generate the real-shaped store".into());
     let json = serde_json::to_vec(profile).or_raise(failed)?;
-    let key = fnv1a(&json) ^ u64::from(GENERATOR);
-    let dir = fixtures.join(format!("real-shape-{scale:?}-{key:016x}").to_lowercase());
+    let warmed_by = fs::read(silt).or_raise(|| BenchError(format!("cannot read {}", silt.display())))?;
+    let key = fnv1a(&json) ^ u64::from(GENERATOR) ^ fnv1a(&warmed_by).rotate_left(1);
+    let prefix = format!("real-shape-{scale:?}-").to_lowercase();
+    let dir = fixtures.join(format!("{prefix}{key:016x}"));
     if !dir.join(READY).is_file() {
-        if dir.exists() {
-            fs::remove_dir_all(&dir).or_raise(failed)?;
+        for entry in fs::read_dir(fixtures).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                fs::remove_dir_all(entry.path()).or_raise(failed)?;
+            }
         }
         eprintln!("silt-bench: generating a store shaped like the profile at {scale:?} scale in {}", dir.display());
         let plan = Plan::new(profile, scale);
