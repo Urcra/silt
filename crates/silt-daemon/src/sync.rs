@@ -54,9 +54,10 @@ impl Core {
     /// The deltas recorded here that their servers don't have yet, of the
     /// families held or digested: counting the rest would load them.
     fn unpushed_deltas(&self) -> u64 {
+        let remotes = self.remotes_of();
         self.syncs
             .iter()
-            .filter(|(family, _)| self.remote_of(**family).is_some())
+            .filter(|(family, _)| remotes.contains_key(*family))
             .filter_map(|(family, sync)| {
                 let len = match self.families.loaded(family) {
                     Some(held) => held.log_len(),
@@ -118,10 +119,6 @@ impl Core {
         });
     }
 
-    pub(crate) fn family_ids(&self) -> Vec<FamilyId> {
-        self.families.ids()
-    }
-
     /// Starts any push, pull or listing that is due.
     pub(crate) fn drive_sync(&mut self) {
         self.drive_leaves();
@@ -161,10 +158,7 @@ impl Core {
                 });
             }
         }
-        for family in self.family_ids() {
-            let Some(remote) = self.remote_of(family).cloned() else {
-                continue;
-            };
+        for (family, remote) in self.remotes_of() {
             if self.pull_paused.get(&family).is_some_and(|(until, _)| Instant::now() < *until) {
                 continue;
             }
@@ -211,11 +205,12 @@ impl Core {
                 return;
             }
         };
+        let mut remotes = self.remotes_of();
         let mut families: Vec<(FamilyId, u64)> = stored
             .into_iter()
             .filter_map(|(family, last)| Some((family, u64::try_from(last).ok()? + 1)))
             .filter(|(family, len)| {
-                self.remote_of(*family).is_some()
+                remotes.contains_key(family)
                     && self.syncs.get(family).is_none_or(|sync| !sync.pushing() && sync.pushed() < *len)
             })
             .collect();
@@ -231,7 +226,7 @@ impl Core {
             if in_flight >= PUSHES_IN_FLIGHT {
                 break;
             }
-            let Some(remote) = self.remote_of(family).cloned() else {
+            let Some(remote) = remotes.remove(&family) else {
                 continue;
             };
             let Some(job) = self.next_push(family, len) else {
@@ -636,13 +631,14 @@ impl Core {
                 warn!(%error, "could not record where a family syncs");
             }
         }
-        let deleted: Vec<ThreadId> = listing.deleted.iter().copied().filter(|thread| self.homed_at(*thread, server)).collect();
-        let purged: Vec<ThreadId> = listing.purged.iter().copied().filter(|thread| self.homed_at(*thread, server)).collect();
-        let own: Vec<_> = listing
-            .families
-            .iter()
-            .filter(|family| self.remote_of(family.id).is_some_and(|remote| remote.config.url == server))
-            .collect();
+        // Where each family syncs, read once for the whole listing: asking
+        // family by family reads every thread for each.
+        let homed = self.homed_threads(server);
+        let deleted: Vec<ThreadId> = listing.deleted.iter().copied().filter(|thread| homed.contains(thread)).collect();
+        let purged: Vec<ThreadId> = listing.purged.iter().copied().filter(|thread| homed.contains(thread)).collect();
+        let remotes = self.remotes_of();
+        let own: Vec<_> =
+            listing.families.iter().filter(|family| remotes.get(&family.id).is_some_and(|remote| remote.config.url == server)).collect();
         for family in own {
             let sync = self.syncs.entry(family.id).or_default();
             let before = sync.view();
@@ -656,10 +652,11 @@ impl Core {
         let before = self.heard().then(|| self.listed_state());
         let remote_threads: HashSet<_> = listing.threads.iter().map(|thread| thread.id).collect();
         self.follow_trash(&deleted, &purged, &remote_threads, requested).await;
+        let homed = self.homed_threads(server);
         let mut visibility: HashMap<ThreadId, silt_proto::Visibility> = self
             .visibility
             .iter()
-            .filter(|(thread, _)| !self.homed_at(**thread, server))
+            .filter(|(thread, _)| !homed.contains(*thread))
             .map(|(thread, seen)| (*thread, seen.clone()))
             .collect();
         visibility.extend(listing.visibility);
@@ -718,12 +715,11 @@ impl Core {
         if before.is_some_and(|before| self.listed_state() != before) {
             self.announce(crate::protocol::BusEvent::Threads);
         }
+        let homed = self.homed_threads(server);
         let unregistered: Vec<ThreadRecord> = self
             .threads
             .values()
-            .filter(|thread| {
-                self.homed_at(thread.id, server) && !remote_threads.contains(&thread.id) && !self.deleted.contains(&thread.id)
-            })
+            .filter(|thread| homed.contains(&thread.id) && !remote_threads.contains(&thread.id) && !self.deleted.contains(&thread.id))
             .cloned()
             .collect();
         for thread in unregistered {

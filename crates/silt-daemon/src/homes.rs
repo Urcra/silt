@@ -1,10 +1,11 @@
 //! Where each family syncs (ADR 0032): one of the servers this machine is
 //! signed in to, or this machine only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
+use silt_store::ThreadRecord;
 use silt_types::{DeviceId, FamilyId, ThreadId};
-use silt_workspace::{Why, Workspace};
+use silt_workspace::{Why, Workspace, Workspaces};
 
 use crate::core::{Core, CoreError};
 use crate::remote::Remote;
@@ -42,8 +43,44 @@ impl Core {
     /// family given none. `None` for this machine only, or for a home
     /// signed out of.
     pub(crate) fn remote_of(&self, family: FamilyId) -> Option<&Remote> {
+        let all = self.workspaces.is_some().then(|| self.workspaces());
+        let record = self.threads.values().find(|record| record.family == family);
+        self.remote_with(all.as_ref(), family, record)
+    }
+
+    /// [`Self::remote_of`] every family that has one, reading the threads
+    /// and the workspaces once rather than once a family: for what goes
+    /// through every family, as sync does at each tick.
+    pub(crate) fn remotes_of(&self) -> HashMap<FamilyId, Remote> {
+        let all = self.workspaces.is_some().then(|| self.workspaces());
+        let mut records: HashMap<FamilyId, &ThreadRecord> = HashMap::new();
+        for record in self.threads.values() {
+            records.entry(record.family).or_insert(record);
+        }
+        let mut families: BTreeSet<FamilyId> = self.families.ids().into_iter().collect();
+        families.extend(records.keys());
+        families
+            .into_iter()
+            .filter_map(|family| Some((family, self.remote_with(all.as_ref(), family, records.get(&family).copied())?.clone())))
+            .collect()
+    }
+
+    /// The threads that sync with the server at `url`: [`Self::homed_at`]
+    /// of every thread at once.
+    pub(crate) fn homed_threads(&self, url: &str) -> std::collections::HashSet<ThreadId> {
+        let remotes = self.remotes_of();
+        self.threads
+            .values()
+            .filter(|record| remotes.get(&record.family).is_some_and(|remote| remote.config.url == url))
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// [`Self::remote_of`] the family, given every workspace when the person
+    /// made any and one of its threads.
+    fn remote_with(&self, all: Option<&Workspaces>, family: FamilyId, record: Option<&ThreadRecord>) -> Option<&Remote> {
         // Whatever home it had before, a Local only workspace's family stays here (ADR 0092).
-        let workspace = self.workspaces.is_some().then(|| self.family_workspace(family));
+        let workspace = all.map(|all| self.family_workspace_in(all, family, record));
         if workspace.as_ref().is_some_and(|workspace| workspace.policy.local_only) {
             return None;
         }
@@ -54,27 +91,19 @@ impl Core {
         }?;
         // A project an org claims syncs with its server only, whatever home
         // its family had before the claim (ADR 0172).
-        if let Some(server) = workspace.as_ref().and_then(Workspace::org_server)
+        if let (Some(all), Some(server)) = (all, workspace.as_ref().and_then(Workspace::org_server))
             && server != remote.config.url
-            && self.family_claimed(family)
+            && record.is_some_and(|record| all.claimants(&record.repo).next().is_some())
         {
             return None;
         }
         // Nor does a thread go to a server whose org doesn't take it.
-        if let Some(record) = self.threads.values().find(|record| record.family == family)
+        if let Some(record) = record
             && !self.server_takes(&remote.config.url, &record.repo)
         {
             return None;
         }
         Some(remote)
-    }
-
-    fn family_claimed(&self, family: FamilyId) -> bool {
-        let all = self.workspaces();
-        self.threads
-            .values()
-            .find(|record| record.family == family)
-            .is_some_and(|record| all.claimants(&record.repo).next().is_some())
     }
 
     /// [`Self::remote_of`] the thread's family.
