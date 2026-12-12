@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, Mutex};
 
 use silt_checkout::{
-    Bridge, DiskAction, DiskContent, DiskEntry, DiskFile, ImportFile, TEXT_LIMIT, TextBase, import, text_base_hash,
+    Bridge, BridgeError, DiskAction, DiskContent, DiskEntry, DiskFile, ImportFile, TEXT_LIMIT, TextBase, import, text_base_hash,
 };
-use silt_log::{Author, Base, Content, Delta, Family, FileView, Op};
+use silt_crdt::CausalError;
+use silt_log::{Author, Base, Content, Delta, Family, FileView, LogError, Op};
 use silt_types::{ActorId, BlobHash, GitOid, ThreadId};
 
 const THREAD: ThreadId = ThreadId(1);
@@ -697,4 +698,157 @@ fn new_text_of_any_length_is_a_base_with_no_insert() {
         store(ingested.bases);
         assert_eq!(family_text(&family, path), text);
     }
+}
+
+/// A branch switch rewrites every file, twice. Files nothing else changed
+/// are edited from the thread's head, so the head stays one id wide and so
+/// do the versions the checkout keeps: based on the version each file was
+/// last recorded at, every file would leave the head one concurrent id
+/// wider, and recording n files would cost n² (#670).
+#[test]
+fn rewriting_many_files_keeps_the_head_one_id_wide() {
+    let mut family = Family::new();
+    let mut a = Checkout::new(1, &family);
+    let mut b = Checkout::new(2, &family);
+    let paths: Vec<String> = (0..200).map(|n| format!("src/{}/file{n}.rs", n % 7)).collect();
+    for round in 0..3 {
+        let mut deltas = Vec::new();
+        for path in &paths {
+            deltas.extend(a.edit(&mut family, path, Some(&format!("// {path}, round {round}\n"))));
+            assert_eq!(family.thread_head(THREAD).len(), 1, "{path}, round {round}");
+        }
+        assert!(deltas.iter().all(|delta| delta.parents.len() <= 1), "no delta merges concurrent edits");
+        b.sync(&family, &deltas);
+    }
+    assert!(a.bridge.entries().values().all(|entry| entry.version.len() == 1));
+    assert_eq!(b.disk, a.disk);
+
+    // One file changed by the other checkout meanwhile still merges.
+    let theirs = b.edit(&mut family, &paths[0], Some("// theirs\n// src/0/file0.rs, round 2\n"));
+    let ours = a.edit(&mut family, &paths[0], Some("// src/0/file0.rs, round 2\n// ours\n"));
+    a.sync(&family, &theirs);
+    b.sync(&family, &ours);
+    assert_eq!(a.disk[&paths[0]], "// theirs\n// src/0/file0.rs, round 2\n// ours\n");
+    assert_eq!(b.disk, a.disk);
+}
+
+/// Forks `THREAD` into `fork`, with a checkout of its own.
+fn fork_with_checkout(family: &mut Family, fork: ThreadId, actor: u128) -> Checkout {
+    let fork_delta =
+        family.delta(ActorId(100), fork, Author::User, 0, family.thread_head(THREAD), silt_log::Op::Fork { from: THREAD });
+    family.apply(fork_delta, &mut bases()).expect("forks");
+    Checkout::on_thread(actor, fork, family)
+}
+
+/// Merges `from` into `into`, as pulling a fork or merging it back does.
+fn merge(family: &mut Family, into: ThreadId, from: ThreadId) -> Delta {
+    let parents = family.thread_head(into).ids().iter().chain(family.thread_head(from).ids()).copied().collect();
+    let merged = family.delta(ActorId(100), into, Author::User, 0, parents, silt_log::Op::Merge { from, mr: None });
+    family.apply(merged.clone(), &mut bases()).expect("merges");
+    merged
+}
+
+/// A family rebuilt from `family`'s log, as another machine holds it.
+fn replayed(family: &Family) -> Family {
+    let mut copy = Family::new();
+    for delta in family.log() {
+        copy.apply(delta.clone(), &mut bases()).expect("replays");
+    }
+    copy
+}
+
+/// An edit the source thread's checkout makes from its head (ADR 0186),
+/// concurrent with a fork's edit to the same file, merges with it as an
+/// edit based on the version the disk last matched did.
+#[test]
+fn an_edit_from_the_head_merges_with_a_forks_edit_to_the_same_file() {
+    let mut family = imported_family();
+    let mut source = Checkout::new(1, &family);
+    let mut forked = fork_with_checkout(&mut family, ThreadId(2), 3);
+    let original = bases()[&Base::Git(oid(1))].clone();
+    assert_eq!(original, "fn main() {\n    println!(\"hi\");\n}\n");
+
+    let theirs = forked.edit(&mut family, "src/main.rs", Some("// forked\nfn main() {\n    println!(\"hi\");\n}\n"));
+    // The source's head moves on past the version its disk last matched
+    // src/main.rs at.
+    source.edit(&mut family, "README.md", Some("# readme\nmoved on\n"));
+    let head_before = family.thread_head(THREAD);
+    let ours = source.edit(&mut family, "src/main.rs", Some("fn main() {\n    println!(\"hi\");\n}\n// source\n"));
+    assert!(
+        ours.iter().all(|delta| delta
+            .parents
+            .ids()
+            .iter()
+            .all(|id| family.graph().is_ancestor(*id, &head_before) || ours.iter().any(|earlier| earlier.span.contains(*id)))),
+        "edited from the source's head"
+    );
+    assert_eq!(
+        source.disk["src/main.rs"], "fn main() {\n    println!(\"hi\");\n}\n// source\n",
+        "the fork's edit stays on the fork"
+    );
+
+    let merged = merge(&mut family, THREAD, ThreadId(2));
+    let mut pulled: Vec<Delta> = theirs.clone();
+    pulled.push(merged);
+    source.sync(&family, &pulled);
+    let both = "// forked\nfn main() {\n    println!(\"hi\");\n}\n// source\n";
+    assert_eq!(source.disk["src/main.rs"], both);
+
+    let back = merge(&mut family, ThreadId(2), THREAD);
+    let mut pushed: Vec<Delta> = ours.clone();
+    pushed.push(back);
+    forked.sync(&family, &pushed);
+    assert_eq!(forked.disk["src/main.rs"], both);
+
+    let elsewhere = replayed(&family);
+    assert_eq!(Checkout::new(5, &elsewhere).disk["src/main.rs"], both, "another machine reads the same");
+}
+
+/// Two inserts at the same place, one from the source's head and one from
+/// a fork, both survive the merge, and every replica orders them alike:
+/// which comes first is a tie broken by their actors.
+#[test]
+fn inserts_at_one_place_from_a_head_and_a_fork_both_survive_alike_everywhere() {
+    let mut family = imported_family();
+    let mut source = Checkout::new(1, &family);
+    let mut forked = fork_with_checkout(&mut family, ThreadId(2), 3);
+    let theirs = forked.edit(&mut family, "README.md", Some("# readme\nfork line\n"));
+    let ours = source.edit(&mut family, "README.md", Some("# readme\nsource line\n"));
+    let mut pulled = theirs;
+    pulled.push(merge(&mut family, THREAD, ThreadId(2)));
+    source.sync(&family, &pulled);
+    let text = source.disk["README.md"].clone();
+    assert!(
+        text == "# readme\nfork line\nsource line\n" || text == "# readme\nsource line\nfork line\n",
+        "both lines, whole: {text:?}"
+    );
+    let mut pushed = ours;
+    pushed.push(merge(&mut family, ThreadId(2), THREAD));
+    forked.sync(&family, &pushed);
+    assert_eq!(forked.disk["README.md"], text);
+    assert_eq!(Checkout::new(5, &replayed(&family)).disk["README.md"], text);
+}
+
+/// A checkout whose own later edits reached the family without it, as when
+/// Silt's data was restored from a backup and they were pulled back, is
+/// refused with a broken chain of its own deltas, which recovers the family
+/// into a fork, rather than making them again from the version it kept.
+#[test]
+fn edits_of_a_checkout_older_than_its_own_edits_are_refused() {
+    let mut family = imported_family();
+    let mut a = Checkout::new(1, &family);
+    a.edit(&mut family, "README.md", Some("# readme\none\n"));
+    let backup = a.bridge.clone();
+    a.edit(&mut family, "README.md", Some("# readme\none\ntwo\n"));
+
+    a.bridge = backup;
+    let refused = a.bridge.ingest(
+        &mut family,
+        &mut bases(),
+        "README.md",
+        Some(Checkout::file("# readme\none\ntwo\nthree\n")),
+        &Author::User,
+        0,
+    );
+    assert!(matches!(refused, Err(BridgeError::Log(LogError::Causal(CausalError::BrokenActorChain { .. })))), "{refused:?}");
 }
