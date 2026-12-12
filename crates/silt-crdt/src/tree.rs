@@ -478,6 +478,31 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_moves_are_read_without_the_rest() {
+        let mut events = vec![create(id(1, 0), InodeKind::Dir, Parent::Root, "d")];
+        events.extend((1..1200).map(|lamport| mv(id(1, lamport), id(1, 0), Parent::Root, &format!("d{}", lamport % 7))));
+        let mut tree = apply_all(&events[..1000]);
+        tree.seal();
+        for event in &events[1000..] {
+            tree.apply(event).expect("applies");
+        }
+        let stamps = |from: Stamp| {
+            let mut seen = Vec::new();
+            tree.log.for_each_from(from, |entry| seen.push(entry.stamp));
+            seen
+        };
+        let all = stamps(Stamp::from(id(0, 0)));
+        assert_eq!(all.len(), 1200);
+        for lamport in [0, 1, 255, 256, 257, 511, 999, 1000, 1001, 1199, 1200] {
+            let from = Stamp::from(id(1, lamport));
+            let expected: Vec<Stamp> = all.iter().copied().filter(|stamp| *stamp >= from).collect();
+            assert_eq!(stamps(from), expected, "from {lamport}");
+            assert_eq!(tree.log.contains(from), lamport < 1200, "{lamport}");
+        }
+        assert!(!tree.log.contains(Stamp::from(id(2, 500))), "between two sealed entries");
+    }
+
+    #[test]
     fn views_and_late_operations_read_a_sealed_log_as_an_open_one() {
         let open = moved_about();
         let mut sealed = moved_about();

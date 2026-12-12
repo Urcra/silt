@@ -16,6 +16,9 @@ pub(super) struct MoveLog {
     sealed: Vec<u8>,
     sealed_len: usize,
     sealed_last: Option<Stamp>,
+    /// Every [`INDEXED_EVERY`]th sealed entry's stamp and where it starts,
+    /// so a reader of the newest entries needn't decode those before.
+    index: Vec<(Stamp, usize)>,
     /// The entries after them, decoded.
     open: Vec<LogEntry>,
 }
@@ -26,16 +29,20 @@ impl MoveLog {
     pub(super) fn from_sealed(sealed: &[u8], len: usize) -> Result<Self, postcard::Error> {
         let mut rest = sealed;
         let mut last = None;
-        for _ in 0..len {
+        let mut index = Vec::with_capacity(len / INDEXED_EVERY + 1);
+        for at in 0..len {
             let (entry, after) = postcard::take_from_bytes::<LogEntry>(rest)?;
             if last.is_some_and(|last| entry.stamp <= last) {
                 return Err(postcard::Error::DeserializeBadEncoding);
+            }
+            if at % INDEXED_EVERY == 0 {
+                index.push((entry.stamp, sealed.len() - rest.len()));
             }
             last = Some(entry.stamp);
             rest = after;
         }
         let used = sealed.len() - rest.len();
-        Ok(Self { sealed: sealed[..used].to_vec(), sealed_len: len, sealed_last: last, open: Vec::new() })
+        Ok(Self { sealed: sealed[..used].to_vec(), sealed_len: len, sealed_last: last, index, open: Vec::new() })
     }
 
     pub(super) fn len(&self) -> usize {
@@ -54,9 +61,7 @@ impl MoveLog {
         if self.sealed_last.is_none_or(|sealed| stamp > sealed) {
             return self.open.binary_search_by(|entry| entry.stamp.cmp(&stamp)).is_ok();
         }
-        let mut found = false;
-        self.for_each_sealed(|entry| found |= entry.stamp == stamp);
-        found
+        self.sealed_from(stamp).next().is_some_and(|entry| entry.stamp == stamp)
     }
 
     /// Takes out the entries stamped after `stamp`, in order. Every
@@ -82,13 +87,35 @@ impl MoveLog {
         self.open.iter().for_each(visit);
     }
 
+    /// The entries stamped at or after `lower`, in stamp order: the newest
+    /// part of the log, decoding at most [`INDEXED_EVERY`] entries before it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "a view rewound from the tree as it is reads only these (#710)"))]
+    pub(super) fn for_each_from(&self, lower: Stamp, mut visit: impl FnMut(&LogEntry)) {
+        self.sealed_from(lower).for_each(|entry| visit(&entry));
+        let start = self.open.partition_point(|entry| entry.stamp < lower);
+        self.open[start..].iter().for_each(visit);
+    }
+
     fn for_each_sealed(&self, mut visit: impl FnMut(&LogEntry)) {
-        let mut rest = self.sealed.as_slice();
-        for _ in 0..self.sealed_len {
+        self.sealed_entries(0, 0).for_each(|entry| visit(&entry));
+    }
+
+    /// The sealed entries stamped at or after `lower`, from the indexed
+    /// entry before them.
+    fn sealed_from(&self, lower: Stamp) -> impl Iterator<Item = LogEntry> + '_ {
+        let mark = self.index.partition_point(|(stamp, _)| *stamp <= lower).saturating_sub(1);
+        let (at, offset) = self.index.get(mark).map_or((0, 0), |(_, offset)| (mark * INDEXED_EVERY, *offset));
+        self.sealed_entries(at, offset).skip_while(move |entry| entry.stamp < lower)
+    }
+
+    /// The sealed entries from the `at`th, which starts at `offset`.
+    fn sealed_entries(&self, at: usize, offset: usize) -> impl Iterator<Item = LogEntry> + '_ {
+        let mut rest = &self.sealed[offset..];
+        (at..self.sealed_len).map(move |_| {
             let (entry, after) = postcard::take_from_bytes::<LogEntry>(rest).expect("sealed entries were checked to decode");
-            visit(&entry);
             rest = after;
-        }
+            entry
+        })
     }
 
     /// Encodes the decoded entries after the sealed ones.
@@ -97,7 +124,10 @@ impl MoveLog {
             return;
         }
         let mut sealed = std::mem::take(&mut self.sealed);
-        for entry in &self.open {
+        for (at, entry) in (self.sealed_len..).zip(&self.open) {
+            if at % INDEXED_EVERY == 0 {
+                self.index.push((entry.stamp, sealed.len()));
+            }
             sealed = postcard::to_extend(entry, sealed).expect("a move log entry encodes");
         }
         sealed.shrink_to_fit();
@@ -125,6 +155,9 @@ impl MoveLog {
         Ok(out)
     }
 }
+
+/// How far apart the sealed entries the index points at are.
+const INDEXED_EVERY: usize = 256;
 
 impl std::fmt::Debug for MoveLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
