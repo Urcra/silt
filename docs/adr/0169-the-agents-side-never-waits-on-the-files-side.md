@@ -4,6 +4,7 @@
 - Date: 2026-12-07
 - Amends: [ADR 0128](0128-a-pages-views-go-ahead-of-an-agents-capture.md) (one core for everything, its views answered between steps)
 - Builds on: [ADR 0018](0018-daemon-optional-capture.md), [ADR 0127](0127-switching-threads-waits-for-nothing-else.md), [ADR 0143](0143-capture-reads-files-off-the-core.md)
+- Amended by: [ADR 0196](0196-every-hook-waits-for-the-files-side-for-at-most-half-a-second.md): every hook waits for the files' side for at most half a second
 
 ## Context
 The daemon's core handles every event one at a time: the web UI's requests, `silt` commands, hooks, file changes, ACP agents' events and sync. ADR 0127, 0128 and 0143 took pieces of long work off it. ADR 0128 lets a page's views go ahead, but only where long work stops to answer them.
