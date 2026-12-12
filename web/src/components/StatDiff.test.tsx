@@ -84,10 +84,7 @@ test('a diff too large to read whole draws only the files in view, and reads onl
 }, 20_000)
 
 test('a filter is asked of the daemon, which lists only the files it matches', async () => {
-  const asked = daemon(
-    [...ONE, { path: 'src/b.rs', old_path: null, added: 1, removed: 0, binary: false, size: 40 }],
-    'fn b() {}',
-  )
+  const asked = daemon([...ONE, { path: 'src/b.rs', old_path: null, added: 1, removed: 0, binary: false, size: 40 }], 'fn b() {}')
   render(
     <QueryClientProvider client={new QueryClient()}>
       <div style={{ overflowY: 'auto' }}>

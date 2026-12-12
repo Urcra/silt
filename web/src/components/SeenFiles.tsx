@@ -74,7 +74,11 @@ function SeenRow({ file, picked, link, onSeen }: RowProps & { file: SeenFile }) 
       {onSeen && <SeenBox file={file} onSeen={onSeen} />}
       {link(file.path)}
       {file.added !== undefined && (
-        <Counts added={file.added} removed={file.removed ?? 0} binary={badgeOf(file.binary ?? false, file.unrecorded, file.notKept)} />
+        <Counts
+          added={file.added}
+          removed={file.removed ?? 0}
+          binary={badgeOf(file.binary ?? false, file.unrecorded, file.notKept)}
+        />
       )}
       {file.note && <span className={cx('basis-full font-sans', onSeen && 'pl-5')}>{file.note}</span>}
     </div>
