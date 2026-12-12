@@ -384,6 +384,9 @@ pub struct Core {
     pub(crate) heads: HashMap<CheckoutId, GitOid>,
     /// What each checkout's HEAD files looked like then.
     pub(crate) head_stamps: HashMap<CheckoutId, silt_git::HeadStamp>,
+    /// Checkouts whose commit is checked once their family is loaded: the
+    /// files' side doesn't wait for a load in its tick.
+    pub(crate) commits_waiting: HashSet<CheckoutId>,
     pub(crate) kept: crate::memory::Kept,
     /// When eviction last ran and what it freed, since the daemon started.
     pub(crate) blob_check: crate::memory::BlobCheck,
@@ -1039,6 +1042,7 @@ impl Core {
             sync_errors: HashMap::new(),
             heads: HashMap::new(),
             head_stamps: HashMap::new(),
+            commits_waiting: HashSet::new(),
             kept: crate::memory::Kept::default(),
             blob_check: Default::default(),
             digests: HashMap::new(),
@@ -3893,18 +3897,38 @@ impl Core {
         let ids: Vec<CheckoutId> = self.checkouts.keys().copied().collect();
         self.pulse.note("checkouts", ids.len() as u64);
         for id in ids {
-            if let Err(error) = self.check_commit(id).await {
+            if let Err(error) = self.check_commit(id, Defer::UntilLoaded).await {
                 warn!(%error, checkout = %id, "could not record a new commit");
             }
         }
         Ok(())
     }
 
+    /// Checks the checkout's commit in a turn of its own once its family is
+    /// loaded, as a request waits for the family it names.
+    fn check_commit_once_loaded(&mut self, id: CheckoutId, family: FamilyId) {
+        if !self.commits_waiting.insert(id) {
+            return;
+        }
+        self.pulse.note("commits_waiting_for_loads", 1);
+        let job: crate::sides::Job = Box::new(move |core| {
+            Box::pin(async move {
+                core.commits_waiting.remove(&id);
+                if core.checkouts.contains_key(&id)
+                    && let Err(error) = core.check_commit(id, Defer::No).await
+                {
+                    warn!(%error, checkout = %id, "could not record a new commit");
+                }
+            })
+        });
+        let _ = self.events.send(Event::JobFor { family, job });
+    }
+
     /// Records the checkout's HEAD when it differs from the last commit its
     /// thread has, which also catches commits made while the daemon was
     /// down. The head is remembered only once it is recorded, so a failure
     /// is retried next time.
-    async fn check_commit(&mut self, id: CheckoutId) -> Result<(), CoreError> {
+    async fn check_commit(&mut self, id: CheckoutId, defer: Defer) -> Result<(), CoreError> {
         self.follow_git_init(id);
         let checkout = &self.checkouts[&id];
         // Taken first, so a commit made while HEAD is read changes it.
@@ -3916,8 +3940,13 @@ impl Core {
             return Ok(());
         };
         let (family_id, thread) = (checkout.family, checkout.record.thread);
+        let unheld = defer == Defer::UntilLoaded && self.unheld(family_id);
         let known = match self.heads.get(&id) {
             Some(known) => Some(*known),
+            None if unheld && self.digested(family_id).is_none() => {
+                self.check_commit_once_loaded(id, family_id);
+                return Ok(());
+            }
             None => {
                 if self.digested(family_id).is_none() {
                     self.pulse.note("commits_read_from_logs", 1);
@@ -3928,6 +3957,11 @@ impl Core {
         if known == Some(head) {
             self.heads.insert(id, head);
             self.head_stamps.insert(id, stamp);
+            return Ok(());
+        }
+        // Recording the commit writes to the family.
+        if unheld {
+            self.check_commit_once_loaded(id, family_id);
             return Ok(());
         }
         let branch = checkout.repo.head_branch()?;
@@ -4586,6 +4620,14 @@ fn settled(mtime_ns: i64, now_ms: i64) -> bool {
 }
 
 /// What was found at a path that changed in a checkout.
+/// Whether a commit's check waits for its family to be loaded, in a turn
+/// of its own, rather than loading it in this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Defer {
+    UntilLoaded,
+    No,
+}
+
 enum Probe {
     /// The checkout's root, with the files under it.
     Root(Vec<ListedFile>),

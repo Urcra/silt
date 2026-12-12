@@ -208,7 +208,7 @@ impl Core {
     }
 
     /// Whether the family is known here but not held, and can be loaded.
-    fn unheld(&self, family: FamilyId) -> bool {
+    pub(crate) fn unheld(&self, family: FamilyId) -> bool {
         self.families.knows(&family) && !self.families.is_loaded(&family) && self.families.loader().is_some()
     }
 

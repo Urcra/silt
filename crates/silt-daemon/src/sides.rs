@@ -230,7 +230,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use serde_json::json;
-    use silt_log::{ConvOp, Delta, Op, TurnMark};
+    use silt_log::{ConvOp, Delta, GitOp, Op, TurnMark};
     use silt_store::Store;
     use silt_types::{ActorId, DeltaSpan, FamilyId, ThreadId};
 
@@ -660,6 +660,29 @@ pub(crate) mod tests {
             let family = pair.agent.families.get(&pair.family).expect("held");
             let paths = family.thread_view(pair.thread).paths().len();
             assert_eq!(paths, 1 + 2 * 6, "every file made is recorded once");
+        });
+    }
+
+    #[test]
+    fn a_commit_is_recorded_once_its_family_is_loaded_rather_than_in_the_tick() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            pair.settle().await;
+            pair.files.check_commits().await.expect("checks");
+            std::fs::write(pair.root.join("README.md"), "more\n").expect("writes");
+            git(&pair.root, &["add", "."]);
+            git(&pair.root, &["commit", "-q", "-m", "more"]);
+            // As a daemon that started since knows the family: by its clone.
+            pair.files.families.know(pair.family, Some(pair.root.clone()));
+            pair.files.let_go(pair.family);
+            assert!(!pair.files.families.is_loaded(&pair.family));
+
+            pair.files.check_commits().await.expect("checks");
+            assert!(!pair.files.families.is_loaded(&pair.family), "the tick doesn't wait for the family to load");
+            pair.settle().await;
+            let commits = pair.log().iter().filter(|delta| matches!(delta.op, Op::Git(GitOp::Committed { .. }))).count();
+            assert_eq!(commits, 1, "recorded in a turn of its own once the family was loaded");
+            assert!(pair.files.commits_waiting.is_empty());
         });
     }
 }
