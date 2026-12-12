@@ -229,6 +229,8 @@ struct Shared {
     link_misses: std::sync::Mutex<Vec<std::time::Instant>>,
     /// Merge requests as a device of each person last showed them.
     mr_views: Mutex<HashMap<relayed::MrView, (std::time::Instant, serde_json::Value)>>,
+    /// Merge requests' changes as a device last computed them (ADR 0192).
+    kept_mr_views: Mutex<relayed::KeptViews>,
     /// Password checks: how many run at once, and recent failures by name.
     passwords: accounts::PasswordChecks,
     /// Families whose pull request comments may need an update (ADR 0042).
@@ -319,6 +321,7 @@ impl Server {
                 vapid,
                 link_misses: std::sync::Mutex::new(Vec::new()),
                 mr_views: Mutex::new(HashMap::new()),
+                kept_mr_views: Mutex::default(),
                 passwords: accounts::PasswordChecks::default(),
                 bridge,
                 frames: std::sync::Mutex::default(),
