@@ -263,11 +263,23 @@ impl RoomSlot {
 
 pub(crate) type SharedRoom = Arc<Mutex<RoomSlot>>;
 
-/// What the index's writer is asked to do.
+/// What the server's writer is asked to do.
 enum IndexJob {
     Write(index::Indexed),
+    /// A push's deltas, answered with the stored `seq` before them once
+    /// they're committed.
+    Store(Store),
     /// Answers once everything queued before it is written.
     Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+struct Store {
+    family: FamilyId,
+    user: UserId,
+    claims: Vec<silt_types::ActorId>,
+    /// The deltas as stored, in order.
+    encoded: Vec<Vec<u8>>,
+    stored: tokio::sync::oneshot::Sender<Result<i64, ServerError>>,
 }
 
 /// Index writes queued before pushes wait for room in the queue.
@@ -275,38 +287,72 @@ const INDEX_QUEUE: usize = 512;
 /// Index writes taken together into one transaction, at most.
 const INDEX_BATCH: usize = 256;
 
-/// Writes queued index rows, as many as are waiting in one transaction:
-/// one per push held every push behind the one before (#743). A failed
-/// write leaves the families behind their stored deltas, which the next
-/// start catches up on.
+/// Writes what pushes queued, their deltas and their index rows, as many as
+/// are waiting in one transaction: one transaction per push, and another
+/// for its index, held every push behind the one before (#743). Each push's
+/// deltas go in under a savepoint of their own, so one that fails fails
+/// alone. A failed index write leaves the families behind their stored
+/// deltas, which the next start catches up on.
 async fn write_index_queue(db: SqlitePool, mut jobs: tokio::sync::mpsc::Receiver<IndexJob>) {
     while let Some(job) = jobs.recv().await {
         let mut batch = Vec::new();
+        let mut stores = Vec::new();
         let mut flushes = Vec::new();
         let mut next = Some(job);
         while let Some(job) = next.take() {
             match job {
                 IndexJob::Write(indexed) => batch.push(indexed),
+                IndexJob::Store(store) => stores.push(store),
                 IndexJob::Flush(written) => flushes.push(written),
             }
-            if batch.len() < INDEX_BATCH {
+            if batch.len() + stores.len() < INDEX_BATCH {
                 next = jobs.try_recv().ok();
             }
         }
-        if !batch.is_empty() {
-            let written = async {
-                let mut tx = write_transaction(&db).await?;
-                index::keep_all(&mut tx, &mut batch).await?;
-                tx.commit().await
-            };
-            if let Err(error) = written.await {
+        let mut stored: Vec<(Store, Result<i64, ServerError>)> = Vec::with_capacity(stores.len());
+        let written = async {
+            let mut tx = write_transaction(&db).await?;
+            for store in stores {
+                let result = store_deltas(&mut tx, &store).await;
+                stored.push((store, result));
+            }
+            if !batch.is_empty()
+                && let Err(error) = index::keep_all(&mut tx, &mut batch).await
+            {
                 tracing::warn!(%error, families = batch.len(), "could not write the search index; the next start catches up");
             }
+            tx.commit().await
+        };
+        let committed = written.await;
+        for (store, result) in stored {
+            let result = match &committed {
+                Ok(()) => result,
+                Err(error) => Err(ServerError::Io(std::io::Error::other(error.to_string()))),
+            };
+            let _ = store.stored.send(result);
+        }
+        if let Err(error) = committed {
+            tracing::warn!(%error, "could not commit what pushes queued");
         }
         for written in flushes {
             let _ = written.send(());
         }
     }
+}
+
+/// A push's deltas, under a savepoint, numbered after what is stored rather
+/// than by the room, which may have skipped a stored delta that no longer
+/// applies; the `seq` before them.
+async fn store_deltas(tx: &mut Transaction<'static, Sqlite>, store: &Store) -> Result<i64, ServerError> {
+    let mut savepoint = sqlx::Connection::begin(&mut **tx).await?;
+    collab::claim_actors(&mut savepoint, store.user, &store.claims).await?;
+    let family_id = id_bytes(store.family.0);
+    let last = sqlx::query_scalar!("SELECT COALESCE(MAX(seq), 0) FROM deltas WHERE family_id = ?", family_id)
+        .fetch_one(&mut *savepoint)
+        .await?;
+    insert_encoded(&mut savepoint, &family_id, last + 1, &store.encoded).await?;
+    savepoint.commit().await?;
+    Ok(last)
 }
 
 /// A family's room as replayed from its stored deltas, with what the index
@@ -1072,16 +1118,14 @@ async fn push(
         PushError::Invalid { reason, .. } => bad_request(reason),
     })?;
     let stored: Vec<Delta> = prepared.fresh().to_vec();
-    let mut tx = server.write_transaction().await?;
-    collab::claim_actors(&mut tx, caller.user, &claims).await?;
-    let family_id = id_bytes(family.0);
-    // Numbered after what is stored rather than by the room, which may have
-    // skipped a stored delta that no longer applies.
-    let last = sqlx::query_scalar!("SELECT COALESCE(MAX(seq), 0) FROM deltas WHERE family_id = ?", family_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    insert_deltas(&mut tx, &family_id, last + 1, &stored).await?;
-    tx.commit().await?;
+    // Stored by the server's writer with whatever else is waiting, under
+    // the room's lock, so the family's deltas keep their order.
+    let encoded = stored.iter().map(silt_log::encode_stored).collect::<Result<Vec<_>, _>>().map_err(ServerError::from)?;
+    let (sent, answer) = tokio::sync::oneshot::channel();
+    let store = Store { family, user: caller.user, claims, encoded, stored: sent };
+    let gone = || ServerError::Io(std::io::Error::other("the server's writer is gone"));
+    server.shared.indexer.send(IndexJob::Store(store)).await.map_err(|_| gone())?;
+    let last = answer.await.map_err(|_| gone())??;
     let outcome = prepared.commit();
     let through = last + i64::try_from(stored.len()).unwrap_or(i64::MAX);
     let indexed = server.observe(family, &mut slot_ref.index, &stored, through).await;
@@ -2016,6 +2060,15 @@ pub(crate) async fn insert_deltas(
     deltas: &[Delta],
 ) -> Result<(), ServerError> {
     let encoded = deltas.iter().map(silt_log::encode_stored).collect::<Result<Vec<_>, _>>()?;
+    insert_encoded(tx, family_id, first, &encoded).await
+}
+
+async fn insert_encoded(
+    tx: &mut Transaction<'_, Sqlite>,
+    family_id: &[u8],
+    first: i64,
+    encoded: &[Vec<u8>],
+) -> Result<(), ServerError> {
     for (start, chunk) in (0_i64..).step_by(DELTAS_PER_INSERT).zip(encoded.chunks(DELTAS_PER_INSERT)) {
         let mut insert = QueryBuilder::<Sqlite>::new("INSERT INTO deltas (family_id, seq, format, data) ");
         insert.push_values((first + start..).zip(chunk), |mut row, (seq, data)| {
