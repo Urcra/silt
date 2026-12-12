@@ -195,7 +195,8 @@ impl Core {
         if !self.is_agents() || std::mem::replace(&mut self.pushes.asked, true) {
             return;
         }
-        let _ = self.events.send(Event::Job(Box::new(|core: &mut Core| Box::pin(core.drive_pushes()))));
+        let _ =
+            self.events.send(Event::Job { name: "sync: push", job: Box::new(|core: &mut Core| Box::pin(core.drive_pushes())) });
     }
 
     /// [`Self::drive_pushes`], `answered` first: a family whose push was
