@@ -20,13 +20,33 @@ pub struct HistoryReader {
     tied: HashSet<(String, String)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Waiting {
     call: String,
     prompt: Option<String>,
 }
 
+/// What a [`HistoryReader`] remembers, to read on from where it was in
+/// another process (#688).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SavedReader {
+    transcripts: crate::SavedTranscripts,
+    waiting: HashMap<String, Vec<Waiting>>,
+    tied: HashSet<(String, String)>,
+}
+
 impl HistoryReader {
+    /// What it remembers; none when one of its transcripts' readers can't
+    /// say.
+    pub fn saved(&self) -> Option<SavedReader> {
+        Some(SavedReader { transcripts: self.transcripts.saved()?, waiting: self.waiting.clone(), tied: self.tied.clone() })
+    }
+
+    /// A reader as [`HistoryReader::saved`] left it.
+    pub fn restored(saved: SavedReader) -> Option<Self> {
+        Some(Self { transcripts: Transcripts::restored(saved.transcripts)?, waiting: saved.waiting, tied: saved.tied })
+    }
+
     /// What one line of a session adds to its history. `side` names the
     /// subagent transcript the line is from; none for the session's own.
     pub fn line(&mut self, agent: &str, session: &str, side: Option<&str>, line: &str) -> Vec<Shown> {
@@ -159,5 +179,38 @@ mod tests {
         let shown = reader.line("claude-code", "s", Some("agent-a1"), &prompt("Read the lexer"));
         assert_eq!(shown.len(), 1);
         assert!(shown[0].task.is_none());
+    }
+
+    #[test]
+    fn a_reader_saved_and_restored_reads_on_as_one_that_read_through() {
+        let lines: Vec<(&str, Option<&str>, String)> = vec![
+            ("claude-code", None, call("t1", "Read the lexer")),
+            ("gemini", None, r#"{"id":"u","timestamp":"t","type":"user","content":[{"text":"fix it"}]}"#.to_owned()),
+            ("gemini", None, r#"{"id":"g","timestamp":"t","type":"gemini","content":"I'll edit the file.","thoughts":[]}"#.to_owned()),
+            ("claude-code", None, call("t2", "Read the parser")),
+            ("gemini", None, r#"{"id":"g","timestamp":"t","type":"gemini","content":[{"text":"I'll edit the file."},{"functionCall":{"name":"replace","args":{}}}],"thoughts":[],"tokens":{"total":1}}"#.to_owned()),
+            ("claude-code", Some("agent-b"), prompt("Read the parser")),
+            ("gemini", None, r#"{"$patch":{"updates":[{"id":"g","toolCalls":[{"id":"e1","name":"replace","args":{},"result":[{"functionResponse":{"id":"e1","response":{"output":"ok"}}}],"status":"success"}]}]}}"#.to_owned()),
+            ("claude-code", Some("agent-a"), prompt("Something else")),
+            ("gemini", None, r#"{"id":"a","timestamp":"t","type":"gemini","content":"Done.","thoughts":[],"tokens":{"total":2}}"#.to_owned()),
+        ];
+        let read = |reader: &mut HistoryReader, lines: &[(&str, Option<&str>, String)]| -> Vec<String> {
+            lines
+                .iter()
+                .flat_map(|(agent, side, line)| reader.line(agent, "s", *side, line))
+                .map(|shown| format!("{shown:?}"))
+                .collect()
+        };
+        let through = read(&mut HistoryReader::default(), &lines);
+        for at in 0..=lines.len() {
+            let mut first = HistoryReader::default();
+            let mut shown = read(&mut first, &lines[..at]);
+            let saved =
+                serde_json::to_string(&first.saved().expect("every reader here says what it remembers")).expect("encodes");
+            let mut restored =
+                HistoryReader::restored(serde_json::from_str(&saved).expect("decodes")).expect("every reader takes it up");
+            shown.extend(read(&mut restored, &lines[at..]));
+            assert_eq!(shown, through, "saved after {at} lines");
+        }
     }
 }

@@ -147,7 +147,7 @@ impl Core {
         self.files.push(checkout, work);
         if self.side == Some(Side::Agent) {
             // Its turn works through the queues.
-            self.send_files(|_| Box::pin(async {})).await;
+            self.send_files("files queue: wake", |_| Box::pin(async {})).await;
             return Ok(());
         }
         if self.defers_files { Ok(()) } else { Box::pin(self.work_through_files()).await }
@@ -216,7 +216,7 @@ impl Core {
             Work::ToolGit(ended) => self.tool_ended_git(checkout, ended).await,
             // Whoever waits is on the agent's side.
             Work::Reached(waited) => {
-                self.send_agent(move |agents| Box::pin(agents.reached(waited))).await;
+                self.send_agent("files queue: reached", move |agents| Box::pin(agents.reached(waited))).await;
                 Ok(())
             }
         }

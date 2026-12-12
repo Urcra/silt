@@ -16,6 +16,10 @@ use crate::delta::{Delta, SessionRef};
 /// reference to a blob or not recorded (ADR 0146).
 pub const SNAPSHOT_FORMAT: i64 = 7;
 
+/// About how many bytes a family's projection takes for each delta of its
+/// log: its causal graph, threads, turns and files.
+const PROJECTED_PER_DELTA: u64 = 512;
+
 /// [`SNAPSHOT_FORMAT`] before its content kinds, which came last so these
 /// still decode.
 const BEFORE_BLOB_TEXT: i64 = 6;
@@ -108,7 +112,7 @@ impl Read {
 
     fn encode(tree: &FileTree, index: &[(InodeId, BlobHash)], rest: &Written<'_>) -> Result<Vec<u8>, postcard::Error> {
         let mut encoded = Vec::new();
-        for part in [postcard::to_allocvec(tree)?, postcard::to_allocvec(index)?] {
+        for part in [tree.encode()?, postcard::to_allocvec(index)?] {
             encoded.extend_from_slice(&(part.len() as u64).to_le_bytes());
             encoded.extend_from_slice(&part);
         }
@@ -146,7 +150,7 @@ fn framed(bytes: &[u8]) -> Result<(&[u8], &[u8]), postcard::Error> {
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>, Decoded<Files>, Decoded<Rest>) {
     std::thread::scope(|scope| {
-        let tree = scope.spawn(|| postcard::from_bytes(tree));
+        let tree = scope.spawn(|| FileTree::decode(tree));
         let files = scope.spawn(|| files.decode());
         let rest = postcard::from_bytes(rest);
         (tree.join().expect("decoding doesn't panic"), files.join().expect("decoding doesn't panic"), rest)
@@ -156,7 +160,7 @@ fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>
 /// A browser's replica has no threads to decode on.
 #[cfg(target_arch = "wasm32")]
 fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>, Decoded<Files>, Decoded<Rest>) {
-    (postcard::from_bytes(tree), files.decode(), postcard::from_bytes(rest))
+    (FileTree::decode(tree), files.decode(), postcard::from_bytes(rest))
 }
 
 /// A delta of the log, told apart from a different one stored under the
@@ -206,6 +210,7 @@ impl Family {
             log: &self.logged,
         };
         let files = self.files.unstored()?;
+        self.tree.seal();
         let data = Read::encode(&self.tree, &self.files.index(&files), &rest)?;
         Ok(TakenSnapshot { data, files })
     }
@@ -219,7 +224,10 @@ impl Family {
 
     /// Lets go of the files unused since the last call that are as stored,
     /// to read them again when used; returns how many.
+    /// Also encodes the tree's newest moves, as a snapshot holds them
+    /// (ADR 0188).
     pub fn release_files(&mut self) -> usize {
+        self.tree.seal();
         self.files.release()
     }
 
@@ -237,6 +245,13 @@ impl Family {
     /// time this asked, so it can be let go of.
     pub fn log_idle(&mut self) -> bool {
         self.log.idle()
+    }
+
+    /// About how many bytes the family takes held: its projection, as
+    /// [`PROJECTED_PER_DELTA`] for each delta, and the deltas its log holds
+    /// decoded (#638). An estimate, cheap enough to ask each tick.
+    pub fn held_bytes(&self) -> u64 {
+        self.log.len() as u64 * PROJECTED_PER_DELTA + self.log.held_bytes()
     }
 
     /// Lets go of the log, to read with `read` when next read. `read` must
@@ -315,7 +330,9 @@ impl Family {
     }
 
     fn restored(read: Read, log: Log) -> Self {
-        let Read { tree, files, rest } = read;
+        let Read { tree, files, mut rest } = read;
+        // Decoded a part at a time, which grew it to up to twice its length.
+        rest.log.shrink_to_fit();
         Self {
             graph: rest.graph,
             tree,
@@ -338,9 +355,9 @@ mod tests {
     use silt_types::ActorId;
 
     use super::*;
-    use crate::FileView;
     use crate::delta::{Author, Content, ConvOp, Op, SessionFile};
     use crate::family::MemoryFiles;
+    use crate::{FileView, HistoryItem};
 
     const THREAD: ThreadId = ThreadId(1);
 
@@ -424,7 +441,7 @@ mod tests {
                 SNAPSHOT_FORMAT,
                 stored,
                 last,
-                Box::new(move || covered),
+                Box::new(move || covered.clone()),
                 Some(files.reader()),
             )
         };
@@ -438,6 +455,36 @@ mod tests {
         let other = say(&mut Family::new(), "elsewhere").span.first();
         assert!(unread(2, other, Vec::new()).is_err(), "another last delta");
         assert!(unread(3, last, Vec::new()).is_err(), "more stored than covered");
+    }
+
+    #[test]
+    fn a_history_is_read_from_a_log_left_unread_without_keeping_it() {
+        let files = MemoryFiles::default();
+        let mut family = Family::new();
+        let stored: Vec<Delta> = ["one", "two"].iter().map(|text| say(&mut family, text)).collect();
+        let snapshot = take(&mut family, &files);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&reads);
+        let covered = stored.clone();
+        let read: ReadCovered = Box::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            covered.clone()
+        });
+        let last = stored[1].span.first();
+        let mut unread = Family::from_snapshot_unread(&snapshot, SNAPSHOT_FORMAT, 2, last, read, Some(files.reader()))
+            .expect("the snapshot covers them");
+        let held = unread.held_bytes();
+        let ids = |items: &[HistoryItem<'_>]| items.iter().map(|item| item.delta.span.first()).collect::<Vec<_>>();
+        let expected = ids(&family.history(THREAD));
+        assert_eq!(unread.read_history(THREAD, ids), expected);
+        assert_eq!(unread.read_history(THREAD, ids), expected);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2, "read again each time");
+        assert!(!unread.log_decoded(), "and not kept");
+        assert_eq!(unread.held_bytes(), held);
+        say(&mut unread, "three");
+        assert_eq!(unread.log_len(), 3);
+        assert_eq!(unread.log().len(), 3);
+        assert!(unread.held_bytes() > held + 2 * std::mem::size_of::<Delta>() as u64, "the log read whole weighs more");
     }
 
     #[test]
@@ -491,7 +538,7 @@ mod tests {
         let counted = std::sync::Arc::clone(&reads);
         family.release_log(Box::new(move || {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            stored
+            stored.clone()
         }));
         say(&mut family, "three");
         let snapshot = take(&mut family, &files);

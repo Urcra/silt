@@ -1333,7 +1333,7 @@ impl Core {
             .entries
             .iter()
             .filter_map(|entry| {
-                let text = entry.searchable_text().filter(|text| !text.trim().is_empty())?;
+                let text = entry.indexed_text().filter(|text| !text.trim().is_empty())?;
                 Some((entry.kind().to_owned(), text))
             })
             .collect();

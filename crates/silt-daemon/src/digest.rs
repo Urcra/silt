@@ -38,6 +38,10 @@ pub(crate) struct ThreadDigest {
     /// The last commit it recorded, which a checkout's HEAD is checked
     /// against.
     pub(crate) commit: Option<GitOid>,
+    /// Its docs' and sheets' text, which search reads (ADR 0176); none in
+    /// a digest taken before, whose threads a search reads from the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited: Option<Vec<crate::search::Edited>>,
 }
 
 impl Digest {
@@ -93,6 +97,7 @@ impl Core {
                     commits: if projected.is_some() { self.commits(record.id) } else { Vec::new() },
                     touched: if projected.is_some() { self.files_changed_by(record.id) } else { Vec::new() },
                     commit: self.recorded_commit(family, record.id),
+                    edited: self.edited_now(family, record.id),
                 };
                 (record.id, digest)
             })

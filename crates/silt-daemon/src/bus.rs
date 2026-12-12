@@ -77,7 +77,16 @@ impl Core {
         self.bus.receiver_count() > 0
     }
 
+    /// Whether anyone is told when the thread listing changes: a browser,
+    /// or the listing the web API keeps for whoever asks for it next.
+    pub(crate) fn listing_followed(&self) -> bool {
+        self.heard() || self.listing.is_kept()
+    }
+
     pub(crate) fn announce(&self, event: BusEvent) {
+        if event.changes_listing() {
+            self.listing.changed();
+        }
         if self.heard() {
             let _ = self.bus.send(event);
         }
@@ -86,6 +95,7 @@ impl Core {
     /// `deltas` were stored for the family: each of its threads changed,
     /// and the listing may have.
     pub(crate) fn announce_family(&self, family: FamilyId, deltas: &[Delta]) {
+        self.listing.changed();
         if !self.heard() {
             return;
         }
@@ -100,6 +110,7 @@ impl Core {
     }
 
     pub(crate) fn announce_agent(&mut self, thread: ThreadId) {
+        self.listing.changed();
         let status = self.agent_status(thread);
         self.lan.agent_changed(thread, status.as_ref());
         if self.heard() {
