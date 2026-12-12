@@ -85,6 +85,7 @@ pub enum Event {
     Pushed {
         family: FamilyId,
         epoch: u64,
+        sent: crate::sync::Sent,
         generation: Option<u64>,
         outcome: Outcome,
         error: Option<String>,
@@ -440,6 +441,8 @@ pub struct Core {
     pub(crate) uploaded: std::sync::Arc<std::sync::Mutex<HashSet<BlobHash>>>,
     /// Large files, sent after their deltas (ADR 0121).
     pub(crate) deferred: crate::sync::DeferredUploads,
+    /// Pushes under way, a few at a time (#664).
+    pub(crate) pushes: crate::sync::Pushes,
     /// Checkout writes waiting for a blob being fetched (ADR 0121).
     pub(crate) fetches: crate::sync::BlobFetches,
     /// Large files being written into checkouts off the core.
@@ -1068,6 +1071,7 @@ impl Core {
             writing: crate::large_writes::Writing::default(),
             recordings: crate::record::Recordings::default(),
             deferred: Default::default(),
+            pushes: Default::default(),
             handoffs: Default::default(),
             media_files,
             registry_checked: false,
@@ -2270,6 +2274,7 @@ impl Core {
     /// agents wrote.
     async fn tick_agents(&mut self) {
         self.drive_sync();
+        self.drive_pushes().await;
         self.lan.tick();
         if self.resident {
             self.drive_copilot_memory();

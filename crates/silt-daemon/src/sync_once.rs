@@ -15,7 +15,7 @@ use crate::capture::turn_in_time;
 use crate::capture_lock::CaptureLock;
 use crate::core::{Core, CoreError, stored_entries};
 use crate::load;
-use crate::sync::{PushAnswer, send_push, thread_info};
+use crate::sync::{PushAnswer, thread_info};
 
 /// What a round pushed.
 #[derive(Debug, Default)]
@@ -77,28 +77,30 @@ pub async fn sync_once(data_dir: &Path, thread: Option<&str>) -> Result<Synced, 
     let mut synced = Synced { families: families.len(), deltas: 0 };
     for (family, remote) in families {
         loop {
-            let batch = {
+            let job = {
                 let _turn = turn_in_time(&lock).await?;
                 core.catch_up_with_store().await?;
                 core.end_turn().await?;
-                core.next_push(family)
+                let len = core.store.position(family).await?.map_or(0, |last| u64::try_from(last + 1).unwrap_or(0));
+                core.next_push(family, len)
             };
-            let Some(batch) = batch else {
+            let Some(job) = job else {
                 break;
             };
-            let sent = batch.len();
-            let PushAnswer { family, epoch, generation, outcome, error } =
-                send_push(&remote, &core.store, &core.uploaded, batch).await;
+            let PushAnswer { family, epoch, sent, generation, outcome, error } =
+                job.send(&remote, &core.store, &core.uploaded).await;
             let failed = (!matches!(outcome, Outcome::Pushed))
                 .then(|| error.clone().unwrap_or_else(|| "the server refused the deltas".to_owned()));
+            let pushed = core.syncs.get(&family).map_or(0, ClientSync::pushed);
             let _turn = turn_in_time(&lock).await?;
             core.catch_up_with_store().await?;
-            core.pushed(family, epoch, generation, outcome, error).await;
+            core.pushed(family, epoch, sent, generation, outcome, error).await;
             core.end_turn().await?;
             if let Some(error) = failed {
                 return Err(CoreError::Push(error));
             }
-            synced.deltas += sent;
+            let now = core.syncs.get(&family).map_or(0, ClientSync::pushed);
+            synced.deltas += usize::try_from(now.saturating_sub(pushed)).unwrap_or(usize::MAX);
         }
     }
     Ok(synced)

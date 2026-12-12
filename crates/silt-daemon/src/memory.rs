@@ -256,8 +256,9 @@ impl Core {
         }
     }
 
-    /// Whether the family is in use beyond being read: an agent works in it,
-    /// or it has deltas its server doesn't have yet.
+    /// Whether the family is in use beyond being read: an agent works in it.
+    /// One with deltas its server doesn't have yet can go: pushes read the
+    /// store (#664).
     pub(crate) fn pinned(&self, family: FamilyId) -> bool {
         let in_family = |thread: &ThreadId| self.threads.get(thread).is_some_and(|record| record.family == family);
         self.importing
@@ -267,15 +268,6 @@ impl Core {
                 .any(|session| session.family == family && (session.live || self.draining.contains(&session.record.session_id)))
             || self.pending.iter().any(|pending| pending.family == family)
             || self.acp.keys().any(in_family)
-            || self.unpushed(family)
-    }
-
-    fn unpushed(&self, family: FamilyId) -> bool {
-        self.remote_of(family).is_some()
-            && self
-                .syncs
-                .get(&family)
-                .is_some_and(|sync| sync.diverged().is_none() && sync.pushed() < self.local_log_len(family) as u64)
     }
 
     /// Removes the files' states that no snapshot and no family here names.
