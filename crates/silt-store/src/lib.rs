@@ -2218,13 +2218,15 @@ impl Store {
         // macro crashes the compiler on this one.
         // What was said, the prompt or the answer, before the tools' input and
         // output it matches as well: bm25's rank is negative, so a larger
-        // weight ranks a row higher.
+        // weight ranks a row higher. The kind is read beside the row's
+        // thread, not from the index's row, where it follows the text.
         let rows = sqlx::query(
-            "SELECT search.thread_id, search.actor, search.lamport, search.kind,
+            "SELECT search.thread_id, search.actor, search.lamport, COALESCE(search_threads.kind, search.kind) AS kind,
                     snippet(search, 0, '[', ']', '…', 12) AS snippet, search_threads.time_ms AS time_ms
              FROM search LEFT JOIN search_threads ON search_threads.row_id = search.rowid
              WHERE search MATCH ?
-             ORDER BY search.rank * CASE search.kind WHEN 'user' THEN 3.0 WHEN 'assistant' THEN 3.0 WHEN 'compaction' THEN 2.0 ELSE 1.0 END
+             ORDER BY search.rank * CASE COALESCE(search_threads.kind, search.kind)
+                 WHEN 'user' THEN 3.0 WHEN 'assistant' THEN 3.0 WHEN 'compaction' THEN 2.0 ELSE 1.0 END
              LIMIT ?",
         )
         .bind(query)
@@ -2396,9 +2398,9 @@ async fn insert_search_rows_in(tx: &mut sqlx::SqliteConnection, rows: &[SearchRo
                 .push_bind(row.kind.as_str());
         });
         insert.build().execute(&mut *tx).await?;
-        let mut threads = sqlx::QueryBuilder::new("INSERT INTO search_threads (row_id, thread_id, time_ms) ");
+        let mut threads = sqlx::QueryBuilder::new("INSERT INTO search_threads (row_id, thread_id, time_ms, kind) ");
         threads.push_values(batch, |mut values, (row_id, row)| {
-            values.push_bind(*row_id).push_bind(id_bytes(row.thread.0)).push_bind(row.time_ms);
+            values.push_bind(*row_id).push_bind(id_bytes(row.thread.0)).push_bind(row.time_ms).push_bind(row.kind.as_str());
         });
         threads.build().execute(&mut *tx).await?;
     }

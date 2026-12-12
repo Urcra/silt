@@ -43,7 +43,7 @@ pub(crate) struct ThreadDigest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) edited: Option<Vec<crate::search::Edited>>,
     /// Where its turns start and its agent compacted, which places search
-    /// hits (ADR 0183); none in a digest taken before.
+    /// hits (ADR 0191); none in a digest taken before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) placing: Option<crate::search::Placing>,
 }

@@ -1,11 +1,10 @@
 //! Searching every thread (ADR 0032, ADR 0046) without holding the agent's
-//! side (ADR 0176). The servers and the search index are asked off the
-//! core; docs' and sheets' text comes from the families' digests; and the
-//! threads the hits are in are read from the store off the core, to place
-//! each hit in its turn, as a server reads a family from its deltas. The
-//! core's turns only pick which hits are shown, so a search for a word in
-//! most threads never loads every family while everything else the side
-//! answers waits.
+//! side (ADR 0176), and without reading the threads its hits are in
+//! (ADR 0191). The servers and the search index are asked off the core,
+//! with each hit's time; docs' and sheets' text and where each hit goes in
+//! its thread come from the families' digests, or from the folds of a family
+//! held. Only a family whose digest predates them is read from the store,
+//! off the core, a window at a time, and its digest keeps what was read.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -116,7 +115,7 @@ enum Last {
 
 /// Where a thread's turns start and where its agent compacted its context,
 /// folded from its own conversation in order: what placing a search hit in
-/// its turn needs, without its history (ADR 0183).
+/// its turn needs, without its history (ADR 0191).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Placing {
     marks: Vec<Marked>,
