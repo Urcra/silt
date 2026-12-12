@@ -173,7 +173,7 @@ impl Index {
                     if side.is_none() {
                         conversation.take(entry);
                     }
-                    if let Some(body) = entry.searchable_text().filter(|body| !body.trim().is_empty()) {
+                    if let Some(body) = entry.indexed_text().filter(|body| !body.trim().is_empty()) {
                         rows.push(Row::Text { thread, kind: entry.kind().to_owned(), body, time_ms });
                     }
                 });

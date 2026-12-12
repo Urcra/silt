@@ -178,7 +178,8 @@ impl PageOp {
 pub enum CommentOp {
     /// `by` is the commenting user's name; deltas don't carry users.
     Added {
-        target: CommentTarget,
+        /// Boxed: inline, it made every delta 48 bytes larger (ADR 0188).
+        target: Box<CommentTarget>,
         text: String,
         by: String,
     },
@@ -512,5 +513,35 @@ fn page_shape(op: &PageOp) -> Result<(), ShapeError> {
         PageOp::Lines { sheet, .. } | PageOp::Cell { sheet, .. } if *sheet >= 16 => Err(ShapeError::Page("a sheet is 0 to 15")),
         PageOp::Cell { raw, .. } if raw.len() > CELL_BYTES => Err(ShapeError::Page("a cell holds at most 8 KiB")),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silt_crdt::Bias;
+    use silt_types::{ActorId, Lamport};
+
+    use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_delta_stays_small_held() {
+        // Every read of a log whole holds this much a delta before its
+        // strings (ADR 0188).
+        assert!(std::mem::size_of::<Delta>() <= 320, "{}", std::mem::size_of::<Delta>());
+    }
+
+    #[test]
+    fn a_boxed_comment_target_encodes_as_it_did_inline() {
+        #[derive(Serialize)]
+        enum Inline {
+            Added { target: CommentTarget, text: String, by: String },
+        }
+        let id = DeltaId::new(ActorId(7), Lamport(3));
+        let anchor = Anchor { char_id: None, bias: Bias::Left };
+        let target = CommentTarget::Code { inode: InodeId(id), start: anchor, end: anchor };
+        let boxed = CommentOp::Added { target: Box::new(target.clone()), text: "t".into(), by: "b".into() };
+        let inline = Inline::Added { target, text: "t".into(), by: "b".into() };
+        assert_eq!(postcard::to_allocvec(&boxed).unwrap(), postcard::to_allocvec(&inline).unwrap());
     }
 }

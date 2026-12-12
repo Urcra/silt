@@ -420,7 +420,9 @@ impl Core {
         // Syncing is the agent's side's; what it pulls reaches this one as
         // anything it commits does.
         if self.side == Some(crate::log_hub::Side::Files) {
-            return self.on_agent(move |agents| Box::pin(async move { agents.catch_up(family).await })).await?;
+            return self
+                .on_agent("resume: catch up", move |agents| Box::pin(async move { agents.catch_up(family).await }))
+                .await?;
         }
         let Some(remote) = self.remote_of(family).cloned() else {
             return Ok(());
@@ -586,7 +588,7 @@ impl Core {
         // about to be asked for what needs it projected.
         if let Some(other) = &self.other {
             let root = repo.root().to_owned();
-            other.send(move |core| {
+            other.send("resume: project family", move |core| {
                 Box::pin(async move {
                     let projected =
                         Repo::discover(&root).map_err(CoreError::from).and_then(|repo| core.project_family(family_id, &repo));
@@ -601,7 +603,9 @@ impl Core {
 
     pub(crate) async fn take_lease(&mut self, thread: ThreadId) -> Result<(), CoreError> {
         if self.side == Some(crate::log_hub::Side::Files) {
-            return self.on_agent(move |agents| Box::pin(async move { agents.take_lease(thread).await })).await?;
+            return self
+                .on_agent("resume: take lease", move |agents| Box::pin(async move { agents.take_lease(thread).await }))
+                .await?;
         }
         let Some(remote) = self.remote_for(thread).cloned() else {
             return Ok(());
@@ -690,7 +694,7 @@ impl Core {
         if self.side == Some(crate::log_hub::Side::Files) {
             let checkout = checkout.to_owned();
             return self
-                .on_agent(move |agents| {
+                .on_agent("resume: restore session", move |agents| {
                     Box::pin(
                         async move { agents.restore_session(thread, family_id, (checkout_id, &checkout), as_fork, target).await },
                     )

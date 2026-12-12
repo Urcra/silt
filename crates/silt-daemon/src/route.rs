@@ -134,7 +134,9 @@ impl Doors {
                 tokio::spawn(async move {
                     // Its turn comes after those that did what was asked
                     // before now.
-                    let _ = tokio::time::timeout(PROMPT_WAIT, files.call(|_| Box::pin(async {}))).await;
+                    let _ =
+                        tokio::time::timeout(PROMPT_WAIT, files.call("route: prompt waits for files", |_| Box::pin(async {})))
+                            .await;
                     agent.send(request, reply);
                 });
                 true
@@ -162,7 +164,7 @@ async fn start_agent(
     options: crate::protocol::StartOptions,
 ) -> Result<String, CoreError> {
     let (plan, placed) = agents
-        .call(move |core| {
+        .call("route: acp start plan", move |core| {
             Box::pin(async move {
                 let plan = core.acp_start_plan(thread.as_deref(), clone.as_deref(), &agent, options)?;
                 let placed = core.placed_already(&plan.place).await?;
@@ -174,10 +176,10 @@ async fn start_agent(
         Some(placed) => placed,
         None => {
             let place = plan.place.clone();
-            files.call(move |core| Box::pin(core.place_agent(place))).await??
+            files.call("route: place agent", move |core| Box::pin(core.place_agent(place))).await??
         }
     };
-    agents.call(move |core| Box::pin(core.acp_start_placed(plan, placed))).await?
+    agents.call("route: acp start placed", move |core| Box::pin(core.acp_start_placed(plan, placed))).await?
 }
 
 /// The checkouts listed on a blocking thread, between the files' side's
@@ -196,16 +198,21 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
             let started = async {
                 let (asked, id) = (agent.clone(), session_id.clone());
                 let known = agents
-                    .call(move |core| Box::pin(async move { core.session_known(&asked, id.as_deref(), existing) }))
+                    .call("route: session known", move |core| {
+                        Box::pin(async move { core.session_known(&asked, id.as_deref(), existing) })
+                    })
                     .await??;
                 if let Some(known) = known {
                     return Ok(known);
                 }
-                let placed =
-                    files.call(move |core| Box::pin(async move { core.place_session(&cwd, isolated, existing).await })).await??;
+                let placed = files
+                    .call("route: place session", move |core| {
+                        Box::pin(async move { core.place_session(&cwd, isolated, existing).await })
+                    })
+                    .await??;
                 let (asked, to_bundle) = (agent.clone(), placed.clone());
                 let started = agents
-                    .call(move |core| {
+                    .call("route: session placed", move |core| {
                         Box::pin(async move {
                             let started = core.session_placed(&asked, session_id.as_deref(), &placed).await?;
                             match cloud {
@@ -215,7 +222,7 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
                         })
                     })
                     .await??;
-                files.send(move |core| {
+                files.send("route: bundle placed", move |core| {
                     Box::pin(async move {
                         if let Err(error) = core.bundle_placed(&to_bundle).await {
                             tracing::warn!(%error, "could not keep the clone's commit for other machines");
@@ -232,10 +239,13 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         }
         Request::DesignStart(start) => {
             let started = async {
-                let plan = agents.call(move |core| Box::pin(async move { core.design_plan(start) })).await??;
+                let plan =
+                    agents.call("route: design plan", move |core| Box::pin(async move { core.design_plan(start) })).await??;
                 let thread = start_agent(agents, files, None, plan.clone, plan.agent, plan.options).await?;
                 let (noted, made) = (thread.clone(), plan.made);
-                agents.call(move |core| Box::pin(async move { core.design_started(&noted, made) })).await??;
+                agents
+                    .call("route: design started", move |core| Box::pin(async move { core.design_started(&noted, made) }))
+                    .await??;
                 Ok::<_, CoreError>(thread)
             }
             .await;
@@ -244,7 +254,7 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         Request::Fork { thread, cwd, here, agent, private, turn } => {
             let forked = async {
                 let started = files
-                    .call(move |core| {
+                    .call("route: fork start", move |core| {
                         Box::pin(async move { core.fork_start(&thread, &cwd, here, agent.as_deref(), private, turn).await })
                     })
                     .await??;
@@ -255,7 +265,7 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
                 .await
                 .map_err(|error| CoreError::Invalid(format!("making the fork's checkout stopped: {error}")))?;
                 let place = place?;
-                files.call(move |core| Box::pin(core.fork_finish(started, place))).await?
+                files.call("route: fork finish", move |core| Box::pin(core.fork_finish(started, place))).await?
             }
             .await;
             to_response(forked)
@@ -264,17 +274,17 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
             let opened = async {
                 let (asked, at) = (thread.clone(), cwd.clone());
                 let checkouts = files
-                    .call(move |core| {
+                    .call("route: mr fork's checkouts", move |core| {
                         Box::pin(async move { core.mr_disk(MrDisk::Fork { selector: asked.as_deref(), cwd: &at }) })
                     })
                     .await??;
                 let listed = listed_off_turn(checkouts).await?;
                 let to_open = files
-                    .call(move |core| {
+                    .call("route: mr to open", move |core| {
                         Box::pin(async move { core.mr_to_open(thread.as_deref(), &cwd, title, summary, listed).await })
                     })
                     .await??;
-                agents.call(move |core| Box::pin(core.mr_open(to_open))).await?
+                agents.call("route: mr open", move |core| Box::pin(core.mr_open(to_open))).await?
             }
             .await;
             to_response(opened)
@@ -282,13 +292,17 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         Request::MrApprove { mr, keep } => {
             let merged = async {
                 let asked = mr.clone();
-                let checkouts =
-                    files.call(move |core| Box::pin(async move { core.mr_disk(MrDisk::Target { mr: &asked }) })).await??;
+                let checkouts = files
+                    .call("route: mr target's checkouts", move |core| {
+                        Box::pin(async move { core.mr_disk(MrDisk::Target { mr: &asked }) })
+                    })
+                    .await??;
                 let listed = listed_off_turn(checkouts).await?;
-                let to_merge =
-                    files.call(move |core| Box::pin(async move { core.mr_to_merge(&mr, &keep, listed).await })).await??;
-                let merged = agents.call(move |core| Box::pin(core.mr_merge(to_merge))).await??;
-                files.call(move |core| Box::pin(core.mr_merged(merged))).await?
+                let to_merge = files
+                    .call("route: mr to merge", move |core| Box::pin(async move { core.mr_to_merge(&mr, &keep, listed).await }))
+                    .await??;
+                let merged = agents.call("route: mr merge", move |core| Box::pin(core.mr_merge(to_merge))).await??;
+                files.call("route: mr merged", move |core| Box::pin(core.mr_merged(merged))).await?
             }
             .await;
             to_response(merged)

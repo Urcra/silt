@@ -35,7 +35,7 @@ impl Core {
     pub(crate) fn wake_memory_threads(&mut self) {
         self.memory_threads.wake();
         if let (Some(crate::log_hub::Side::Agent), Some(files)) = (self.side, &self.other) {
-            files.send(|files| Box::pin(async move { files.memory_threads.wake() }));
+            files.send("memory threads: wake", |files| Box::pin(async move { files.memory_threads.wake() }));
         }
     }
 

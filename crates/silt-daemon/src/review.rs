@@ -124,7 +124,7 @@ struct Shown<'a> {
 
 impl<'a> Shown<'a> {
     fn new(family: &'a Family, blobs: &'a silt_store::BlobStore, to: &'a VersionVector, hide: Hide) -> Self {
-        let hidden = Hidden::of(family.log(), hide).filter(|hidden| !hidden.is_empty());
+        let hidden = family.hidden(hide).filter(|hidden| !hidden.is_empty());
         Self { family, blobs, to, hidden }
     }
 
