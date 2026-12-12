@@ -75,6 +75,12 @@ impl Rows {
         Self { reader: Lazy::reading(database.clone()), writer: Lazy::writing(database.clone()), database }
     }
 
+    /// The same rows read through a connection of its own, sharing the
+    /// writer: one reader is held by one thread at a time.
+    pub(crate) fn reading_apart(&self) -> Self {
+        Self { reader: Lazy::reading(self.database.clone()), ..self.clone() }
+    }
+
     pub(crate) fn database(&self) -> &Path {
         &self.database
     }

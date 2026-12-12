@@ -4,6 +4,7 @@
 //! thread's files again for each would hold up whoever answers.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,8 @@ use tokio::sync::oneshot;
 use crate::core::{Core, CoreError, RepoBases, to_response};
 use crate::off_core::Done;
 use crate::protocol::Response;
-use crate::views::{ChangeToRead, TurnRange, counted_stat, git_base};
+use crate::views::{ChangeToRead, TurnRange, counted_stats, git_base};
+use silt_store::BlobStore;
 
 /// How many diffs' stats are kept: the few a page shows at once.
 const KEPT: usize = 16;
@@ -130,7 +132,40 @@ fn changes_no_diff(delta: &Delta) -> bool {
 
 /// Each file's texts read and counted.
 fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>) -> Counted {
-    Counted::new(changes.into_iter().map(|change| counted_stat(change, bases)).collect())
+    Counted::new(counted_stats(changes, bases))
+}
+
+/// [`count`] on as many threads as the machine has cores but one, each
+/// reading its share of the files with a repository of its own: reading
+/// 200,000 files' texts on one thread took 40 s. A thread that panics
+/// panics the count.
+fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStore) -> Counted {
+    let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, 8);
+    let share = changes.len().div_ceil(threads).max(1);
+    let mut shares = Vec::new();
+    let mut changes = changes.into_iter();
+    loop {
+        let some: Vec<ChangeToRead> = changes.by_ref().take(share).collect();
+        if some.is_empty() {
+            break;
+        }
+        shares.push(some);
+    }
+    let counted: Vec<Vec<DiffStat>> = std::thread::scope(|scope| {
+        let counting: Vec<_> = shares
+            .into_iter()
+            .map(|some| {
+                scope.spawn(move || {
+                    let repo = root.and_then(|root| silt_git::Repo::discover(root).ok());
+                    let blobs = blobs.reading_apart();
+                    let mut bases = RepoBases::maybe(repo.as_ref(), &blobs);
+                    counted_stats(some, &mut bases)
+                })
+            })
+            .collect();
+        counting.into_iter().map(|share| share.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    Counted::new(counted.concat())
 }
 
 impl Core {
@@ -230,10 +265,7 @@ impl Core {
         // A repository is opened on the thread that reads it.
         let root = repo.map(|repo| repo.root().to_path_buf());
         self.off_core(
-            move || {
-                let repo = root.and_then(|root| silt_git::Repo::discover(&root).ok());
-                count(changes, &mut RepoBases::maybe(repo.as_ref(), &blobs))
-            },
+            move || count_apart(changes, root.as_deref(), &blobs),
             move |stats| Done::Counted(Box::new((counting, stats))),
         );
     }
@@ -408,6 +440,8 @@ mod tests {
             assert_eq!((first.totals, filtered.totals), (totals, totals), "each page says what every file adds up to");
             assert_eq!((first.matched, first.offset, first.stats.len()), (many as u64, 0, 150));
             assert!(first.stats.iter().all(|stat| stat.added == 1 && stat.removed == 0), "{:?}", first.stats);
+            // Counted in shares on several threads, and listed in their order still.
+            assert!(first.stats.windows(2).all(|pair| pair[0].path < pair[1].path), "{:?}", first.stats);
             // f100 to f199, from the sixth on.
             assert_eq!((filtered.matched, filtered.offset, filtered.stats.len()), (100, 5, 95));
             assert_eq!(filtered.stats[0].path, "f105.txt");
