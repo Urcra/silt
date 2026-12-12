@@ -32,7 +32,7 @@ Each `real.*` row is the median of a scenario's three starts, two runs where a r
 ## Decision
 **Silt keeps the system allocators,** and on glibc hands what it frees back within seconds (`silt_os::memory`):
 - **At start, the mmap threshold is fixed at 1 MiB** (`silt_os::memory::configure`, from `silt`'s `main`). A block from 1 MiB on is mapped on its own and unmapped as it's freed. Setting it also stops glibc raising it.
-- **Every second, the daemon looks at how much the arenas hold free** (`mallinfo2`), from each side's tick (`keep_memory`). Once that's 64 MiB more than its least since the last trim, a `malloc_trim` runs on a thread of its own. A trim leaves what it handed back counted as free, so measuring from the least since stops one trim leading to the next: trimming whenever 64 MiB were free trimmed at every tick at `full` scale, 3.25% of a core with nothing to do.
+- **Every second, the daemon looks at how much the arenas hold free** (`mallinfo2`), from each side's tick (`keep_memory`), and the server from a thread of its own. Once that's 64 MiB more than its least since the last trim, a `malloc_trim` runs on a thread of its own. A trim leaves what it handed back counted as free, so measuring from the least since stops one trim leading to the next: trimming whenever 64 MiB were free trimmed at every tick at `full` scale, 3.25% of a core with nothing to do.
 - **When a lot is let go of at once** (a family unloaded, and every 5 minutes, as before), `return_freed_memory` also asks macOS's zones (`malloc_zone_pressure_relief`) and Windows' process heap (`HeapCompact`) to give back what they hold free. musl needs nothing.
 
 ## Results
@@ -58,4 +58,4 @@ Four recorded sessions (`busy.retained`) leave 213 to 218 MiB more resident than
 - `real.memory.settled` (the daemon's resident memory 10 s after the search) holds it, pending like the other `real.*` budgets.
 - What the daemon holds in use is unchanged: the loaded families, the kept histories and the rest. Taking fewer gigabytes in the first place is #676's.
 - macOS and Windows weren't measured here. If they hold freed memory as glibc did, `release_freed` gets their own measure of it (`malloc_zone_statistics`, `HeapSummary`) and the same rule.
-- `silt server` doesn't run the daemon's tick; it gets the fixed mmap threshold, and the rest when it's found to need it.
+- `silt server` has no tick of its own: `silt_os::memory::release_freed_every` looks once a second on a thread of its own, from `silt server run`, so what a request or a room let go of goes back too.

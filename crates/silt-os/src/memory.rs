@@ -73,6 +73,20 @@ pub fn release_freed() {
     }
 }
 
+/// Calls [`release_freed`] every `every`, on a thread of its own, for a
+/// long-running process with no tick to call it from, such as the server.
+pub fn release_freed_every(every: std::time::Duration) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    drop(std::thread::Builder::new().name("silt-release".into()).spawn(move || {
+        loop {
+            std::thread::sleep(every);
+            release_freed();
+        }
+    }));
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = every;
+}
+
 /// Hands back everything freed so far, now: for once a lot was let go of,
 /// as when a family is.
 pub fn return_freed_memory() {
