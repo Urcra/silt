@@ -28,6 +28,16 @@ The kind ranks the rows: what was said (the prompt, the answer) comes before the
 
 Placing differs from the history ADR 0176 read in one way: a compaction in work a pull brought in from upstream no longer marks the thread's hits before it as before a compaction. It was the upstream agent's context, not this thread's.
 
+## Measured
+In a Claude Code cloud session (4 cores), on stores generated and warmed by this build:
+
+| | ADR 0176 | This |
+|---|---|---|
+| `real.search`, `ci` | 322 ms | 27 ms |
+| `real.search`, `full` | 7.03 s | 317 ms |
+| `real.search.threads`, `full` | 14.3 ms | 17.3 ms |
+| a search's peak memory, `full` | 11.7 to 13 GiB (#676, #687) | none: the daemon's high-water mark stayed at the 655 MB it reached at start, and a search took 0.12 s, measured by hand on a copy of the store |
+
 ## Consequences
 - A search reads no family when the digests hold placings: it costs the index's query, the servers', and picking the hits.
 - The first search on a store whose digests predate this reads the families its hits are in once, one window at a time; each digest keeps what was read.

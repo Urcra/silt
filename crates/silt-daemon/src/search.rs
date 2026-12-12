@@ -826,7 +826,10 @@ mod tests {
         let asked = Request::Search { query: query.into(), limit: 50, filters: SearchFilters::default() };
         core.request(asked, reply).await;
         let response = loop {
+            // The answer is sent before the job that keeps what was read, which
+            // the test after takes itself.
             tokio::select! {
+                biased;
                 response = &mut answer => break response.expect("answered"),
                 Some(event) = inbox.recv() => {
                     if let Event::Job(job) = event {
