@@ -6,7 +6,7 @@
 - Builds on: [ADR 0034](0034-performance-budgets.md), [ADR 0037](0037-cloud-machine-budgets.md), [ADR 0116](0116-memory-that-follows-the-work.md), [ADR 0173](0173-the-daemons-log-says-where-its-time-goes.md)
 
 ## Context
-ADR 0175's `full` scale, `heavy-desktop.json` as it is (1.25 M deltas, a 7.5 GB data dir), ran a Claude Code cloud container out of memory: 16 GiB, no swap, 4 cores, and a 13.35 GiB limit on what the session's commands hold together, page cache included. Every session that tried it met it (#649, #650, #657). Many people run Silt on a 16 GB laptop beside a browser, an editor and their agents, so a daemon that can't serve an 8.4 GB store in 16 GiB is a bug of its own, not the bench's.
+ADR 0175's `full` scale, `heavy-desktop.json` as it is (1.25 M deltas, a 7.5 GB data dir), ran a Claude Code cloud container out of memory: 16 GiB, no swap, 4 cores, and a 13.35 GiB limit on what the session's commands hold together, page cache included. Every session that tried it met it (#649, #650, #657). Some people will have a store like that on a machine with 8 GB, shared with a browser, an editor and their agent CLI. A daemon that can't serve it there is a bug of its own, not the bench's, and its memory has to be bounded by what's being viewed, not by the store's size.
 
 `real.memory` and `real.memory.heaviest` read the daemon's resident memory at two moments. Neither saw the peaks: they come and go inside a request.
 
@@ -28,7 +28,11 @@ Where the daemon's goes (heaptrack, `main` + #652 + #655):
 ## Decision
 **`real.memory.peak`** is the most resident memory the daemon held at any point of a start: from spawning it, through the start, the threads, the Changes tabs, the lists and search, to the idle window. It's the kernel's high-water mark (`VmHWM`), read before the daemon is stopped, and also looked at every 100 ms, so that a daemon the kernel kills still leaves what it held. The median of the three starts stands, as for the other `real.*` budgets.
 
-**Its limit is 1.5 GiB, at every scale and on every machine.** Memory isn't throughput (ADR 0175), and the point is a bound that holds whatever the store's size: the `ci` and `full` stores differ by five times in deltas, and a daemon whose peak grows with the store fails a 16 GB laptop sooner or later. 1.5 GiB is about a tenth of such a machine, for a process that runs in the background all day; at `ci` scale it leaves today's daemon a third of headroom. It's pending as the other `real.*` budgets are, and turns enforced once #676 and #677 bring `full` within it.
+**Its limit is 1 GiB, at every scale and on every machine,** set for an 8 GB machine. Memory isn't throughput (ADR 0175), and the point is a bound that holds whatever the store's size: the `ci` and `full` stores differ by five times in deltas, and a daemon whose peak grows with the store fails such a machine sooner or later. Of 8 GB, the system and desktop take about 2.5, a browser with a few tabs 1.5 to 2, an editor 1 to 1.5 and an agent CLI 0.5 to 1. That leaves 1 to 1.5 GB for Silt, its browser tab included, which takes 150 to 250 MiB on a thread (below). At `ci` scale, today's daemon is at the limit (1011 MiB) and #652 + #655 bring it under (831 MiB). It's pending as the other `real.*` budgets are, and turns enforced once #676 and #677 bring `full` within it.
+
+**`--daemon-memory <size>`** holds each measured daemon (not the generator or the warm-up) to a size, page cache included, in a cgroup of its own under the bench's. It's Linux only, and works with cgroup v1, or v2 where the bench's cgroup can have children. `--daemon-memory 3G` stands in for what an 8 GB machine leaves the daemon and its page cache, so a run says which step a daemon that size can't get through: the kill reads `killed for going over its limit of 3.0 GiB`.
+
+**The browser tab** is measured once by hand here, not by a budget: the browser bench is another session's.
 
 **The bench fits 16 GiB on its own:**
 - The store is built by `silt-bench generate`, a hidden subcommand the scenario runs as a process of its own, so what writing it took is handed back before a daemon starts on it; the allocator kept 2.1 GiB of it otherwise.
@@ -38,6 +42,20 @@ Where the daemon's goes (heaptrack, `main` + #652 + #655):
 **No scale between `ci` and `full`.** Every peak above comes from the heaviest families, which a smaller scale would have to keep as they are to show anything; cutting them hides exactly what runs out of memory, and keeping them leaves the peaks where they are. `full` takes about 15 minutes and 20 GB of disk the first time (an 11 GB store, and a 7.6 GB copy of its data dir for each start in turn), and 5 to 9 minutes after; docs/contributing.md says how to run it in a cloud session.
 
 ## Measured
+**Under `--daemon-memory 3G`**, at `full`, `main` and `main` + #652 + #655 alike: every start's daemon is killed opening the longest thread (#676), after the start and the small, typical and heaviest threads. Their standalone peaks say the later steps would be killed too: the heaviest thread's Changes tab 3.9 GB, a search 7.8 GB. Under the limit, `real.start.files` went from 0.6 to 2.3 s on `main`, as the page cache is squeezed.
+
+**The browser tab** (Playwright's Chromium at 1440×900, the tab's renderer RSS once each page settled, `main` + #652 + #655):
+
+| Page | JS heap | DOM nodes | Tab |
+|---|---|---|---|
+| the thread list | 5 MiB | 702 | 146 MiB |
+| a typical thread | 10 MiB | 2,152 | 167 MiB |
+| the heaviest thread | 33 MiB | 9,208 | 240 MiB |
+| the heaviest thread's Changes view (191,592 files) | 945 MiB | 2.3 M | 4.3 to 5.4 GB, then the page crashed |
+
+The Changes view renders every file (#694). Opening the heaviest thread in the UI also asked for its `diff/stats` 13 times in 30 s while the first was counted, which took the daemon to 7.4 GB, against 3.9 GB for the bench's one ask (#657 makes them share one count).
+
+**Unlimited:**
 In the cloud container above, `report --scale full` and `--scale ci`, the median of three starts each, with the `full` store generated by this record's generator:
 
 | | `ci`, `main` | `ci`, `main` + #652 + #655 | `full`, `main` | `full`, `main` + #652 + #655 |
@@ -48,6 +66,6 @@ In the cloud container above, `report --scale full` and `--scale ci`, the median
 
 ## Consequences
 - A change that raises the daemon's peak anywhere in the scenario shows in every gate's output, not only one that's still resident at the two moments `real.memory` and `real.memory.heaviest` look.
-- `full` runs in a Claude Code cloud session, so the issues it finds can be checked where they're worked on. Until #676, #677 and #648's search land, the daemon is killed searching on `main`, or comes within a few hundred MiB of it with #652, and the run says so.
+- `full` runs in a Claude Code cloud session, also under `--daemon-memory 3G`, so the issues it finds can be checked where they're worked on, on the machine they're about. Until #676, #677 and #648's search land, the daemon is killed searching on `main`, or comes within a few hundred MiB of it with #652, and the run says so.
 - The scenario's own memory is the harness's, under 300 MiB, plus the page cache of the copies; the generator's is given back before any daemon starts.
 - `Family::note_logged` is new in `silt-log`. `snapshot()` calls it, so a snapshot holds what it held before; it lets a writer that never reads its log back let go of it before a snapshot.

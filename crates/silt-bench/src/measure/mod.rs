@@ -36,6 +36,8 @@ pub struct Options<'a> {
     /// The real-shaped store's profile and scale (ADR 0175).
     pub profile: &'a Profile,
     pub scale: Scale,
+    /// The memory each measured real-shaped daemon is held to, if any.
+    pub daemon_memory: Option<u64>,
 }
 
 /// A set of budgets measured together, on the same setup.
@@ -142,7 +144,10 @@ impl Scenario {
                 let transcript = fixtures.transcript().or_raise(|| BenchError("cannot write the transcript".into()))?;
                 blobs::measure(root.path(), &transcript)
             }
-            Self::RealShape => real_shape::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::RealShape => {
+                real_shape::measure(silt, root.path(), fixtures.root(), options.profile, options.scale, options.daemon_memory)
+                    .await
+            }
         };
         if keep {
             eprintln!("silt-bench: kept {self:?} in {}", root.keep().display());

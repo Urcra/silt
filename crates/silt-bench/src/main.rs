@@ -7,6 +7,7 @@
 //! silt-bench`, since debug timings say nothing about what people see.
 
 mod budgets;
+mod cgroup;
 mod daemon;
 mod fixtures;
 mod generate;
@@ -69,6 +70,11 @@ struct Cli {
     /// `profiles/heavy-desktop.json`
     #[arg(long, global = true)]
     profile: Option<PathBuf>,
+    /// Hold each measured real-shaped daemon to this much memory (e.g.
+    /// `3G`), page cache included, in a cgroup of its own, as a smaller
+    /// machine would (ADR 0182); Linux only
+    #[arg(long, global = true, value_parser = cgroup::parse_size)]
+    daemon_memory: Option<u64>,
 }
 
 /// The profile of the store real-shaped budgets were first set on.
@@ -189,7 +195,8 @@ async fn run(cli: &Cli) -> Result<bool, Exn<BenchError>> {
 
     let wanted: Vec<&str> = selected.iter().map(|budget| budget.name).collect();
     let profile = read_profile(cli.profile.as_deref())?;
-    let options = Options { keep: cli.keep, trees: cli.trees, profile: &profile, scale: cli.scale };
+    let options =
+        Options { keep: cli.keep, trees: cli.trees, profile: &profile, scale: cli.scale, daemon_memory: cli.daemon_memory };
     let mut measured: HashMap<&str, Measured> = HashMap::new();
     for scenario in &scenarios {
         let start = Instant::now();

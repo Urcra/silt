@@ -633,13 +633,13 @@ pub const BUDGETS: &[Budget] = &[
         ci: Limit::Bytes(1536 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
-    // A ceiling for a 16 GB machine at any scale (ADR 0182).
+    // A ceiling for an 8 GB machine, at any scale (ADR 0182).
     Budget {
         name: REAL_MEMORY_PEAK,
         measures: "the most resident memory the daemon held at any point of a start, search included",
-        dev: Limit::Bytes(1536 * MIB),
-        cloud: Limit::Bytes(1536 * MIB),
-        ci: Limit::Bytes(1536 * MIB),
+        dev: Limit::Bytes(1024 * MIB),
+        cloud: Limit::Bytes(1024 * MIB),
+        ci: Limit::Bytes(1024 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {

@@ -188,6 +188,7 @@ A cloud session's container has 16 GiB and no swap, and the session's commands s
   `--only` names any of the `real.*` budgets: the scenario measures them all. It takes about 15 minutes the first time (3 to generate, 2 to warm, 9 for the starts), and 5 to 9 after.
 - What to expect, as of [ADR 0182](adr/0182-a-ceiling-on-the-daemons-memory.md): the generator holds about 1 GiB, the warm-up daemon about 6.5 GiB, and each measured daemon peaks at 12 to 13 GiB while searching. On `main` the kernel kills it there, and the run reports `the daemon exited (signal: 9 (SIGKILL)) while searching`; the budgets measured before still stand.
 - `--keep` leaves the last start's copy in `/tmp`, 7.6 GB more.
+- `--daemon-memory 3G` holds each measured daemon to 3 GiB, page cache included, as an 8 GB machine would ([ADR 0182](adr/0182-a-ceiling-on-the-daemons-memory.md)): the run then says which step goes over. As of that record, it's opening the longest thread.
 
 To profile your own store, and share its shape:
 ```sh

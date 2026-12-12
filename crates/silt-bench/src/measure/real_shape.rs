@@ -23,6 +23,7 @@ use crate::budgets::{
     REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_START_AGENT,
     REAL_START_FILES, REAL_THREADS, Verdict,
 };
+use crate::cgroup::Limited;
 use crate::daemon::{Daemon, Home};
 use crate::generate::{self, Generated, GeneratedThread, Scale};
 use crate::shape::Profile;
@@ -43,11 +44,15 @@ pub async fn measure(
     fixtures: &Path,
     profile: &Profile,
     scale: Scale,
+    daemon_memory: Option<u64>,
 ) -> Result<Vec<(&'static str, Measured)>, Exn<BenchError>> {
     if scale == Scale::Full {
         eprintln!("silt-bench: the real.* limits are set for the ci scale; at the full scale they only track");
     }
     let (data, generated) = generate::cached(fixtures, profile, scale, silt).await?;
+    if let Some(bytes) = daemon_memory {
+        eprintln!("silt-bench: each measured daemon is held to {:.1} GiB, page cache included", gib(bytes));
+    }
     let picks = Picks::of(profile, &generated)?;
     eprintln!(
         "silt-bench: {} threads, {} deltas; opening the small ({} deltas), typical ({}), heaviest ({}) and longest ({})",
@@ -64,7 +69,7 @@ pub async fn measure(
         let home = Home::new(silt, &run_root);
         copy(&data, &home.data)?;
         let last = start + 1 == STARTS;
-        runs.push(one_start(&home, &picks, last).await?);
+        runs.push(one_start(&home, &picks, last, daemon_memory).await?);
         // The last copy stays for `--keep` to look into.
         if !last {
             fs::remove_dir_all(&run_root).or_raise(|| BenchError("cannot remove a copy of the store".into()))?;
@@ -167,10 +172,17 @@ fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
     Ok(())
 }
 
-async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<BenchError>> {
+async fn one_start(home: &Home, picks: &Picks, last: bool, memory: Option<u64>) -> Result<Run, Exn<BenchError>> {
     let mut run = Run::default();
+    let limited = match memory {
+        Some(bytes) => Some(Limited::new(&format!("silt-bench-{}", std::process::id()), bytes)?),
+        None => None,
+    };
     let start = Instant::now();
     let mut daemon = home.spawn()?;
+    if let Some(limited) = &limited {
+        limited.add(daemon.pid())?;
+    }
     let peak = Peak::watch(daemon.pid());
     let mut step = "starting";
     let asked = ask(home, picks, last, start, &mut daemon, &mut run, &mut step).await;
@@ -184,10 +196,14 @@ async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<Be
             Some(status) => {
                 // At least what it held when last looked at.
                 run.bytes.insert(REAL_MEMORY_PEAK, held);
-                run.killed = Some(format!(
-                    "the daemon exited ({status}) while {step}, having held at least {:.1} GiB",
-                    held as f64 / f64::from(1u32 << 30)
-                ));
+                let by = match (&limited, memory) {
+                    (Some(limited), Some(bytes)) if limited.oom_kills() > 0 => {
+                        format!(", killed for going over its limit of {:.1} GiB", gib(bytes))
+                    }
+                    _ => String::new(),
+                };
+                run.killed =
+                    Some(format!("the daemon exited ({status}) while {step}, having held at least {:.1} GiB{by}", gib(held)));
             }
             None => return Err(error),
         },
@@ -257,6 +273,11 @@ async fn ask(
         run.idle = Some(idle(daemon)?);
     }
     Ok(())
+}
+
+#[expect(clippy::cast_precision_loss, reason = "a size to show")]
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1u32 << 30)
 }
 
 fn api_id(thread: &GeneratedThread) -> String {
