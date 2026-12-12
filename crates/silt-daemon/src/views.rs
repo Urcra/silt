@@ -432,7 +432,8 @@ impl Core {
         Ok(match diff_range(family, thread, turns, base)? {
             DiffRange::Git { head, rev } => self.diff_against_git(family_id, &head, rev, only)?,
             DiffRange::Versions { from, to } => {
-                let hidden = Hidden::of(family.log(), hide);
+                // Only what's hidden reads the log: a family left unread holds it all once read.
+                let hidden = hide.any().then(|| Hidden::of(family.log(), hide)).flatten();
                 self.changes_in(family_id, &from, &to, only, hidden.as_ref())
             }
         })
@@ -451,7 +452,8 @@ impl Core {
         Ok(match diff_range(family, thread, turns, base)? {
             DiffRange::Git { .. } => None,
             DiffRange::Versions { from, to } => {
-                let hidden = Hidden::of(family.log(), hide);
+                // Only what's hidden reads the log: a family left unread holds it all once read.
+                let hidden = hide.any().then(|| Hidden::of(family.log(), hide)).flatten();
                 Some((family_id, self.changes_to_read(family_id, &from, &to, Only::default(), hidden.as_ref())))
             }
         })
