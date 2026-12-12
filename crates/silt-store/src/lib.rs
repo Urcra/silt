@@ -300,13 +300,20 @@ const WAL_KEPT_BYTES: &str = "16777216";
 /// How often the WAL is looked at while commits come, and once it's copied.
 const CHECKPOINT_BUSY: std::time::Duration = std::time::Duration::from_millis(500);
 const CHECKPOINT_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long commits may come without a pause before the WAL is emptied
+/// between them, and how long emptying it then may wait for the commit and
+/// the readers in the way.
+const CHECKPOINT_UNPAUSED: std::time::Duration = std::time::Duration::from_secs(2);
+const CHECKPOINT_WAIT: &str = "PRAGMA busy_timeout = 250";
 
 /// Copies what commits leave in the WAL into the database file once they
 /// pause, and empties the WAL, until the pool closes. Copying while a batch
 /// is still being written would compete with it for the disk, so it waits
-/// for a pause, but for no longer than [`CHECKPOINT_IDLE`]: several agents
-/// recording at once may never pause, and the WAL would grow to
-/// [`AUTOCHECKPOINT_PAGES`] and past it. SQLite never shrinks a WAL it
+/// for a pause, but for no longer than [`CHECKPOINT_UNPAUSED`]: several
+/// agents recording at once may never pause, and a copy made between their
+/// commits never catches up with them, so the WAL would grow to
+/// [`AUTOCHECKPOINT_PAGES`] and past it. Then it holds the next commit back
+/// while it empties the WAL. SQLite never shrinks a WAL it
 /// reuses, so without emptying it a daemon would keep the largest WAL it
 /// ever wrote.
 pub fn checkpoint_in_background(pool: SqlitePool) {
@@ -330,8 +337,10 @@ pub fn checkpoint_in_background(pool: SqlitePool) {
                     tried = std::time::Instant::now();
                 }
                 copied &= !changed;
-                if !copied && (!changed || tried.elapsed() >= CHECKPOINT_IDLE) {
+                if !copied && !changed {
                     copied = copy_then_empty(&mut connection).await;
+                } else if !copied && tried.elapsed() >= CHECKPOINT_UNPAUSED {
+                    copied = copy_then_empty_between_commits(&mut connection).await;
                     tried = std::time::Instant::now();
                 }
             }
@@ -344,17 +353,33 @@ pub fn checkpoint_in_background(pool: SqlitePool) {
 /// the writers' lock while it copies, so PASSIVE copies first, leaving it
 /// only the emptying to do.
 async fn copy_then_empty(connection: &mut sqlx::SqliteConnection) -> bool {
-    // Pragmas, which sqlx's macros can't describe. Each answers whether it
-    // was kept from finishing, the WAL's frames, and those copied.
-    let checkpoint = async |connection: &mut sqlx::SqliteConnection, pragma: &'static str| {
-        sqlx::query_as::<_, (i64, i64, i64)>(pragma).fetch_one(connection).await.ok()
-    };
     match checkpoint(&mut *connection, "PRAGMA wal_checkpoint(PASSIVE)").await {
         Some((0, frames, copied)) if frames == copied => {
             checkpoint(connection, "PRAGMA wal_checkpoint(TRUNCATE)").await.is_some_and(|(busy, _, _)| busy == 0)
         }
         _ => false,
     }
+}
+
+/// [`copy_then_empty`] while commits keep coming: what PASSIVE left, the
+/// commits since, is copied with the writers' lock held, waiting a little
+/// for it and for the readers.
+async fn copy_then_empty_between_commits(connection: &mut sqlx::SqliteConnection) -> bool {
+    if checkpoint(&mut *connection, "PRAGMA wal_checkpoint(PASSIVE)").await.is_none()
+        || sqlx::query(CHECKPOINT_WAIT).execute(&mut *connection).await.is_err()
+    {
+        return false;
+    }
+    let emptied = checkpoint(&mut *connection, "PRAGMA wal_checkpoint(TRUNCATE)").await.is_some_and(|(busy, _, _)| busy == 0);
+    // Without its busy timeout back at none, the next pause's checkpoint
+    // would hold back the writers queued behind it.
+    sqlx::query("PRAGMA busy_timeout = 0").execute(&mut *connection).await.is_ok() && emptied
+}
+
+/// Pragmas, which sqlx's macros can't describe. Each answers whether it was
+/// kept from finishing, the WAL's frames, and those copied.
+async fn checkpoint(connection: &mut sqlx::SqliteConnection, pragma: &'static str) -> Option<(i64, i64, i64)> {
+    sqlx::query_as::<_, (i64, i64, i64)>(pragma).fetch_one(connection).await.ok()
 }
 
 /// Plain chunks compressed in one transaction while compacting.
