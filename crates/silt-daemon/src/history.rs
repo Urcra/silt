@@ -723,7 +723,7 @@ impl Core {
         let Some(family) = self.threads.get(&thread).map(|record| record.family) else {
             return Ok(None);
         };
-        self.on_agent_reading(family, move |agents| Box::pin(async move { here(agents) })).await
+        self.on_agent_reading("history: read on agent", family, move |agents| Box::pin(async move { here(agents) })).await
     }
 
     /// How much of the family's log the thread's turn `turn` ended with,
