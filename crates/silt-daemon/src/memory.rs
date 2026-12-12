@@ -32,6 +32,11 @@ const SNAPSHOT_ON_UNLOAD: usize = 50;
 /// and logoff, starts with at most this much of them stale.
 const KEEP_DIGESTS_EVERY: Duration = Duration::from_secs(3 * 60);
 
+/// How often the daemon looks at whether to hand memory back, so what a
+/// request's large reads freed goes back within seconds, not at the next
+/// unload (ADR 0187).
+const RELEASE_FREED_EVERY: Duration = Duration::from_secs(1);
+
 /// How often files' states no snapshot names are looked for.
 const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -45,6 +50,7 @@ const SWEEP_GRACE: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug)]
 pub(crate) struct Kept {
     released: Instant,
+    freed_released: Instant,
     digests_at: Instant,
     sweep_at: Instant,
     pub(crate) budget: u64,
@@ -56,7 +62,13 @@ impl Default for Kept {
     /// start writes are kept that long anyway.
     fn default() -> Self {
         let now = Instant::now();
-        Self { released: now, digests_at: now + KEEP_DIGESTS_EVERY, sweep_at: now + SWEEP_GRACE, budget: budget() }
+        Self {
+            released: now,
+            freed_released: now,
+            digests_at: now + KEEP_DIGESTS_EVERY,
+            sweep_at: now + SWEEP_GRACE,
+            budget: budget(),
+        }
     }
 }
 
@@ -131,6 +143,10 @@ impl Core {
             }
             silt_os::return_freed_memory();
             self.pulse.note_since("release_ms", since);
+        }
+        if self.kept.freed_released.elapsed() >= RELEASE_FREED_EVERY {
+            self.kept.freed_released = Instant::now();
+            silt_os::memory::release_freed();
         }
         if self.resident && self.kept.digests_due(Instant::now()) {
             let since = Instant::now();
