@@ -186,6 +186,7 @@ pub const REAL_SEARCH_THREADS: &str = "real.search.threads";
 pub const REAL_INBOX: &str = "real.inbox";
 pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
+pub const REAL_MEMORY_PEAK: &str = "real.memory.peak";
 pub const REAL_MEMORY_SETTLED: &str = "real.memory.settled";
 pub const REAL_IDLE: &str = "real.idle";
 // More than one machine, and the server, on the real-shaped store (ADR 0180).
@@ -410,6 +411,20 @@ pub const BUDGETS: &[Budget] = &[
         dev: Limit::Described("listed < 300 ms, settled < 1 s"),
         cloud: Limit::Described("listed < 630 ms, settled < 2.1 s"),
         ci: Limit::Described("listed < 630 ms, settled < 2.1 s"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.folder",
+        measures: "a thread in a folder of 191,000 files, 201,000 changed: its Changes counted, listed, paged, its DOM, and its expanded review",
+        dev: Limit::Described(
+            "counted < 1 s, listed < 300 ms, a page of files < 100 ms, ≤ 20,000 nodes; review settled < 1 s, tab < 400 MB",
+        ),
+        cloud: Limit::Described(
+            "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
+        ),
+        ci: Limit::Described(
+            "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
+        ),
         status: Status::Elsewhere(WEB_REAL),
     },
     Budget {
@@ -754,6 +769,15 @@ pub const BUDGETS: &[Budget] = &[
         dev: Limit::Bytes(1536 * MIB),
         cloud: Limit::Bytes(1536 * MIB),
         ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    // A ceiling for an 8 GB machine, at any scale (ADR 0182).
+    Budget {
+        name: REAL_MEMORY_PEAK,
+        measures: "the most resident memory the daemon held at any point of a start, search included",
+        dev: Limit::Bytes(1024 * MIB),
+        cloud: Limit::Bytes(1024 * MIB),
+        ci: Limit::Bytes(1024 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
     // Memory a request freed goes back within seconds (ADR 0187).

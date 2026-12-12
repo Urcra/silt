@@ -29,12 +29,12 @@ use crate::budgets::{
     MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST,
     MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL,
     MULTI_RESUME_CURRENT_TYPICAL, MULTI_SWITCH, Measured, PAGE_FOLD, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL,
-    REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_SETTLED, REAL_OPEN_HEAVIEST,
-    REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM,
-    REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS, RECORD_HOOK,
-    RECORD_HOOK_DAEMONLESS, RECORD_IMPORT, REPO_DISK, REPO_MEMORY, REPO_RESTART, REPO_START, REPO_VIEW, SERVER_FANOUT,
-    SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ, SERVER_MEMORY_REAL, SERVER_START_REAL,
-    SHEET_EVAL, STORE_SIZE, SYNC_PULL, SYNC_PUSH,
+    REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED,
+    REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL,
+    REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS,
+    RECORD_HOOK, RECORD_HOOK_DAEMONLESS, RECORD_IMPORT, REPO_DISK, REPO_MEMORY, REPO_RESTART, REPO_START, REPO_VIEW,
+    SERVER_FANOUT, SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ, SERVER_MEMORY_REAL,
+    SERVER_START_REAL, SHEET_EVAL, STORE_SIZE, SYNC_PULL, SYNC_PUSH,
 };
 use crate::fixtures::{Fixtures, TreeSize};
 use crate::generate::Scale;
@@ -48,6 +48,8 @@ pub struct Options<'a> {
     /// The real-shaped store's profile and scale (ADR 0175).
     pub profile: &'a Profile,
     pub scale: Scale,
+    /// The memory each measured real-shaped daemon is held to, if any.
+    pub daemon_memory: Option<u64>,
 }
 
 /// A set of budgets measured together, on the same setup.
@@ -123,6 +125,7 @@ impl Scenario {
                 REAL_INBOX,
                 REAL_MEMORY,
                 REAL_MEMORY_HEAVIEST,
+                REAL_MEMORY_PEAK,
                 REAL_MEMORY_SETTLED,
                 REAL_IDLE,
             ],
@@ -207,7 +210,10 @@ impl Scenario {
                 let transcript = fixtures.transcript().or_raise(|| BenchError("cannot write the transcript".into()))?;
                 blobs::measure(root.path(), &transcript)
             }
-            Self::RealShape => real_shape::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::RealShape => {
+                real_shape::measure(silt, root.path(), fixtures.root(), options.profile, options.scale, options.daemon_memory)
+                    .await
+            }
             Self::Handoff => handoff::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
             Self::Hosted => hosted::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
         };
