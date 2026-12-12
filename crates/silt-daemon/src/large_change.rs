@@ -14,7 +14,7 @@ use tracing::warn;
 use crate::core::{Changes, Core, CoreError, Event, Planned, RENAME_WAIT, Vanished};
 
 /// Files recorded per turn of the core.
-pub(crate) const CHANGE_CHUNK: usize = 1024;
+pub(crate) const CHANGE_CHUNK: usize = 256;
 
 /// A checkout's changes still to record.
 pub(crate) struct LargeChange {
