@@ -138,9 +138,10 @@ test('a hosted page keeps the last few histories it showed as they were, reading
     for (const thread of threads.slice(1)) expect(queries.getQueryData(historyKey(thread))).toBe(thread)
     expect(warm.threads()).toEqual([])
     expect(subscribe).not.toHaveBeenCalled()
+    // Gone back to and left again, it's the latest: the next one let go of is the one left before it.
     warm.left('t1', queries)
-    queries.setQueryData(historyKey('t5'), 't5')
-    warm.left('t5', queries)
+    queries.setQueryData(historyKey('new'), 'new')
+    warm.left('new', queries)
     expect(queries.getQueryData(historyKey('t1'))).toBe('t1')
     expect(queries.getQueryData(historyKey('t2'))).toBeUndefined()
   } finally {

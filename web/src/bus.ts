@@ -197,8 +197,9 @@ export function useBusConnected(): boolean {
 /** How many threads left lately are kept current; the daemon keeps 16 histories as they are. */
 export const WARM = 8
 
-/** How many threads left lately a hosted page keeps the histories of, not read on while away. */
-export const HOSTED_KEPT = 4
+/** How many threads left lately a hosted page keeps the histories of, as many as a daemon's page keeps warm, not read
+ * on while away. */
+export const HOSTED_KEPT = WARM
 
 /**
  * The threads left lately, their topics kept subscribed and their histories read on as they change while not shown
