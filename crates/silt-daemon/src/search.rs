@@ -88,7 +88,7 @@ fn has_page_data(log: &[Delta]) -> bool {
 /// and its docs' and sheets' text.
 pub(crate) struct ThreadRead {
     timeline: Timeline,
-    edited: Vec<Edited>,
+    edited: Arc<Vec<Edited>>,
 }
 
 /// The `threads` of a family read from its deltas alone, as a server reads
@@ -113,17 +113,20 @@ fn read_threads(log: &[Delta], threads: &[ThreadId]) -> Vec<(ThreadId, ThreadRea
             } else {
                 Vec::new()
             };
-            (thread, ThreadRead { timeline: timeline_of(items), edited })
+            (thread, ThreadRead { timeline: timeline_of(items), edited: Arc::new(edited) })
         })
         .collect()
 }
 
 /// Threads read for searches, each as of the length of its family's log,
-/// the least recently used let go of first.
+/// the least recently used let go of first. Their docs' and sheets' text is
+/// kept apart and never let go of: it's small, and a thread whose digest
+/// lacks it would otherwise be read again at each search.
 #[derive(Default)]
 pub(crate) struct Reads {
     kept: HashMap<ThreadId, KeptRead>,
     moments: usize,
+    edited: HashMap<ThreadId, (usize, Arc<Vec<Edited>>)>,
 }
 
 struct KeptRead {
@@ -139,7 +142,12 @@ impl Reads {
         Some(Arc::clone(&kept.read))
     }
 
+    fn edited(&self, thread: ThreadId, version: usize) -> Option<Arc<Vec<Edited>>> {
+        self.edited.get(&thread).filter(|(kept, _)| *kept == version).map(|(_, edited)| Arc::clone(edited))
+    }
+
     fn keep(&mut self, thread: ThreadId, version: usize, read: Arc<ThreadRead>) {
+        self.edited.insert(thread, (version, Arc::clone(&read.edited)));
         if let Some(before) = self.kept.remove(&thread) {
             self.moments -= before.read.timeline.len();
         }
@@ -388,9 +396,19 @@ impl Core {
         let mut to_read: HashMap<FamilyId, Vec<ThreadId>> = HashMap::new();
         {
             let mut reads = self.search_reads.lock().unwrap_or_else(PoisonError::into_inner);
+            let version = |thread: ThreadId| self.local_log_len(self.threads[&thread].family);
+            let (kept, unread): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.edited_from)
+                .into_iter()
+                .map(|thread| (thread, reads.edited(thread, version(thread))))
+                .partition(|(_, edited)| edited.is_some());
+            plan.edited_from = unread.into_iter().map(|(thread, _)| thread).collect();
+            for (thread, edited) in kept {
+                let hits = edited.iter().flat_map(|edited| edited.iter()).filter_map(|text| text.hit(thread, &plan.query));
+                plan.edited.extend(hits.map(|hit| (thread, hit)).collect::<Vec<_>>());
+            }
             for thread in plan.threads().collect::<HashSet<_>>() {
                 let family = self.threads[&thread].family;
-                match reads.get(thread, self.local_log_len(family)) {
+                match reads.get(thread, version(thread)) {
                     Some(read) => {
                         known.insert(thread, read);
                     }
@@ -651,9 +669,10 @@ mod tests {
         let digest = core.digested(FAMILY).expect("digested");
         assert_eq!(digest.threads[&THREAD].edited, Some(Vec::new()), "a family with no page data has no docs or sheets");
         let mut reads = Reads::default();
-        let read = Arc::new(ThreadRead { timeline: Timeline::default(), edited: Vec::new() });
+        let read = Arc::new(ThreadRead { timeline: Timeline::default(), edited: Arc::default() });
         reads.keep(THREAD, 6, Arc::clone(&read));
-        assert!(reads.get(THREAD, 6).is_some());
+        assert!(reads.get(THREAD, 6).is_some() && reads.edited(THREAD, 6).is_some());
         assert!(reads.get(THREAD, 7).is_none(), "a read of an older log isn't the thread as it is");
+        assert!(reads.edited(THREAD, 7).is_none());
     }
 }
