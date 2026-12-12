@@ -1565,6 +1565,10 @@ mod tests {
         let (reply, _answer) = oneshot::channel();
         let turns = Event::Request(Request::Turns { thread: THREAD.to_string() }, reply);
         assert!(core.unless_loading(turns).is_none(), "and so do its turns, read with it");
+        let Some(Event::HistoryNotKept { thread }) = inbox.recv().await else {
+            panic!("the store is asked first for a history to read on from");
+        };
+        core.history_not_kept(thread);
         let Some(Event::HistoryRead { thread, whole, copy }) = inbox.recv().await else {
             panic!("the history is read off the core");
         };

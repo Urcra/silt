@@ -1,6 +1,6 @@
 # 0181: A long thread's history is kept in the store
 
-- Status: accepted
+- Status: accepted, amended by #688
 - Date: 2026-12-12
 - Amends: [ADR 0127](0127-switching-threads-waits-for-nothing-else.md) (where a history read whole comes from), [ADR 0175](0175-budgets-on-a-store-shaped-like-real-use.md) (what the generated store's warm start does)
 - Builds on: [ADR 0117](0117-conversations-open-at-their-end.md), [ADR 0177](0177-the-family-budget-weighs-what-families-hold.md)
@@ -13,11 +13,15 @@ The history the daemon reads is small next to what it's read from: entries cut a
 The alternatives were a page that doesn't carry absolute numbers until the rest is read, which changes `HistoryPage` and the web UI's paging, or entries counted without being read, which a transcript's lines don't allow.
 
 ## Decision
-**A long history read whole is kept in the store.** One of 1,000 entries or more (`STORED_FROM`) read whole off the core, by the loader or on a blocking thread (ADR 0127), is written to `thread_histories` once the page that read it is answered: its entries and turns as JSON, compressed with zstd, by the length of the family's log it was read at. A thread keeps one, replaced by the next.
+**A long history read whole is kept in the store.** One of 1,000 entries or more (`STORED_FROM`) read whole off the core, by the loader or on a blocking thread (ADR 0127), is written to `thread_histories` once the core has taken it, encoded on a blocking thread: its entries and turns, and what reading on from it needs, as JSON, compressed with zstd, by the length of the family's log it was read at. A thread keeps one, replaced by the next.
 
-**The loader reads it back** when a page asks for the history of a family it loads, and the family's log is still the length it was read at. Otherwise it reads the history whole, as before, and keeps it again.
+**What reading on needs is kept with it** (#688): the transcripts' reading state, which tool call a result answers and which subagent a transcript is. Each agent's transcript reader says what it remembers and takes it up again (`Reader::saved`, `Reader::restore`); Claude Code's and ACP's remember nothing, and the others a few maps of ids. A history whose reader can't say is kept without it, and read whole again once its log grows.
 
-**A history read from the store is read again whole once its log grows.** Reading on from where it was needs the transcripts' reading state (which tool call a result answers, which subagent a transcript is), which isn't kept. So `history_unkept` says it's to be read whole, off the core, and that read is kept in its place.
+**The loader reads it back** when a page asks for the history of a family it loads. When the family's log grew since, it reads on over only the deltas added: from the family where it holds them without reading its log whole, else from the store, decoding only those. A rewind, a merge or a fork among them changes what came before, so the history is read whole then, and kept again. A family held whose history was let go of reads it back from the store the same way, on the core over what's added, rather than cloning the history's deltas to read it whole on a blocking thread.
+
+**A history read whole is read from the store, a window of the log at a time** (#688). With nothing kept, the loader reads only the deltas a history reads, its threads' conversation and merges, whose positions the projection knows, 1,000 positions of the log at a time; a window holding none of them, as one of file edits alone, isn't read. A thread with no fork nor merges reads its own conversation in log order, in one pass, the next window read and decoded on a blocking thread while this one's lines are read; what a revert rewound is marked once they're all read. Another's order comes from its deltas without their lines first, and they're read again in that order. The family's log is never held decoded whole for it.
+
+**The histories held in memory have a budget**, 64 MiB as their entries are estimated, besides the 16 threads (ADR 0127): the least recently read go first, the one read last however long. One let go of is read back from the store when next asked for.
 
 **A log is only appended to, except when it's replaced or cleared** (an erasure, or the server's history taken in place of this machine's): the store forgets the family's histories then, and a thread's when it's removed.
 

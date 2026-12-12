@@ -20,6 +20,10 @@ use crate::transcripts::{native_entries, shown_entries};
 /// Threads whose history entries are kept at once.
 const HISTORIES_KEPT: usize = 16;
 
+/// About how many bytes the histories kept at once may take, the one read
+/// last however long it is.
+const HISTORIES_BUDGET: usize = 64 << 20;
+
 /// A thread's numbered history entries, each with the delta it came from,
 /// cut as a page carries them (ADR 0117).
 pub(crate) type HistoryEntries = Arc<Vec<(DeltaId, HistoryEntry)>>;
@@ -33,6 +37,8 @@ pub(crate) struct KeptHistory {
     pub(crate) version: usize,
     pub(crate) entries: HistoryEntries,
     turns: Arc<Vec<TurnInfo>>,
+    /// About how many bytes its entries take.
+    bytes: usize,
     /// The version read before the oldest change kept.
     oldest: usize,
     /// Each later version read, and the first entry that differed from the
@@ -44,6 +50,7 @@ impl KeptHistory {
     fn new(version: usize, read: Read) -> Self {
         Self {
             version,
+            bytes: entries_bytes(&read.entries),
             entries: Arc::new(read.entries),
             turns: Arc::new(read.turns),
             oldest: version,
@@ -59,7 +66,7 @@ impl KeptHistory {
         }
         let first = first_difference(&self.entries, &read.entries);
         self.note_change(version, first);
-        Self { version, entries: Arc::new(read.entries), turns: Arc::new(read.turns), ..self }
+        Self { version, bytes: entries_bytes(&read.entries), entries: Arc::new(read.entries), turns: Arc::new(read.turns), ..self }
     }
 
     fn note_change(&mut self, version: usize, first: usize) {
@@ -257,6 +264,11 @@ impl WholeRead {
     /// The history the store kept of `thread`, at the length of its
     /// family's log it was read at, with what reading on from it needs
     /// where that was kept too.
+    /// Whether it says how to read on from it.
+    pub(crate) fn reads_on(&self) -> bool {
+        self.reading.is_some()
+    }
+
     pub(crate) fn from_store(thread: ThreadId, stored: &silt_store::StoredHistory) -> Option<Self> {
         if stored.format != STORED_FORMAT {
             return None;
@@ -576,15 +588,37 @@ impl ToRead {
 /// Keeps `history`, letting go of the least recently read when too many are
 /// kept: clearing them all made switching back to any thread read its whole
 /// history again.
+/// And while those kept take more than [`HISTORIES_BUDGET`] with it: a long
+/// thread's history is hundreds of megabytes at the real-shaped store's
+/// `full` scale (#688). One let go of is read again from the store, off
+/// the core, when asked for.
 fn keep(cache: &mut HashMap<ThreadId, Kept>, thread: ThreadId, history: KeptHistory, reading: Option<Reading>) {
     cache.remove(&thread);
-    while cache.len() >= HISTORIES_KEPT {
+    let mut bytes: usize = cache.values().map(|kept| kept.history.bytes).sum::<usize>() + history.bytes;
+    while cache.len() >= HISTORIES_KEPT || (bytes > HISTORIES_BUDGET && !cache.is_empty()) {
         let Some(oldest) = cache.iter().min_by_key(|(_, kept)| kept.used).map(|(thread, _)| *thread) else {
             break;
         };
-        cache.remove(&oldest);
+        if let Some(gone) = cache.remove(&oldest) {
+            bytes -= gone.history.bytes;
+        }
     }
     cache.insert(thread, Kept { history, reading, used: std::time::Instant::now() });
+}
+
+/// About how many bytes `entries` take held.
+fn entries_bytes(entries: &[(DeltaId, HistoryEntry)]) -> usize {
+    entries
+        .iter()
+        .map(|(_, entry)| {
+            std::mem::size_of::<(DeltaId, HistoryEntry)>()
+                + entry.text.len()
+                + entry.thread.len()
+                + entry.kind.len()
+                + entry.origin.len()
+                + entry.side.as_ref().map_or(0, String::len)
+        })
+        .sum()
 }
 
 /// Where a turn ended.
@@ -632,6 +666,7 @@ impl Core {
                 for delta in appended {
                     read.push(reading, delta, HistorySource::Own, false);
                 }
+                history.bytes += entries_bytes(&read.entries[before..]);
                 history.entries = Arc::new(read.entries);
                 history.turns = Arc::new(read.turns);
                 // Each version is noted, those adding no entry too, or a
@@ -1478,6 +1513,19 @@ mod tests {
         assert_eq!(kept.same_before(CHANGES_KEPT + 4), 1);
         assert_eq!(kept.same_before(1), 0, "too old to say");
         assert_eq!(kept.same_before(5), 1, "the version before the oldest change kept");
+    }
+
+    #[test]
+    fn histories_past_the_budget_are_let_go_of_but_the_one_read_last() {
+        let long = "x".repeat(HISTORIES_BUDGET / 2);
+        let mut cache = HashMap::new();
+        for thread in 1..=3 {
+            keep(&mut cache, ThreadId(thread), KeptHistory::new(1, entries(&[&long])), Some(Reading::default()));
+        }
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![ThreadId(3)], "two would pass the budget");
+        let longer = "x".repeat(HISTORIES_BUDGET + 1);
+        keep(&mut cache, ThreadId(4), KeptHistory::new(1, entries(&[&longer])), Some(Reading::default()));
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![ThreadId(4)], "kept however long");
     }
 
     #[test]

@@ -431,6 +431,7 @@ pub(crate) async fn turn(
             core.take_in_unapplied(family).await;
         }
         Event::HistoryRead { thread, whole, copy } => core.history_read(thread, whole.map(|whole| *whole), copy),
+        Event::HistoryNotKept { thread } => core.history_not_kept(thread),
         Event::Digests => core.take_stale_digest().await,
         Event::FirstCapture { checkout } => core.capture_first(checkout).await,
         Event::LargeChange { checkout } => core.record_large_change(checkout).await,
@@ -534,6 +535,7 @@ fn label(event: &Event) -> String {
         Event::Digests => "Digests",
         Event::Loaded { .. } => "Loaded",
         Event::HistoryRead { .. } => "HistoryRead (whole)",
+        Event::HistoryNotKept { .. } => "HistoryNotKept",
         Event::Changed { paths, .. } => return format!("Changed ({} paths)", paths.len()),
         Event::Tick => "Tick",
         Event::FirstCapture { .. } => "FirstCapture",
