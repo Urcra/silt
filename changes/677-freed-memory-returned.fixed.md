@@ -1,0 +1,1 @@
+- The daemon hands memory a request freed back to the system within seconds on Linux, rather than at the next family it lets go of or every 5 minutes: after a search on a large store it held several times what it used, and each large request's peak started from the last one's ([ADR 0187](docs/adr/0187-freed-memory-goes-back-within-seconds.md)).
