@@ -12,6 +12,7 @@ mod not_kept;
 mod packed;
 mod plugin_calls;
 mod queue;
+mod read_budget;
 mod rows;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,7 +27,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 pub use adopted::{Adopted, NotKept, not_kept};
 pub use blobs::{Blob, BlobStore, ChunkError, Chunked, KeptFile, READ_TOUCH, hash_file};
-pub use delta_reader::DeltaReader;
+pub use delta_reader::{DeltaReader, Deltas, DeltasAt, Pages, RawDeltas, StoredPage};
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
 pub use histories::StoredHistory;
@@ -34,6 +35,7 @@ pub use named::Naming;
 pub use not_kept::NotKeptNote;
 pub use plugin_calls::{GrantRecord, PluginCallRecord};
 pub use queue::{QueuedFile, QueuedPrompt};
+pub use read_budget::ReadBudget;
 pub use rows::ROW_MAX;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -388,144 +390,6 @@ pub struct Compacted {
     pub recompressed: usize,
 }
 
-/// At most how many threads decode a family's chunks at once.
-const DECODE_THREADS: usize = 8;
-
-/// Compressed chunks below this size decode on the caller's thread alone.
-const PARALLEL_DECODE_BYTES: usize = 4 << 20;
-
-/// A family's deltas as the store holds them: chunks still compressed, and
-/// the rows after them (ADR 0035). Decoding is what takes the time, so a
-/// caller decodes only the positions it needs.
-#[derive(Debug, Clone)]
-pub struct StoredDeltas {
-    /// Only deltas stored after this `seq` are held.
-    after: i64,
-    chunks: Vec<StoredChunk>,
-    rows: Vec<(i64, Vec<u8>)>,
-}
-
-#[derive(Debug, Clone)]
-struct StoredChunk {
-    first: i64,
-    last: i64,
-    codec: i64,
-    data: Vec<u8>,
-}
-
-impl StoredChunk {
-    /// How many deltas held from this chunk: those stored after `after`.
-    fn held(&self, after: i64) -> usize {
-        usize::try_from(self.last - self.first.max(after + 1) + 1).unwrap_or(0)
-    }
-}
-
-impl StoredDeltas {
-    pub fn len(&self) -> usize {
-        self.chunks.iter().map(|chunk| chunk.held(self.after)).sum::<usize>() + self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The deltas at `positions`, in order, decoding only the chunks that
-    /// hold them. Many of them are decoded on several threads: decoding a
-    /// long family's log is most of what loading it takes.
-    pub fn decode(&self, positions: std::ops::Range<usize>) -> Result<Vec<Delta>, StoreError> {
-        let mut wanted = Vec::new();
-        let mut at = 0;
-        for chunk in &self.chunks {
-            let held = chunk.held(self.after);
-            let span = at..at + held;
-            at += held;
-            if span.end > positions.start && positions.end > span.start {
-                wanted.push((chunk, span));
-            }
-        }
-        let decode = |(chunk, span): &(&StoredChunk, std::ops::Range<usize>)| -> Result<Vec<Delta>, StoreError> {
-            let packed = chunks::decode(chunk.codec, &chunk.data)?;
-            let rows = chunks::unpack(&packed)?;
-            if i64::try_from(rows.len()).ok() != Some(chunk.last - chunk.first + 1) {
-                return Err(StoreError::Corrupt { what: "delta chunk" });
-            }
-            let skipped = rows.len() - span.len();
-            let mut deltas = Vec::new();
-            for (position, (format, data)) in (span.start..).zip(&rows[skipped..]) {
-                if positions.contains(&position) {
-                    deltas.push(silt_log::decode_stored(*format, data)?);
-                }
-            }
-            Ok(deltas)
-        };
-        let bytes: usize = wanted.iter().map(|(chunk, _)| chunk.data.len()).sum();
-        let threads =
-            std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(DECODE_THREADS).min(wanted.len());
-        let mut deltas = Vec::with_capacity(positions.len());
-        if threads > 1 && bytes >= PARALLEL_DECODE_BYTES {
-            let per = wanted.len().div_ceil(threads);
-            let decoded = std::thread::scope(|scope| {
-                let decode = &decode;
-                let parts: Vec<_> = wanted
-                    .chunks(per)
-                    .map(|group| scope.spawn(move || group.iter().map(decode).collect::<Result<Vec<_>, _>>()))
-                    .collect();
-                parts
-                    .into_iter()
-                    .map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-                    .collect::<Vec<_>>()
-            });
-            for part in decoded {
-                deltas.extend(part?.into_iter().flatten());
-            }
-        } else {
-            for chunk in &wanted {
-                deltas.extend(decode(chunk)?);
-            }
-        }
-        for (position, (format, data)) in (at..).zip(&self.rows) {
-            if positions.contains(&position) {
-                deltas.push(silt_log::decode_stored(*format, data)?);
-            }
-        }
-        Ok(deltas)
-    }
-}
-
-impl StoredDeltas {
-    /// The deltas at `positions`, ascending, decoding only those rows: a
-    /// reader of a few of a family's deltas, as its conversation among its
-    /// file edits, needn't decode the rest.
-    pub fn decode_at(&self, positions: &[usize]) -> Result<Vec<Delta>, StoreError> {
-        let mut deltas = Vec::with_capacity(positions.len());
-        let mut wanted = positions.iter().copied().peekable();
-        let mut at = 0;
-        for chunk in &self.chunks {
-            let held = chunk.held(self.after);
-            let span = at..at + held;
-            at += held;
-            if wanted.peek().is_none_or(|next| !span.contains(next)) {
-                continue;
-            }
-            let packed = chunks::decode(chunk.codec, &chunk.data)?;
-            let rows = chunks::unpack(&packed)?;
-            if i64::try_from(rows.len()).ok() != Some(chunk.last - chunk.first + 1) {
-                return Err(StoreError::Corrupt { what: "delta chunk" });
-            }
-            let skipped = rows.len() - held;
-            while let Some(position) = wanted.next_if(|next| span.contains(next)) {
-                let (format, data) = rows[skipped + position - span.start];
-                deltas.push(silt_log::decode_stored(format, data)?);
-            }
-        }
-        while let Some(position) = wanted.next_if(|next| *next >= at && *next < at + self.rows.len()) {
-            let (format, data) = &self.rows[position - at];
-            deltas.push(silt_log::decode_stored(*format, data)?);
-        }
-        Ok(deltas)
-    }
-}
-
 /// The deltas of one row of `delta_chunks`, for a reader of the database
 /// that isn't a [`Store`], as `silt-bench profile` reads a store read-only.
 pub fn decode_chunk(codec: i64, data: &[u8]) -> Result<Vec<Delta>, StoreError> {
@@ -772,8 +636,7 @@ impl Store {
     /// The family's deltas stored after position `after`, in order: those
     /// in chunks, then the rows after the last chunk (ADR 0035).
     pub async fn deltas_after(&self, family: FamilyId, after: i64) -> Result<Vec<Delta>, StoreError> {
-        let stored = self.stored_deltas_after(family, after).await?;
-        stored.decode(0..stored.len())
+        self.deltas_in(family, after.saturating_add(1)..i64::MAX).await
     }
 
     /// The family's deltas named `ids`, those stored: read each alone, for a
@@ -793,75 +656,10 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
             if let Some(seq) = seq {
-                let stored = self.stored_deltas_in(family, seq..seq + 1).await?;
-                found.extend(stored.decode(0..stored.len().min(1))?);
+                found.extend(self.deltas_in(family, seq..seq + 1).await?);
             }
         }
         Ok(found)
-    }
-
-    /// The family's deltas as the store holds them, read but not decoded,
-    /// for a caller that needs only some of them decoded.
-    pub async fn stored_deltas(&self, family: FamilyId) -> Result<StoredDeltas, StoreError> {
-        self.stored_deltas_after(family, -1).await
-    }
-
-    /// The family's deltas at positions `seqs`, read but not decoded: the
-    /// first of them at position 0. The chunk holding the last may hold
-    /// more after it.
-    pub async fn stored_deltas_in(&self, family: FamilyId, seqs: std::ops::Range<i64>) -> Result<StoredDeltas, StoreError> {
-        let (after, before) = (seqs.start - 1, seqs.end);
-        let family = id_bytes(family.0);
-        let chunks = sqlx::query!(
-            "SELECT first_seq, last_seq, codec, data FROM delta_chunks
-             WHERE family_id = ? AND last_seq > ? AND first_seq < ? ORDER BY first_seq",
-            family,
-            after,
-            before
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let rows_after = chunks.last().map_or(after, |chunk| chunk.last_seq.max(after));
-        let rows = sqlx::query!(
-            "SELECT format, data FROM deltas WHERE family_id = ? AND seq > ? AND seq < ? ORDER BY seq",
-            family,
-            rows_after,
-            before
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(StoredDeltas {
-            after,
-            chunks: chunks
-                .into_iter()
-                .map(|chunk| StoredChunk { first: chunk.first_seq, last: chunk.last_seq, codec: chunk.codec, data: chunk.data })
-                .collect(),
-            rows: rows.into_iter().map(|row| (row.format, row.data)).collect(),
-        })
-    }
-
-    async fn stored_deltas_after(&self, family: FamilyId, after: i64) -> Result<StoredDeltas, StoreError> {
-        let family = id_bytes(family.0);
-        let chunks = sqlx::query!(
-            "SELECT first_seq, last_seq, codec, data FROM delta_chunks WHERE family_id = ? AND last_seq > ? ORDER BY first_seq",
-            family,
-            after
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let rows_after = chunks.last().map_or(after, |chunk| chunk.last_seq.max(after));
-        let rows =
-            sqlx::query!("SELECT format, data FROM deltas WHERE family_id = ? AND seq > ? ORDER BY seq", family, rows_after)
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(StoredDeltas {
-            after,
-            chunks: chunks
-                .into_iter()
-                .map(|chunk| StoredChunk { first: chunk.first_seq, last: chunk.last_seq, codec: chunk.codec, data: chunk.data })
-                .collect(),
-            rows: rows.into_iter().map(|row| (row.format, row.data)).collect(),
-        })
     }
 
     pub fn blobs(&self) -> &BlobStore {

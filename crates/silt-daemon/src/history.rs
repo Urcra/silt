@@ -412,7 +412,8 @@ pub(crate) async fn read_from_store(
 ) -> Option<Vec<WholeRead>> {
     let len = family.log_len();
     let last = i64::try_from(len.checked_sub(1)?).ok()?;
-    if store.stored_deltas_in(id, last..i64::MAX).await.ok()?.len() != 1 {
+    // The last it holds, and one after it if the store holds more.
+    if store.deltas_in(id, last..last + 2).await.ok()?.len() != 1 {
         return None;
     }
     let mut wholes = Vec::with_capacity(threads.len());
@@ -527,13 +528,14 @@ pub(crate) async fn read_on_from_store(store: &silt_store::Store, id: FamilyId, 
     let Ok(start) = i64::try_from(from) else {
         return false;
     };
-    let added = match store.stored_deltas_in(id, start..i64::MAX).await {
-        // As many as the log holds after it, else a stored delta no longer
-        // applied and positions don't match.
-        Ok(stored) if stored.len() == family.log_len() - from => stored.decode(0..stored.len()),
-        _ => return false,
-    };
-    added.is_ok_and(|added| whole.read_on(&added))
+    // As many as the log holds after it, else a stored delta no longer
+    // applied and positions don't match.
+    let stored = store.position(id).await.ok().flatten().and_then(|last| usize::try_from(last + 1).ok());
+    if stored != Some(family.log_len()) {
+        return false;
+    }
+    let added = store.deltas_in(id, start..i64::MAX).await;
+    added.is_ok_and(|added| added.len() == family.log_len() - from && whole.read_on(&added))
 }
 
 /// Those of `positions`, ascending, in the window from `start`.
@@ -551,22 +553,24 @@ fn read_window_apart(
     wanted: Vec<usize>,
 ) -> tokio::task::JoinHandle<Option<Vec<(usize, Delta)>>> {
     let reader = reader.clone();
-    tokio::task::spawn_blocking(move || {
-        let seqs = i64::try_from(start).ok()?..i64::try_from(start + WINDOW).ok()?;
-        let stored = reader.stored_in(id, seqs).ok()?;
-        let relative: Vec<usize> = wanted.iter().map(|position| position - start).collect();
-        let deltas = stored.decode_at(&relative).ok()?;
-        (deltas.len() == wanted.len()).then(|| wanted.into_iter().zip(deltas).collect())
-    })
+    debug_assert!(wanted.iter().all(|position| (start..start + WINDOW).contains(position)));
+    tokio::task::spawn_blocking(move || window_at(&reader, id, &wanted))
 }
 
 /// The family's deltas at `wanted`, in the window from `start`.
 async fn read_window(store: &silt_store::Store, id: FamilyId, start: usize, wanted: &[usize]) -> Option<Vec<(usize, Delta)>> {
-    let seqs = i64::try_from(start).ok()?..i64::try_from(start + WINDOW).ok()?;
-    let stored = store.stored_deltas_in(id, seqs).await.ok()?;
-    let relative: Vec<usize> = wanted.iter().map(|position| position - start).collect();
-    let deltas = stored.decode_at(&relative).ok()?;
-    (deltas.len() == wanted.len()).then(|| wanted.iter().copied().zip(deltas).collect())
+    debug_assert!(wanted.iter().all(|position| (start..start + WINDOW).contains(position)));
+    let (reader, wanted) = (store.delta_reader().clone(), wanted.to_vec());
+    tokio::task::spawn_blocking(move || window_at(&reader, id, &wanted)).await.ok()?
+}
+
+/// The family's deltas at `wanted`, ascending, each with its position: only
+/// those decoded, from the pages holding them (ADR 0190). None unless every
+/// one is stored.
+fn window_at(reader: &silt_store::DeltaReader, id: FamilyId, wanted: &[usize]) -> Option<Vec<(usize, Delta)>> {
+    let positions: Vec<i64> = wanted.iter().map(|position| i64::try_from(*position).ok()).collect::<Option<_>>()?;
+    let read: Vec<(i64, Delta)> = reader.deltas_at(id, &positions).collect::<Result<_, _>>().ok()?;
+    (read.len() == wanted.len()).then(|| wanted.iter().copied().zip(read.into_iter().map(|(_, delta)| delta)).collect())
 }
 
 /// Its log isn't kept read whole, unless it was already.

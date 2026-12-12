@@ -96,14 +96,9 @@ pub(crate) async fn family_unread(store: &Store, family_id: FamilyId, repo: Opti
     {
         return Ok(loaded);
     }
-    let stored = store.stored_deltas(family_id).await?;
+    let stored = store.deltas(family_id).await?;
     let outdated = is_outdated(snapshot.as_ref());
-    let (family, covered) = replay(
-        snapshot.as_ref(),
-        stored.decode(0..stored.len())?,
-        &mut RepoBases::new(repo, store.blobs()),
-        Some(file_reader(store)),
-    );
+    let (family, covered) = replay(snapshot.as_ref(), stored, &mut RepoBases::new(repo, store.blobs()), Some(file_reader(store)));
     Ok(Loaded::Projected { family: Box::new(family), covered, outdated })
 }
 
@@ -114,8 +109,7 @@ async fn unread(store: &Store, family_id: FamilyId, snapshot: &Snapshot, repo: &
     let Some(last_covered) = covered.checked_sub(1).and_then(|last| i64::try_from(last).ok()) else {
         return Ok(None);
     };
-    let tail = store.stored_deltas_in(family_id, last_covered..i64::MAX).await?;
-    let mut after = tail.decode(0..tail.len())?.into_iter();
+    let mut after = store.deltas_in(family_id, last_covered..i64::MAX).await?.into_iter();
     let Some(last) = after.next().map(|delta| delta.span.first()) else {
         return Ok(None);
     };
@@ -134,8 +128,7 @@ async fn unread(store: &Store, family_id: FamilyId, snapshot: &Snapshot, repo: &
 pub(crate) fn read_covered(reader: DeltaReader, family_id: FamilyId, covered: usize, last: DeltaId) -> ReadCovered {
     Box::new(move || {
         let end = i64::try_from(covered).unwrap_or(i64::MAX);
-        let read = reader.stored_in(family_id, 0..end).and_then(|stored| stored.decode(0..covered));
-        let deltas = read.expect("deltas that were read from the store read again");
+        let deltas = reader.read(family_id, 0..end).expect("deltas that were read from the store read again");
         assert_eq!(deltas.last().map(|delta| delta.span.first()), Some(last), "the store holds the deltas the log was read from");
         deltas
     })

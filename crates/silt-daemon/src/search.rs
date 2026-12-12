@@ -25,9 +25,18 @@ use crate::homes::Home;
 use crate::protocol::{HistoryEntry, Response, SearchFilters, SearchResult, ThreadSummary};
 use crate::remote::Remote;
 
-/// Families read at once for one search: each is decoded whole, and the
-/// longest take hundreds of megabytes while read.
-const FAMILIES_AT_ONCE: usize = 2;
+/// At most how many families are read at once, for searches' reads to
+/// share the cores with everything else.
+const FAMILIES_AT_ONCE: usize = 4;
+
+/// What the families read at once for searches may store between them:
+/// each is decoded whole, and takes about what it stores while read, or
+/// more. One storing more is read alone (#676).
+const READ_BUDGET_BYTES: u64 = 256 << 20;
+
+/// Shared by every search, as typing a query searches again at each word.
+static READ_BUDGET: std::sync::LazyLock<silt_store::ReadBudget> =
+    std::sync::LazyLock::new(|| silt_store::ReadBudget::new(READ_BUDGET_BYTES));
 
 /// The moments of threads' timelines kept for the searches after, as
 /// typing a query searches again at each word: about 32 MiB.
@@ -294,15 +303,11 @@ async fn read_families(
 ) -> HashMap<ThreadId, Arc<ThreadRead>> {
     let read = futures_util::stream::iter(families)
         .map(|(family, threads)| async move {
-            let stored = match store.stored_deltas(family).await {
-                Ok(stored) => stored,
-                Err(error) => {
-                    tracing::warn!(%error, %family, "could not read a family's deltas to place search hits in it");
-                    return Vec::new();
-                }
-            };
+            let size = store.family_size(family).await.unwrap_or_default();
+            let _reserved = READ_BUDGET.reserve(size).await;
+            let reader = store.delta_reader().clone();
             let decoded = tokio::task::spawn_blocking(move || {
-                let log = stored.decode(0..stored.len())?;
+                let log = reader.read(family, 0..i64::MAX)?;
                 Ok::<_, silt_store::StoreError>((log.len(), read_threads(&log, &threads)))
             })
             .await;

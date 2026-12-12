@@ -3758,9 +3758,7 @@ impl Core {
             return Ok(());
         };
         let to = from + INDEX_BATCH;
-        let stored = self.store.stored_deltas_in(family, from..to).await?;
-        let batch = usize::try_from(INDEX_BATCH).expect("a small batch");
-        let deltas = stored.decode(0..stored.len().min(batch))?;
+        let deltas = self.store.deltas_in(family, from..to).await?;
         let rows = self.search_rows(&deltas);
         self.store.write_pending_search(family, &rows, to - 1).await?;
         self.queue_index_pending();

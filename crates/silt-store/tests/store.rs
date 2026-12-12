@@ -78,30 +78,39 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
         assert_eq!(store.deltas_after(FAMILY, after).await.expect("loads"), appended[from..], "after {after}");
     }
 
-    let stored = store.stored_deltas(FAMILY).await.expect("reads");
-    assert_eq!(stored.len(), appended.len());
-    for range in [0..0, 0..1, 998..1_002, 999..1_000, 1_999..2_001, 2_400..2_500, 0..2_500] {
-        assert_eq!(stored.decode(range.clone()).expect("decodes"), appended[range.clone()], "{range:?}");
-    }
-    for positions in [vec![], vec![0], vec![0, 1, 999, 1_000, 1_998, 2_000, 2_400, 2_499], vec![2_100, 2_200]] {
-        let decoded = stored.decode_at(&positions).expect("decodes");
-        let expected: Vec<_> = positions.iter().map(|position| appended[*position].clone()).collect();
-        assert_eq!(decoded, expected, "{positions:?}");
-    }
-
-    for seqs in [0..1, 0..2_500, 998..1_002, 1_999..i64::MAX, 2_499..i64::MAX] {
+    for seqs in [0..0, 0..1, 998..1_002, 999..1_000, 1_999..2_001, 2_400..2_500, 0..2_500, 1_999..i64::MAX, 2_499..i64::MAX] {
         let from = usize::try_from(seqs.start).expect("a position");
         let to = usize::try_from(seqs.end).unwrap_or(usize::MAX).min(appended.len());
-        let pooled = store.stored_deltas_in(FAMILY, seqs.clone()).await.expect("reads");
-        let off_the_pool = store.delta_reader().stored_in(FAMILY, seqs.clone()).expect("reads off the pool");
-        assert!(off_the_pool.len() >= to - from, "{seqs:?}: the chunk holding the last may hold more");
-        assert_eq!(off_the_pool.len(), pooled.len(), "{seqs:?}");
-        assert_eq!(off_the_pool.decode(0..to - from).expect("decodes"), appended[from..to], "{seqs:?}");
+        assert_eq!(store.deltas_in(FAMILY, seqs.clone()).await.expect("reads"), appended[from..to], "{seqs:?}");
+        let pages: Vec<_> = store.delta_reader().pages(FAMILY, seqs.clone()).collect::<Result<_, _>>().expect("reads");
+        assert!(pages.iter().all(|page| page.len() <= 1_000), "{seqs:?}: a chunk at most at a time");
+        let mut at = seqs.start;
+        for page in &pages {
+            assert_eq!(page.seqs().start, at, "{seqs:?}: one page after another");
+            at = page.seqs().end;
+        }
+        let decoded: Vec<_> =
+            pages.into_iter().flat_map(silt_store::StoredPage::into_deltas).collect::<Result<_, _>>().expect("decodes");
+        assert_eq!(decoded, appended[from..to], "{seqs:?}");
     }
+
+    for positions in
+        [vec![], vec![0], vec![5, 6, 998, 999, 1_000, 1_001, 2_499], vec![1_500, 2_000, 2_001, 2_498], vec![2_499, 2_500, 9_000]]
+    {
+        let read: Vec<(i64, _)> = store.delta_reader().deltas_at(FAMILY, &positions).collect::<Result<_, _>>().expect("reads");
+        let stored: Vec<i64> = positions.iter().copied().filter(|position| *position < 2_500).collect();
+        let expected: Vec<(i64, _)> = stored.iter().map(|position| (*position, appended[*position as usize].clone())).collect();
+        assert_eq!(read, expected, "{positions:?}: those stored, each with its position");
+    }
+
+    let (sender, visited) = std::sync::mpsc::channel();
+    let visit = move |delta| sender.send(delta).expect("received");
+    drop(store.visit_deltas(FAMILY, 0..i64::MAX, visit).await.expect("visits"));
+    assert_eq!(visited.into_iter().collect::<Vec<_>>(), appended, "visited in order");
 
     store.replace_deltas(FAMILY, &appended[..10]).await.expect("replaces");
     assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended[..10], "chunks of the replaced deltas are gone");
-    assert_eq!(store.delta_reader().stored_in(FAMILY, 0..i64::MAX).expect("reads").len(), 10, "and read so off the pool too");
+    assert_eq!(store.delta_reader().read(FAMILY, 0..i64::MAX).expect("reads"), appended[..10], "and read so off the pool too");
 }
 
 /// A tool's output as a test run repeats it, 200 KiB a line.
@@ -202,9 +211,9 @@ async fn a_family_large_enough_to_decode_on_several_threads_reads_the_same() {
         })
         .collect();
     store.append_deltas(FAMILY, &appended).await.expect("appends");
-    let stored = store.stored_deltas(FAMILY).await.expect("reads");
     for range in [0..6_300, 1..6_299, 999..5_001, 2_000..2_001] {
-        assert_eq!(stored.decode(range.clone()).expect("decodes"), appended[range.clone()], "{range:?}");
+        let seqs = i64::try_from(range.start).expect("a position")..i64::try_from(range.end).expect("a position");
+        assert_eq!(store.delta_reader().read(FAMILY, seqs).expect("decodes"), appended[range.clone()], "{range:?}");
     }
 }
 
