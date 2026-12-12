@@ -1,16 +1,16 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT family_id, format, data FROM deltas ORDER BY family_id, seq",
+  "query": "SELECT through, format, data FROM room_snapshots WHERE family_id = ? AND through <= ?",
   "describe": {
     "columns": [
       {
-        "name": "family_id",
+        "name": "through",
         "ordinal": 0,
-        "type_info": "Blob",
+        "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "deltas",
-            "name": "family_id"
+            "table": "room_snapshots",
+            "name": "through"
           }
         }
       },
@@ -20,7 +20,7 @@
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "deltas",
+            "table": "room_snapshots",
             "name": "format"
           }
         }
@@ -31,14 +31,14 @@
         "type_info": "Blob",
         "origin": {
           "Table": {
-            "table": "deltas",
+            "table": "room_snapshots",
             "name": "data"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 2
     },
     "nullable": [
       false,
@@ -46,5 +46,5 @@
       false
     ]
   },
-  "hash": "b396df098d1339d4f849d257f1a7eb7da97e32c8487f8b78e9e29ee9804fd970"
+  "hash": "d576337f1da53a2bf739e3e5ea8f08aea3c79e6f9523811fc9acefd4a016d857"
 }
