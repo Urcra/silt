@@ -147,6 +147,11 @@ impl LogHub {
         self.0.state.lock().await.positions.get(&family).copied()
     }
 
+    /// [`Self::position`] of every family.
+    pub(crate) async fn positions(&self) -> HashMap<FamilyId, i64> {
+        self.0.state.lock().await.positions.clone()
+    }
+
     /// Runs `write`, a transaction that appends `deltas` to `family`, with
     /// no other commit between it and noting where the family then ends,
     /// and leaves the deltas for every other side. The agent's side holds

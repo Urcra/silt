@@ -198,13 +198,8 @@ impl Core {
         if in_flight >= PUSHES_IN_FLIGHT {
             return;
         }
-        let stored = match self.store.positions().await {
-            Ok(stored) => stored,
-            Err(error) => {
-                warn!(%error, "could not read how far each family is stored; pushing at the next tick");
-                return;
-            }
-        };
+        // How far each family is stored, as this process wrote or took it in.
+        let stored = self.log.positions().await;
         let mut remotes = self.remotes_of();
         let mut families: Vec<(FamilyId, u64)> = stored
             .into_iter()
@@ -423,6 +418,14 @@ impl Core {
     /// sync. A delta that needs a git blob this clone lacks stops the batch;
     /// its index is returned so the pull can come back to it.
     async fn apply_remote(&mut self, family_id: FamilyId, deltas: Vec<Delta>) -> Result<Option<usize>, CoreError> {
+        // A family not held isn't loaded to find it has everything already,
+        // as when a pull hands back what this machine pushed (#664).
+        if !self.families.is_loaded(&family_id) {
+            let ids: Vec<DeltaId> = deltas.iter().map(|delta| delta.span.first()).collect();
+            if self.store.stored_ids(family_id, &ids).await?.len() == ids.len() {
+                return Ok(None);
+            }
+        }
         let at = self.local_log_len(family_id) as u64;
         let mut fresh = Vec::new();
         let mut stopped = None;

@@ -713,6 +713,30 @@ impl Store {
         stored.decode(0..stored.len())
     }
 
+    /// Which of `ids` the family has stored, reading their keys alone: for a
+    /// caller that needn't hold the family to tell what it has.
+    pub async fn stored_ids(&self, family: FamilyId, ids: &[DeltaId]) -> Result<HashSet<DeltaId>, StoreError> {
+        let (Some(low), Some(high)) = (ids.iter().map(|id| id.lamport).min(), ids.iter().map(|id| id.lamport).max()) else {
+            return Ok(HashSet::new());
+        };
+        let wanted: HashSet<DeltaId> = ids.iter().copied().collect();
+        let rows: Vec<(Vec<u8>, i64)> =
+            sqlx::query_as("SELECT actor, lamport FROM deltas WHERE family_id = ? AND lamport BETWEEN ? AND ?")
+                .bind(id_bytes(family.0))
+                .bind(lamport_i64(low))
+                .bind(lamport_i64(high))
+                .fetch_all(&self.pool)
+                .await?;
+        let mut stored = HashSet::new();
+        for (actor, lamport) in rows {
+            let id = DeltaId::new(ActorId(id_from(&actor)?), Lamport(u64::try_from(lamport).unwrap_or_default()));
+            if wanted.contains(&id) {
+                stored.insert(id);
+            }
+        }
+        Ok(stored)
+    }
+
     /// The family's deltas named `ids`, those stored: read each alone, for a
     /// caller wanting a few without the whole log (ADR 0117).
     pub async fn deltas_by_id(&self, family: FamilyId, ids: &[silt_types::DeltaId]) -> Result<Vec<Delta>, StoreError> {

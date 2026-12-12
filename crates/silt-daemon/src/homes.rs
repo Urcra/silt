@@ -2,10 +2,11 @@
 //! signed in to, or this machine only.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 use silt_store::ThreadRecord;
 use silt_types::{DeviceId, FamilyId, ThreadId};
-use silt_workspace::{Why, Workspace, Workspaces};
+use silt_workspace::{Why, Workspace, WorkspaceId, Workspaces};
 
 use crate::core::{Core, CoreError};
 use crate::remote::Remote;
@@ -45,7 +46,8 @@ impl Core {
     pub(crate) fn remote_of(&self, family: FamilyId) -> Option<&Remote> {
         let all = self.workspaces.is_some().then(|| self.workspaces());
         let record = self.threads.values().find(|record| record.family == family);
-        self.remote_with(all.as_ref(), family, record)
+        let workspace = all.as_ref().map(|all| self.family_workspace_in(all, family, record));
+        self.remote_with(all.as_ref(), workspace.as_ref(), family, record)
     }
 
     /// [`Self::remote_of`] every family that has one, reading the threads
@@ -59,10 +61,21 @@ impl Core {
         }
         let mut families: BTreeSet<FamilyId> = self.families.ids().into_iter().collect();
         families.extend(records.keys());
-        families
-            .into_iter()
-            .filter_map(|family| Some((family, self.remote_with(all.as_ref(), family, records.get(&family).copied())?.clone())))
-            .collect()
+        // A family's workspace follows from its project and the workspace it
+        // was made in, which many families share.
+        let mut workspaces: HashMap<(Option<(&str, &Path)>, Option<&WorkspaceId>), Workspace> = HashMap::new();
+        let mut remotes = HashMap::new();
+        for family in families {
+            let record = records.get(&family).copied();
+            let workspace = all.as_ref().map(|all| {
+                let key = (record.map(|record| (record.repo.as_str(), record.repo_root.as_path())), self.family_workspaces.get(&family));
+                &*workspaces.entry(key).or_insert_with(|| self.family_workspace_in(all, family, record))
+            });
+            if let Some(remote) = self.remote_with(all.as_ref(), workspace, family, record) {
+                remotes.insert(family, remote.clone());
+            }
+        }
+        remotes
     }
 
     /// The threads that sync with the server at `url`: [`Self::homed_at`]
@@ -76,12 +89,17 @@ impl Core {
             .collect()
     }
 
-    /// [`Self::remote_of`] the family, given every workspace when the person
-    /// made any and one of its threads.
-    fn remote_with(&self, all: Option<&Workspaces>, family: FamilyId, record: Option<&ThreadRecord>) -> Option<&Remote> {
+    /// [`Self::remote_of`] the family, given every workspace and its own when
+    /// the person made any, and one of its threads.
+    fn remote_with(
+        &self,
+        all: Option<&Workspaces>,
+        workspace: Option<&Workspace>,
+        family: FamilyId,
+        record: Option<&ThreadRecord>,
+    ) -> Option<&Remote> {
         // Whatever home it had before, a Local only workspace's family stays here (ADR 0092).
-        let workspace = all.map(|all| self.family_workspace_in(all, family, record));
-        if workspace.as_ref().is_some_and(|workspace| workspace.policy.local_only) {
+        if workspace.is_some_and(|workspace| workspace.policy.local_only) {
             return None;
         }
         let remote = match self.homes.get(&family) {
@@ -91,7 +109,7 @@ impl Core {
         }?;
         // A project an org claims syncs with its server only, whatever home
         // its family had before the claim (ADR 0172).
-        if let (Some(all), Some(server)) = (all, workspace.as_ref().and_then(Workspace::org_server))
+        if let (Some(all), Some(server)) = (all, workspace.and_then(Workspace::org_server))
             && server != remote.config.url
             && record.is_some_and(|record| all.claimants(&record.repo).next().is_some())
         {
