@@ -24,7 +24,7 @@ use silt_types::{DeltaId, DeviceId, FamilyId, ThreadId};
 
 use crate::app::Browser;
 use crate::index::ThreadDigest;
-use crate::{ApiError, Caller, Server, UserId, Viewer, bad_request, id_from, not_found, now_ms};
+use crate::{ApiError, Caller, Server, ServerError, UserId, Viewer, bad_request, id_from, not_found, now_ms};
 
 /// The most a page's save or added file may send: the largest asset, as base64.
 const PAGE_FILE_BODY: usize = 28 << 20;
@@ -530,13 +530,74 @@ async fn history(
     if let Some(entries) = lineage_entries(&server, &viewer, row).await {
         return Ok(Json(paged(&entries, None)));
     }
-    let Some(slot) = server.room(row.family).await else {
-        return Ok(Json(paged(&[], None)));
+    // A family the index has nothing of yet, as after an update, is
+    // indexed as its room loads.
+    if server.shared.index.lock().await.is_pending(row.family) {
+        drop(server.room(row.family).await);
+    }
+    server.indexed().await;
+    Ok(Json(kept_page(&server, row.id, &page).await?))
+}
+
+/// A page of a thread's own history from the rows the index keeps of it,
+/// as `history` pages through its entries, without its family's room
+/// (ADR 0183).
+async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<HistoryPage, ApiError> {
+    let id = crate::id_bytes(thread.0);
+    let count = |value: i64| usize::try_from(value).unwrap_or(0);
+    let at = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+    let total =
+        sqlx::query_scalar!(r#"SELECT COALESCE(MAX(idx) + 1, 0) AS "total!: i64" FROM history_entries WHERE thread_id = ?"#, id)
+            .fetch_one(server.db())
+            .await?;
+    let total = count(total);
+    let (offset, limit) = match page.tail {
+        Some(tail) => {
+            let end = page.before.unwrap_or(total).min(total);
+            let start = at(end.saturating_sub(tail));
+            // As `silt_proto::view::tail_from`: back to the turn it begins in.
+            let from = match start {
+                0 => 0,
+                start => sqlx::query_scalar!(
+                    r#"SELECT MAX(idx) AS "from?: i64" FROM history_entries WHERE thread_id = ? AND idx <= ? AND opens = 1"#,
+                    id,
+                    start
+                )
+                .fetch_one(server.db())
+                .await?
+                .map_or(0, count),
+            };
+            (from, end - from)
+        }
+        None => (page.offset.unwrap_or(0).min(total), page.limit.unwrap_or(total)),
     };
-    let Some(history) = slot.index.history(row.id) else {
-        return Ok(Json(paged(&[], None)));
-    };
-    Ok(Json(paged(&history.entries, Some(&history.rewound))))
+    let (from, until) = (at(offset), at(offset.saturating_add(limit)));
+    let rows = sqlx::query!(
+        "SELECT idx, rewound, entry FROM history_entries WHERE thread_id = ? AND idx >= ? AND idx < ? ORDER BY idx",
+        id,
+        from,
+        until
+    )
+    .fetch_all(server.db())
+    .await?;
+    let read = |entry: &[u8]| serde_json::from_slice::<HistoryEntry>(entry).map_err(ServerError::from);
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let entry = read(&row.entry)?;
+        let entry = if page.whole { entry } else { silt_proto::view::cut_for_page(&entry) };
+        entries.push(HistoryEntry { index: count(row.idx), rewound: row.rewound != 0, ..entry });
+    }
+    let tasks = sqlx::query_scalar!(
+        "SELECT entry FROM history_entries WHERE thread_id = ? AND idx < ? AND task = 1 ORDER BY idx",
+        id,
+        from
+    )
+    .fetch_all(server.db())
+    .await?
+    .iter()
+    .map(|entry| read(entry).map(|entry| silt_proto::view::cut_for_page(&entry)))
+    .collect::<Result<Vec<_>, _>>()?;
+    Ok(HistoryPage { thread: thread.to_string(), total, entries, from: Some(offset), version: None, tasks })
 }
 
 /// A fork's or a thread that pulled's whole history, worked out from what

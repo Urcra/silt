@@ -80,7 +80,7 @@ pub(crate) struct ThreadDigest {
 
 /// The version of what [`Digest`] holds; a digest of another is worked out
 /// again from its family's deltas.
-pub(crate) const DIGEST_VERSION: i64 = 1;
+pub(crate) const DIGEST_VERSION: i64 = 2;
 
 /// What a title shows of a first prompt.
 pub(crate) fn first_line(prompt: &str) -> String {
@@ -142,7 +142,9 @@ pub(crate) struct History {
 }
 
 impl History {
-    fn take(&mut self, delta: &Delta, conv: &ConvOp) {
+    /// Takes in one of the thread's conversation deltas, returning those of
+    /// its deltas a revert rewound.
+    fn take(&mut self, delta: &Delta, conv: &ConvOp) -> Vec<DeltaId> {
         let id = delta.span.first();
         self.positions.insert(id, self.conversation.len());
         self.conversation.push(id);
@@ -156,11 +158,14 @@ impl History {
             ConvOp::Rewound { to } => {
                 if let Some(from) = self.positions.get(to).copied() {
                     let at = self.conversation.len() - 1;
-                    self.rewound.extend(self.conversation[from + 1..at].iter().copied());
+                    let rewound = &self.conversation[from + 1..at];
+                    self.rewound.extend(rewound.iter().copied());
+                    return rewound.to_vec();
                 }
             }
             _ => {}
         }
+        Vec::new()
     }
 }
 
@@ -192,6 +197,18 @@ pub(crate) enum Row {
         family: FamilyId,
         delta: DeltaId,
     },
+    /// An entry of a thread's own history, at `index` (ADR 0183).
+    Entry {
+        thread: ThreadId,
+        index: usize,
+        delta: DeltaId,
+        entry: Box<silt_proto::view::HistoryEntry>,
+    },
+    /// Those of a thread's deltas a revert rewound.
+    Rewound {
+        thread: ThreadId,
+        deltas: Vec<DeltaId>,
+    },
 }
 
 impl Digest {
@@ -202,6 +219,7 @@ impl Digest {
         self.seq += 1;
         let thread = delta.thread;
         let time_ms = delta.time_ms;
+        let mut rows = Vec::new();
         let own = self.threads.entry(thread).or_default();
         own.moved_ms = own.moved_ms.max(Some(time_ms));
         if delta.op.is_activity() {
@@ -210,12 +228,15 @@ impl Digest {
         if matches!(delta.author, silt_log::Author::Others { .. }) {
             own.shared = true;
         }
-        let mut rows = Vec::new();
         if emit && let Some(blob) = delta.blob() {
             rows.push(Row::Blob { blob, family, delta: delta.span.first() });
         }
+        let entries_before = held.histories.get(&thread).map_or(0, |history| history.entries.len());
         if let Op::Conv(conv) = &delta.op {
-            held.histories.entry(thread).or_default().take(delta, conv);
+            let rewound = held.histories.entry(thread).or_default().take(delta, conv);
+            if emit && !rewound.is_empty() {
+                rows.push(Row::Rewound { thread, deltas: rewound });
+            }
         }
         if let Op::Merge { mr: None, .. } = delta.op {
             held.histories.entry(thread).or_default().pulled = true;
@@ -337,6 +358,11 @@ impl Digest {
         };
         if !emit {
             return rows;
+        }
+        if let Some(history) = held.histories.get(&thread) {
+            for (index, (id, entry)) in history.entries.iter().enumerate().skip(entries_before) {
+                rows.push(Row::Entry { thread, index, delta: *id, entry: Box::new(entry.clone()) });
+            }
         }
         rows.insert(0, activity);
         let file = touched.filter(|inode| held.placements.get(inode).is_some_and(|placement| !placement.dir));
@@ -527,6 +553,8 @@ struct Folded<'a> {
     touches: BTreeMap<(ThreadId, &'a str), i64>,
     activity: BTreeMap<ThreadId, Activity<'a>>,
     blobs: Vec<(BlobHash, FamilyId, DeltaId)>,
+    entries: Vec<(ThreadId, usize, DeltaId, &'a silt_proto::view::HistoryEntry)>,
+    rewound: Vec<(ThreadId, DeltaId)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -552,6 +580,8 @@ fn fold(rows: &[Row]) -> Folded<'_> {
             }
             Row::Merged { thread } => folded.activity.entry(*thread).or_default().merged = true,
             Row::Blob { blob, family, delta } => folded.blobs.push((*blob, *family, *delta)),
+            Row::Entry { thread, index, delta, entry } => folded.entries.push((*thread, *index, *delta, entry)),
+            Row::Rewound { thread, deltas } => folded.rewound.extend(deltas.iter().map(|delta| (*thread, *delta))),
         }
     }
     folded
@@ -598,6 +628,27 @@ pub(crate) async fn write(tx: &mut Transaction<'_, Sqlite>, rows: &[Row]) -> Res
             row.push_bind(blob.0.to_vec()).push_bind(crate::id_bytes(family.0)).push_bind(delta.to_string());
         });
         insert.build().execute(&mut **tx).await?;
+    }
+    for entries in folded.entries.chunks(ROWS_PER_INSERT / 2) {
+        let mut insert = QueryBuilder::<Sqlite>::new(
+            "INSERT OR REPLACE INTO history_entries (thread_id, idx, delta, opens, task, rewound, entry) ",
+        );
+        insert.push_values(entries, |mut row, (thread, index, delta, entry)| {
+            row.push_bind(crate::id_bytes(thread.0))
+                .push_bind(i64::try_from(*index).unwrap_or(i64::MAX))
+                .push_bind(delta.to_string())
+                .push_bind(silt_proto::view::opens_turn(&entry.kind) && entry.side.is_none())
+                .push_bind(entry.task.is_some())
+                .push_bind(false)
+                .push_bind(serde_json::to_vec(entry).unwrap_or_default());
+        });
+        insert.build().execute(&mut **tx).await?;
+    }
+    for (thread, delta) in &folded.rewound {
+        let (thread, delta) = (crate::id_bytes(thread.0), delta.to_string());
+        sqlx::query!("UPDATE history_entries SET rewound = 1 WHERE thread_id = ? AND delta = ?", thread, delta)
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(())
 }
@@ -648,6 +699,7 @@ pub(crate) async fn forget(
         sqlx::query!("DELETE FROM search WHERE thread_id = ?", thread).execute(&mut **tx).await?;
         sqlx::query!("DELETE FROM touches WHERE thread_id = ?", thread).execute(&mut **tx).await?;
         sqlx::query!("DELETE FROM thread_activity WHERE thread_id = ?", thread).execute(&mut **tx).await?;
+        sqlx::query!("DELETE FROM history_entries WHERE thread_id = ?", thread).execute(&mut **tx).await?;
     }
     let family = crate::id_bytes(family.0);
     sqlx::query!("DELETE FROM blob_refs WHERE family_id = ?", family).execute(&mut **tx).await?;
@@ -664,6 +716,7 @@ pub(crate) async fn clear(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::
     sqlx::query!("DELETE FROM blob_refs").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM family_digests").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM room_snapshots").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM history_entries").execute(&mut **tx).await?;
     Ok(())
 }
 

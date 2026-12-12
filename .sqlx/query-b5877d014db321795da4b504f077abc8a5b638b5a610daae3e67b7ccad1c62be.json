@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MAX(idx) AS \"from?: i64\" FROM history_entries WHERE thread_id = ? AND idx <= ? AND opens = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "from?: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b5877d014db321795da4b504f077abc8a5b638b5a610daae3e67b7ccad1c62be"
+}
