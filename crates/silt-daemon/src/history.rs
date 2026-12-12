@@ -962,28 +962,32 @@ impl Core {
         }
         turns
     }
+}
 
-    /// The thread's history in order, marking where its own turns started
-    /// and where its agent compacted its context, to place a search hit.
-    pub(crate) fn timeline(&self, thread: ThreadId) -> Option<Timeline> {
-        let family = self.families.get(&self.threads.get(&thread)?.family)?;
-        let mut reader = HistoryReader::default();
-        let items = family
-            .history(thread)
-            .into_iter()
-            .map(|item| Moment {
-                delta: item.delta.span.first(),
-                time_ms: item.delta.time_ms,
-                prompt: item.source == HistorySource::Own
-                    && matches!(item.delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })),
-                said: matches!(item.delta.op, Op::Conv(ConvOp::Native { .. })),
-                compaction: entry_texts(&mut reader, item.delta)
-                    .iter()
-                    .any(|shown| shown.kind == "compaction" && shown.side.is_none()),
-            })
-            .collect();
-        Some(Timeline { items })
-    }
+/// The history in order, marking where its own turns started and where its
+/// agent compacted its context, to place a search hit.
+pub(crate) fn timeline_of<'a>(items: impl IntoIterator<Item = silt_log::HistoryItem<'a>>) -> Timeline {
+    let mut reader = HistoryReader::default();
+    let items = items
+        .into_iter()
+        .map(|item| Moment {
+            delta: item.delta.span.first(),
+            time_ms: item.delta.time_ms,
+            prompt: item.source == HistorySource::Own
+                && matches!(item.delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })),
+            said: matches!(item.delta.op, Op::Conv(ConvOp::Native { .. })),
+            compaction: entry_texts(&mut reader, item.delta)
+                .iter()
+                .any(|shown| shown.kind == "compaction" && shown.side.is_none()),
+        })
+        .collect();
+    Timeline { items }
+}
+
+/// The history's entries, each with the delta it came from, cut as a page
+/// carries them.
+pub(crate) fn entries_of<'a>(items: impl IntoIterator<Item = silt_log::HistoryItem<'a>>) -> Vec<(DeltaId, HistoryEntry)> {
+    read_items(items.into_iter().map(|item| (item.delta, item.source, item.rewound))).0.entries
 }
 
 #[derive(Debug)]
@@ -1002,6 +1006,16 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    /// How many moments it holds, as what keeping it costs.
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// When the delta was recorded, if it's in the history.
+    pub(crate) fn time_of(&self, delta: silt_types::DeltaId) -> Option<i64> {
+        self.items.iter().find(|moment| moment.delta == delta).map(|moment| moment.time_ms)
+    }
+
     /// Where a hit is: at its delta when known, else after the last thing
     /// said by its time.
     fn position(&self, delta: Option<silt_types::DeltaId>, at: i64) -> Option<usize> {
