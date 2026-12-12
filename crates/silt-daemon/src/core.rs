@@ -233,6 +233,8 @@ pub enum CoreError {
     Llm(#[from] silt_llm::LlmError),
     #[error("family {0} is held as deltas only: no clone of it could project it here")]
     NotProjected(FamilyId),
+    #[error("the family was loaded for someone waiting on it meanwhile")]
+    LoadedAlready,
 }
 
 /// A working directory with its symlinks resolved, as checkout paths are
@@ -805,6 +807,9 @@ impl Core {
             core.recover_plugin_calls().await?;
             steps.then("digests");
             core.read_digests(&families).await?;
+        } else {
+            steps.then("digests");
+            core.read_current_digests(&families).await?;
         }
         steps.then("tell_other_side");
         // The files' side looks its checkouts over as it starts, and credits

@@ -1763,6 +1763,72 @@ mod tests {
         assert_eq!(core.told.now().sessions.len(), 1, "the session is told of all the same");
     }
 
+    /// A daemon's files' side over `store`, loaded as the daemon loads it.
+    async fn files_side(store: Store, data: &std::path::Path) -> Core {
+        use crate::log_hub::{LogHub, Side};
+        use crate::route::{Door, Doors};
+        let ((agent_events, _agent_inbox), (files_events, _files_inbox)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let doors = Doors::two(
+            Door::new(agent_events.clone(), agent_events.clone()),
+            Door::new(files_events.clone(), files_events.clone()),
+        );
+        let front = crate::front::FrontDoor::new(data, store.clone(), doors, false);
+        let log = LogHub::new(store.clone());
+        log.start().await.expect("starts");
+        log.join(Side::Agent).await;
+        log.join(Side::Files).await;
+        let (_, files_role) = crate::sides::Role::pair(&log, &agent_events, &files_events);
+        Core::load_behind(front, store, ActorId(1), data, files_events, Some(files_role)).await.expect("loads")
+    }
+
+    #[tokio::test]
+    async fn the_files_side_reads_a_checkouts_last_commit_from_the_familys_digest() {
+        let dir = || tempfile::tempdir().expect("temp dir");
+        let (data, clone) = (dir(), dir());
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(clone.path())
+                .status()
+                .expect("git");
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        let head = silt_git::Repo::discover(clone.path()).expect("a clone").head_commit().expect("reads").expect("a commit");
+        let store = Store::open(data.path()).await.expect("opens");
+        let thread = ThreadRecord {
+            id: THREAD,
+            family: FAMILY,
+            repo_root: clone.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let mut family = Family::new();
+        let mut log = Vec::new();
+        for op in [Op::Conv(ConvOp::Title("t".into())), Op::Git(GitOp::Committed { commit: head, branch: None })] {
+            let delta = family.delta(ActorId(2), THREAD, Author::User, 5, family.thread_head(THREAD), op);
+            family.apply(delta.clone(), &mut std::collections::HashMap::new()).expect("applies");
+            log.push(delta);
+        }
+        store.append_deltas(FAMILY, &log).await.expect("appends");
+        store.add_checkout(THREAD, clone.path(), ActorId(5), false, 1).await.expect("checkout");
+        // As a daemon that ran before left it: the family's digest kept.
+        drop(loaded_core(store.clone(), data.path()).await);
+        assert!(store.digests().await.expect("reads").contains_key(&FAMILY));
+
+        let mut files = files_side(store, data.path()).await;
+        assert!(!files.families.is_loaded(&FAMILY));
+        files.check_commits().await.expect("checks");
+        assert!(
+            !files.families.is_loaded(&FAMILY),
+            "its HEAD is the commit the digest says the thread has: no need to load a family that takes minutes on Windows"
+        );
+    }
+
     #[tokio::test]
     async fn a_checkout_projects_a_family_whose_threads_clone_was_not_found() {
         let dir = || tempfile::tempdir().expect("temp dir");
