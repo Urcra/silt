@@ -35,7 +35,7 @@ fn session_dir(home: &Path, id: &str) -> PathBuf {
 
 /// Reads events, ending the turn when a model call that asked for no tool
 /// ends: also when the reply was empty or cancelled.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct CopilotReader {
     /// Inside `assistant.turn_start` … `turn_end`, which older versions
     /// don't write; a reply without tools then ends the turn itself.
@@ -50,6 +50,14 @@ pub struct CopilotReader {
 }
 
 impl Reader for CopilotReader {
+    fn saved(&self) -> Option<serde_json::Value> {
+        crate::saved_as(self)
+    }
+
+    fn restore(&mut self, saved: serde_json::Value) -> bool {
+        crate::restore_as(self, saved)
+    }
+
     fn push(&mut self, line: &str) -> Read {
         let mut read = read_line(line);
         // A subagent's events neither start nor end the session's turns.

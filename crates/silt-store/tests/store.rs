@@ -83,9 +83,100 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
     for range in [0..0, 0..1, 998..1_002, 999..1_000, 1_999..2_001, 2_400..2_500, 0..2_500] {
         assert_eq!(stored.decode(range.clone()).expect("decodes"), appended[range.clone()], "{range:?}");
     }
+    for positions in [vec![], vec![0], vec![0, 1, 999, 1_000, 1_998, 2_000, 2_400, 2_499], vec![2_100, 2_200]] {
+        let decoded = stored.decode_at(&positions).expect("decodes");
+        let expected: Vec<_> = positions.iter().map(|position| appended[*position].clone()).collect();
+        assert_eq!(decoded, expected, "{positions:?}");
+    }
+
+    for seqs in [0..1, 0..2_500, 998..1_002, 1_999..i64::MAX, 2_499..i64::MAX] {
+        let from = usize::try_from(seqs.start).expect("a position");
+        let to = usize::try_from(seqs.end).unwrap_or(usize::MAX).min(appended.len());
+        let pooled = store.stored_deltas_in(FAMILY, seqs.clone()).await.expect("reads");
+        let off_the_pool = store.delta_reader().stored_in(FAMILY, seqs.clone()).expect("reads off the pool");
+        assert!(off_the_pool.len() >= to - from, "{seqs:?}: the chunk holding the last may hold more");
+        assert_eq!(off_the_pool.len(), pooled.len(), "{seqs:?}");
+        assert_eq!(off_the_pool.decode(0..to - from).expect("decodes"), appended[from..to], "{seqs:?}");
+    }
 
     store.replace_deltas(FAMILY, &appended[..10]).await.expect("replaces");
     assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended[..10], "chunks of the replaced deltas are gone");
+    assert_eq!(store.delta_reader().stored_in(FAMILY, 0..i64::MAX).expect("reads").len(), 10, "and read so off the pool too");
+}
+
+/// A tool's output as a test run repeats it, 200 KiB a line.
+fn long_lines(count: usize) -> Vec<silt_log::Delta> {
+    let mut family = Family::new();
+    (0..count)
+        .map(|index| {
+            let op = Op::Conv(silt_log::ConvOp::Title(format!("{index}: {}", "test a ... ok\n".repeat(15_000))));
+            let delta = family.delta(ActorId(1), THREAD, Author::User, 5, family.thread_head(THREAD), op);
+            family.apply(delta.clone(), &mut std::collections::HashMap::new()).expect("applies");
+            delta
+        })
+        .collect()
+}
+
+/// The bytes the store keeps in rows, then in chunks.
+async fn stored_bytes(dir: &std::path::Path) -> (i64, i64) {
+    let raw = sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.join("silt.sqlite").display())).await.expect("connects");
+    let sizes = sqlx::query_as(
+        "SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM deltas),
+                (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM delta_chunks)",
+    )
+    .fetch_one(&raw)
+    .await
+    .expect("sizes");
+    raw.close().await;
+    sizes
+}
+
+#[tokio::test]
+async fn a_recording_session_s_long_lines_go_into_chunks_as_it_records() {
+    let (dir, store) = store_with_thread().await;
+    let appended = long_lines(40);
+    for delta in &appended {
+        store.append_deltas(FAMILY, std::slice::from_ref(delta)).await.expect("appends");
+    }
+    let (rows, chunks) = stored_bytes(dir.path()).await;
+    assert!(rows < 1 << 20, "{rows} bytes left in rows");
+    assert!(chunks < 1 << 20, "{chunks} bytes of chunks");
+    assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended);
+    for after in [0, 1, 2, 20, 38] {
+        let from = usize::try_from(after + 1).expect("a position");
+        assert_eq!(store.deltas_after(FAMILY, after).await.expect("loads"), appended[from..], "after {after}");
+    }
+    let ids = [appended[0].span.first(), appended[17].span.first(), appended[39].span.first()];
+    let wanted = [&appended[0], &appended[17], &appended[39]].map(Clone::clone);
+    assert_eq!(store.deltas_by_id(FAMILY, &ids).await.expect("reads"), wanted);
+}
+
+#[tokio::test]
+async fn compacting_packs_the_long_rows_a_store_kept_before_chunks_closed_by_their_bytes() {
+    let (dir, store) = store_with_thread().await;
+    let appended = long_lines(40);
+    store.append_deltas(FAMILY, &appended).await.expect("appends");
+    // Every delta in its row, as a store recording before kept fewer than
+    // a thousand.
+    let raw =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("silt.sqlite").display())).await.expect("connects");
+    for (seq, delta) in appended.iter().enumerate() {
+        sqlx::query("UPDATE deltas SET data = ? WHERE seq = ?")
+            .bind(silt_log::encode_stored(delta).expect("encodes"))
+            .bind(i64::try_from(seq).expect("a position"))
+            .execute(&raw)
+            .await
+            .expect("unpacks");
+    }
+    sqlx::query("DELETE FROM delta_chunks").execute(&raw).await.expect("unpacks");
+    raw.close().await;
+    assert!(stored_bytes(dir.path()).await.0 > 4 << 20);
+
+    store.compact().await.expect("compacts");
+    let (rows, chunks) = stored_bytes(dir.path()).await;
+    assert!(rows < 1 << 20, "{rows} bytes left in rows");
+    assert!(chunks < 1 << 20, "{chunks} bytes of chunks");
+    assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended);
 }
 
 #[tokio::test]
@@ -736,4 +827,22 @@ async fn a_long_lived_store_empties_its_wal_once_writes_pause_and_readers_let_go
     reader.execute_batch("COMMIT").expect("ends the read");
     assert!(wal_below(dir.path(), LIMIT, 100).await, "the WAL stayed at {} bytes", wal_bytes(dir.path()));
     assert_eq!(store.stored_file_states().await.expect("reads").len(), states.len());
+}
+
+#[tokio::test]
+async fn a_threads_history_is_kept_until_its_familys_log_is_replaced_or_the_thread_removed() {
+    let (_dir, store) = store_with_thread().await;
+    assert_eq!(store.history(THREAD).await.expect("reads"), None);
+    let kept = silt_store::StoredHistory { version: 3, format: 1, data: b"entries".repeat(100) };
+    store.put_history(FAMILY, THREAD, &kept).await.expect("keeps");
+    assert_eq!(store.history(THREAD).await.expect("reads"), Some(kept.clone()));
+    let newer = silt_store::StoredHistory { version: 7, format: 1, data: b"more".to_vec() };
+    store.put_history(FAMILY, THREAD, &newer).await.expect("keeps");
+    assert_eq!(store.history(THREAD).await.expect("reads"), Some(newer), "in place of the one before");
+
+    store.replace_deltas(FAMILY, &titles(2)).await.expect("replaces");
+    assert_eq!(store.history(THREAD).await.expect("reads"), None, "forgotten with the log it was read from");
+    store.put_history(FAMILY, THREAD, &kept).await.expect("keeps");
+    store.remove_thread(THREAD).await.expect("removes");
+    assert_eq!(store.history(THREAD).await.expect("reads"), None, "and with its thread");
 }

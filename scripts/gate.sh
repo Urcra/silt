@@ -253,6 +253,13 @@ fi
 if $has_web; then
     step "end-to-end performance budgets"
     SILT="$PWD/target/perf/silt" pnpm -C web exec playwright test --project=perf --no-deps
+    # What a person sees in the browser on the real-shaped store, reported
+    # and never failed (ADR 0179); it takes the store silt-bench cached above.
+    step "browser on the real-shaped store (reported)"
+    if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
+        pnpm -C web exec playwright test --project=real --no-deps; then
+        echo "gate: the web.real.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+    fi
 fi
 fi
 
