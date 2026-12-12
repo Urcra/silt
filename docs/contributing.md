@@ -175,7 +175,7 @@ The fixtures are cached in `target/silt-bench`. The large repository's committed
 The `real.*` budgets measure a daemon on a store generated from a profile of someone's real store ([ADR 0175](adr/0175-budgets-on-a-store-shaped-like-real-use.md)): its start until each side answers, switching to a small, a typical and the heaviest thread, their Changes tab, the lists, search, memory and idle CPU.
 - `--scale ci` (the default, and the gate's) generates a smaller store with the heaviest family still heavy, about 600 MB in a minute or less; `--scale full` generates the profile as it is, which for `heavy-desktop.json` takes about 11 GB and a few minutes the first time, and the run itself several more.
 - `--profile <file>` takes another profile than `crates/silt-bench/profiles/heavy-desktop.json`.
-- The store is generated once for each profile and scale into `target/silt-bench`, by a `silt-bench generate` process of its own, then started once and stopped, and copied for each of the three starts measured. When a budget is over, the run prints what the daemon's log said of each start.
+- The store is generated once for each profile, scale and `silt` build into `target/silt-bench`, by a `silt-bench generate` process of its own, then started once and stopped by that build, and copied for each of the three starts measured. A store warmed by another build would measure its first start after an update, so it's generated again, and the one before removed. When a budget is over, the run prints what the daemon's log said of each start.
 - `real.memory.peak` is the most the daemon held at any point of a start, with one limit at every scale ([ADR 0182](adr/0182-a-ceiling-on-the-daemons-memory.md)). When the kernel kills the daemon for want of memory, the run says which step it was in and what it held, keeps what that start measured before, and goes on with the next start.
 
 #### The `full` scale in a Claude Code cloud session
@@ -187,7 +187,7 @@ A cloud session's container has 16 GiB and no swap, and the session's commands s
   SILT_BENCH_MACHINE=cloud target/perf/silt-bench report --scale full --only real.memory.peak > full.log 2>&1
   ```
   `--only` names any of the `real.*` budgets: the scenario measures them all. It takes about 15 minutes the first time (3 to generate, 2 to warm, 9 for the starts), and 5 to 9 after.
-- What to expect, as of [ADR 0182](adr/0182-a-ceiling-on-the-daemons-memory.md): the generator holds about 1 GiB, the warm-up daemon about 6.5 GiB, and each measured daemon peaks at 12 to 13 GiB while searching. On `main` the kernel kills it there, and the run reports `the daemon exited (signal: 9 (SIGKILL)) while searching`; the budgets measured before still stand.
+- What to expect, as of [ADR 0182](adr/0182-a-ceiling-on-the-daemons-memory.md): the generator holds about 1 GiB, the warm-up daemon about 6.5 GiB, and each measured daemon peaked at 12 to 13 GiB while searching, where on `main` the kernel killed it (`the daemon exited (signal: 9 (SIGKILL)) while searching`; the budgets measured before still stand). Since [ADR 0191](adr/0191-search-places-hits-from-the-index-and-digests.md) a search reads no family, and the daemon's highest memory there is what it reached before.
 - `--keep` leaves the last start's copy in `/tmp`, 7.6 GB more.
 - `--daemon-memory 3G` holds each measured daemon to 3 GiB, page cache included, as an 8 GB machine would ([ADR 0182](adr/0182-a-ceiling-on-the-daemons-memory.md)): the run then says which step goes over. As of that record, it's opening the longest thread.
 
