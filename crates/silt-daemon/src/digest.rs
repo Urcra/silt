@@ -49,6 +49,10 @@ pub(crate) struct ThreadDigest {
     /// a digest taken before, whose threads a search reads from the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) edited: Option<Vec<crate::search::Edited>>,
+    /// Where its turns start and its agent compacted, which places search
+    /// hits (ADR 0191); none in a digest taken before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placing: Option<crate::search::Placing>,
 }
 
 /// The fingerprint of a set of paths, given in order.
@@ -130,6 +134,9 @@ impl Core {
                         files_print(files.map(|(path, _)| path.as_str()))
                     }),
                     edited: self.edited_now(family, record.id),
+                    placing: Some(self.folded(family, |folded| {
+                        folded.threads.get(&record.id).map(|fold| fold.placing.clone()).unwrap_or_default()
+                    })),
                 };
                 (record.id, digest)
             })
@@ -184,6 +191,7 @@ impl Core {
         let mut stale = self.read_current_digests(families).await?;
         stale.sort();
         self.stale_digests = stale;
+        self.place_older_digests();
         if !self.stale_digests.is_empty() {
             tracing::info!(stale = self.stale_digests.len(), "taking stale digests; requests wait for them");
             let _ = self.events.send(Event::Digests);

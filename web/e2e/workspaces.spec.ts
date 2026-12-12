@@ -119,7 +119,7 @@ test("workspaces keep work and personal apart, with the org's rules on work (ADR
   ada(['workspace', 'remove', 'default'])
   ada(['workspace', 'policy', 'Work', '--hide-other-workspaces', 'on'])
   ada(['workspace', 'env', 'Work', `CLAUDE_CONFIG_DIR=${join(fixture.dir, 'ada', 'work-claude')}`])
-  await expect.poll(() => ada(['workspace', 'list']), { timeout: 15_000 }).toContain("acme's policy")
+  await expect.poll(() => ada(['workspace', 'list'])).toContain("acme's policy")
   expect(ada(['workspace', 'which'])).toContain('Work (by rule folder')
 
   await page.goto(fixture.ada)
@@ -331,7 +331,7 @@ test("Settings › Plugins lists the plugins here, and a plugin's page sets what
   await expect(push).toHaveValue('ask')
   await push.selectOption('allow')
   // Once the daemon has the rule and the page has read it again.
-  await expect(actions).toContainText('your rule', { timeout: 15_000 })
+  await expect(actions).toContainText('your rule')
   await page.reload()
   await expect(push).toHaveValue('allow')
   await shoot(page, '10-plugin-page', 1800)

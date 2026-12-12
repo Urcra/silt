@@ -230,7 +230,7 @@ test('a page hears the person through dictation once they agree, as the composer
   await frame.getByRole('button', { name: 'Talk' }).click()
   // The page asks first, in the page holding it.
   await page.getByRole('button', { name: 'Allow' }).click()
-  await expect(page.getByText('The page is listening')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText('The page is listening')).toBeVisible()
   await frame.getByRole('button', { name: 'Stop' }).click()
-  await expect(frame.locator('#out')).toContainText('Hello there.', { timeout: 15_000 })
+  await expect(frame.locator('#out')).toContainText('Hello there.')
 })

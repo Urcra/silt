@@ -750,8 +750,8 @@ impl Building {
         let author = agent_author(&self.reference);
         let delta = family.delta(self.actor, thread, author, self.time, family.thread_head(thread), Op::Conv(op));
         family.apply(delta.clone(), &mut HashMap::new())?;
-        let first = delta.span.first();
-        let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: first, kind, body });
+        let (first, time_ms) = (delta.span.first(), delta.time_ms);
+        let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: first, kind, body, time_ms });
         if self.batches.last().is_none_or(|(deltas, _)| deltas.len() >= BATCH) {
             self.batches.push((Vec::new(), Vec::new()));
         }

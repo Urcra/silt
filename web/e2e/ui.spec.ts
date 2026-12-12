@@ -387,8 +387,8 @@ test("a project's memory goes to Copilot Memory only on GitHub, and says when it
     await expect(place.getByText('github.com/acme/repo · off')).toBeVisible()
     await place.getByRole('switch', { name: 'Also save to Copilot Memory' }).click()
     // This machine has no Copilot CLI: what failed is said, and the memory waits to be sent.
-    await expect(place.getByText(/\d+ to send/)).toBeVisible({ timeout: 15_000 })
-    await expect(place.getByText("couldn't run the Copilot CLI", { exact: false })).toBeVisible({ timeout: 15_000 })
+    await expect(place.getByText(/\d+ to send/)).toBeVisible()
+    await expect(place.getByText("couldn't run the Copilot CLI", { exact: false })).toBeVisible()
     await place.getByRole('switch', { name: 'Also save to Copilot Memory' }).click()
     await expect(place.getByText('github.com/acme/repo · off')).toBeVisible()
   } finally {

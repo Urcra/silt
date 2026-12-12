@@ -1,0 +1,320 @@
+//! Moving work between machines on the real-shaped store (ADR 0180).
+//! Machine A holds the store and pushes it to a server the first time.
+//! Machine B is brand new: it lists A's threads, shows a small, a typical
+//! and the heaviest one, and resumes each. Machine C, up to date, resumes
+//! them after A's last turn, then again after a day offline while A worked
+//! on. A live line on A is timed to B's open thread; C switches the UI to
+//! itself, forks the heaviest thread, offers it back to A and merges it.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use exn::{Exn, ResultExt};
+use serde_json::Value;
+use silt_daemon::protocol::{MrSummary, Request, Resumed};
+
+use super::multi::{Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, until};
+use super::real_shape::{Picks, copy};
+use super::sync::{Server, quiet_agent};
+use crate::budgets::{
+    APP_REAL_MR, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED,
+    MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST,
+    MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST,
+    MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST,
+    MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_SWITCH, Measured, median,
+};
+use crate::generate::{self, GeneratedThread, Scale};
+use crate::shape::Profile;
+use crate::{BenchError, fail};
+
+/// Lines of a turn: a prompt, a few tool calls with their results, and an
+/// answer.
+const TURN_LINES: usize = 40;
+/// A day's work on the thread handed off, and on each of `DAY_OTHERS`
+/// other threads (ADR 0180).
+const DAY_LINES: usize = 2_000;
+const DAY_OTHER_LINES: usize = 200;
+const DAY_OTHERS: usize = 20;
+const LIVE_PROBES: usize = 10;
+const SWITCHES: usize = 3;
+/// How often the desktop app's All machines asks each other machine for
+/// its threads (ADR 0136), and for how long it's measured.
+const POLL_EVERY: Duration = Duration::from_secs(3);
+const POLL_FOR: Duration = Duration::from_secs(15);
+
+type Out = Vec<(&'static str, Measured)>;
+
+pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profile, scale: Scale) -> Result<Out, Exn<BenchError>> {
+    let (data, generated) = generate::cached(fixtures, profile, scale, silt).await?;
+    let picks = Picks::of(profile, &generated)?;
+    let generated_dir = data.parent().expect("in the generated dir").to_owned();
+    let server = Server::start(silt, &root.join("server"))?;
+    let agent = quiet_agent(root)?;
+    let mut out = Out::new();
+
+    let mut a = Machine::new(silt, root, "a");
+    copy(&data, &a.home.data)?;
+    let projects = projects_of(&a.home.data).await?;
+    server.sign_in(&a.home, root, "a")?;
+    let held = a.counts()?;
+    a.start()?;
+    let pushed = server_holds(&server, &held).await?;
+    eprintln!("silt-bench: A pushed {} deltas of {} families in {pushed:.1?}", super::multi::total(&held), held.len());
+    out.push((MULTI_PUSH_FIRST, Measured::Time(pushed)));
+    let mut live = Live::start(&a, root).await?;
+    let a_listed = a.listed().await?;
+
+    let three = [(&picks.small, 0), (&picks.typical, 1), (&picks.heaviest, 2)];
+    let mut b = Machine::new(silt, root, "b");
+    let b_clones = clones(&generated_dir, &projects, &b.root, &three)?;
+    server.sign_in(&b.home, root, "b")?;
+    let want = server_counts(&server)?;
+    let start = Instant::now();
+    b.start()?;
+    until("B listing A's threads", super::multi::SYNC_TIMEOUT, || async { Ok(b.listed().await? >= a_listed) }).await?;
+    out.push((MULTI_NEW_LISTED, Measured::Time(start.elapsed())));
+    for (pick, which) in three {
+        let total = a.page(&pick.id).await?["total"].as_u64();
+        let (shown, resumed) = handoff(&b, pick, &b_clones, &agent, total).await?;
+        let (show, resume) = [
+            (MULTI_NEW_SHOW_SMALL, MULTI_NEW_RESUME_SMALL),
+            (MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_RESUME_TYPICAL),
+            (MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_RESUME_HEAVIEST),
+        ][which];
+        out.push((show, Measured::Time(shown)));
+        out.push((resume, Measured::Time(resumed)));
+    }
+    machine_holds(&b, &want).await?;
+    out.push((MULTI_NEW_SYNCED, Measured::Time(start.elapsed())));
+    out.push((MULTI_NEW_MEMORY, Measured::Bytes(b.memory()?)));
+
+    let mut lags = Vec::new();
+    for _ in 0..LIVE_PROBES {
+        lags.extend(live.time(&a, &[&b]).await?);
+    }
+    eprintln!("silt-bench: live lines from A to B: {lags:.1?}");
+    out.push((MULTI_LIVE, Measured::Time(median(lags).expect("probed"))));
+
+    // C catches up unmeasured, then A records a turn on each thread and
+    // stops, and C takes them over with B, which held them, gone.
+    let mut c = Machine::new(silt, root, "c");
+    let c_clones = clones(&generated_dir, &projects, &c.root, &three)?;
+    server.sign_in(&c.home, root, "c")?;
+    c.start()?;
+    machine_holds(&c, &server_counts(&server)?).await?;
+    b.stop()?;
+    a.stop()?;
+    for (pick, _) in three {
+        grow(&a.home.data, &pick.id, TURN_LINES).await?;
+    }
+    let held = a.counts()?;
+    a.start()?;
+    server_holds(&server, &held).await?;
+    a.stop()?;
+    machine_holds(&c, &server_counts(&server)?).await?;
+    for ((pick, _), name) in
+        three.into_iter().zip([MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST])
+    {
+        out.push((name, Measured::Time(resume(&c, pick, &c_clones, &agent)?)));
+    }
+
+    // A day: C goes offline, A works on, and C comes back.
+    c.stop()?;
+    for (pick, _) in three {
+        grow(&a.home.data, &pick.id, DAY_LINES).await?;
+    }
+    for other in generated.threads.iter().filter(|thread| !three.iter().any(|(pick, _)| pick.id == thread.id)).take(DAY_OTHERS) {
+        grow(&a.home.data, &other.id, DAY_OTHER_LINES).await?;
+    }
+    let held = a.counts()?;
+    let start = Instant::now();
+    a.start()?;
+    server_holds(&server, &held).await?;
+    out.push((MULTI_PUSH_DAY, Measured::Time(start.elapsed())));
+    let want = server_counts(&server)?;
+    let start = Instant::now();
+    c.start()?;
+    for ((pick, _), name) in
+        three.into_iter().zip([MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_BEHIND_HEAVIEST])
+    {
+        out.push((name, Measured::Time(resume(&c, pick, &c_clones, &agent)?)));
+    }
+    machine_holds(&c, &want).await?;
+    out.push((MULTI_CATCHUP, Measured::Time(start.elapsed())));
+
+    out.push((MULTI_SWITCH, Measured::Time(switch(&c, &picks.heaviest).await?)));
+    out.push((MULTI_POLL, Measured::CoreShare(polled(&a).await?)));
+
+    let (fork, mr) = merge_request(&c, &picks.heaviest, &c_clones).await?;
+    out.push((MULTI_FORK, Measured::Time(fork)));
+    let reached = until("A listing the merge request", Duration::from_secs(300), || async {
+        Ok(a.api()?.get("/api/mrs").await?.0.to_string().contains(&mr))
+    })
+    .await?;
+    out.push((MULTI_MR_REACH, Measured::Time(reached)));
+    out.push((MULTI_MR_VIEW, Measured::Time(a.api()?.time(&format!("/api/mrs/{mr}")).await?)));
+    let app = server.browser("owner").await?;
+    let start = Instant::now();
+    app.get::<Value>(&format!("/app/api/mrs/{mr}")).await?;
+    out.push((APP_REAL_MR, Measured::Time(start.elapsed())));
+    let start = Instant::now();
+    c.home.request(&Request::MrApprove { mr, keep: std::collections::BTreeMap::default() })?;
+    out.push((MULTI_MR_MERGE, Measured::Time(start.elapsed())));
+
+    a.stop()?;
+    c.stop()?;
+    Ok(out)
+}
+
+/// Clones of the projects the threads are in, on another machine.
+fn clones(
+    generated: &Path,
+    projects: &HashMap<String, String>,
+    root: &Path,
+    threads: &[(&GeneratedThread, usize)],
+) -> Result<HashMap<String, PathBuf>, Exn<BenchError>> {
+    let mut made: HashMap<String, PathBuf> = HashMap::new();
+    for (thread, _) in threads {
+        let project = projects.get(&thread.id).ok_or_else(|| fail(format!("thread {} is in no generated project", thread.id)))?;
+        if !made.contains_key(project) {
+            let clone = clone_project(generated, project, &root.join("projects").join(project))?;
+            made.insert(project.clone(), clone);
+        }
+    }
+    Ok(projects.iter().filter_map(|(thread, project)| made.get(project).map(|clone| (thread.clone(), clone.clone()))).collect())
+}
+
+/// From a person asking for `thread` on `machine`: how long until its
+/// first page is as long as on the machine it came from, and until its
+/// agent could go on.
+async fn handoff(
+    machine: &Machine,
+    thread: &GeneratedThread,
+    clones: &HashMap<String, PathBuf>,
+    agent: &Path,
+    total: Option<u64>,
+) -> Result<(Duration, Duration), Exn<BenchError>> {
+    let start = Instant::now();
+    let command = resume_command(machine, thread, clones, agent)?;
+    let resumed = tokio::task::spawn_blocking(move || run(command).map(|()| start.elapsed()));
+    let shown = until("the thread shown whole", super::multi::SYNC_TIMEOUT, || async {
+        Ok(machine.page(&thread.id).await?["total"].as_u64() >= total)
+    })
+    .await?;
+    let resumed = resumed.await.or_raise(|| BenchError("the resume didn't finish".into()))??;
+    Ok((shown, resumed))
+}
+
+fn resume(
+    machine: &Machine,
+    thread: &GeneratedThread,
+    clones: &HashMap<String, PathBuf>,
+    agent: &Path,
+) -> Result<Duration, Exn<BenchError>> {
+    let command = resume_command(machine, thread, clones, agent)?;
+    let start = Instant::now();
+    run(command)?;
+    Ok(start.elapsed())
+}
+
+fn resume_command(
+    machine: &Machine,
+    thread: &GeneratedThread,
+    clones: &HashMap<String, PathBuf>,
+    agent: &Path,
+) -> Result<std::process::Command, Exn<BenchError>> {
+    let clone = clones.get(&thread.id).ok_or_else(|| fail(format!("no clone for thread {}", thread.id)))?;
+    let mut command = machine.home.command(clone);
+    command.args(["resume", &thread.id]).env("SILT_CLAUDE_BIN", agent);
+    Ok(command)
+}
+
+fn run(mut command: std::process::Command) -> Result<(), Exn<BenchError>> {
+    let output = command.output().or_raise(|| BenchError("cannot run silt resume".into()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(fail(format!("silt resume failed: {}", String::from_utf8_lossy(&output.stderr).trim())))
+    }
+}
+
+/// The window switched to `machine`, whose daemon runs: what its sidebar
+/// asks for (`Sidebar.tsx`) and the thread it shows, all at once, until the
+/// last answers; the median of a few.
+async fn switch(machine: &Machine, thread: &GeneratedThread) -> Result<Duration, Exn<BenchError>> {
+    let api = machine.api()?;
+    let page = format!("/api/threads/{}/history?tail=50", thread.id);
+    let mut times = Vec::new();
+    for _ in 0..SWITCHES {
+        let start = Instant::now();
+        let (status, threads, projects, inbox, page) = tokio::join!(
+            api.get("/api/status"),
+            api.get("/api/threads"),
+            api.get("/api/projects"),
+            api.get("/api/inbox"),
+            api.get(&page)
+        );
+        let last = [status?.1, threads?.1, projects?.1, inbox?.1, page?.1].into_iter().max().expect("five answers");
+        times.push(last - start);
+    }
+    Ok(median(times).expect("switched"))
+}
+
+/// The share of a core `machine`'s daemon spends while All machines asks
+/// it for its threads as the desktop app does.
+async fn polled(machine: &Machine) -> Result<f64, Exn<BenchError>> {
+    let pid = machine.pid()?;
+    let api = machine.api()?;
+    let before = cpu(pid)?;
+    let start = Instant::now();
+    while start.elapsed() < POLL_FOR {
+        api.get("/api/threads").await?;
+        tokio::time::sleep(POLL_EVERY).await;
+    }
+    Ok((cpu(pid)? - before).as_secs_f64() / start.elapsed().as_secs_f64())
+}
+
+/// Forks `thread` on `machine`, changes a file in the fork and offers it
+/// back: how long the fork took, and the merge request's id.
+async fn merge_request(
+    machine: &Machine,
+    thread: &GeneratedThread,
+    clones: &HashMap<String, PathBuf>,
+) -> Result<(Duration, String), Exn<BenchError>> {
+    let clone = clones.get(&thread.id).ok_or_else(|| fail(format!("no clone for thread {}", thread.id)))?;
+    let request =
+        Request::Fork { thread: thread.id.clone(), cwd: clone.clone(), here: false, agent: None, private: false, turn: None };
+    let start = Instant::now();
+    let forked: Resumed = decode(machine.home.request(&request)?)?;
+    let fork = start.elapsed();
+    let file = "bench-fork.rs";
+    fs::write(forked.checkout.join(file), "pub fn forked() {}\n").or_raise(|| BenchError("cannot change the fork".into()))?;
+    until("the fork's change recorded", Duration::from_secs(120), || async {
+        let diff = machine.home.request(&Request::Diff {
+            thread: forked.thread.clone(),
+            turn: None,
+            to_turn: None,
+            base: None,
+            files: None,
+            path: None,
+            hide_git: false,
+            hide_others: false,
+        })?;
+        Ok(diff.as_str().is_some_and(|diff| diff.contains(file)))
+    })
+    .await?;
+    let opened = Request::MrCreate {
+        thread: Some(forked.thread.clone()),
+        cwd: forked.checkout.clone(),
+        title: Some("A change from the fork".into()),
+        summary: Some("Adds bench-fork.rs".into()),
+    };
+    let mr: MrSummary = decode(machine.home.request(&opened)?)?;
+    Ok((fork, mr.id))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Exn<BenchError>> {
+    serde_json::from_value(value).or_raise(|| BenchError("the daemon answered something unexpected".into()))
+}

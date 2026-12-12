@@ -26,6 +26,12 @@ export default defineConfig({
     // The hosted app on a server holding that store, with latency added, reported only (ADR 0179).
     { name: 'hosted', testMatch: /hosted\.spec\.ts/, dependencies: ['real'] },
   ],
+  // Tests wait for what the page shows, not for a time. These deadlines only
+  // catch a hang: a loaded runner with gates side by side takes many times
+  // its usual time over an agent's turn or a sync, and a wait that holds
+  // returns at once however long it may take.
+  timeout: 120_000,
+  expect: { timeout: 30_000, toPass: { timeout: 60_000 } },
   reporter: 'list',
   use: { browserName: 'chromium', trace: 'retain-on-failure', launchOptions: { executablePath } },
   // One reference per screen and variant, whatever machine takes it (ADR 0039).

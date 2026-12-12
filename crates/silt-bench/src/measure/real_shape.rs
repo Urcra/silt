@@ -19,9 +19,10 @@ use silt_daemon::protocol::Request;
 use super::daemon::idle;
 use crate::budgets::{
     self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
-    REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST,
-    REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH,
-    REAL_SEARCH_THREADS, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS, Verdict,
+    REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED, REAL_MEMORY_UPGRADED, REAL_OPEN_HEAVIEST,
+    REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM,
+    REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS,
+    Verdict,
 };
 use crate::cgroup::Limited;
 use crate::daemon::{Daemon, Home};
@@ -38,6 +39,8 @@ const SEARCHED: &str = "frontier";
 /// How long after a search the thread list is asked, for the search to
 /// have reached the daemon.
 const SEARCH_UNDER_WAY: Duration = Duration::from_millis(50);
+/// What the daemon logs once it placed the families older digests didn't.
+const PLACED: &str = "search hits placed in families whose digests predated it";
 /// How long the daemon is left after the search before its resident
 /// memory is read, about as long as `idle` takes on the last start.
 const SETTLE: Duration = Duration::from_secs(12);
@@ -108,6 +111,12 @@ pub async fn measure(
     if let Some(share) = runs.iter().find_map(|run| run.idle) {
         measured.push((REAL_IDLE, Measured::CoreShare(share)));
     }
+    let home = Home::new(silt, &root.join("upgraded"));
+    copy(&data, &home.data)?;
+    as_older_builds_left_it(&home.data)?;
+    let (searched, peak) = upgraded_start(&home).await?;
+    measured.push((REAL_SEARCH_UPGRADED, Measured::Time(searched)));
+    measured.push((REAL_MEMORY_UPGRADED, Measured::Bytes(peak)));
     explain_over(&measured, &runs);
     Ok(measured)
 }
@@ -115,13 +124,13 @@ pub async fn measure(
 /// The threads opened, from what was generated.
 #[derive(serde::Serialize)]
 pub struct Picks {
-    small: GeneratedThread,
-    typical: GeneratedThread,
-    heaviest: GeneratedThread,
-    longest: GeneratedThread,
+    pub(super) small: GeneratedThread,
+    pub(super) typical: GeneratedThread,
+    pub(super) heaviest: GeneratedThread,
+    pub(super) longest: GeneratedThread,
     /// Another small thread, whose changes are asked for as the daemon
     /// starts, so the small one's are still unread when they're timed.
-    starting: GeneratedThread,
+    pub(super) starting: GeneratedThread,
 }
 
 impl Picks {
@@ -175,7 +184,7 @@ struct Run {
 }
 
 /// A fresh copy of the generated data dir, its logs left behind.
-fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
+pub(super) fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
     let failed = || BenchError(format!("cannot copy the generated store to {}", to.display()));
     fs::create_dir_all(to.parent().expect("in the run's dir")).or_raise(failed)?;
     let status = Command::new("cp").args(["-a", "--reflink=auto"]).arg(data).arg(to).status().or_raise(failed)?;
@@ -315,6 +324,66 @@ fn api_id(thread: &GeneratedThread) -> String {
     thread.id.clone()
 }
 
+/// The store as a build before ADR 0191 left it: digests without threads'
+/// placings or docs, and search rows without their times or kinds.
+fn as_older_builds_left_it(data: &Path) -> Result<(), Exn<BenchError>> {
+    let failed = || BenchError("cannot make the store as an older build left it".into());
+    let connection = rusqlite::Connection::open(data.join("silt.sqlite")).or_raise(failed)?;
+    let digests: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut query = connection.prepare("SELECT family_id, data FROM family_digests").or_raise(failed)?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).or_raise(failed)?;
+        rows.collect::<Result<_, _>>().or_raise(failed)?
+    };
+    for (family, data) in digests {
+        let mut digest: Value = serde_json::from_slice(&data).or_raise(failed)?;
+        for thread in digest["threads"].as_object_mut().into_iter().flat_map(|threads| threads.values_mut()) {
+            if let Some(thread) = thread.as_object_mut() {
+                thread.remove("placing");
+                thread.remove("edited");
+            }
+        }
+        let data = serde_json::to_vec(&digest).or_raise(failed)?;
+        connection.execute("UPDATE family_digests SET data = ?1 WHERE family_id = ?2", (data, family)).or_raise(failed)?;
+    }
+    connection.execute("UPDATE search_threads SET time_ms = NULL, kind = NULL", ()).or_raise(failed)?;
+    Ok(())
+}
+
+/// A person's first start after updating: the first search once the
+/// agent's side answers, and the daemon's highest memory until it placed
+/// what the older digests didn't.
+async fn upgraded_start(home: &Home) -> Result<(Duration, u64), Exn<BenchError>> {
+    let mut daemon = home.spawn()?;
+    daemon.ready()?;
+    let url = home.request(&Request::OpenWeb { cwd: None, once: false })?;
+    let api = Api::new(url.as_str().ok_or_else(|| fail(format!("the daemon gave no web address: {url}")))?)?;
+    api.get("/api/threads").await?;
+    let searched = api.time(&format!("/api/search?q={SEARCHED}")).await?;
+    let log = home.data.join("logs").join("daemon.jsonl");
+    let began = Instant::now();
+    while !fs::read_to_string(&log).unwrap_or_default().contains(PLACED) {
+        if began.elapsed() > REQUEST_TIMEOUT {
+            return Err(fail("the daemon didn't place the older digests' families in time"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let peak = high_water(daemon.pid())?;
+    Daemon::stop(daemon)?;
+    Ok((searched, peak))
+}
+
+/// The daemon's highest resident memory so far.
+fn high_water(pid: u32) -> Result<u64, Exn<BenchError>> {
+    let status =
+        fs::read_to_string(format!("/proc/{pid}/status")).or_raise(|| BenchError("cannot read the daemon's memory".into()))?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+        .ok_or_else(|| fail("the daemon's status has no VmHWM"))
+}
+
 /// The Changes tab: the thread's files with their counts, then the first
 /// one's diff, as the tab shows it.
 async fn changes(api: &Api, thread: &GeneratedThread) -> Result<Duration, Exn<BenchError>> {
@@ -326,7 +395,7 @@ async fn changes(api: &Api, thread: &GeneratedThread) -> Result<Duration, Exn<Be
     Ok(start.elapsed())
 }
 
-fn encode(text: &str) -> String {
+pub(super) fn encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => char::from(byte).to_string(),
@@ -336,14 +405,14 @@ fn encode(text: &str) -> String {
 }
 
 /// The web API, as the UI on this machine calls it.
-struct Api {
+pub(super) struct Api {
     client: reqwest::Client,
     base: String,
     token: String,
 }
 
 impl Api {
-    fn new(url: &str) -> Result<Self, Exn<BenchError>> {
+    pub(super) fn new(url: &str) -> Result<Self, Exn<BenchError>> {
         let (page, token) = url.trim().split_once("#token=").ok_or_else(|| fail(format!("no token in {url}")))?;
         let base = page.split_once("/?").map_or(page.trim_end_matches('/'), |(base, _)| base).to_owned();
         let client = reqwest::Client::builder()
@@ -354,7 +423,7 @@ impl Api {
     }
 
     /// The answer to `path`, and when it was read whole.
-    async fn get(&self, path: &str) -> Result<(Value, Instant), Exn<BenchError>> {
+    pub(super) async fn get(&self, path: &str) -> Result<(Value, Instant), Exn<BenchError>> {
         let failed = || BenchError(format!("the daemon didn't answer {path}"));
         let response = self.client.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.or_raise(failed)?;
         let status = response.status();
@@ -367,7 +436,7 @@ impl Api {
         Ok((value, read))
     }
 
-    async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
+    pub(super) async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
         let start = Instant::now();
         let (_, read) = self.get(path).await?;
         Ok(read - start)
@@ -375,7 +444,7 @@ impl Api {
 }
 
 /// The daemon's resident memory.
-fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
+pub(super) fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
     status_bytes(pid, "VmRSS:").ok_or_else(|| fail("the daemon's status has no VmRSS"))
 }
 
@@ -425,7 +494,7 @@ impl Peak {
 /// The lines of the daemon's log that say where a start's time went
 /// (ADR 0173): its loads, its first turn, slow turns and what they waited
 /// for, and warnings.
-fn notable(log: &Path) -> Vec<String> {
+pub(super) fn notable(log: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(log) else {
         return Vec::new();
     };
