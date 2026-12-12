@@ -1068,3 +1068,42 @@ fn a_pictures_page_leaves_it_out_and_its_url_reads_it_on_both_sides() {
         "the hosted app serves the picture: {served}"
     );
 }
+
+/// A thread's page reads what it shows as it opens in one answer per side
+/// (ADR 0195), from the machine and from the hosted app, the same as each
+/// part's own route answers.
+#[test]
+fn a_threads_opening_reads_come_in_one_answer_per_side_on_both() {
+    let world = world();
+    let laptop = &world.laptop;
+    laptop.silt(&["claude"]);
+    let thread = thread_of(laptop);
+    let full = laptop.web("GET", "/api/threads", None)[0]["id"].as_str().expect("an id").to_owned();
+    assert!(full.ends_with(&thread), "{full} {thread}");
+    let api = |path: &str| laptop.web("GET", &format!("/api/threads/{full}/{path}"), None);
+    let agent = api("opened");
+    for (part, path) in [("live", "live"), ("turns", "turns"), ("comments", "comments"), ("queue", "queue"), ("behind", "behind")]
+    {
+        assert_eq!(agent[part], api(path), "{part} as its own route answers it: {agent}");
+    }
+    assert!(agent.get("design").is_some() && agent["approvals"].is_array(), "{agent}");
+    assert!(agent.get("waiting").is_none(), "the files' side's parts aren't the agent's side's: {agent}");
+    let files = api("opened/files");
+    for part in ["unwritten", "waiting", "handoff"] {
+        assert_eq!(files[part], api(part), "{part}: {files}");
+    }
+    assert!(files.get("turns").is_none(), "{files}");
+
+    let browser = HostedBrowser::sign_in(&world.server, "owner", world.root.path().join("cookies"));
+    let hosted = |path: &str| browser.call("GET", &format!("/threads/{full}/{path}"), None);
+    assert!(eventually(|| hosted("turns").as_array().is_some_and(|turns| !turns.is_empty())), "the server has the thread");
+    let agent = hosted("opened");
+    for part in ["turns", "comments", "behind"] {
+        assert_eq!(agent[part], hosted(part), "the hosted app's {part}: {agent}");
+    }
+    assert!(agent.get("live").is_none(), "a server has no agent: {agent}");
+    let files = hosted("opened/files");
+    for part in ["waiting", "handoff"] {
+        assert_eq!(files[part], hosted(part), "the hosted app's {part}: {files}");
+    }
+}
