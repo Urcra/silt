@@ -399,10 +399,12 @@ async fn read_histories(
     }
     // A stored delta that no longer applied when it was loaded leaves the
     // log shorter than the store's; it's read as it's held then.
+    let stored_len = |position: i64| usize::try_from(position + 1).ok();
     let read: Vec<WholeRead> = if !family.log_decoded()
-        && let Ok(stored) = store.stored_deltas(id).await
-        && stored.len() == family.log_len()
-        && let Ok(log) = stored.decode(0..stored.len())
+        && let Ok(Some(position)) = store.position(id).await
+        && stored_len(position) == Some(family.log_len())
+        && let Ok(log) = store.deltas(id).await
+        && log.len() == family.log_len()
     {
         unread.iter().map(|thread| read_whole_in(family, &log, *thread)).collect()
     } else {

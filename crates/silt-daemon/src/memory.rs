@@ -144,7 +144,8 @@ impl Core {
         let Ok(last_seq) = i64::try_from(len - 1) else {
             return;
         };
-        let Ok(stored) = self.store.stored_deltas_in(family, last_seq..i64::MAX).await else {
+        // The last it holds, and one after it if the store holds more.
+        let Ok(stored) = self.store.deltas_in(family, last_seq..last_seq + 2).await else {
             return;
         };
         let Some(held) = self.families.loaded_mut(&family) else {
@@ -156,7 +157,7 @@ impl Core {
         let Some(last) = held.log().last().map(|delta| delta.span.first()) else {
             return;
         };
-        if stored.decode(0..1).ok().and_then(|deltas| deltas.first().map(|delta| delta.span.first())) != Some(last) {
+        if stored.first().map(|delta| delta.span.first()) != Some(last) {
             return;
         }
         held.release_log(crate::load::read_covered(self.store.delta_reader().clone(), family, len, last));
