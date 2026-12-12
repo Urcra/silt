@@ -486,6 +486,21 @@ impl Store {
         &self.delta_reader
     }
 
+    /// The bytes the family's deltas are stored in now: its chunks, and the
+    /// rows after the last one. Unlike [`Store::family_size`] it reads no
+    /// row a chunk holds, so it's cheap for the longest family too.
+    pub async fn stored_size(&self, family: FamilyId) -> Result<u64, StoreError> {
+        let size: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT SUM(LENGTH(data)) FROM delta_chunks WHERE family_id = ?1), 0)
+                  + COALESCE((SELECT SUM(LENGTH(data)) FROM deltas WHERE family_id = ?1
+                      AND seq > COALESCE((SELECT MAX(last_seq) FROM delta_chunks WHERE family_id = ?1), -1)), 0)",
+        )
+        .bind(id_bytes(family.0).to_vec())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u64::try_from(size).unwrap_or_default())
+    }
+
     /// The family's deltas at positions `seqs`, in order, read a page at a
     /// time on a blocking thread.
     pub async fn deltas_in(&self, family: FamilyId, seqs: Range<i64>) -> Result<Vec<Delta>, StoreError> {
