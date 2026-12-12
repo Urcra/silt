@@ -222,8 +222,12 @@ impl Core {
             return Ok(());
         }
         // A family made with no clone, as an imported session's, has none
-        // to read git's texts from, and none it needs them for.
-        let repo = self.family_repo(family_id).ok();
+        // to read git's texts from, and none it needs them for. A checkout
+        // holds its repository open already: opening one for each batch
+        // took most of taking it in.
+        let held = self.checkouts.values().find(|checkout| checkout.family == family_id).map(|checkout| &checkout.repo);
+        let opened = if held.is_none() { self.family_repo(family_id).ok() } else { None };
+        let repo = held.or(opened.as_ref());
         let mut heads_before = HashMap::new();
         for checkout in self.checkouts.values().filter(|checkout| checkout.family == family_id) {
             heads_before.insert(checkout.record.thread, self.families[&family_id].thread_head(checkout.record.thread));
@@ -231,7 +235,7 @@ impl Core {
         let family = self.families.get_mut(&family_id).expect("checked above");
         let mut fresh = Vec::new();
         for delta in deltas {
-            match family.apply(delta.clone(), &mut RepoBases::maybe(repo.as_ref(), self.store.blobs())) {
+            match family.apply(delta.clone(), &mut RepoBases::maybe(repo, self.store.blobs())) {
                 Ok(Applied::New) => fresh.push(delta),
                 Ok(Applied::AlreadyKnown) => {}
                 Err(error) => {
