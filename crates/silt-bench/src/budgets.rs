@@ -367,6 +367,20 @@ pub const BUDGETS: &[Budget] = &[
         status: Status::Elsewhere(WEB_REAL),
     },
     Budget {
+        name: "web.real.folder",
+        measures: "a thread in a folder of 191,000 files, 201,000 changed: its Changes counted, listed, paged, its DOM, and its expanded review",
+        dev: Limit::Described(
+            "counted < 1 s, listed < 300 ms, a page of files < 100 ms, ≤ 20,000 nodes; review settled < 1 s, tab < 400 MB",
+        ),
+        cloud: Limit::Described(
+            "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
+        ),
+        ci: Limit::Described(
+            "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
+        ),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
         name: "web.real.search",
         measures: "a word typed key by key in Search: the worst key to paint, and the last key to a result",
         dev: Limit::Described("key < 100 ms, results < 500 ms"),

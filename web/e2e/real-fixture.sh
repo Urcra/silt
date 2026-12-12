@@ -36,6 +36,43 @@ transcript="$project/$session.jsonl"
 node "$root/web/e2e/real-transcript.mjs" "$live" "$session" 1000 > "$transcript"
 liveThread=$("$silt" track | awk '{ print $NF }' | tail -n 1)
 
+# A folder of 191,000 files with no commits, as the profile's largest (ADR
+# 0175), with a session in it and a turn that wrote a build's 10,000 files:
+# its thread's Changes hold all 201,000.
+folder="$work/folder"
+python3 -I - "$folder" <<'PY'
+import os, sys
+root = sys.argv[1]
+for i in range(191_000):
+    d = os.path.join(root, "src", f"m{i // 1000}", f"d{(i // 100) % 10}")
+    if i % 100 == 0:
+        os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, f"f{i}.ts"), "w") as f:
+        f.write(f"export const f{i} = {i}\n")
+PY
+cd "$folder"
+git init -q -b main
+folderSession=55555555-6666-4777-8888-999999999999
+folderProject="$CLAUDE_CONFIG_DIR/projects/$(printf '%s' "$folder" | sed 's/[^a-zA-Z0-9]/-/g')"
+mkdir -p "$folderProject"
+folderTranscript="$folderProject/$folderSession.jsonl"
+node "$root/web/e2e/real-transcript.mjs" "$folder" "$folderSession" 20 > "$folderTranscript"
+folderThread=$("$silt" track | awk '{ print $NF }' | tail -n 1)
+python3 -I - "$folder" <<'PY'
+import os, sys
+root = sys.argv[1]
+for i in range(10_000):
+    d = os.path.join(root, "dist", f"c{i // 500}")
+    if i % 500 == 0:
+        os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, f"out{i}.js"), "w") as f:
+        f.write(f"export const out{i} = {i}\n")
+PY
+for event in PostToolUse Stop; do
+    printf '{"session_id":"%s","hook_event_name":"%s","cwd":"%s","transcript_path":"%s","tool_name":"Bash"}' \
+        "$folderSession" "$event" "$folder" "$folderTranscript" | "$silt" hook "$event" > /dev/null
+done
+
 url=$("$silt" open --no-browser)
-printf '{"url":"%s","siltHome":"%s","work":"%s","live":{"thread":"%s","session":"%s","cwd":"%s","transcript":"%s"},"held":%s}\n' \
-    "$url" "$SILT_HOME" "$work" "$liveThread" "$session" "$live" "$transcript" "$held"
+printf '{"url":"%s","siltHome":"%s","work":"%s","live":{"thread":"%s","session":"%s","cwd":"%s","transcript":"%s"},"folder":"%s","held":%s}\n' \
+    "$url" "$SILT_HOME" "$work" "$liveThread" "$session" "$live" "$transcript" "$folderThread" "$held"
