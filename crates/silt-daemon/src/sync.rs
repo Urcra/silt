@@ -190,6 +190,13 @@ impl Core {
     /// families in turn. Each push reads its deltas from the store and
     /// redacts them off the side (#664): a family needn't be loaded to push.
     pub(crate) async fn drive_pushes(&mut self) {
+        self.drive_pushes_after(None).await;
+    }
+
+    /// [`Self::drive_pushes`], `answered` first: a family whose push was
+    /// just answered goes on with its next at once, so a long one's pushes,
+    /// which go one at a time, follow each other without a wait.
+    async fn drive_pushes_after(&mut self, answered: Option<FamilyId>) {
         if self.remotes.is_empty() {
             return;
         }
@@ -216,6 +223,10 @@ impl Core {
         let after = self.pushes.last_started;
         let next = families.iter().position(|(family, _)| after.is_none_or(|after| *family > after)).unwrap_or(0);
         families.rotate_left(next);
+        if let Some(at) = answered.and_then(|answered| families.iter().position(|(family, _)| *family == answered)) {
+            let first = families.remove(at);
+            families.insert(0, first);
+        }
         for (family, len) in families {
             if in_flight >= PUSHES_IN_FLIGHT {
                 break;
@@ -227,7 +238,9 @@ impl Core {
                 continue;
             };
             in_flight += 1;
-            self.pushes.last_started = Some(family);
+            if Some(family) != answered {
+                self.pushes.last_started = Some(family);
+            }
             let (events, store, uploaded) = (self.events.clone(), self.store.clone(), self.uploaded.clone());
             tokio::spawn(async move {
                 let _ = events.send(job.send(&remote, &store, &uploaded).await.into());
@@ -283,7 +296,7 @@ impl Core {
         self.save_sync(family).await;
         self.drive_deferred_uploads();
         if self.is_agents() {
-            self.drive_pushes().await;
+            self.drive_pushes_after(Some(family)).await;
         }
     }
 
