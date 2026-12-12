@@ -108,6 +108,9 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
     drop(store.visit_deltas(FAMILY, 0..i64::MAX, visit).await.expect("visits"));
     assert_eq!(visited.into_iter().collect::<Vec<_>>(), appended, "visited in order");
 
+    let stored = store.stored_size(FAMILY).await.expect("sizes");
+    assert!(stored > 0 && stored < store.family_size(FAMILY).await.expect("sizes") + 1, "what its chunks and last rows hold");
+
     store.replace_deltas(FAMILY, &appended[..10]).await.expect("replaces");
     assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended[..10], "chunks of the replaced deltas are gone");
     assert_eq!(store.delta_reader().read(FAMILY, 0..i64::MAX).expect("reads"), appended[..10], "and read so off the pool too");

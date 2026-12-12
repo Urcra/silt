@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use silt_log::Family;
 use silt_types::{FamilyId, ThreadId};
 use tokio::sync::oneshot;
 use tracing::warn;
@@ -126,13 +127,24 @@ impl Core {
         // before the history could be cloned from it: the loader reads both
         // in a copy of the family instead. A log is let go of only while the
         // store holds just its deltas, so the copy's is the same.
+        // The history the store kept, if it was read at the log's length,
+        // goes first: a copy of the longest family took seconds (#713).
         if let Some(loader) = self.families.loader()
-            && self.families.loaded(&family).is_some_and(|held| !held.log_decoded())
+            && let Some(version) = self.families.loaded(&family).filter(|held| !held.log_decoded()).map(Family::log_len)
         {
+            let (loader, store) = (loader.clone(), self.store.clone());
             let root = self.families.root(&family).map(ToOwned::to_owned);
-            let answer = loader.load_later(family, root, vec![thread], Waits::Someone);
             tokio::spawn(async move {
-                let whole = answer.await.ok().and_then(|mut fetched| fetched.histories.pop()).map(Box::new);
+                let kept = store.history(thread).await.ok().flatten();
+                let kept =
+                    kept.and_then(|stored| WholeRead::from_store(thread, &stored)).filter(|whole| whole.version() == version);
+                let whole = match kept {
+                    Some(whole) => Some(Box::new(whole)),
+                    None => {
+                        let answer = loader.load_later(family, root, vec![thread], Waits::Someone);
+                        answer.await.ok().and_then(|mut fetched| fetched.histories.pop()).map(Box::new)
+                    }
+                };
                 let _ = events.send(Event::HistoryRead { thread, whole, copy: true });
             });
             return;
@@ -233,6 +245,12 @@ impl Core {
         let Some(loader) = self.families.loader() else {
             return;
         };
+        // A load no one waited for that's under way answers this too, with
+        // the histories asked for read in it, and sooner than another would:
+        // the longest family's took seconds twice over (#713).
+        if asked_already && loader.join(family, &threads) {
+            return;
+        }
         if waits == Waits::Someone {
             self.waiting.3.insert(family);
         }

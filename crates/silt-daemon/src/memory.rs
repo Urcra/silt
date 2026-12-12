@@ -1615,6 +1615,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_history_the_store_kept_at_a_let_go_of_logs_length_is_read_without_a_copy() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, mut inbox) = loaded_core(store.clone(), data.path()).await;
+        core.families.get_mut(&FAMILY).expect("loads").log();
+        core.release_log(FAMILY).await;
+        let version = core.families.loaded(&FAMILY).expect("held").log_len() as u64;
+        // Unlike the thread's own, so it shows where the page came from.
+        let kept = br#"{"entries":[],"turns":[]}"#.to_vec();
+        let format = crate::history::STORED_FORMAT;
+        store.put_history(FAMILY, THREAD, &silt_store::StoredHistory { version, format, data: kept }).await.expect("keeps");
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the read");
+        let Some(Event::HistoryRead { thread, whole, copy }) = inbox.recv().await else {
+            panic!("the history is read off the core");
+        };
+        assert!(copy, "checked against the family as it is when taken");
+        core.history_read(thread, whole.map(|whole| *whole), copy);
+        assert!(core.history_kept_now(THREAD));
+        assert!(core.history_entries(THREAD).is_empty(), "as the store kept it, not read in a copy of the family");
+    }
+
+    #[tokio::test]
     async fn a_pages_view_is_answered_while_long_work_is_waited_for() {
         let (data, _repo, store) = store_with_thread().await;
         let (mut core, _inbox) = loaded_core(store, data.path()).await;
