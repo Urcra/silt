@@ -352,9 +352,9 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: "web.real.open",
         measures: "the heaviest and the longest threads: drawn, settled, 100 notches up, heap, DOM, jumping to their ends",
-        dev: Limit::Described("drawn < 300 ms, settled < 1 s, < 500 ms blocked, heap < 200 MB, top < 1 s"),
-        cloud: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 200 MB, top < 2.1 s"),
-        ci: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 200 MB, top < 2.1 s"),
+        dev: Limit::Described("drawn < 300 ms, settled < 1 s, < 500 ms blocked, heap < 150 MB, tab < 400 MB, top < 1 s"),
+        cloud: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 150 MB, tab < 400 MB, top < 2.1 s"),
+        ci: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 150 MB, tab < 400 MB, top < 2.1 s"),
         status: Status::Elsewhere(WEB_REAL),
     },
     Budget {
@@ -384,9 +384,9 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: "web.real.screens",
         measures: "inbox, All threads, artifacts, merge requests and settings from the sidebar, and the heap over 65 switches",
-        dev: Limit::Described("each < 200 ms, heap grows < 20 MB"),
-        cloud: Limit::Described("each < 420 ms, heap grows < 20 MB"),
-        ci: Limit::Described("each < 420 ms, heap grows < 20 MB"),
+        dev: Limit::Described("each < 200 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        cloud: Limit::Described("each < 420 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        ci: Limit::Described("each < 420 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
         status: Status::Elsewhere(WEB_REAL),
     },
     Budget {

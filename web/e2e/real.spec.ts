@@ -149,6 +149,26 @@ async function memory(cdp: CDPSession): Promise<{ heapMb: number; nodes: number;
   return { heapMb: usedSize / 1024 / 1024, nodes: counters.nodes, listeners: counters.jsEventListeners }
 }
 
+/** The tab's whole memory, as the OS counts it: the proportional set size of Chromium's renderer processes, of which
+ * this run has the one page's. Linux only; elsewhere 0. */
+function tabMb(): number {
+  try {
+    const pids = execFileSync('pgrep', ['-f', '--', '--type=renderer'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+    let kb = 0
+    for (const pid of pids) {
+      try {
+        const rollup = execFileSync('cat', [`/proc/${pid}/smaps_rollup`], { encoding: 'utf8' })
+        kb += Number(/^Pss:\s+(\d+)/m.exec(rollup)?.[1] ?? 0)
+      } catch {
+        // Gone.
+      }
+    }
+    return kb / 1024
+  } catch {
+    return 0
+  }
+}
+
 async function open(page: Page, path = '/'): Promise<void> {
   await page.addInitScript(INSTRUMENT)
   const url = new URL(world.url)
@@ -368,7 +388,8 @@ for (const which of ['heaviest', 'longest'] as const) {
     report(`web.real.open.${which}.scroll`, scroll.total, 'ms', 500, `100 notches up; first notch moved it in ${moved.toFixed(0)} ms`)
 
     const after = await memory(cdp)
-    report(`web.real.open.${which}.heap`, after.heapMb, 'MB', 200, `+${(after.heapMb - before.heapMb).toFixed(0)} MB`)
+    report(`web.real.open.${which}.heap`, after.heapMb, 'MB', 150, `+${(after.heapMb - before.heapMb).toFixed(0)} MB`)
+    report(`web.real.open.${which}.tab`, tabMb(), 'MB', 400, "the renderer's PSS")
     report(`web.real.open.${which}.dom`, after.nodes, 'nodes', 15_000)
 
     // To its very start and back to its end, as Home and End do.
@@ -536,6 +557,7 @@ test('moving between screens, and memory over a long session of switching', asyn
   await go(threads[0]!)
   await settled(page, 500)
   const start = await memory(cdp)
+  const startTab = tabMb()
   const rounds = 5
   for (let r = 0; r < rounds; r++) {
     for (const thread of threads) {
@@ -549,5 +571,8 @@ test('moving between screens, and memory over a long session of switching', asyn
   await go(threads[0]!)
   await settled(page, 500)
   const end = await memory(cdp)
+  const endTab = tabMb()
+  report('web.real.memory.tab', endTab, 'MB', 400, `the renderer's PSS after the session, from ${startTab.toFixed(0)} MB`)
+  report('web.real.memory.tab_growth', endTab - startTab, 'MB', 50)
   report('web.real.memory.growth', end.heapMb - start.heapMb, 'MB', 20, `${start.heapMb.toFixed(0)} → ${end.heapMb.toFixed(0)} MB over ${rounds * (threads.length + screens.length)} switches; nodes ${start.nodes} → ${end.nodes}, listeners ${start.listeners} → ${end.listeners}`)
 })
