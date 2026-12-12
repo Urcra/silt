@@ -511,6 +511,16 @@ pub fn cut_owned(mut entry: HistoryEntry) -> HistoryEntry {
     entry
 }
 
+/// The picture entry `entry` carried, as bytes, when it's the one recorded
+/// at `time_ms`: a page leaves images out ([`cut_for_page`]), and the page
+/// shows each by its URL, which names the entry's time so a history that
+/// changed under it answers nothing rather than another picture.
+pub fn image_bytes(entry: &HistoryEntry, time_ms: i64) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let image = entry.image.as_ref().filter(|image| !image.data.is_empty() && entry.time_ms == time_ms)?;
+    base64::engine::general_purpose::STANDARD.decode(&image.data).ok()
+}
+
 /// News of work an agent started that runs beside its turn: a subagent, or
 /// a command left running in the background. Each says what it knows, and
 /// later ones for the same task say more.
@@ -1692,6 +1702,17 @@ mod cut_tests {
         let cut = cut_for_page(&image);
         assert_eq!(cut.image.as_ref().map(|image| image.data.as_str()), Some(""));
         assert_eq!(cut.cut, Some(CutView { lines: 0, bytes: 300 }));
+    }
+
+    #[test]
+    fn an_images_bytes_are_read_only_from_the_entry_recorded_then() {
+        let mut image = entry("image", String::new());
+        image.time_ms = 7;
+        image.image = Some(ImageView { media_type: "image/png".into(), data: "aGVsbG8=".into(), stored: None });
+        assert_eq!(image_bytes(&image, 7).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(image_bytes(&image, 8), None, "another entry's time");
+        assert_eq!(image_bytes(&cut_for_page(&image), 7), None, "a page's has no data");
+        assert_eq!(image_bytes(&entry("user", "hi".into()), 0), None);
     }
 }
 
