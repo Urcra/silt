@@ -17,8 +17,10 @@ pub(crate) const UNUSED: Duration = Duration::from_secs(5 * 60);
 /// switching back to its thread would wait for (ADR 0117).
 const FAMILY_UNUSED: Duration = Duration::from_secs(30 * 60);
 
-/// How much the families held may take, as the store holds them, before
-/// the least recently used are let go of sooner (`SILT_FAMILY_BUDGET_MB`).
+/// How much the families held may take in memory, as each estimates it,
+/// before the least recently used are let go of sooner
+/// (`SILT_FAMILY_BUDGET_MB`). Weighed by what the store holds of them, it
+/// let a daemon hold 7 GB against it (#638).
 const BUDGET_MB: u64 = 1024;
 
 /// Deltas recorded since a family's last snapshot that make letting it go
@@ -100,9 +102,11 @@ impl Core {
     /// stored files can't be read, and sweeps the files' states now and then.
     pub(crate) async fn keep_memory(&mut self) {
         if self.resident {
+            let since = Instant::now();
             self.unload_unused().await;
+            self.pulse.note_since("unload_ms", since);
             let held = self.families.loaded_ids();
-            let bytes = held.iter().map(|family| self.families.size(family).unwrap_or_default()).sum();
+            let bytes = held.iter().map(|family| self.families.weight(family)).sum();
             self.pulse.memory(held.len(), bytes, self.kept.budget);
         }
         let unreadable: Vec<FamilyId> =
@@ -119,11 +123,15 @@ impl Core {
             .into_iter()
             .filter(|family| self.families.snapshotted(family).is_some_and(|(_, outdated)| outdated))
             .collect();
+        let since = Instant::now();
+        self.pulse.note("outdated_snapshots", outdated.len() as u64);
         for family in outdated {
             self.snapshot_if_due(family).await;
         }
+        self.pulse.note_since("snapshots_ms", since);
         if self.kept.released.elapsed() >= UNUSED {
-            self.kept.released = Instant::now();
+            let since = Instant::now();
+            self.kept.released = since;
             let released: usize = self.families.loaded_values_mut().map(Family::release_files).sum();
             if released > 0 {
                 debug!(released, "let go of files unused for a while");
@@ -134,17 +142,22 @@ impl Core {
                 }
             }
             silt_os::return_freed_memory();
+            self.pulse.note_since("release_ms", since);
         }
         if self.kept.freed_released.elapsed() >= RELEASE_FREED_EVERY {
             self.kept.freed_released = Instant::now();
             silt_os::memory::release_freed();
         }
         if self.resident && self.kept.digests_due(Instant::now()) {
+            let since = Instant::now();
             self.keep_digests().await;
+            self.pulse.note_since("digests_ms", since);
         }
         if self.resident && self.kept.sweep_due(Instant::now()) {
+            let since = Instant::now();
             self.sweep_file_states().await;
             self.start_blob_sweep();
+            self.pulse.note_since("sweep_ms", since);
         }
     }
 
@@ -152,42 +165,41 @@ impl Core {
     /// if the store holds just the deltas the log does: it keeps those that
     /// no longer applied when the family was loaded, which the log doesn't.
     async fn release_log(&mut self, family: FamilyId) {
-        let Ok(stored) = self.store.stored_deltas(family).await else {
+        let Some(len) = self.families.loaded(&family).map(Family::log_len).filter(|len| *len > 0) else {
+            return;
+        };
+        let Ok(last_seq) = i64::try_from(len - 1) else {
+            return;
+        };
+        let Ok(stored) = self.store.stored_deltas_in(family, last_seq..i64::MAX).await else {
             return;
         };
         let Some(held) = self.families.loaded_mut(&family) else {
             return;
         };
-        let len = held.log_len();
-        if len == 0 || stored.len() != len {
+        if stored.len() != 1 || held.log_len() != len {
             return;
         }
-        let last = held.log().last().map(|delta| delta.span.first());
-        let stored_last = stored.decode(len - 1..len).ok().and_then(|deltas| deltas.first().map(|delta| delta.span.first()));
-        if last != stored_last {
+        let Some(last) = held.log().last().map(|delta| delta.span.first()) else {
+            return;
+        };
+        if stored.decode(0..1).ok().and_then(|deltas| deltas.first().map(|delta| delta.span.first())) != Some(last) {
             return;
         }
-        let stored = std::sync::Arc::new(stored);
-        held.release_log(Box::new(move || stored.decode(0..len).expect("deltas that were read from the store decode again")));
+        held.release_log(crate::load::read_covered(self.store.delta_reader().clone(), family, len, last));
     }
 
     /// Lets go of the families unused for a while, and while those held
     /// take more than the budget, of the least recently used.
     async fn unload_unused(&mut self) {
         let held = self.families.loaded_ids();
-        for family in &held {
-            if self.families.size(family).is_none() {
-                let size = self.store.family_size(*family).await.unwrap_or_default();
-                self.families.set_size(family, size);
-            }
-        }
         let mut free: Vec<(FamilyId, Duration)> = held
             .iter()
             .filter(|family| !self.pinned(**family))
             .map(|family| (*family, self.families.unused_for(family)))
             .collect();
         free.sort_by_key(|(_, unused)| std::cmp::Reverse(*unused));
-        let size = |family: &FamilyId| self.families.size(family).unwrap_or_default();
+        let size = |family: &FamilyId| self.families.weight(family);
         let mut total: u64 = held.iter().map(size).sum();
         let budget = self.kept.budget;
         let mut going = Vec::new();
@@ -1388,8 +1400,7 @@ mod tests {
         let digested = views(&core);
         assert!(!core.families.is_loaded(&FAMILY), "reading the views across families loads none");
         assert!(core.families.get(&FAMILY).is_some(), "anything else reading it loads it");
-        let stored = store.family_size(FAMILY).await.expect("sized");
-        assert_eq!(core.families.size(&FAMILY), Some(stored), "with its size, for the tick not to ask");
+        assert!(core.families.weight(&FAMILY) > 0, "weighed as it's held");
         assert!(core.families.is_loaded(&FAMILY));
         assert_eq!(digested, views(&core));
         assert!(digested.contains("still the same"));
@@ -1559,11 +1570,11 @@ mod tests {
         while inbox.try_recv().is_ok() {}
         let (reply, _answer) = oneshot::channel();
         assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the load");
-        let Some(Event::Loaded { family, result, size, histories }) = inbox.recv().await else {
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
             panic!("the loader answers");
         };
         assert_eq!(histories.len(), 1, "with the history asked for");
-        core.loaded(family, *result, size, histories);
+        core.loaded(family, *result, histories);
         assert!(core.history_kept_now(THREAD), "kept without the core reading it");
         let next = core.views.receiver.try_recv();
         assert!(matches!(next, Ok(Event::Request(Request::HistoryRead { .. }, _))), "the page goes on, ahead of other events");
@@ -1581,6 +1592,10 @@ mod tests {
         let (reply, _answer) = oneshot::channel();
         let turns = Event::Request(Request::Turns { thread: THREAD.to_string() }, reply);
         assert!(core.unless_loading(turns).is_none(), "and so do its turns, read with it");
+        let Some(Event::HistoryNotKept { thread }) = inbox.recv().await else {
+            panic!("the store is asked first for a history to read on from");
+        };
+        core.history_not_kept(thread);
         let Some(Event::HistoryRead { thread, whole, copy }) = inbox.recv().await else {
             panic!("the history is read off the core");
         };
@@ -1653,13 +1668,11 @@ mod tests {
         let again = Event::Request(Request::Show { thread: THREAD.to_string()[..12].to_owned() }, reply);
         assert!(core.unless_loading(again).is_none(), "and so does what comes after for the family");
         assert!(!core.families.is_loaded(&FAMILY));
-        let Some(Event::Loaded { family, result, size, histories }) = inbox.recv().await else {
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
             panic!("the loader answers");
         };
-        core.loaded(family, *result, size, histories);
+        core.loaded(family, *result, histories);
         assert!(core.families.is_loaded(&FAMILY));
-        let stored = core.store.family_size(FAMILY).await.expect("sized");
-        assert_eq!(core.families.size(&FAMILY), Some(stored), "its size came with it, for the tick not to ask");
         let shown: Vec<String> = std::iter::from_fn(|| match core.views.receiver.try_recv() {
             Ok(Event::Request(Request::Show { thread }, _)) => Some(thread),
             _ => None,

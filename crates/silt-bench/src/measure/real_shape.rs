@@ -18,8 +18,8 @@ use super::daemon::idle;
 use crate::budgets::{
     self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
     REAL_MEMORY_HEAVIEST, REAL_MEMORY_SETTLED, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL,
-    REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_START_AGENT,
-    REAL_START_FILES, REAL_THREADS, Verdict,
+    REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS,
+    REAL_START_AGENT, REAL_START_FILES, REAL_THREADS, Verdict,
 };
 use crate::daemon::{Daemon, Home};
 use crate::generate::{self, Generated, GeneratedThread, Scale};
@@ -32,6 +32,9 @@ const FIRST_PAGE: &str = "history?tail=50";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A word in most generated threads.
 const SEARCHED: &str = "frontier";
+/// How long after a search the thread list is asked, for the search to
+/// have reached the daemon.
+const SEARCH_UNDER_WAY: Duration = Duration::from_millis(50);
 /// How long the daemon is left after the search before its resident
 /// memory is read, about as long as `idle` takes on the last start.
 const SETTLE: Duration = Duration::from_secs(12);
@@ -91,7 +94,8 @@ pub async fn measure(
 }
 
 /// The threads opened, from what was generated.
-struct Picks {
+#[derive(serde::Serialize)]
+pub struct Picks {
     small: GeneratedThread,
     typical: GeneratedThread,
     heaviest: GeneratedThread,
@@ -102,7 +106,7 @@ struct Picks {
 }
 
 impl Picks {
-    fn of(profile: &Profile, generated: &Generated) -> Result<Self, Exn<BenchError>> {
+    pub fn of(profile: &Profile, generated: &Generated) -> Result<Self, Exn<BenchError>> {
         let distinct = profile.heaviest.distinct();
         let position = |shape| distinct.iter().position(|other| *other == shape).unwrap_or(0);
         let heaviest = generated.threads.first().ok_or_else(|| fail("the generated store has no threads"))?;
@@ -126,6 +130,16 @@ impl Picks {
             starting: at(0.2)?,
         })
     }
+}
+
+/// A fresh copy of the generated store's data dir in `to`, for the
+/// browser's scenario (`web/e2e/real.spec.ts`), and what it holds: the
+/// threads `RealShape` opens, and every family's first thread.
+pub async fn store(silt: &Path, fixtures: &Path, profile: &Profile, scale: Scale, to: &Path) -> Result<Value, Exn<BenchError>> {
+    let (data, generated) = generate::cached(fixtures, profile, scale, silt).await?;
+    let picks = Picks::of(profile, &generated)?;
+    copy(&data, to)?;
+    Ok(serde_json::json!({ "data": to, "picks": picks, "threads": generated.threads, "deltas": generated.deltas }))
 }
 
 /// What one start measured.
@@ -198,7 +212,17 @@ async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<Be
     run.times.insert(REAL_THREADS, api.time("/api/threads").await?);
     run.times.insert(REAL_PROJECTS, api.time("/api/projects").await?);
     run.times.insert(REAL_INBOX, api.time("/api/inbox").await?);
-    run.times.insert(REAL_SEARCH, api.time(&format!("/api/search?q={SEARCHED}")).await?);
+    // The thread list asked once the search is under way waits for nothing
+    // the search does (ADR 0176).
+    let search = format!("/api/search?q={SEARCHED}");
+    let searching = api.time(&search);
+    let meanwhile = async {
+        tokio::time::sleep(SEARCH_UNDER_WAY).await;
+        api.time("/api/threads").await
+    };
+    let (searched, meanwhile) = tokio::join!(searching, meanwhile);
+    run.times.insert(REAL_SEARCH, searched?);
+    run.times.insert(REAL_SEARCH_THREADS, meanwhile?);
     if last {
         run.idle = Some(idle(&daemon)?);
     } else {
