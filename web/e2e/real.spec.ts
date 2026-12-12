@@ -20,6 +20,8 @@ interface Held {
   siltHome: string
   work: string
   live: { thread: string; session: string; cwd: string; transcript: string }
+  /** The thread in the folder of 191,000 files, as `silt track` printed it. */
+  folder: string
   held: {
     picks: Record<'small' | 'typical' | 'heaviest' | 'longest' | 'starting', { id: string; deltas: number }>
     threads: { id: string; deltas: number; in_project: boolean; checkout: boolean; files: number }[]
@@ -262,6 +264,21 @@ async function sidebarLink(page: Page, id: string) {
 }
 
 const picks = () => world.held.picks
+
+/** The whole id of a thread `silt track` printed the end of. */
+async function fullId(short: string, title: string): Promise<string> {
+  const base = new URL(world.url)
+  const token = base.hash.replace('#token=', '')
+  const listed = (await (
+    await fetch(`${base.origin}/api/threads`, { headers: { Authorization: `Bearer ${token}` } })
+  ).json()) as {
+    id: string
+    title?: string
+  }[]
+  const id = (listed.find((thread) => thread.id.endsWith(short)) ?? listed.find((thread) => thread.title?.includes(title)))?.id
+  if (!id) throw new Error(`thread ${short} isn't among the ${listed.length} listed`)
+  return id
+}
 
 /** Ordinary threads in projects, by how many deltas they hold. */
 function ordinary(count: number) {
@@ -540,6 +557,62 @@ test('the Changes tab of the heaviest thread, and its largest diff', async ({ pa
   const cdp = await cdpOf(page)
   const mem = await memory(cdp)
   report('web.real.changes.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap`)
+})
+
+test('a thread in a folder of 191,000 files: its Changes and the large scan', async ({ page }) => {
+  test.setTimeout(10 * 60_000)
+  const id = await fullId(world.folder, 'look at the module')
+  const from = ordinary(1)[0]!
+  await open(page, `/t/${from.id}`)
+  await expect(page.getByTestId('history').locator('[data-index]').first()).toBeVisible({ timeout: 120_000 })
+  await settled(page)
+  const link = await sidebarLink(page, id)
+  const timed = await switchTo(page, id, () => link.click(), false)
+  // The Changes tab counts the thread's files once its stats are in.
+  const tab = page.getByRole('tab', { name: /Changes|Files/ })
+  await expect(tab).toContainText('201', { timeout: 120_000 })
+  const counted = (await now(page)) - timed.clicked
+  const since = await now(page)
+  await tab.click()
+  const rows = page.getByTestId('diff-by-file').locator('li')
+  await expect(rows.first()).toBeVisible({ timeout: 120_000 })
+  const listed = (await now(page)) - since
+  const quiet = await settled(page)
+  const opening = await blocked(page, timed.clicked)
+  report('web.real.folder.open', timed.drawn, 'ms', 200, timed.split)
+  const stats = await page.evaluate((clicked) => {
+    const asked = performance
+      .getEntriesByType('resource')
+      .find((entry) => entry.startTime >= clicked && entry.name.includes('/diff/stats')) as PerformanceResourceTiming | undefined
+    return asked
+      ? `diff/stats asked at ${(asked.startTime - clicked).toFixed(0)} ms, answered at ${(asked.responseEnd - clicked).toFixed(0)} ms, ${(asked.decodedBodySize / 1024 / 1024).toFixed(1)} MB`
+      : 'no diff/stats asked'
+  }, timed.clicked)
+  report('web.real.folder.counted', counted, 'ms', 1000, `click to the Changes tab counting its 201,000 files; ${stats}`)
+  report(
+    'web.real.folder.listed',
+    listed,
+    'ms',
+    300,
+    `Changes clicked to its first rows; settled after ${(quiet - since).toFixed(0)} ms; ${opening.total.toFixed(0)} ms blocked since the click`,
+  )
+  // Listing more, as someone looking through them does.
+  const more = page.getByRole('button', { name: /More files/ })
+  const moreAt = await now(page)
+  for (let pages = 0; pages < 5 && (await more.count()) > 0; pages++) await more.click()
+  const paged = await worstInteraction(page, moreAt)
+  report(
+    'web.real.folder.more',
+    paged.duration,
+    'ms',
+    100,
+    `worst of 5 "More files" clicks to paint; ${await rows.count()} rows listed`,
+  )
+  const card = page.getByText(/One scan took in/)
+  report('web.real.folder.scan', (await card.count()) > 0 ? 0 : 1, 'count', 1, 'the large-scan notice shown (0 when it is)')
+  const cdp = await cdpOf(page)
+  const mem = await memory(cdp)
+  report('web.real.folder.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap, tab ${tabMb().toFixed(0)} MB`)
 })
 
 test('search, typed as a person types: the palette, and the Search page', async ({ page }) => {

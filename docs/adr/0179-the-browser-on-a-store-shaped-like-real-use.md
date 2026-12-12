@@ -10,7 +10,7 @@ The real-shaped store (ADR 0175) times the daemon's answers: a thread's first pa
 ## Decision
 **A Playwright scenario, `web/e2e/real.spec.ts`, measures the UI on the real-shaped store,** on the perf build, as its own project (`real`), after `perf`.
 
-**`silt-bench real-store <dir>`** gives it the store: it generates the store from the profile at the scale asked (`ci` by default) if it isn't cached, copies its data dir to `<dir>`, and prints what it holds, the threads `RealShape` opens (small, typical, heaviest, longest) and every family's first thread, as JSON. `web/e2e/real-fixture.sh` starts a daemon on it, and records beside it a 2,000-message session of its own with `silt track`, for a live turn to stream into.
+**`silt-bench real-store <dir>`** gives it the store: it generates the store from the profile at the scale asked (`ci` by default) if it isn't cached, copies its data dir to `<dir>`, and prints what it holds, the threads `RealShape` opens (small, typical, heaviest, longest) and every family's first thread, as JSON. `web/e2e/real-fixture.sh` starts a daemon on it, and records beside it a 2,000-message session of its own with `silt track`, for a live turn to stream into, and a session in a folder of 191,000 small files, the profile's largest, which the `ci` scale's clones don't reach.
 
 **What it measures,** from the input to the first useful paint and to settled (the last change to the page before a second of quiet), in the page's own clock:
 
@@ -21,6 +21,7 @@ The real-shaped store (ADR 0175) times the daemon's answers: a thread's first pa
 | `web.real.switch` | a sidebar click to the thread's first rows: five cold, six warm, eleven back and forth 80 ms apart, and a small thread clicked 30 ms after the heaviest (ADR 0127) |
 | `web.real.open` | the heaviest and the longest threads: drawn, settled, long tasks, 100 notches up, JS heap, the tab's memory, DOM nodes, scrolling to the start and back to the end |
 | `web.real.changes` | the heaviest thread's Changes tab: listed, settled |
+| `web.real.folder` | a thread in a folder of 191,000 files with no commits, and a turn that wrote a build's 10,000 more: from a click to its Changes tab counting the 201,000, the tab's first rows, five pages of "More files", the large-scan notice, the DOM |
 | `web.real.search` | a word typed key by key in the palette, to its hits; the Search page, Enter to results |
 | `web.real.live` | a tool call and its result every 250 ms, each told by its hook: from a hook answered to its reply drawn, frame times and long tasks while reading and scrolling, and switching away and back |
 | `web.real.screens` | inbox, All threads, artifacts, merge requests and settings from the sidebar; then the heap, the tab's memory, DOM nodes and listeners over 65 switches |
@@ -55,6 +56,9 @@ On a cloud session's machine (4 cores), at the `ci` scale (588 threads, 257,000 
 | `open.heaviest`, `.longest` tab | 179, 351 MB | < 400 MB |
 | `jump.end.longest` | 561, 151 ms blocked | < 420 ms |
 | `changes.listed`, `.settled` | 155, 186 ms | < 630 ms, < 2.1 s |
+| `folder.counted` | 4.03, 3.88 s (`diff/stats` answered after 3.1 s, 18.5 MB) | < 2.1 s |
+| `folder.listed`, `.more` | 149–201 ms; 184–208 ms | < 630 ms; < 210 ms |
+| `folder.dom` (1,200 files listed) | 91,287 nodes | ≤ 20,000 |
 | `search.typing` | 96, 72 ms | < 210 ms |
 | `search.palette` | 2.66, 2.69 s | < 1.05 s |
 | `search.results` | 1.40 s, 871 ms | < 1.05 s |
@@ -74,7 +78,7 @@ What they say:
 - **Live streaming keeps up:** a reply is drawn 20 to 30 ms after its hook answers, at 60 frames a second.
 - **The tab grows** by about 95 MB over 65 switches while the heap stays flat; DOM nodes go from 66,000 to 77,000 and listeners from 4,500 to 6,000 after collections.
 
-Not covered yet: the file tree of a 191,000-file folder, as the `ci` scale's clones hold at most 10,000 files (#684).
+The folder of 191,000 files (#684) was added after the two runs; its rows are from two runs of its own.
 
 ## Consequences
 - What a person sees on a real-sized store is in every gate's output, with where the time goes: the daemon's answer or the page.
