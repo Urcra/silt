@@ -487,6 +487,40 @@ impl StoredDeltas {
     }
 }
 
+impl StoredDeltas {
+    /// The deltas at `positions`, ascending, decoding only those rows: a
+    /// reader of a few of a family's deltas, as its conversation among its
+    /// file edits, needn't decode the rest.
+    pub fn decode_at(&self, positions: &[usize]) -> Result<Vec<Delta>, StoreError> {
+        let mut deltas = Vec::with_capacity(positions.len());
+        let mut wanted = positions.iter().copied().peekable();
+        let mut at = 0;
+        for chunk in &self.chunks {
+            let held = chunk.held(self.after);
+            let span = at..at + held;
+            at += held;
+            if wanted.peek().is_none_or(|next| !span.contains(next)) {
+                continue;
+            }
+            let packed = chunks::decode(chunk.codec, &chunk.data)?;
+            let rows = chunks::unpack(&packed)?;
+            if i64::try_from(rows.len()).ok() != Some(chunk.last - chunk.first + 1) {
+                return Err(StoreError::Corrupt { what: "delta chunk" });
+            }
+            let skipped = rows.len() - held;
+            while let Some(position) = wanted.next_if(|next| span.contains(next)) {
+                let (format, data) = rows[skipped + position - span.start];
+                deltas.push(silt_log::decode_stored(format, data)?);
+            }
+        }
+        while let Some(position) = wanted.next_if(|next| *next >= at && *next < at + self.rows.len()) {
+            let (format, data) = &self.rows[position - at];
+            deltas.push(silt_log::decode_stored(*format, data)?);
+        }
+        Ok(deltas)
+    }
+}
+
 /// The deltas of one row of `delta_chunks`, for a reader of the database
 /// that isn't a [`Store`], as `silt-bench profile` reads a store read-only.
 pub fn decode_chunk(codec: i64, data: &[u8]) -> Result<Vec<Delta>, StoreError> {

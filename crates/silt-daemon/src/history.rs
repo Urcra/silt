@@ -240,6 +240,16 @@ impl WholeRead {
         if self.read.entries.len() < STORED_FROM {
             return None;
         }
+        self.stored()
+    }
+
+    /// [`Self::to_store`] however short it is.
+    #[cfg(test)]
+    pub(crate) fn to_store_always(&self) -> silt_store::StoredHistory {
+        self.stored().expect("encodes")
+    }
+
+    fn stored(&self) -> Option<silt_store::StoredHistory> {
         let reading = self.reading.as_ref().and_then(Reading::saved);
         let data = serde_json::to_vec(&ToStore { entries: &self.read.entries, turns: &self.read.turns, reading }).ok()?;
         Some(silt_store::StoredHistory { version: self.version as u64, format: STORED_FORMAT, data })
@@ -276,6 +286,11 @@ impl WholeRead {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &[(DeltaId, HistoryEntry)] {
+        &self.read.entries
+    }
+
     /// The length of the family's log it was read at.
     pub(crate) fn version(&self) -> usize {
         self.version
@@ -303,11 +318,97 @@ fn read_items<'a>(items: impl IntoIterator<Item = (&'a Delta, HistorySource, boo
 
 /// `thread`'s history in `family`, read whole, as the loader reads it in a
 /// family it just loaded, before the core holds it.
-/// [`read_whole`] from the family's log as read apart from it.
-pub(crate) fn read_whole_in(family: &Family, log: &[Delta], thread: ThreadId) -> WholeRead {
-    let (read, reading) =
-        family.read_history_in(log, thread, |items| read_items(items.iter().map(|item| (item.delta, item.source, item.rewound))));
-    WholeRead { thread, version: family.log_len(), read, reading: Some(reading) }
+/// How many of a family's positions are read from the store at a time.
+const WINDOW: usize = 1000;
+
+/// The `threads`' histories in `family`, just loaded with its log unread,
+/// read from the store (#688): only the deltas a history reads, its threads'
+/// conversation and merges, a window of the log at a time, so a long family
+/// is never held decoded whole. First without their lines, for the order
+/// the histories read them in, then again in that order, each line read as
+/// it comes. A window holding none of them isn't read. None when the
+/// store's deltas don't line up with the log: one no longer applied when the
+/// family was loaded.
+pub(crate) async fn read_from_store(
+    store: &silt_store::Store,
+    id: FamilyId,
+    family: &Family,
+    threads: &[ThreadId],
+) -> Option<Vec<WholeRead>> {
+    let len = family.log_len();
+    let last = i64::try_from(len.checked_sub(1)?).ok()?;
+    if store.stored_deltas_in(id, last..i64::MAX).await.ok()?.len() != 1 {
+        return None;
+    }
+    let positions = family.history_positions();
+    let mut skeleton = HashMap::new();
+    let mut at = 0;
+    while at < positions.len() {
+        let start = positions[at] / WINDOW * WINDOW;
+        let wanted = in_window(&positions, start);
+        at += wanted.len();
+        for (position, mut delta) in read_window(store, id, start, wanted).await? {
+            if let Op::Conv(ConvOp::Native { line, .. }) = &mut delta.op {
+                *line = String::new();
+            }
+            skeleton.insert(position, delta);
+        }
+    }
+    let at: HashMap<DeltaId, usize> = skeleton.iter().map(|(position, delta)| (delta.span.first(), *position)).collect();
+    let mut wholes = Vec::with_capacity(threads.len());
+    for thread in threads {
+        let order: Vec<(usize, HistorySource, bool)> = family.read_history_at(&skeleton, *thread, |items| {
+            items.iter().filter_map(|item| Some((*at.get(&item.delta.span.first())?, item.source, item.rewound))).collect()
+        });
+        let (mut read, mut reading) = (Read::default(), Reading::default());
+        let mut window: (Option<usize>, HashMap<usize, Delta>) = (None, HashMap::new());
+        for (position, source, rewound) in order {
+            let start = position / WINDOW * WINDOW;
+            if window.0 != Some(start) {
+                let deltas = read_window(store, id, start, in_window(&positions, start)).await?;
+                window = (Some(start), deltas.into_iter().collect());
+            }
+            read.push(&mut reading, window.1.get(&position)?, source, rewound);
+        }
+        wholes.push(WholeRead { thread: *thread, version: len, read, reading: Some(reading) });
+    }
+    Some(wholes)
+}
+
+/// Reads `whole`, kept at an earlier length of the family's log, on over
+/// what the log added since: from the family where it knows them without
+/// reading its log whole, else from the store, decoding only those.
+pub(crate) async fn read_on_from_store(store: &silt_store::Store, id: FamilyId, family: &Family, whole: &mut WholeRead) -> bool {
+    let from = whole.version();
+    if let Some(added) = family.log_since(from) {
+        return whole.read_on(added);
+    }
+    let Ok(start) = i64::try_from(from) else {
+        return false;
+    };
+    let added = match store.stored_deltas_in(id, start..i64::MAX).await {
+        // As many as the log holds after it, else a stored delta no longer
+        // applied and positions don't match.
+        Ok(stored) if stored.len() == family.log_len() - from => stored.decode(0..stored.len()),
+        _ => return false,
+    };
+    added.is_ok_and(|added| whole.read_on(&added))
+}
+
+/// Those of `positions`, ascending, in the window from `start`.
+fn in_window(positions: &[usize], start: usize) -> &[usize] {
+    let from = positions.partition_point(|position| *position < start);
+    let to = positions.partition_point(|position| *position < start + WINDOW);
+    &positions[from..to]
+}
+
+/// The family's deltas at `wanted`, in the window from `start`.
+async fn read_window(store: &silt_store::Store, id: FamilyId, start: usize, wanted: &[usize]) -> Option<Vec<(usize, Delta)>> {
+    let seqs = i64::try_from(start).ok()?..i64::try_from(start + WINDOW).ok()?;
+    let stored = store.stored_deltas_in(id, seqs).await.ok()?;
+    let relative: Vec<usize> = wanted.iter().map(|position| position - start).collect();
+    let deltas = stored.decode_at(&relative).ok()?;
+    (deltas.len() == wanted.len()).then(|| wanted.iter().copied().zip(deltas).collect())
 }
 
 /// Its log isn't kept read whole, unless it was already.

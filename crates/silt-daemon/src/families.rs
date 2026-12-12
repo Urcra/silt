@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::core::CoreError;
-use crate::history::{WholeRead, read_whole, read_whole_in};
+use crate::history::{WholeRead, read_from_store, read_on_from_store, read_whole};
 use crate::load::{self, Loaded};
 use crate::pulse::Loads;
 
@@ -372,9 +372,9 @@ pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
 }
 
 /// The `threads`' histories in `family`, just loaded: as the store kept
-/// them, if they were read at its log's length (#650); else from its log
-/// read once through the store's pool for them all, which the family
-/// doesn't keep. With the histories read whole that are to be kept.
+/// them, read on over what its log added since (#650, #688); else read from
+/// the store, a window of the log at a time (`read_from_store`). With those
+/// to keep again.
 async fn read_histories(
     store: &Store,
     id: FamilyId,
@@ -396,7 +396,7 @@ async fn read_histories(
         match kept {
             Some(whole) if whole.version() == version => histories.push(whole),
             Some(mut whole) if whole.version() < version => {
-                if read_on(store, id, family, &mut whole).await {
+                if read_on_from_store(store, id, family, &mut whole).await {
                     grown.push(whole);
                 } else {
                     unread.push(*thread);
@@ -412,40 +412,15 @@ async fn read_histories(
     if unread.is_empty() {
         return (histories, to_store);
     }
-    // A stored delta that no longer applied when it was loaded leaves the
-    // log shorter than the store's; it's read as it's held then.
-    let read: Vec<WholeRead> = if !family.log_decoded()
-        && let Ok(stored) = store.stored_deltas(id).await
-        && stored.len() == family.log_len()
-        && let Ok(log) = stored.decode(0..stored.len())
-    {
-        unread.iter().map(|thread| read_whole_in(family, &log, *thread)).collect()
-    } else {
-        unread.iter().map(|thread| read_whole(family, *thread)).collect()
+    // Read as it's held when the store's deltas don't line up with its log.
+    let read = match family.log_decoded() {
+        false => read_from_store(store, id, family, &unread).await,
+        true => None,
     };
+    let read = read.unwrap_or_else(|| unread.iter().map(|thread| read_whole(family, *thread)).collect());
     to_store.extend(read.iter().filter_map(|whole| Some((whole.thread, whole.to_store()?))));
     histories.extend(read);
     (histories, to_store)
-}
-
-/// Reads `whole`, kept at an earlier length of the family's log, on over
-/// what the log added since: from the family where it knows them without
-/// reading its log whole, else from the store, decoding only those.
-async fn read_on(store: &Store, id: FamilyId, family: &Family, whole: &mut WholeRead) -> bool {
-    let from = whole.version();
-    if let Some(added) = family.log_since(from) {
-        return whole.read_on(added);
-    }
-    let Ok(start) = i64::try_from(from) else {
-        return false;
-    };
-    let added = match store.stored_deltas_in(id, start..i64::MAX).await {
-        // As many as the log holds after it, else a stored delta no longer
-        // applied and positions don't match.
-        Ok(stored) if stored.len() == family.log_len() - from => stored.decode(0..stored.len()),
-        _ => return false,
-    };
-    added.is_ok_and(|added| whole.read_on(&added))
 }
 
 /// Keeps the histories read whole in the store.

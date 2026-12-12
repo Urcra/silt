@@ -549,6 +549,30 @@ impl Family {
         read(&expand(&source, thread, false, &mut Expansion::default()).0)
     }
 
+    /// The positions in the log of every thread's conversation and merges:
+    /// all a history reads (#688), which for a family of file edits is a
+    /// small part of its log.
+    pub fn history_positions(&self) -> Vec<usize> {
+        let mut positions: Vec<usize> =
+            self.threads.values().flat_map(|state| state.conversation.iter().chain(&state.merges).copied()).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// [`Self::read_history`] from the deltas at [`Self::history_positions`]
+    /// alone, by their positions, as a reader that decoded only those has
+    /// them.
+    pub fn read_history_at<R>(
+        &self,
+        deltas: &HashMap<usize, Delta>,
+        thread: ThreadId,
+        read: impl FnOnce(&[HistoryItem<'_>]) -> R,
+    ) -> R {
+        let source = FamilyThreadsAt { family: self, deltas };
+        read(&expand(&source, thread, false, &mut Expansion::default()).0)
+    }
+
     fn history_within<'a>(&'a self, thread: ThreadId, expansion: &mut Expansion<'a>) -> (Rc<[HistoryItem<'a>]>, bool) {
         let source = FamilyThreads(self);
         expand(&source, thread, false, expansion)
@@ -655,6 +679,26 @@ impl<'a> Threads<'a> for FamilyThreadsIn<'a> {
 
     fn delta(&self, index: usize) -> &'a Delta {
         &self.log[index]
+    }
+
+    fn graph(&self) -> &CausalGraph {
+        &self.family.graph
+    }
+}
+
+/// A family's threads, with the deltas of their lines as read apart from it.
+struct FamilyThreadsAt<'a> {
+    family: &'a Family,
+    deltas: &'a HashMap<usize, Delta>,
+}
+
+impl<'a> Threads<'a> for FamilyThreadsAt<'a> {
+    fn lines(&self, thread: ThreadId, page: bool) -> Option<ThreadLines> {
+        FamilyThreads(self.family).lines(thread, page)
+    }
+
+    fn delta(&self, index: usize) -> &'a Delta {
+        &self.deltas[&index]
     }
 
     fn graph(&self) -> &CausalGraph {
