@@ -7,7 +7,7 @@ use futures_util::{FutureExt as _, Stream, StreamExt as _};
 use silt_checkout::{Bridge, DiskAction, DiskContent, DiskEntry, DiskFile, TextBase};
 use silt_crdt::InodeId;
 use silt_git::{ListedFile, Repo};
-use silt_log::{Author, Base, BaseText, ConvOp, Delta, GitOp, Hide, Op, ThreadState, ThreadView};
+use silt_log::{Author, Base, BaseText, ConvOp, Delta, GitOp, Hide, Op, ThreadState};
 use silt_proto::{Listing, Visibility};
 use silt_redact::Redactor;
 use silt_store::{CheckoutId, CheckoutRecord, SearchRow, SessionRead, SessionRecord, Store, ThreadRecord};
@@ -282,6 +282,8 @@ pub struct Core {
     pub(crate) families: crate::families::Families,
     /// What this side tells its log of where its time goes (ADR 0173).
     pub(crate) pulse: crate::pulse::Pulse,
+    /// What the page's global views last said, as the bus last told it (#716).
+    pub(crate) views_told: crate::bus::ViewsTold,
     pub(crate) threads: HashMap<ThreadId, ThreadRecord>,
     pub(crate) checkouts: BTreeMap<CheckoutId, Checkout>,
     pub(crate) sessions: Vec<Session>,
@@ -309,9 +311,9 @@ pub struct Core {
     /// Set while a new thread takes in its clone's uncommitted changes,
     /// which are part of where it starts, not edits made in it.
     pub(crate) importing: bool,
-    /// The time the conversation deltas being staged carry, while a session
-    /// that ran before is imported (ADR 0043); else they carry now.
-    pub(crate) recorded_at: Option<i64>,
+    /// The sessions being imported off the core, as `(agent, id)`, which
+    /// aren't imported twice meanwhile.
+    pub(crate) sessions_importing: HashSet<(String, String)>,
     /// Whether an [`Event::IndexPending`] waits in the queue. One at a time,
     /// so a request queued behind a pull waits for one batch of rows, not
     /// one per page pulled.
@@ -394,11 +396,16 @@ pub struct Core {
     pub(crate) heads: HashMap<CheckoutId, GitOid>,
     /// What each checkout's HEAD files looked like then.
     pub(crate) head_stamps: HashMap<CheckoutId, silt_git::HeadStamp>,
+    /// Checkouts whose commit is checked once their family is loaded: the
+    /// files' side doesn't wait for a load in its tick.
+    pub(crate) commits_waiting: HashSet<CheckoutId>,
     pub(crate) kept: crate::memory::Kept,
     /// When eviction last ran and what it freed, since the daemon started.
     pub(crate) blob_check: crate::memory::BlobCheck,
     /// What the views across families read of those not held (ADR 0116).
     pub(crate) digests: HashMap<FamilyId, crate::digest::Digest>,
+    /// The store's position in each family its digest was taken or read at.
+    pub(crate) digest_positions: HashMap<FamilyId, i64>,
     pub(crate) waiting: crate::loading::Waiting,
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
     /// Families whose stored digests don't say what the store holds.
@@ -1010,6 +1017,7 @@ impl Core {
             actor,
             families: crate::families::Families::new(loader),
             pulse,
+            views_told: crate::bus::ViewsTold::default(),
             threads: HashMap::new(),
             checkouts: BTreeMap::new(),
             sessions: Vec::new(),
@@ -1024,7 +1032,7 @@ impl Core {
             deciding: None,
             marks_awaited: HashMap::new(),
             importing: false,
-            recorded_at: None,
+            sessions_importing: HashSet::new(),
             index_queued: false,
             deleted: HashSet::new(),
             trash_changed: HashMap::new(),
@@ -1061,9 +1069,11 @@ impl Core {
             sync_errors: HashMap::new(),
             heads: HashMap::new(),
             head_stamps: HashMap::new(),
+            commits_waiting: HashSet::new(),
             kept: crate::memory::Kept::default(),
             blob_check: Default::default(),
             digests: HashMap::new(),
+            digest_positions: HashMap::new(),
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
             stale_digests: Vec::new(),
@@ -1141,6 +1151,37 @@ impl Core {
         core.redactor = core.redactor.clone().with(stored.iter().cloned());
         core.known_secrets = stored.into_iter().chain(core.redactor.secrets().iter().cloned()).collect();
         Ok(core)
+    }
+
+    /// What `silt status` and the page's status read: the servers signed
+    /// in to, how syncing goes, and what was recovered.
+    pub(crate) fn status_view(&self) -> crate::protocol::DaemonStatus {
+        crate::protocol::DaemonStatus {
+            server: self.default_remote().map(|remote| remote.config.url.clone()),
+            device: self.default_remote().map(|remote| remote.config.device.to_string()),
+            servers: self
+                .remotes
+                .iter()
+                .map(|remote| silt_proto::view::SignIn {
+                    url: remote.config.url.clone(),
+                    user: remote.config.user.clone(),
+                    device: remote.config.device.to_string(),
+                    name: remote.config.name.clone(),
+                    sync_error: self.sync_errors.get(&remote.config.url).cloned(),
+                })
+                .collect(),
+            sync_error: self.default_remote().and_then(|remote| self.sync_errors.get(&remote.config.url).cloned()),
+            threads: self.threads.len(),
+            diverged: self
+                .threads
+                .values()
+                .filter(|thread| self.syncs.get(&thread.family).is_some_and(|sync| sync.diverged().is_some()))
+                .map(|thread| thread.id.to_string())
+                .collect(),
+            recovered: self.recoveries.clone(),
+            version: silt_update::VERSION.to_owned(),
+            recoveries: self.recovered.clone(),
+        }
     }
 
     /// Handles a request. Some answer `reply` later, off the event loop.
@@ -1761,7 +1802,7 @@ impl Core {
             // Wrapped for a server, where its answer can't wait.
             Request::Hook { event, input } => self.hook(&event, input).await,
             Request::ImportCandidates { paths, agent } => to_response(self.import_candidates(&paths, agent.as_deref()).await),
-            Request::Import { candidate } => to_response(self.import_session(candidate).await),
+            Request::Import { candidate } => return self.import(candidate, crate::import::Then::Reply(reply)).await,
             Request::FoundFolders => return answer_later(reply, Ok(self.found_folders())),
             Request::ImportFound { paths } => return self.import_found(paths, reply),
             Request::Send { threads, project, server } => {
@@ -1861,32 +1902,7 @@ impl Core {
                 self.store.records_changed();
                 Response::ok("reloaded")
             }
-            Request::Status => Response::ok(crate::protocol::DaemonStatus {
-                server: self.default_remote().map(|remote| remote.config.url.clone()),
-                device: self.default_remote().map(|remote| remote.config.device.to_string()),
-                servers: self
-                    .remotes
-                    .iter()
-                    .map(|remote| silt_proto::view::SignIn {
-                        url: remote.config.url.clone(),
-                        user: remote.config.user.clone(),
-                        device: remote.config.device.to_string(),
-                        name: remote.config.name.clone(),
-                        sync_error: self.sync_errors.get(&remote.config.url).cloned(),
-                    })
-                    .collect(),
-                sync_error: self.default_remote().and_then(|remote| self.sync_errors.get(&remote.config.url).cloned()),
-                threads: self.threads.len(),
-                diverged: self
-                    .threads
-                    .values()
-                    .filter(|thread| self.syncs.get(&thread.family).is_some_and(|sync| sync.diverged().is_some()))
-                    .map(|thread| thread.id.to_string())
-                    .collect(),
-                recovered: self.recoveries.clone(),
-                version: silt_update::VERSION.to_owned(),
-                recoveries: self.recovered.clone(),
-            }),
+            Request::Status => Response::ok(self.status_view()),
             Request::Resume { thread, cwd, here, agent } => to_response(self.resume(&thread, &cwd, here, agent.as_deref()).await),
             Request::Fork { thread, cwd, here, agent, private, turn } => {
                 to_response(self.fork(&thread, &cwd, here, agent.as_deref(), private, turn).await)
@@ -2172,6 +2188,21 @@ impl Core {
         {
             return;
         }
+        if let Some(family) = self.checkouts.get(&checkout).map(|held| held.family).filter(|family| self.unheld(*family)) {
+            match self.disk_as_recorded(checkout, &paths).await {
+                Ok(true) => {
+                    self.pulse.note("rescans_without_family", 1);
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => warn!(%error, %checkout, "could not compare the checkout with what it records"),
+            }
+            // The rest is done once the family is loaded, as before.
+            let job: crate::sides::Job =
+                Box::new(move |core| Box::pin(async move { core.changed(checkout, paths, noticed, settled).await }));
+            let _ = self.events.send(Event::JobFor { family, name: "changed: once the family is loaded", job });
+            return;
+        }
         if !settled && self.marks_from_transcripts(checkout) {
             self.settle_changes(checkout, paths, noticed);
             return;
@@ -2247,6 +2278,7 @@ impl Core {
             self.tick_files().await;
         }
         self.keep_memory().await;
+        self.announce_views().await;
     }
 
     /// What the files' side does each tick: git's new commits, the blobs
@@ -2535,6 +2567,10 @@ impl Core {
     /// The files under `paths` that may have changed, found by their stat
     /// alone.
     pub(crate) async fn list_changes(&mut self, checkout_id: CheckoutId, paths: Vec<PathBuf>) -> Result<Changes, CoreError> {
+        let family = self.checkout(checkout_id)?.family;
+        if self.unheld(family) && self.disk_as_recorded(checkout_id, &paths).await? {
+            return Ok(Changes::default());
+        }
         let limit = self.checkout_record_limit(checkout_id).await?;
         let checkout = self.checkout(checkout_id)?;
         let root = checkout.record.path.clone();
@@ -2570,8 +2606,9 @@ impl Core {
         let whole = probes.iter().any(|probe| matches!(probe, Probe::Root(_)));
         let unchanged = self.listed_unchanged.take_if(|(listed, _)| *listed == checkout_id && whole).map(|(_, paths)| paths);
         let checkout = self.checkout(checkout_id)?;
-        let view = self.families.get(&checkout.family).filter(|_| whole).map(|family| family.thread_view(checkout.record.thread));
-        let family_paths = view.as_ref().map(ThreadView::paths).unwrap_or_default();
+        let family = self.families.get(&checkout.family).filter(|_| whole);
+        let view = family.map(|family| family.thread_view(checkout.record.thread));
+        let family_paths = family.map(|family| checkout.bridge.listed_paths(family)).unwrap_or_default();
         let modes_count = checkout.repo.tracks_file_mode();
         let is_dir = |path: &str| {
             let kind = view.as_ref().zip(family_paths.get(path)).and_then(|(view, inode)| view.tree().kind(*inode));
@@ -2641,6 +2678,74 @@ impl Core {
             self.checkout(checkout_id)?.repo.attributes_changed();
         }
         Ok(Changes { worklist, listed, ignores_changed, unsettled, new_sizes })
+    }
+
+    /// Whether what's on disk at `paths` is as the checkout's entries record
+    /// it, told without its family (ADR 0194), so that [`Self::list_changes`]
+    /// with the family would find nothing to look at: every file listed is
+    /// as recorded and settled, and no recorded file is missing. For the
+    /// whole checkout, the thread has no file its entries don't, as the
+    /// fingerprint of its files in the family's digest says; that digest
+    /// must say what the store holds now. Anything unsure is a no.
+    pub(crate) async fn disk_as_recorded(&mut self, checkout_id: CheckoutId, paths: &[PathBuf]) -> Result<bool, CoreError> {
+        let limit = self.checkout_record_limit(checkout_id).await?;
+        let root = self.checkout(checkout_id)?.record.path.clone();
+        let mut probes = Vec::new();
+        for path in paths {
+            let Ok(relative) = path.strip_prefix(&root) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if !relative.is_empty()
+                && (disk::is_internal(&relative)
+                    || self.writing.holds_back(checkout_id, &relative)
+                    || self.recording_holds_back(checkout_id, &relative))
+            {
+                continue;
+            }
+            // A file named is always looked at.
+            if !path.is_dir() {
+                return Ok(false);
+            }
+            let files = self.files_under(checkout_id, &relative).await?;
+            probes.push(if relative.is_empty() { Probe::Root(files) } else { Probe::Dir(files) });
+        }
+        let checkout = self.checkout(checkout_id)?;
+        let (family, thread) = (checkout.family, checkout.record.thread);
+        let entries = checkout.bridge.entries();
+        // Left unread under a limit raised since: whether it's to be read
+        // now is the family's to say.
+        if entries
+            .values()
+            .any(|entry| entry.hash.is_none() && RecordLimit::MIN.exceeded_by(entry.size) && !limit.exceeded_by(entry.size))
+        {
+            return Ok(false);
+        }
+        if probes.iter().any(|probe| matches!(probe, Probe::Root(_))) {
+            let printed = self.digest_as_stored_now(family).await.and_then(|digest| digest.threads.get(&thread)?.files.clone());
+            let checkout = self.checkout(checkout_id)?;
+            let entries = checkout.bridge.entries();
+            if printed.as_deref().is_none_or(|printed| printed != crate::digest::files_print(entries.keys().map(String::as_str)))
+            {
+                return Ok(false);
+            }
+        }
+        let checkout = self.checkout(checkout_id)?;
+        let (entries, now) = (checkout.bridge.entries(), now_ms());
+        let modes_count = checkout.repo.tracks_file_mode();
+        let mut recorded = Recorded::new(entries);
+        let mut as_recorded = |file: &ListedFile| match (recorded.get(&file.path), file.stat) {
+            (Some(entry), Some(stat)) => {
+                entry.size == stat.size
+                    && entry.mtime_ns == stat.mtime_ns
+                    && (entry.executable == file.executable || !modes_count)
+                    && settled(stat.mtime_ns, now)
+            }
+            _ => false,
+        };
+        let Candidates { paths, .. } =
+            candidates(probes, entries.keys(), std::iter::empty(), |_| false, |file| !as_recorded(file));
+        Ok(paths.is_empty())
     }
 
     /// Reads and records what [`Self::plan_ingest`] found.
@@ -3006,10 +3111,10 @@ impl Core {
         let (root, entries, blobs) = (checkout.record.path.clone(), checkout.bridge.entries(), self.store.blobs().clone());
         // A file the thread still has as git has it is compared with git's
         // blob, so an unchanged one that isn't text isn't stored again.
-        let view = self.families.get(&checkout.family).map(|family| (family.thread_view(checkout.record.thread), family));
+        let listed = self.families.get(&checkout.family).map(|family| (checkout.bridge.listed_paths(family), family));
         let recorded_as = |path: &str| {
-            let (view, family) = view.as_ref()?;
-            family.file(*view.paths().get(path)?)
+            let (paths, family) = listed.as_ref()?;
+            family.file(*paths.get(path)?)
         };
         let modes_count = checkout.repo.tracks_file_mode();
         let looking = paths.into_iter().map(|path| {
@@ -3092,9 +3197,13 @@ impl Core {
             batch.again.push(path.to_owned());
             return Ok(());
         }
-        let (family_id, thread) = (checkout.family, checkout.record.thread);
-        let in_family =
-            || self.families.get(&family_id).is_some_and(|family| family.thread_view(thread).paths().contains_key(path));
+        let family_id = checkout.family;
+        let in_family = || {
+            self.families.get(&family_id).is_some_and(|family| {
+                let checkout = &self.checkouts[&checkout_id];
+                checkout.bridge.listed_paths(family).contains_key(path)
+            })
+        };
         let mut found = None;
         let mut stat = None;
         let disk_file = match scan {
@@ -3678,8 +3787,7 @@ impl Core {
     ) -> Result<(Delta, Vec<SearchRow>), CoreError> {
         let actor = self.thread_actor(thread);
         let family = self.families.get_mut(&family_id).expect("session's family is loaded");
-        let time = self.recorded_at.unwrap_or_else(now_ms);
-        let delta = family.delta(actor, thread, author, time, family.thread_head(thread), Op::Conv(op));
+        let delta = family.delta(actor, thread, author, now_ms(), family.thread_head(thread), Op::Conv(op));
         family.apply(delta.clone(), &mut HashMap::new())?;
         let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body }).collect();
         Ok((delta, rows))
@@ -3773,9 +3881,7 @@ impl Core {
             return Ok(());
         };
         let to = from + INDEX_BATCH;
-        let stored = self.store.stored_deltas_in(family, from..to).await?;
-        let batch = usize::try_from(INDEX_BATCH).expect("a small batch");
-        let deltas = stored.decode(0..stored.len().min(batch))?;
+        let deltas = self.store.deltas_in(family, from..to).await?;
         let rows = self.search_rows(&deltas);
         self.store.write_pending_search(family, &rows, to - 1).await?;
         self.queue_index_pending();
@@ -3925,18 +4031,38 @@ impl Core {
         let ids: Vec<CheckoutId> = self.checkouts.keys().copied().collect();
         self.pulse.note("checkouts", ids.len() as u64);
         for id in ids {
-            if let Err(error) = self.check_commit(id).await {
+            if let Err(error) = self.check_commit(id, Defer::UntilLoaded).await {
                 warn!(%error, checkout = %id, "could not record a new commit");
             }
         }
         Ok(())
     }
 
+    /// Checks the checkout's commit in a turn of its own once its family is
+    /// loaded, as a request waits for the family it names.
+    fn check_commit_once_loaded(&mut self, id: CheckoutId, family: FamilyId) {
+        if !self.commits_waiting.insert(id) {
+            return;
+        }
+        self.pulse.note("commits_waiting_for_loads", 1);
+        let job: crate::sides::Job = Box::new(move |core| {
+            Box::pin(async move {
+                core.commits_waiting.remove(&id);
+                if core.checkouts.contains_key(&id)
+                    && let Err(error) = core.check_commit(id, Defer::No).await
+                {
+                    warn!(%error, checkout = %id, "could not record a new commit");
+                }
+            })
+        });
+        let _ = self.events.send(Event::JobFor { family, name: "check commit: once the family is loaded", job });
+    }
+
     /// Records the checkout's HEAD when it differs from the last commit its
     /// thread has, which also catches commits made while the daemon was
     /// down. The head is remembered only once it is recorded, so a failure
     /// is retried next time.
-    async fn check_commit(&mut self, id: CheckoutId) -> Result<(), CoreError> {
+    async fn check_commit(&mut self, id: CheckoutId, defer: Defer) -> Result<(), CoreError> {
         self.follow_git_init(id);
         let checkout = &self.checkouts[&id];
         // Taken first, so a commit made while HEAD is read changes it.
@@ -3948,8 +4074,13 @@ impl Core {
             return Ok(());
         };
         let (family_id, thread) = (checkout.family, checkout.record.thread);
+        let unheld = defer == Defer::UntilLoaded && self.unheld(family_id);
         let known = match self.heads.get(&id) {
             Some(known) => Some(*known),
+            None if unheld && self.digested(family_id).is_none() => {
+                self.check_commit_once_loaded(id, family_id);
+                return Ok(());
+            }
             None => {
                 if self.digested(family_id).is_none() {
                     self.pulse.note("commits_read_from_logs", 1);
@@ -3960,6 +4091,11 @@ impl Core {
         if known == Some(head) {
             self.heads.insert(id, head);
             self.head_stamps.insert(id, stamp);
+            return Ok(());
+        }
+        // Recording the commit writes to the family.
+        if unheld {
+            self.check_commit_once_loaded(id, family_id);
             return Ok(());
         }
         let branch = checkout.repo.head_branch()?;
@@ -4545,6 +4681,7 @@ pub(crate) struct Planned {
 }
 
 /// What [`Core::list_changes`] found, for [`Core::plan_listed`].
+#[derive(Default)]
 pub(crate) struct Changes {
     pub(crate) worklist: Vec<String>,
     /// Those git just listed, so they are there.
@@ -4617,6 +4754,14 @@ pub(crate) fn stored_entry(entry: &DiskEntry) -> silt_store::DiskFile {
 
 fn settled(mtime_ns: i64, now_ms: i64) -> bool {
     mtime_ns != 0 && mtime_ns < (now_ms - SETTLE_MS).saturating_mul(1_000_000)
+}
+
+/// Whether a commit's check waits for its family to be loaded, in a turn
+/// of its own, rather than loading it in this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Defer {
+    UntilLoaded,
+    No,
 }
 
 /// What was found at a path that changed in a checkout.

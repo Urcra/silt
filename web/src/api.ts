@@ -3,6 +3,7 @@
 // arrives once in the URL fragment from `silt open`, or is traded for the
 // one-time code a browser opened by `silt open` carries, and is kept for the tab.
 
+import { fromOpened, hold, holding } from './opened'
 import { apiUrl, hosted } from './served'
 import { askedServer } from './workspace'
 import type {
@@ -37,6 +38,7 @@ import type {
   DesignStart,
   DesignSummary,
   ThreadDesign,
+  ThreadOpened,
   CommentLocation,
   CommentOn,
   CommentView,
@@ -536,14 +538,17 @@ export const api = {
     const asked = query.toString()
     return request<HistoryPage>('GET', `${thread(id)}/history${asked ? `?${asked}` : ''}`, undefined, options.signal)
   },
-  turns: (id: string) => request<TurnInfo[]>('GET', `${thread(id)}/turns`),
+  turns: (id: string) => fromOpened(id, 'turns', () => request<TurnInfo[]>('GET', `${thread(id)}/turns`)),
+  /** What a thread's page reads as it opens, from the daemon's agent's side and its files', each in one answer (ADR 0195). */
+  opened: (id: string) => request<ThreadOpened>('GET', `${thread(id)}/opened`),
+  openedFiles: (id: string) => request<ThreadOpened>('GET', `${thread(id)}/opened/files`),
   commits: (id: string) => request<CommitView[]>('GET', `${thread(id)}/commits`),
   /** The thread's files this machine's checkouts don't write (ADR 0045); a daemon's only. */
-  unwritten: (id: string) => request<string[]>('GET', `${thread(id)}/unwritten`),
-  waiting: (id: string) => request<WaitingFile[]>('GET', `${thread(id)}/waiting`),
+  unwritten: (id: string) => fromOpened(id, 'unwritten', () => request<string[]>('GET', `${thread(id)}/unwritten`)),
+  waiting: (id: string) => fromOpened(id, 'waiting', () => request<WaitingFile[]>('GET', `${thread(id)}/waiting`)),
   /** How far behind this machine is in recording the thread's files (ADR 0169); answered without waiting for them. */
-  filesBehind: (id: string) => request<FilesBehind>('GET', `${thread(id)}/behind`),
-  handoff: (id: string) => request<HandoffView>('GET', `${thread(id)}/handoff`),
+  filesBehind: (id: string) => fromOpened(id, 'behind', () => request<FilesBehind>('GET', `${thread(id)}/behind`)),
+  handoff: (id: string) => fromOpened(id, 'handoff', () => request<HandoffView>('GET', `${thread(id)}/handoff`)),
   handOff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff`),
   stopHandoff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff/stop`),
   fileAt: (id: string, path: string, at?: string) =>
@@ -579,7 +584,8 @@ export const api = {
     const params = new URLSearchParams()
     if (base) params.set('base', base)
     const query = hiddenParams(params, hidden).toString()
-    return request<CommentView[]>('GET', `${thread(id)}/comments${query ? `?${query}` : ''}`)
+    const read = () => request<CommentView[]>('GET', `${thread(id)}/comments${query ? `?${query}` : ''}`)
+    return query ? read() : fromOpened(id, 'comments', read)
   },
   commentsSent: (id: string, comments: string[]) => request<CommentView[]>('POST', `${thread(id)}/comments/sent`, { comments }),
   addComment: (id: string, on: CommentOn, text: string) => request<CommentView>('POST', `${thread(id)}/comments`, { on, text }),
@@ -607,7 +613,7 @@ export const api = {
   presence: (id: string, state: { file: string | null; line: number | null; draft: string; leaving?: boolean }) =>
     // The heartbeat sends again every few seconds, so one that hangs is given up rather than holding a connection.
     request<PresenceReply>('POST', `${thread(id)}/presence`, state, AbortSignal.timeout(PRESENCE_MS)),
-  live: (id: string) => request<LiveState>('GET', `${thread(id)}/live`),
+  live: (id: string) => fromOpened(id, 'live', () => request<LiveState>('GET', `${thread(id)}/live`)),
   agents: () => request<AgentChoices>('GET', '/api/agents'),
   /** How much of its plan `agent` has used, with the sign-in it runs with in `thread` (ADR 0095); a daemon's only. */
   usage: (agent: string, thread?: string, options?: { refresh?: boolean }) => {
@@ -677,7 +683,8 @@ export const api = {
   designAsset: (where: DesignWhere, path: string) =>
     request<DesignAssetData>('GET', `/api/design-systems/asset?${designQuery(where)}&path=${encodeURIComponent(path)}`),
   designStart: (start: DesignStart) => request<string>('POST', '/api/design-systems/start', start),
-  threadDesign: (id: string) => request<ThreadDesign | null>('GET', `${thread(id)}/design-system`),
+  threadDesign: (id: string) =>
+    fromOpened(id, 'design', () => request<ThreadDesign | null>('GET', `${thread(id)}/design-system`)),
   designKeep: (thread: string, name: string) => request<DesignSummary>('POST', '/api/design-systems/keep', { thread, name }),
   themes: () => request<ThemeCatalog>('GET', '/api/themes'),
   themeDetail: (id: string) => request<ThemeDetail>('GET', `/api/themes/detail?id=${encodeURIComponent(id)}`),
@@ -736,8 +743,11 @@ export const api = {
   assignProject: (repo: string, workspace: string | null) =>
     request<string>('POST', '/api/workspaces/assign', { repo, workspace }),
   // Plugin calls waiting for the person, and this machine's plugins (ADR 0093).
-  approvals: (thread?: string) =>
-    request<ApprovalView[]>('GET', thread ? `/api/approvals?thread=${encodeURIComponent(thread)}` : '/api/approvals'),
+  approvals: (thread?: string) => {
+    const read = () =>
+      request<ApprovalView[]>('GET', thread ? `/api/approvals?thread=${encodeURIComponent(thread)}` : '/api/approvals')
+    return thread ? fromOpened(thread, 'approvals', read) : read()
+  },
   /** Answers an approval, naming the hash of the request shown, so it answers only that. */
   answerApproval: (id: number, approve: boolean, hash: string, grant: GrantScope | null = null) =>
     request<string>('POST', `/api/approvals/${id}`, { approve, hash, grant }),
@@ -797,7 +807,7 @@ export const api = {
   setPreset: (id: string, preset: Preset) => request<string>('POST', `${thread(id)}/agent/preset`, { preset }),
   /** The thread's own choice of Silt's sandbox from its agent's next start, or null for its workspace's (ADR 0140). */
   setSandbox: (id: string, sandbox: SandboxChoice | null) => request<string>('POST', `${thread(id)}/agent/sandbox`, { sandbox }),
-  queue: (id: string) => request<Queued[]>('GET', `${thread(id)}/queue`),
+  queue: (id: string) => fromOpened(id, 'queue', () => request<Queued[]>('GET', `${thread(id)}/queue`)),
   enqueue: (id: string, text: string) => request<number>('POST', `${thread(id)}/queue`, { text }),
   editQueued: (id: string, item: number, text: string) => request<string>('PUT', `${thread(id)}/queue/${item}`, { text }),
   moveQueued: (id: string, item: number, to: number) => request<string>('POST', `${thread(id)}/queue/${item}/move`, { to }),
@@ -864,3 +874,10 @@ export function short(id: string): string {
 
 /** Agent CLIs Silt can continue a thread with. */
 export const AGENTS = ['claude', 'codex', 'qudiks', 'gemini', 'agy', 'opencode', 'copilot'] as const
+
+/** Asks for what thread `id`'s page reads as it opens, one answer per side of the daemon, for those reads to take
+ * their parts from (ADR 0195). */
+export function openThread(id: string) {
+  if (!holding(id, 'agent')) hold(id, 'agent', api.opened(id))
+  if (!holding(id, 'files')) hold(id, 'files', api.openedFiles(id))
+}
