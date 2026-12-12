@@ -801,6 +801,7 @@ impl MrViewToRead {
             files,
             guide: self.guide,
             binary_conflicts,
+            totals: None,
         };
         (details, kept)
     }

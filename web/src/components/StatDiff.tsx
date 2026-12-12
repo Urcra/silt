@@ -22,6 +22,7 @@ export function FilesByStats({
   settled,
   filter,
   commenting,
+  mr,
 }: {
   thread: string
   of: DiffOf
@@ -30,6 +31,8 @@ export function FilesByStats({
   /** Only the files whose path holds this. */
   filter?: string
   commenting?: Commenting
+  /** A merge request's diff rather than the thread's. */
+  mr?: string
 }) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set())
   const toggle = (path: string) => {
@@ -40,7 +43,7 @@ export function FilesByStats({
   return (
     <PagedStats
       testId="diff-by-file"
-      ask={{ thread, spec: of, settled, filter }}
+      ask={{ thread, spec: of, settled, filter, mr }}
       estimate={ROW}
       row={(stat) =>
         stat === undefined ? (
@@ -82,7 +85,7 @@ export function FilesByStats({
                   View file
                 </a>
               </div>
-              {open.has(stat.path) && <OneFile thread={thread} of={of} path={stat.path} commenting={commenting} />}
+              {open.has(stat.path) && <OneFile thread={thread} of={of} path={stat.path} commenting={commenting} mr={mr} />}
             </div>
           </div>
         )
@@ -92,8 +95,24 @@ export function FilesByStats({
 }
 
 /** One file's lines, unified, as a file opened from a list has less room. */
-function OneFile({ thread, of, path, commenting }: { thread: string; of: DiffOf; path: string; commenting?: Commenting }) {
-  const diff = useQuery({ queryKey: keys.diffFile(thread, of, path), queryFn: () => api.diff(thread, { ...of, path }) })
+export function OneFile({
+  thread,
+  of,
+  path,
+  commenting,
+  mr,
+}: {
+  thread: string
+  of: DiffOf
+  path: string
+  commenting?: Commenting
+  mr?: string
+}) {
+  const hidden = { hideGit: of.hideGit ?? false, hideOthers: of.hideOthers ?? false }
+  const diff = useQuery<string>({
+    queryKey: mr !== undefined ? keys.mrFile(mr, hidden, path) : keys.diffFile(thread, of, path),
+    queryFn: () => (mr !== undefined ? api.mrDiff(mr, hidden, path) : api.diff(thread, { ...of, path })),
+  })
   if (diff.error) return <p className="px-3 py-2 text-sm text-danger">{message(diff.error)}</p>
   if (diff.data === undefined) return <Skeleton className="m-2 h-12" />
   return <DiffView text={diff.data} commenting={commenting} bare />

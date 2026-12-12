@@ -80,6 +80,8 @@ export const keys = {
   mr: (id: string) => ['mrs', id] as const,
   mrBrief: (id: string) => ['mrs', id, 'brief'] as const,
   mrShown: (id: string, hidden: Hidden) => ['mrs', id, hidden] as const,
+  mrStats: (id: string, hidden: Hidden, filter = '', page = 0) => ['mrs', id, 'stats', hidden, filter, page] as const,
+  mrFile: (id: string, hidden: Hidden, path: string) => ['mrs', id, 'file', hidden, path] as const,
   inbox: (all: boolean) => ['inbox', all] as const,
   agents: ['agents'] as const,
   designSystems: ['design-systems'] as const,

@@ -49,7 +49,18 @@ pub(crate) struct Web {
     room_peers: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     /// Each server's one socket for every view's room here.
     room_mux: crate::room_mux::Upstreams,
+    /// Merge requests' diffs as last shown, cut into their files, for the
+    /// pages of them asked for after (ADR 0193).
+    mr_diffs: Arc<Mutex<MrDiffs>>,
 }
+
+/// A merge request's diff, by the request and what it leaves out, and when
+/// it was made.
+type MrDiffs = HashMap<(String, bool, bool), (Instant, Arc<silt_proto::view::SplitDiff>)>;
+
+/// How long a merge request's diff answers its pages; its details make it
+/// again each time they're asked for.
+const MR_DIFF_FOR: Duration = Duration::from_secs(30);
 
 /// Codes that each stand in for the token once, shortly. Shared between the
 /// daemon, which hands them out, and the web server, which trades them in.
@@ -134,6 +145,7 @@ pub(crate) async fn start(
         frames: Arc::default(),
         room_peers: Arc::default(),
         room_mux: Arc::default(),
+        mr_diffs: Arc::default(),
     };
     let api =
         api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate)).layer(middleware::from_fn(time_request));
@@ -376,6 +388,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/asks/{ask}/stop", post(ask_stop))
         .route("/api/asks/{ask}/take", post(ask_take))
         .route("/api/mrs/{id}", get(merge_request))
+        .route("/api/mrs/{id}/diff", get(mr_diff_file))
+        .route("/api/mrs/{id}/diff/stats", get(mr_diff_stats))
         .route("/api/mrs/{id}/approve", post(approve))
         .route("/api/mrs/{id}/decline", post(decline))
         .route("/api/mrs/{id}/request-changes", post(mr_request_changes))
@@ -3077,15 +3091,80 @@ async fn merge_request(
     Query(brief): Query<silt_proto::view::MrQuery>,
 ) -> HttpResponse {
     let silt_log::Hide { git: hide_git, others: hide_others } = query.hide();
-    let request = Request::MrShow { mr, hide_git, hide_others };
-    if !brief.brief {
-        return ask(&web, request).await;
-    }
-    match answer(&web, request).await {
-        Ok(mut details) => {
-            silt_proto::view::brief_mr(&mut details);
+    match mr_shown(&web, mr, hide_git, hide_others).await {
+        Ok((mut details, _)) => {
+            if brief.brief {
+                silt_proto::view::brief_mr(&mut details);
+            }
             Json(details).into_response()
         }
+        Err(failed) => failed.into_response(),
+    }
+}
+
+/// A merge request's details, its diff left out when too large to read
+/// whole, and that diff cut into its files, kept for the pages asked for
+/// after (ADR 0193).
+async fn mr_shown(
+    web: &Web,
+    mr: String,
+    hide_git: bool,
+    hide_others: bool,
+) -> Result<(serde_json::Value, Arc<silt_proto::view::SplitDiff>), Failed> {
+    let mut details = answer(web, Request::MrShow { mr: mr.clone(), hide_git, hide_others }).await?;
+    let split = Arc::new(silt_proto::view::split_mr(&mut details));
+    let mut kept = web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|_, (at, _)| at.elapsed() < MR_DIFF_FOR);
+    kept.insert((mr, hide_git, hide_others), (Instant::now(), split.clone()));
+    Ok((details, split))
+}
+
+/// A merge request's diff cut into its files: as last shown, else shown
+/// again.
+async fn mr_split(web: &Web, mr: String, hide: silt_log::Hide) -> Result<Arc<silt_proto::view::SplitDiff>, Failed> {
+    let key = (mr, hide.git, hide.others);
+    let kept = web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
+    match kept {
+        Some((at, split)) if at.elapsed() < MR_DIFF_FOR => Ok(split),
+        _ => Ok(mr_shown(web, key.0, key.1, key.2).await?.1),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MrDiffQuery {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+    filter: Option<String>,
+    path: Option<String>,
+}
+
+/// A page of a merge request's files with their counts, and what they all
+/// add up to (ADR 0193).
+async fn mr_diff_stats(
+    State(web): State<Web>,
+    Path(mr): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(page): Query<MrDiffQuery>,
+) -> HttpResponse {
+    match mr_split(&web, mr, query.hide()).await {
+        Ok(split) => {
+            let page = silt_proto::view::StatsPage { offset: page.offset, limit: page.limit, filter: page.filter };
+            Json(split.page(&page)).into_response()
+        }
+        Err(failed) => failed.into_response(),
+    }
+}
+
+/// One file of a merge request's diff.
+async fn mr_diff_file(
+    State(web): State<Web>,
+    Path(mr): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(asked): Query<MrDiffQuery>,
+) -> HttpResponse {
+    match mr_split(&web, mr, query.hide()).await {
+        Ok(split) => Json(split.file(asked.path.as_deref().unwrap_or_default()).unwrap_or_default()).into_response(),
         Err(failed) => failed.into_response(),
     }
 }
@@ -3311,6 +3390,7 @@ mod tests {
             frames: Arc::default(),
             room_peers: Arc::default(),
             room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
         };
         let info = WebInfo { port: 1, token: "secret".into(), codes, web: web.clone() };
         let url = info.one_time_url(None);
@@ -3345,6 +3425,7 @@ mod tests {
             frames: Arc::default(),
             room_peers: Arc::default(),
             room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
         };
         let request = HttpRequest::builder().uri("/").body(Body::empty()).expect("a request");
         let page = tokio::time::timeout(Duration::from_secs(5), asset(State(web), request)).await.expect("waits for no core");
@@ -3374,6 +3455,7 @@ mod tests {
             frames: Arc::default(),
             room_peers: Arc::default(),
             room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
         };
         // The core answers one listing.
         let answering = tokio::spawn(async move {

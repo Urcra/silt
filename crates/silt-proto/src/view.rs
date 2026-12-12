@@ -363,6 +363,11 @@ pub struct MrDetails {
     /// they can't be merged, so approving keeps the side the reviewer picks.
     #[serde(default)]
     pub binary_conflicts: Vec<BinaryConflict>,
+    /// What the diff adds up to, when it's too large to read whole: `diff`
+    /// is then empty, and its files are asked for a page at a time
+    /// (ADR 0193).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<DiffTotals>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1301,6 +1306,17 @@ pub struct DiffTotals {
 }
 
 impl DiffTotals {
+    /// Files a diff read whole has at most: more are listed from their stats.
+    pub const WHOLE_FILES: u64 = 300;
+    /// Bytes a diff read whole has at most.
+    pub const WHOLE_BYTES: u64 = 2_000_000;
+
+    /// Whether a page can read and draw the diff whole, as the web UI's
+    /// `readWhole` decides.
+    pub fn read_whole(&self) -> bool {
+        self.files <= Self::WHOLE_FILES && self.size <= Self::WHOLE_BYTES
+    }
+
     pub fn of(stats: &[DiffStat]) -> Self {
         stats.iter().fold(Self::default(), |totals, stat| Self {
             files: totals.files + 1,
@@ -1361,6 +1377,97 @@ impl StatsPage {
         };
         DiffStatsPage { totals, matched: matched as u64, offset: self.offset as u64, stats: listed, counting: false }
     }
+}
+
+/// A rendered diff cut into its files: each one's stats and its part of
+/// the text. A merge request's view is made whole, then answered a page of
+/// files at a time from this (ADR 0193).
+#[derive(Debug, Clone, Default)]
+pub struct SplitDiff {
+    diff: String,
+    stats: Vec<DiffStat>,
+    parts: Vec<std::ops::Range<usize>>,
+    totals: DiffTotals,
+}
+
+impl SplitDiff {
+    pub fn new(diff: String) -> Self {
+        let mut stats = Vec::new();
+        let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut at = 0;
+        let mut in_hunk = false;
+        for line in diff.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
+            let text = line.trim_end_matches('\n');
+            if let Some(header) = text.strip_prefix("diff --git a/") {
+                // `a/<old> b/<new>`, the new path being the one shown.
+                let path = header.rfind(" b/").map_or(header, |split| &header[split + 3..]);
+                stats.push(DiffStat {
+                    path: path.to_owned(),
+                    old_path: None,
+                    added: 0,
+                    removed: 0,
+                    binary: false,
+                    size: 0,
+                    unrecorded: None,
+                    not_kept: None,
+                });
+                parts.push(start..at);
+                in_hunk = false;
+                continue;
+            }
+            let (Some(stat), Some(part)) = (stats.last_mut(), parts.last_mut()) else {
+                continue;
+            };
+            part.end = at;
+            if let Some(old) = text.strip_prefix("rename from ") {
+                stat.old_path = Some(old.to_owned());
+            } else if ["Binary files ", "Unrecorded file ", "Not kept file "].iter().any(|said| text.starts_with(said)) {
+                stat.binary = true;
+            } else if text.starts_with("@@") {
+                in_hunk = true;
+            } else if in_hunk && text.starts_with('+') {
+                stat.added += 1;
+            } else if in_hunk && text.starts_with('-') {
+                stat.removed += 1;
+            }
+        }
+        for (stat, part) in stats.iter_mut().zip(&parts) {
+            stat.size = part.len() as u64;
+        }
+        let totals = DiffTotals::of(&stats);
+        Self { diff, stats, parts, totals }
+    }
+
+    pub fn totals(&self) -> DiffTotals {
+        self.totals
+    }
+
+    pub fn page(&self, page: &StatsPage) -> DiffStatsPage {
+        page.of(&self.stats, self.totals)
+    }
+
+    /// One file's part of the diff.
+    pub fn file(&self, path: &str) -> Option<&str> {
+        let at = self.stats.iter().position(|stat| stat.path == path)?;
+        self.diff.get(self.parts[at].clone())
+    }
+}
+
+/// Leaves a merge request's diff out of its details when it's too large to
+/// read whole, saying what it adds up to instead: its files are then asked
+/// for a page at a time. Answers the diff cut into its files.
+pub fn split_mr(details: &mut serde_json::Value) -> SplitDiff {
+    let diff = details.get_mut("diff").and_then(|diff| diff.as_str().map(str::to_owned)).unwrap_or_default();
+    let split = SplitDiff::new(diff);
+    if !split.totals.read_whole()
+        && let Some(fields) = details.as_object_mut()
+    {
+        fields.insert("diff".into(), serde_json::Value::String(String::new()));
+        fields.insert("totals".into(), serde_json::to_value(split.totals).unwrap_or_default());
+    }
+    split
 }
 
 /// A page of a diff's files, and what they all add up to: a diff of
@@ -2205,5 +2312,52 @@ mod size_tests {
         assert_eq!(size_of(2_587_885_568), "2.41 GB");
         let changed = UnrecordedSizes { old: Some(1_288_490_189), new: Some(1_406_669_210) };
         assert_eq!(changed.shown(), "1.20 GB → 1.31 GB");
+    }
+}
+
+#[cfg(test)]
+mod split_diff_tests {
+    use super::*;
+
+    const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n+more\n keep\n\
+diff --git a/old name.rs b/new name.rs\nrename from old name.rs\nrename to new name.rs\n\
+diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
+
+    #[test]
+    fn a_diff_is_cut_into_its_files_with_their_counts() {
+        let split = SplitDiff::new(DIFF.to_owned());
+        let page = split.page(&StatsPage::default());
+        let shown: Vec<_> = page
+            .stats
+            .iter()
+            .map(|stat| (stat.path.as_str(), stat.old_path.as_deref(), stat.added, stat.removed, stat.binary))
+            .collect();
+        assert_eq!(
+            shown,
+            [("src/a.rs", None, 2, 1, false), ("new name.rs", Some("old name.rs"), 0, 0, false), ("img.png", None, 0, 0, true)]
+        );
+        assert_eq!(page.totals, DiffTotals { files: 3, added: 2, removed: 1, size: DIFF.len() as u64 });
+        let parts: String = page.stats.iter().map(|stat| split.file(&stat.path).expect("its part")).collect();
+        assert_eq!(parts, DIFF, "the parts make up the diff");
+        assert!(split.file("src/a.rs").expect("a.rs").ends_with(" keep\n"));
+        assert_eq!(split.file("missing.rs"), None);
+    }
+
+    #[test]
+    fn a_merge_requests_diff_too_large_to_read_whole_is_left_out_for_its_totals() {
+        let small = serde_json::json!({ "diff": DIFF });
+        let mut shown = small.clone();
+        let _split = split_mr(&mut shown);
+        assert_eq!(shown, small, "a diff read whole stays");
+
+        let many: String = (0..=DiffTotals::WHOLE_FILES)
+            .map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n"))
+            .collect();
+        let mut large = serde_json::json!({ "diff": many });
+        let split = split_mr(&mut large);
+        assert_eq!(large["diff"], "");
+        assert_eq!(large["totals"]["files"], DiffTotals::WHOLE_FILES + 1);
+        assert_eq!(split.totals().added, DiffTotals::WHOLE_FILES + 1);
+        assert_eq!(split.file("f7"), Some("diff --git a/f7 b/f7\n--- /dev/null\n+++ b/f7\n@@ -0,0 +1 @@\n+7\n"));
     }
 }

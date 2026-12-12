@@ -231,6 +231,9 @@ struct Shared {
     mr_views: Mutex<HashMap<relayed::MrView, (std::time::Instant, serde_json::Value)>>,
     /// Merge requests' changes as a device last computed them (ADR 0192).
     kept_mr_views: Mutex<relayed::KeptViews>,
+    /// Merge requests' diffs as last shown to each person, cut into their
+    /// files, for the pages of them asked for after (ADR 0193).
+    mr_diffs: Mutex<HashMap<relayed::MrView, (std::time::Instant, std::sync::Arc<silt_proto::view::SplitDiff>)>>,
     /// Password checks: how many run at once, and recent failures by name.
     passwords: accounts::PasswordChecks,
     /// Families whose pull request comments may need an update (ADR 0042).
@@ -322,6 +325,7 @@ impl Server {
                 link_misses: std::sync::Mutex::new(Vec::new()),
                 mr_views: Mutex::new(HashMap::new()),
                 kept_mr_views: Mutex::default(),
+                mr_diffs: Mutex::default(),
                 passwords: accounts::PasswordChecks::default(),
                 bridge,
                 frames: std::sync::Mutex::default(),
