@@ -227,6 +227,7 @@ export function Menu({
   above = false,
   align = 'right',
   triggerClassName,
+  defaultOpen = false,
 }: {
   /** What the menu is for, for a screen reader. */
   label: string
@@ -237,8 +238,10 @@ export function Menu({
   /** Which of the trigger's edges the menu lines up with. */
   align?: 'left' | 'right'
   triggerClassName?: string
+  /** Opens as it mounts, for a trigger that stood in for this one until it was clicked. */
+  defaultOpen?: boolean
 }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(defaultOpen)
   const button = useRef<HTMLButtonElement>(null)
   const list = useRef<HTMLUListElement>(null)
   const close = () => setOpen(false)

@@ -91,7 +91,8 @@ pub async fn measure(
 }
 
 /// The threads opened, from what was generated.
-pub(super) struct Picks {
+#[derive(serde::Serialize)]
+pub struct Picks {
     pub(super) small: GeneratedThread,
     pub(super) typical: GeneratedThread,
     pub(super) heaviest: GeneratedThread,
@@ -102,7 +103,7 @@ pub(super) struct Picks {
 }
 
 impl Picks {
-    pub(super) fn of(profile: &Profile, generated: &Generated) -> Result<Self, Exn<BenchError>> {
+    pub fn of(profile: &Profile, generated: &Generated) -> Result<Self, Exn<BenchError>> {
         let distinct = profile.heaviest.distinct();
         let position = |shape| distinct.iter().position(|other| *other == shape).unwrap_or(0);
         let heaviest = generated.threads.first().ok_or_else(|| fail("the generated store has no threads"))?;
@@ -126,6 +127,16 @@ impl Picks {
             starting: at(0.2)?,
         })
     }
+}
+
+/// A fresh copy of the generated store's data dir in `to`, for the
+/// browser's scenario (`web/e2e/real.spec.ts`), and what it holds: the
+/// threads `RealShape` opens, and every family's first thread.
+pub async fn store(silt: &Path, fixtures: &Path, profile: &Profile, scale: Scale, to: &Path) -> Result<Value, Exn<BenchError>> {
+    let (data, generated) = generate::cached(fixtures, profile, scale, silt).await?;
+    let picks = Picks::of(profile, &generated)?;
+    copy(&data, to)?;
+    Ok(serde_json::json!({ "data": to, "picks": picks, "threads": generated.threads, "deltas": generated.deltas }))
 }
 
 /// What one start measured.

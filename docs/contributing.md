@@ -184,6 +184,14 @@ target/perf/silt-bench profile ~/.local/share/silt --out crates/silt-bench/profi
 ```
 It reads the store read-only, so it can run beside a daemon, and writes counts and sizes only: no names, titles, paths, ids or content. Look it over, then measure against it with `--profile crates/silt-bench/profiles/<name>.json --scale full`, and open a pull request with it if it shows a shape the committed profiles don't.
 
+### The browser on that store
+The `web.real.*` budgets measure what a person sees in the browser on the same store ([ADR 0179](adr/0179-the-browser-on-a-store-shaped-like-real-use.md)): the first load and the thread list, switching threads, opening the heaviest and the longest, the Changes tab, search typed key by key, a live turn streaming into an open thread, the other screens, and the heap over a long session. They're reported, never failed:
+```sh
+cargo build --profile perf -p silt-cli -p silt-bench
+SILT="$PWD/target/perf/silt" pnpm -C web exec playwright test --project=real --no-deps
+```
+`web/e2e/real-fixture.sh` takes a copy of the store from `silt-bench real-store <dir>`, which generates it first when it isn't cached. Each line printed says what was measured against this machine's limit, and the run writes them all to `target/web-real.json`.
+
 ## The docs
 `cargo run -p silt-site` builds this site into `target/site`: the landing page, the guide, self-hosting, the reference, these pages, the changelog and the ADRs' index, as static HTML. It fails when a page links to a doc that isn't there, a changelog entry is misnamed, or two ADRs have one number.
 

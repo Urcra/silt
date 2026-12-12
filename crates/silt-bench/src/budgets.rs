@@ -239,6 +239,8 @@ const SIDES_FIXED: &str = "until the end of a large change is recorded a bounded
 const REAL_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0175)";
 /// What turns the budgets of more than one machine enforced (ADR 0180).
 const MULTI_MEASURED: &str = "until measured on the development machine, then as ADR 0175's (ADR 0180)";
+/// Where the browser's budgets on the real-shaped store are measured (ADR 0179).
+const WEB_REAL: &str = "web/e2e/real.spec.ts on the perf build, reported only until each is met (ADR 0179)";
 const MIB: u64 = 1 << 20;
 
 const fn millis(ms: u64) -> Limit {
@@ -365,6 +367,73 @@ pub const BUDGETS: &[Budget] = &[
         cloud: Limit::Described("< 64 KB"),
         ci: Limit::Described("< 64 KB"),
         status: Status::Elsewhere("enforced by web/e2e/perf.spec.ts on any build"),
+    },
+    // What a person sees in the browser on the real-shaped store (ADR 0179):
+    // reported by web/e2e/real.spec.ts, which prints each part against its
+    // limit. The cloud's and CI's times are the dev ones at 2.1×, as web.thread's.
+    Budget {
+        name: "web.real.load",
+        measures: "first load of All threads, 1,000+ threads: listed, settled, its DOM",
+        dev: Limit::Described("listed < 1 s, settled < 1.5 s, ≤ 20,000 nodes"),
+        cloud: Limit::Described("listed < 2.1 s, settled < 3.2 s, ≤ 20,000 nodes"),
+        ci: Limit::Described("listed < 2.1 s, settled < 3.2 s, ≤ 20,000 nodes"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.list",
+        measures: "scrolling All threads, 60 notches, and filtering it typed key by key; the sidebar's the same",
+        dev: Limit::Described("< 200 ms blocked, worst key to paint < 100 ms"),
+        cloud: Limit::Described("< 420 ms blocked, worst key to paint < 210 ms"),
+        ci: Limit::Described("< 420 ms blocked, worst key to paint < 210 ms"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.switch",
+        measures: "a click on another thread to its first rows drawn: cold, warm, rapid, and right after the heaviest (ADR 0127)",
+        dev: Limit::Described("cold < 200 ms, warm < 100 ms, worst rapid click to paint < 100 ms"),
+        cloud: Limit::Described("cold < 420 ms, warm < 210 ms, worst rapid click to paint < 210 ms"),
+        ci: Limit::Described("cold < 420 ms, warm < 210 ms, worst rapid click to paint < 210 ms"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.open",
+        measures: "the heaviest and the longest threads: drawn, settled, 100 notches up, heap, DOM, jumping to their ends",
+        dev: Limit::Described("drawn < 300 ms, settled < 1 s, < 500 ms blocked, heap < 150 MB, tab < 400 MB, top < 1 s"),
+        cloud: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 150 MB, tab < 400 MB, top < 2.1 s"),
+        ci: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 150 MB, tab < 400 MB, top < 2.1 s"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.changes",
+        measures: "the heaviest thread's Changes tab: its files listed and settled",
+        dev: Limit::Described("listed < 300 ms, settled < 1 s"),
+        cloud: Limit::Described("listed < 630 ms, settled < 2.1 s"),
+        ci: Limit::Described("listed < 630 ms, settled < 2.1 s"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.search",
+        measures: "a word typed key by key in Search: the worst key to paint, and the last key to a result",
+        dev: Limit::Described("key < 100 ms, results < 500 ms"),
+        cloud: Limit::Described("key < 210 ms, results < 1.05 s"),
+        ci: Limit::Described("key < 210 ms, results < 1.05 s"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.live",
+        measures: "a turn streaming into a 2,000-message open thread, read and scrolled: frames, long tasks, switching away and back",
+        dev: Limit::Described("p95 frame < 33 ms, < 500 ms blocked, switch < 200 ms"),
+        cloud: Limit::Described("p95 frame < 70 ms, < 1 s blocked, switch < 420 ms"),
+        ci: Limit::Described("p95 frame < 70 ms, < 1 s blocked, switch < 420 ms"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.screens",
+        measures: "inbox, All threads, artifacts, merge requests and settings from the sidebar, and the heap over 65 switches",
+        dev: Limit::Described("each < 200 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        cloud: Limit::Described("each < 420 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        ci: Limit::Described("each < 420 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        status: Status::Elsewhere(WEB_REAL),
     },
     Budget {
         name: SYNC_PUSH,
