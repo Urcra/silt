@@ -44,6 +44,8 @@ pub(crate) struct Index {
     conversations: HashMap<ThreadId, Conversation>,
     /// Each thread's own history, as the hosted app pages through it.
     histories: HashMap<ThreadId, History>,
+    /// Each thread's deltas summed as [`silt_log::thread_digest`] does.
+    digests: HashMap<ThreadId, u64>,
 }
 
 /// A thread's own history entries, its turns and what reverts rewound,
@@ -130,6 +132,8 @@ impl Index {
             self.blobs.entry(blob).or_default().push((family, delta.span.first()));
         }
         let thread = delta.thread;
+        let digest = self.digests.entry(thread).or_default();
+        *digest = digest.wrapping_add(silt_log::thread_digest(delta.span.first()));
         if let Op::Conv(conv) = &delta.op {
             self.histories.entry(thread).or_default().take(delta, conv);
         }
@@ -276,6 +280,17 @@ impl Index {
     /// The thread a merge request offers its fork's work to.
     pub(crate) fn request_target(&self, mr: DeltaId) -> Option<ThreadId> {
         self.targets.get(&mr).copied()
+    }
+
+    /// The merge request a page names by its short id, with its target.
+    pub(crate) fn request_named(&self, short: &str) -> Option<(DeltaId, ThreadId)> {
+        self.targets.iter().find(|(mr, _)| crate::browse::short(**mr) == short).map(|(mr, target)| (*mr, *target))
+    }
+
+    /// The thread's deltas told in a number, as a device's
+    /// [`silt_log::ThreadMarks::digest`] tells those it holds.
+    pub(crate) fn thread_digest(&self, thread: ThreadId) -> u64 {
+        self.digests.get(&thread).copied().unwrap_or_default()
     }
 
     pub(crate) fn forks(&self) -> &HashMap<ThreadId, ThreadId> {

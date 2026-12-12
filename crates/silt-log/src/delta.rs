@@ -266,6 +266,27 @@ impl Op {
     }
 
     /// Whether it makes, changes, moves or removes a file.
+    /// The file or directory this changes, for a delta whose first id is
+    /// `first`: one it creates is named by that id.
+    pub fn touched_inode(&self, first: DeltaId) -> Option<InodeId> {
+        match self {
+            Self::Create { .. } => Some(InodeId(first)),
+            Self::Move { inode, .. }
+            | Self::Delete { inode }
+            | Self::Text { inode, .. }
+            | Self::SetContent { inode, .. }
+            | Self::SetExecutable { inode, .. } => Some(*inode),
+            Self::Conv(_)
+            | Self::Git(_)
+            | Self::Lease { .. }
+            | Self::Fork { .. }
+            | Self::Merge { .. }
+            | Self::Mr(_)
+            | Self::Comment(_)
+            | Self::Page(_) => None,
+        }
+    }
+
     pub fn changes_files(&self) -> bool {
         matches!(
             self,

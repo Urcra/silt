@@ -13,6 +13,7 @@ use crate::delta::{Author, CommentOp, CommentTarget, Content, Delta, MrOp, Op, S
 
 mod files;
 mod log;
+mod marks;
 mod snapshot;
 mod turns;
 
@@ -20,6 +21,8 @@ use files::Files;
 pub use files::{MemoryFiles, NewFile, ReadFile, file_hash};
 use log::Log;
 pub use log::ReadCovered;
+use marks::LazyMarks;
+pub use marks::{CommitMark, Marks, MrMarks, ReadMarks, ThreadMarks, thread_digest};
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_files};
 use turns::Turns;
 
@@ -461,6 +464,8 @@ pub struct Family {
     /// every snapshot, which made recording a long session quadratic, and a
     /// snapshot needn't read the log whole (ADR 0117).
     logged: Vec<snapshot::Logged>,
+    /// Where threads were imported, prompted, committed and merged.
+    marks: LazyMarks,
     tree_changes: u64,
 }
 
@@ -1182,6 +1187,54 @@ pub fn merge_requests_in(log: &[Delta]) -> Vec<MergeRequest> {
 }
 
 impl Family {
+    /// The marks, found the first time for a family read from a snapshot
+    /// taken before them.
+    fn marks(&self) -> &Marks {
+        self.marks.get(|covered| self.log.since(covered).unwrap_or(&[]))
+    }
+
+    /// Whether the marks are known, or still to find from the stored
+    /// deltas, which [`Self::marks_reader`] does.
+    pub fn marks_known(&self) -> bool {
+        self.marks.is_known()
+    }
+
+    /// How to find the marks of the deltas the snapshot covers, and how
+    /// many it covers, while they aren't known: on a thread of its own,
+    /// for [`Self::give_marks`].
+    pub fn marks_reader(&self) -> Option<(usize, ReadMarks)> {
+        self.marks.reader()
+    }
+
+    /// Takes the marks [`Self::marks_reader`] found for the first
+    /// `covered` deltas, unless they're known by now.
+    pub fn give_marks(&mut self, covered: usize, marks: Marks) {
+        let log = &self.log;
+        self.marks.give(covered, marks, |covered| log.since(covered).unwrap_or(&[]));
+    }
+
+    /// Where `thread` was imported and prompted, without reading the log.
+    pub fn thread_marks(&self, thread: ThreadId) -> Option<&ThreadMarks> {
+        self.marks().thread(thread)
+    }
+
+    /// The commits the family's threads were at, in the log's order,
+    /// without reading the log.
+    pub fn commit_marks(&self) -> &[CommitMark] {
+        self.marks().commits()
+    }
+
+    /// The files a delta in one version and not the other changed, without
+    /// reading the log: a file no such delta changed is the same in both.
+    pub fn touched_between(&self, before: &VersionVector, after: &VersionVector) -> HashSet<InodeId> {
+        self.marks().touched_between(before, after)
+    }
+
+    /// How the merge request `mr` was merged, without reading the log.
+    pub fn mr_marks(&self, mr: DeltaId) -> Option<&MrMarks> {
+        self.marks().mr(mr)
+    }
+
     pub fn conversation(&self, thread: ThreadId) -> impl DoubleEndedIterator<Item = &Delta> {
         self.threads.get(&thread).into_iter().flat_map(|state| state.conversation.iter().map(|index| &self.log.all()[*index]))
     }
@@ -1536,6 +1589,7 @@ impl Family {
         if let Op::Conv(crate::delta::ConvOp::SessionStarted { session, cwd, .. }) = &delta.op {
             self.session_cwds.insert(session.clone(), cwd.clone());
         }
+        self.marks.record(&delta);
         self.log.push(delta);
     }
 }

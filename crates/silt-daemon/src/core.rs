@@ -401,6 +401,8 @@ pub struct Core {
     pub(crate) digests: HashMap<FamilyId, crate::digest::Digest>,
     pub(crate) waiting: crate::loading::Waiting,
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
+    /// Families whose marks are being found off the turn (#710).
+    pub(crate) marking: HashSet<FamilyId>,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
     /// Where deltas are appended, and what others appended is noticed
@@ -1058,6 +1060,7 @@ impl Core {
             digests: HashMap::new(),
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
+            marking: HashSet::new(),
             stale_digests: Vec::new(),
             side,
             other,
@@ -1893,7 +1896,8 @@ impl Core {
             }
             Request::MrList { thread } => to_response(self.mr_list(thread.as_deref())),
             Request::MrShow { mr, hide_git, hide_others } => {
-                to_response(self.mr_show(&mr, Hide { git: hide_git, others: hide_others }))
+                self.mr_show_asked(&mr, Hide { git: hide_git, others: hide_others }, reply);
+                return;
             }
             Request::MrApprove { mr, keep } => to_response(self.mr_approve(&mr, &keep).await),
             Request::MrDecline { mr, reason } => to_response(self.mr_decline(&mr, reason).await),
@@ -3829,6 +3833,11 @@ impl Core {
         let Some((covered, outdated)) = self.families.snapshotted(&family_id) else {
             return;
         };
+        // Its marks are found off the turn first (#710).
+        if let Some((marked, read)) = self.families.loaded(&family_id).and_then(silt_log::Family::marks_reader) {
+            self.find_marks(family_id, marked, read);
+            return;
+        }
         let Some(family) = self.families.loaded_mut(&family_id) else {
             return;
         };
@@ -4425,22 +4434,7 @@ pub(crate) fn based_chars(bases: &mut dyn BaseText, op: &Op) -> usize {
 }
 
 pub(crate) fn touched_inode(delta: &Delta) -> Option<InodeId> {
-    match &delta.op {
-        Op::Create { .. } => Some(InodeId(delta.span.first())),
-        Op::Move { inode, .. }
-        | Op::Delete { inode }
-        | Op::Text { inode, .. }
-        | Op::SetContent { inode, .. }
-        | Op::SetExecutable { inode, .. } => Some(*inode),
-        Op::Conv(_)
-        | Op::Git(_)
-        | Op::Lease { .. }
-        | Op::Fork { .. }
-        | Op::Merge { .. }
-        | Op::Mr(_)
-        | Op::Comment(_)
-        | Op::Page(_) => None,
-    }
+    delta.op.touched_inode(delta.span.first())
 }
 
 /// Whether a file's modification time can be trusted to change with its

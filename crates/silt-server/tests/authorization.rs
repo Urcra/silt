@@ -2051,3 +2051,49 @@ async fn an_artifacts_routes_grants_meta_and_pins_follow_the_thread() {
     let refused = person("erin").send(person("erin").request(Method::PUT, "/v1/me/artifact-pins").json(&pin)).await;
     assert_eq!(refused, StatusCode::NOT_FOUND, "erin can't pin what she can't read");
 }
+
+#[tokio::test]
+async fn the_hosted_app_shows_a_merge_requests_changes_a_writers_device_handed_over() {
+    const FORK: ThreadId = ThreadId(304);
+    let mut world = world(Visibility::Org).await;
+    let person = |name: &str| &world.people.iter().find(|(person, _)| *person == name).expect("a person").1;
+    let (bobs, carols) = (person("bob"), person("carol"));
+    let info = ThreadInfo {
+        id: FORK,
+        family: FAMILY,
+        repo: REPO.into(),
+        created_ms: 3,
+        lease: None,
+        owner: String::new(),
+        collaborators: Vec::new(),
+    };
+    assert_eq!(bobs.send(bobs.request(Method::POST, "/v1/threads").json(&info)).await, StatusCode::NO_CONTENT);
+    let family = &mut world.family;
+    let head = family.thread_head(THREAD);
+    let forked = applied(family, family.delta(ActorId(500), FORK, Author::User, 0, head, Op::Fork { from: THREAD }));
+    let opened = Op::Mr(silt_log::MrOp::Opened { target: THREAD, title: "Quiet work".into(), summary: "a quiet file".into() });
+    let opened = applied(family, family.delta(ActorId(500), FORK, Author::User, 0, forked.span.last().into(), opened));
+    assert_eq!(bobs.push(vec![forked, opened]).await, StatusCode::OK);
+    let mr = opened_id(family).to_string();
+    let digest = family.thread_marks(THREAD).expect("the target's marks").digest();
+
+    let view = |diff: &str| silt_proto::KeptMrView {
+        target_digest: digest,
+        open: true,
+        diff: diff.into(),
+        conflicts: Vec::new(),
+        binary_conflicts: Vec::new(),
+        files: vec![("quiet.rs".into(), "a hash".into())],
+    };
+    let keep = |client: &Client, diff: &str| client.request(Method::PUT, &format!("/v1/mrs/{mr}/view")).json(&view(diff));
+    assert_eq!(carols.send(keep(carols, "made up")).await, StatusCode::NOT_FOUND, "someone who only reads it");
+    assert_eq!(bobs.send(keep(bobs, "+quiet\n")).await, StatusCode::NO_CONTENT, "the fork's owner");
+
+    // No device is online, and the page shows the changes all the same.
+    let alice = Browser::sign_in(&world.alice, "alice").await;
+    let (status, shown) = alice.get(&format!("/mrs/{mr}")).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["diff"].as_str(), Some("+quiet\n"), "{shown}");
+    assert_eq!(shown["files"][0]["path"].as_str(), Some("quiet.rs"));
+    assert_eq!(shown["files"][0]["seen"], false);
+}

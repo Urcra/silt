@@ -1114,7 +1114,8 @@ impl Core {
         let head = silt_log::thread_head_in(&family.log()[..end], family.graph(), thread);
         // Reverting to it removes what wasn't there then, and the files
         // the thread started from were, whenever they were read.
-        Some(silt_log::with_first_scan(family.log(), family.graph(), thread, &head))
+        let scanned = family.thread_marks(thread).and_then(silt_log::ThreadMarks::first_scan_end);
+        Some(family.graph().minimize(head.ids().iter().copied().chain(scanned)))
     }
 
     /// [`Self::turn_point`], with the thread's last conversation delta by

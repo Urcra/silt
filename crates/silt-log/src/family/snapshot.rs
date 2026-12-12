@@ -8,13 +8,18 @@ use serde::{Deserialize, Serialize};
 use silt_crdt::{CausalGraph, FileTree, InodeId};
 use silt_types::{BlobHash, DeltaId, ThreadId};
 
-use super::{Family, FileState, Files, Log, NewFile, ReadCovered, ReadFile, ThreadState, Turns};
+use super::{Family, FileState, Files, LazyMarks, Log, Marks, NewFile, ReadCovered, ReadFile, ReadMarks, ThreadState, Turns};
 use crate::delta::{Delta, SessionRef};
 
 /// The encoding of [`Family::snapshot`]: the tree, an index of the files'
 /// states, stored apart, and the rest (ADR 0116), with content held by
-/// reference to a blob or not recorded (ADR 0146).
-pub const SNAPSHOT_FORMAT: i64 = 7;
+/// reference to a blob or not recorded (ADR 0146), and the threads' marks
+/// after the rest (#654).
+pub const SNAPSHOT_FORMAT: i64 = 8;
+
+/// [`SNAPSHOT_FORMAT`] before the marks, which are found again from the log
+/// when one in it is read.
+const BEFORE_MARKS: i64 = 7;
 
 /// About how many bytes a family's projection takes for each delta of its
 /// log: its causal graph, threads, turns and files.
@@ -30,11 +35,16 @@ const FILES_WITHIN: i64 = 5;
 
 /// Whether a snapshot in `format` can be read; one that can't is replayed.
 pub fn is_readable_format(format: i64) -> bool {
-    format == SNAPSHOT_FORMAT || format == BEFORE_BLOB_TEXT || format == FILES_WITHIN
+    format == SNAPSHOT_FORMAT || format == BEFORE_MARKS || format == BEFORE_BLOB_TEXT || format == FILES_WITHIN
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
+    /// A snapshot taken before the marks were kept: they're found from
+    /// the log it covers, and handed to
+    /// [`Family::from_snapshot_unread_marked`].
+    #[error("the snapshot was taken before marks were kept")]
+    Unmarked,
     #[error("the snapshot could not be decoded")]
     Decode(#[from] postcard::Error),
     #[error("the stored deltas are not the ones the snapshot was taken of")]
@@ -55,7 +65,7 @@ pub struct TakenSnapshot {
 /// they're all there before reading it.
 pub fn snapshot_files(snapshot: &[u8], format: i64) -> Result<Vec<BlobHash>, SnapshotError> {
     match format {
-        SNAPSHOT_FORMAT | BEFORE_BLOB_TEXT => {
+        SNAPSHOT_FORMAT | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
             let (_, after) = framed(snapshot)?;
             let (index, _) = framed(after)?;
             let index: Vec<(InodeId, BlobHash)> = postcard::from_bytes(index)?;
@@ -75,9 +85,11 @@ struct Written<'a> {
     turns: &'a HashMap<SessionRef, Turns>,
     session_cwds: &'a HashMap<SessionRef, String>,
     log: &'a [Logged],
+    marks: &'a Marks,
 }
 
-/// [`Written`], read back: postcard keeps fields in order.
+/// [`Written`] but its marks, read back: postcard keeps fields in order, so
+/// the marks follow these in [`SNAPSHOT_FORMAT`].
 #[derive(Deserialize)]
 struct Rest {
     graph: CausalGraph,
@@ -92,6 +104,8 @@ struct Read {
     tree: FileTree,
     files: Files,
     rest: Rest,
+    /// None in a format before them.
+    marks: Option<Marks>,
 }
 
 impl Read {
@@ -101,13 +115,14 @@ impl Read {
         let (tree, after) = framed(snapshot)?;
         let (files, rest) = framed(after)?;
         let files = match (format, read) {
-            (SNAPSHOT_FORMAT | BEFORE_BLOB_TEXT, Some(read)) => Part::Index(files, read),
-            (SNAPSHOT_FORMAT | BEFORE_BLOB_TEXT, None) => return Err(SnapshotError::Format(format)),
+            (SNAPSHOT_FORMAT | BEFORE_MARKS | BEFORE_BLOB_TEXT, Some(read)) => Part::Index(files, read),
+            (SNAPSHOT_FORMAT | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => return Err(SnapshotError::Format(format)),
             (FILES_WITHIN, read) => Part::Within(files, read),
             (other, _) => return Err(SnapshotError::Format(other)),
         };
-        let (tree, files, rest) = decode_apart(tree, files, rest);
-        Ok(Self { tree: tree?, files: files?, rest: rest? })
+        let (tree, files, rest) = decode_apart(tree, files, rest, format == SNAPSHOT_FORMAT);
+        let (rest, marks) = rest?;
+        Ok(Self { tree: tree?, files: files?, rest, marks })
     }
 
     fn encode(tree: &FileTree, index: &[(InodeId, BlobHash)], rest: &Written<'_>) -> Result<Vec<u8>, postcard::Error> {
@@ -147,20 +162,31 @@ fn framed(bytes: &[u8]) -> Result<(&[u8], &[u8]), postcard::Error> {
     Ok(rest.split_at(length))
 }
 
+type DecodedRest = Decoded<(Rest, Option<Marks>)>;
+
+/// The rest, and the marks after it when `marked`.
+fn decode_rest(rest: &[u8], marked: bool) -> DecodedRest {
+    if !marked {
+        return Ok((postcard::from_bytes(rest)?, None));
+    }
+    let (rest, marks) = postcard::take_from_bytes(rest)?;
+    Ok((rest, Some(postcard::from_bytes(marks)?)))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>, Decoded<Files>, Decoded<Rest>) {
+fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8], marked: bool) -> (Decoded<FileTree>, Decoded<Files>, DecodedRest) {
     std::thread::scope(|scope| {
         let tree = scope.spawn(|| FileTree::decode(tree));
         let files = scope.spawn(|| files.decode());
-        let rest = postcard::from_bytes(rest);
+        let rest = decode_rest(rest, marked);
         (tree.join().expect("decoding doesn't panic"), files.join().expect("decoding doesn't panic"), rest)
     })
 }
 
 /// A browser's replica has no threads to decode on.
 #[cfg(target_arch = "wasm32")]
-fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8]) -> (Decoded<FileTree>, Decoded<Files>, Decoded<Rest>) {
-    (FileTree::decode(tree), files.decode(), postcard::from_bytes(rest))
+fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8], marked: bool) -> (Decoded<FileTree>, Decoded<Files>, DecodedRest) {
+    (FileTree::decode(tree), files.decode(), decode_rest(rest, marked))
 }
 
 /// A delta of the log, told apart from a different one stored under the
@@ -208,6 +234,7 @@ impl Family {
             turns: &self.turns,
             session_cwds: &self.session_cwds,
             log: &self.logged,
+            marks: self.marks.get(|covered| self.log.since(covered).unwrap_or(&[])),
         };
         let files = self.files.unstored()?;
         self.tree.seal();
@@ -281,7 +308,7 @@ impl Family {
         stored: &mut Vec<Delta>,
         read: Option<ReadFile>,
     ) -> Result<Self, SnapshotError> {
-        let read = Read::decode(snapshot, format, read)?;
+        let mut read = Read::decode(snapshot, format, read)?;
         // Only deltas stored under one id need their contents told apart;
         // the store never holds two.
         let mut ids = HashSet::with_capacity(stored.len());
@@ -305,7 +332,8 @@ impl Family {
             .enumerate()
             .filter_map(|(index, delta)| held.next_if_eq(&index).map(|_| delta))
             .collect();
-        Ok(Self::restored(read, Log::from(log)))
+        let marks = read.marks.take().unwrap_or_else(|| Marks::of(&log));
+        Ok(Self::restored(read, LazyMarks::known(marks), Log::from(log)))
     }
 
     /// The family `snapshot` was taken of, when the first `stored` deltas
@@ -320,17 +348,47 @@ impl Family {
         read: ReadCovered,
         files: Option<ReadFile>,
     ) -> Result<Self, SnapshotError> {
-        let snapshot = Read::decode(snapshot, format, files)?;
+        let mut snapshot = Read::decode(snapshot, format, files)?;
         let log = &snapshot.rest.log;
         if log.len() != stored || log.last().map(|logged| logged.id) != Some(last) {
             return Err(SnapshotError::Mismatch);
         }
         let covered = log.len();
-        Ok(Self::restored(snapshot, Log::unread(covered, read)))
+        // Marks found again from the log here would keep it.
+        let Some(marks) = snapshot.marks.take() else {
+            return Err(SnapshotError::Unmarked);
+        };
+        Ok(Self::restored(snapshot, LazyMarks::known(marks), Log::unread(covered, read)))
     }
 
-    fn restored(read: Read, log: Log) -> Self {
-        let Read { tree, files, mut rest } = read;
+    /// [`Self::from_snapshot_unread`] for a snapshot taken before marks
+    /// were kept: `marks` finds those of the deltas it covers when they're
+    /// first asked for, or hands them over ([`Self::marks_reader`]), so the
+    /// log stays unread (#710).
+    pub fn from_snapshot_unread_marked(
+        snapshot: &[u8],
+        format: i64,
+        stored: usize,
+        last: DeltaId,
+        read: ReadCovered,
+        files: Option<ReadFile>,
+        marks: ReadMarks,
+    ) -> Result<Self, SnapshotError> {
+        let mut snapshot = Read::decode(snapshot, format, files)?;
+        let log = &snapshot.rest.log;
+        if log.len() != stored || log.last().map(|logged| logged.id) != Some(last) {
+            return Err(SnapshotError::Mismatch);
+        }
+        let covered = log.len();
+        let marks = match snapshot.marks.take() {
+            Some(known) => LazyMarks::known(known),
+            None => LazyMarks::unread(covered, marks),
+        };
+        Ok(Self::restored(snapshot, marks, Log::unread(covered, read)))
+    }
+
+    fn restored(read: Read, marks: LazyMarks, log: Log) -> Self {
+        let Read { tree, files, mut rest, .. } = read;
         // Decoded a part at a time, which grew it to up to twice its length.
         rest.log.shrink_to_fit();
         Self {
@@ -342,6 +400,7 @@ impl Family {
             session_cwds: rest.session_cwds,
             log,
             logged: rest.log,
+            marks,
             ..Self::default()
         }
     }
@@ -401,6 +460,70 @@ mod tests {
 
     fn text(family: &Family, inode: InodeId) -> Option<FileView> {
         family.file(inode)
+    }
+
+    #[test]
+    fn marks_are_read_with_the_snapshot_and_found_again_from_the_log_in_the_format_before() {
+        let files = MemoryFiles::default();
+        let mut family = Family::new();
+        let create = Op::Create {
+            kind: silt_crdt::InodeKind::File,
+            parent: Parent::Root,
+            name: "a".into(),
+            content: Content::Empty,
+            executable: false,
+        };
+        let imported = family.delta(ActorId(1), THREAD, Author::Import, 0, family.thread_head(THREAD), create);
+        family.apply(imported.clone(), &mut HashMap::new()).expect("applies");
+        let session = SessionRef { agent: "claude-code".into(), id: "s".into() };
+        let prompt = write(&mut family, Op::Conv(ConvOp::Turn { session, mark: crate::delta::TurnMark::PromptSubmitted }));
+        let stored = family.log().to_vec();
+        let snapshot = take(&mut family, &files);
+        let marks = family.thread_marks(THREAD).cloned().expect("marked");
+        assert_eq!(marks.imported(), Some(imported.span.last()));
+        assert_eq!(marks.first_scan_end(), Some(imported.span.last()));
+        assert_eq!(marks.prompts(), [prompt.span.first()]);
+
+        let last = stored[1].span.first();
+        let covered = stored.clone();
+        let unread = Family::from_snapshot_unread(
+            &snapshot,
+            SNAPSHOT_FORMAT,
+            2,
+            last,
+            Box::new(move || covered.clone()),
+            Some(files.reader()),
+        )
+        .expect("the snapshot covers them");
+        assert_eq!(unread.thread_marks(THREAD), Some(&marks));
+        assert!(!unread.log_decoded(), "the marks are read without the log");
+
+        let without = postcard::to_allocvec(family.marks()).expect("encodes").len();
+        let before = &snapshot[..snapshot.len() - without];
+        let covered = stored.clone();
+        let refused =
+            Family::from_snapshot_unread(before, BEFORE_MARKS, 2, last, Box::new(move || covered.clone()), Some(files.reader()));
+        assert!(matches!(refused, Err(SnapshotError::Unmarked)), "marks found here would keep the log");
+        let covered = stored.clone();
+        let marked = Family::from_snapshot_unread_marked(
+            before,
+            BEFORE_MARKS,
+            2,
+            last,
+            Box::new(move || covered.clone()),
+            Some(files.reader()),
+            {
+                let stored = stored.clone();
+                std::sync::Arc::new(move || Marks::of(&stored))
+            },
+        )
+        .expect("the snapshot covers them");
+        assert!(!marked.marks_known(), "found when first asked for");
+        assert_eq!(marked.thread_marks(THREAD), Some(&marks));
+        assert!(!marked.log_decoded(), "the marks found from the store leave the log unread");
+        let mut rest = stored;
+        let replayed = Family::from_snapshot(before, BEFORE_MARKS, &mut rest, Some(files.reader())).expect("matches");
+        assert_eq!(replayed.thread_marks(THREAD), Some(&marks));
     }
 
     #[test]
@@ -551,13 +674,10 @@ mod tests {
         let mut family = Family::new();
         let (a, mut stored) = file(&mut family, "a", "alpha\n");
         stored.push(say(&mut family, "said"));
-        let rest = Written {
-            graph: &family.graph,
-            threads: &family.threads,
-            turns: &family.turns,
-            session_cwds: &family.session_cwds,
-            log: &family.log().iter().map(|delta| Logged::of(delta).expect("encodes")).collect::<Vec<_>>(),
-        };
+        // The rest as written before the marks followed it: postcard encodes
+        // a tuple as it does a struct of the same fields.
+        let logged: Vec<Logged> = family.log().iter().map(|delta| Logged::of(delta).expect("encodes")).collect();
+        let rest = (&family.graph, &family.threads, &family.turns, &family.session_cwds, &logged);
         let mut old = Vec::new();
         for part in [
             postcard::to_allocvec(&family.tree).expect("encodes"),
