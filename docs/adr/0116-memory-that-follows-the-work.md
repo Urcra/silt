@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-23
+- Amended by: [ADR 0187](0187-freed-memory-goes-back-within-seconds.md) (memory freed is handed back after any large free, not only after an unload)
 
 ## Context
 A daemon on a machine with 69 families held 7.2 GB, all of it heap, from its first minutes on. Four families were most of it: one of 805 MB of files when stored, three of 236 to 264 MB.
