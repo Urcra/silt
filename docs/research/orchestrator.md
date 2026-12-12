@@ -195,6 +195,8 @@ The designs above start from a thread: someone opens a lead and gives it a task.
 - **It makes schedules itself,** when the person asks it to.
 - **It reads the memory everywhere.**
 - **One machine is enough for the first version.**
+- **Sharing and purging are off, behind a warning,** as widening reach is: making a thread visible to the server, making a read-only link, and purging from the trash.
+- **A schedule belongs to one machine.** It runs there and nowhere else. Someone who wants it on several machines asks the assistant to set it up on each.
 
 ### How it could work
 
@@ -220,6 +222,7 @@ The designs above start from a thread: someone opens a lead and gives it a task.
   - open merge requests, and decide them;
   - push and open pull requests through plugins;
   - make and change schedules.
+- **Sharing and purging are grants apart, off, each with a warning.** Making a private thread visible to everyone on the server, making a read-only link ([ADR 0027](../adr/0027-read-only-links.md)) and purging a thread from the trash can't be taken back, and sharing is how private work would leave if hostile text misled the assistant. Moving a thread to the trash can be undone, and is an ordinary grant.
 - **Widening reach is a grant apart, off, with a warning.** A thread may ask for more folders ([ADR 0102](../adr/0102-agents-ask-for-folders.md)), another host, or a plugin call's approval. When the assistant answers for a thread it started, its own work gets out of the sandbox by another route. Turning the grant on shows what that means: hostile text a thread read could then reach files and hosts the workspace's sandbox was keeping from it, with nobody asked. An org can refuse the grant.
 - **Never, whatever is granted:**
   - a workspace's settings, rules, defaults and environment, and which agents it allows;
@@ -234,10 +237,11 @@ The designs above start from a thread: someone opens a lead and gives it a task.
 - [ADR 0010](../adr/0010-forks-pulls-and-merge-requests.md): a fork comes back only after approval. With the grant, the assistant approves, perhaps work it started itself. The log should say an approval was the assistant's, for whom.
 - Both are grants of their own, off until the person turns them on. The person decided both are in the first version, and that the assistant may approve a merge request it opened.
 
-**Any machine answers; one machine holds the duty.**
+**Any machine answers, and each machine does its own unattended work.**
 - **A question is answered where it's asked:** by the daemon whose page is open. From the hosted app or a phone, by the machine the person names as home, else any online one where the assistant is on.
 - **Several machines at once works because no session holds the state.** The stream and the memory are synced records, and exchanges appended on two machines merge as any log does. Each exchange says which machine, agent and model answered.
-- **Unattended work must happen once.** Events and schedules are handled by one machine per workspace, which holds a lease as a thread's is held ([ADR 0009](../adr/0009-sync-and-handoff.md)). The person orders the machines, and when the holder is gone the next takes the lease. With no server there is one machine and no lease to pass.
+- **Nothing is passed between machines.** A schedule runs on the machine it was made on. An event wakes the assistant on the machine where it happened: a thread's events on the machine running it, and a merge request's or a comment's on the machine holding the thread's lease, which is one machine already ([ADR 0009](../adr/0009-sync-and-handoff.md)). A report from a thread started elsewhere comes back to the machine that started it, as an ask's does. So nothing runs twice, with no new lease.
+- **A machine that is off does nothing,** and no other machine does its work for it. The server still tells the person what waits, through the inbox, as today.
 - **Per machine:** whether the assistant runs there, and its agent and model when the workspace's choice isn't signed in there. It must still be one the workspace allows.
 
 **It speaks first, and a wake costs nothing until a model is needed.**
@@ -246,10 +250,11 @@ The designs above start from a thread: someone opens a lead and gives it a task.
 - **What it says** goes in the stream, in the inbox as a new kind, and out as a push.
 
 **Schedules.**
-- A schedule is a record of the workspace: a prompt, when, a time zone and which machines may run it. It syncs with the stream.
+- A schedule is one machine's: a prompt, when, a time zone and the workspace. It's kept in that machine's store and runs there. Each fire is an exchange in the stream, marked as scheduled.
 - The person makes one in Settings or by asking the assistant, which makes it under its grant. Each schedule says who made it and from which exchange, and the person can pause or remove any.
-- It fires on the machine holding the duty. Each fire is an exchange in the stream, marked as scheduled.
-- A fire missed while every machine slept runs once on waking if it's recent enough, and is otherwise skipped and said so. Missed fires are never replayed one by one.
+- **On several machines, it's several schedules.** Asked to, the assistant makes one on each machine named, through the control channel, and each machine checks the grant itself. Each then runs by itself, so a task set up on two machines runs on both.
+- Each machine reports its schedules as it reports its agents, so Settings lists every machine's, and says which machine each is on.
+- A fire missed while the machine slept runs once on waking if it's recent enough, and is otherwise skipped and said so. Missed fires are never replayed one by one.
 - A scheduled prompt is not the person's fresh word. It runs with the grants as they stand, and what needs the person still waits for them.
 - **Vendors' terms differ on runs nobody prompted** ([ADR 0156](../adr/0156-no-automated-antigravity-on-personal-sign-ins.md), [ADR 0157](../adr/0157-re-enable-antigravity-asks-usage-and-auto-judge.md)). Each adapter says whether its agent, on this sign-in, may be started with no person prompting, and event and schedule wakes refuse those that may not.
 
@@ -276,16 +281,16 @@ The designs above start from a thread: someone opens a lead and gives it a task.
 2. A pinned place in the sidebar and a tab on the phone: the stream, beside what's running and what needs the person.
 3. Push when it has something to say.
 4. The desktop app's global shortcut and quick window, and a one-shot CLI question.
-5. Messaging apps, as plugins, after the first version. Each needs an inbound export in the plugin model, pairing that refuses by default, and the duty's machine as its listener.
+5. Messaging apps, as plugins, after the first version. Each needs an inbound export in the plugin model, pairing that refuses by default, and one machine the person names as its listener.
 
 ### How this changes the recommendation
 The assistant is design A's lead made permanent and given a front door. It needs the same parts 1 to 8. A lead thread stays useful for one large task split up inside a project, and the assistant can start one.
 
 It can come in four steps, each useful alone:
-1. **Ask.** The shared session, the assistant as a caller with the read class, the stream, the workspace's memory, and the palette, on one machine. One machine is the whole first version, so the lease waits for step 4.
+1. **Ask.** The shared session, the assistant as a caller with the read class, the stream, the workspace's memory, and the palette, on one machine. One machine is the whole first version.
 2. **Act.** The grants and the never list, with starting and steering threads on this machine.
 3. **Speak first.** The gate, the inbox kind and push, then schedules.
-4. **Several machines.** Answering anywhere, the duty's lease, and starting threads on other machines as parts 1 to 3 land.
+4. **Several machines.** Answering anywhere, schedules made on another machine, and starting threads on other machines as parts 1 to 3 land.
 
 ## Open questions
 
@@ -299,17 +304,7 @@ It can come in four steps, each useful alone:
 5. **Which use comes first.** Answered: the long-lived assistant, below.
 6. **Cloud sessions as a place to run** ([ADR 0040](../adr/0040-cloud-sessions-from-the-web-ui.md)), beside the person's machines.
 
-For the assistant, after the decisions above:
-
-7. **Actions that show work to others, or destroy it.** Three things a person can do differ from the rest, in that a mistake can't be taken back:
-   - making a private thread visible to everyone on the server;
-   - making a read-only link ([ADR 0027](../adr/0027-read-only-links.md)), which anyone holding it opens without signing in;
-   - purging a thread from the trash, which removes it for good.
-
-   Sharing is also how private work would leave if hostile text misled the assistant. They could be ordinary grants, off behind a warning as widening reach is, or on the list no grant reaches. Moving a thread to the trash can be undone, so it would be an ordinary grant either way.
-8. **When the machine doing the unattended work goes away.** This matters once the assistant runs on several machines. One of them runs the schedules and reacts to events, so that a daily task runs once and not once per machine. When that machine is shut down:
-   - **another takes over by itself** after a few minutes, in the order the person set, and schedules keep running. Work may then start on a machine the person didn't expect, perhaps on another agent, and a short network drop can move it;
-   - **or nothing runs until the person says.** They're told the machine is gone and schedules are paused, with a button to move the work to another machine.
+The assistant's own questions are answered, under [Decided so far](#decided-so-far-with-the-person). One follows from the last answer and wasn't asked: events are handled on the machine where they happen, as schedules are, which is this note's reading of "machine specific" and not the person's words.
 
 ## Sources
 Fetched 2026-12-12 unless dated.
