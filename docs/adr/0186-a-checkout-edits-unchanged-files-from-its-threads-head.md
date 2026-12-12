@@ -27,3 +27,4 @@ The check walks back from the last-matched version only to the file's latest cha
 - With recording linear, a large change is recorded 256 files a turn instead of 1,024 (#599). The files' side's longest event while a command moves 9,000 files went from 347 to 393 ms down to 174 to 203 ms.
 - Deltas keep the wire format they had. Older daemons and servers take them as they are, and the protocol is unchanged.
 - `Bridge::is_own` counts text edits by the checkout's actor as its own, as well as those by `file_actor`.
+- A fork's edit and a source's edit to the same file, merged either way, give the same text as before. Tests in `silt-checkout` merge them with the old way of picking parents and the new, and get the same text. One thing can differ: two concurrent inserts at exactly the same place are ordered by their actors, so their order may differ from what `file_actor` would have given. Every replica still orders them alike.
