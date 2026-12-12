@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use silt_types::{ActorId, DeltaId, Lamport};
 
+mod move_log;
+
+use move_log::MoveLog;
+
 /// A file or directory, named by the delta that created it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct InodeId(pub DeltaId);
@@ -81,7 +85,7 @@ struct LogEntry {
 pub struct FileTree {
     kinds: HashMap<InodeId, InodeKind>,
     placements: HashMap<InodeId, Placement>,
-    log: Vec<LogEntry>,
+    log: MoveLog,
 }
 
 impl FileTree {
@@ -140,7 +144,7 @@ impl FileTree {
 
     pub fn apply(&mut self, event: &TreeEvent) -> Result<(), TreeError> {
         let stamp = Stamp::from(event.id);
-        if self.log.binary_search_by(|entry| entry.stamp.cmp(&stamp)).is_ok() {
+        if self.log.contains(stamp) {
             return Ok(());
         }
         let (inode, parent, name) = match &event.op {
@@ -171,20 +175,43 @@ impl FileTree {
 
     /// The tree as of the version containing exactly the ids for which
     /// `contains` holds: the move log replayed without later operations.
+    /// It is a view, with no log of its own, so it's read, not applied to.
     pub fn at(&self, contains: impl Fn(DeltaId) -> bool) -> FileTree {
         let mut tree = FileTree {
             kinds: self.kinds.iter().filter(|(inode, _)| contains(inode.0)).map(|(inode, kind)| (*inode, *kind)).collect(),
             placements: HashMap::new(),
-            log: Vec::new(),
+            log: MoveLog::default(),
         };
-        for entry in &self.log {
+        self.log.for_each(|entry| {
             let id = DeltaId::new(entry.stamp.1, entry.stamp.0);
-            if contains(id) && tree.kinds.contains_key(&entry.inode) {
-                let redone = tree.do_move(entry.stamp, entry.inode, entry.target.clone());
-                tree.log.push(redone);
+            if contains(id) && tree.kinds.contains_key(&entry.inode) && tree.allowed(entry.inode, &entry.target) {
+                tree.placements.insert(entry.inode, entry.target.clone());
             }
-        }
+        });
         tree
+    }
+
+    /// The tree as [`Self::encode`] encodes it, its move log left encoded
+    /// (ADR 0188).
+    pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        let (kinds, rest) = postcard::take_from_bytes::<HashMap<InodeId, InodeKind>>(bytes)?;
+        let (placements, rest) = postcard::take_from_bytes::<HashMap<InodeId, Placement>>(rest)?;
+        let (len, rest) = postcard::take_from_bytes::<usize>(rest)?;
+        Ok(Self { kinds, placements, log: MoveLog::from_sealed(rest, len)? })
+    }
+
+    /// The tree encoded with postcard, as its `Serialize` does, without
+    /// decoding the move log's encoded entries.
+    pub fn encode(&self) -> Result<Vec<u8>, postcard::Error> {
+        let out = postcard::to_extend(&self.kinds, Vec::new())?;
+        let out = postcard::to_extend(&self.placements, out)?;
+        self.log.encode_into(out)
+    }
+
+    /// Encodes the move log's newest entries, which are kept decoded until
+    /// then: something that applies operations calls it now and then.
+    pub fn seal(&mut self) {
+        self.log.seal();
     }
 
     /// Every live file, symlink and directory by path. Names claimed by more
@@ -217,8 +244,7 @@ impl FileTree {
     }
 
     fn apply_in_order(&mut self, stamp: Stamp, inode: InodeId, target: Placement) {
-        let index = self.log.partition_point(|entry| entry.stamp < stamp);
-        let later: Vec<LogEntry> = self.log.drain(index..).collect();
+        let later = self.log.split_after(stamp);
         for entry in later.iter().rev() {
             self.undo(entry);
         }
@@ -412,6 +438,65 @@ mod tests {
 
     fn path_list(tree: &FileTree) -> Vec<String> {
         tree.paths().into_keys().collect()
+    }
+
+    fn moved_about() -> FileTree {
+        apply_all(&[
+            create(id(1, 0), InodeKind::Dir, Parent::Root, "src"),
+            create(id(1, 1), InodeKind::File, Parent::Dir(InodeId(id(1, 0))), "a.rs"),
+            mv(id(1, 2), id(1, 1), Parent::Root, "b.rs"),
+            create(id(1, 3), InodeKind::Dir, Parent::Root, "docs"),
+            mv(id(1, 4), id(1, 1), Parent::Dir(InodeId(id(1, 3))), "c.rs"),
+        ])
+    }
+
+    #[test]
+    fn a_sealed_move_log_encodes_as_serde_does_and_decodes_back() {
+        let mut tree = moved_about();
+        let serde = postcard::to_allocvec(&tree).expect("encodes");
+        assert_eq!(tree.encode().expect("encodes"), serde, "open");
+        tree.seal();
+        assert_eq!(tree.encode().expect("encodes"), serde, "sealed");
+        assert_eq!(postcard::to_allocvec(&tree).expect("encodes"), serde, "serde reads the sealed entries");
+        let decoded = FileTree::decode(&serde).expect("decodes");
+        assert_eq!(decoded.paths(), tree.paths());
+        let from_serde: FileTree = postcard::from_bytes(&serde).expect("decodes");
+        assert_eq!(from_serde.paths(), tree.paths());
+    }
+
+    #[test]
+    fn a_move_log_out_of_stamp_order_is_refused() {
+        let mut tree = moved_about();
+        let last = tree.log.split_after(Stamp::from(id(1, 3)));
+        tree.log.push(LogEntry { stamp: Stamp::from(id(1, 0)), ..last[0].clone() });
+        let mut encoded = postcard::to_extend(&tree.kinds, Vec::new()).expect("encodes");
+        encoded = postcard::to_extend(&tree.placements, encoded).expect("encodes");
+        encoded = postcard::to_extend(&tree.log.len(), encoded).expect("encodes");
+        tree.log.for_each(|entry| encoded = postcard::to_extend(entry, std::mem::take(&mut encoded)).expect("encodes"));
+        assert!(FileTree::decode(&encoded).is_err());
+        assert!(postcard::from_bytes::<FileTree>(&encoded).is_err());
+    }
+
+    #[test]
+    fn views_and_late_operations_read_a_sealed_log_as_an_open_one() {
+        let open = moved_about();
+        let mut sealed = moved_about();
+        sealed.seal();
+        for upto in 0..6 {
+            let within = |id: DeltaId| id.lamport.0 < upto;
+            assert_eq!(sealed.at(within).paths(), open.at(within).paths(), "as of {upto}");
+        }
+        let late = mv(id(2, 3), id(1, 1), Parent::Root, "late.rs");
+        let mut open = open;
+        open.apply(&late).expect("applies");
+        sealed.apply(&late).expect("applies");
+        assert_eq!(sealed.paths(), open.paths());
+        assert_eq!(sealed.log.len(), 6);
+        sealed.apply(&late).expect("a known operation is a no-op");
+        assert_eq!(sealed.log.len(), 6);
+        sealed.seal();
+        sealed.apply(&mv(id(1, 4), id(1, 1), Parent::Root, "again.rs")).expect("known, sealed");
+        assert_eq!(sealed.paths(), open.paths());
     }
 
     #[test]
