@@ -113,6 +113,11 @@ impl Daemon {
         Err(fail("the daemon never answered"))
     }
 
+    /// How it exited, if it did without being asked to.
+    pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.as_mut().and_then(|child| child.try_wait().ok().flatten())
+    }
+
     /// Asks the daemon to shut down and waits for it to exit.
     pub fn stop(mut self) -> Result<(), Exn<BenchError>> {
         self.shut_down()
