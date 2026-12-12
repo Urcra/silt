@@ -188,6 +188,9 @@ const VIEWS_KEPT: usize = 64;
 /// Copies of a family the hosted app reads, each for readers who may read
 /// the same deltas, kept per room.
 const BROWSED_KEPT: usize = 4;
+/// The longest a read waits for other people's pushes to be taken into the
+/// index; its reader's own, it waits for whole.
+const OTHERS_PUSHES: Duration = Duration::from_millis(50);
 /// Deltas stored past a family's snapshot that make it kept anew.
 const SNAPSHOT_EVERY: usize = 1000;
 /// A room's load that takes longer is logged with what it read.
@@ -403,10 +406,10 @@ struct Shared {
     /// they're answered, several at once; whoever reads or purges the index
     /// waits for what was queued first ([`Server::indexed`]).
     indexer: tokio::sync::mpsc::Sender<IndexJob>,
-    /// Pushes answered and pushes taken into the index, counted, so a reader
-    /// waits for those before it (#756).
-    pushes_answered: AtomicU64,
-    pushes_indexed: AtomicU64,
+    /// Each person's pushes answered and taken into the index, counted, so
+    /// they read what they pushed; someone else's read doesn't wait for
+    /// them (#756).
+    pushes: std::sync::Mutex<HashMap<UserId, (u64, u64)>>,
     took_in: Notify,
     /// Each user's latest visibility snapshot, with when it was taken.
     viewers: Mutex<HashMap<UserId, (VisibilityAt, Arc<Viewer>)>>,
@@ -486,8 +489,7 @@ impl Server {
                 waiters: Waiters::default(),
                 index: Mutex::new(index),
                 indexer,
-                pushes_answered: AtomicU64::new(0),
-                pushes_indexed: AtomicU64::new(0),
+                pushes: std::sync::Mutex::default(),
                 took_in: Notify::new(),
                 viewers: Mutex::new(HashMap::new()),
                 viewer_serial: std::sync::atomic::AtomicU64::new(0),
@@ -1149,20 +1151,13 @@ async fn push(
     let through = last + i64::try_from(stored.len()).unwrap_or(i64::MAX);
     // What the listing and visibility read is current as the push is
     // answered; its deltas are read for the index after (#756).
-    {
-        let mut index = server.shared.index.lock().await;
-        let digest = index.digest_mut(family);
-        if digest.note_stored(&stored, slot_ref.room.seq()) {
-            let digest = digest.clone();
-            index.absorb(family, digest);
-        }
-    }
+    server.shared.index.lock().await.note_stored(family, &stored, slot_ref.room.seq());
     slot_ref.stored += stored.iter().map(|delta| silt_log::stored_len(delta) as u64).sum::<u64>();
     slot_ref.weigh();
     slot_ref.last = through;
     if !stored.is_empty() {
         slot_ref.unindexed.push(Unindexed { deltas: stored.clone(), through, caller });
-        server.shared.pushes_answered.fetch_add(1, Ordering::Relaxed);
+        server.shared.pushes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(caller.user).or_default().0 += 1;
         let server = server.clone();
         tokio::spawn(async move { server.index_pushed(family).await });
     }
@@ -1177,6 +1172,9 @@ async fn push(
             let _ = bridge.send(family);
         }
         server.note_senders(&stored, caller).await;
+        if let Err(error) = server.notify(&stored, caller).await {
+            tracing::warn!(%error, "could not write notifications");
+        }
     }
     Ok(Json(PushReply { accepted: u64::try_from(outcome.accepted).unwrap_or(u64::MAX), seq: outcome.seq }))
 }
@@ -1307,7 +1305,7 @@ async fn search(
     if terms.is_empty() {
         return Ok(Json(SearchReply { hits: Vec::new() }));
     }
-    server.indexed().await;
+    server.indexed(caller.user).await;
     // Only the caller's threads are matched at all, and only a page of them,
     // so a common word doesn't fetch the whole index.
     let viewer = server.viewer(caller.user).await?;
@@ -1382,7 +1380,7 @@ async fn in_flight(
 ) -> Result<Json<InFlightReply>, ApiError> {
     let path = query.path.trim_matches('/');
     let active_since = now_ms() - ACTIVE_MS;
-    server.indexed().await;
+    server.indexed(caller.user).await;
     let rows = sqlx::query!(
         r#"SELECT t.id, u.name AS owner, th.path, th.last_ms,
                 CASE WHEN COALESCE(a.merged, 0) = 1 THEN 'merged'
@@ -1557,7 +1555,7 @@ impl Server {
     /// Whether `user` may read a delta that refers to blob `hash`.
     pub(crate) async fn readable_blob(&self, user: UserId, hash: BlobHash) -> Result<bool, ApiError> {
         // A push's references are written once it's answered.
-        self.indexed().await;
+        self.indexed(user).await;
         let references = index::blob_references(&self.shared.db, hash).await?;
         let viewer = self.viewer(user).await?;
         for (family, id) in references {
@@ -1995,46 +1993,60 @@ impl Server {
     }
 
     /// Takes the deltas of the family's pushes answered so far into its
-    /// index, in order, then notifies whoever they concern.
+    /// index, in order.
     async fn index_pushed(&self, family: FamilyId) {
         let Some(mut slot) = self.room(family).await else { return };
         let pending = std::mem::take(&mut slot.unindexed);
         if pending.is_empty() {
             return;
         }
-        let mut notes = Vec::with_capacity(pending.len());
+        let mut users = Vec::with_capacity(pending.len());
         for Unindexed { deltas, through, caller } in pending {
             let indexed = self.observe(family, &mut slot.index, &deltas, through).await;
             // Queued under the room's lock, so index writes keep the order of
             // their pushes and a purge can't come between.
             self.queue_index(indexed).await;
-            notes.push((deltas, caller));
+            users.push(caller.user);
         }
         drop(slot);
-        self.took_in_pushes(notes.len());
-        for (deltas, caller) in notes {
-            if let Err(error) = self.notify(&deltas, caller).await {
-                tracing::warn!(%error, "could not write notifications");
-            }
-        }
+        self.took_in_pushes(users);
     }
 
-    fn took_in_pushes(&self, count: usize) {
-        self.shared.pushes_indexed.fetch_add(count as u64, Ordering::Relaxed);
+    pub(crate) fn took_in_pushes(&self, users: impl IntoIterator<Item = UserId>) {
+        let mut pushes = self.shared.pushes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for user in users {
+            pushes.entry(user).or_default().1 += 1;
+        }
+        drop(pushes);
         self.shared.took_in.notify_waiters();
     }
 
-    /// Waits for the index rows of every push answered so far.
-    pub(crate) async fn indexed(&self) {
-        let answered = self.shared.pushes_answered.load(Ordering::Relaxed);
+    /// Waits for the index rows of `user`'s pushes answered so far, other
+    /// people's for at most [`OTHERS_PUSHES`], and what the writer was given
+    /// before: during someone's first push, another person's read doesn't
+    /// wait for all of it (#756).
+    pub(crate) async fn indexed(&self, user: UserId) {
+        let counts = || {
+            let pushes = self.shared.pushes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let own = pushes.get(&user).copied().unwrap_or_default();
+            let all = pushes.values().fold((0, 0), |(answered, indexed), (a, i)| (answered + a, indexed + i));
+            (own, all)
+        };
+        let ((own, _), (all, _)) = counts();
+        let deadline = tokio::time::Instant::now() + OTHERS_PUSHES;
         loop {
             let took_in = self.shared.took_in.notified();
             tokio::pin!(took_in);
             took_in.as_mut().enable();
-            if self.shared.pushes_indexed.load(Ordering::Relaxed) >= answered {
+            let ((_, own_indexed), (_, all_indexed)) = counts();
+            let others_done = all_indexed >= all || tokio::time::Instant::now() >= deadline;
+            if own_indexed >= own && others_done {
                 break;
             }
-            took_in.await;
+            match own_indexed >= own {
+                true => drop(tokio::time::timeout_at(deadline, took_in).await),
+                false => took_in.await,
+            }
         }
         self.written().await;
     }

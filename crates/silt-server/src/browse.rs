@@ -265,7 +265,7 @@ impl Readable {
     async fn rows(server: &Server, user: UserId, viewer: &Arc<Viewer>) -> Result<Self, ApiError> {
         // What the person reads is worked out from the index, which takes
         // pushes in after they're answered (#756).
-        server.indexed().await;
+        server.indexed(user).await;
         let rows = sqlx::query!(
             r#"SELECT t.id, t.family_id, t.repo, t.created_ms, t.visibility, u.name AS owner,
                COALESCE(l.device_id, t.made_on) AS "holder?: Vec<u8>"
@@ -588,7 +588,7 @@ async fn history_page(server: &Server, browser: &Browser, id: &str, page: &Page)
     if server.shared.index.lock().await.is_pending(row.family) {
         drop(server.room(row.family).await);
     }
-    server.indexed().await;
+    server.indexed(browser.user).await;
     let kept = kept_page(server, row.id, page).await?;
     if !page.whole {
         return Ok(kept);
@@ -1925,7 +1925,7 @@ async fn graph(
     for family in pending {
         drop(server.room(family).await);
     }
-    server.indexed().await;
+    server.indexed(browser.user).await;
     let threads: Vec<String> = shown.keys().map(|thread| crate::hex_upper(&crate::id_bytes(thread.0))).collect();
     let threads = serde_json::to_string(&threads).map_err(ServerError::from)?;
     let kinds = query

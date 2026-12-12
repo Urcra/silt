@@ -155,11 +155,11 @@ impl Server {
         // What pushes to these families queued is written before they're
         // indexed again; none can queue more while their rooms are held, and
         // what they haven't taken into the index yet is, as they're rebuilt.
-        let mut dropped_pushes = 0;
+        let mut dropped = Vec::new();
         for slot in slots.values_mut() {
-            dropped_pushes += std::mem::take(&mut slot.unindexed).len();
+            dropped.extend(std::mem::take(&mut slot.unindexed).into_iter().map(|pushed| pushed.caller.user));
         }
-        self.took_in_pushes(dropped_pushes);
+        self.took_in_pushes(dropped);
         self.written().await;
         let mut purged = self.shared.purged.lock().await;
         let mut now_purged = purged.clone();

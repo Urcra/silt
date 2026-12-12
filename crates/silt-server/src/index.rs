@@ -581,6 +581,42 @@ impl Index {
         self.through.insert(family, through);
     }
 
+    /// Takes in what a push stored as it's answered, before its deltas are
+    /// read for the index (#756): its family's `seq`, threads and forks
+    /// (`Digest::note_stored`), and the merge requests and comments its
+    /// notifications are worked out from.
+    pub(crate) fn note_stored(&mut self, family: FamilyId, deltas: &[Delta], seq: u64) {
+        let digest = self.families.entry(family).or_default();
+        if digest.note_stored(deltas, seq) {
+            let digest = digest.clone();
+            self.absorb(family, digest);
+        }
+        for delta in deltas {
+            let id = delta.span.first();
+            match &delta.op {
+                Op::Mr(MrOp::Opened { target, .. }) => {
+                    self.requests.insert(id, delta.thread);
+                    self.targets.insert(id, *target);
+                }
+                Op::Comment(CommentOp::Added { by, .. }) => {
+                    let people = self.comment_people.entry(id).or_default();
+                    if !people.contains(by) {
+                        people.insert(0, by.clone());
+                    }
+                }
+                Op::Comment(CommentOp::Replied { parent, by, .. }) => {
+                    let root = self.reply_roots.get(parent).copied().unwrap_or(*parent);
+                    self.reply_roots.insert(id, root);
+                    let people = self.comment_people.entry(root).or_default();
+                    if !people.contains(by) {
+                        people.push(by.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn digest(&self, family: FamilyId) -> Option<&Digest> {
         self.families.get(&family)
     }
