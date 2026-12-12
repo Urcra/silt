@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use silt_git::Repo;
 use silt_log::{BaseText, Delta, Family, ReadCovered, ReadFile, SNAPSHOT_FORMAT, is_readable_format, snapshot_files};
-use silt_store::{Snapshot, Store, StoredDeltas};
-use silt_types::{BlobHash, FamilyId};
+use silt_store::{DeltaReader, Snapshot, Store};
+use silt_types::{BlobHash, DeltaId, FamilyId};
 use tracing::warn;
 
 use crate::core::{CoreError, RepoBases};
@@ -80,20 +80,23 @@ fn is_outdated(snapshot: Option<&Snapshot>) -> bool {
     snapshot.is_some_and(|snapshot| snapshot.format != SNAPSHOT_FORMAT)
 }
 
-/// [`family`] for a hook capturing in its own process: the deltas its
-/// snapshot covers are decoded only if something reads the log, which a
-/// capture doesn't. Decoding them was most of a long family's load.
+/// [`family`] that leaves the deltas its snapshot covers unread until
+/// something reads the log, which a capture, a page of history and most
+/// views don't: decoding them was most of a long family's load. Only the
+/// deltas from the last it covers on are read; the rest are read from the
+/// store again when needed, rather than held meanwhile, which held a long
+/// family's whole store in memory (#650).
 pub(crate) async fn family_unread(store: &Store, family_id: FamilyId, repo: Option<&Repo>) -> Result<Loaded, CoreError> {
     let Some(repo) = repo else {
         return family(store, family_id, None).await;
     };
     let snapshot = usable(store, store.snapshot(family_id).await?);
-    let stored = Arc::new(store.stored_deltas(family_id).await?);
     if let Some(snapshot) = snapshot.as_ref()
-        && let Some(loaded) = unread(store, snapshot, &stored, repo)?
+        && let Some(loaded) = unread(store, family_id, snapshot, repo).await?
     {
         return Ok(loaded);
     }
+    let stored = store.stored_deltas(family_id).await?;
     let outdated = is_outdated(snapshot.as_ref());
     let (family, covered) = replay(
         snapshot.as_ref(),
@@ -106,24 +109,36 @@ pub(crate) async fn family_unread(store: &Store, family_id: FamilyId, repo: Opti
 
 /// The family `snapshot` was taken of, with the deltas it covers left
 /// unread, when they're the first of those stored, every one of them.
-fn unread(store: &Store, snapshot: &Snapshot, stored: &Arc<StoredDeltas>, repo: &Repo) -> Result<Option<Loaded>, CoreError> {
+async fn unread(store: &Store, family_id: FamilyId, snapshot: &Snapshot, repo: &Repo) -> Result<Option<Loaded>, CoreError> {
     let covered = usize::try_from(snapshot.covers).unwrap_or(usize::MAX);
-    if covered == 0 || covered > stored.len() {
-        return Ok(None);
-    }
-    let Some(last) = stored.decode(covered - 1..covered)?.first().map(|delta| delta.span.first()) else {
+    let Some(last_covered) = covered.checked_sub(1).and_then(|last| i64::try_from(last).ok()) else {
         return Ok(None);
     };
-    let reading = Arc::clone(stored);
-    let read: ReadCovered =
-        Box::new(move || reading.decode(0..covered).expect("deltas that were read from the store decode again"));
+    let tail = store.stored_deltas_in(family_id, last_covered..i64::MAX).await?;
+    let mut after = tail.decode(0..tail.len())?.into_iter();
+    let Some(last) = after.next().map(|delta| delta.span.first()) else {
+        return Ok(None);
+    };
+    let read = read_covered(store.delta_reader().clone(), family_id, covered, last);
     let files = Some(file_reader(store));
     let Ok(mut family) = Family::from_snapshot_unread(&snapshot.data, snapshot.format, covered, last, read, files) else {
         return Ok(None);
     };
-    apply_stored(&mut family, stored.decode(covered..stored.len())?, &mut RepoBases::new(repo, store.blobs()));
+    apply_stored(&mut family, after.collect(), &mut RepoBases::new(repo, store.blobs()));
     let outdated = is_outdated(Some(snapshot));
     Ok(Some(Loaded::Projected { family: Box::new(family), covered, outdated }))
+}
+
+/// Reads the family's first `covered` stored deltas again from the store,
+/// the last of them `last`, as they were when the family was loaded.
+pub(crate) fn read_covered(reader: DeltaReader, family_id: FamilyId, covered: usize, last: DeltaId) -> ReadCovered {
+    Box::new(move || {
+        let end = i64::try_from(covered).unwrap_or(i64::MAX);
+        let read = reader.stored_in(family_id, 0..end).and_then(|stored| stored.decode(0..covered));
+        let deltas = read.expect("deltas that were read from the store read again");
+        assert_eq!(deltas.last().map(|delta| delta.span.first()), Some(last), "the store holds the deltas the log was read from");
+        deltas
+    })
 }
 
 /// Applies deltas read from the store, skipping those that no longer apply.

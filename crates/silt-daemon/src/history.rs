@@ -126,7 +126,7 @@ impl Read {
                 reading.last_prompt = Some((index, shown.text.clone()));
             }
             let entry = shown.into_entry(index, delta.thread.to_string(), origin, time_ms, rewound);
-            self.entries.push((delta.span.first(), silt_proto::view::cut_for_page(&entry)));
+            self.entries.push((delta.span.first(), silt_proto::view::cut_owned(entry)));
         }
         if source == HistorySource::Own
             && let Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) = delta.op
@@ -192,6 +192,10 @@ pub(crate) struct WholeRead {
 }
 
 impl WholeRead {
+    fn into_read(self) -> (Read, Reading) {
+        (self.read, self.reading)
+    }
+
     /// The length of the family's log it was read at.
     pub(crate) fn version(&self) -> usize {
         self.version
@@ -219,9 +223,10 @@ fn read_items<'a>(items: impl IntoIterator<Item = (&'a Delta, HistorySource, boo
 
 /// `thread`'s history in `family`, read whole, as the loader reads it in a
 /// family it just loaded, before the core holds it.
+/// Its log isn't kept read whole, unless it was already.
 pub(crate) fn read_whole(family: &Family, thread: ThreadId) -> WholeRead {
-    let items = family.history(thread).into_iter().map(|item| (item.delta, item.source, item.rewound));
-    let (read, reading) = read_items(items);
+    let (read, reading) =
+        family.read_history(thread, |items| read_items(items.iter().map(|item| (item.delta, item.source, item.rewound))));
     WholeRead { thread, version: family.log_len(), read, reading }
 }
 
@@ -307,7 +312,11 @@ impl Core {
                 return history.clone();
             }
         }
-        let (read, reading) = read_items(self.history_items(thread));
+        let family_id = self.threads[&thread].family;
+        let (read, reading) = match self.families.get(&family_id) {
+            Some(family) => read_whole(family, thread).into_read(),
+            None => read_items(self.history_items(thread)),
+        };
         let history = match cache.remove(&thread) {
             Some(before) => before.history.grown(length, read),
             None => KeptHistory::new(length, read),

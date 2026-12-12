@@ -55,13 +55,7 @@ struct Slot {
     root: Option<PathBuf>,
     /// When something last used it, in milliseconds since `started`.
     used: AtomicU64,
-    /// About how much it takes held, as the store holds it; [`UNSIZED`]
-    /// until known. The loader reads it with the family, so a load from a
-    /// shared reference records it too.
-    size: AtomicU64,
 }
-
-const UNSIZED: u64 = u64::MAX;
 
 pub(crate) struct Families {
     slots: HashMap<FamilyId, Slot>,
@@ -250,13 +244,13 @@ impl Families {
         Duration::from_millis(self.now().saturating_sub(used))
     }
 
-    pub(crate) fn size(&self, family: &FamilyId) -> Option<u64> {
-        Some(self.slots.get(family)?.size.load(Ordering::Relaxed)).filter(|size| *size != UNSIZED)
-    }
-
-    pub(crate) fn set_size(&mut self, family: &FamilyId, size: u64) {
-        if let Some(slot) = self.slots.get_mut(family) {
-            *slot.size.get_mut() = size.min(UNSIZED - 1);
+    /// About how many bytes the family takes held, as it estimates it; none
+    /// when it isn't held.
+    pub(crate) fn weight(&self, family: &FamilyId) -> u64 {
+        match self.slots.get(family).and_then(|slot| slot.held.get()) {
+            Some(Held::Projected { family, .. }) => family.held_bytes(),
+            Some(Held::Raw(deltas)) => deltas.iter().map(Delta::held_bytes).sum(),
+            None => 0,
         }
     }
 
@@ -275,10 +269,7 @@ impl Families {
         if let Some(held) = slot.held.get() {
             return Some(held);
         }
-        let Fetched { result, size, .. } = self.load_now(*family, slot.root.clone())?;
-        if let Some(size) = size {
-            slot.size.store(size.min(UNSIZED - 1), Ordering::Relaxed);
-        }
+        let Fetched { result, .. } = self.load_now(*family, slot.root.clone())?;
         Some(slot.held.get_or_init(|| result.into()))
     }
 
@@ -290,7 +281,7 @@ impl Families {
     fn load_now(&self, family: FamilyId, root: Option<PathBuf>) -> Option<Fetched<Loaded>> {
         let loader = self.loader.as_ref()?;
         match loader.load_blocking(family, root) {
-            Ok(Fetched { result: Ok(loaded), size, histories }) => Some(Fetched { result: loaded, size, histories }),
+            Ok(Fetched { result: Ok(loaded), histories }) => Some(Fetched { result: loaded, histories }),
             Ok(Fetched { result: Err(error), .. }) | Err(error) => {
                 warn!(%error, %family, "could not load the family");
                 None
@@ -305,7 +296,6 @@ impl Families {
             projected: false,
             root: None,
             used: AtomicU64::new(used),
-            size: AtomicU64::new(UNSIZED),
         })
     }
 
@@ -373,12 +363,10 @@ enum Reply {
     Later(oneshot::Sender<Fetched>),
 }
 
-/// What the loader loaded of a family, with how much the store holds of it,
-/// read with it so the core's tick needn't ask.
+/// What the loader loaded of a family.
 #[derive(Debug)]
 pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
     pub(crate) result: T,
-    pub(crate) size: Option<u64>,
     /// The histories the job asked for, read in the family loaded.
     pub(crate) histories: Vec<WholeRead>,
 }
@@ -415,7 +403,7 @@ impl Loader {
                     // already answered whoever waited for this one too.
                     if answered_already(&job, loaded_urgently.get(&job.family).copied()) {
                         if let Reply::Later(reply) = job.reply {
-                            let _ = reply.send(Fetched { result: Err(CoreError::LoadedAlready), size: None, histories: Vec::new() });
+                            let _ = reply.send(Fetched { result: Err(CoreError::LoadedAlready), histories: Vec::new() });
                         }
                         continue;
                     }
@@ -428,10 +416,6 @@ impl Loader {
                         }
                         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
                     };
-                    let size = match (&store, &loaded) {
-                        (Ok(store), Ok(_)) => store.family_size(job.family).await.ok(),
-                        _ => None,
-                    };
                     let histories = match &loaded {
                         Ok(Loaded::Projected { family, .. }) => {
                             job.threads.iter().map(|thread| read_whole(family, *thread)).collect()
@@ -440,12 +424,16 @@ impl Loader {
                     };
                     let took = began.elapsed();
                     if took >= SLOW_LOAD {
+                        let size = match &store {
+                            Ok(store) => store.family_size(job.family).await.ok(),
+                            Err(_) => None,
+                        };
                         info!(family = %job.family, ms = took.as_millis(), size, waited = job.urgent, "a family took a while to load");
                     }
                     if job.urgent {
                         loaded_urgently.insert(job.family, asked_so_far.load(Ordering::Relaxed));
                     }
-                    let fetched = Fetched { result: loaded, size, histories };
+                    let fetched = Fetched { result: loaded, histories };
                     counted.idle();
                     match job.reply {
                         Reply::Waiting(reply) => {
@@ -476,7 +464,7 @@ impl Loader {
         let fetched = answer.recv().map_err(|_| CoreError::Invalid("the loader stopped".into()));
         let waited = began.elapsed();
         self.loads.waited(waited);
-        debug!(%family, ms = waited.as_millis(), size = fetched.as_ref().ok().and_then(|fetched| fetched.size), "waited for a family to load");
+        debug!(%family, ms = waited.as_millis(), "waited for a family to load");
         fetched
     }
 

@@ -3,13 +3,14 @@
 //! the projection, and decoding the 100,000 deltas a snapshot covers took
 //! it longer than everything else it did (ADR 0034).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::delta::Delta;
+use crate::delta::{ConvOp, Delta, Op, PageOp};
 
-/// Reads the deltas a snapshot covers, in log order.
-pub type ReadCovered = Box<dyn FnOnce() -> Vec<Delta> + Send>;
+/// Reads the deltas a snapshot covers, in log order; again each time it's
+/// called, as a reader that doesn't keep them calls it.
+pub type ReadCovered = Box<dyn Fn() -> Vec<Delta> + Send>;
 
 pub(super) struct Log {
     /// The whole log, once it is known.
@@ -23,13 +24,36 @@ pub(super) struct Log {
     after: Vec<Delta>,
     /// Whether something read the whole log since [`Log::idle`] last asked.
     read: AtomicBool,
+    /// About how many bytes `whole` takes, once it's known.
+    bytes: AtomicU64,
+}
+
+impl Delta {
+    /// About how many bytes the delta takes held: itself, and the text it
+    /// carries.
+    pub fn held_bytes(&self) -> u64 {
+        let carried = match &self.op {
+            Op::Conv(ConvOp::Native { line, .. }) => line.len(),
+            Op::Text { op: silt_crdt::TextOp::Insert { content, .. }, .. } => content.len(),
+            Op::Page(PageOp::Set { value: text, .. } | PageOp::Patched { fields: text, .. }) => text.len(),
+            _ => 0,
+        };
+        (std::mem::size_of::<Delta>() + carried) as u64
+    }
 }
 
 impl Log {
     /// A log whose first `covered` deltas are read only when something
     /// reads the log.
     pub(super) fn unread(covered: usize, read: ReadCovered) -> Self {
-        Self { whole: OnceLock::new(), unread: Mutex::new(Some(read)), covered, after: Vec::new(), read: AtomicBool::new(false) }
+        Self {
+            whole: OnceLock::new(),
+            unread: Mutex::new(Some(read)),
+            covered,
+            after: Vec::new(),
+            read: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+        }
     }
 
     pub(super) fn all(&self) -> &[Delta] {
@@ -39,8 +63,35 @@ impl Log {
             let mut deltas = read();
             assert_eq!(deltas.len(), self.covered, "the deltas a snapshot covers read back as many as it covers");
             deltas.extend(self.after.iter().cloned());
+            self.bytes.store(deltas.iter().map(Delta::held_bytes).sum(), Ordering::Relaxed);
             deltas
         })
+    }
+
+    /// About how many bytes the deltas held take: the whole log once it's
+    /// read, else those applied after the ones left unread.
+    pub(super) fn held_bytes(&self) -> u64 {
+        match self.whole.get() {
+            Some(_) => self.bytes.load(Ordering::Relaxed),
+            None => self.after.iter().map(Delta::held_bytes).sum(),
+        }
+    }
+
+    /// The whole log, read for this alone unless it's known already.
+    pub(super) fn peek(&self) -> std::borrow::Cow<'_, [Delta]> {
+        if let Some(whole) = self.whole.get() {
+            self.read.store(true, Ordering::Relaxed);
+            return std::borrow::Cow::Borrowed(whole);
+        }
+        let unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(read) = unread.as_ref() else {
+            drop(unread);
+            return std::borrow::Cow::Borrowed(self.all());
+        };
+        let mut deltas = read();
+        assert_eq!(deltas.len(), self.covered, "the deltas a snapshot covers read back as many as it covers");
+        deltas.extend(self.after.iter().cloned());
+        std::borrow::Cow::Owned(deltas)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -68,6 +119,7 @@ impl Log {
     pub(super) fn push(&mut self, delta: Delta) {
         match self.whole.get_mut() {
             Some(whole) => {
+                *self.bytes.get_mut() += delta.held_bytes();
                 whole.push(delta);
                 // Copied into the whole log when it was read.
                 if !self.after.is_empty() {
@@ -99,7 +151,9 @@ impl Log {
 impl From<Vec<Delta>> for Log {
     fn from(deltas: Vec<Delta>) -> Self {
         // Just made, as good as just read.
+        let bytes = deltas.iter().map(Delta::held_bytes).sum();
         Self {
+            bytes: AtomicU64::new(bytes),
             whole: OnceLock::from(deltas),
             unread: Mutex::new(None),
             covered: 0,
@@ -149,7 +203,7 @@ mod tests {
             1,
             Box::new(move || {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                vec![read_back]
+                vec![read_back.clone()]
             }),
         );
         log.push(after.clone());
@@ -172,7 +226,7 @@ mod tests {
         assert!(!log.idle(), "read since");
         assert!(log.idle());
         let read_back = deltas.clone();
-        log.release(Box::new(move || read_back));
+        log.release(Box::new(move || read_back.clone()));
         assert!(!log.idle(), "let go of, so not read whole");
         assert_eq!(log.len(), 2);
         assert_eq!(log.all(), deltas);
@@ -183,7 +237,7 @@ mod tests {
         let family = Family::new();
         let (covered, after) = (titled(&family, "covered"), titled(&family, "after"));
         let read_back = covered.clone();
-        let mut log = Log::unread(1, Box::new(move || vec![read_back]));
+        let mut log = Log::unread(1, Box::new(move || vec![read_back.clone()]));
         log.push(after.clone());
         assert_eq!(log.since(1), Some(std::slice::from_ref(&after)));
         assert_eq!(log.since(2), Some(&[][..]));

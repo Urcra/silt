@@ -51,7 +51,6 @@ pub enum Event {
     Loaded {
         family: FamilyId,
         result: Box<Result<crate::load::Loaded, CoreError>>,
-        size: Option<u64>,
         histories: Vec<crate::history::WholeRead>,
     },
     /// A thread's history read whole off the core, or nothing if that

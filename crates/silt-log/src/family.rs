@@ -532,6 +532,16 @@ impl Family {
         self.history_within(thread, &mut Expansion::default()).0.to_vec()
     }
 
+    /// [`Self::history`], handed to `read`, without keeping the log read
+    /// whole when it isn't already: a long family's history read whole
+    /// decoded every delta it holds, and the family held them all after
+    /// (#650).
+    pub fn read_history<R>(&self, thread: ThreadId, read: impl FnOnce(&[HistoryItem<'_>]) -> R) -> R {
+        let log = self.log.peek();
+        let source = FamilyThreadsIn { family: self, log: &log };
+        read(&expand(&source, thread, false, &mut Expansion::default()).0)
+    }
+
     fn history_within<'a>(&'a self, thread: ThreadId, expansion: &mut Expansion<'a>) -> (Rc<[HistoryItem<'a>]>, bool) {
         let source = FamilyThreads(self);
         expand(&source, thread, false, expansion)
@@ -622,6 +632,26 @@ impl<'a> Threads<'a> for FamilyThreads<'a> {
 
     fn graph(&self) -> &CausalGraph {
         &self.0.graph
+    }
+}
+
+/// A family's threads, with its log as read apart from it.
+struct FamilyThreadsIn<'a> {
+    family: &'a Family,
+    log: &'a [Delta],
+}
+
+impl<'a> Threads<'a> for FamilyThreadsIn<'a> {
+    fn lines(&self, thread: ThreadId, page: bool) -> Option<ThreadLines> {
+        FamilyThreads(self.family).lines(thread, page)
+    }
+
+    fn delta(&self, index: usize) -> &'a Delta {
+        &self.log[index]
+    }
+
+    fn graph(&self) -> &CausalGraph {
+        &self.family.graph
     }
 }
 

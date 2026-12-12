@@ -2,6 +2,7 @@ mod acknowledged;
 mod adopted;
 mod blobs;
 mod chunks;
+mod delta_reader;
 mod file_states;
 mod folder_dirs;
 mod folder_files;
@@ -24,6 +25,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 pub use adopted::{Adopted, NotKept, not_kept};
 pub use blobs::{Blob, BlobStore, ChunkError, Chunked, KeptFile, READ_TOUCH, hash_file};
+pub use delta_reader::DeltaReader;
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
 pub use named::Naming;
@@ -507,6 +509,8 @@ pub struct Store {
     /// Families' files' states, kept apart from their snapshots (ADR 0116,
     /// ADR 0151).
     file_states: FileStates,
+    /// Reads stored deltas off the pool, as a log is read when first needed.
+    delta_reader: DeltaReader,
     watch: Arc<tokio::sync::Mutex<Watch>>,
     /// How many times this process wrote a thread's or a checkout's row,
     /// through any handle to this store.
@@ -577,6 +581,7 @@ impl Store {
             pool,
             blobs: BlobStore::with_rows(dir.join("blobs"), dir.join("silt.sqlite")),
             file_states: FileStates::new(dir.join("silt.sqlite"), dir.join("files")),
+            delta_reader: DeltaReader::new(dir.join("silt.sqlite")),
             watch: Arc::new(tokio::sync::Mutex::new(watch)),
             records: Arc::default(),
         })

@@ -486,27 +486,29 @@ pub const PAGE_OUTPUT: usize = 4 * 1024;
 /// its end, where its summary is, and an image without its data. A thread
 /// with thousands of reads and screenshots was tens of megabytes to parse.
 pub fn cut_for_page(entry: &HistoryEntry) -> HistoryEntry {
-    if let Some(image) = entry.image.as_ref().filter(|image| !image.data.is_empty()) {
+    cut_owned(entry.clone())
+}
+
+/// [`cut_for_page`] of an entry read for a page alone: what's cut away is
+/// never copied, which for a thread of screenshots was most of reading it.
+pub fn cut_owned(mut entry: HistoryEntry) -> HistoryEntry {
+    if let Some(image) = entry.image.as_mut().filter(|image| !image.data.is_empty()) {
         let bytes = image.data.len() / 4 * 3;
-        return HistoryEntry {
-            image: Some(ImageView { data: String::new(), ..image.clone() }),
-            cut: Some(CutView { lines: 0, bytes }),
-            ..entry.clone()
-        };
+        image.data = String::new();
+        entry.cut = Some(CutView { lines: 0, bytes });
+        return entry;
     }
     if entry.kind != "tool_result" || entry.text.len() <= PAGE_OUTPUT {
-        return entry.clone();
+        return entry;
     }
     let mut start = entry.text.len() - PAGE_OUTPUT;
     while !entry.text.is_char_boundary(start) {
         start += 1;
     }
     let start = entry.text[start..].find('\n').map_or(start, |at| start + at + 1);
-    HistoryEntry {
-        text: entry.text[start..].to_owned(),
-        cut: Some(CutView { lines: entry.text.lines().count(), bytes: entry.text.len() }),
-        ..entry.clone()
-    }
+    entry.cut = Some(CutView { lines: entry.text.lines().count(), bytes: entry.text.len() });
+    entry.text.drain(..start);
+    entry
 }
 
 /// News of work an agent started that runs beside its turn: a subagent, or

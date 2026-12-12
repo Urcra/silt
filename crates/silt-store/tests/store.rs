@@ -84,8 +84,19 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
         assert_eq!(stored.decode(range.clone()).expect("decodes"), appended[range.clone()], "{range:?}");
     }
 
+    for seqs in [0..1, 0..2_500, 998..1_002, 1_999..i64::MAX, 2_499..i64::MAX] {
+        let from = usize::try_from(seqs.start).expect("a position");
+        let to = usize::try_from(seqs.end).unwrap_or(usize::MAX).min(appended.len());
+        let pooled = store.stored_deltas_in(FAMILY, seqs.clone()).await.expect("reads");
+        let off_the_pool = store.delta_reader().stored_in(FAMILY, seqs.clone()).expect("reads off the pool");
+        assert_eq!(off_the_pool.len(), to - from, "{seqs:?}");
+        assert_eq!(off_the_pool.len(), pooled.len(), "{seqs:?}");
+        assert_eq!(off_the_pool.decode(0..to - from).expect("decodes"), appended[from..to], "{seqs:?}");
+    }
+
     store.replace_deltas(FAMILY, &appended[..10]).await.expect("replaces");
     assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended[..10], "chunks of the replaced deltas are gone");
+    assert_eq!(store.delta_reader().stored_in(FAMILY, 0..i64::MAX).expect("reads").len(), 10, "and read so off the pool too");
 }
 
 #[tokio::test]
