@@ -313,6 +313,120 @@ mod tests {
         assert!(family.held_bytes() > held);
     }
 
+    /// A file typed into between turns of a conversation, the typing alone
+    /// filling windows of the log no history reads.
+    fn talked_and_typed() -> Vec<Delta> {
+        let thread = ThreadId(1);
+        let mut family = Family::new();
+        let mut stored = Vec::new();
+        let mut write = |family: &mut Family, op: Op| {
+            let delta = family.delta(ActorId(1), thread, Author::User, 0, family.thread_head(thread), op);
+            family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+            stored.push(delta);
+        };
+        let session = silt_log::SessionRef { agent: "claude-code".into(), id: "s".into() };
+        let said = |line: serde_json::Value| {
+            Op::Conv(silt_log::ConvOp::Native {
+                session: session.clone(),
+                file: silt_log::SessionFile::Main,
+                line: line.to_string(),
+            })
+        };
+        let create = Op::Create {
+            kind: InodeKind::File,
+            parent: Parent::Root,
+            name: "a".into(),
+            content: Content::Empty,
+            executable: false,
+        };
+        write(&mut family, create);
+        let inode = InodeId(family.log()[0].span.first());
+        let mut pos = 0;
+        let mut prompts = Vec::new();
+        for turn in 0..30 {
+            if turn == 5 {
+                write(&mut family, Op::Conv(silt_log::ConvOp::Rewound { to: prompts[3] }));
+            }
+            write(
+                &mut family,
+                said(serde_json::json!({"type": "user", "message": {"role": "user", "content": format!("turn {turn}")}})),
+            );
+            prompts.push(family.log().last().expect("written").span.first());
+            let typing = if turn == 10 { 2_500 } else { 40 };
+            for _ in 0..typing {
+                write(&mut family, Op::Text { inode, op: TextOp::Insert { pos, content: "x".into() } });
+                pos += 1;
+            }
+            let content = serde_json::json!([{"type": "text", "text": format!("typed {typing}")}]);
+            write(
+                &mut family,
+                said(serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": content}})),
+            );
+        }
+        // A fork of the thread, which says a line of its own.
+        let fork = ThreadId(2);
+        for op in [
+            Op::Fork { from: thread },
+            said(serde_json::json!({"type": "user", "message": {"role": "user", "content": "in the fork"}})),
+        ] {
+            let parents = family.thread_head(if matches!(op, Op::Fork { .. }) { thread } else { fork });
+            let delta = family.delta(ActorId(1), fork, Author::User, 0, parents, op);
+            family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+            stored.push(delta);
+        }
+        stored
+    }
+
+    #[tokio::test]
+    async fn a_history_read_from_the_store_a_window_at_a_time_reads_as_one_read_whole() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path()).await.expect("opens");
+        let family_id = FamilyId(7);
+        let repo_dir = tempfile::tempdir().expect("temp dir");
+        let repo = Repo::init(repo_dir.path()).expect("inits");
+        let thread = silt_store::ThreadRecord {
+            id: ThreadId(1),
+            family: family_id,
+            repo_root: repo_dir.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let stored = talked_and_typed();
+        assert!(stored.len() > 3_000, "several windows, one of typing alone");
+        let (split, more) = stored.split_at(stored.len() - 30);
+        store.append_deltas(family_id, split).await.expect("stores");
+        let (mut family, _) = replay(None, split.to_vec(), &mut HashMap::new(), None);
+        save_snapshot(&store, family_id, &mut family).await.expect("saves");
+        store.append_deltas(family_id, more).await.expect("stores what came after the snapshot");
+        let Loaded::Projected { family, .. } = family_unread(&store, family_id, Some(&repo)).await.expect("loads") else {
+            panic!("a family with a clone is projected");
+        };
+        let (whole_family, _) = replay(None, stored.clone(), &mut HashMap::new(), None);
+        let whole = crate::history::read_whole(&whole_family, ThreadId(1));
+        let read = crate::history::read_from_store(&store, family_id, &family, &[ThreadId(1)]).await.expect("lines up");
+        assert!(!family.log_decoded(), "its log is still unread");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].version(), whole.version());
+        assert_eq!(read[0].entries(), whole.entries());
+        assert_eq!(read[0].entries().len(), 60);
+        assert!(read[0].entries().iter().any(|(_, entry)| entry.rewound), "what the rewind left behind is marked");
+        let forked = crate::history::read_from_store(&store, family_id, &family, &[ThreadId(2)]).await.expect("lines up");
+        let whole_fork = crate::history::read_whole(&whole_family, ThreadId(2));
+        assert_eq!(forked[0].entries(), whole_fork.entries(), "a fork reads its source's history, then its own");
+        assert_eq!(forked[0].entries().len(), 61);
+
+        let (split_family, _) = replay(None, split[..split.len() - 500].to_vec(), &mut HashMap::new(), None);
+        let kept = crate::history::read_whole(&split_family, ThreadId(1)).to_store_always();
+        let mut grown = crate::history::WholeRead::from_store(ThreadId(1), &kept).expect("reads back");
+        assert!(family.log_since(grown.version()).is_none(), "kept before the snapshot, so read on from the store");
+        assert!(crate::history::read_on_from_store(&store, family_id, &family, &mut grown).await);
+        assert_eq!(grown.version(), whole.version());
+        assert_eq!(grown.entries(), whole.entries(), "read on as read whole");
+        assert!(!family.log_decoded());
+    }
+
     #[tokio::test]
     async fn a_family_whose_snapshot_names_a_file_not_stored_is_replayed() {
         let dir = tempfile::tempdir().expect("temp dir");

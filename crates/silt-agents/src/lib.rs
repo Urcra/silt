@@ -121,6 +121,36 @@ pub trait Reader: Send {
     fn remembers(&self) -> bool {
         true
     }
+
+    /// What it remembers, to read on from where it was in another process,
+    /// as a thread's history kept in the store does (#688); none when it
+    /// can't say.
+    fn saved(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Takes up what [`Reader::saved`] said, in a reader just made; false
+    /// when it can't.
+    fn restore(&mut self, saved: serde_json::Value) -> bool {
+        let _ = saved;
+        false
+    }
+}
+
+/// [`Reader::saved`] for a reader whose state is all it remembers.
+pub(crate) fn saved_as<T: serde::Serialize>(state: &T) -> Option<serde_json::Value> {
+    serde_json::to_value(state).ok()
+}
+
+/// [`Reader::restore`] for a reader whose state is all it remembers.
+pub(crate) fn restore_as<T: serde::de::DeserializeOwned>(state: &mut T, saved: serde_json::Value) -> bool {
+    match serde_json::from_value(saved) {
+        Ok(restored) => {
+            *state = restored;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// A reader for agents whose records stand alone.
@@ -133,6 +163,14 @@ impl Reader for Stateless {
 
     fn remembers(&self) -> bool {
         false
+    }
+
+    fn saved(&self) -> Option<serde_json::Value> {
+        Some(serde_json::Value::Null)
+    }
+
+    fn restore(&mut self, _saved: serde_json::Value) -> bool {
+        true
     }
 }
 
@@ -667,6 +705,37 @@ impl Transcripts {
     pub fn entries(&mut self, agent: &str, session: &str, file: &str, line: &str) -> Vec<Entry> {
         self.push(agent, session, file, line).entries
     }
+
+    /// What every reader remembers, to read on from here in another
+    /// process; none when one of them can't say.
+    pub fn saved(&self) -> Option<SavedTranscripts> {
+        let readers = self
+            .readers
+            .iter()
+            .map(|((agent, session, file), kept)| Some((agent.clone(), session.clone(), file.clone(), kept.reader.saved()?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(SavedTranscripts { readers })
+    }
+
+    /// Readers as [`Transcripts::saved`] left them; none when one can't take
+    /// up what it said.
+    pub fn restored(saved: SavedTranscripts) -> Option<Self> {
+        let mut readers = std::collections::HashMap::new();
+        for (agent, session, file, state) in saved.readers {
+            let mut reader = reader(&agent);
+            if !reader.restore(state) {
+                return None;
+            }
+            readers.insert((agent, session, file), KeptReader { reader, last_read: 0 });
+        }
+        Some(Self { readers, reads: 0 })
+    }
+}
+
+/// What [`Transcripts`]' readers remember: agent, session, file and state.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedTranscripts {
+    readers: Vec<(String, String, String, serde_json::Value)>,
 }
 
 /// An agent's home: `$variable` when set, else `dir` in the user's home.
