@@ -66,10 +66,14 @@ impl Core {
         // A chat's fork gets a folder of its own (ADR 0059).
         let chat_folder = self.is_chat(source).then(|| self.new_chat_folder_for(source)).transpose()?;
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
+        let since = std::time::Instant::now();
         let (repo, base) = self.prepare_thread(source, cwd, here).await?;
+        self.pulse.note_since("prepare_ms", since);
         let here = here || repo.is_folder();
         // A fork starts from the source's files as they are.
+        let since = std::time::Instant::now();
         self.files_recorded(source).await;
+        self.pulse.note_since("recorded_ms", since);
         let at = match turn {
             Some(turn) => {
                 let ended = self.turn_ended(source, turn).await?;
@@ -77,15 +81,19 @@ impl Core {
             }
             None => None,
         };
+        let since = std::time::Instant::now();
         let fork = self.fork_thread_at(source, at, private.then_some(silt_proto::Visibility::Private)).await?;
         if chat_folder.is_some() {
             self.bind_chat_folder(fork, repo.root()).await?;
         }
         self.register_thread_now(fork).await?;
         self.take_lease(fork).await?;
+        self.pulse.note_since("forked_ms", since);
         let mut resumed = self.check_out(fork, &repo, base, here, true, target).await?;
+        let since = std::time::Instant::now();
         resumed.unrestored = self.bring_unread(source, fork).await?;
         resumed.unrestored.extend(self.not_kept_in(fork).await);
+        self.pulse.note_since("unrestored_ms", since);
         self.warn_of_others_work(source, fork).await;
         Ok(resumed)
     }
@@ -241,11 +249,15 @@ impl Core {
             return Err(CoreError::Invalid("--here needs a clean working tree".into()));
         }
 
+        let since = std::time::Instant::now();
         self.catch_up(record.family).await?;
+        self.pulse.note_since("catch_up_ms", since);
+        let since = std::time::Instant::now();
         let base = self.genesis_commit(record.family)?;
         if let Some(base) = base {
             self.ensure_commit(&repo, record.family, thread, base).await?;
         }
+        self.pulse.note_since("commit_ms", since);
         self.fetch_text_bases(record.family).await?;
         self.project_family(record.family, &repo)?;
         // A chat's folder is bound by whoever picked it, as a fork's isn't its source's.
@@ -278,11 +290,19 @@ impl Core {
         } else {
             managed_checkout_path(repo, thread, base)?
         };
+        let since = std::time::Instant::now();
         self.import_tree_if_missing(thread, repo).await?;
+        self.pulse.note_since("import_ms", since);
+        let since = std::time::Instant::now();
         let checkout_id = self.attach_checkout(thread, &checkout_path, !here).await?;
+        self.pulse.note_since("attach_ms", since);
+        let since = std::time::Instant::now();
         self.materialize(checkout_id).await?;
+        self.pulse.note_since("materialize_ms", since);
 
+        let since = std::time::Instant::now();
         let restored = self.restore_session(thread, family, (checkout_id, &checkout_path), as_fork, target).await?;
+        self.pulse.note_since("restore_ms", since);
         let (agent, agent_cwd, start) = match restored {
             Some(restored) => (Some(restored.agent), restored.agent_cwd, Some(restored.start)),
             None => (target, checkout_path.clone(), None),

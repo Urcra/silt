@@ -236,7 +236,10 @@ impl Core {
     ) -> Result<MrSummary, CoreError> {
         let thread = self.thread_at(selector, cwd)?;
         self.ensure_writer(thread)?;
+        let since = std::time::Instant::now();
         self.take_in_disk(thread).await?;
+        self.pulse.note_since("take_in_ms", since);
+        let since = std::time::Instant::now();
         let (family_id, family) = self.loaded_family(thread)?;
         let target = family.thread(thread).and_then(ThreadState::forked_from).ok_or_else(|| {
             CoreError::Invalid(format!("thread {} is not a fork; merge requests go from a fork to its source", thread.short()))
@@ -258,6 +261,7 @@ impl Core {
                 generated_summary(family, thread, &files)
             }
         };
+        self.pulse.note_since("summary_ms", since);
         let delta = self.append_op(family_id, thread, head, Op::Mr(MrOp::Opened { target, title, summary })).await?;
         let request = self.families[&family_id]
             .merge_requests()
@@ -365,9 +369,14 @@ impl Core {
     }
 
     pub(crate) fn mr_show(&self, selector: &str, hide: silt_log::Hide) -> Result<MrDetails, CoreError> {
+        let since = std::time::Instant::now();
         let (family_id, request) = self.find_mr(selector)?;
+        self.pulse.note_since("find_ms", since);
         let family = &self.families[&family_id];
+        let since = std::time::Instant::now();
         let (base, offered, ours, theirs) = self.request_sides(family_id, &request);
+        self.pulse.note_since("sides_ms", since);
+        let since = std::time::Instant::now();
         let conflicts = conflicts(&ours, &theirs);
         let merged = approval_of(family, &request).map(|approved| family.graph().version_vector(&Frontier::single(approved)));
         let binary_conflicts = binary_conflicts(&ours, &theirs)
@@ -392,6 +401,8 @@ impl Core {
             .filter(|(path, _)| shown_paths.contains(path.as_str()))
             .map(|(path, hash)| MrFile { seen: self.personal.has_seen(&mr, &path, &hash), path })
             .collect();
+        self.pulse.note_since("shown_ms", since);
+        let since = std::time::Instant::now();
         let conversation = self.show_items(
             family,
             request.fork,
@@ -401,9 +412,13 @@ impl Core {
                 .filter(|item| item.source != HistorySource::Inherited && offered.contains(item.delta.span.first()))
                 .collect(),
         );
+        self.pulse.note_since("conversation_ms", since);
+        let since = std::time::Instant::now();
+        let diff = crate::views::render_diff(&shown);
+        self.pulse.note_since("render_ms", since);
         Ok(MrDetails {
             mr: self.request_summary(family_id, &request),
-            diff: crate::views::render_diff(&shown),
+            diff,
             conflicts,
             conversation,
             files,
@@ -425,11 +440,16 @@ impl Core {
     /// target, and tells the target's agent.
     pub(crate) async fn mr_approve(&mut self, selector: &str, keep: &BTreeMap<String, MrSide>) -> Result<MrSummary, CoreError> {
         let (family_id, request) = self.open_request(selector)?;
+        let since = std::time::Instant::now();
         self.take_in_disk(request.target).await?;
+        self.pulse.note_since("take_in_ms", since);
+        let since = std::time::Instant::now();
         let picks = {
             let (_, _, ours, theirs) = self.request_sides(family_id, &request);
             picked_sides(&binary_conflicts(&ours, &theirs), keep)?
         };
+        self.pulse.note_since("sides_ms", since);
+        let since = std::time::Instant::now();
         let family = &self.families[&family_id];
         let head = family.thread_head(request.target);
         let before = family.graph().version_vector(&head);
@@ -462,11 +482,16 @@ impl Core {
         let merged =
             ConvOp::Merged { from: request.fork, mr: request.id, title: request.title.clone(), summary: request.summary.clone() };
         self.append_conv(family_id, request.target, Author::User, merged).await?;
+        self.pulse.note_since("merged_ms", since);
 
+        let since = std::time::Instant::now();
         let family = &self.families[&family_id];
         let after = family.graph().version_vector(&family.thread_head(request.target));
         let files: Vec<String> = self.changes(family_id, &before, &after).iter().map(|change| change.path().to_owned()).collect();
+        self.pulse.note_since("changes_ms", since);
+        let since = std::time::Instant::now();
         self.bring_checkouts_to(family_id, &before, &after).await?;
+        self.pulse.note_since("checkouts_ms", since);
         self.notify(
             request.target,
             format!(
