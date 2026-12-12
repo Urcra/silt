@@ -1,19 +1,22 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api, short, type MrSummary, type ThreadSummary } from '../api'
 import { useTopic } from '../bus'
 import { useNow } from '../now'
 import { projectName, projects } from '../projects'
 import { keys, message } from '../query'
 import { needsYou } from '../sections'
+import { MainScroll } from '../scroll'
 import { hosted } from '../served'
 import { inBackground, inProgress, threadWhere } from '../threadLook'
 import { ago } from '../time'
-import { Avatar, ContextMenu, EmptyState, Icon, Input, Skeleton, Tabs, Tag, type Tone, buttonClass, cx, useMenuAt } from '../ui'
-import { useInWorkspace } from '../workspaceFilter'
+import { Avatar, EmptyState, Icon, Input, Skeleton, Tabs, Tag, type Tone, buttonClass, cx } from '../ui'
+import { inWorkspace, useWorkspace } from '../workspace'
 import { Page } from './Page'
-import { useThreadMenu } from './ThreadMenu'
+import { ThreadActions } from './RowActions'
+import { useRowActions } from './rowActions'
 import { ThreadMark } from './ThreadMark'
 
 type Filter = 'all' | 'needs_you' | 'working' | 'mine' | 'shared' | 'elsewhere'
@@ -55,13 +58,15 @@ function machine(thread: ThreadSummary): string {
   return threadWhere(thread).label.startsWith('Here') ? 'here' : threadWhere(thread).label
 }
 
-function ThreadRow({
+const ThreadRow = memo(function ThreadRow({
   thread,
   now,
   into,
   fromIt,
   recovered,
   depth,
+  index,
+  measure,
 }: {
   thread: ThreadSummary
   now: number
@@ -73,15 +78,19 @@ function ThreadRow({
   recovered: boolean
   /** How many forks deep under a thread also listed. */
   depth: number
+  /** Its place in the list, which the virtualizer measures it by. */
+  index: number
+  measure: (row: HTMLTableRowElement | null) => void
 }) {
   const state = threadState(thread, fromIt, recovered)
   const to = recovered ? ('/t/$id/reconcile' as const) : ('/t/$id' as const)
   const mr = into ?? fromIt
-  const { items, dialogs } = useThreadMenu(thread)
-  const menu = useMenuAt()
+  const actions = useRowActions()
   return (
     <tr
-      {...menu.handlers}
+      {...actions.handlers}
+      data-index={index}
+      ref={measure}
       className={cx(
         'group relative border-b border-line-subtle hover:bg-surface-1 [-webkit-touch-callout:none] pointer-coarse:select-none',
         (into || recovered) && 'bg-accent-tint hover:bg-accent-tint',
@@ -156,19 +165,11 @@ function ThreadRow({
       </td>
       <td className="pr-3 pl-3 text-right font-mono text-2xs whitespace-nowrap text-fg-3">
         <span data-volatile>{ago(thread.last_ms, now)}</span>
-        {menu.at && (
-          <ContextMenu
-            label={`actions for ${thread.title ?? 'Untitled thread'}`}
-            items={items}
-            at={menu.at}
-            onClose={menu.close}
-          />
-        )}
-        {dialogs}
+        <ThreadActions thread={thread} title={thread.title ?? 'Untitled thread'} actions={actions} />
       </td>
     </tr>
   )
-}
+})
 
 /** Each fork right after the thread it came from, when that is in the list too, with how deep it sits. */
 function forksUnderSources(
@@ -176,15 +177,28 @@ function forksUnderSources(
   order: (a: ThreadSummary, b: ThreadSummary) => number,
 ): [ThreadSummary, number][] {
   const listed = new Set(threads.map((thread) => thread.id))
-  const forksOf = (source: string) => threads.filter((thread) => thread.forked_from === source).sort(order)
+  const forksOf = new Map<string, ThreadSummary[]>()
+  for (const thread of [...threads].sort(order)) {
+    if (!thread.forked_from || !listed.has(thread.forked_from)) continue
+    const forks = forksOf.get(thread.forked_from)
+    if (forks) forks.push(thread)
+    else forksOf.set(thread.forked_from, [thread])
+  }
   const out: [ThreadSummary, number][] = []
   const add = (thread: ThreadSummary, depth: number) => {
     out.push([thread, depth])
-    for (const fork of forksOf(thread.id)) add(fork, depth + 1)
+    for (const fork of forksOf.get(thread.id) ?? []) add(fork, depth + 1)
   }
   for (const thread of [...threads].sort(order)) if (!thread.forked_from || !listed.has(thread.forked_from)) add(thread, 0)
   return out
 }
+
+/** One line of the table: a project's heading, or one of its threads. */
+type Line =
+  | { kind: 'project'; repo: string; inRepo: ThreadSummary[] }
+  | { kind: 'thread'; repo: string; thread: ThreadSummary; depth: number }
+
+const lineKey = (line: Line) => (line.kind === 'project' ? `project:${line.repo}` : line.thread.id)
 
 /** A column heading that sorts the table by it. */
 function SortHeading({
@@ -233,20 +247,10 @@ export function ThreadList() {
   const [text, setText] = useState('')
   const [sort, setSort] = useState<Sort>('last')
   const [descending, setDescending] = useState(true)
-  const shown = useInWorkspace()
+  const workspace = useWorkspace()
   const me = status.data?.servers?.[0]?.user ?? ''
-  const all = (threads.data ?? []).filter(shown)
-  const open = (mrs.data ?? []).filter((mr) => mr.status === 'open')
-  const into = (thread: ThreadSummary) => open.find((mr) => mr.target === thread.id)
-  const fromIt = (thread: ThreadSummary) => open.find((mr) => mr.fork === thread.id)
-  const matches: Record<Filter, (thread: ThreadSummary) => boolean> = {
-    all: () => true,
-    needs_you: needsYou,
-    working,
-    mine: (thread) => thread.owner === '' || thread.owner === me,
-    shared: (thread) => thread.owner !== '' && thread.owner !== me,
-    elsewhere: (thread) => thread.location !== 'here',
-  }
+  const all = useMemo(() => (threads.data ?? []).filter((thread) => inWorkspace(thread, workspace)), [threads.data, workspace])
+  const matches = useMemo(() => matchers(me), [me])
   const count = (id: Filter, label: string, accent = false) => ({
     id,
     label: (
@@ -269,14 +273,20 @@ export function ThreadList() {
     { id: 'elsewhere' as const, label: 'On other devices' },
   ]
   const wanted = text.trim().toLowerCase()
-  const filtered = all.filter(
-    (thread) =>
-      matches[filter](thread) && (!wanted || (thread.title ?? '').toLowerCase().includes(wanted) || thread.id.includes(wanted)),
-  )
-  const order = (a: ThreadSummary, b: ThreadSummary) => {
-    const by = sort === 'title' ? (a.title ?? '').localeCompare(b.title ?? '') : a.last_ms - b.last_ms
-    return descending ? -by : by
-  }
+  const lines = useMemo(() => {
+    const filtered = all.filter(
+      (thread) =>
+        matches[filter](thread) && (!wanted || (thread.title ?? '').toLowerCase().includes(wanted) || thread.id.includes(wanted)),
+    )
+    const order = (a: ThreadSummary, b: ThreadSummary) => {
+      const by = sort === 'title' ? (a.title ?? '').localeCompare(b.title ?? '') : a.last_ms - b.last_ms
+      return descending ? -by : by
+    }
+    return projects(filtered).flatMap(([repo, inRepo]): Line[] => [
+      { kind: 'project', repo, inRepo },
+      ...forksUnderSources(inRepo, order).map(([thread, depth]): Line => ({ kind: 'thread', repo, thread, depth })),
+    ])
+  }, [all, matches, filter, wanted, sort, descending])
   const onSort = (id: Sort) => {
     if (id === sort) setDescending(!descending)
     else {
@@ -284,7 +294,6 @@ export function ThreadList() {
       setDescending(id === 'last')
     }
   }
-  const grouped = projects(filtered)
   return (
     <Page
       flush
@@ -320,7 +329,7 @@ export function ThreadList() {
       <div data-testid="threads" className="w-full overflow-x-auto px-4 py-4 md:pr-6 md:pl-5">
         {threads.error && <p className="py-3 text-danger">{message(threads.error)}</p>}
         {threads.isPending && <Skeleton className="mt-3 h-24" />}
-        {threads.isSuccess && filtered.length === 0 && (
+        {threads.isSuccess && lines.length === 0 && (
           <EmptyState title={all.length === 0 ? 'Start a thread, or record one' : 'No thread matches'}>
             {all.length === 0 ? (
               <>
@@ -331,7 +340,7 @@ export function ThreadList() {
             )}
           </EmptyState>
         )}
-        {grouped.length > 0 && (
+        {lines.length > 0 && (
           <table className="w-full table-fixed border-collapse text-sm">
             <colgroup>
               <col />
@@ -367,34 +376,132 @@ export function ThreadList() {
                 </SortHeading>
               </tr>
             </thead>
-            {grouped.map(([repo, inRepo]) => (
-              <tbody key={repo} aria-label={`${nameOf(repo)} threads`}>
-                <tr>
-                  <th colSpan={7} scope="rowgroup" className="px-3 pt-3 pb-1 text-left font-normal">
-                    <span className="flex items-baseline gap-2">
-                      <span className="font-mono font-medium text-fg-1">{nameOf(repo)}</span>
-                      <span className="font-mono text-2xs text-fg-3">
-                        {inRepo.length} {inRepo.length === 1 ? 'thread' : 'threads'} · {inRepo.filter(working).length} working
-                      </span>
-                    </span>
-                  </th>
-                </tr>
-                {forksUnderSources(inRepo, order).map(([thread, depth]) => (
-                  <ThreadRow
-                    key={thread.id}
-                    thread={thread}
-                    now={now}
-                    into={into(thread)}
-                    fromIt={fromIt(thread)}
-                    depth={depth}
-                    recovered={(status.data?.recoveries ?? []).some((recovery) => recovery.recovery === thread.id)}
-                  />
-                ))}
-              </tbody>
-            ))}
+            <Lines lines={lines} now={now} nameOf={nameOf} mrs={mrs.data} recoveries={status.data?.recoveries} />
           </table>
         )}
       </div>
     </Page>
+  )
+}
+
+function matchers(me: string): Record<Filter, (thread: ThreadSummary) => boolean> {
+  return {
+    all: () => true,
+    needs_you: needsYou,
+    working,
+    mine: (thread) => thread.owner === '' || thread.owner === me,
+    shared: (thread) => thread.owner !== '' && thread.owner !== me,
+    elsewhere: (thread) => thread.location !== 'here',
+  }
+}
+
+/**
+ * The table's body, only the lines in view and a few either side, so a list of thousands draws as fast as one of
+ * fifty. Each project keeps a `tbody` of its own, named for it, holding those of its lines drawn.
+ */
+function Lines({
+  lines,
+  now,
+  nameOf,
+  mrs,
+  recoveries,
+}: {
+  lines: Line[]
+  now: number
+  nameOf: (repo: string) => string
+  mrs: MrSummary[] | undefined
+  recoveries: { recovery: string }[] | undefined
+}) {
+  const scroll = useContext(MainScroll)
+  const top = useRef<HTMLTableSectionElement>(null)
+  // Where the list starts in the column that scrolls, which only a resize moves. Measured once the browser has laid it
+  // out, and only after the column's ref is set, which happens after this list's own layout effects on a first load.
+  const [margin, setMargin] = useState(0)
+  useEffect(() => {
+    const scroller = scroll.current
+    const start = top.current
+    if (!scroller || !start) return
+    const measure = () => setMargin(start.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop)
+    if (typeof ResizeObserver === 'undefined') return measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(scroller)
+    return () => observer.disconnect()
+  }, [scroll])
+  const virtual = useVirtualizer({
+    count: lines.length,
+    getScrollElement: () => scroll.current,
+    getItemKey: (index) => lineKey(lines[index]!),
+    estimateSize: (index) => (lines[index]!.kind === 'project' ? 36 : 49),
+    overscan: 12,
+    scrollMargin: margin,
+  })
+  const { into, fromIt, recovered } = useMemo(() => {
+    const into = new Map<string, MrSummary>()
+    const fromIt = new Map<string, MrSummary>()
+    for (const mr of mrs ?? []) {
+      if (mr.status !== 'open') continue
+      if (!into.has(mr.target)) into.set(mr.target, mr)
+      if (!fromIt.has(mr.fork)) fromIt.set(mr.fork, mr)
+    }
+    return { into, fromIt, recovered: new Set((recoveries ?? []).map((recovery) => recovery.recovery)) }
+  }, [mrs, recoveries])
+  const items = virtual.getVirtualItems()
+  const before = items.length > 0 ? items[0]!.start - margin : 0
+  const after = items.length > 0 ? virtual.getTotalSize() - (items.at(-1)!.end - margin) : 0
+  const groups: { repo: string; drawn: { line: Line; index: number }[] }[] = []
+  for (const item of items) {
+    const line = lines[item.index]!
+    const group = groups.at(-1)
+    if (group?.repo === line.repo) group.drawn.push({ line, index: item.index })
+    else groups.push({ repo: line.repo, drawn: [{ line, index: item.index }] })
+  }
+  return (
+    <>
+      <tbody ref={top} aria-hidden="true">
+        {before > 0 && (
+          <tr>
+            <td colSpan={7} className="p-0" style={{ height: before }} />
+          </tr>
+        )}
+      </tbody>
+      {groups.map(({ repo, drawn }) => (
+        <tbody key={repo} aria-label={`${nameOf(repo)} threads`}>
+          {drawn.map(({ line, index }) =>
+            line.kind === 'project' ? (
+              <tr key={lineKey(line)} data-index={index} ref={virtual.measureElement}>
+                <th colSpan={7} scope="rowgroup" className="px-3 pt-3 pb-1 text-left font-normal">
+                  <span className="flex items-baseline gap-2">
+                    <span className="font-mono font-medium text-fg-1">{nameOf(repo)}</span>
+                    <span className="font-mono text-2xs text-fg-3">
+                      {line.inRepo.length} {line.inRepo.length === 1 ? 'thread' : 'threads'} ·{' '}
+                      {line.inRepo.filter(working).length} working
+                    </span>
+                  </span>
+                </th>
+              </tr>
+            ) : (
+              <ThreadRow
+                key={lineKey(line)}
+                thread={line.thread}
+                now={now}
+                into={into.get(line.thread.id)}
+                fromIt={fromIt.get(line.thread.id)}
+                depth={line.depth}
+                recovered={recovered.has(line.thread.id)}
+                index={index}
+                measure={virtual.measureElement}
+              />
+            ),
+          )}
+        </tbody>
+      ))}
+      {after > 0 && (
+        <tbody aria-hidden="true">
+          <tr>
+            <td colSpan={7} className="p-0" style={{ height: after }} />
+          </tr>
+        </tbody>
+      )}
+    </>
   )
 }
