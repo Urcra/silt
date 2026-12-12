@@ -23,5 +23,7 @@ The check walks back from the last-matched version only to the file's latest cha
 
 ## Consequences
 - A branch switch of 20,000 files records in time linear in the files: about 0.2 s of family work per pass in a test of the bridge, where the second pass of 2,000 files took 195 s before.
+- On `silt-bench`'s `Churn` scenario (ADR 0178, `ci` scale, a 4-core cloud container), the files' side's longest event during the second checkout went from 294 to 326 s down to 0.9 to 1.2 s, and the UI's longest wait from 294 to 325 s down to about 1 s.
+- With recording linear, a large change is recorded 256 files a turn instead of 1,024 (#599). The files' side's longest event while a command moves 9,000 files went from 347 to 393 ms down to 174 to 203 ms.
 - Deltas keep the wire format they had. Older daemons and servers take them as they are, and the protocol is unchanged.
 - `Bridge::is_own` counts text edits by the checkout's actor as its own, as well as those by `file_actor`.
