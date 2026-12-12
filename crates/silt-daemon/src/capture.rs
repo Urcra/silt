@@ -256,23 +256,50 @@ impl Core {
         });
     }
 
-    /// A hook waited [`HOOK_WAIT`] (ADR 0169): its mark is recorded and it's
-    /// answered now, after its session's earlier hooks still waiting, so
-    /// the session's marks stay in order. What's found later of the turn
-    /// before a prompt shows under the new one.
+    /// A hook waited [`HOOK_WAIT`] (ADR 0169, ADR 0196): its mark is
+    /// recorded and it's answered now, after its session's earlier hooks
+    /// still waiting, so the session's marks stay in order. A prompt goes
+    /// ahead of whatever is behind: what's found later of the turn before
+    /// shows under the new one. Any other hook goes ahead only of a large
+    /// change still being recorded: otherwise its scan, and what git did
+    /// during the tool, are recorded before the agent changes the files
+    /// again, so the next tool's changes aren't taken for this one's.
     pub(crate) async fn waited_enough(&mut self, waited: Waited, session: String) {
+        let Some(parked) = self.parked.get(&waited) else {
+            // Its mark is recorded, and its answer may wait on git still.
+            self.answer_left_on_git(&session).await;
+            return;
+        };
+        let prompt = matches!(&parked.waits, Waits::ToMark(marked) if marked.event == "UserPromptSubmit");
+        if !prompt && !self.recording_large_change(parked.checkout) {
+            self.answer_by_then(waited, session);
+            return;
+        }
         let mut earlier: Vec<Waited> =
             self.parked.iter().filter(|(id, parked)| **id <= waited && parked.session_id == session).map(|(id, _)| *id).collect();
         earlier.sort();
         for waited in earlier {
             self.reached(waited).await;
         }
-        // An answer its mark left waiting on what git did during the tool
-        // goes now too, whichever wait it's under by now.
+        self.answer_left_on_git(&session).await;
+    }
+
+    /// Whether the files' side last said it's recording a large change of
+    /// `checkout`, rather than a new thread's first scan.
+    fn recording_large_change(&self, checkout: CheckoutId) -> bool {
+        let left = self.behind.of(checkout);
+        left.files > 0 && !left.first_scan
+    }
+
+    /// Answers the session's hooks whose marks are recorded and whose
+    /// answers wait on what git did during the tool, if a large change is
+    /// still being recorded in their checkout.
+    async fn answer_left_on_git(&mut self, session: &str) {
         let left: Vec<Waited> = self
             .parked
             .iter()
             .filter(|(_, parked)| parked.session_id == session && matches!(parked.waits, Waits::ToAnswer(_)))
+            .filter(|(_, parked)| self.recording_large_change(parked.checkout))
             .map(|(id, _)| *id)
             .collect();
         for waited in left {

@@ -253,12 +253,14 @@ pub(crate) mod tests {
     use silt_types::{ActorId, DeltaSpan, FamilyId, ThreadId};
 
     use super::*;
+    use crate::activity::Left;
     use crate::capture_lock::CaptureLock;
     use crate::core::Views;
     use crate::front::FrontDoor;
     use crate::protocol::{Request, Response};
     use crate::route::{Door, Doors};
     use crate::server::turn;
+    use std::collections::HashMap;
 
     pub(crate) const SESSION: &str = "s1";
 
@@ -549,11 +551,11 @@ pub(crate) mod tests {
         });
     }
 
-    /// A tool's end waits no longer than a hook does for a files' side far
-    /// behind, as under a large change (#717): what's recorded after its
-    /// mark is still the tool's.
+    /// A tool's end waits no longer than a hook does for a large change
+    /// still being recorded (#717): what's recorded after its mark is still
+    /// the tool's.
     #[test]
-    fn a_tools_end_goes_ahead_of_a_files_side_far_behind_and_its_changes_stay_its() {
+    fn a_tools_end_goes_ahead_of_a_large_change_and_its_changes_stay_its() {
         on_a_deep_stack(|| async {
             let mut pair = Pair::start().await;
             let mut prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
@@ -569,10 +571,14 @@ pub(crate) mod tests {
             assert_eq!(pair.agent_turns().await, 1);
             assert!(!answered(&mut ended), "it waits for what it asked of its checkout");
 
+            // As when the files' side says it's recording a large change.
+            let checkout = *pair.agent.checkouts.keys().next().expect("a checkout");
+            pair.agent.behind.say(HashMap::from([(checkout, Left { files: 20_000, first_scan: false })]));
             let waited = *pair.agent.parked.keys().next().expect("the hook waits");
             pair.agent.waited_enough(waited, SESSION.to_owned()).await;
             assert!(answered(&mut ended));
             assert_eq!(pair.since(before), ["finished t1"]);
+            pair.agent.behind.say(HashMap::new());
 
             pair.settle().await;
             assert_eq!(pair.since(before), ["finished t1", "created made.txt"]);
@@ -583,6 +589,36 @@ pub(crate) mod tests {
                 made.author
             );
             assert!(pair.agent.parked.is_empty());
+            pair.agree().await;
+        });
+    }
+
+    /// Without a large change, a tool's end waits for its scan however
+    /// long the files' side takes to get to it, so the agent's next tool
+    /// can't change the files before they're recorded as this one's.
+    #[test]
+    fn a_tools_end_waits_for_its_scan_when_no_large_change_is_being_recorded() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let mut prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            assert!(answered(&mut prompt));
+            let mut started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            pair.settle().await;
+            assert!(answered(&mut started));
+
+            let before = pair.log().len();
+            std::fs::write(pair.root.join("made.txt"), "by the tool\n").expect("writes");
+            let mut ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            assert_eq!(pair.agent_turns().await, 1);
+            let waited = *pair.agent.parked.keys().next().expect("the hook waits");
+            pair.agent.waited_enough(waited, SESSION.to_owned()).await;
+            assert!(!answered(&mut ended), "it still waits for its scan");
+            assert!(pair.since(before).is_empty());
+
+            pair.settle().await;
+            assert!(answered(&mut ended));
+            assert_eq!(pair.since(before), ["created made.txt", "finished t1"], "the mark comes after what it marks");
             pair.agree().await;
         });
     }
