@@ -384,7 +384,7 @@ pub struct GeneratedThread {
 }
 
 /// Bump when the generator changes, so no stale store is measured.
-const GENERATOR: u32 = 4;
+const GENERATOR: u32 = 5;
 /// The data dir's name in a generated store's dir, as [`Home`] names it.
 const DATA: &str = "silt";
 const READY: &str = "ready";
@@ -412,7 +412,7 @@ pub async fn cached(
         build_apart(&json, scale, &dir)?;
         let generated = fs::read(dir.join("generated.json")).or_raise(failed)?;
         let generated: Generated = serde_json::from_slice(&generated).or_raise(failed)?;
-        warm(silt, &dir, &generated).await?;
+        warm(silt, &dir, &generated, profile.heaviest.distinct().len()).await?;
         fs::write(dir.join(READY), "").or_raise(failed)?;
     }
     let generated = fs::read(dir.join("generated.json")).or_raise(failed)?;
@@ -459,7 +459,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// Starts a daemon on the new store and waits until it has nothing left to
 /// do: digests, the search index, and each recorded session's checkout
 /// scanned as its agent's last turn ended, as a store a daemon ran on has.
-async fn warm(silt: &Path, dir: &Path, generated: &Generated) -> Result<(), Exn<BenchError>> {
+/// Then opens the first `opened` threads, the heaviest families', as the
+/// person whose store it was had, and waits again: what that keeps (the
+/// histories read whole, #650) is there.
+async fn warm(silt: &Path, dir: &Path, generated: &Generated, opened: usize) -> Result<(), Exn<BenchError>> {
     let failed = || BenchError("cannot warm the generated store".into());
     let started = std::time::Instant::now();
     let home = Home::new(silt, dir);
@@ -473,6 +476,30 @@ async fn warm(silt: &Path, dir: &Path, generated: &Generated) -> Result<(), Exn<
     }
     let store = Store::open(&home.data).await.or_raise(failed)?;
     let deadline = std::time::Instant::now() + WARM_TIMEOUT;
+    settle(&daemon, &store, deadline).await?;
+    for thread in generated.threads.iter().take(opened) {
+        let page = Request::HistoryRead {
+            thread: thread.id.clone(),
+            offset: 0,
+            limit: usize::MAX,
+            known: None,
+            cut: true,
+            tail: Some(50),
+            before: None,
+        };
+        home.request(&page)?;
+    }
+    settle(&daemon, &store, deadline).await?;
+    store.close().await;
+    daemon.stop()?;
+    eprintln!("silt-bench: the generated store's first start settled in {:.1?}", started.elapsed());
+    Ok(())
+}
+
+/// Waits until the daemon has no search left to index and has been idle for
+/// three half seconds running.
+async fn settle(daemon: &crate::daemon::Daemon, store: &Store, deadline: std::time::Instant) -> Result<(), Exn<BenchError>> {
+    let failed = || BenchError("cannot warm the generated store".into());
     let mut quiet = 0;
     while quiet < 3 {
         if std::time::Instant::now() > deadline {
@@ -484,9 +511,6 @@ async fn warm(silt: &Path, dir: &Path, generated: &Generated) -> Result<(), Exn<
         let pending = store.pending_search().await.or_raise(failed)?;
         quiet = if pending.is_empty() && busy < Duration::from_millis(50) { quiet + 1 } else { 0 };
     }
-    store.close().await;
-    daemon.stop()?;
-    eprintln!("silt-bench: the generated store's first start settled in {:.1?}", started.elapsed());
     Ok(())
 }
 

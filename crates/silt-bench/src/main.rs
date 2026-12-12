@@ -104,6 +104,13 @@ enum Mode {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Copy the real-shaped store's data dir to a new folder, generating it
+    /// first if it isn't cached, and print what it holds as JSON, for the
+    /// browser's scenario (`web/e2e/real.spec.ts`)
+    RealStore {
+        /// The data dir to make, as `$SILT_HOME`; it mustn't exist
+        to: PathBuf,
+    },
     /// Build the real-shaped store in a dir; the scenario runs this in a
     /// process of its own
     #[command(hide = true)]
@@ -166,6 +173,15 @@ async fn run(cli: &Cli) -> Result<bool, Exn<BenchError>> {
         )));
     };
     let fixture_dir = cli.fixtures.clone().unwrap_or_else(|| bin.parent().unwrap_or(bin).join("silt-bench"));
+    if let Mode::RealStore { to } = &cli.mode {
+        if to.exists() {
+            return Err(fail(format!("{} exists already", to.display())));
+        }
+        let profile = read_profile(cli.profile.as_deref())?;
+        let held = measure::store(&silt, &fixture_dir, &profile, cli.scale, to).await?;
+        println!("{held}");
+        return Ok(true);
+    }
     let fixtures = Fixtures::in_dir(&fixture_dir);
     let (chosen, remote, actions) = (
         std::env::var("SILT_BENCH_MACHINE").ok(),
