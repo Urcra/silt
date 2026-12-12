@@ -189,7 +189,8 @@ impl Core {
                 waits.push(family);
             }
         }
-        behind.sort_by_key(|family| self.families.unused_for(family));
+        // Read once each: how long since a family was used moves while sorting.
+        behind.sort_by_cached_key(|family| self.families.unused_for(family));
         behind.truncate(PULLS_CATCHING_UP.saturating_sub(catching_up));
         for family in behind.into_iter().chain(waits) {
             if let Some(remote) = remotes.remove(&family) {
