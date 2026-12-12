@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import { type VirtualItem, useVirtualizer } from '@tanstack/react-virtual'
 import {
   type ComponentProps,
   type ReactNode,
@@ -105,6 +105,7 @@ import { ShareDialog } from './ShareDialog'
 import { ArtifactCard, ShownImage } from './ArtifactCards'
 import { ArtifactActions, type Opened } from '../artifactActions'
 import { artifactsOf, shownImagesOf } from '../artifacts'
+import { Fold } from './Fold'
 import { CommandCard, ImageThumb, PlanSteps, ProposedPlan, QuestionCard, StepRow } from './ToolSteps'
 import { LiveQuestions } from '../liveQuestions'
 import { shown, unrecorded } from '../unrecorded'
@@ -398,20 +399,25 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
   const notification = entry.kind === 'user' ? taskNotification(entry.text) : null
   if (notification)
     return (
-      <details data-testid="task-notification" className="group/task rounded-md border border-line bg-elevated text-xs">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
-          <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
-          <span className="min-w-0 truncate">{notification.summary}</span>
-          {notification.status && notification.status !== 'completed' && (
-            <span className="text-danger">· {notification.status}</span>
-          )}
-        </summary>
+      <Fold
+        data-testid="task-notification"
+        className="group/task rounded-md border border-line bg-elevated text-xs"
+        summary={
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
+            <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
+            <span className="min-w-0 truncate">{notification.summary}</span>
+            {notification.status && notification.status !== 'completed' && (
+              <span className="text-danger">· {notification.status}</span>
+            )}
+          </summary>
+        }
+      >
         {notification.result && (
           <div className="border-t border-line-subtle px-3 py-2 text-sm">
             <Markdown text={notification.result} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   if (entry.kind === 'user')
     return (
@@ -425,18 +431,22 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
     // `merged "title" from fork <id>: <summary>`, whose summary is Markdown that reads as such folded under the line.
     const [, said, summary] = /^([^:]*?from fork \S+): ([\s\S]+)$/.exec(entry.text) ?? [null, entry.text, null]
     return (
-      <details className="group/merge text-xs text-info">
-        <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
-          <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0">{said}</span>
-          {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
-        </summary>
+      <Fold
+        className="group/merge text-xs text-info"
+        summary={
+          <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
+            <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0">{said}</span>
+            {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
+          </summary>
+        }
+      >
         {summary && (
           <div className="mt-1.5 border-l-2 border-line pl-3 text-sm text-fg-1">
             <Markdown text={summary} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   }
   if (entry.kind === 'thinking') return <p className="text-xs text-fg-2 italic whitespace-pre-wrap">{entry.text}</p>
@@ -461,16 +471,18 @@ function Thought({ entries, took, ...props }: EntryProps & { entries: HistoryEnt
   const verbose = useContext(TranscriptDetail) === 'verbose'
   const thoughts = useContext(ThoughtsOpen)
   return (
-    <details
+    <Fold
       key={`${verbose}-${thoughts.times}`}
       open={verbose || thoughts.open}
       data-testid="thought"
       className="group/think border-l-2 border-line pl-3 text-xs text-fg-2"
+      summary={
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-fg-1 max-md:min-h-11">
+          <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/think:rotate-90" />
+          {took ? `Thought for ${took}` : 'Thought'}
+        </summary>
+      }
     >
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-fg-1 max-md:min-h-11">
-        <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/think:rotate-90" />
-        {took ? `Thought for ${took}` : 'Thought'}
-      </summary>
       <div className="mt-1.5 flex flex-col gap-1.5">
         {entries.map((entry) => (
           <Entry key={entry.index} entry={entry} {...props}>
@@ -478,7 +490,7 @@ function Thought({ entries, took, ...props }: EntryProps & { entries: HistoryEnt
           </Entry>
         ))}
       </div>
-    </details>
+    </Fold>
   )
 }
 
@@ -613,20 +625,27 @@ function RunFold({
   }
   return (
     <div data-testid="run" className="rounded-md border border-line bg-elevated text-xs">
-      <details key={`${verbose}-${thoughts.times}`} open={open} data-testid="tools" className="group/tools">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
-          <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/tools:rotate-90" />
-          {/* A run that is so far only thoughts and the step under way is named by its thinking; the step shows below. */}
-          {current && steps.length === 1 ? (
-            <span className="min-w-0 truncate">{thought ? `Thought for ${thought}` : 'Thought'}</span>
-          ) : (
-            <>
-              <span className="min-w-0 truncate">{only ? stepLabel(only) : toolSummary(tools, live, 3)}</span>
-              {thought && <span className="shrink-0 text-fg-3">· thought for {thought}</span>}
-            </>
-          )}
-          {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
-        </summary>
+      <Fold
+        key={`${verbose}-${thoughts.times}`}
+        open={open}
+        data-testid="tools"
+        className="group/tools"
+        summary={
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
+            <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/tools:rotate-90" />
+            {/* A run that is so far only thoughts and the step under way is named by its thinking; the step shows below. */}
+            {current && steps.length === 1 ? (
+              <span className="min-w-0 truncate">{thought ? `Thought for ${thought}` : 'Thought'}</span>
+            ) : (
+              <>
+                <span className="min-w-0 truncate">{only ? stepLabel(only) : toolSummary(tools, live, 3)}</span>
+                {thought && <span className="shrink-0 text-fg-3">· thought for {thought}</span>}
+              </>
+            )}
+            {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
+          </summary>
+        }
+      >
         <div className="flex flex-col gap-1.5 border-t border-line-subtle px-3 py-2">
           {items.map((item) =>
             item.kind === 'thought' ? (
@@ -636,7 +655,7 @@ function RunFold({
             ),
           )}
         </div>
-      </details>
+      </Fold>
       {current && (
         <div className="flex flex-col gap-1.5 border-t border-line-subtle px-3 py-2">
           {led?.kind === 'thought' && (
@@ -1322,23 +1341,25 @@ const TranscriptRow = memo(function TranscriptRow({
         )}
         {folded ? (
           <>
-            <details
+            <Fold
               key={`${verbose}-${thoughts.times}`}
               open={verbose || (thoughts.open && row.entries.some((entry) => entry.kind === 'thinking'))}
               data-testid="worked"
               className="group/worked text-xs text-fg-2"
+              summary={
+                <summary className="cursor-pointer list-none hover:text-fg-1 max-md:min-h-11">
+                  <Icon
+                    name="chevronRight"
+                    className="mr-1.5 inline h-3 w-3 align-[-1px] transition-transform group-open/worked:rotate-90"
+                  />
+                  <span className="text-fg-1">{worked ? `Worked for ${worked}` : 'Worked'}</span> ·{' '}
+                  {toolSummary(row.entries, false, 2)}
+                  {failedIn(row.entries) > 0 && <span className="text-danger"> · {failedIn(row.entries)} failed on the way</span>}
+                </summary>
+              }
             >
-              <summary className="cursor-pointer list-none hover:text-fg-1 max-md:min-h-11">
-                <Icon
-                  name="chevronRight"
-                  className="mr-1.5 inline h-3 w-3 align-[-1px] transition-transform group-open/worked:rotate-90"
-                />
-                <span className="text-fg-1">{worked ? `Worked for ${worked}` : 'Worked'}</span> ·{' '}
-                {toolSummary(row.entries, false, 2)}
-                {failedIn(row.entries) > 0 && <span className="text-danger"> · {failedIn(row.entries)} failed on the way</span>}
-              </summary>
               <div className="mt-3 flex flex-col gap-3.5 border-l-2 border-line pl-3 text-sm text-fg-1">{work.map(drawn)}</div>
-            </details>
+            </Fold>
             {reply.map(drawn)}
           </>
         ) : activity.length > 0 ? (
@@ -1833,6 +1854,22 @@ interface HistoryControls {
  * The history, a row at a time as it scrolls into view. Its own component, so scrolling, which draws it at each new
  * offset, draws neither the page nor the panel beside it.
  */
+/** How many threads' row sizes are kept for when they're opened again. */
+const SIZED_THREADS = 30
+const SIZES = new Map<string, VirtualItem[]>()
+
+/** Thread `thread`'s rows as last measured, by their keys: opened again, its rows are laid out where they'll stay rather
+ * than at a guess, measured, moved and measured again. */
+function keepSizes(thread: string, sizes: VirtualItem[]) {
+  SIZES.delete(thread)
+  if (sizes.length === 0) return
+  SIZES.set(thread, sizes)
+  for (const [oldest] of SIZES) {
+    if (SIZES.size <= SIZED_THREADS) break
+    SIZES.delete(oldest)
+  }
+}
+
 const HistoryList = memo(function HistoryList({
   thread,
   rows,
@@ -1882,7 +1919,11 @@ const HistoryList = memo(function HistoryList({
     estimateSize: () => 96,
     overscan: 6,
     scrollMargin: list.current?.offsetTop ?? 0,
+    initialMeasurementsCache: SIZES.get(thread),
   })
+  const sized = useRef(virtual)
+  sized.current = virtual
+  useEffect(() => () => keepSizes(thread, sized.current.takeSnapshot()), [thread])
   const scrollTo = useCallback((row: number) => virtual.scrollToIndex(row, { align: 'center' }), [virtual])
   // The column that scrolls is the page's, an element above this one, whose ref is set only after this list's own
   // layout effects ran: the list looks for it again once it's there, or a history already loaded drew no rows.
@@ -1908,6 +1949,11 @@ const HistoryList = memo(function HistoryList({
         following.current = true
         toEnd()
       },
+    }
+    // A cached query's `queryFn` keeps the thread view's closures, `controls` among them: left set, it kept the
+    // virtualizer and every row it measured, and through them the whole page, after the view was gone (#683).
+    return () => {
+      controls.current = null
     }
   }, [controls, toEnd])
   useEffect(() => {
@@ -2620,8 +2666,11 @@ export function ThreadView({ id }: { id: string }) {
   const full = short ? threads.data?.find((thread) => thread.id.endsWith(id))?.id : id
   const history = useHistory(short && threads.isPending ? null : (full ?? id))
   useTopic('threads')
-  useWarm(history.data?.thread ?? null)
-  useTopic(history.data ? `thread:${history.data.thread}` : null)
+  // Subscribed before its reads go out, once its full id is known, so none of them needs reading again for what
+  // changed before the subscription (#682).
+  const subscribed = history.data?.thread ?? full ?? null
+  useWarm(subscribed)
+  useTopic(subscribed ? `thread:${subscribed}` : null)
   useShown('thread', history.data?.thread ?? null, history.data !== undefined, true)
   if (history.error) return <p className="p-6 text-danger">{message(history.error)}</p>
   if (!history.data)
