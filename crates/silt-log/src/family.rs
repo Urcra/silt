@@ -251,6 +251,11 @@ impl ThreadState {
     pub fn fork_point(&self) -> Option<&Frontier> {
         self.fork_point.as_ref()
     }
+
+    /// Whether it has any page data of its own (ADR 0072).
+    pub fn has_page_data(&self) -> bool {
+        !self.page.is_empty()
+    }
 }
 
 /// One step of a thread's history as [`Family::history`] tells it.
