@@ -1,0 +1,1 @@
+- Forking a thread and opening or merging a merge request in a large project hold up the rest of Silt for less: the fork's checkout drops the files the fork doesn't have, and a merge request's checkouts are listed, before the daemon's files' side takes them.
