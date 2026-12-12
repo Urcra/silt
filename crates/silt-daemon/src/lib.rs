@@ -84,6 +84,7 @@ mod rooms;
 mod route;
 mod sample;
 pub mod sandbox;
+mod search;
 mod server;
 mod sessions;
 mod sides;

@@ -189,6 +189,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/status", get(status))
         .route("/api/threads", get(threads))
         .route("/api/threads/{id}/history", get(history))
+        .route("/api/threads/{id}/history/{index}/image", get(history_image))
         .route("/api/threads/{id}/show", get(show))
         .route("/api/threads/{id}/turns", get(turns))
         .route("/api/threads/{id}/unwritten", get(unwritten))
@@ -1032,6 +1033,44 @@ async fn history(State(web): State<Web>, Path(thread): Path<String>, Query(page)
         before: page.before,
     };
     ask(&web, request).await
+}
+
+/// Which recording of an entry its picture is asked of.
+#[derive(Deserialize)]
+struct ImageQuery {
+    time: i64,
+}
+
+/// The picture a history entry carried, as the image it is, which a page
+/// shows by its URL rather than read into its own memory (#682).
+async fn history_image(
+    State(web): State<Web>,
+    Path((thread, index)): Path<(String, usize)>,
+    Query(at): Query<ImageQuery>,
+) -> HttpResponse {
+    let request = Request::HistoryRead {
+        thread: thread.clone(),
+        offset: index,
+        limit: 1,
+        known: None,
+        cut: false,
+        tail: None,
+        before: None,
+    };
+    let page = match answer(&web, request).await.map(serde_json::from_value::<silt_proto::view::HistoryPage>) {
+        Ok(Ok(page)) => page,
+        Ok(Err(error)) => {
+            return Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response();
+        }
+        Err(failed) => return failed.into_response(),
+    };
+    let Some(bytes) =
+        page.entries.first().filter(|entry| entry.index == index).and_then(|entry| silt_proto::view::image_bytes(entry, at.time))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let size = bytes.len() as u64;
+    silt_media::serve::source(std::io::Cursor::new(bytes), size, &format!("{thread}-{index}-{}", at.time), None, None).await
 }
 
 async fn show(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
