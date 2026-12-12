@@ -378,17 +378,19 @@ test("a thread's files waiting for content (ADR 0146)", async ({ page }) => {
   // What the daemon's Handoff section says of the same files: what's only on desktop, which is handing them off.
   const onDesktop = ['assets/audio/farewell.wav', 'assets/textures/credits_8k.exr', 'build/game.pak', 'locale/farewell.de.ftl']
   const files = waiting.filter((file) => onDesktop.includes(file.path)).map(({ path, size }) => ({ path, size }))
-  await page.route('**/api/threads/*/handoff', (route) =>
-    route.fulfill({
-      json: {
-        only_on: [
-          { device: 'alice', here: true, files: [], size: 0, handing_off: false },
-          { device: 'desktop', here: false, files, size: (2150 + 388) * MB, handing_off: true },
-        ],
-        run: null,
-      },
-    }),
-  )
+  const handoff = {
+    only_on: [
+      { device: 'alice', here: true, files: [], size: 0, handing_off: false },
+      { device: 'desktop', here: false, files, size: (2150 + 388) * MB, handing_off: true },
+    ],
+    run: null,
+  }
+  await page.route('**/api/threads/*/handoff', (route) => route.fulfill({ json: handoff }))
+  // A thread's opening reads them in the files' side's answer (ADR 0195).
+  await page.route('**/api/threads/*/opened/files', async (route) => {
+    const answered = await route.fetch()
+    route.fulfill({ json: { ...(await answered.json()), waiting, handoff } })
+  })
   await open(page, `/t/${world.thread}`)
   await page.setViewportSize({ width: 1440, height: 900 })
   const note = page.getByRole('note').filter({ hasText: 'wait for their content' })
