@@ -540,7 +540,7 @@ async fn history_image(
     Path((id, index)): Path<(String, usize)>,
     Query(at): Query<ImageQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    let one = Page { offset: Some(index), limit: Some(1), whole: true, tail: None, before: None };
+    let one = Page { offset: Some(index), limit: Some(1), known: None, whole: true, tail: None, before: None };
     let page = history_page(&server, &browser, &id, &one).await?;
     let bytes = page
         .entries
