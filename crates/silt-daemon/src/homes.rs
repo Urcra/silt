@@ -1,13 +1,19 @@
 //! Where each family syncs (ADR 0032): one of the servers this machine is
 //! signed in to, or this machine only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
+use silt_store::ThreadRecord;
 use silt_types::{DeviceId, FamilyId, ThreadId};
-use silt_workspace::{Why, Workspace};
+use silt_workspace::{Why, Workspace, WorkspaceId, Workspaces};
 
 use crate::core::{Core, CoreError};
 use crate::remote::Remote;
+
+/// What a family's workspace follows from: one of its threads' project and
+/// clone, and the workspace it was made in.
+type WorkspaceKey<'a> = (Option<(&'a str, &'a Path)>, Option<&'a WorkspaceId>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Home {
@@ -42,9 +48,63 @@ impl Core {
     /// family given none. `None` for this machine only, or for a home
     /// signed out of.
     pub(crate) fn remote_of(&self, family: FamilyId) -> Option<&Remote> {
+        let all = self.workspaces.is_some().then(|| self.workspaces());
+        let record = self.threads.values().find(|record| record.family == family);
+        let workspace = all.as_ref().map(|all| self.family_workspace_in(all, family, record));
+        self.remote_with(all.as_ref(), workspace.as_ref(), family, record)
+    }
+
+    /// [`Self::remote_of`] each of `families` that has one, reading the
+    /// threads and the workspaces once rather than once a family: for what
+    /// goes through every family, as sync does at each tick.
+    pub(crate) fn remotes_of(&self, families: impl IntoIterator<Item = FamilyId>) -> HashMap<FamilyId, Remote> {
+        let all = self.workspaces.is_some().then(|| self.workspaces());
+        let mut records: HashMap<FamilyId, &ThreadRecord> = HashMap::new();
+        for record in self.threads.values() {
+            records.entry(record.family).or_insert(record);
+        }
+        // A family's workspace follows from its project and the workspace it
+        // was made in, which many families share.
+        let mut workspaces: HashMap<WorkspaceKey<'_>, Workspace> = HashMap::new();
+        let mut remotes = HashMap::new();
+        for family in families {
+            let record = records.get(&family).copied();
+            let workspace = all.as_ref().map(|all| {
+                let key = (
+                    record.map(|record| (record.repo.as_str(), record.repo_root.as_path())),
+                    self.family_workspaces.get(&family),
+                );
+                &*workspaces.entry(key).or_insert_with(|| self.family_workspace_in(all, family, record))
+            });
+            if let Some(remote) = self.remote_with(all.as_ref(), workspace, family, record) {
+                remotes.insert(family, remote.clone());
+            }
+        }
+        remotes
+    }
+
+    /// The threads that sync with the server at `url`: [`Self::homed_at`]
+    /// of every thread at once.
+    pub(crate) fn homed_threads(&self, url: &str) -> std::collections::HashSet<ThreadId> {
+        let remotes = self.remotes_of(self.threads.values().map(|record| record.family).collect::<BTreeSet<_>>());
+        self.threads
+            .values()
+            .filter(|record| remotes.get(&record.family).is_some_and(|remote| remote.config.url == url))
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// [`Self::remote_of`] the family, given every workspace and its own when
+    /// the person made any, and one of its threads.
+    fn remote_with(
+        &self,
+        all: Option<&Workspaces>,
+        workspace: Option<&Workspace>,
+        family: FamilyId,
+        record: Option<&ThreadRecord>,
+    ) -> Option<&Remote> {
         // Whatever home it had before, a Local only workspace's family stays here (ADR 0092).
-        let workspace = self.workspaces.is_some().then(|| self.family_workspace(family));
-        if workspace.as_ref().is_some_and(|workspace| workspace.policy.local_only) {
+        if workspace.is_some_and(|workspace| workspace.policy.local_only) {
             return None;
         }
         let remote = match self.homes.get(&family) {
@@ -54,27 +114,19 @@ impl Core {
         }?;
         // A project an org claims syncs with its server only, whatever home
         // its family had before the claim (ADR 0172).
-        if let Some(server) = workspace.as_ref().and_then(Workspace::org_server)
+        if let (Some(all), Some(server)) = (all, workspace.and_then(Workspace::org_server))
             && server != remote.config.url
-            && self.family_claimed(family)
+            && record.is_some_and(|record| all.claimants(&record.repo).next().is_some())
         {
             return None;
         }
         // Nor does a thread go to a server whose org doesn't take it.
-        if let Some(record) = self.threads.values().find(|record| record.family == family)
+        if let Some(record) = record
             && !self.server_takes(&remote.config.url, &record.repo)
         {
             return None;
         }
         Some(remote)
-    }
-
-    fn family_claimed(&self, family: FamilyId) -> bool {
-        let all = self.workspaces();
-        self.threads
-            .values()
-            .find(|record| record.family == family)
-            .is_some_and(|record| all.claimants(&record.repo).next().is_some())
     }
 
     /// [`Self::remote_of`] the thread's family.
@@ -269,5 +321,61 @@ impl Core {
         self.store.set_family_home(family, home.stored()).await?;
         self.homes.insert(family, home);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silt_store::Store;
+    use silt_types::ActorId;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::remote::RemoteConfig;
+
+    fn signed_in(url: &str) -> Remote {
+        let config = RemoteConfig {
+            url: url.to_owned(),
+            token: String::new(),
+            device: DeviceId(1),
+            name: String::new(),
+            user: String::new(),
+        };
+        Remote::new(config)
+    }
+
+    #[tokio::test]
+    async fn every_familys_server_is_the_one_it_has_alone() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        core.remotes = vec![signed_in("https://a.example"), signed_in("https://b.example")];
+        for (thread, family) in [(1, 1), (2, 1), (3, 2), (4, 3)] {
+            let record = ThreadRecord {
+                id: ThreadId(thread),
+                family: FamilyId(family),
+                repo_root: Default::default(),
+                repo: "example.com/repo".into(),
+                created_ms: 1,
+                owner: String::new(),
+            };
+            core.threads.insert(record.id, record);
+        }
+        core.homes.insert(FamilyId(2), Home::Server("https://b.example".into()));
+        core.homes.insert(FamilyId(3), Home::Local);
+        // Homed by a listing before any of its threads are here.
+        core.homes.insert(FamilyId(4), Home::Server("https://b.example".into()));
+        let families = [1, 2, 3, 4, 5].map(FamilyId);
+        let all = core.remotes_of(families);
+        for family in families {
+            let url = |remote: &Remote| remote.config.url.clone();
+            assert_eq!(all.get(&family).map(url), core.remote_of(family).map(url), "{family}");
+        }
+        assert_eq!(all[&FamilyId(4)].config.url, "https://b.example", "a family heard of only now has its server");
+        assert!(all.contains_key(&FamilyId(5)), "and one with no home yet the first");
+        assert!(!all.contains_key(&FamilyId(3)));
+        let homed = core.homed_threads("https://b.example");
+        assert_eq!(homed, [ThreadId(3)].into_iter().collect());
     }
 }

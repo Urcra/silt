@@ -89,6 +89,7 @@ pub enum Event {
     Pushed {
         family: FamilyId,
         epoch: u64,
+        sent: crate::sync::Sent,
         generation: Option<u64>,
         outcome: Outcome,
         error: Option<String>,
@@ -339,6 +340,9 @@ pub struct Core {
     pub(crate) events: mpsc::UnboundedSender<Event>,
     /// The web UI's requests that only read what a page shows.
     pub(crate) views: Views,
+    /// Sync's work no one waits on, such as taking in a page of a first
+    /// sync: taken only when nothing else is queued (#745).
+    pub(crate) background: Views,
     pub(crate) data_dir: PathBuf,
     /// The servers this machine is signed in to, the default first (ADR 0032).
     pub(crate) remotes: Vec<Remote>,
@@ -449,6 +453,10 @@ pub struct Core {
     pub(crate) uploaded: std::sync::Arc<std::sync::Mutex<HashSet<BlobHash>>>,
     /// Large files, sent after their deltas (ADR 0121).
     pub(crate) deferred: crate::sync::DeferredUploads,
+    /// Pushes under way, a few at a time (#664).
+    pub(crate) pushes: crate::sync::Pushes,
+    /// Pulls of families behind their servers, a few at a time (#665).
+    pub(crate) pulls: crate::sync::Pulls,
     /// Checkout writes waiting for a blob being fetched (ADR 0121).
     pub(crate) fetches: crate::sync::BlobFetches,
     /// Large files being written into checkouts off the core.
@@ -1081,6 +1089,8 @@ impl Core {
             writing: crate::large_writes::Writing::default(),
             recordings: crate::record::Recordings::default(),
             deferred: Default::default(),
+            pushes: Default::default(),
+            pulls: Default::default(),
             handoffs: Default::default(),
             media_files,
             registry_checked: false,
@@ -1112,6 +1122,7 @@ impl Core {
             history_cache: Mutex::default(),
             search_reads: Arc::default(),
             views,
+            background: Views::default(),
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -3703,7 +3714,7 @@ impl Core {
 
     pub(crate) fn queue_index_pending(&mut self) {
         if !self.index_queued {
-            self.index_queued = self.events.send(Event::IndexPending).is_ok();
+            self.index_queued = self.background.sender.send(Event::IndexPending).is_ok();
         }
     }
 
