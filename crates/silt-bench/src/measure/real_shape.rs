@@ -32,7 +32,7 @@ use crate::{BenchError, fail};
 
 const STARTS: usize = 3;
 /// As the UI asks for a thread's first page (`FIRST_PAGE` in historyLoad.ts).
-const FIRST_PAGE: &str = "history?tail=50";
+pub(super) const FIRST_PAGE: &str = "history?tail=50";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A word in most generated threads.
 const SEARCHED: &str = "frontier";
@@ -436,6 +436,19 @@ impl Api {
         Ok((value, read))
     }
 
+    /// Posts `body` to `path`, returning the answer.
+    pub(super) async fn post(&self, path: &str, body: &Value) -> Result<Value, Exn<BenchError>> {
+        let failed = || BenchError(format!("the daemon didn't answer {path}"));
+        let response =
+            self.client.post(format!("{}{path}", self.base)).bearer_auth(&self.token).json(body).send().await.or_raise(failed)?;
+        let status = response.status();
+        let body = response.bytes().await.or_raise(failed)?;
+        if !status.is_success() {
+            return Err(fail(format!("the daemon refused {path}: {status} {}", String::from_utf8_lossy(&body))));
+        }
+        Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
     pub(super) async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
         let start = Instant::now();
         let (_, read) = self.get(path).await?;
@@ -446,6 +459,11 @@ impl Api {
 /// The daemon's resident memory.
 pub(super) fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
     status_bytes(pid, "VmRSS:").ok_or_else(|| fail("the daemon's status has no VmRSS"))
+}
+
+/// The most the daemon has held resident since it started.
+pub(super) fn peak(pid: u32) -> Result<u64, Exn<BenchError>> {
+    peak_resident(pid).ok_or_else(|| fail("the daemon's status has no VmHWM"))
 }
 
 /// The most resident memory the daemon held since it started, as the
