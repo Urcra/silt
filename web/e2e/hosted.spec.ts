@@ -37,8 +37,6 @@ test.afterAll(() => {
   write()
 })
 
-test.describe.configure({ mode: 'serial' })
-
 /** Ordinary threads in projects, spread along how many deltas they hold. */
 function ordinary(count: number) {
   const special = new Set(Object.values(world.held.picks).map((pick) => pick.id))
