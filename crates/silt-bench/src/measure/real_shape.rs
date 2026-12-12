@@ -1,0 +1,328 @@
+//! The daemon on a store shaped like one person's real use (ADR 0175): its
+//! start until each side answers, switching to a small, a typical and the
+//! heaviest thread, their changes, the lists and search, its memory and its
+//! idle CPU. Each is asked through the web API as the UI asks it, on a copy
+//! of the generated store, three starts over, and the median stands.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use exn::{Exn, ResultExt};
+use serde_json::Value;
+use silt_daemon::protocol::Request;
+
+use super::daemon::idle;
+use crate::budgets::{
+    self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
+    REAL_MEMORY_HEAVIEST, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM,
+    REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS,
+    Verdict,
+};
+use crate::daemon::{Daemon, Home};
+use crate::generate::{self, Generated, GeneratedThread, Scale};
+use crate::shape::Profile;
+use crate::{BenchError, fail};
+
+const STARTS: usize = 3;
+/// As the UI asks for a thread's first page (`FIRST_PAGE` in historyLoad.ts).
+const FIRST_PAGE: &str = "history?tail=50";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A word in most generated threads.
+const SEARCHED: &str = "frontier";
+/// The most lines of the daemon's log printed for a budget over its limit.
+const LOG_LINES: usize = 40;
+
+pub async fn measure(
+    silt: &Path,
+    root: &Path,
+    fixtures: &Path,
+    profile: &Profile,
+    scale: Scale,
+) -> Result<Vec<(&'static str, Measured)>, Exn<BenchError>> {
+    if scale == Scale::Full {
+        eprintln!("silt-bench: the real.* limits are set for the ci scale; at the full scale they only track");
+    }
+    let (data, generated) = generate::cached(fixtures, profile, scale, silt).await?;
+    let picks = Picks::of(profile, &generated)?;
+    eprintln!(
+        "silt-bench: {} threads, {} deltas; opening the small ({} deltas), typical ({}), heaviest ({}) and longest ({})",
+        generated.threads.len(),
+        generated.deltas,
+        picks.small.deltas,
+        picks.typical.deltas,
+        picks.heaviest.deltas,
+        picks.longest.deltas,
+    );
+    let mut runs: Vec<Run> = Vec::new();
+    for start in 0..STARTS {
+        let run_root = root.join(format!("start{start}"));
+        let home = Home::new(silt, &run_root);
+        copy(&data, &home.data)?;
+        let last = start + 1 == STARTS;
+        runs.push(one_start(&home, &picks, last).await?);
+        // The last copy stays for `--keep` to look into.
+        if !last {
+            fs::remove_dir_all(&run_root).or_raise(|| BenchError("cannot remove a copy of the store".into()))?;
+        }
+    }
+
+    let mut measured: Vec<(&'static str, Measured)> = Vec::new();
+    let names: Vec<&'static str> = runs[0].times.keys().copied().collect();
+    for name in names {
+        let times: Vec<Duration> = runs.iter().filter_map(|run| run.times.get(name).copied()).collect();
+        measured.push((name, Measured::Time(budgets::median(times).expect("measured on every start"))));
+    }
+    for name in [REAL_MEMORY, REAL_MEMORY_HEAVIEST] {
+        let mut bytes: Vec<u64> = runs.iter().filter_map(|run| run.bytes.get(name).copied()).collect();
+        bytes.sort_unstable();
+        measured.push((name, Measured::Bytes(bytes[bytes.len() / 2])));
+    }
+    if let Some(share) = runs.iter().find_map(|run| run.idle) {
+        measured.push((REAL_IDLE, Measured::CoreShare(share)));
+    }
+    explain_over(&measured, &runs);
+    Ok(measured)
+}
+
+/// The threads opened, from what was generated.
+struct Picks {
+    small: GeneratedThread,
+    typical: GeneratedThread,
+    heaviest: GeneratedThread,
+    longest: GeneratedThread,
+    /// Another small thread, whose changes are asked for as the daemon
+    /// starts, so the small one's are still unread when they're timed.
+    starting: GeneratedThread,
+}
+
+impl Picks {
+    fn of(profile: &Profile, generated: &Generated) -> Result<Self, Exn<BenchError>> {
+        let distinct = profile.heaviest.distinct();
+        let position = |shape| distinct.iter().position(|other| *other == shape).unwrap_or(0);
+        let heaviest = generated.threads.first().ok_or_else(|| fail("the generated store has no threads"))?;
+        let longest = profile.heaviest.by_stored_bytes.first().map_or(0, position);
+        let mut ordinary: Vec<&GeneratedThread> =
+            generated.threads[distinct.len()..].iter().filter(|thread| thread.in_project && thread.files > 0).collect();
+        if ordinary.len() < 3 {
+            ordinary = generated.threads[distinct.len()..].iter().collect();
+        }
+        ordinary.sort_by_key(|thread| thread.deltas);
+        let at = |quantile: f64| {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss, reason = "an index")]
+            let index = ((ordinary.len().saturating_sub(1)) as f64 * quantile).round() as usize;
+            ordinary.get(index).map(|thread| (*thread).clone()).ok_or_else(|| fail("the generated store has too few threads"))
+        };
+        Ok(Self {
+            small: at(0.1)?,
+            typical: at(0.5)?,
+            heaviest: heaviest.clone(),
+            longest: generated.threads[longest].clone(),
+            starting: at(0.2)?,
+        })
+    }
+}
+
+/// What one start measured.
+#[derive(Default)]
+struct Run {
+    times: HashMap<&'static str, Duration>,
+    bytes: HashMap<&'static str, u64>,
+    idle: Option<f64>,
+    /// The lines of the daemon's log that say where its time went.
+    log: Vec<String>,
+}
+
+/// A fresh copy of the generated data dir, its logs left behind.
+fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
+    let failed = || BenchError(format!("cannot copy the generated store to {}", to.display()));
+    fs::create_dir_all(to.parent().expect("in the run's dir")).or_raise(failed)?;
+    let status = Command::new("cp").args(["-a", "--reflink=auto"]).arg(data).arg(to).status().or_raise(failed)?;
+    if !status.success() {
+        return Err(fail(format!("cp of {} failed", data.display())));
+    }
+    let logs = to.join("logs");
+    if logs.exists() {
+        fs::remove_dir_all(&logs).or_raise(failed)?;
+    }
+    Ok(())
+}
+
+async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<BenchError>> {
+    let mut run = Run::default();
+    let start = Instant::now();
+    let mut daemon = home.spawn()?;
+    daemon.ready()?;
+    let url = home.request(&Request::OpenWeb { cwd: None, once: false })?;
+    let api = Api::new(url.as_str().ok_or_else(|| fail(format!("the daemon gave no web address: {url}")))?)?;
+    let threads: Vec<Value> = {
+        let starting = format!("/api/threads/{}/diff/stats", api_id(&picks.starting));
+        let (listed, changes) = tokio::join!(api.get("/api/threads"), api.get(&starting));
+        let (listed, listed_at) = listed?;
+        let (_, changed_at) = changes?;
+        run.times.insert(REAL_START_AGENT, listed_at - start);
+        run.times.insert(REAL_START_FILES, changed_at - start);
+        serde_json::from_value(listed).or_raise(|| BenchError("the thread list doesn't read".into()))?
+    };
+    for pick in [&picks.small, &picks.typical, &picks.heaviest, &picks.longest] {
+        if !threads.iter().any(|thread| thread["id"].as_str() == Some(&api_id(pick))) {
+            return Err(fail(format!("the daemon doesn't list thread {}", pick.id)));
+        }
+    }
+    run.bytes.insert(REAL_MEMORY, resident(daemon.pid())?);
+    // Threads are opened first, while their families are still unread: the
+    // search after reads every family.
+    for (pick, cold, warm) in [
+        (&picks.small, REAL_OPEN_SMALL, Some(REAL_OPEN_SMALL_WARM)),
+        (&picks.typical, REAL_OPEN_TYPICAL, Some(REAL_OPEN_TYPICAL_WARM)),
+        (&picks.heaviest, REAL_OPEN_HEAVIEST, Some(REAL_OPEN_HEAVIEST_WARM)),
+        (&picks.longest, REAL_OPEN_LONGEST, None),
+    ] {
+        let page = format!("/api/threads/{}/{FIRST_PAGE}", api_id(pick));
+        run.times.insert(cold, api.time(&page).await?);
+        if let Some(warm) = warm {
+            run.times.insert(warm, api.time(&page).await?);
+        }
+    }
+    for (pick, name) in
+        [(&picks.small, REAL_CHANGES_SMALL), (&picks.typical, REAL_CHANGES_TYPICAL), (&picks.heaviest, REAL_CHANGES_HEAVIEST)]
+    {
+        run.times.insert(name, changes(&api, pick).await?);
+    }
+    run.bytes.insert(REAL_MEMORY_HEAVIEST, resident(daemon.pid())?);
+    run.times.insert(REAL_THREADS, api.time("/api/threads").await?);
+    run.times.insert(REAL_PROJECTS, api.time("/api/projects").await?);
+    run.times.insert(REAL_INBOX, api.time("/api/inbox").await?);
+    run.times.insert(REAL_SEARCH, api.time(&format!("/api/search?q={SEARCHED}")).await?);
+    if last {
+        run.idle = Some(idle(&daemon)?);
+    }
+    Daemon::stop(daemon)?;
+    run.log = notable(&home.data.join("logs").join("daemon.jsonl"));
+    Ok(run)
+}
+
+fn api_id(thread: &GeneratedThread) -> String {
+    thread.id.clone()
+}
+
+/// The Changes tab: the thread's files with their counts, then the first
+/// one's diff, as the tab shows it.
+async fn changes(api: &Api, thread: &GeneratedThread) -> Result<Duration, Exn<BenchError>> {
+    let start = Instant::now();
+    let (stats, _) = api.get(&format!("/api/threads/{}/diff/stats", api_id(thread))).await?;
+    if let Some(path) = stats.as_array().and_then(|stats| stats.first()).and_then(|first| first["path"].as_str()) {
+        api.get(&format!("/api/threads/{}/diff?path={}", api_id(thread), encode(path))).await?;
+    }
+    Ok(start.elapsed())
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => char::from(byte).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// The web API, as the UI on this machine calls it.
+struct Api {
+    client: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl Api {
+    fn new(url: &str) -> Result<Self, Exn<BenchError>> {
+        let (page, token) = url.trim().split_once("#token=").ok_or_else(|| fail(format!("no token in {url}")))?;
+        let base = page.split_once("/?").map_or(page.trim_end_matches('/'), |(base, _)| base).to_owned();
+        let client = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .or_raise(|| BenchError("cannot make an HTTP client".into()))?;
+        Ok(Self { client, base, token: token.to_owned() })
+    }
+
+    /// The answer to `path`, and when it was read whole.
+    async fn get(&self, path: &str) -> Result<(Value, Instant), Exn<BenchError>> {
+        let failed = || BenchError(format!("the daemon didn't answer {path}"));
+        let response = self.client.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.or_raise(failed)?;
+        let status = response.status();
+        let body = response.bytes().await.or_raise(failed)?;
+        let read = Instant::now();
+        if !status.is_success() {
+            return Err(fail(format!("the daemon refused {path}: {status} {}", String::from_utf8_lossy(&body))));
+        }
+        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        Ok((value, read))
+    }
+
+    async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
+        let start = Instant::now();
+        let (_, read) = self.get(path).await?;
+        Ok(read - start)
+    }
+}
+
+/// The daemon's resident memory.
+fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
+    let status =
+        fs::read_to_string(format!("/proc/{pid}/status")).or_raise(|| BenchError("cannot read the daemon's memory".into()))?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+        .ok_or_else(|| fail("the daemon's status has no VmRSS"))
+}
+
+/// The lines of the daemon's log that say where a start's time went
+/// (ADR 0173): its loads, its first turn, slow turns and what they waited
+/// for, and warnings.
+fn notable(log: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| {
+            let Ok(record) = serde_json::from_str::<Value>(line) else { return false };
+            let msg = record["msg"].as_str().unwrap_or_default();
+            matches!(record["level"].as_str(), Some("WARN" | "ERROR"))
+                || record.get("parts").is_some()
+                || msg == "loaded"
+                || msg.starts_with("first turn taken")
+                || msg.contains("slow")
+                || msg.contains("still")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// For each budget measured over its limit on this machine, what the
+/// daemon's log said of the starts.
+fn explain_over(measured: &[(&'static str, Measured)], runs: &[Run]) {
+    let Ok(machine) = Machine::from_env() else { return };
+    let over: Vec<&str> = measured
+        .iter()
+        .filter(|(name, value)| {
+            budgets::budget(name).is_some_and(|budget| budgets::verdict(budget.limit(machine), *value) == Verdict::Over)
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    if over.is_empty() {
+        return;
+    }
+    eprintln!("silt-bench: over their limits: {}; what the daemon's log said (ADR 0173):", over.join(", "));
+    for (index, run) in runs.iter().enumerate() {
+        eprintln!("silt-bench: start {}:", index + 1);
+        for line in run.log.iter().take(LOG_LINES) {
+            eprintln!("  {line}");
+        }
+        if run.log.len() > LOG_LINES {
+            eprintln!("  … and {} more lines", run.log.len() - LOG_LINES);
+        }
+    }
+}

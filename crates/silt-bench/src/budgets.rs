@@ -112,6 +112,16 @@ impl Machine {
             None => Ok(Self::Dev),
         }
     }
+
+    /// [`Self::choose`] from this process's variables.
+    pub fn from_env() -> Result<Self, String> {
+        let (chosen, remote, actions) = (
+            std::env::var("SILT_BENCH_MACHINE").ok(),
+            std::env::var("CLAUDE_CODE_REMOTE").ok(),
+            std::env::var("GITHUB_ACTIONS").ok(),
+        );
+        Self::choose(Env { chosen: chosen.as_deref(), remote: remote.as_deref(), actions: actions.as_deref() })
+    }
 }
 
 impl fmt::Display for Machine {
@@ -157,12 +167,37 @@ pub const FOLDER_MEMORY: &str = "tree.folder.memory";
 pub const FOLDER_DISK: &str = "tree.folder.disk";
 pub const FOLDER_VIEW: &str = "tree.folder.view_wait";
 pub const FOLDER_RESTART: &str = "tree.folder.restart";
+pub const REAL_START_AGENT: &str = "real.start.agent";
+pub const REAL_START_FILES: &str = "real.start.files";
+pub const REAL_OPEN_SMALL: &str = "real.open.small";
+pub const REAL_OPEN_SMALL_WARM: &str = "real.open.small.warm";
+pub const REAL_OPEN_TYPICAL: &str = "real.open.typical";
+pub const REAL_OPEN_TYPICAL_WARM: &str = "real.open.typical.warm";
+pub const REAL_OPEN_HEAVIEST: &str = "real.open.heaviest";
+pub const REAL_OPEN_HEAVIEST_WARM: &str = "real.open.heaviest.warm";
+pub const REAL_OPEN_LONGEST: &str = "real.open.longest";
+pub const REAL_CHANGES_SMALL: &str = "real.changes.small";
+pub const REAL_CHANGES_TYPICAL: &str = "real.changes.typical";
+pub const REAL_CHANGES_HEAVIEST: &str = "real.changes.heaviest";
+pub const REAL_THREADS: &str = "real.threads";
+pub const REAL_PROJECTS: &str = "real.projects";
+pub const REAL_SEARCH: &str = "real.search";
+pub const REAL_INBOX: &str = "real.inbox";
+pub const REAL_MEMORY: &str = "real.memory";
+pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
+pub const REAL_IDLE: &str = "real.idle";
 
 /// What turns the large working trees' budgets enforced (ADR 0145).
 const TREES_FIXED: &str = "until the stage 1 fixes of #324 land";
 /// What turns the two sides' budgets enforced (ADR 0169).
 const SIDES_FIXED: &str = "until the end of a large change is recorded a bounded number of files a turn (#599)";
+/// What turns the real-shaped store's budgets enforced (ADR 0175).
+const REAL_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0175)";
 const MIB: u64 = 1 << 20;
+
+const fn millis(ms: u64) -> Limit {
+    Limit::Time(Duration::from_millis(ms))
+}
 
 pub const BUDGETS: &[Budget] = &[
     Budget {
@@ -452,6 +487,158 @@ pub const BUDGETS: &[Budget] = &[
         cloud: Limit::Time(Duration::from_secs(2)),
         ci: Limit::Time(Duration::from_millis(1300)),
         status: Status::Enforced,
+    },
+    Budget {
+        name: REAL_START_AGENT,
+        measures: "the daemon started on the real-shaped store (ADR 0175) to its thread list (`/api/threads`), median of 3 starts",
+        dev: millis(300),
+        cloud: millis(1_300),
+        ci: millis(800),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_START_FILES,
+        measures: "the same starts to a small thread's file changes (`diff/stats`), the files' side's first answer",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(8_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_SMALL,
+        measures: "a small thread's first page of messages (`history?tail=50`), the first time it's opened after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_SMALL_WARM,
+        measures: "that page the second time",
+        dev: millis(20),
+        cloud: millis(85),
+        ci: millis(52),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_TYPICAL,
+        measures: "a typical (median) thread's first page of messages, the first time it's opened after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_TYPICAL_WARM,
+        measures: "that page the second time",
+        dev: millis(20),
+        cloud: millis(85),
+        ci: millis(52),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_HEAVIEST,
+        measures: "the thread of the family with the most deltas: its first page of messages, the first time it's opened after a start",
+        dev: millis(750),
+        cloud: millis(3_200),
+        ci: millis(2_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_HEAVIEST_WARM,
+        measures: "that page the second time",
+        dev: millis(20),
+        cloud: millis(85),
+        ci: millis(52),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_LONGEST,
+        measures: "the thread of the family with the most bytes stored: its first page of messages, the first time it's opened",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_CHANGES_SMALL,
+        measures: "a small thread's Changes tab: `diff/stats`, then its first file's diff, the first time after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_CHANGES_TYPICAL,
+        measures: "a typical thread's Changes tab, the first time after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_CHANGES_HEAVIEST,
+        measures: "the heaviest thread's Changes tab, the first time after a start",
+        dev: millis(1_200),
+        cloud: millis(5_000),
+        ci: millis(3_100),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_THREADS,
+        measures: "the thread list (`/api/threads`) once threads were opened",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_PROJECTS,
+        measures: "the project list (`/api/projects`)",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SEARCH,
+        measures: "a search for a word in most threads (`/api/search`)",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(8_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_INBOX,
+        measures: "the inbox (`/api/inbox`)",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_MEMORY,
+        measures: "the daemon's resident memory once started and both sides answered",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_MEMORY_HEAVIEST,
+        measures: "its resident memory once the heaviest thread and its changes were opened",
+        dev: Limit::Bytes(2048 * MIB),
+        cloud: Limit::Bytes(2048 * MIB),
+        ci: Limit::Bytes(2048 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_IDLE,
+        measures: "CPU of the daemon with nothing more to do once a search read every family, over 10 s",
+        dev: Limit::CoreShare(0.006),
+        cloud: Limit::CoreShare(0.012),
+        ci: Limit::CoreShare(0.012),
+        status: Status::Pending(REAL_MEASURED),
     },
 ];
 
