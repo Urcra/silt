@@ -200,15 +200,18 @@ impl Core {
         }
         // How far each family is stored, as this process wrote or took it in.
         let stored = self.log.positions().await;
-        let mut remotes = self.remotes_of();
+        // Each family with a server has its sync state by now: `drive_sync`
+        // made it.
         let mut families: Vec<(FamilyId, u64)> = stored
             .into_iter()
             .filter_map(|(family, last)| Some((family, u64::try_from(last).ok()? + 1)))
-            .filter(|(family, len)| {
-                remotes.contains_key(family)
-                    && self.syncs.get(family).is_none_or(|sync| !sync.pushing() && sync.pushed() < *len)
-            })
+            .filter(|(family, len)| self.syncs.get(family).is_some_and(|sync| !sync.pushing() && sync.pushed() < *len))
             .collect();
+        if families.is_empty() {
+            return;
+        }
+        let mut remotes = self.remotes_of();
+        families.retain(|(family, _)| remotes.contains_key(family));
         families.sort_unstable();
         let after = self.pushes.last_started;
         let next = families.iter().position(|(family, _)| after.is_none_or(|after| *family > after)).unwrap_or(0);
@@ -420,7 +423,11 @@ impl Core {
     async fn apply_remote(&mut self, family_id: FamilyId, deltas: Vec<Delta>) -> Result<Option<usize>, CoreError> {
         // A family not held isn't loaded to find it has everything already,
         // as when a pull hands back what this machine pushed (#664).
-        if !self.families.is_loaded(&family_id) {
+        if !self.families.is_loaded(&family_id)
+            && let Some(last) = deltas.last().map(|delta| delta.span.first())
+            // A page whose last delta is new needs the family anyway.
+            && !self.store.stored_ids(family_id, &[last]).await?.is_empty()
+        {
             let ids: Vec<DeltaId> = deltas.iter().map(|delta| delta.span.first()).collect();
             if self.store.stored_ids(family_id, &ids).await?.len() == ids.len() {
                 return Ok(None);
