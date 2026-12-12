@@ -150,22 +150,13 @@ async fn unread(store: &Store, family_id: FamilyId, snapshot: &Snapshot, repo: &
     Ok(Some(Loaded::Projected { family: Box::new(family), covered, outdated }))
 }
 
-/// How many stored deltas the marks of a snapshot taken before them are
-/// found from at a time: a long family's log decoded whole is gigabytes.
-const MARKED_AT_ONCE: usize = 4096;
-
-/// The marks of the family's first `covered` stored deltas, read and
-/// decoded a chunk at a time.
+/// The marks of the family's first `covered` stored deltas, streamed a page
+/// at a time: a long family's log decoded whole is gigabytes.
 fn marks_of(reader: &DeltaReader, family_id: FamilyId, covered: usize) -> Result<silt_log::Marks, CoreError> {
     let mut marks = silt_log::Marks::default();
-    for start in (0..covered).step_by(MARKED_AT_ONCE) {
-        let end = (start + MARKED_AT_ONCE).min(covered);
-        let (from, to) = (i64::try_from(start).unwrap_or(i64::MAX), i64::try_from(end).unwrap_or(i64::MAX));
-        // The last chunk read may hold more than the range asks for.
-        let stored = reader.stored_in(family_id, from..to)?;
-        for delta in stored.decode(0..end - start)? {
-            marks.record(&delta);
-        }
+    let end = i64::try_from(covered).unwrap_or(i64::MAX);
+    for delta in reader.deltas(family_id, 0..end) {
+        marks.record(&delta?);
     }
     Ok(marks)
 }
@@ -233,6 +224,9 @@ pub(crate) fn replay(
 
 #[cfg(test)]
 mod tests {
+    /// More deltas than one stored page holds, so the marks are read across pages.
+    const MORE_THAN_A_PAGE: usize = 4106;
+
     use std::collections::HashMap;
 
     use silt_crdt::{InodeId, InodeKind, Parent, TextOp};
@@ -483,7 +477,7 @@ mod tests {
             owner: String::new(),
         };
         store.create_thread(&thread).await.expect("thread");
-        let stored = typed(MARKED_AT_ONCE + 10);
+        let stored = typed(MORE_THAN_A_PAGE);
         store.append_deltas(family_id, &stored).await.expect("stores");
         let (mut family, _) = replay(None, stored.clone(), &mut HashMap::new(), None);
         save_snapshot(&store, family_id, &mut family).await.expect("saves");
@@ -511,7 +505,7 @@ mod tests {
         assert!(!loaded.marks_known(), "its marks are found when first asked for");
         assert_eq!(loaded.thread_marks(thread), family.thread_marks(thread), "found from the store a chunk at a time");
         assert!(!loaded.log_decoded(), "the log is left unread");
-        assert_eq!(text(&loaded), Some(FileView::Text("x".repeat(MARKED_AT_ONCE + 10))));
+        assert_eq!(text(&loaded), Some(FileView::Text("x".repeat(MORE_THAN_A_PAGE))));
 
         // As a tick finds them, off the turn, and hands them over.
         let (mut loaded, ..) = load().await;
