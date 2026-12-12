@@ -1043,14 +1043,7 @@ pub fn rewound_in(log: &[Delta], thread: ThreadId) -> HashSet<DeltaId> {
 
 /// Moves a thread's `head` past `delta`, one of the thread's own.
 fn advance_head(head: &mut Frontier, delta: &Delta, graph: &CausalGraph) {
-    let parents_are_head = delta.parents.ids().iter().all(|parent| head.contains(parent));
-    for parent in delta.parents.ids() {
-        head.remove(parent);
-    }
-    head.insert(delta.span.last());
-    if !parents_are_head && head.len() > 1 {
-        *head = graph.minimize(head.ids().iter().copied());
-    }
+    graph.advance(head, delta.span.last(), &delta.parents);
 }
 
 /// [`Family::thread_head`] over a family's deltas in the order they were
@@ -1190,6 +1183,21 @@ impl Family {
     /// building its view: a text file's would be its whole text.
     pub fn is_unrecorded(&self, inode: InodeId) -> bool {
         self.files.get(&inode).is_some_and(|state| matches!(state.content, FileContent::Unrecorded { .. }))
+    }
+
+    /// Whether all of `inode`'s content is in `version`'s history: nothing
+    /// edited or replaced it since. Walks back from `version` only as far as
+    /// the file's latest change, so it is cheap for the version a checkout
+    /// last recorded the file at.
+    pub fn content_unchanged_since(&self, inode: InodeId, version: &Frontier) -> bool {
+        let Some(state) = self.files.get(&inode) else {
+            return false;
+        };
+        // Every text event descends from the content source.
+        match state.content.doc().map(TextDoc::heads).filter(|heads| !heads.is_empty()) {
+            Some(heads) => heads.iter().all(|head| self.graph.is_ancestor(*head, version)),
+            None => self.graph.is_ancestor(state.content_source, version),
+        }
     }
 
     pub fn file(&self, inode: InodeId) -> Option<FileView> {
