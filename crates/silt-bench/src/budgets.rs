@@ -183,6 +183,8 @@ pub const REAL_THREADS: &str = "real.threads";
 pub const REAL_PROJECTS: &str = "real.projects";
 pub const REAL_SEARCH: &str = "real.search";
 pub const REAL_SEARCH_THREADS: &str = "real.search.threads";
+pub const REAL_SEARCH_UPGRADED: &str = "real.search.upgraded";
+pub const REAL_MEMORY_UPGRADED: &str = "real.memory.upgraded";
 pub const REAL_INBOX: &str = "real.inbox";
 pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
@@ -243,6 +245,8 @@ const REAL_MEASURED: &str = "until measured three times on a runner and a cloud 
 const MULTI_MEASURED: &str = "until measured on the development machine, then as ADR 0175's (ADR 0180)";
 /// Where the browser's budgets on the real-shaped store are measured (ADR 0179).
 const WEB_REAL: &str = "web/e2e/real.spec.ts on the perf build, reported only until each is met (ADR 0179)";
+/// Where the hosted app's budgets on the real-shaped store are measured (ADR 0179).
+const WEB_HOSTED: &str = "web/e2e/hosted.spec.ts on the perf build, reported only until each is met (ADR 0179)";
 const MIB: u64 = 1 << 20;
 
 const fn millis(ms: u64) -> Limit {
@@ -426,6 +430,14 @@ pub const BUDGETS: &[Budget] = &[
             "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
         ),
         status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.hosted",
+        measures: "the hosted app on a server holding the store, at 0, 50 and 100 ms a round trip: first load, switching, the heaviest and longest",
+        dev: Limit::Described("sidebar < 1 s, cold switch < 200 ms, warm < 100 ms, a long thread drawn < 300 ms"),
+        cloud: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
+        ci: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
+        status: Status::Elsewhere(WEB_HOSTED),
     },
     Budget {
         name: "web.real.search",
@@ -787,6 +799,22 @@ pub const BUDGETS: &[Budget] = &[
         dev: Limit::Bytes(512 * MIB),
         cloud: Limit::Bytes(512 * MIB),
         ci: Limit::Bytes(512 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SEARCH_UPGRADED,
+        measures: "the first search after updating, on the store as an older build left it: digests without placings, search rows without times (ADR 0191)",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(8_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_MEMORY_UPGRADED,
+        measures: "the daemon's highest resident memory on that store, until the families its digests didn't place were placed in the background",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {

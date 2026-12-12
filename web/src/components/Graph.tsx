@@ -9,6 +9,7 @@ import { mocksOn } from '../mocks'
 import { plain } from '../plain'
 import { useNow } from '../now'
 import { keys, message } from '../query'
+import { useDiffStats } from '../diffStats'
 import { hosted } from '../served'
 import { threadTone } from '../threadLook'
 import { ago } from '../time'
@@ -107,13 +108,9 @@ function Details({ row, thread, described }: { row: GraphRow; thread: ThreadSumm
   const now = useNow()
   const navigate = useNavigate()
   const queries = useQueryClient()
-  const turnStats = useQuery({
-    queryKey: keys.diffStats(row.thread, { turn: row.turn ?? 0 }),
-    queryFn: () => api.diffStats(row.thread, { turn: row.turn! }),
-    enabled: row.turn !== null && !hosted(),
-    staleTime: Infinity,
-  })
-  const files = turnStats.data ?? null
+  const turnStats = useDiffStats({ thread: row.thread, spec: { turn: row.turn ?? 0 } }, row.turn !== null && !hosted())
+  const files = turnStats.data?.stats ?? null
+  const count = turnStats.data?.totals.files ?? 0
   const failed = (failure: unknown) => toast(message(failure), 'danger')
   return (
     <aside aria-label="details" className="flex flex-col gap-4 px-5 py-5">
@@ -158,8 +155,8 @@ function Details({ row, thread, described }: { row: GraphRow; thread: ThreadSumm
               </li>
             ))}
           </ul>
-          {files && files.length > LISTED_FILES && (
-            <p className="text-xs text-fg-2">and {(files.length - LISTED_FILES).toLocaleString()} more</p>
+          {files && count > LISTED_FILES && (
+            <p className="text-xs text-fg-2">and {(count - LISTED_FILES).toLocaleString()} more</p>
           )}
         </section>
       )}
