@@ -20,6 +20,8 @@ const EVERY: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(crate) struct MemoryThreads {
     last: Option<Instant>,
+    /// The stores whose thread is adopted once its family is loaded.
+    waiting: std::collections::HashSet<PathBuf>,
 }
 
 impl MemoryThreads {
@@ -54,8 +56,15 @@ impl Core {
         let places = self.memory_places();
         self.pulse.note("memory_stores", places.len() as u64);
         for (project, folder) in places {
-            if let Err(error) = self.keep_memory_thread(project.as_deref(), &folder, Defer::UntilLoaded).await {
-                warn!(%error, folder = %folder.display(), "couldn't keep this memory in a thread");
+            match self.keep_memory_thread(project.as_deref(), &folder, Defer::UntilLoaded).await {
+                // One store's thread a tick: after a data dir moved, each of
+                // a few dozen is adopted again, a second's work in all.
+                Ok(true) => {
+                    self.memory_threads.wake();
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => warn!(%error, folder = %folder.display(), "couldn't keep this memory in a thread"),
             }
         }
     }
@@ -75,7 +84,8 @@ impl Core {
         places
     }
 
-    async fn keep_memory_thread(&mut self, project: Option<&str>, folder: &Path, defer: Defer) -> Result<(), CoreError> {
+    /// Whether it did anything for the store.
+    async fn keep_memory_thread(&mut self, project: Option<&str>, folder: &Path, defer: Defer) -> Result<bool, CoreError> {
         let name = silt_types::memory_project(project);
         // The oldest thread of the project, should two machines have made
         // one each before either heard of the other's.
@@ -88,8 +98,8 @@ impl Core {
         let held = self.checkouts.values().find(|checkout| checkout.record.path == folder).map(|checkout| checkout.record.thread);
         match (held, listed) {
             // The folder already holds the oldest, or no thread is listed yet.
-            (Some(held), Some(oldest)) if held == oldest => return Ok(()),
-            (Some(_), None) => return Ok(()),
+            (Some(held), Some(oldest)) if held == oldest => return Ok(false),
+            (Some(_), None) => return Ok(false),
             // This machine's is the newer of two: it moves to the older one,
             // bringing what it holds, so both machines' folders converge.
             (Some(_), Some(oldest)) => return self.adopt_or_wait(project, folder, oldest, defer).await,
@@ -102,38 +112,42 @@ impl Core {
             Some(thread) => self.adopt_or_wait(project, folder, thread, defer).await,
             None if self.may_make_memory_thread(project) => {
                 self.pulse.note("memory_threads_made", 1);
-                self.create_thread(folder, false, true, None).await.map(drop)
+                self.create_thread(folder, false, true, None).await.map(|_| true)
             }
-            None => Ok(()),
+            None => Ok(false),
         }
     }
 
     /// Adopts `thread` in `folder`, or, when its family isn't held, does so
     /// in a turn of its own once it's loaded: the files' side doesn't wait
-    /// for a load in its tick.
+    /// for a load in its tick. Whether it did either now.
     async fn adopt_or_wait(
         &mut self,
         project: Option<&str>,
         folder: &Path,
         thread: ThreadId,
         defer: Defer,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let family = self.threads.get(&thread).map(|record| record.family);
         if let Some(family) = family.filter(|family| defer == Defer::UntilLoaded && self.unheld(*family)) {
+            if !self.memory_threads.waiting.insert(folder.to_owned()) {
+                return Ok(false);
+            }
             self.pulse.note("memory_threads_waiting_for_loads", 1);
             let (project, folder) = (project.map(str::to_owned), folder.to_owned());
             let job: crate::sides::Job = Box::new(move |core| {
                 Box::pin(async move {
+                    core.memory_threads.waiting.remove(&folder);
                     if let Err(error) = core.keep_memory_thread(project.as_deref(), &folder, Defer::No).await {
                         warn!(%error, folder = %folder.display(), "couldn't keep this memory in a thread");
                     }
                 })
             });
             let _ = self.events.send(crate::core::Event::JobFor { family, job });
-            return Ok(());
+            return Ok(true);
         }
         self.pulse.note("memory_threads_adopted", 1);
-        self.adopt_memory_thread(thread, folder).await
+        self.adopt_memory_thread(thread, folder).await.map(|()| true)
     }
 
     /// Whether this machine may make the store's thread: the server that
