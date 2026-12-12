@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT 1 AS \"due!: i64\" FROM sessions WHERE agent = ? AND session_id = ? AND ended_ms IS NULL\n             AND (seen_ms IS NULL OR seen_ms <= ?)",
+  "describe": {
+    "columns": [
+      {
+        "name": "due!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8950c22d80254af9a60ea2fb18ce2073b036ac0f6cc1e85cf4f086e1b7d05e3d"
+}

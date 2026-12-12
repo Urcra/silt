@@ -1495,6 +1495,21 @@ impl Store {
     /// Records that the session's agent was heard from. An ended session
     /// stays ended: only [`Self::session_revived`] brings it back.
     pub async fn session_seen(&self, agent: &str, session: &str, now_ms: i64) -> Result<(), StoreError> {
+        // Asked at every hook and every line read: a read first, so most
+        // calls take no write lock and add no commit to the WAL.
+        let stale = now_ms - SEEN_EVERY_MS;
+        let due = sqlx::query_scalar!(
+            r#"SELECT 1 AS "due!: i64" FROM sessions WHERE agent = ? AND session_id = ? AND ended_ms IS NULL
+             AND (seen_ms IS NULL OR seen_ms <= ?)"#,
+            agent,
+            session,
+            stale
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if due.is_none() {
+            return Ok(());
+        }
         sqlx::query!(
             "UPDATE sessions SET seen_ms = ? WHERE agent = ? AND session_id = ? AND ended_ms IS NULL",
             now_ms,
@@ -2305,6 +2320,11 @@ async fn remove_disk_file_in(
     sqlx::query!("DELETE FROM disk_files WHERE checkout_id = ? AND path = ?", checkout, path).execute(&mut *connection).await?;
     Ok(())
 }
+
+/// How stale a session's `seen_ms` may get before it's written again: it
+/// says whether an agent is still around, by the hour, and how long ago it
+/// was last active, by the minute (ADR 0090).
+const SEEN_EVERY_MS: i64 = 10_000;
 
 /// Rows one multi-row insert carries, well within SQLite's limit on the
 /// values bound to one statement.
