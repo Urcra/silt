@@ -710,7 +710,8 @@ impl Store {
             .fetch_all(&self.pool)
             .await?;
         let reached = rows.iter().map(|row| row.written).max().unwrap_or(after);
-        let positions = rows.into_iter().map(|row| Ok((FamilyId(id_from(&row.family_id)?), row.seq))).collect::<Result<_, StoreError>>()?;
+        let positions =
+            rows.into_iter().map(|row| Ok((FamilyId(id_from(&row.family_id)?), row.seq))).collect::<Result<_, StoreError>>()?;
         Ok((positions, reached))
     }
 
