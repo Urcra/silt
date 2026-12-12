@@ -6,6 +6,7 @@
 - Amended by: [ADR 0035](0035-deltas-stored-once-compressed.md): A family's deltas stored once, compressed in chunks
 - Amended by: [ADR 0047](0047-your-clone-between-agents.md): Your clone between agents
 - Amended by: [ADR 0089](0089-a-checkout-per-thread-in-a-shared-clone.md): A checkout per thread in a shared clone
+- Amended by: [ADR 0186](0186-a-checkout-edits-unchanged-files-from-its-threads-head.md): A checkout edits unchanged files from its thread's head
 
 ## Context
 M2 must record a native agent session (Claude Code first) and every file edit on one machine. Each edit is attributed to the prompt and tool call that made it, and everything survives restarts. M3 then syncs the same data to a server, and M4 forks it. ADR 0007 decides *what* is captured. This ADR decides how the local pieces fit together.

@@ -6,6 +6,7 @@ import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { abortReads, token, type BusEvent } from './api'
 import { historyKey } from './historyLoad'
+import { letGo } from './opened'
 import { tell } from './pageLog'
 import { keys } from './query'
 import { apiUrl, hosted } from './served'
@@ -196,6 +197,10 @@ export function useBusConnected(): boolean {
 /** How many threads left lately are kept current; the daemon keeps 16 histories as they are. */
 export const WARM = 8
 
+/** How many threads left lately a hosted page keeps the histories of, as many as a daemon's page keeps warm, not read
+ * on while away. */
+export const HOSTED_KEPT = WARM
+
 /**
  * The threads left lately, their topics kept subscribed and their histories read on as they change while not shown
  * (ADR 0127). Going back to one shows it as it is, at once. One let go of has its history dropped too, rather than
@@ -203,6 +208,8 @@ export const WARM = 8
  */
 export class Warm {
   private readonly kept = new Map<string, () => void>()
+  /** On a hosted page, the threads left lately whose histories are kept as they were, the latest first. */
+  private lately: string[] = []
   private readonly bus: Pick<Bus, 'subscribe'>
 
   constructor(on: Pick<Bus, 'subscribe'>) {
@@ -211,9 +218,11 @@ export class Warm {
 
   /** The thread was left: kept current from now on, the least lately left of too many let go of. */
   left(thread: string, queries: QueryClient) {
-    // A server has no event socket: it would read each kept history again whole, every few seconds.
+    // A server has no event socket: kept histories would be read again whole every few seconds. The last few shown
+    // are kept as they were instead, to draw at once when gone back to and read again behind that (#724).
     if (hosted()) {
-      queries.removeQueries({ queryKey: historyKey(thread), exact: true })
+      this.lately = [thread, ...this.lately.filter((held) => held !== thread)]
+      for (const old of this.lately.splice(HOSTED_KEPT)) queries.removeQueries({ queryKey: historyKey(old), exact: true })
       return
     }
     this.kept.get(thread)?.()
@@ -374,6 +383,9 @@ export function useBusInvalidation() {
     [queries],
   )
   useBusEvents((event) => {
+    // What a thread's opening asked for in one answer is read on its own from now on (ADR 0195).
+    if ('thread' in event && typeof event.thread === 'string') letGo(event.thread)
+    else if (event.event === 'lagged' || event.event === 'approvals') letGo()
     switch (event.event) {
       case 'threads':
         refetch(keys.threads)
@@ -407,6 +419,18 @@ export function useBusInvalidation() {
         break
       case 'approvals':
         refetch(['approvals'])
+        break
+      case 'status':
+        refetch(keys.status)
+        break
+      case 'workspaces':
+        refetch(keys.workspaces)
+        break
+      case 'plugins':
+        refetch(keys.plugins)
+        break
+      case 'large_scans':
+        refetch(keys.largeScans)
         break
       case 'appearance':
         refetch(keys.themes)

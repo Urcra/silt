@@ -593,8 +593,19 @@ impl Core {
             let inodes: Vec<InodeId> = if merged {
                 self.families[&family_id].tree().inodes()
             } else {
-                deltas.iter().filter(|delta| !checkout.bridge.is_own(delta)).filter_map(touched_inode).collect()
+                // Most of what the agent's side takes in is the conversation,
+                // and edits one file many times over.
+                let mut seen = HashSet::new();
+                deltas
+                    .iter()
+                    .filter(|delta| !checkout.bridge.is_own(delta))
+                    .filter_map(touched_inode)
+                    .filter(|inode| seen.insert(*inode))
+                    .collect()
             };
+            if inodes.is_empty() {
+                continue;
+            }
             let thread = checkout.record.thread;
             self.fetch_bases_of(family_id, thread, &inodes).await;
             let checkout = &self.checkouts[&id];
@@ -603,6 +614,9 @@ impl Core {
                 &mut RepoBases::new(&checkout.repo, self.store.blobs()),
                 inodes,
             );
+            if actions.is_empty() {
+                continue;
+            }
             let again = self.perform(id, actions).await?;
             self.ingest_changed_meanwhile(id, again).await?;
         }
@@ -1380,11 +1394,9 @@ impl PushJob {
         let PushJob { family, epoch, from, to, redactor } = self;
         let range =
             i64::try_from(from).map_err(|error| error.to_string())?..i64::try_from(to).map_err(|error| error.to_string())?;
-        let stored = store.stored_deltas_in(family, range).await.map_err(|error| error.to_string())?;
+        let mut deltas = store.deltas_in(family, range).await.map_err(|error| error.to_string())?;
         let store = store.clone();
         tokio::task::spawn_blocking(move || {
-            let wanted = stored.len().min(usize::try_from(to - from).unwrap_or(usize::MAX));
-            let mut deltas = stored.decode(0..wanted).map_err(|error| error.to_string())?;
             if deltas.is_empty() {
                 return Err(format!("the store holds none of positions {from}..{to}"));
             }
