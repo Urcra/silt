@@ -249,6 +249,9 @@ function unfolders(page: Page) {
     .or(nav.locator('section > div > button[aria-expanded="false"]'))
 }
 
+/** Where in the sidebar's list each thread's row was last drawn. */
+const drawnAt = new Map<string, number>()
+
 /** Shows thread `id`'s link in the sidebar, unfolding its project and its older threads, and gives it. */
 async function sidebarLink(page: Page, id: string) {
   const nav = page.getByRole('navigation', { name: 'projects' })
@@ -258,8 +261,29 @@ async function sidebarLink(page: Page, id: string) {
     if ((await folded.count()) === 0) break
     await folded.first().click()
   }
+  // A long list draws only the rows in view: go back to where the row was drawn, else look down the list for it.
+  const was = drawnAt.get(id)
+  if ((await link.count()) === 0 && was !== undefined) {
+    await nav.evaluate(async (list, top) => {
+      list.scrollTop = top
+      await new Promise(requestAnimationFrame)
+    }, was)
+  }
+  if ((await link.count()) === 0) {
+    await nav.evaluate((list) => (list.scrollTop = 0))
+    for (let step = 0; step < 400 && (await link.count()) === 0; step++) {
+      const atEnd = await nav.evaluate(async (list) => {
+        const was = list.scrollTop
+        list.scrollTop += list.clientHeight * 0.8
+        await new Promise(requestAnimationFrame)
+        return list.scrollTop === was
+      })
+      if (atEnd) break
+    }
+  }
   await expect(link).toHaveCount(1)
   await link.scrollIntoViewIfNeeded()
+  drawnAt.set(id, await nav.evaluate((list) => list.scrollTop))
   return link
 }
 
@@ -405,14 +429,14 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
 
   // Back and forth between two threads as fast as someone comparing them.
   const [a, b] = [threads[1]!, threads[2]!]
-  const linkA = await sidebarLink(page, a.id)
-  const linkB = await sidebarLink(page, b.id)
+  await sidebarLink(page, a.id)
+  await sidebarLink(page, b.id)
   const since = await now(page)
   for (let at = 0; at < 10; at++) {
-    await (at % 2 === 0 ? linkA : linkB).click()
+    await (await sidebarLink(page, (at % 2 === 0 ? a : b).id)).click()
     await page.waitForTimeout(80)
   }
-  const last = await switchTo(page, a.id, () => linkA.click(), false)
+  const last = await switchTo(page, a.id, async () => (await sidebarLink(page, a.id)).click(), false)
   const rapid = await worstInteraction(page, since)
   const rapidBlocked = await blocked(page, since)
   report(
@@ -424,12 +448,15 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
   )
 
   // ADR 0127: a click on a small thread right after one on the heaviest, still loading, waits for nothing else.
-  const heavy = await sidebarLink(page, picks().heaviest.id)
-  const small = await sidebarLink(page, picks().small.id)
+  await sidebarLink(page, picks().heaviest.id)
+  await sidebarLink(page, picks().small.id)
   const behind = await switchTo(page, picks().small.id, async () => {
-    await heavy.click()
+    // Both rows are drawn when the list holds them; looking one up again between the clicks would stretch the 30 ms.
+    const nav = page.getByRole('navigation', { name: 'projects' })
+    const small = nav.locator(`a[href*="/t/${picks().small.id}"]`)
+    await (await sidebarLink(page, picks().heaviest.id)).click()
     await page.waitForTimeout(30)
-    await small.click()
+    await ((await small.count()) > 0 ? small : await sidebarLink(page, picks().small.id)).click()
   })
   report('web.real.switch.behind_slow', behind.drawn, 'ms', 200, `small thread clicked 30 ms after the heaviest; ${behind.split}`)
 })
