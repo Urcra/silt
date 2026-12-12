@@ -13,6 +13,7 @@ use crate::delta::{Author, CommentOp, CommentTarget, Content, Delta, MrOp, Op, S
 
 mod files;
 mod log;
+mod marks;
 mod snapshot;
 mod turns;
 
@@ -20,6 +21,8 @@ use files::Files;
 pub use files::{MemoryFiles, NewFile, ReadFile, file_hash};
 use log::Log;
 pub use log::ReadCovered;
+use marks::Marks;
+pub use marks::{CommitMark, MrMarks, ThreadMarks};
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_files};
 use turns::Turns;
 
@@ -456,6 +459,8 @@ pub struct Family {
     /// every snapshot, which made recording a long session quadratic, and a
     /// snapshot needn't read the log whole (ADR 0117).
     logged: Vec<snapshot::Logged>,
+    /// Where threads were imported, prompted, committed and merged.
+    marks: Marks,
     tree_changes: u64,
 }
 
@@ -1062,6 +1067,22 @@ pub fn merge_requests_in(log: &[Delta]) -> Vec<MergeRequest> {
 }
 
 impl Family {
+    /// Where `thread` was imported and prompted, without reading the log.
+    pub fn thread_marks(&self, thread: ThreadId) -> Option<&ThreadMarks> {
+        self.marks.thread(thread)
+    }
+
+    /// The commits the family's threads were at, in the log's order,
+    /// without reading the log.
+    pub fn commit_marks(&self) -> &[CommitMark] {
+        self.marks.commits()
+    }
+
+    /// How the merge request `mr` was merged, without reading the log.
+    pub fn mr_marks(&self, mr: DeltaId) -> Option<&MrMarks> {
+        self.marks.mr(mr)
+    }
+
     pub fn conversation(&self, thread: ThreadId) -> impl DoubleEndedIterator<Item = &Delta> {
         self.threads.get(&thread).into_iter().flat_map(|state| state.conversation.iter().map(|index| &self.log.all()[*index]))
     }
@@ -1416,6 +1437,7 @@ impl Family {
         if let Op::Conv(crate::delta::ConvOp::SessionStarted { session, cwd, .. }) = &delta.op {
             self.session_cwds.insert(session.clone(), cwd.clone());
         }
+        self.marks.record(&delta);
         self.log.push(delta);
     }
 }

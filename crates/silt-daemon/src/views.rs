@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use silt_agents::{Entry, Transcripts};
 use silt_crdt::{InodeId, InodeKind, VersionVector};
 use silt_log::{
-    Author, Base, BaseText, ConvOp, Delta, Family, FileView, GitOp, Hidden, Hide, HistoryItem, HistorySource, Op, TurnMark,
+    Author, Base, BaseText, ConvOp, Delta, Family, FileView, Hidden, Hide, HistoryItem, HistorySource, Op, ThreadMarks, TurnMark,
 };
 use silt_store::ThreadRecord;
 use silt_types::{BlobHash, DeltaId, FamilyId, Frontier, GitOid, ThreadId};
@@ -1362,10 +1362,9 @@ pub(crate) fn diff_base(family: &Family, thread: ThreadId, base: Option<&str>) -
     let in_thread = graph.version_vector(&head);
     // The version at each commit; the files are imported after genesis.
     let commits = || {
-        family.log().iter().filter(|delta| in_thread.contains(delta.span.first())).filter_map(|delta| match &delta.op {
-            Op::Git(GitOp::Genesis { commit, .. }) => Some((imported_version(family, delta.thread), *commit)),
-            Op::Git(GitOp::Committed { commit, .. }) => Some((Frontier::single(delta.span.last()), *commit)),
-            _ => None,
+        family.commit_marks().iter().filter(|mark| in_thread.contains(mark.delta)).map(|mark| {
+            let version = if mark.genesis { imported_version(family, mark.thread) } else { Frontier::single(mark.last) };
+            (version, mark.commit)
         })
     };
     let version = match base {
@@ -1404,12 +1403,7 @@ fn start_version(family: &Family, thread: ThreadId) -> Frontier {
 
 /// The version right after the thread's files were imported.
 fn imported_version(family: &Family, thread: ThreadId) -> Frontier {
-    family
-        .log()
-        .iter()
-        .rev()
-        .find(|delta| delta.thread == thread && delta.author == Author::Import && delta.op.changes_files())
-        .map_or_else(Frontier::root, |delta| Frontier::single(delta.span.last()))
+    family.thread_marks(thread).and_then(ThreadMarks::imported).map_or_else(Frontier::root, Frontier::single)
 }
 
 /// Where the turn from `start` ended, before `next`: at its agent's stop,
@@ -1433,12 +1427,11 @@ fn turn_end(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier
 /// files a thread started from are no turn's change.
 pub(crate) fn prompt_marks(family: &Family, thread: ThreadId) -> Vec<Frontier> {
     let graph = family.graph();
-    let scanned = silt_log::first_scan_end(family.log(), thread);
-    family
-        .conversation(thread)
-        .filter(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })))
-        .map(|delta| graph.minimize(std::iter::once(delta.span.first()).chain(scanned)))
-        .collect()
+    let Some(marks) = family.thread_marks(thread) else {
+        return Vec::new();
+    };
+    let scanned = marks.first_scan_end();
+    marks.prompts().iter().map(|prompt| graph.minimize(std::iter::once(*prompt).chain(scanned))).collect()
 }
 
 /// An image's, a video's or a sound's media type by its file's extension.

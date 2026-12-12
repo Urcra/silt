@@ -592,21 +592,15 @@ impl Core {
 /// The target's head just before it merged `request`, for a merged one: its
 /// merge's parents are that head and the request's point.
 fn target_before_merge(family: &Family, request: &MergeRequest) -> Option<Frontier> {
-    let merge = family
-        .log()
-        .iter()
-        .find(|delta| delta.thread == request.target && matches!(delta.op, Op::Merge { mr: Some(mr), .. } if mr == request.id))?;
-    let before: Frontier = merge.parents.ids().iter().copied().filter(|parent| *parent != request.id).collect();
+    let parents = family.mr_marks(request.id)?.merge_parents.as_ref()?;
+    let before: Frontier = parents.ids().iter().copied().filter(|parent| *parent != request.id).collect();
     (!before.is_empty()).then_some(before)
 }
 
 /// The target's delta approving `request`, once it's merged: the merge and
 /// the content kept for each binary conflict come before it.
 fn approval_of(family: &Family, request: &MergeRequest) -> Option<DeltaId> {
-    family.log().iter().find_map(|delta| match delta.op {
-        Op::Mr(MrOp::Approved { mr }) if mr == request.id => Some(delta.span.first()),
-        _ => None,
-    })
+    family.mr_marks(request.id)?.approved
 }
 
 /// Which side's content a file holds as `now`, if it's either's.

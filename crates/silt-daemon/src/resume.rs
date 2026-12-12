@@ -420,6 +420,9 @@ impl Core {
     }
 
     pub(crate) fn genesis_commit(&self, family: FamilyId) -> Result<Option<GitOid>, CoreError> {
+        if let Some(held) = self.families.get(&family) {
+            return Ok(held.commit_marks().iter().find(|mark| mark.genesis).map(|mark| mark.commit));
+        }
         Ok(self.local_log(family).iter().find_map(|delta| match &delta.op {
             Op::Git(GitOp::Genesis { commit, .. }) => Some(*commit),
             _ => None,
