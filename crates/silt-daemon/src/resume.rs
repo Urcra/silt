@@ -9,7 +9,7 @@ use silt_log::{Author, Content, ConvOp, Delta, Family, FileView, GitOp, HistoryS
 use silt_proto::view::{Unrestorable, Unrestored};
 use silt_store::{CheckoutId, ThreadRecord};
 use silt_types::{BlobHash, DeltaId, FamilyId, GitOid, ThreadId};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::core::{CanonicalCwd, Core, CoreError, RepoBases, now_ms};
 use crate::disk;
@@ -37,16 +37,25 @@ impl Core {
             None
         };
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
+        let began = std::time::Instant::now();
         let (repo, base) = self.prepare_thread(thread, cwd, here).await?;
+        self.note_since("prepare_ms", began);
         if chat_folder.is_some() {
             self.bind_chat_folder(thread, repo.root()).await?;
         }
         // A folder without git is worked in where it is (ADR 0147).
         let here = here || repo.is_folder();
+        let began = std::time::Instant::now();
         self.take_lease(thread).await?;
+        self.note_since("lease_ms", began);
         let resumed = self.check_out(thread, &repo, base, here, false, target).await?;
         self.warn_of_others_work(thread, thread).await;
         Ok(resumed)
+    }
+
+    /// Notes how long a step of a slow turn took, for the daemon's log.
+    fn note_since(&self, step: &'static str, began: std::time::Instant) {
+        self.pulse.note(step, u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX));
     }
 
     /// Starts a fork of a thread on this machine (ADR 0010), with the
@@ -241,13 +250,17 @@ impl Core {
             return Err(CoreError::Invalid("--here needs a clean working tree".into()));
         }
 
+        let began = std::time::Instant::now();
         self.catch_up(record.family).await?;
+        self.note_since("catch_up_ms", began);
         let base = self.genesis_commit(record.family)?;
         if let Some(base) = base {
             self.ensure_commit(&repo, record.family, thread, base).await?;
         }
         self.fetch_text_bases(record.family).await?;
+        let began = std::time::Instant::now();
         self.project_family(record.family, &repo)?;
+        self.note_since("project_ms", began);
         // A chat's folder is bound by whoever picked it, as a fork's isn't its source's.
         if record.repo_root.as_os_str().is_empty() && !silt_types::is_chat(&record.repo) {
             let updated = ThreadRecord { repo_root: repo.root().to_owned(), ..record };
@@ -278,11 +291,16 @@ impl Core {
         } else {
             managed_checkout_path(repo, thread, base)?
         };
+        let began = std::time::Instant::now();
         self.import_tree_if_missing(thread, repo).await?;
         let checkout_id = self.attach_checkout(thread, &checkout_path, !here).await?;
+        self.note_since("attach_ms", began);
+        let began = std::time::Instant::now();
         self.materialize(checkout_id).await?;
-
+        self.note_since("materialize_ms", began);
+        let began = std::time::Instant::now();
         let restored = self.restore_session(thread, family, (checkout_id, &checkout_path), as_fork, target).await?;
+        self.note_since("restore_ms", began);
         let (agent, agent_cwd, start) = match restored {
             Some(restored) => (Some(restored.agent), restored.agent_cwd, Some(restored.start)),
             None => (target, checkout_path.clone(), None),
@@ -370,31 +388,14 @@ impl Core {
                 .on_agent("resume: catch up", move |agents| Box::pin(async move { agents.catch_up(family).await }))
                 .await?;
         }
-        let Some(remote) = self.remote_of(family).cloned() else {
+        let Some(PullFrom { remote, after, last, .. }) = self.pull_from(family) else {
             return Ok(());
         };
-        let (pulled, last_pulled) = self.syncs.get(&family).map_or((0, None), |sync| (sync.pulled(), sync.last_pulled()));
-        let mut page = match pull_page(&remote, family, pulled, last_pulled).await {
-            // A restarted server may no longer have the history the cursor
-            // points into.
-            Err(_) if pulled > 0 => pull_page(&remote, family, 0, None).await?,
-            page => page?,
-        };
+        let mut page = first_page(&remote, family, after, last).await?;
         while let Some((after, delta)) = page.last() {
             let (remote, after, last) = (remote.clone(), *after, Some(delta.span.first()));
             let next = tokio::spawn(async move { pull_page(&remote, family, after, last).await });
-            let positions: Vec<(u64, DeltaId)> = page.iter().map(|(seq, delta)| (*seq, delta.span.first())).collect();
-            let stopped = self.apply_pulled(family, page.into_iter().map(|(_, delta)| delta).collect()).await?;
-            // What comes after a delta that can't apply yet is left to the
-            // background sync, which pulls it again once it can.
-            let through = match stopped {
-                Some(index) => index.checked_sub(1).map(|previous| positions[previous]),
-                None => Some((after, last.expect("a delta was pulled"))),
-            };
-            if let Some((seq, id)) = through {
-                self.syncs.entry(family).or_default().took_in(seq, id);
-            }
-            if stopped.is_some() {
+            if self.take_page(family, page).await? {
                 next.abort();
                 break;
             }
@@ -402,6 +403,35 @@ impl Core {
         }
         self.save_sync(family).await;
         Ok(())
+    }
+
+    /// Where the family's pulls go on from, if it has a server.
+    fn pull_from(&self, family: FamilyId) -> Option<PullFrom> {
+        let remote = self.remote_of(family)?.clone();
+        let (after, last) = self.syncs.get(&family).map_or((0, None), |sync| (sync.pulled(), sync.last_pulled()));
+        Some(PullFrom { family, remote, after, last })
+    }
+
+    /// Applies a page pulled outside the background sync and moves the
+    /// family's pull cursor past it, so the background sync doesn't fetch
+    /// it again. Whether it stopped at a delta that can't apply yet: what
+    /// comes after it is left to the background sync, which pulls it again
+    /// once it can.
+    async fn take_page(&mut self, family: FamilyId, page: Vec<(u64, Delta)>) -> Result<bool, CoreError> {
+        let Some(&(after, ref delta)) = page.last() else {
+            return Ok(false);
+        };
+        let last = delta.span.first();
+        let positions: Vec<(u64, DeltaId)> = page.iter().map(|(seq, delta)| (*seq, delta.span.first())).collect();
+        let stopped = self.apply_pulled(family, page.into_iter().map(|(_, delta)| delta).collect()).await?;
+        let through = match stopped {
+            Some(index) => index.checked_sub(1).map(|previous| positions[previous]),
+            None => Some((after, last)),
+        };
+        if let Some((seq, id)) = through {
+            self.syncs.entry(family).or_default().took_in(seq, id);
+        }
+        Ok(stopped.is_some())
     }
 
     /// Everything the server has for the family, with its sequence numbers,
@@ -511,6 +541,24 @@ impl Core {
     /// lacks a git blob can try again later. A delta that can't apply is
     /// skipped, as at startup.
     pub(crate) fn project_family(&mut self, family_id: FamilyId, repo: &Repo) -> Result<(), CoreError> {
+        if !self.families.knows(&family_id) || self.families.contains_key(&family_id) {
+            return Ok(());
+        }
+        // The daemon's other side holds the family as deltas too, and is
+        // about to be asked for what needs it projected: it projects its
+        // copy meanwhile, rather than after this one.
+        if let Some(other) = &self.other {
+            let root = repo.root().to_owned();
+            other.send("resume: project family", move |core| {
+                Box::pin(async move {
+                    let projected =
+                        Repo::discover(&root).map_err(CoreError::from).and_then(|repo| core.project_family(family_id, &repo));
+                    if let Err(error) = projected {
+                        warn!(%error, family = %family_id, "could not project the family on the daemon's other side");
+                    }
+                })
+            });
+        }
         let Some(deltas) = self.families.raw(&family_id) else {
             return Ok(());
         };
@@ -527,20 +575,6 @@ impl Core {
             crate::load::Loaded::Projected { family: Box::new(family), covered: 0, outdated: false },
             Some(repo.root().to_owned()),
         );
-        // The daemon's other side holds the family as deltas too, and is
-        // about to be asked for what needs it projected.
-        if let Some(other) = &self.other {
-            let root = repo.root().to_owned();
-            other.send("resume: project family", move |core| {
-                Box::pin(async move {
-                    let projected =
-                        Repo::discover(&root).map_err(CoreError::from).and_then(|repo| core.project_family(family_id, &repo));
-                    if let Err(error) = projected {
-                        warn!(%error, family = %family_id, "could not project the family on the daemon's other side");
-                    }
-                })
-            });
-        }
         Ok(())
     }
 
@@ -850,6 +884,76 @@ async fn restore(agent: &'static dyn Agent, root: &Path, cwd: &Path, session: &C
 }
 
 /// One page of the family's deltas after server sequence `after`.
+/// Where a family's pulls go on from, and its server.
+struct PullFrom {
+    family: FamilyId,
+    remote: Remote,
+    after: u64,
+    last: Option<DeltaId>,
+}
+
+/// Pulls the thread `selector` names whole, before a request that needs it
+/// goes to the files' side (#665): the network is waited on here, by the
+/// task carrying the request, and each page is applied in a turn of the
+/// agent's side of its own, through `agents`, its queue ahead of the
+/// rest. The background sync of every other family then doesn't hold up
+/// the thread asked for. What fails is left to the request, which pulls
+/// whatever is still missing as it would have.
+pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
+    let from = agents
+        .call("resume: pull from", move |core| {
+            Box::pin(
+                async move { core.find_thread(&selector).ok().and_then(|thread| core.pull_from(core.threads[&thread].family)) },
+            )
+        })
+        .await;
+    let Ok(Some(PullFrom { family, remote, after, last })) = from else {
+        return;
+    };
+    let began = std::time::Instant::now();
+    let Ok(mut page) = first_page(&remote, family, after, last).await else {
+        return;
+    };
+    let (mut pages, mut deltas) = (0, 0);
+    while let Some((after, delta)) = page.last() {
+        (pages, deltas) = (pages + 1, deltas + page.len());
+        let (fetching, after, last) = (remote.clone(), *after, Some(delta.span.first()));
+        let next = tokio::spawn(async move { pull_page(&fetching, family, after, last).await });
+        let taken =
+            agents.call("resume: take page", move |core| Box::pin(async move { core.take_page(family, page).await })).await;
+        if !matches!(taken, Ok(Ok(false))) {
+            next.abort();
+            break;
+        }
+        page = match next.await {
+            Ok(Ok(page)) => page,
+            _ => break,
+        };
+    }
+    let _ = agents.call("resume: save sync", move |core| Box::pin(async move { core.save_sync(family).await })).await;
+    if began.elapsed() >= SLOW_PULL_FIRST {
+        info!(%family, pages, deltas, ms = began.elapsed().as_millis(), "a thread asked for was pulled ahead of the rest");
+    }
+}
+
+/// A thread pulled ahead of the rest that took this long is logged: what
+/// asked for it waited.
+const SLOW_PULL_FIRST: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The first page after `after`, or from the start when a restarted server
+/// no longer has the history the cursor points into.
+async fn first_page(
+    remote: &Remote,
+    family: FamilyId,
+    after: u64,
+    last: Option<DeltaId>,
+) -> Result<Vec<(u64, Delta)>, CoreError> {
+    match pull_page(remote, family, after, last).await {
+        Err(_) if after > 0 => pull_page(remote, family, 0, None).await,
+        page => page,
+    }
+}
+
 async fn pull_page(remote: &Remote, family: FamilyId, after: u64, last: Option<DeltaId>) -> Result<Vec<(u64, Delta)>, CoreError> {
     let (_, outcome, error) = remote.pull(family, after, last, std::time::Duration::ZERO).await;
     match outcome {
