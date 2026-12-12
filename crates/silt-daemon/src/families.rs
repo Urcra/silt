@@ -563,6 +563,12 @@ impl Loader {
         Ok(Self { urgent, later, small_on, large_on, asked, loads })
     }
 
+    /// Whether a lane is loading the family now, so whoever wants it next
+    /// waits for that load rather than asking for another.
+    pub(crate) fn loading_now(&self, family: FamilyId) -> bool {
+        [&self.small_on, &self.large_on].into_iter().any(|on| *on_lane(on) == Some(family))
+    }
+
     fn ask(&self) -> u64 {
         self.asked.fetch_add(1, Ordering::Relaxed) + 1
     }

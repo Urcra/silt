@@ -194,7 +194,7 @@ pub(crate) struct WholeRead {
 }
 
 /// How a history kept in the store is written.
-const STORED_FORMAT: i64 = 1;
+pub(crate) const STORED_FORMAT: i64 = 1;
 
 /// A history of fewer entries is read whole quickly enough, so it isn't
 /// kept in the store.
