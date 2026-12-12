@@ -560,6 +560,20 @@ impl Family {
         positions
     }
 
+    /// The positions of the thread's history when it reads its own
+    /// conversation alone, in log order: no fork and no merges (#688). Its
+    /// items are then those deltas, each its own, rewound where
+    /// [`Self::rewinds`] says.
+    pub fn plain_history(&self, thread: ThreadId) -> Option<&[usize]> {
+        let state = self.threads.get(&thread)?;
+        (state.forked_from.is_none() && state.merges.is_empty()).then_some(state.conversation.as_slice())
+    }
+
+    /// What the reverts among `deltas`, a history's, rewound.
+    pub fn rewinds<'a>(&self, deltas: impl IntoIterator<Item = &'a Delta>) -> Rewinds {
+        rewinds_in(deltas, &self.graph)
+    }
+
     /// [`Self::read_history`] from the deltas at [`Self::history_positions`]
     /// alone, by their positions, as a reader that decoded only those has
     /// them.
@@ -966,24 +980,44 @@ pub fn comments_in(log: &[Delta], thread: ThreadId) -> Vec<Comment> {
 /// such as a viewer's page write or a fork's own work, survives it on every
 /// replica, whatever order the deltas arrived in.
 fn mark_rewound(items: &mut [HistoryItem<'_>], graph: &CausalGraph) {
-    let reverts: Vec<(VersionVector, VersionVector)> = items
-        .iter()
-        .filter_map(|item| match item.delta.op {
-            Op::Conv(crate::delta::ConvOp::Rewound { to }) => {
-                Some((graph.version_vector(&item.delta.parents), graph.version_vector(&silt_types::Frontier::single(to))))
-            }
-            _ => None,
-        })
-        .collect();
+    let reverts = rewinds_in(items.iter().map(|item| item.delta), graph);
     if reverts.is_empty() {
         return;
     }
     for item in items.iter_mut() {
-        let (first, last) = (item.delta.span.first(), item.delta.span.last());
-        if reverts.iter().any(|(before, kept)| before.contains(last) && !kept.contains(first)) {
-            item.rewound = true;
-        }
+        item.rewound = reverts.rewound(&item.delta.span);
     }
+}
+
+/// The reverts among a history's deltas: for each, the version before it
+/// and the version it went back to.
+#[derive(Debug, Default)]
+pub struct Rewinds(Vec<(VersionVector, VersionVector)>);
+
+impl Rewinds {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a revert rewound the delta of `span`, one of the history's.
+    pub fn rewound(&self, span: &silt_types::DeltaSpan) -> bool {
+        let (first, last) = (span.first(), span.last());
+        self.0.iter().any(|(before, kept)| before.contains(last) && !kept.contains(first))
+    }
+}
+
+fn rewinds_in<'a>(deltas: impl IntoIterator<Item = &'a Delta>, graph: &CausalGraph) -> Rewinds {
+    Rewinds(
+        deltas
+            .into_iter()
+            .filter_map(|delta| match delta.op {
+                Op::Conv(crate::delta::ConvOp::Rewound { to }) => {
+                    Some((graph.version_vector(&delta.parents), graph.version_vector(&silt_types::Frontier::single(to))))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// The thread's own conversation deltas a revert rewound, from the log

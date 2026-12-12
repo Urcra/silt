@@ -138,21 +138,9 @@ impl Core {
             return;
         }
         let to_read = self.history_to_read(thread);
-        let store = self.store.clone();
         tokio::spawn(async move {
-            let read = tokio::task::spawn_blocking(move || {
-                let whole = to_read.read();
-                let kept = whole.to_store();
-                (whole, kept)
-            });
-            let (whole, kept) = read.await.ok().map_or((None, None), |(whole, kept)| (Some(Box::new(whole)), kept));
+            let whole = tokio::task::spawn_blocking(move || to_read.read()).await.ok().map(Box::new);
             let _ = events.send(Event::HistoryRead { thread, whole, copy: false });
-            // Once the page that read it is answered (#650).
-            if let Some(kept) = kept
-                && let Err(error) = store.put_history(family, thread, &kept).await
-            {
-                warn!(%error, %thread, "could not keep the thread's history");
-            }
         });
     }
 

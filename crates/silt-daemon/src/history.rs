@@ -208,6 +208,9 @@ pub(crate) struct WholeRead {
     version: usize,
     read: Read,
     reading: Option<Reading>,
+    /// Whether it's to be kept in the store once the core takes it: read
+    /// whole or read on, rather than as the store kept it.
+    keep: bool,
 }
 
 /// How a history kept in the store is written.
@@ -236,23 +239,19 @@ struct FromStore {
 impl WholeRead {
     /// The history to keep in the store, if it's long enough to be worth
     /// it, so a first page after a restart needn't read it whole (#650).
+    #[cfg(test)]
     pub(crate) fn to_store(&self) -> Option<silt_store::StoredHistory> {
         if self.read.entries.len() < STORED_FROM {
             return None;
         }
-        self.stored()
+        Some(self.to_store_always())
     }
 
     /// [`Self::to_store`] however short it is.
     #[cfg(test)]
     pub(crate) fn to_store_always(&self) -> silt_store::StoredHistory {
-        self.stored().expect("encodes")
-    }
-
-    fn stored(&self) -> Option<silt_store::StoredHistory> {
-        let reading = self.reading.as_ref().and_then(Reading::saved);
-        let data = serde_json::to_vec(&ToStore { entries: &self.read.entries, turns: &self.read.turns, reading }).ok()?;
-        Some(silt_store::StoredHistory { version: self.version as u64, format: STORED_FORMAT, data })
+        stored(self.version, &self.read.entries, &self.read.turns, self.reading.as_ref().and_then(Reading::saved))
+            .expect("encodes")
     }
 
     /// The history the store kept of `thread`, at the length of its
@@ -265,7 +264,7 @@ impl WholeRead {
         let version = usize::try_from(stored.version).ok()?;
         let FromStore { entries, turns, reading } = serde_json::from_slice(&stored.data).ok()?;
         let reading = reading.and_then(Reading::restored);
-        Some(Self { thread, version, read: Read { entries, turns }, reading })
+        Some(Self { thread, version, read: Read { entries, turns }, reading, keep: false })
     }
 
     /// Reads on over `added`, the family's deltas from its version on, as
@@ -283,6 +282,7 @@ impl WholeRead {
             self.read.push(reading, delta, HistorySource::Own, false);
         }
         self.version += added.len();
+        self.keep = true;
         true
     }
 
@@ -318,17 +318,74 @@ fn read_items<'a>(items: impl IntoIterator<Item = (&'a Delta, HistorySource, boo
 
 /// `thread`'s history in `family`, read whole, as the loader reads it in a
 /// family it just loaded, before the core holds it.
+/// What a history kept in the store is made of.
+type ToKeep = (usize, HistoryEntries, Arc<Vec<TurnInfo>>, Option<SavedReading>);
+
+/// A history as the store keeps it.
+fn stored(
+    version: usize,
+    entries: &[(DeltaId, HistoryEntry)],
+    turns: &[TurnInfo],
+    reading: Option<SavedReading>,
+) -> Option<silt_store::StoredHistory> {
+    let data = serde_json::to_vec(&ToStore { entries, turns, reading }).ok()?;
+    Some(silt_store::StoredHistory { version: version as u64, format: STORED_FORMAT, data })
+}
+
 /// How many of a family's positions are read from the store at a time.
 const WINDOW: usize = 1000;
 
+/// The `threads`' histories in `family`, just loaded: as the store kept
+/// them, read on over what its log added since (#650, #688), else read from
+/// the store (`read_from_store`), else from the family's log.
+pub(crate) async fn read_histories(
+    store: &silt_store::Store,
+    id: FamilyId,
+    family: &Family,
+    threads: &[ThreadId],
+) -> Vec<WholeRead> {
+    let version = family.log_len();
+    let mut histories = Vec::new();
+    let mut unread = Vec::new();
+    for thread in threads {
+        let kept = match store.history(*thread).await {
+            Ok(kept) => kept.and_then(|stored| WholeRead::from_store(*thread, &stored)),
+            Err(error) => {
+                tracing::warn!(%error, %thread, "could not read the history kept of the thread; it's read whole");
+                None
+            }
+        };
+        match kept {
+            Some(whole) if whole.version == version => histories.push(whole),
+            Some(mut whole) if whole.version < version => {
+                if read_on_from_store(store, id, family, &mut whole).await {
+                    histories.push(whole);
+                } else {
+                    unread.push(*thread);
+                }
+            }
+            _ => unread.push(*thread),
+        }
+    }
+    if unread.is_empty() {
+        return histories;
+    }
+    let read = match family.log_decoded() {
+        false => read_from_store(store, id, family, &unread).await,
+        true => None,
+    };
+    histories.extend(read.unwrap_or_else(|| unread.iter().map(|thread| read_whole(family, *thread)).collect()));
+    histories
+}
+
 /// The `threads`' histories in `family`, just loaded with its log unread,
-/// read from the store (#688): only the deltas a history reads, its threads'
-/// conversation and merges, a window of the log at a time, so a long family
-/// is never held decoded whole. First without their lines, for the order
-/// the histories read them in, then again in that order, each line read as
-/// it comes. A window holding none of them isn't read. None when the
-/// store's deltas don't line up with the log: one no longer applied when the
-/// family was loaded.
+/// read from the store (#688): only the deltas a history reads, a window of
+/// the log at a time, so a long family is never held decoded whole, and a
+/// window holding none of them isn't read. A thread with no fork nor merges
+/// reads its own conversation in log order, in one pass. Another's order
+/// comes from its deltas without their lines first, and they're read again
+/// in that order, each line as it comes. None when the store's deltas don't
+/// line up with the log: one no longer applied when the family was loaded.
 pub(crate) async fn read_from_store(
     store: &silt_store::Store,
     id: FamilyId,
@@ -339,6 +396,17 @@ pub(crate) async fn read_from_store(
     let last = i64::try_from(len.checked_sub(1)?).ok()?;
     if store.stored_deltas_in(id, last..i64::MAX).await.ok()?.len() != 1 {
         return None;
+    }
+    let mut wholes = Vec::with_capacity(threads.len());
+    let mut forked = Vec::new();
+    for thread in threads {
+        match family.plain_history(*thread) {
+            Some(own) => wholes.push(read_plain(store, id, family, *thread, own).await?),
+            None => forked.push(*thread),
+        }
+    }
+    if forked.is_empty() {
+        return Some(wholes);
     }
     let positions = family.history_positions();
     let mut skeleton = HashMap::new();
@@ -355,9 +423,8 @@ pub(crate) async fn read_from_store(
         }
     }
     let at: HashMap<DeltaId, usize> = skeleton.iter().map(|(position, delta)| (delta.span.first(), *position)).collect();
-    let mut wholes = Vec::with_capacity(threads.len());
-    for thread in threads {
-        let order: Vec<(usize, HistorySource, bool)> = family.read_history_at(&skeleton, *thread, |items| {
+    for thread in forked {
+        let order: Vec<(usize, HistorySource, bool)> = family.read_history_at(&skeleton, thread, |items| {
             items.iter().filter_map(|item| Some((*at.get(&item.delta.span.first())?, item.source, item.rewound))).collect()
         });
         let (mut read, mut reading) = (Read::default(), Reading::default());
@@ -370,9 +437,46 @@ pub(crate) async fn read_from_store(
             }
             read.push(&mut reading, window.1.get(&position)?, source, rewound);
         }
-        wholes.push(WholeRead { thread: *thread, version: len, read, reading: Some(reading) });
+        wholes.push(WholeRead { thread, version: len, read, reading: Some(reading), keep: true });
     }
     Some(wholes)
+}
+
+/// A thread's history of its own conversation alone, at `own`, ascending,
+/// in one pass; what a revert rewound is marked once they're all read.
+async fn read_plain(
+    store: &silt_store::Store,
+    id: FamilyId,
+    family: &Family,
+    thread: ThreadId,
+    own: &[usize],
+) -> Option<WholeRead> {
+    let (mut read, mut reading) = (Read::default(), Reading::default());
+    let mut spans = Vec::with_capacity(own.len());
+    let mut reverts = Vec::new();
+    let mut at = 0;
+    while at < own.len() {
+        let start = own[at] / WINDOW * WINDOW;
+        let wanted = in_window(own, start);
+        at += wanted.len();
+        for (_, delta) in read_window(store, id, start, wanted).await? {
+            let from = read.entries.len();
+            read.push(&mut reading, &delta, HistorySource::Own, false);
+            spans.push((from..read.entries.len(), delta.span));
+            if matches!(delta.op, Op::Conv(ConvOp::Rewound { .. })) {
+                reverts.push(delta);
+            }
+        }
+    }
+    let rewinds = family.rewinds(&reverts);
+    if !rewinds.is_empty() {
+        for (entries, span) in spans {
+            if rewinds.rewound(&span) {
+                read.entries[entries].iter_mut().for_each(|(_, entry)| entry.rewound = true);
+            }
+        }
+    }
+    Some(WholeRead { thread, version: family.log_len(), read, reading: Some(reading), keep: true })
 }
 
 /// Reads `whole`, kept at an earlier length of the family's log, on over
@@ -415,7 +519,7 @@ async fn read_window(store: &silt_store::Store, id: FamilyId, start: usize, want
 pub(crate) fn read_whole(family: &Family, thread: ThreadId) -> WholeRead {
     let (read, reading) =
         family.read_history(thread, |items| read_items(items.iter().map(|item| (item.delta, item.source, item.rewound))));
-    WholeRead { thread, version: family.log_len(), read, reading: Some(reading) }
+    WholeRead { thread, version: family.log_len(), read, reading: Some(reading), keep: true }
 }
 
 /// A history's items, cloned off the family, to read whole on a blocking
@@ -429,7 +533,7 @@ pub(crate) struct ToRead {
 impl ToRead {
     pub(crate) fn read(self) -> WholeRead {
         let (read, reading) = read_items(self.items.iter().map(|(delta, source, rewound)| (delta, *source, *rewound)));
-        WholeRead { thread: self.thread, version: self.version, read, reading: Some(reading) }
+        WholeRead { thread: self.thread, version: self.version, read, reading: Some(reading), keep: true }
     }
 }
 
@@ -547,7 +651,7 @@ impl Core {
     /// Keeps a history read whole off the core, unless what's kept is as
     /// new; what the log added since is read on from it when next asked.
     pub(crate) fn take_whole(&self, whole: WholeRead) {
-        let WholeRead { thread, version, read, reading } = whole;
+        let WholeRead { thread, version, read, reading, keep: to_store } = whole;
         if !self.threads.contains_key(&thread) {
             return;
         }
@@ -559,7 +663,31 @@ impl Core {
             Some(before) => before.history.grown(version, read),
             None => KeptHistory::new(version, read),
         };
+        let stored = (to_store && history.entries.len() >= STORED_FROM).then(|| {
+            let saved = reading.as_ref().and_then(Reading::saved);
+            (history.version, Arc::clone(&history.entries), Arc::clone(&history.turns), saved)
+        });
         keep(&mut cache, thread, history, reading);
+        drop(cache);
+        if let Some(stored) = stored {
+            self.keep_in_store(thread, stored);
+        }
+    }
+
+    /// Keeps a long history in the store, once the page that read it is
+    /// answered, encoding it on a blocking thread (#650).
+    fn keep_in_store(&self, thread: ThreadId, (version, entries, turns, reading): ToKeep) {
+        let family = self.threads[&thread].family;
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let encoded = tokio::task::spawn_blocking(move || stored(version, &entries, &turns, reading)).await;
+            let Ok(Some(history)) = encoded else {
+                return;
+            };
+            if let Err(error) = store.put_history(family, thread, &history).await {
+                tracing::warn!(%error, %thread, "could not keep the thread's history");
+            }
+        });
     }
 
     /// Whether the thread's history is kept as its family's log is now.

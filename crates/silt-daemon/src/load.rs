@@ -342,11 +342,16 @@ mod tests {
         write(&mut family, create);
         let inode = InodeId(family.log()[0].span.first());
         let mut pos = 0;
+        let mut prompts = Vec::new();
         for turn in 0..30 {
+            if turn == 5 {
+                write(&mut family, Op::Conv(silt_log::ConvOp::Rewound { to: prompts[3] }));
+            }
             write(
                 &mut family,
                 said(serde_json::json!({"type": "user", "message": {"role": "user", "content": format!("turn {turn}")}})),
             );
+            prompts.push(family.log().last().expect("written").span.first());
             let typing = if turn == 10 { 2_500 } else { 40 };
             for _ in 0..typing {
                 write(&mut family, Op::Text { inode, op: TextOp::Insert { pos, content: "x".into() } });
@@ -357,6 +362,17 @@ mod tests {
                 &mut family,
                 said(serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": content}})),
             );
+        }
+        // A fork of the thread, which says a line of its own.
+        let fork = ThreadId(2);
+        for op in [
+            Op::Fork { from: thread },
+            said(serde_json::json!({"type": "user", "message": {"role": "user", "content": "in the fork"}})),
+        ] {
+            let parents = family.thread_head(if matches!(op, Op::Fork { .. }) { thread } else { fork });
+            let delta = family.delta(ActorId(1), fork, Author::User, 0, parents, op);
+            family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+            stored.push(delta);
         }
         stored
     }
@@ -395,6 +411,11 @@ mod tests {
         assert_eq!(read[0].version(), whole.version());
         assert_eq!(read[0].entries(), whole.entries());
         assert_eq!(read[0].entries().len(), 60);
+        assert!(read[0].entries().iter().any(|(_, entry)| entry.rewound), "what the rewind left behind is marked");
+        let forked = crate::history::read_from_store(&store, family_id, &family, &[ThreadId(2)]).await.expect("lines up");
+        let whole_fork = crate::history::read_whole(&whole_family, ThreadId(2));
+        assert_eq!(forked[0].entries(), whole_fork.entries(), "a fork reads its source's history, then its own");
+        assert_eq!(forked[0].entries().len(), 61);
 
         let (split_family, _) = replay(None, split[..split.len() - 500].to_vec(), &mut HashMap::new(), None);
         let kept = crate::history::read_whole(&split_family, ThreadId(1)).to_store_always();

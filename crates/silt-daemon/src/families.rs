@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::core::CoreError;
-use crate::history::{WholeRead, read_from_store, read_on_from_store, read_whole};
+use crate::history::{WholeRead, read_histories};
 use crate::load::{self, Loaded};
 use crate::pulse::Loads;
 
@@ -371,67 +371,6 @@ pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
     pub(crate) histories: Vec<WholeRead>,
 }
 
-/// The `threads`' histories in `family`, just loaded: as the store kept
-/// them, read on over what its log added since (#650, #688); else read from
-/// the store, a window of the log at a time (`read_from_store`). With those
-/// to keep again.
-async fn read_histories(
-    store: &Store,
-    id: FamilyId,
-    family: &Family,
-    threads: &[ThreadId],
-) -> (Vec<WholeRead>, Vec<(ThreadId, silt_store::StoredHistory)>) {
-    let version = family.log_len();
-    let mut histories = Vec::new();
-    let mut unread = Vec::new();
-    let mut grown = Vec::new();
-    for thread in threads {
-        let kept = match store.history(*thread).await {
-            Ok(kept) => kept.and_then(|stored| WholeRead::from_store(*thread, &stored)),
-            Err(error) => {
-                warn!(%error, %thread, "could not read the history kept of the thread; it's read whole");
-                None
-            }
-        };
-        match kept {
-            Some(whole) if whole.version() == version => histories.push(whole),
-            Some(mut whole) if whole.version() < version => {
-                if read_on_from_store(store, id, family, &mut whole).await {
-                    grown.push(whole);
-                } else {
-                    unread.push(*thread);
-                }
-            }
-            _ => unread.push(*thread),
-        }
-    }
-    // Kept again at the log's length now, so the next start reads on from here.
-    let mut to_store: Vec<(ThreadId, silt_store::StoredHistory)> =
-        grown.iter().filter_map(|whole| Some((whole.thread, whole.to_store()?))).collect();
-    histories.extend(grown);
-    if unread.is_empty() {
-        return (histories, to_store);
-    }
-    // Read as it's held when the store's deltas don't line up with its log.
-    let read = match family.log_decoded() {
-        false => read_from_store(store, id, family, &unread).await,
-        true => None,
-    };
-    let read = read.unwrap_or_else(|| unread.iter().map(|thread| read_whole(family, *thread)).collect());
-    to_store.extend(read.iter().filter_map(|whole| Some((whole.thread, whole.to_store()?))));
-    histories.extend(read);
-    (histories, to_store)
-}
-
-/// Keeps the histories read whole in the store.
-async fn keep_histories(store: &Store, family: FamilyId, histories: Vec<(ThreadId, silt_store::StoredHistory)>) {
-    for (thread, history) in histories {
-        if let Err(error) = store.put_history(family, thread, &history).await {
-            warn!(%error, %thread, "could not keep the thread's history");
-        }
-    }
-}
-
 impl Loader {
     pub(crate) fn start(data_dir: &Path, loads: Arc<Loads>) -> std::io::Result<Self> {
         let (urgent, mut urgent_queue) = mpsc::unbounded_channel::<Job>();
@@ -477,11 +416,11 @@ impl Loader {
                         }
                         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
                     };
-                    let (histories, to_store) = match (&store, &loaded) {
+                    let histories = match (&store, &loaded) {
                         (Ok(store), Ok(Loaded::Projected { family, .. })) if !job.threads.is_empty() => {
                             read_histories(store, job.family, family, &job.threads).await
                         }
-                        _ => (Vec::new(), Vec::new()),
+                        _ => Vec::new(),
                     };
                     let took = began.elapsed();
                     if took >= SLOW_LOAD {
@@ -504,10 +443,6 @@ impl Loader {
                             counted.ahead();
                             let _ = reply.send(fetched);
                         }
-                    }
-                    // Once the page that read them is answered.
-                    if let Ok(store) = &store {
-                        keep_histories(store, job.family, to_store).await;
                     }
                 }
             });
