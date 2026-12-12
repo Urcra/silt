@@ -1,6 +1,6 @@
 # An orchestrator for Silt
 
-Researched 2026-12-12. The question: how could something in Silt create and manage threads and projects by itself, across a person's machines? This note surveys how other tools do it, lists what Silt already has and lacks, and sets out the designs to choose between. Nothing here is decided, and there is no ADR yet.
+Researched 2026-12-12. The question: how could something in Silt create and manage threads and projects by itself, across a person's machines? This note surveys how other tools do it, lists what Silt already has and lacks, and sets out the designs to choose between. Its second half looks at the orchestrator as a resident assistant, one the person asks from anywhere without starting a thread. Nothing here is decided, and there is no ADR yet.
 
 Claims marked *(unverified)* come from secondary sources.
 
@@ -12,6 +12,7 @@ Claims marked *(unverified)* come from secondary sources.
 | How far is Silt today? | **About halfway.** `silt_ask` ([ADR 0120](../adr/0120-agents-ask-other-agents.md)) is an orchestrator for one machine and one project: a child thread, narrowed permissions, a report and a wake. Missing are a remote start of a new thread, a project reaching a machine that lacks it, what each machine offers, and any record of an ask that syncs. |
 | What drives it? | **Three candidates:** a lead agent with tools (A), a plan Silt itself runs (B), or a queue with triggers (C). They share the same parts underneath, so the parts come first. |
 | What do I recommend? | **The shared parts, then A, with Silt keeping a ledger of what the lead started.** It is the smallest step from asks, and the ledger is what B would run later without a lead. |
+| Can it be something you just ask, as Dots, Hermes and OpenClaw are? | **Yes, as a front conversation over the same parts.** A question is answered by one of the person's agents in a session of Silt's own, as the Auto judge runs, with tools over the person's threads. Work becomes ordinary threads. See [A resident assistant](#a-resident-assistant). |
 | What goes wrong elsewhere? | Runaway fan-out, lost context in handoffs, status the agents report wrongly, review as the bottleneck, and approvals that don't pass between agents. Each has a part below that answers it. |
 
 ## What other tools do
@@ -127,6 +128,100 @@ Build parts 1 to 8, then A. Each start writes a row in the synced record, so Sil
 - The lead can open a merge request and never approves one.
 - Before the person sees it, a review ask on another model reads the change with a clean context.
 
+## A resident assistant
+
+The designs above start from a thread: someone opens a lead and gives it a task. The other shape is an assistant that is always there. The person asks it something from wherever they are, with no thread or chat started first, and it answers or starts work and comes back later.
+
+### What the references are
+- **Dots is OpenAI's,** not Google's [13]. It is an always-on agent in ChatGPT with a cloud computer of its own, one main conversation and a thread per task. Google's nearest are Gemini's Tasks, first called Spark, and the Gemini minis launched 2026-12-09 [14].
+- **Hermes** is Nous Research's Hermes Agent [15]: open source, one gateway process on the person's machine, reached through some 25 messaging adapters, with memory and skills it writes itself.
+- **Clawdbot** is now OpenClaw [16], renamed twice in January 2026. It is also open source and also one gateway daemon per host, reached through WhatsApp, Telegram, Slack, Signal and others.
+- **The closest to Silt's case is Claude Code's Projects** [4]: one long-running coordinator conversation, with each piece of work a thread. "A quick question usually gets an answer in the conversation."
+
+### How they are built
+
+| | Where it runs | The conversation | How you reach it | Answer or act | Coming back |
+|---|---|---|---|---|---|
+| OpenClaw [16] | A gateway daemon on the person's machine | One main session for every direct message, compacted and never reset | Messaging apps | Answers itself; spawns sub-agents, or coding agents over ACP | A periodic check, now off by default, and cron |
+| Hermes [15] | A gateway process, with a watchdog | A session per chat | Messaging apps, email, SMS, CLI | Answers itself; a background command starts a fresh session and posts its result back | Cron, with a script that can skip the model |
+| Dots [13] | A cloud computer per dot | One main conversation, a thread per task | A tab in ChatGPT, Slack, messages, its own email address | Starts work or Codex tasks | Activity and Scheduled views |
+| Gemini Tasks [14] | Google's cloud | Tasks apart from chats | The Gemini apps | A Chat or Task switch the person sets | Schedules |
+| Claude Projects [4] | Anthropic's cloud; a thread on the person's computer pauses while it sleeps | One coordinator conversation and threads | Web, desktop, phone | A quick question is answered in place; work becomes a thread | An overview pane and notifications |
+
+**What they agree on:**
+1. **A front conversation and worker sessions.** The front sees what workers report, not their every step.
+2. **A quick question makes no work object,** and a wrong guess is cheap to correct: "answer that here instead" [4].
+3. **An endless conversation runs from summaries.** OpenClaw and Hermes both dropped timed resets for compaction. Claude's coordinator reads recent messages, recent threads and memory, never the whole history [4].
+4. **What is put in every turn is small.** Hermes caps its memory near 1,300 tokens and freezes it for a session, so the prompt cache holds [15].
+
+**What went wrong:**
+1. **Whatever comes in is an attack.** Hidden instructions in contact cards and location pins ran scripts in OpenClaw, and a pretext email got credentials forwarded [17]. An assistant that reads private data, takes in outside content and can act has all three parts of the lethal trifecta [18].
+2. **The local gateway is a target.** One OpenClaw flaw stole the gateway's token with one click and ran code *(CVE-2026-25253, unverified)*.
+3. **Skill marketplaces get poisoned.** A first audit of OpenClaw's found 341 of 2,857 skills malicious *(unverified)*.
+4. **One shared session leaks** between the people who can message it [16].
+5. **Checking in on a timer is where the money goes,** as each check sends the grown context again. OpenClaw turned its check off by default, and Hermes lets a script decide whether to wake the model at all [15][16]. A Claude project costs nothing until something wakes it [4].
+6. **An approval with nobody there must fail closed,** and be answerable where the person is. Telling the coordinator to go ahead doesn't unblock a thread [4].
+7. **Vendors closed consumer sign-ins to other harnesses.** Anthropic and Google both cut off OpenClaw's use of subscriptions in 2026 [19]. Silt drives the person's own CLI, which both still allow, but [ADR 0156](../adr/0156-no-automated-antigravity-on-personal-sign-ins.md) shows where unattended runs sit with a vendor's terms.
+
+### What Silt has for it
+- **Two model calls outside any thread.**
+  - A page's `sample` ([ADR 0072](../adr/0072-what-an-artifacts-page-can-do.md)) runs Claude Code in print mode with no tools and records nothing. It already streams from one of the person's online machines to the hosted app, through the control channel.
+  - The Auto judge ([ADR 0132](../adr/0132-auto-for-agents-without-an-auto-mode.md)) starts any ACP agent in a session of its own, on the person's sign-in, sandboxed, allowed only to read. It isn't a thread, and nothing of it enters the log but its verdict.
+- **The answers to "what's going on?" are views already:** threads and their states, what runs on other machines, the inbox, merge requests, each agent's plan usage, and search across history, compaction included.
+- **Memory that follows the person** ([ADR 0137](../adr/0137-agents-memory-follows-the-person.md)), across agents and machines.
+- **Reserved projects** (`silt:chats`, `silt:memory`), for threads that are the person's own, private, and outside the thread lists.
+- **A primer for a new session** (`primer()`, up to 24,000 characters of what came before), made for handing a thread to another agent.
+- **The palette** (`mod+k`), on every screen and on the phone, the inbox with Web Push, and dictation.
+- **One limit:** the server runs no agent ([ADR 0026](../adr/0026-hosted-mode-and-remote-control.md)), so one of the person's machines must be online for the assistant to answer.
+
+### What's missing for it
+1. **No question that has tools and no thread.** `sample` is Claude only and has no tools. The judge's loop is the pattern, but it's the judge's own code.
+2. **No token for the person.** A run's token is tied to a thread, and scoped requests may only read history. Listing threads, the inbox or machines, and starting a thread, can't be offered as tools.
+3. **Nowhere for the conversation to live.**
+4. **No relayed question.** The server's only path to a model on a machine needs an artifact that declares `sample`.
+5. **No way to hear back.** Notifications open the app and take no reply, and no inbox kind says the assistant answered.
+6. **No way in from outside.** Plugins run only when an agent calls them: no event, timer or listener. The desktop app has no tray, global shortcut or quick window, and the CLI has no one-shot question.
+
+### How it could work
+
+**A question is answered by one of the person's own agents, in a session of Silt's own.** The judge's loop becomes a shared part, which `sample` and the judge can use too.
+- The agent and model are a setting, as the judge's are: any agent the workspace allows, or `local`.
+- The session has Silt's assistant tools and nothing else. The daemon refuses its edits and commands, as it refuses the judge's. Anything that touches files or the network is work, and work is a thread.
+- The session stays up while the person is talking and is dropped when idle. The next question starts a fresh one, primed with memory and the last exchanges. So no context grows without bound, and the next answer can come from another agent or machine.
+
+**The conversation is Silt's, not the agent's.** It is one stream per person: questions, answers, and what was started. It is kept as a thread of a new reserved project, as memory is, so that sync, search and redaction come with it. It is private, never leased, and left out of the thread lists. A server table would be simpler, but wouldn't exist without a server.
+
+**Tools at the person's level,** behind a new kind of token with no thread:
+- **Read:** threads and their states on every machine, the inbox, merge requests, machines, plan usage, history search and reading, memory.
+- **Act:** start a thread, through parts 1 to 3 above, and prompt, queue or stop one.
+- **Never:** answer a permission request or approve a merge request. The assistant shows those as cards with the inbox's own buttons, and the person's tap is the answer.
+
+**Answer or act is the assistant's call, and cheap to undo.** An answer has "Start a thread instead". Started work shows as a card with Stop. A question that grows becomes a chat, carrying the exchange as its primer.
+
+**Which machine answers.** The one whose page is open. From the hosted app or a phone, a machine the person names as home, else any online one with the capability. With none online, the question waits or is refused, as a prompt for an offline machine is.
+
+**Ways in, in order:**
+1. The palette, on every screen: a `?` prefix or an Ask group, with the answer streamed in place.
+2. A pinned place in the sidebar and a tab on the phone: the stream, beside what's running and what needs the person. Much of "what's going on?" needs no question.
+3. Push when an answer or a report arrives.
+4. The desktop app's global shortcut and quick window, and a one-shot CLI question.
+5. Messaging apps, as plugins, last. Each needs an inbound export in the plugin model, pairing that refuses by default, and a listener: the server for webhooks, or one named machine for polling.
+
+**Coming back needs no timer.** The server already writes `finished`, `errored` and `permission` notes from machines' reports, with no model. A started thread's report wakes the assistant once, as an ask's report wakes its caller. Schedules come later, with a check that costs no model call.
+
+**Guards, from what went wrong elsewhere:**
+- The assistant's own session reaches nothing outside Silt. What it reads of threads may still hold hostile text, from the web or another person's fork ([ADR 0016](../adr/0016-untrusted-peer-content.md)).
+- So a start asks the person unless the session has read only Silt's own lists since their last message, or the rules say otherwise. Started threads run in Silt's sandbox, at no more than the workspace's cap.
+- A question arriving from outside the app always asks before it starts anything.
+- Nothing is installed from a marketplace on the assistant's say.
+
+### How this changes the recommendation
+The assistant is design A's lead made permanent and given a front door. It needs the same parts 1 to 8, plus the session, the person's token, the stream and the ways in. A lead thread stays useful for one large task split up inside a project, and the assistant can start one.
+
+It can come in two steps:
+1. **Ask.** The session, the read tools, the stream and the palette, on one machine. This is useful before any of the cross-machine parts exist.
+2. **Act.** Starting threads, here first and then on other machines as parts 1 to 3 land.
+
 ## Open questions
 
 1. **Where the record lives.**
@@ -138,6 +233,15 @@ Build parts 1 to 8, then A. Each start writes a row in the synced record, so Sil
 4. **Whose machines.** One person's only, which fits remote control as it is, or an org's shared runners too.
 5. **Which use comes first.** One large task split up and brought back as one review, a backlog of independent tasks across projects, or a long-lived lead that watches everything. The first wants A, the second C.
 6. **Cloud sessions as a place to run** ([ADR 0040](../adr/0040-cloud-sessions-from-the-web-ui.md)), beside the person's machines.
+
+For the assistant:
+
+7. **One assistant, or one per workspace.** An agent's history tools answer for its workspace only ([ADR 0065](../adr/0065-workspaces.md)), and an org may allow different agents in each. One per workspace keeps that rule. One for the person is what Dots and OpenClaw are, and breaks it.
+8. **Whether messaging apps are needed at all.** They are what Hermes and OpenClaw are known for, and where their incidents came from. The phone app with push reaches the person anywhere without a third party.
+9. **How much is kept.** Every exchange in the stream, or only those that started something.
+10. **What it may start without asking.**
+11. **Whether it speaks first:** a morning summary or a nudge about a stuck thread, or only answers and reports.
+12. **With no machine online,** whether a question waits, is refused, or the server may hold a model key of its own, which it has never done.
 
 ## Sources
 Fetched 2026-12-12 unless dated.
@@ -154,5 +258,13 @@ Fetched 2026-12-12 unless dated.
 10. Zed parallel agents (2026-04-22): https://zed.dev/blog/parallel-agents ; Vibe Kanban's shutdown (2026-04-10): https://vibekanban.com/blog/shutdown
 11. Anthropic, "How we built our multi-agent research system" (2025-06-13): https://www.anthropic.com/engineering/multi-agent-research-system
 12. Simon Willison on parallel coding agents (2025-10-05): https://simonwillison.net/2025/Oct/5/parallel-coding-agents/
+
+13. OpenAI, "Getting started with your dot": https://help.openai.com/en/articles/20001530-getting-started-with-your-dot ; TechCrunch on its rollout (2026-12-02): https://techcrunch.com/2026/12/02/openai-rolls-out-dots-agent-to-chatgpt-plus/
+14. Gemini's tasks: https://support.google.com/gemini/answer/17094507?hl=en ; TechCrunch on Gemini minis (2026-12-09): https://techcrunch.com/2026/12/09/google-launches-gemini-minis-cute-assistants-like-dots-and-muse-meant-to-help-you-with-work/
+15. Hermes Agent: https://github.com/NousResearch/hermes-agent ; its docs on messaging, memory and cron: https://hermesagent.com/docs/user-guide/messaging
+16. OpenClaw's docs on sessions, the periodic check, ACP agents and security: https://docs.openclaw.ai/concepts/session , https://docs.openclaw.ai/gateway/heartbeat , https://docs.openclaw.ai/tools/acp-agents , https://docs.openclaw.ai/gateway/security
+17. The Hacker News on attacks through OpenClaw's inbound content (2026-06): https://thehackernews.com/2026/06/new-attacks-trick-openclaw-ai-agent.html
+18. Simon Willison on the lethal trifecta (2025-06-16): https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/ ; on "claws" (2026-02-21): https://simonwillison.net/2026/Feb/21/claws/
+19. The Register on Anthropic's subscriptions and other harnesses (2026-04-06): https://www.theregister.com/2026/04/06/anthropic_closes_door_on_subscription/ ; Anthropic's current page: https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan ; VentureBeat on Google and Antigravity (2026-02): https://venturebeat.com/orchestration/google-clamps-down-on-antigravity-malicious-usage-cutting-off-openclaw-users
 
 Protocols: ACP's `session/fork` is still optional and unstable, and its proxy-chains proposal defers many-to-many topologies (https://agentclientprotocol.com/rfds/proxy-chains.md). MCP's Tasks extension gives a long-running call a durable id and states, `input_required` among them (https://modelcontextprotocol.io/extensions/tasks/overview.md), which would suit a wait on a worker better than `silt_ask`'s 50 seconds.
