@@ -203,14 +203,14 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
 
   // Back and forth between two threads as fast as someone comparing them.
   const [a, b] = [threads[1]!, threads[2]!]
-  const linkA = await sidebarLink(page, a.id)
-  const linkB = await sidebarLink(page, b.id)
+  await sidebarLink(page, a.id)
+  await sidebarLink(page, b.id)
   const since = await now(page)
   for (let at = 0; at < 10; at++) {
-    await (at % 2 === 0 ? linkA : linkB).click()
+    await (await sidebarLink(page, (at % 2 === 0 ? a : b).id)).click()
     await page.waitForTimeout(80)
   }
-  const last = await switchTo(page, a.id, () => linkA.click(), false)
+  const last = await switchTo(page, a.id, async () => (await sidebarLink(page, a.id)).click(), false)
   const rapid = await worstInteraction(page, since)
   const rapidBlocked = await blocked(page, since)
   report(
@@ -222,12 +222,15 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
   )
 
   // ADR 0127: a click on a small thread right after one on the heaviest, still loading, waits for nothing else.
-  const heavy = await sidebarLink(page, picks().heaviest.id)
-  const small = await sidebarLink(page, picks().small.id)
+  await sidebarLink(page, picks().heaviest.id)
+  await sidebarLink(page, picks().small.id)
   const behind = await switchTo(page, picks().small.id, async () => {
-    await heavy.click()
+    // Both rows are drawn when the list holds them; looking one up again between the clicks would stretch the 30 ms.
+    const nav = page.getByRole('navigation', { name: 'projects' })
+    const small = nav.locator(`a[href*="/t/${picks().small.id}"]`)
+    await (await sidebarLink(page, picks().heaviest.id)).click()
     await page.waitForTimeout(30)
-    await small.click()
+    await ((await small.count()) > 0 ? small : await sidebarLink(page, picks().small.id)).click()
   })
   report('web.real.switch.behind_slow', behind.drawn, 'ms', 200, `small thread clicked 30 ms after the heaviest; ${behind.split}`)
 })

@@ -228,7 +228,11 @@ export function unfolders(page: Page) {
     .or(nav.locator('section > div > button[aria-expanded="false"]'))
 }
 
-/** Shows thread `id`'s link in the sidebar, unfolding its project and its older threads, and gives it. */
+/** Where in the sidebar's list each thread's row was last drawn. */
+const drawnAt = new Map<string, number>()
+
+/** Shows thread `id`'s link in the sidebar, unfolding its project and its older threads, and gives it. A long list
+ * draws only the rows in view, so look a link up again before each click rather than holding it across clicks. */
 export async function sidebarLink(page: Page, id: string) {
   const nav = page.getByRole('navigation', { name: 'projects' })
   const link = nav.locator(`a[href*="/t/${id}"]`)
@@ -237,7 +241,28 @@ export async function sidebarLink(page: Page, id: string) {
     if ((await folded.count()) === 0) break
     await folded.first().click()
   }
+  // Go back to where the row was drawn, else look down the list for it.
+  const was = drawnAt.get(id)
+  if ((await link.count()) === 0 && was !== undefined) {
+    await nav.evaluate(async (list, top) => {
+      list.scrollTop = top
+      await new Promise(requestAnimationFrame)
+    }, was)
+  }
+  if ((await link.count()) === 0) {
+    await nav.evaluate((list) => (list.scrollTop = 0))
+    for (let step = 0; step < 400 && (await link.count()) === 0; step++) {
+      const atEnd = await nav.evaluate(async (list) => {
+        const before = list.scrollTop
+        list.scrollTop += list.clientHeight * 0.8
+        await new Promise(requestAnimationFrame)
+        return list.scrollTop === before
+      })
+      if (atEnd) break
+    }
+  }
   await expect(link).toHaveCount(1)
   await link.scrollIntoViewIfNeeded()
+  drawnAt.set(id, await nav.evaluate((list) => list.scrollTop))
   return link
 }
