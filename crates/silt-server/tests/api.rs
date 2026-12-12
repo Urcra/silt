@@ -854,3 +854,41 @@ async fn a_family_loads_from_its_snapshot_and_what_was_stored_since() {
     let reply: PushReply = client.push(all.clone()).await.json().await.expect("push reply");
     assert_eq!((reply.accepted, reply.seq), (1, 1203));
 }
+
+#[tokio::test]
+async fn pushes_and_pulls_carry_deltas_in_their_stored_encoding() {
+    use silt_proto::deltas::{DELTAS_MEDIA_TYPE, decode_pull, encode_push};
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (client, _) = Client::login(data.path(), &base).await;
+    let all = deltas(3);
+    let path = format!("/v1/families/{FAMILY}/deltas");
+    let reply: PushReply = client
+        .request(reqwest::Method::POST, &path)
+        .header(reqwest::header::CONTENT_TYPE, DELTAS_MEDIA_TYPE)
+        .body(encode_push(&all).expect("encodes"))
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("push reply");
+    assert_eq!((reply.accepted, reply.seq), (3, 3));
+    let response = client
+        .request(reqwest::Method::GET, &format!("{path}?after=1&last={}", all[0].span.first()))
+        .header(reqwest::header::ACCEPT, DELTAS_MEDIA_TYPE)
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(response.headers()[reqwest::header::CONTENT_TYPE], DELTAS_MEDIA_TYPE);
+    let pulled = decode_pull(&response.bytes().await.expect("body")).expect("decodes");
+    assert_eq!(pulled, vec![(2, all[1].clone()), (3, all[2].clone())]);
+    let refused = client
+        .request(reqwest::Method::POST, &path)
+        .header(reqwest::header::CONTENT_TYPE, DELTAS_MEDIA_TYPE)
+        .body(vec![0, 255, 255, 255, 255])
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "a body cut short is refused");
+}

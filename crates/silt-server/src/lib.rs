@@ -1077,20 +1077,48 @@ async fn take_lease(
     Ok(Json(Lease { device: caller.device, epoch: u64::try_from(epoch).unwrap_or_default() }))
 }
 
+/// Whether a request's body, or the answer it accepts, is deltas in their
+/// stored encoding rather than JSON (ADR 0197).
+fn speaks_deltas(headers: &axum::http::HeaderMap, header: axum::http::HeaderName) -> bool {
+    headers
+        .get(header)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains(silt_proto::deltas::DELTAS_MEDIA_TYPE))
+}
+
+/// A device's push, of deltas in their stored encoding, or JSON as tests
+/// and older callers send it.
 async fn push(
     State(server): State<Server>,
     Extension(caller): Extension<Caller>,
     UrlPath(family): UrlPath<String>,
-    Json(body): Json<PushRequest>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
 ) -> Result<Json<PushReply>, ApiError> {
     let family = FamilyId::from_str(&family).map_err(|_| bad_request("invalid family id"))?;
+    let deltas = match speaks_deltas(&headers, axum::http::header::CONTENT_TYPE) {
+        true => silt_proto::deltas::decode_push(&body).map_err(|error| bad_request(error.to_string()))?,
+        false => serde_json::from_slice::<PushRequest>(&body).map_err(|error| bad_request(error.to_string()))?.deltas,
+    };
+    push_deltas(&server, caller, family, deltas).await
+}
+
+/// Stores the deltas of a push, as a device's or as the server writes for
+/// someone.
+pub(crate) async fn push_deltas(
+    server: &Server,
+    caller: Caller,
+    family: FamilyId,
+    deltas: Vec<Delta>,
+) -> Result<Json<PushReply>, ApiError> {
+    let server = server.clone();
     orgs::require_threads(server.db()).await?;
     claim_family(&server, family, caller).await?;
     let mut slot = server.room_or_new(family).await?;
     let slot_ref = &mut *slot;
     // Under the room's lock, so a purge can't finish between this filter
     // and the push.
-    let pushed = server.without_purged(body.deltas).await;
+    let pushed = server.without_purged(deltas).await;
     let room = &mut slot_ref.room;
     let (known, new): (Vec<&Delta>, Vec<&Delta>) = pushed.iter().partition(|delta| room.position(delta.span.first()).is_some());
     let declared = collab::declared(&slot_ref.index, &new);
@@ -1162,14 +1190,28 @@ struct PullQuery {
     wait: u64,
 }
 
+/// A device's pull, answered with deltas in their stored encoding when it
+/// accepts them, else JSON.
 async fn pull(
     State(server): State<Server>,
     Extension(caller): Extension<Caller>,
     UrlPath(family): UrlPath<String>,
     Query(query): Query<PullQuery>,
-) -> Result<Json<PullReply>, ApiError> {
-    let family = FamilyId::from_str(&family).map_err(|_| bad_request("invalid family id"))?;
-    if let FamilyAccess::Hidden = family_access(&server, family, caller.user).await? {
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let binary = speaks_deltas(&headers, axum::http::header::ACCEPT);
+    let PullReply { deltas } = pulled(&server, caller, &family, query).await?;
+    if !binary {
+        return Ok(Json(PullReply { deltas }).into_response());
+    }
+    let body = silt_proto::deltas::encode_pull(deltas.iter().map(|(seq, delta)| (*seq, delta)))
+        .map_err(|error| ServerError::Io(std::io::Error::other(error.to_string())))?;
+    Ok(([(axum::http::header::CONTENT_TYPE, silt_proto::deltas::DELTAS_MEDIA_TYPE)], body).into_response())
+}
+
+async fn pulled(server: &Server, caller: Caller, family: &str, query: PullQuery) -> Result<PullReply, ApiError> {
+    let family = FamilyId::from_str(family).map_err(|_| bad_request("invalid family id"))?;
+    if let FamilyAccess::Hidden = family_access(server, family, caller.user).await? {
         return Err(not_found());
     }
     let viewer = server.viewer(caller.user).await?;
@@ -1210,7 +1252,7 @@ async fn pull(
             }
         };
         if !deltas.is_empty() || tokio::time::Instant::now() >= deadline {
-            return Ok(Json(PullReply { deltas }));
+            return Ok(PullReply { deltas });
         }
         let _ = tokio::time::timeout_at(deadline, waiting).await;
     }

@@ -7,6 +7,7 @@ use silt_types::{DeltaId, DeviceId, FamilyId, ThreadId};
 
 pub mod artifact;
 pub mod artifact_types;
+pub mod deltas;
 pub mod edited;
 pub mod frames;
 pub mod page;
@@ -42,7 +43,9 @@ pub mod view;
 /// `silt:memory` and `silt:memory/<project>`, kept private and out of every
 /// org (ADR 0137). 28: the sizes of the large files a machine holds back
 /// until Hand off, told the server after the push naming them (ADR 0146).
-pub const PROTOCOL: u32 = 31;
+/// 32: pushes and pulls carry deltas in their stored encoding rather than
+/// JSON (`deltas`, ADR 0197).
+pub const PROTOCOL: u32 = 32;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 

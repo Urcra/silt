@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use silt_log::{Author, ConvOp, Delta, Op, SessionFile, SessionRef, TurnMark};
-use silt_proto::{PushRequest, RegisterThread, ThreadInfo, Visibility};
+use silt_proto::{RegisterThread, ThreadInfo, Visibility};
 use silt_types::{DeltaSpan, DeviceId, FamilyId, Frontier, ThreadId};
 
 use crate::{ApiError, Caller, DELTAS_BODY, Server, bad_request, id_bytes, id_from, now_ms};
@@ -273,13 +273,7 @@ async fn write(server: &Server, caller: Caller, family: FamilyId, thread: Thread
         deltas
     };
     let as_person = Caller { device: DeviceId(0), user: caller.user };
-    let Json(pushed) = crate::push(
-        State(server.clone()),
-        Extension(as_person),
-        axum::extract::Path(family.to_string()),
-        Json(PushRequest { deltas }),
-    )
-    .await?;
+    let Json(pushed) = crate::push_deltas(server, as_person, family, deltas).await?;
     if pushed.accepted == 0 {
         return Err(crate::forbidden("you may not write in this session"));
     }

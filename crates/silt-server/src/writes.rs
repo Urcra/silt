@@ -8,7 +8,6 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::Deserialize;
 use silt_log::{Author, CommentOp, CommentTarget, ConvOp, Delta, MrOp, MrStatus, Op};
-use silt_proto::PushRequest;
 use silt_proto::view::{CommentOn, CommentView, MrSummary};
 use silt_types::{ActorId, DeltaId, DeltaSpan, DeviceId, FamilyId, Frontier, ThreadId};
 
@@ -138,8 +137,7 @@ pub(crate) async fn push_all(
     let ids: Vec<DeltaId> = deltas.iter().map(|delta| delta.span.first()).collect();
     let wanted = deltas.len();
     let caller = Caller { device: DeviceId(0), user };
-    let Json(pushed) =
-        crate::push(State(server.clone()), Extension(caller), Path(family.to_string()), Json(PushRequest { deltas })).await?;
+    let Json(pushed) = crate::push_deltas(server, caller, family, deltas).await?;
     if pushed.accepted == 0 {
         return Err(crate::forbidden("you may not write in this thread"));
     }

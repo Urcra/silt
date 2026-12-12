@@ -8,8 +8,8 @@ use silt_log::Delta;
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, GENERATION_HEADER, InFlightQuery,
     InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, OrgChange, OrgInfo, PROTOCOL,
-    PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, PushRequest, RegisterThread, SearchQuery,
-    SearchReply, ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
+    PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, RegisterThread, SearchQuery, SearchReply,
+    ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_sync::Outcome;
 use silt_types::{BlobHash, DeltaId, DeviceId, FamilyId, ThreadId};
@@ -44,6 +44,9 @@ pub enum RemoteError {
     Io(#[from] io::Error),
     #[error("invalid server settings")]
     Json(#[from] serde_json::Error),
+    /// A pull's deltas didn't read back, or a push's couldn't be written.
+    #[error("deltas in an unreadable body: {0}")]
+    Body(#[from] silt_proto::deltas::BodyError),
 }
 
 /// Where this machine keeps its sign-ins, one per server (ADR 0032).
@@ -713,9 +716,17 @@ impl Remote {
 
     /// Pushes a batch; returns the server's generation and how it answered.
     pub async fn push(&self, family: FamilyId, deltas: Vec<Delta>) -> (Option<u64>, Outcome, Option<RemoteError>) {
+        // In their stored encoding, which the server stores without
+        // decoding JSON (ADR 0197).
+        let body = match silt_proto::deltas::encode_push(&deltas) {
+            Ok(body) => body,
+            Err(error) => return (None, Outcome::Failed, Some(error.into())),
+        };
+        drop(deltas);
         let response = self
             .request(reqwest::Method::POST, &format!("/v1/families/{family}/deltas"))
-            .json(&PushRequest { deltas })
+            .header(reqwest::header::CONTENT_TYPE, silt_proto::deltas::DELTAS_MEDIA_TYPE)
+            .body(body)
             .send()
             .await;
         match response {
@@ -743,6 +754,7 @@ impl Remote {
         }
         let response = self
             .request(reqwest::Method::GET, &format!("/v1/families/{family}/deltas"))
+            .header(reqwest::header::ACCEPT, silt_proto::deltas::DELTAS_MEDIA_TYPE)
             .query(&query)
             .timeout(wait + Duration::from_secs(15))
             .send()
@@ -751,9 +763,9 @@ impl Remote {
             Ok(response) => {
                 let generation = generation(&response);
                 match checked(response).await {
-                    Ok(response) => match response.json::<PullReply>().await {
-                        Ok(reply) => (generation, Outcome::Pulled(reply.deltas), None),
-                        Err(error) => (generation, Outcome::Failed, Some(error.into())),
+                    Ok(response) => match pulled(response).await {
+                        Ok(deltas) => (generation, Outcome::Pulled(deltas), None),
+                        Err(error) => (generation, Outcome::Failed, Some(error)),
                     },
                     Err(error) => (generation, outcome_of(&error), Some(error)),
                 }
@@ -761,6 +773,21 @@ impl Remote {
             Err(error) => (None, Outcome::Failed, Some(error.into())),
         }
     }
+}
+
+/// A pull's deltas, in their stored encoding, or JSON from a server that
+/// answers that way.
+async fn pulled(response: reqwest::Response) -> Result<Vec<(u64, Delta)>, RemoteError> {
+    let binary = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with(silt_proto::deltas::DELTAS_MEDIA_TYPE));
+    let body = response.bytes().await?;
+    Ok(match binary {
+        true => silt_proto::deltas::decode_pull(&body)?,
+        false => serde_json::from_slice::<PullReply>(&body)?.deltas,
+    })
 }
 
 fn generation(response: &reqwest::Response) -> Option<u64> {
