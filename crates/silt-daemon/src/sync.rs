@@ -54,7 +54,7 @@ impl Core {
     /// The deltas recorded here that their servers don't have yet, of the
     /// families held or digested: counting the rest would load them.
     fn unpushed_deltas(&self) -> u64 {
-        let remotes = self.remotes_of();
+        let remotes = self.remotes_of(self.syncs.keys().copied());
         self.syncs
             .iter()
             .filter(|(family, _)| remotes.contains_key(*family))
@@ -158,7 +158,7 @@ impl Core {
                 });
             }
         }
-        for (family, remote) in self.remotes_of() {
+        for (family, remote) in self.remotes_of(self.families.ids()) {
             if self.pull_paused.get(&family).is_some_and(|(until, _)| Instant::now() < *until) {
                 continue;
             }
@@ -210,7 +210,7 @@ impl Core {
         if families.is_empty() {
             return;
         }
-        let mut remotes = self.remotes_of();
+        let mut remotes = self.remotes_of(families.iter().map(|(family, _)| *family));
         families.retain(|(family, _)| remotes.contains_key(family));
         families.sort_unstable();
         let after = self.pushes.last_started;
@@ -646,7 +646,7 @@ impl Core {
         let homed = self.homed_threads(server);
         let deleted: Vec<ThreadId> = listing.deleted.iter().copied().filter(|thread| homed.contains(thread)).collect();
         let purged: Vec<ThreadId> = listing.purged.iter().copied().filter(|thread| homed.contains(thread)).collect();
-        let remotes = self.remotes_of();
+        let remotes = self.remotes_of(listing.families.iter().map(|family| family.id));
         let own: Vec<_> =
             listing.families.iter().filter(|family| remotes.get(&family.id).is_some_and(|remote| remote.config.url == server)).collect();
         for family in own {
@@ -746,7 +746,7 @@ impl Core {
     /// register, and its pushes wait on the same server (#664). A thread
     /// being registered isn't again until its registration is answered.
     fn register_threads(&self, threads: Vec<ThreadRecord>) {
-        let remotes = self.remotes_of();
+        let remotes = self.remotes_of(threads.iter().map(|thread| thread.family));
         let registering = std::sync::Arc::clone(&self.pushes.registering);
         let threads: Vec<(Remote, ThreadRecord)> = threads
             .into_iter()

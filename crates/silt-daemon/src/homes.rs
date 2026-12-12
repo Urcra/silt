@@ -50,17 +50,15 @@ impl Core {
         self.remote_with(all.as_ref(), workspace.as_ref(), family, record)
     }
 
-    /// [`Self::remote_of`] every family that has one, reading the threads
-    /// and the workspaces once rather than once a family: for what goes
-    /// through every family, as sync does at each tick.
-    pub(crate) fn remotes_of(&self) -> HashMap<FamilyId, Remote> {
+    /// [`Self::remote_of`] each of `families` that has one, reading the
+    /// threads and the workspaces once rather than once a family: for what
+    /// goes through every family, as sync does at each tick.
+    pub(crate) fn remotes_of(&self, families: impl IntoIterator<Item = FamilyId>) -> HashMap<FamilyId, Remote> {
         let all = self.workspaces.is_some().then(|| self.workspaces());
         let mut records: HashMap<FamilyId, &ThreadRecord> = HashMap::new();
         for record in self.threads.values() {
             records.entry(record.family).or_insert(record);
         }
-        let mut families: BTreeSet<FamilyId> = self.families.ids().into_iter().collect();
-        families.extend(records.keys());
         // A family's workspace follows from its project and the workspace it
         // was made in, which many families share.
         let mut workspaces: HashMap<(Option<(&str, &Path)>, Option<&WorkspaceId>), Workspace> = HashMap::new();
@@ -81,7 +79,7 @@ impl Core {
     /// The threads that sync with the server at `url`: [`Self::homed_at`]
     /// of every thread at once.
     pub(crate) fn homed_threads(&self, url: &str) -> std::collections::HashSet<ThreadId> {
-        let remotes = self.remotes_of();
+        let remotes = self.remotes_of(self.threads.values().map(|record| record.family).collect::<BTreeSet<_>>());
         self.threads
             .values()
             .filter(|record| remotes.get(&record.family).is_some_and(|remote| remote.config.url == url))
@@ -316,5 +314,61 @@ impl Core {
         self.store.set_family_home(family, home.stored()).await?;
         self.homes.insert(family, home);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silt_store::Store;
+    use silt_types::ActorId;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::remote::RemoteConfig;
+
+    fn signed_in(url: &str) -> Remote {
+        let config = RemoteConfig {
+            url: url.to_owned(),
+            token: String::new(),
+            device: DeviceId(1),
+            name: String::new(),
+            user: String::new(),
+        };
+        Remote::new(config)
+    }
+
+    #[tokio::test]
+    async fn every_familys_server_is_the_one_it_has_alone() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        core.remotes = vec![signed_in("https://a.example"), signed_in("https://b.example")];
+        for (thread, family) in [(1, 1), (2, 1), (3, 2), (4, 3)] {
+            let record = ThreadRecord {
+                id: ThreadId(thread),
+                family: FamilyId(family),
+                repo_root: Default::default(),
+                repo: "example.com/repo".into(),
+                created_ms: 1,
+                owner: String::new(),
+            };
+            core.threads.insert(record.id, record);
+        }
+        core.homes.insert(FamilyId(2), Home::Server("https://b.example".into()));
+        core.homes.insert(FamilyId(3), Home::Local);
+        // Homed by a listing before any of its threads are here.
+        core.homes.insert(FamilyId(4), Home::Server("https://b.example".into()));
+        let families = [1, 2, 3, 4, 5].map(FamilyId);
+        let all = core.remotes_of(families);
+        for family in families {
+            let url = |remote: &Remote| remote.config.url.clone();
+            assert_eq!(all.get(&family).map(url), core.remote_of(family).map(url), "{family}");
+        }
+        assert_eq!(all[&FamilyId(4)].config.url, "https://b.example", "a family heard of only now has its server");
+        assert!(all.contains_key(&FamilyId(5)), "and one with no home yet the first");
+        assert!(!all.contains_key(&FamilyId(3)));
+        let homed = core.homed_threads("https://b.example");
+        assert_eq!(homed, [ThreadId(3)].into_iter().collect());
     }
 }
