@@ -538,7 +538,14 @@ impl Family {
     /// (#650).
     pub fn read_history<R>(&self, thread: ThreadId, read: impl FnOnce(&[HistoryItem<'_>]) -> R) -> R {
         let log = self.log.peek();
-        let source = FamilyThreadsIn { family: self, log: &log };
+        self.read_history_in(&log, thread, read)
+    }
+
+    /// [`Self::read_history`] with the family's log as read apart, every
+    /// delta of it in order, as a reader that read them already has them.
+    pub fn read_history_in<R>(&self, log: &[Delta], thread: ThreadId, read: impl FnOnce(&[HistoryItem<'_>]) -> R) -> R {
+        assert_eq!(log.len(), self.log.len(), "the family's whole log");
+        let source = FamilyThreadsIn { family: self, log };
         read(&expand(&source, thread, false, &mut Expansion::default()).0)
     }
 

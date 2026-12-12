@@ -223,6 +223,13 @@ fn read_items<'a>(items: impl IntoIterator<Item = (&'a Delta, HistorySource, boo
 
 /// `thread`'s history in `family`, read whole, as the loader reads it in a
 /// family it just loaded, before the core holds it.
+/// [`read_whole`] from the family's log as read apart from it.
+pub(crate) fn read_whole_in(family: &Family, log: &[Delta], thread: ThreadId) -> WholeRead {
+    let (read, reading) =
+        family.read_history_in(log, thread, |items| read_items(items.iter().map(|item| (item.delta, item.source, item.rewound))));
+    WholeRead { thread, version: family.log_len(), read, reading }
+}
+
 /// Its log isn't kept read whole, unless it was already.
 pub(crate) fn read_whole(family: &Family, thread: ThreadId) -> WholeRead {
     let (read, reading) =

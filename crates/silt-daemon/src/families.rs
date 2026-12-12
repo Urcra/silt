@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::core::CoreError;
-use crate::history::{WholeRead, read_whole};
+use crate::history::{WholeRead, read_whole, read_whole_in};
 use crate::load::{self, Loaded};
 use crate::pulse::Loads;
 
@@ -371,6 +371,21 @@ pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
     pub(crate) histories: Vec<WholeRead>,
 }
 
+/// The `threads`' histories in `family`, just loaded: from its log read once
+/// through the store's pool for them all, which the family doesn't keep.
+async fn read_histories(store: &Store, id: FamilyId, family: &Family, threads: &[ThreadId]) -> Vec<WholeRead> {
+    // A stored delta that no longer applied when it was loaded leaves the
+    // log shorter than the store's; it's read as it's held then.
+    if !family.log_decoded()
+        && let Ok(stored) = store.stored_deltas(id).await
+        && stored.len() == family.log_len()
+        && let Ok(log) = stored.decode(0..stored.len())
+    {
+        return threads.iter().map(|thread| read_whole_in(family, &log, *thread)).collect();
+    }
+    threads.iter().map(|thread| read_whole(family, *thread)).collect()
+}
+
 impl Loader {
     pub(crate) fn start(data_dir: &Path, loads: Arc<Loads>) -> std::io::Result<Self> {
         let (urgent, mut urgent_queue) = mpsc::unbounded_channel::<Job>();
@@ -416,9 +431,9 @@ impl Loader {
                         }
                         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
                     };
-                    let histories = match &loaded {
-                        Ok(Loaded::Projected { family, .. }) => {
-                            job.threads.iter().map(|thread| read_whole(family, *thread)).collect()
+                    let histories = match (&store, &loaded) {
+                        (Ok(store), Ok(Loaded::Projected { family, .. })) if !job.threads.is_empty() => {
+                            read_histories(store, job.family, family, &job.threads).await
                         }
                         _ => Vec::new(),
                     };
