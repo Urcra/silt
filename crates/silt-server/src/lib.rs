@@ -1052,12 +1052,18 @@ async fn push(
     // Building on history the caller can't read would let them pull it in
     // their own thread; such parents count as missing, so the answer tells
     // hidden history and none apart no better (ADR 0016).
-    let readable = server.viewer(caller.user).await?.readable_history(family.0, room);
-    if let Some(delta) = new
-        .iter()
-        .find(|delta| delta.parents.ids().iter().any(|parent| room.graph().contains(*parent) && !readable.contains(*parent)))
-    {
-        return Err(ApiError(StatusCode::CONFLICT, ErrorReply::MissingParents { delta: delta.span.first() }));
+    let viewer = server.viewer(caller.user).await?;
+    // Whoever may read the whole family may build on any of it; working out
+    // what they may read reads every delta, at each push (#743).
+    let whole = server.shared.index.lock().await.digest(family).is_none_or(|digest| digest.whole_for(family, &viewer));
+    if !whole {
+        let readable = viewer.readable_history(family.0, room);
+        if let Some(delta) = new
+            .iter()
+            .find(|delta| delta.parents.ids().iter().any(|parent| room.graph().contains(*parent) && !readable.contains(*parent)))
+        {
+            return Err(ApiError(StatusCode::CONFLICT, ErrorReply::MissingParents { delta: delta.span.first() }));
+        }
     }
     let pushed: Vec<Delta> = known.into_iter().cloned().chain(new).collect();
     let prepared = room.prepare(pushed).map_err(|error| match error {
