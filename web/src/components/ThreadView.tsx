@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import { type VirtualItem, useVirtualizer } from '@tanstack/react-virtual'
 import {
   type ComponentProps,
   type ReactNode,
@@ -1854,6 +1854,22 @@ interface HistoryControls {
  * The history, a row at a time as it scrolls into view. Its own component, so scrolling, which draws it at each new
  * offset, draws neither the page nor the panel beside it.
  */
+/** How many threads' row sizes are kept for when they're opened again. */
+const SIZED_THREADS = 30
+const SIZES = new Map<string, VirtualItem[]>()
+
+/** Thread `thread`'s rows as last measured, by their keys: opened again, its rows are laid out where they'll stay rather
+ * than at a guess, measured, moved and measured again. */
+function keepSizes(thread: string, sizes: VirtualItem[]) {
+  SIZES.delete(thread)
+  if (sizes.length === 0) return
+  SIZES.set(thread, sizes)
+  for (const [oldest] of SIZES) {
+    if (SIZES.size <= SIZED_THREADS) break
+    SIZES.delete(oldest)
+  }
+}
+
 const HistoryList = memo(function HistoryList({
   thread,
   rows,
@@ -1903,7 +1919,11 @@ const HistoryList = memo(function HistoryList({
     estimateSize: () => 96,
     overscan: 6,
     scrollMargin: list.current?.offsetTop ?? 0,
+    initialMeasurementsCache: SIZES.get(thread),
   })
+  const sized = useRef(virtual)
+  sized.current = virtual
+  useEffect(() => () => keepSizes(thread, sized.current.takeSnapshot()), [thread])
   const scrollTo = useCallback((row: number) => virtual.scrollToIndex(row, { align: 'center' }), [virtual])
   // The column that scrolls is the page's, an element above this one, whose ref is set only after this list's own
   // layout effects ran: the list looks for it again once it's there, or a history already loaded drew no rows.
