@@ -158,6 +158,7 @@ impl Core {
                 });
             }
         }
+        self.ask_to_push();
         for (family, remote) in self.remotes_of(self.families.ids()) {
             if self.pull_paused.get(&family).is_some_and(|(until, _)| Instant::now() < *until) {
                 continue;
@@ -187,10 +188,21 @@ impl Core {
         self.drive_pushes_after(None).await;
     }
 
+    /// Has the agent's side start the pushes that are due in a turn of its
+    /// own, unless that's asked already: whatever drives sync drives them
+    /// too, not only the next tick, which comes seconds apart when idle.
+    fn ask_to_push(&mut self) {
+        if !self.is_agents() || std::mem::replace(&mut self.pushes.asked, true) {
+            return;
+        }
+        let _ = self.events.send(Event::Job(Box::new(|core: &mut Core| Box::pin(core.drive_pushes()))));
+    }
+
     /// [`Self::drive_pushes`], `answered` first: a family whose push was
     /// just answered goes on with its next at once, so a long one's pushes,
     /// which go one at a time, follow each other without a wait.
     async fn drive_pushes_after(&mut self, answered: Option<FamilyId>) {
+        self.pushes.asked = false;
         if self.remotes.is_empty() {
             return;
         }
@@ -1252,6 +1264,8 @@ pub(crate) struct Pushes {
     last_started: Option<FamilyId>,
     /// The threads being registered with their servers.
     registering: std::sync::Arc<Mutex<HashSet<ThreadId>>>,
+    /// Whether the agent's side was asked to start the pushes due.
+    asked: bool,
 }
 
 /// Most threads registered with their servers at once.

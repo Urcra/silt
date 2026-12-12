@@ -2274,7 +2274,6 @@ impl Core {
     /// agents wrote.
     async fn tick_agents(&mut self) {
         self.drive_sync();
-        self.drive_pushes().await;
         self.lan.tick();
         if self.resident {
             self.drive_copilot_memory();
