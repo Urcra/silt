@@ -502,6 +502,56 @@ fn a_rename_is_a_move_so_concurrent_edits_follow_the_file() {
     assert!(!b.disk.contains_key("src/main.rs"));
 }
 
+#[test]
+fn a_file_renamed_here_then_deleted_elsewhere_leaves_from_where_it_was_renamed_to() {
+    let mut family = imported_family();
+    let mut a = Checkout::new(1, &family);
+    let mut b = Checkout::new(2, &family);
+    let text = a.disk.remove("src/main.rs").expect("materialized");
+    a.disk.insert("src/app.rs".into(), text.clone());
+    let moved = a
+        .bridge
+        .rename(&mut family, &mut bases(), "src/main.rs", "src/app.rs", &Checkout::file(&text), &Author::User, 0)
+        .expect("renames")
+        .expect("a file of the thread");
+    b.sync(&family, &moved.deltas);
+    let deleted = b.edit(&mut family, "src/app.rs", None);
+    a.sync(&family, &deleted);
+    assert!(!a.disk.contains_key("src/app.rs"), "{:?}", a.disk.keys());
+    assert!(!a.disk.contains_key("src/main.rs"));
+}
+
+#[test]
+fn an_edit_to_the_file_that_lost_its_name_is_written_under_its_conflict_name() {
+    let mut family = imported_family();
+    let mut a = Checkout::new(1, &family);
+    let mut b = Checkout::new(2, &family);
+    let head = family.thread_head(THREAD);
+    let made = family.delta(
+        ActorId(9),
+        THREAD,
+        Author::User,
+        0,
+        head,
+        silt_log::Op::Create {
+            kind: silt_crdt::InodeKind::File,
+            parent: silt_crdt::Parent::Root,
+            name: "README.md".into(),
+            content: silt_log::Content::Empty,
+            executable: false,
+        },
+    );
+    family.apply(made.clone(), &mut bases()).expect("applies");
+    a.sync(&family, std::slice::from_ref(&made));
+    b.sync(&family, std::slice::from_ref(&made));
+    let conflict = family.tree().paths().into_iter().find(|(_, inode)| inode.0 == made.span.first()).expect("listed").0;
+    assert_ne!(conflict, "README.md");
+    let edited = b.edit(&mut family, &conflict, Some("second\n"));
+    a.sync(&family, &edited);
+    assert_eq!(a.disk.get(&conflict).map(String::as_str), Some("second\n"));
+    assert_eq!(a.disk["README.md"], "# readme\n");
+}
+
 /// A family with an untracked text file held by its base, and a file over
 /// the record limit (ADR 0146).
 fn family_with_references() -> (Family, silt_crdt::InodeId, silt_crdt::InodeId) {

@@ -344,6 +344,39 @@ async fn search_rows_appended_in_bulk_are_found_and_go_with_their_family() {
     assert!(store.search("marker0", 10).await.expect("search").is_empty());
 }
 
+#[tokio::test]
+async fn only_families_appended_to_since_are_read_and_a_cleared_one_never_hides_later_appends() {
+    let (_dir, store) = store_with_thread().await;
+    const OTHER: FamilyId = FamilyId(23);
+    store
+        .create_thread(&ThreadRecord {
+            id: ThreadId(12),
+            family: OTHER,
+            repo_root: PathBuf::from("/repo"),
+            repo: "github.com/u/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        })
+        .await
+        .expect("thread");
+    let deltas = titles(3);
+    store.append_deltas(FAMILY, &deltas[..2]).await.expect("appends");
+    store.append_deltas(OTHER, &deltas[..1]).await.expect("appends");
+    let (all, reached) = store.appended_after(0).await.expect("reads");
+    assert_eq!(all, std::collections::HashMap::from([(FAMILY, 1), (OTHER, 0)]));
+
+    store.append_deltas(FAMILY, &deltas[2..]).await.expect("appends");
+    let (since, reached) = store.appended_after(reached).await.expect("reads");
+    assert_eq!(since, std::collections::HashMap::from([(FAMILY, 2)]));
+    assert_eq!(store.appended_after(reached).await.expect("reads"), (std::collections::HashMap::new(), reached));
+
+    // The family appended to last goes, and with it the highest count.
+    store.replace_deltas(FAMILY, &[]).await.expect("clears");
+    store.append_deltas(OTHER, &deltas[1..2]).await.expect("appends");
+    let (since, _) = store.appended_after(reached).await.expect("reads");
+    assert_eq!(since, std::collections::HashMap::from([(OTHER, 1)]));
+}
+
 fn titles(count: usize) -> Vec<silt_log::Delta> {
     let mut family = Family::new();
     (0..count)
