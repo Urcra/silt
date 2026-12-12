@@ -78,8 +78,8 @@ const PROSE = 'min-w-0 leading-(--chat-leading) break-words text-fg-1 [&>:first-
 /** Whether the caller gave a size of its own; else the conversation's, as text and layout set it (ADR 0107). */
 const sized = (className?: string) => /(^|\s)text-(2xs|xs|sm|base|lg|ui|ui-lg|label)(\s|$)/.test(className ?? '')
 
-/** How much text the kept Markdown may come from, in characters: a few hundred messages, a few MB of elements. */
-const KEPT_CHARS = 1_000_000
+/** How much text the kept Markdown may come from, in characters: a few hundred messages, about 5 MB of elements. */
+const KEPT_CHARS = 300_000
 const PLUGINS = [remarkGfm]
 const KEPT = new Map<string, ReactElement>()
 let keptChars = 0
