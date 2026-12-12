@@ -157,30 +157,57 @@ impl Core {
 
     /// The workspace of `repo`, cloned at `clone` if it is here.
     pub(crate) fn project_workspace(&self, repo: &str, clone: Option<&Path>) -> (Workspace, Why) {
-        let all = self.workspaces();
-        let clone = clone.map(slashed).or_else(|| self.clones.get(repo).map(|path| slashed(path)));
-        let resolved = all.resolve(repo, clone.as_deref(), self.project_workspaces.get(repo));
-        (resolved.to_workspace(), resolved.why)
+        self.with_workspaces(|all| {
+            let clone = clone.map(slashed).or_else(|| self.clones.get(repo).map(|path| slashed(path)));
+            let resolved = all.resolve(repo, clone.as_deref(), self.project_workspaces.get(repo));
+            (resolved.to_workspace(), resolved.why)
+        })
     }
 
     /// The workspace a family was made in, or for one from before
     /// workspaces, its project's. A project an org claims is in the org's,
     /// wherever its families were made (ADR 0172).
     pub(crate) fn family_workspace(&self, family: FamilyId) -> Workspace {
-        let all = self.workspaces();
         let record = self.threads.values().find(|record| record.family == family);
-        if let Some(record) = record {
-            let resolved = all.resolve(&record.repo, None, None);
-            if matches!(resolved.why, Why::Claim(_)) {
-                return resolved.to_workspace();
+        self.with_family_workspace(family, record, Workspace::clone)
+    }
+
+    /// `read` given the family's workspace, as [`Self::family_workspace`]
+    /// finds it from `record`, one of its threads: cloning no workspace
+    /// unless an org claims its project, for what sync asks of every family
+    /// each time it's driven.
+    pub(crate) fn with_family_workspace<T>(
+        &self,
+        family: FamilyId,
+        record: Option<&silt_store::ThreadRecord>,
+        read: impl FnOnce(&Workspace) -> T,
+    ) -> T {
+        self.with_workspaces(|all| {
+            if let Some(record) = record {
+                let resolved = all.resolve(&record.repo, None, None);
+                if matches!(resolved.why, Why::Claim(_)) {
+                    return read(&resolved.to_workspace());
+                }
             }
-        }
-        if let Some(workspace) = self.family_workspaces.get(&family).and_then(|id| all.get(id)) {
-            return workspace.clone();
-        }
-        match record {
-            Some(record) => self.project_workspace(&record.repo, Some(&record.repo_root)).0,
-            None => all.default_workspace().clone(),
+            if let Some(workspace) = self.family_workspaces.get(&family).and_then(|id| all.get(id)) {
+                return read(workspace);
+            }
+            match record {
+                Some(record) => {
+                    let clone = slashed(&record.repo_root);
+                    // Unclaimed, as the first look found, so no other org's server is noted.
+                    read(all.resolve(&record.repo, Some(&clone), self.project_workspaces.get(&record.repo)).workspace)
+                }
+                None => read(all.default_workspace()),
+            }
+        })
+    }
+
+    /// `read` given every workspace, without cloning those the person made.
+    fn with_workspaces<T>(&self, read: impl FnOnce(&Workspaces) -> T) -> T {
+        match &self.workspaces {
+            Some(all) => read(all),
+            None => read(&self.workspaces()),
         }
     }
 
