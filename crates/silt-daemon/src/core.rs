@@ -282,6 +282,8 @@ pub struct Core {
     pub(crate) families: crate::families::Families,
     /// What this side tells its log of where its time goes (ADR 0173).
     pub(crate) pulse: crate::pulse::Pulse,
+    /// What the page's global views last said, as the bus last told it (#716).
+    pub(crate) views_told: crate::bus::ViewsTold,
     pub(crate) threads: HashMap<ThreadId, ThreadRecord>,
     pub(crate) checkouts: BTreeMap<CheckoutId, Checkout>,
     pub(crate) sessions: Vec<Session>,
@@ -1002,6 +1004,7 @@ impl Core {
             actor,
             families: crate::families::Families::new(loader),
             pulse,
+            views_told: crate::bus::ViewsTold::default(),
             threads: HashMap::new(),
             checkouts: BTreeMap::new(),
             sessions: Vec::new(),
@@ -1132,6 +1135,37 @@ impl Core {
         core.redactor = core.redactor.clone().with(stored.iter().cloned());
         core.known_secrets = stored.into_iter().chain(core.redactor.secrets().iter().cloned()).collect();
         Ok(core)
+    }
+
+    /// What `silt status` and the page's status read: the servers signed
+    /// in to, how syncing goes, and what was recovered.
+    pub(crate) fn status_view(&self) -> crate::protocol::DaemonStatus {
+        crate::protocol::DaemonStatus {
+            server: self.default_remote().map(|remote| remote.config.url.clone()),
+            device: self.default_remote().map(|remote| remote.config.device.to_string()),
+            servers: self
+                .remotes
+                .iter()
+                .map(|remote| silt_proto::view::SignIn {
+                    url: remote.config.url.clone(),
+                    user: remote.config.user.clone(),
+                    device: remote.config.device.to_string(),
+                    name: remote.config.name.clone(),
+                    sync_error: self.sync_errors.get(&remote.config.url).cloned(),
+                })
+                .collect(),
+            sync_error: self.default_remote().and_then(|remote| self.sync_errors.get(&remote.config.url).cloned()),
+            threads: self.threads.len(),
+            diverged: self
+                .threads
+                .values()
+                .filter(|thread| self.syncs.get(&thread.family).is_some_and(|sync| sync.diverged().is_some()))
+                .map(|thread| thread.id.to_string())
+                .collect(),
+            recovered: self.recoveries.clone(),
+            version: silt_update::VERSION.to_owned(),
+            recoveries: self.recovered.clone(),
+        }
     }
 
     /// Handles a request. Some answer `reply` later, off the event loop.
@@ -1852,32 +1886,7 @@ impl Core {
                 self.store.records_changed();
                 Response::ok("reloaded")
             }
-            Request::Status => Response::ok(crate::protocol::DaemonStatus {
-                server: self.default_remote().map(|remote| remote.config.url.clone()),
-                device: self.default_remote().map(|remote| remote.config.device.to_string()),
-                servers: self
-                    .remotes
-                    .iter()
-                    .map(|remote| silt_proto::view::SignIn {
-                        url: remote.config.url.clone(),
-                        user: remote.config.user.clone(),
-                        device: remote.config.device.to_string(),
-                        name: remote.config.name.clone(),
-                        sync_error: self.sync_errors.get(&remote.config.url).cloned(),
-                    })
-                    .collect(),
-                sync_error: self.default_remote().and_then(|remote| self.sync_errors.get(&remote.config.url).cloned()),
-                threads: self.threads.len(),
-                diverged: self
-                    .threads
-                    .values()
-                    .filter(|thread| self.syncs.get(&thread.family).is_some_and(|sync| sync.diverged().is_some()))
-                    .map(|thread| thread.id.to_string())
-                    .collect(),
-                recovered: self.recoveries.clone(),
-                version: silt_update::VERSION.to_owned(),
-                recoveries: self.recovered.clone(),
-            }),
+            Request::Status => Response::ok(self.status_view()),
             Request::Resume { thread, cwd, here, agent } => to_response(self.resume(&thread, &cwd, here, agent.as_deref()).await),
             Request::Fork { thread, cwd, here, agent, private, turn } => {
                 to_response(self.fork(&thread, &cwd, here, agent.as_deref(), private, turn).await)
@@ -2238,6 +2247,7 @@ impl Core {
             self.tick_files().await;
         }
         self.keep_memory().await;
+        self.announce_views().await;
     }
 
     /// What the files' side does each tick: git's new commits, the blobs

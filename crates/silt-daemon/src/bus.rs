@@ -8,10 +8,70 @@ use silt_types::{FamilyId, ThreadId};
 use crate::core::Core;
 use crate::protocol::{BusEvent, TextKind};
 
+/// How often at most a side checks whether the page's global views changed.
+const VIEWS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What each of the page's global views last said, by a hash of it, so the
+/// bus tells the page when one changes rather than the page reading each
+/// again on every view that shows it (#716).
+#[derive(Default)]
+pub(crate) struct ViewsTold {
+    at: Option<std::time::Instant>,
+    status: Option<u64>,
+    workspaces: Option<u64>,
+    plugins: Option<u64>,
+    large_scans: Option<u64>,
+}
+
+fn hash_of(view: &impl serde::Serialize) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let bytes = serde_json::to_vec(view).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Whether `view` differs from what `told` last said, keeping it.
+fn changed(told: &mut Option<u64>, view: &impl serde::Serialize) -> bool {
+    let now = hash_of(view);
+    let was = std::mem::replace(told, now);
+    was.is_some() && was != now
+}
+
 /// Events a socket may fall behind by before it is told it lagged.
 pub(crate) const CAPACITY: usize = 1024;
 
 impl Core {
+    /// Tells the page which of the global views this side answers changed
+    /// since it last looked, while a page listens. A hosted page has no bus,
+    /// and reads them again on its own.
+    pub(crate) async fn announce_views(&mut self) {
+        if !self.heard() || self.views_told.at.is_some_and(|at| at.elapsed() < VIEWS_EVERY) {
+            return;
+        }
+        self.views_told.at = Some(std::time::Instant::now());
+        if self.is_agents() {
+            let status = self.status_view();
+            if changed(&mut self.views_told.status, &status) {
+                self.announce(BusEvent::Status);
+            }
+            let workspaces = self.workspaces_view();
+            if changed(&mut self.views_told.workspaces, &workspaces) {
+                self.announce(BusEvent::Workspaces);
+            }
+            let plugins = crate::plugins::installed::views(&self.data_dir);
+            if changed(&mut self.views_told.plugins, &plugins) {
+                self.announce(BusEvent::Plugins);
+            }
+        }
+        if self.is_files()
+            && let Ok(scans) = self.large_scans_view().await
+            && changed(&mut self.views_told.large_scans, &scans)
+        {
+            self.announce(BusEvent::LargeScans);
+        }
+    }
+
     /// Whether any browser listens, so no event is built for nobody.
     pub(crate) fn heard(&self) -> bool {
         self.bus.receiver_count() > 0
@@ -106,5 +166,26 @@ mod tests {
         assert_eq!(piece("compiling", "compiling\nok"), Some(("\nok".into(), false)));
         assert_eq!(piece("compiling\nok", "compiling\nok"), None);
         assert_eq!(piece("step 1", "step 2"), Some(("step 2".into(), true)), "a replaced output starts over");
+    }
+
+    #[tokio::test]
+    async fn a_global_view_that_changed_is_announced_once() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = silt_store::Store::open(data.path()).await.expect("opens");
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut core = Core::load(store, silt_types::ActorId(1), data.path(), events).await.expect("loads");
+        let mut heard = core.bus.subscribe();
+        core.announce_views().await;
+        assert!(heard.try_recv().is_err(), "the first look only notes what each says");
+        core.recoveries.push("0123".into());
+        core.announce_views().await;
+        assert!(heard.try_recv().is_err(), "not looked at again within a second");
+        core.views_told.at = None;
+        core.announce_views().await;
+        assert_eq!(heard.try_recv().ok(), Some(BusEvent::Status));
+        assert!(heard.try_recv().is_err(), "only the view that changed");
+        core.views_told.at = None;
+        core.announce_views().await;
+        assert!(heard.try_recv().is_err(), "once");
     }
 }

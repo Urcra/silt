@@ -3379,6 +3379,15 @@ pub enum BusEvent {
     },
     /// Plugin calls waiting for the person changed.
     Approvals,
+    /// What `/api/status` answers changed: a server signed in to or out of,
+    /// how syncing goes, a recovery (#716).
+    Status,
+    /// The workspaces, or which project is in which, changed.
+    Workspaces,
+    /// The plugins installed, their settings or their updates changed.
+    Plugins,
+    /// The large scans to warn of changed.
+    LargeScans,
     /// The themes or the pick changed: a file in `themes/` was saved, or
     /// another page picked (ADR 0098).
     Appearance,
@@ -3424,7 +3433,17 @@ impl BusEvent {
             Self::Sample { ask, .. } | Self::SampleTool { ask, .. } => Some(format!("sample:{ask}")),
             Self::Room { .. } => Some("rooms".to_owned()),
             // Rare and small: every socket hears it, as any page may show a composer.
-            Self::Agents | Self::Asks | Self::Approvals | Self::Appearance | Self::Lan | Self::Lagged | Self::Beat => None,
+            Self::Agents
+            | Self::Asks
+            | Self::Approvals
+            | Self::Status
+            | Self::Workspaces
+            | Self::Plugins
+            | Self::LargeScans
+            | Self::Appearance
+            | Self::Lan
+            | Self::Lagged
+            | Self::Beat => None,
         }
     }
 }

@@ -6,7 +6,20 @@ import type { DiffSpec, Hidden } from './api'
  * few seconds. Read again on each view that mounts them, a switch of thread sent dozens of requests for what no
  * event said had changed (#682).
  */
-const KEPT_BY_EVENTS = new Set(['threads', 'thread', 'projects', 'inbox', 'mrs', 'agents', 'asks', 'approvals', 'graph'])
+const KEPT_BY_EVENTS = new Set([
+  'threads',
+  'thread',
+  'projects',
+  'inbox',
+  'mrs',
+  'agents',
+  'asks',
+  'approvals',
+  'graph',
+  'status',
+  'plugins',
+  'large-scans',
+])
 
 export const queryClient = new QueryClient({
   defaultOptions: {

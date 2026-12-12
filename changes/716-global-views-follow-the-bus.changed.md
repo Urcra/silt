@@ -1,0 +1,1 @@
+- The daemon tells the page when its status, workspaces, plugins or large-scan warnings change, so switching threads no longer reads them again, and the large-scan warnings no longer poll every 15 seconds.
