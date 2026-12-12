@@ -6,9 +6,7 @@ use std::path::Path;
 
 use silt_agents::{Entry, Transcripts};
 use silt_crdt::{InodeId, VersionVector};
-use silt_log::{
-    Author, Content, ConvOp, Delta, Family, FileView, Hidden, HistorySource, MergeRequest, MrOp, MrStatus, Op, ThreadState,
-};
+use silt_log::{Author, Content, ConvOp, Delta, Family, FileView, HistorySource, MergeRequest, MrOp, MrStatus, Op, ThreadState};
 use silt_proto::{KeptMrView, Visibility};
 use silt_store::CheckoutId;
 use silt_types::{BlobHash, DeltaId, FamilyId, Frontier, ThreadId};
@@ -112,7 +110,9 @@ impl Core {
         // The thread's own actor is the agent's side's to write as (ADR 0169).
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent(move |agents| Box::pin(async move { agents.append_op(family_id, thread, parents, op).await }))
+                .on_agent("forks: append op", move |agents| {
+                    Box::pin(async move { agents.append_op(family_id, thread, parents, op).await })
+                })
                 .await?;
         }
         self.append_op_as(self.thread_actor(thread), family_id, thread, parents, op).await
@@ -425,7 +425,7 @@ impl Core {
         let theirs = self.changes_to_read(family_id, &base, &offered, Only::default(), None);
         // Seen marks keep to the files as they are, git's edits and all.
         let shown = hide.any().then(|| {
-            let hidden = Hidden::of(family.log(), hide);
+            let hidden = family.hidden(hide);
             self.changes_to_read(family_id, &base, &offered, Only::default(), hidden.as_ref())
         });
         self.pulse.note_since("sides_ms", since);
