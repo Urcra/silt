@@ -263,6 +263,52 @@ impl RoomSlot {
 
 pub(crate) type SharedRoom = Arc<Mutex<RoomSlot>>;
 
+/// What the index's writer is asked to do.
+enum IndexJob {
+    Write(index::Indexed),
+    /// Answers once everything queued before it is written.
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// Index writes queued before pushes wait for room in the queue.
+const INDEX_QUEUE: usize = 512;
+/// Index writes taken together into one transaction, at most.
+const INDEX_BATCH: usize = 256;
+
+/// Writes queued index rows, as many as are waiting in one transaction:
+/// one per push held every push behind the one before (#743). A failed
+/// write leaves the families behind their stored deltas, which the next
+/// start catches up on.
+async fn write_index_queue(db: SqlitePool, mut jobs: tokio::sync::mpsc::Receiver<IndexJob>) {
+    while let Some(job) = jobs.recv().await {
+        let mut batch = Vec::new();
+        let mut flushes = Vec::new();
+        let mut next = Some(job);
+        while let Some(job) = next.take() {
+            match job {
+                IndexJob::Write(indexed) => batch.push(indexed),
+                IndexJob::Flush(written) => flushes.push(written),
+            }
+            if batch.len() < INDEX_BATCH {
+                next = jobs.try_recv().ok();
+            }
+        }
+        if !batch.is_empty() {
+            let written = async {
+                let mut tx = write_transaction(&db).await?;
+                index::keep_all(&mut tx, &mut batch).await?;
+                tx.commit().await
+            };
+            if let Err(error) = written.await {
+                tracing::warn!(%error, families = batch.len(), "could not write the search index; the next start catches up");
+            }
+        }
+        for written in flushes {
+            let _ = written.send(());
+        }
+    }
+}
+
 /// A family's room as replayed from its stored deltas, with what the index
 /// works out from them: its digest, and the rows of deltas stored past
 /// `through`.
@@ -286,7 +332,7 @@ struct Shared {
     generation: u64,
     /// Held only to look rooms up, except by a purge, which holds it
     /// throughout so no room appears meanwhile. Room locks come after it,
-    /// then `purged`, then `index`, then `indexing`.
+    /// then `purged`, then `index`.
     rooms: RwLock<HashMap<FamilyId, RoomEntry>>,
     started: Instant,
     /// What the rooms held may weigh before the least recently used are
@@ -296,9 +342,10 @@ struct Shared {
     held: Arc<AtomicU64>,
     waiters: Waiters,
     index: Mutex<Index>,
-    /// Held while a push's index rows are written, which happens after the
-    /// push is answered; whoever reads or purges the index takes it first.
-    indexing: Arc<Mutex<()>>,
+    /// Where pushes and loads queue their index's rows, written after
+    /// they're answered, several at once; whoever reads or purges the index
+    /// waits for what was queued first ([`Server::indexed`]).
+    indexer: tokio::sync::mpsc::Sender<IndexJob>,
     /// Each user's latest visibility snapshot, with when it was taken.
     viewers: Mutex<HashMap<UserId, (VisibilityAt, Arc<Viewer>)>>,
     viewer_serial: std::sync::atomic::AtomicU64,
@@ -354,6 +401,8 @@ impl Server {
         let generation = u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().expect("8 bytes"));
         let purged = lifecycle::load_purged(&db).await?;
         let (index, behind) = Self::kept_index(&db).await?;
+        let (indexer, jobs) = tokio::sync::mpsc::channel(INDEX_QUEUE);
+        tokio::spawn(write_index_queue(db.clone(), jobs));
         let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
         let vapid = push::load_or_make_key(data_dir)?;
         let (bridge, jobs) = match config.forges.is_empty() {
@@ -374,7 +423,7 @@ impl Server {
                 held: Arc::default(),
                 waiters: Waiters::default(),
                 index: Mutex::new(index),
-                indexing: Arc::default(),
+                indexer,
                 viewers: Mutex::new(HashMap::new()),
                 viewer_serial: std::sync::atomic::AtomicU64::new(0),
                 data_dir: data_dir.to_owned(),
@@ -1033,19 +1082,14 @@ async fn push(
     slot_ref.stored += stored.iter().map(|delta| silt_log::stored_len(delta) as u64).sum::<u64>();
     slot_ref.weigh();
     slot_ref.last = through;
-    // Taken under the room's lock, so index writes keep the order of
+    // Queued under the room's lock, so index writes keep the order of
     // their pushes and a purge can't come between.
-    let indexing = Arc::clone(&server.shared.indexing).lock_owned().await;
+    server.queue_index(indexed).await;
     drop(slot);
     if server.shared.held.load(Ordering::Relaxed) > server.shared.room_budget {
         let server = server.clone();
         tokio::spawn(async move { server.let_go(false).await });
     }
-    let indexer = server.clone();
-    tokio::spawn(async move {
-        indexer.write_index(&indexed).await;
-        drop(indexing);
-    });
     if !stored.is_empty() {
         server.wake_pulls(family);
         if let Some(bridge) = server.shared.bridge.as_ref().filter(|_| bridge::touches(&stored)) {
@@ -1684,8 +1728,7 @@ impl Server {
         held.absorb(family, digest);
         held.set_through(family, last);
         drop(held);
-        let _indexing = self.shared.indexing.lock().await;
-        self.write_index(&indexed).await;
+        self.queue_index(indexed).await;
     }
 
     /// Lets go of rooms nobody holds: those unused for a while when
@@ -1869,25 +1912,24 @@ impl Server {
 
     /// Waits for the index rows of every push answered so far.
     pub(crate) async fn indexed(&self) {
-        drop(self.shared.indexing.lock().await);
+        let (written, wait) = tokio::sync::oneshot::channel();
+        if self.shared.indexer.send(IndexJob::Flush(written)).await.is_ok() {
+            let _ = wait.await;
+        }
+    }
+
+    /// Queues a family's index to be written after its push is answered.
+    async fn queue_index(&self, indexed: index::Indexed) {
+        if self.shared.indexer.send(IndexJob::Write(indexed)).await.is_err() {
+            tracing::warn!("the index's writer is gone; the next start catches up");
+        }
     }
 
     async fn write_transaction(&self) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
         write_transaction(&self.shared.db).await
     }
 
-    /// Writes a family's index. A failed write leaves it behind its stored
-    /// deltas, which the next start catches up on.
-    async fn write_index(&self, indexed: &index::Indexed) {
-        let written = async {
-            let mut tx = self.write_transaction().await?;
-            index::keep(&mut tx, indexed).await?;
-            tx.commit().await
-        };
-        if let Err(error) = written.await {
-            tracing::warn!(%error, "could not write the search index; the next start catches up");
-        }
-    }
+
 
     fn waiter(&self, family: FamilyId) -> Waiter<'_> {
         self.shared.waiters.subscribe(family)

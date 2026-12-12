@@ -780,6 +780,21 @@ pub(crate) async fn keep(tx: &mut Transaction<'_, Sqlite>, indexed: &Indexed) ->
     Ok(())
 }
 
+/// Writes several families' index together, in the order given: their
+/// rows, and each family's latest digest.
+pub(crate) async fn keep_all(tx: &mut Transaction<'_, Sqlite>, batch: &mut [Indexed]) -> Result<(), sqlx::Error> {
+    let rows: Vec<Row> = batch.iter_mut().flat_map(|indexed| std::mem::take(&mut indexed.rows)).collect();
+    write(tx, &rows).await?;
+    let mut latest: HashMap<FamilyId, &Indexed> = HashMap::new();
+    for indexed in batch.iter() {
+        latest.insert(indexed.family, indexed);
+    }
+    for indexed in latest.into_values() {
+        keep(tx, indexed).await?;
+    }
+    Ok(())
+}
+
 /// Removes what the index holds of a family and its threads, before it's
 /// worked out again from the start or the family is gone.
 pub(crate) async fn forget(
