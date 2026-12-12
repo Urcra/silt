@@ -70,6 +70,12 @@ struct LogEntry {
     previous: Option<Placement>,
 }
 
+impl LogEntry {
+    fn id(&self) -> DeltaId {
+        DeltaId::new(self.stamp.1, self.stamp.0)
+    }
+}
+
 /// The replicated directory structure of a worktree.
 ///
 /// Uses the move operation of Kleppmann et al., "A highly-available move
@@ -170,18 +176,51 @@ impl FileTree {
     }
 
     /// The tree as of the version containing exactly the ids for which
-    /// `contains` holds: the move log replayed without later operations.
+    /// `contains` holds, to read its paths and kinds: the move log
+    /// replayed without later operations. Its own log isn't kept, so it
+    /// takes no operations.
+    ///
+    /// The operations before the first left out are this tree's own, so
+    /// only those after it are undone and done again. A version near the
+    /// head, as most diffs are, replays a few of a long family's hundreds
+    /// of thousands (#667).
     pub fn at(&self, contains: impl Fn(DeltaId) -> bool) -> FileTree {
+        let kinds: HashMap<InodeId, InodeKind> =
+            self.kinds.iter().filter(|(inode, _)| contains(inode.0)).map(|(inode, kind)| (*inode, *kind)).collect();
+        // What it moves and where are in the version too, as they are
+        // whenever a delta's parents are; a peer's deltas may not be.
+        let own = |entry: &LogEntry| {
+            contains(entry.id())
+                && kinds.contains_key(&entry.inode)
+                && match entry.target.parent {
+                    Parent::Dir(parent) => kinds.contains_key(&parent),
+                    Parent::Root | Parent::Trash => true,
+                }
+        };
+        let first = self.log.iter().position(|entry| !own(entry)).unwrap_or(self.log.len());
+        let mut tree = FileTree { kinds, placements: self.placements.clone(), log: Vec::new() };
+        for entry in self.log[first..].iter().rev() {
+            tree.undo(entry);
+        }
+        for entry in &self.log[first..] {
+            if contains(entry.id()) && tree.kinds.contains_key(&entry.inode) {
+                tree.do_move(entry.stamp, entry.inode, entry.target.clone());
+            }
+        }
+        tree
+    }
+
+    /// [`Self::at`] by replaying the whole log, as it was done before.
+    #[cfg(test)]
+    fn at_by_replay(&self, contains: impl Fn(DeltaId) -> bool) -> FileTree {
         let mut tree = FileTree {
             kinds: self.kinds.iter().filter(|(inode, _)| contains(inode.0)).map(|(inode, kind)| (*inode, *kind)).collect(),
             placements: HashMap::new(),
             log: Vec::new(),
         };
         for entry in &self.log {
-            let id = DeltaId::new(entry.stamp.1, entry.stamp.0);
-            if contains(id) && tree.kinds.contains_key(&entry.inode) {
-                let redone = tree.do_move(entry.stamp, entry.inode, entry.target.clone());
-                tree.log.push(redone);
+            if contains(entry.id()) && tree.kinds.contains_key(&entry.inode) {
+                tree.do_move(entry.stamp, entry.inode, entry.target.clone());
             }
         }
         tree
@@ -271,7 +310,8 @@ impl FileTree {
 
     fn collect_paths(&self, dir: Parent, prefix: &str, paths: &mut BTreeMap<String, InodeId>) {
         let mut children: Children = HashMap::new();
-        for (inode, placement) in &self.placements {
+        // A long family's trash holds most of what it ever made.
+        for (inode, placement) in self.placements.iter().filter(|(_, placement)| placement.parent != Parent::Trash) {
             children.entry(placement.parent).or_default().push((placement.name.as_str(), placement.placed_by, *inode));
         }
         self.collect_under(&mut children, &[dir], prefix, paths);
@@ -532,6 +572,59 @@ mod tests {
         let without_actor_2 = tree.at(|id| id.actor == ActorId(1));
         assert_eq!(path_list(&without_actor_2), vec!["a", "a/g"]);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn a_version_rewound_from_the_head_is_the_one_replayed(
+            ops in proptest::collection::vec((0u8..3, 0u8..2, 0u8..16, 0u8..16, 0u8..3, 1u64..40), 1..40),
+            cut in 0u64..40,
+            actor in 1u128..3,
+            mask in proptest::prelude::any::<u64>(),
+        ) {
+            let mut tree = FileTree::new();
+            let mut inodes: Vec<InodeId> = Vec::new();
+            let mut used = HashSet::new();
+            for (index, (kind, actor, inode, parent, name, lamport)) in ops.into_iter().enumerate() {
+                let id = id(u128::from(actor) + 1, lamport * 64 + index as u64);
+                if !used.insert(id) {
+                    continue;
+                }
+                let dirs: Vec<InodeId> = inodes.iter().copied().filter(|inode| tree.kind(*inode) == Some(InodeKind::Dir)).collect();
+                let parent = match usize::from(parent) % (dirs.len() + 1) {
+                    0 => Parent::Root,
+                    at => Parent::Dir(dirs[at - 1]),
+                };
+                let name = NAMES[usize::from(name)];
+                let event = match (kind, inodes.get(usize::from(inode) % inodes.len().max(1))) {
+                    (1, Some(inode)) => TreeEvent { id, op: TreeOp::Move { inode: *inode, parent, name: name.into() } },
+                    (2, Some(inode)) => TreeEvent { id, op: TreeOp::Delete { inode: *inode } },
+                    _ => {
+                        let kind = if inode % 2 == 0 { InodeKind::Dir } else { InodeKind::File };
+                        TreeEvent { id, op: TreeOp::Create { kind, parent, name: name.into() } }
+                    }
+                };
+                if tree.apply(&event).is_ok() && matches!(event.op, TreeOp::Create { .. }) {
+                    inodes.push(InodeId(id));
+                }
+            }
+            let kinds = |tree: &FileTree| tree.inodes().into_iter().map(|inode| (inode, tree.kind(inode))).collect::<Vec<_>>();
+            let by_lamport = |id: DeltaId| id.lamport.0 / 64 <= cut;
+            let by_actor = |id: DeltaId| id.actor == ActorId(actor);
+            let by_mask = |id: DeltaId| mask >> (id.lamport.0 % 64) & 1 == 1;
+            for (rewound, replayed) in [
+                (tree.at(by_lamport), tree.at_by_replay(by_lamport)),
+                (tree.at(by_actor), tree.at_by_replay(by_actor)),
+                (tree.at(by_mask), tree.at_by_replay(by_mask)),
+                (tree.at(|_| true), tree.at_by_replay(|_| true)),
+            ] {
+                proptest::prop_assert_eq!(rewound.paths(), replayed.paths());
+                proptest::prop_assert_eq!(&rewound.placements, &replayed.placements);
+                proptest::prop_assert_eq!(kinds(&rewound), kinds(&replayed));
+            }
+        }
+    }
+
+    const NAMES: [&str; 3] = ["a", "b", "c"];
 
     #[test]
     fn redelivery_is_idempotent() {
