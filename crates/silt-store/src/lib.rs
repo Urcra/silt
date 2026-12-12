@@ -605,8 +605,9 @@ impl Store {
         })
     }
 
-    /// Compresses the chunks stored uncompressed and gives the space deleted
-    /// rows left back to the disk. It holds the database for as long as
+    /// Compresses the chunks stored uncompressed, packs the rows waiting
+    /// that would fill a chunk, and gives the space deleted rows left back
+    /// to the disk. It holds the database for as long as
     /// rewriting it takes: seconds for a few hundred megabytes.
     pub async fn compact(&self) -> Result<Compacted, StoreError> {
         let before = self.reclaimable().await?;
@@ -639,6 +640,22 @@ impl Store {
             }
             tx.commit().await?;
             recompressed += plain.len();
+        }
+        // Rows a family recorded before chunks closed by their bytes too,
+        // which its next append would pack.
+        let chunk_bytes = chunks::CHUNK_BYTES as i64;
+        let unpacked = sqlx::query_scalar!(
+            r#"SELECT d.family_id AS "family_id!: Vec<u8>" FROM deltas d
+             WHERE d.seq > (SELECT COALESCE(MAX(c.last_seq), -1) FROM delta_chunks c WHERE c.family_id = d.family_id)
+             GROUP BY d.family_id HAVING SUM(length(d.data)) >= ?"#,
+            chunk_bytes
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for family in unpacked {
+            let mut tx = self.write_transaction().await?;
+            fold_in(&mut tx, &family, &[]).await?;
+            tx.commit().await?;
         }
         // A statement sqlx's macros can't describe.
         sqlx::query("VACUUM").execute(&self.pool).await?;
@@ -2304,8 +2321,40 @@ async fn append_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId, del
     let next = sqlx::query_scalar!(r#"SELECT COALESCE(MAX(seq) + 1, 0) AS "next!: i64" FROM deltas WHERE family_id = ?"#, family)
         .fetch_one(&mut *tx)
         .await?;
-    let packed = packed_in(tx, &family).await?;
     let encoded = deltas.iter().map(silt_log::encode_stored).collect::<Result<Vec<_>, _>>()?;
+    let chunked = fold_in(tx, &family, &encoded).await?;
+    let rows: Vec<(i64, &Delta, &[u8])> = (next..)
+        .zip(deltas.iter().zip(&encoded))
+        .enumerate()
+        .map(|(index, (seq, (delta, data)))| (seq, delta, if index < chunked { &[][..] } else { data.as_slice() }))
+        .collect();
+    for batch in rows.chunks(ROWS_PER_INSERT) {
+        // Built at runtime: sqlx's macros take a fixed number of values.
+        let mut insert = sqlx::QueryBuilder::new("INSERT INTO deltas (family_id, seq, actor, lamport, len, format, data) ");
+        insert.push_values(batch, |mut values, (seq, delta, data)| {
+            values
+                .push_bind(family.as_slice())
+                .push_bind(*seq)
+                .push_bind(id_bytes(delta.span.actor.0))
+                .push_bind(lamport_i64(delta.span.start))
+                .push_bind(i64::try_from(delta.span.len).unwrap_or(i64::MAX))
+                .push_bind(silt_log::DELTA_FORMAT)
+                .push_bind(*data);
+        });
+        // The one constraint these rows can break is a delta's id.
+        insert.build().execute(&mut *tx).await.map_err(|error| match error {
+            sqlx::Error::Database(refused) if refused.is_unique_violation() => StoreError::IdsTaken,
+            other => StoreError::Database(other),
+        })?;
+    }
+    Ok(())
+}
+
+/// Packs the family's rows waiting, then `encoded`, the deltas about to be
+/// appended, into compressed chunks as each chunk fills, by its rows or its
+/// bytes; answers how many of `encoded` went into chunks.
+async fn fold_in(tx: &mut sqlx::SqliteConnection, family: &[u8], encoded: &[Vec<u8>]) -> Result<usize, StoreError> {
+    let packed = packed_in(tx, family).await?;
     // `length` of a blob reads its row's header, not its bytes.
     let waiting = sqlx::query_scalar!(
         r#"SELECT length(data) AS "len!: i64" FROM deltas WHERE family_id = ? AND seq > ? ORDER BY seq"#,
@@ -2361,31 +2410,7 @@ async fn append_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId, del
             .execute(&mut *tx)
             .await?;
     }
-    let rows: Vec<(i64, &Delta, &[u8])> = (next..)
-        .zip(deltas.iter().zip(&encoded))
-        .enumerate()
-        .map(|(index, (seq, (delta, data)))| (seq, delta, if index < chunked { &[][..] } else { data.as_slice() }))
-        .collect();
-    for batch in rows.chunks(ROWS_PER_INSERT) {
-        // Built at runtime: sqlx's macros take a fixed number of values.
-        let mut insert = sqlx::QueryBuilder::new("INSERT INTO deltas (family_id, seq, actor, lamport, len, format, data) ");
-        insert.push_values(batch, |mut values, (seq, delta, data)| {
-            values
-                .push_bind(family.as_slice())
-                .push_bind(*seq)
-                .push_bind(id_bytes(delta.span.actor.0))
-                .push_bind(lamport_i64(delta.span.start))
-                .push_bind(i64::try_from(delta.span.len).unwrap_or(i64::MAX))
-                .push_bind(silt_log::DELTA_FORMAT)
-                .push_bind(*data);
-        });
-        // The one constraint these rows can break is a delta's id.
-        insert.build().execute(&mut *tx).await.map_err(|error| match error {
-            sqlx::Error::Database(refused) if refused.is_unique_violation() => StoreError::IdsTaken,
-            other => StoreError::Database(other),
-        })?;
-    }
-    Ok(())
+    Ok(chunked)
 }
 
 /// The position of the family's last delta in a chunk, or -1.
