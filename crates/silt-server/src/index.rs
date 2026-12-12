@@ -709,7 +709,9 @@ pub(crate) async fn write(tx: &mut Transaction<'_, Sqlite>, rows: &[Row]) -> Res
                 .push_bind(silt_proto::view::opens_turn(&entry.kind) && entry.side.is_none())
                 .push_bind(entry.task.is_some())
                 .push_bind(false)
-                .push_bind(serde_json::to_vec(entry).unwrap_or_default())
+                // As a page shows it: an entry asked for whole is read from the
+                // room, and long outputs and images would double what's stored.
+                .push_bind(serde_json::to_vec(&silt_proto::view::cut_for_page(entry)).unwrap_or_default())
                 .push_bind(i64::try_from(*changed).unwrap_or(i64::MAX));
         });
         insert.build().execute(&mut **tx).await?;
