@@ -146,6 +146,7 @@ async fn search_rows_written_after_their_deltas_are_pending_until_written() {
         delta: delta.span.first(),
         kind: "user".into(),
         body: body.into(),
+        time_ms: delta.time_ms,
     };
     store.write_pending_search(FAMILY, &[row(&pulled[12], "halfway there")], 19).await.expect("writes");
     assert_eq!(store.pending_search().await.expect("pending"), vec![(FAMILY, 20)]);
@@ -218,7 +219,13 @@ async fn a_failed_append_stores_none_of_its_deltas_rows_or_progress() {
     batch.push(appended[0].clone());
     let rows: Vec<SearchRow> = batch
         .iter()
-        .map(|delta| SearchRow { thread: THREAD, delta: delta.span.first(), kind: "user".into(), body: "unindexed".into() })
+        .map(|delta| SearchRow {
+            thread: THREAD,
+            delta: delta.span.first(),
+            kind: "user".into(),
+            body: "unindexed".into(),
+            time_ms: delta.time_ms,
+        })
         .collect();
     let offset = SessionFileOffset { file: "main".into(), path: PathBuf::from("/t.jsonl"), offset: 99 };
     let read = SessionRead { agent: "claude-code", session_id: "abc", offset: &offset };
@@ -244,6 +251,7 @@ async fn search_rows_appended_in_bulk_are_found_and_go_with_their_family() {
             delta: delta.span.first(),
             kind: "user".into(),
             body: format!("marker{index} text"),
+            time_ms: delta.time_ms,
         })
         .collect();
     store.append_deltas_with(FAMILY, &appended, &rows, None).await.expect("appends");
@@ -515,7 +523,8 @@ async fn a_clone_has_a_checkout_for_each_thread_working_there() {
 async fn full_text_search_finds_prefixes_and_ignores_query_syntax() {
     let (_dir, store) = store_with_thread().await;
     let delta = DeltaId::new(ActorId(1), Lamport(4));
-    let row = |delta, kind: &str, body: &str| SearchRow { thread: THREAD, delta, kind: kind.into(), body: body.into() };
+    let row =
+        |delta, kind: &str, body: &str| SearchRow { thread: THREAD, delta, kind: kind.into(), body: body.into(), time_ms: 7 };
     let rows = [
         row(delta, "assistant", "Refactored the tokenizer to handle unicode escapes"),
         row(DeltaId::new(ActorId(1), Lamport(9)), "user", "fix the parser"),
@@ -524,8 +533,9 @@ async fn full_text_search_finds_prefixes_and_ignores_query_syntax() {
 
     let hits = store.search("tokeni unicode", 10).await.expect("search");
     assert_eq!(hits.len(), 1);
-    let SearchHit { thread, delta: found, kind, snippet } = &hits[0];
+    let SearchHit { thread, delta: found, kind, snippet, time_ms } = &hits[0];
     assert_eq!((*thread, *found, kind.as_str()), (THREAD, delta, "assistant"));
+    assert_eq!(*time_ms, Some(7), "a hit is timed by its row, its delta unread");
     assert!(snippet.contains("[tokenizer]"), "{snippet}");
 
     assert!(store.search("\"unbalanced AND (", 10).await.expect("search").is_empty());

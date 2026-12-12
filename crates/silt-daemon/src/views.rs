@@ -54,6 +54,8 @@ pub(crate) struct ThreadFold {
     cloud: Option<String>,
     /// When the thread last recorded anything.
     pub(crate) moved_ms: Option<i64>,
+    /// Where its turns start and its agent compacted, to place search hits.
+    pub(crate) placing: crate::search::Placing,
 }
 
 impl ThreadFold {
@@ -75,6 +77,9 @@ impl ThreadFold {
     }
 
     fn push_conversation(&mut self, delta: &Delta, conv: &ConvOp) {
+        if !matches!(conv, ConvOp::Native { .. }) {
+            self.placing.push(delta, &[]);
+        }
         match conv {
             ConvOp::Title(title) => self.named = Some(title.clone()),
             ConvOp::CloudSession { id, .. } => {
@@ -90,8 +95,12 @@ impl ThreadFold {
                 if let Some(title) = ai_title(line) {
                     self.named = Some(title);
                 }
-                let mut transcripts = self.transcripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                for entry in native_entries(&mut transcripts, delta) {
+                let entries = {
+                    let mut transcripts = self.transcripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    native_entries(&mut transcripts, delta)
+                };
+                self.placing.push(delta, &entries);
+                for entry in entries {
                     match entry {
                         Entry::User { text } => {
                             self.messages += 1;

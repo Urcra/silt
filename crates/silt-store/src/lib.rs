@@ -271,6 +271,8 @@ pub struct SearchRow {
     pub delta: DeltaId,
     pub kind: String,
     pub body: String,
+    /// When its delta was recorded.
+    pub time_ms: i64,
 }
 
 /// How far a session file has been read with the deltas stored alongside.
@@ -287,6 +289,9 @@ pub struct SearchHit {
     pub delta: DeltaId,
     pub kind: String,
     pub snippet: String,
+    /// When its delta was recorded; unknown for a row written before rows
+    /// kept it.
+    pub time_ms: Option<i64>,
 }
 
 /// Pages a commit in a long-lived process may leave in the WAL before it
@@ -2215,9 +2220,11 @@ impl Store {
         // output it matches as well: bm25's rank is negative, so a larger
         // weight ranks a row higher.
         let rows = sqlx::query(
-            "SELECT thread_id, actor, lamport, kind, snippet(search, 0, '[', ']', '…', 12) AS snippet
-             FROM search WHERE search MATCH ?
-             ORDER BY rank * CASE kind WHEN 'user' THEN 3.0 WHEN 'assistant' THEN 3.0 WHEN 'compaction' THEN 2.0 ELSE 1.0 END
+            "SELECT search.thread_id, search.actor, search.lamport, search.kind,
+                    snippet(search, 0, '[', ']', '…', 12) AS snippet, search_threads.time_ms AS time_ms
+             FROM search LEFT JOIN search_threads ON search_threads.row_id = search.rowid
+             WHERE search MATCH ?
+             ORDER BY search.rank * CASE search.kind WHEN 'user' THEN 3.0 WHEN 'assistant' THEN 3.0 WHEN 'compaction' THEN 2.0 ELSE 1.0 END
              LIMIT ?",
         )
         .bind(query)
@@ -2234,6 +2241,7 @@ impl Store {
                     ),
                     kind: row.get("kind"),
                     snippet: row.get("snippet"),
+                    time_ms: row.get("time_ms"),
                 })
             })
             .collect()
@@ -2388,9 +2396,9 @@ async fn insert_search_rows_in(tx: &mut sqlx::SqliteConnection, rows: &[SearchRo
                 .push_bind(row.kind.as_str());
         });
         insert.build().execute(&mut *tx).await?;
-        let mut threads = sqlx::QueryBuilder::new("INSERT INTO search_threads (row_id, thread_id) ");
+        let mut threads = sqlx::QueryBuilder::new("INSERT INTO search_threads (row_id, thread_id, time_ms) ");
         threads.push_values(batch, |mut values, (row_id, row)| {
-            values.push_bind(*row_id).push_bind(id_bytes(row.thread.0));
+            values.push_bind(*row_id).push_bind(id_bytes(row.thread.0)).push_bind(row.time_ms);
         });
         threads.build().execute(&mut *tx).await?;
     }
