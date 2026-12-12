@@ -630,17 +630,23 @@ impl Core {
     /// Writes the family's files into a fresh checkout and removes files the
     /// thread deleted, so the following rescan finds nothing to record.
     async fn materialize(&mut self, checkout_id: CheckoutId) -> Result<(), CoreError> {
+        let since = std::time::Instant::now();
         let checkout = &self.checkouts[&checkout_id];
         let (family_id, thread) = (checkout.family, checkout.record.thread);
         let view = self.families[&family_id].thread_view(thread);
         let files: Vec<_> =
             view.paths().values().copied().filter(|inode| view.tree().kind(*inode) != Some(InodeKind::Dir)).collect();
         self.fetch_bases_of(family_id, thread, &files).await;
+        self.pulse.note_since("materialize_bases_ms", since);
+        let since = std::time::Instant::now();
         let checkout = &self.checkouts[&checkout_id];
         let family = &self.families[&family_id];
         let view = family.thread_view(thread);
         let paths = view.paths();
         let actions = checkout.bridge.reconcile(family, &mut RepoBases::new(&checkout.repo, self.store.blobs()), files);
+        self.pulse.note_since("materialize_reconcile_ms", since);
+        self.pulse.note("materialize_actions", actions.len() as u64);
+        let since = std::time::Instant::now();
         let root = checkout.record.path.clone();
         let stale: Vec<String> = checkout
             .repo
@@ -651,8 +657,13 @@ impl Core {
         for path in stale {
             disk::remove(&root, &path)?;
         }
+        self.pulse.note_since("materialize_stale_ms", since);
+        let since = std::time::Instant::now();
         let again = self.perform_with(checkout_id, actions, true).await?;
+        self.pulse.note_since("materialize_perform_ms", since);
+        let since = std::time::Instant::now();
         self.ingest_changed_meanwhile(checkout_id, again).await?;
+        self.pulse.note_since("materialize_ingest_ms", since);
         Ok(())
     }
 
@@ -683,7 +694,9 @@ impl Core {
                 })
                 .await?;
         }
+        let since = std::time::Instant::now();
         let history = kept_history(&self.families[&family_id], thread);
+        self.pulse.note_since("restore_history_ms", since);
         let Some(session) = history.iter().rev().find_map(|delta| match &delta.op {
             Op::Conv(ConvOp::Native { session, .. }) => Some(session.clone()),
             _ => None,
@@ -709,7 +722,9 @@ impl Core {
             .unwrap_or_default();
         let agent_cwd = if relative.as_os_str().is_empty() { checkout.to_owned() } else { checkout.join(relative) };
         let same = if target.id() == source.id() {
+            let since = std::time::Instant::now();
             let recorded = self.recorded_session(family_id, &history, &session, as_fork, target).await?;
+            self.pulse.note_since("restore_recorded_ms", since);
             let recorded = recorded.checked().map_err(|source| CoreError::Agent { doing: "restore the session", source })?;
             // An agent that can't take the session back starts primed, as
             // another agent would.
@@ -718,7 +733,9 @@ impl Core {
             None
         };
         if let Some(recorded) = same {
+            let since = std::time::Instant::now();
             let transcript = restore(target, checkout, &agent_cwd, &recorded).await?;
+            self.pulse.note_since("restore_write_ms", since);
             let recorded = recorded.into_inner();
             let new_id = recorded.id.clone();
             self.register_session(NewSession {
