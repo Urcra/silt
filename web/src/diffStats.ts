@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { type DiffSpec, type DiffStatsPage, api } from './api'
+import { type DiffSpec, type DiffStatsPage, type Hidden, api } from './api'
 import { MANY_FILES } from './diffParse'
 import { keys } from './query'
 
@@ -16,10 +16,17 @@ export interface StatsAsk {
   settled?: boolean
   filter?: string
   page?: number
+  /** A merge request's diff rather than the thread's (`spec` then says only what it hides). */
+  mr?: string
 }
 
-export function statsKey({ thread, spec, settled = false, filter = '', page = 0 }: StatsAsk) {
+export function statsKey({ thread, spec, settled = false, filter = '', page = 0, mr }: StatsAsk) {
+  if (mr !== undefined) return keys.mrStats(mr, hiddenOf(spec), filter, page)
   return settled ? keys.settledTurnStats(thread, spec, filter, page) : keys.diffStats(thread, spec, filter, page)
+}
+
+function hiddenOf(spec: DiffSpec): Hidden {
+  return { hideGit: spec.hideGit ?? false, hideOthers: spec.hideOthers ?? false }
 }
 
 /** A page of a diff's stats as a query: asked once however many components show it, and given up once none does. */
@@ -28,8 +35,12 @@ export function statsQuery(ask: StatsAsk) {
   const page = ask.page ?? 0
   return {
     queryKey: statsKey({ ...ask, filter, page }),
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      api.diffStats(ask.thread, ask.spec, { offset: page * STATS_PAGE, limit: STATS_PAGE, filter }, signal),
+    queryFn: ({ signal }: { signal: AbortSignal }) => {
+      const asked = { offset: page * STATS_PAGE, limit: STATS_PAGE, filter }
+      return ask.mr !== undefined
+        ? api.mrDiffStats(ask.mr, hiddenOf(ask.spec), asked, signal)
+        : api.diffStats(ask.thread, ask.spec, asked, signal)
+    },
     staleTime: ask.settled ? Infinity : undefined,
     // A diff too large to read whole answers its first page while its files are counted: asked again, the daemon
     // answers once they are.

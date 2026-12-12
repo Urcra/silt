@@ -868,6 +868,25 @@ export const api = {
     const query = params.toString()
     return request<MrDetails>('GET', `/api/mrs/${encodeURIComponent(id)}${query ? `?${query}` : ''}`)
   },
+  /** A page of a merge request's files with their counts, and what they all add up to (ADR 0193). */
+  mrDiffStats: (
+    id: string,
+    hidden: Hidden = {},
+    page: { offset?: number; limit?: number; filter?: string } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = hiddenParams(new URLSearchParams(), hidden)
+    if (page.offset) params.set('offset', String(page.offset))
+    if (page.limit !== undefined) params.set('limit', String(page.limit))
+    if (page.filter) params.set('filter', page.filter)
+    return request<DiffStatsPage>('GET', `/api/mrs/${encodeURIComponent(id)}/diff/stats?${params}`, undefined, signal)
+  },
+  /** One file of a merge request's diff. */
+  mrDiff: (id: string, hidden: Hidden, path: string) => {
+    const params = hiddenParams(new URLSearchParams(), hidden)
+    params.set('path', path)
+    return request<string>('GET', `/api/mrs/${encodeURIComponent(id)}/diff?${params}`)
+  },
   approve: (id: string, keep: Record<string, MrSide> = {}) =>
     request<MrSummary>('POST', `/api/mrs/${encodeURIComponent(id)}/approve`, { keep }),
   writeGuide: (id: string, text?: string) =>

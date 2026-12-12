@@ -2139,7 +2139,13 @@ guide: MrGuide | null,
  * Files stored whole that both sides changed to different content:
  * they can't be merged, so approving keeps the side the reviewer picks.
  */
-binary_conflicts: Array<BinaryConflict>, };
+binary_conflicts: Array<BinaryConflict>, 
+/**
+ * What the diff adds up to, when it's too large to read whole: `diff`
+ * is then empty, and its files are asked for a page at a time
+ * (ADR 0193).
+ */
+totals?: DiffTotals | null, };
 
 export type MrFile = { path: string, seen: boolean, };
 

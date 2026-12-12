@@ -32,7 +32,13 @@ Kept stats answer a diff's first page for 30 s at most, as before (`KEPT_FOR`), 
 
 **The seen marks read no texts.** The review's `seen` view reads the texts of only the files this person marked seen, after finding the diff's files without reading any (#657's `changes_to_read`). It reads nothing when none is marked. Before, it read every file's text on the agent's side.
 
-The web API is answered by the daemon whose binary embeds the UI asking it, and the server has no `diff/stats`, so the sync protocol is unchanged.
+**A merge request's diff is paged the same way** (#747). A request's view is made whole, where it already was: by the device showing it, or from the view the server keeps (ADR 0192). What changed is what the page is sent:
+- `GET /mrs/{id}` leaves out a diff too large to read whole (`DiffTotals::read_whole`, the same 300 files and 2 MB) and says what it adds up to in `totals`.
+- `GET /mrs/{id}/diff/stats?offset=&limit=&filter=` answers a `DiffStatsPage`, and `GET /mrs/{id}/diff?path=` one file's part. Both serving modes answer them, the daemon's `/api` and the server's `/app/api`, from the diff as last shown, cut into its files (`silt_proto::view::SplitDiff`) and kept for 30 s. On a miss they show the request again.
+- The request's page lists the files with `PagedSeenFiles` and `FilesByStats`, and a phone reads a file's lines when it's shown.
+- A generated summary names the first 20 files the fork changed and says how many more. One naming 20,000 files was 20,000 elements on the page, and went into the target's history with the merge. The page shows the first 800 characters of a longer one, written before this.
+
+Devices still hand the server and each other the whole view, so the sync protocol is unchanged. The web API is answered by the daemon whose binary embeds the UI asking it, and the server has no thread `diff/stats`.
 
 ## Consequences
 - The Changes tab and review of any thread draw their first screen from one page, and the tab holds the rows on screen, however many files the diff has.

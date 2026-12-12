@@ -51,6 +51,8 @@ pub(crate) fn routes() -> Router<Server> {
         .route("/app/api/threads/{id}/queue", post(enqueue))
         .route("/app/api/threads/{id}/continue", post(continue_on))
         .route("/app/api/mrs/{id}", get(mr_details))
+        .route("/app/api/mrs/{id}/diff", get(mr_diff_file))
+        .route("/app/api/mrs/{id}/diff/stats", get(mr_diff_stats))
         .route("/app/api/mrs/{id}/seen", axum::routing::put(mr_seen))
         .route("/app/api/threads/{id}/files/at", get(file_at))
         .route("/app/api/threads/{id}/artifacts/{artifact}/sample", post(sample))
@@ -344,10 +346,80 @@ async fn mr_details(
             details[field] = view[field].clone();
         }
     }
+    // Too large to read whole, its files are asked for a page at a time,
+    // from the diff kept here a while (ADR 0193).
+    let split = std::sync::Arc::new(silt_proto::view::split_mr(&mut details));
+    let key = MrView { user: browser.user, mr: id, hide_git, hide_others };
+    let mut kept = server.shared.mr_diffs.lock().await;
+    kept.retain(|_, (at, _)| at.elapsed() < MR_VIEW_FOR);
+    kept.insert(key, (std::time::Instant::now(), split));
+    drop(kept);
     if brief.brief {
         silt_proto::view::brief_mr(&mut details);
     }
     Ok(Json(details))
+}
+
+#[derive(Deserialize, Default)]
+struct MrDiffQuery {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+    filter: Option<String>,
+    path: Option<String>,
+}
+
+/// A merge request's diff cut into its files: as last shown to this person,
+/// else shown again.
+async fn mr_split(
+    server: &Server,
+    browser: Browser,
+    id: String,
+    query: silt_proto::view::GitQuery,
+) -> Result<std::sync::Arc<silt_proto::view::SplitDiff>, Refused> {
+    let silt_log::Hide { git: hide_git, others: hide_others } = query.hide();
+    let key = MrView { user: browser.user, mr: id.clone(), hide_git, hide_others };
+    let kept = server
+        .shared
+        .mr_diffs
+        .lock()
+        .await
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < MR_VIEW_FOR)
+        .map(|(_, split)| split.clone());
+    if let Some(split) = kept {
+        return Ok(split);
+    }
+    let brief = silt_proto::view::MrQuery::default();
+    let _shown = mr_details(State(server.clone()), Extension(browser), Path(id), Query(query), Query(brief)).await?;
+    let kept = server.shared.mr_diffs.lock().await.get(&key).map(|(_, split)| split.clone());
+    Ok(kept.unwrap_or_default())
+}
+
+/// A page of a merge request's files with their counts, and what they all
+/// add up to (ADR 0193).
+async fn mr_diff_stats(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+    Path(id): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(page): Query<MrDiffQuery>,
+) -> Result<Json<silt_proto::view::DiffStatsPage>, Refused> {
+    let split = mr_split(&server, browser, id, query).await?;
+    let page = silt_proto::view::StatsPage { offset: page.offset, limit: page.limit, filter: page.filter };
+    Ok(Json(split.page(&page)))
+}
+
+/// One file of a merge request's diff.
+async fn mr_diff_file(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+    Path(id): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(asked): Query<MrDiffQuery>,
+) -> Result<Json<String>, Refused> {
+    let split = mr_split(&server, browser, id, query).await?;
+    Ok(Json(split.file(asked.path.as_deref().unwrap_or_default()).unwrap_or_default().to_owned()))
 }
 
 /// A merge request's changes, as the server kept them while they hold,
