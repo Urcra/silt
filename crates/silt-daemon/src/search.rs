@@ -251,6 +251,10 @@ struct Asking {
     times: HashSet<DeltaId>,
 }
 
+/// What a search read of a family's threads, at its log's length then, for
+/// its digest to keep.
+type Written = (FamilyId, usize, Vec<(ThreadId, Arc<ThreadRead>)>);
+
 /// What was read of a family, at `version`, its log's length.
 struct FamilyRead {
     version: usize,
@@ -614,7 +618,7 @@ impl Core {
     /// Keeps in each family's digest what a search read of it, while the
     /// digest still says what the store holds: a digest taken before it held
     /// threads' placings and docs is read once, not at every search.
-    async fn digest_reads(&mut self, written: Vec<(FamilyId, usize, Vec<(ThreadId, Arc<ThreadRead>)>)>) {
+    async fn digest_reads(&mut self, written: Vec<Written>) {
         for (family, version, threads) in written {
             if self.families().is_loaded(&family) {
                 continue;
