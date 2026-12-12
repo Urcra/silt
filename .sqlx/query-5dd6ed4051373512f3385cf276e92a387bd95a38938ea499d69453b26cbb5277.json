@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM notices WHERE thread_id = ?) AS \"waiting!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "waiting!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5dd6ed4051373512f3385cf276e92a387bd95a38938ea499d69453b26cbb5277"
+}

@@ -1485,6 +1485,15 @@ impl Store {
     /// so that only one prompt hands them over.
     pub async fn take_notices(&self, thread: ThreadId) -> Result<Vec<String>, StoreError> {
         let thread = id_bytes(thread.0);
+        // Asked at every prompt, and there are rarely any: a read first, so
+        // most calls take no write lock.
+        let waiting =
+            sqlx::query_scalar!(r#"SELECT EXISTS (SELECT 1 FROM notices WHERE thread_id = ?) AS "waiting!: bool""#, thread)
+                .fetch_one(&self.pool)
+                .await?;
+        if !waiting {
+            return Ok(Vec::new());
+        }
         let mut taken = sqlx::query!(r#"DELETE FROM notices WHERE thread_id = ? RETURNING id AS "id!", message"#, thread)
             .fetch_all(&self.pool)
             .await?;
@@ -1662,6 +1671,17 @@ impl Store {
     /// taken so that only one hook hands it over.
     pub async fn take_agent_messages(&self, thread: ThreadId) -> Result<Vec<AgentMessage>, StoreError> {
         let thread = id_bytes(thread.0);
+        // Asked at every hook, and there are rarely any: a read first, so
+        // most calls take no write lock.
+        let waiting = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM agent_messages WHERE to_thread = ?) AS "waiting!: bool""#,
+            thread
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !waiting {
+            return Ok(Vec::new());
+        }
         let mut taken = sqlx::query!(
             r#"DELETE FROM agent_messages WHERE to_thread = ? RETURNING id AS "id!", from_thread, kind, body, created_ms"#,
             thread

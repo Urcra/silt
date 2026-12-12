@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM agent_messages WHERE to_thread = ?) AS \"waiting!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "waiting!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "788767312e90b0d44b5d03ae33ec7fecc90c4794f831b6d7f1937e6b7b938672"
+}
