@@ -3,7 +3,7 @@ import { renderHook } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest'
 import type { BusEvent } from './api'
-import { ASLEEP_MS, Bus, QUIET_MS, bus, readAgain, Refetcher, useTopic, WARM, Warm } from './bus'
+import { ASLEEP_MS, Bus, HOSTED_KEPT, QUIET_MS, bus, readAgain, Refetcher, useTopic, WARM, Warm } from './bus'
 import { historyKey } from './historyLoad'
 import { SEND_EVERY_MS, forget } from './pageLog'
 
@@ -118,6 +118,34 @@ test('threads left lately are kept current, and one let go of is dropped rather 
   warm.left('t1', queries)
   expect(warm.threads().at(-1)).toBe('t1')
   vi.useRealTimers()
+})
+
+test('a hosted page keeps the last few histories it showed as they were, reading none of them on', () => {
+  const meta = document.createElement('meta')
+  meta.name = 'silt-served-by'
+  meta.content = 'server'
+  document.head.append(meta)
+  try {
+    const queries = new QueryClient()
+    const subscribe = vi.fn(() => () => {})
+    const warm = new Warm({ subscribe })
+    const threads = Array.from({ length: HOSTED_KEPT + 1 }, (_, at) => `t${at}`)
+    for (const thread of threads) {
+      queries.setQueryData(historyKey(thread), thread)
+      warm.left(thread, queries)
+    }
+    expect(queries.getQueryData(historyKey('t0'))).toBeUndefined()
+    for (const thread of threads.slice(1)) expect(queries.getQueryData(historyKey(thread))).toBe(thread)
+    expect(warm.threads()).toEqual([])
+    expect(subscribe).not.toHaveBeenCalled()
+    warm.left('t1', queries)
+    queries.setQueryData(historyKey('t5'), 't5')
+    warm.left('t5', queries)
+    expect(queries.getQueryData(historyKey('t1'))).toBe('t1')
+    expect(queries.getQueryData(historyKey('t2'))).toBeUndefined()
+  } finally {
+    meta.remove()
+  }
 })
 
 /** A stand-in for the browser's WebSocket: every one opened, each opening, speaking or closing when the test says. */
