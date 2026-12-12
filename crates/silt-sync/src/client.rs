@@ -7,6 +7,25 @@ pub const PUSH_BATCH: u64 = 5000;
 /// well under what a server takes in one body once it is JSON.
 pub const PUSH_BYTES: usize = 16 << 20;
 
+/// Where a push starting at `from` ends, given how many deltas the local log
+/// has and the size of the delta at each position: at most [`PUSH_BATCH`]
+/// deltas, and [`PUSH_BYTES`] past the first.
+pub fn push_end(from: u64, local_len: u64, mut size_of: impl FnMut(u64) -> usize) -> u64 {
+    if from >= local_len {
+        return from;
+    }
+    let mut bytes = size_of(from);
+    let mut to = from + 1;
+    while to < local_len.min(from + PUSH_BATCH) {
+        bytes += size_of(to);
+        if bytes > PUSH_BYTES {
+            break;
+        }
+        to += 1;
+    }
+    to
+}
+
 /// Push local deltas `from..to` (positions in the local log).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Push {
@@ -112,22 +131,26 @@ impl ClientSync {
 
     /// The next push, given how many deltas the local log has and the size
     /// of the delta at each position.
-    pub fn next_push(&mut self, local_len: u64, mut size_of: impl FnMut(u64) -> usize) -> Option<Push> {
+    pub fn next_push(&mut self, local_len: u64, size_of: impl FnMut(u64) -> usize) -> Option<Push> {
         if self.push_in_flight.is_some() || self.diverged.is_some() || self.pushed >= local_len {
             return None;
         }
-        let mut bytes = size_of(self.pushed);
-        let mut to = self.pushed + 1;
-        while to < local_len.min(self.pushed + PUSH_BATCH) {
-            bytes += size_of(to);
-            if bytes > PUSH_BYTES {
-                break;
-            }
-            to += 1;
-        }
-        let push = Push { from: self.pushed, to };
+        let push = Push { from: self.pushed, to: push_end(self.pushed, local_len, size_of) };
         self.push_in_flight = Some(push);
         Some(push)
+    }
+
+    /// Whether a push is in flight.
+    pub fn pushing(&self) -> bool {
+        self.push_in_flight.is_some()
+    }
+
+    /// The push in flight sends only the deltas before `to`: whoever read
+    /// them found them larger than one push takes ([`push_end`]).
+    pub fn shorten_push(&mut self, to: u64) {
+        if let Some(push) = &mut self.push_in_flight {
+            push.to = to.clamp(push.from, push.to);
+        }
     }
 
     pub fn next_pull(&mut self) -> Option<Pull> {
@@ -290,6 +313,19 @@ mod tests {
             Some(Push { from: 0, to: 1 }),
             "a delta bigger than a push goes alone"
         );
+    }
+
+    #[test]
+    fn a_shortened_push_moves_the_cursor_only_as_far_as_it_sent() {
+        let mut sync = ClientSync::default();
+        assert_eq!(sync.next_push(100, |_| 0), Some(Push { from: 0, to: 100 }));
+        assert!(sync.pushing());
+        sync.shorten_push(40);
+        sync.shorten_push(1_000);
+        assert_eq!(sync.on_push(Some(1), Outcome::Pushed), Vec::new());
+        assert!(!sync.pushing());
+        assert_eq!(sync.pushed(), 40, "never longer than it was asked to be");
+        assert_eq!(sync.next_push(100, |_| 0), Some(Push { from: 40, to: 100 }));
     }
 
     #[test]
