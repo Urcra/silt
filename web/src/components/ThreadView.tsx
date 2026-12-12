@@ -12,6 +12,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useDeferredValue,
   useMemo,
   useRef,
   useState,
@@ -2664,8 +2665,11 @@ export function ThreadView({ id }: { id: string }) {
   useWarm(history.data?.thread ?? null)
   useTopic(history.data ? `thread:${history.data.thread}` : null)
   useShown('thread', history.data?.thread ?? null, history.data !== undefined, true)
+  // A history already held draws as the thread opens; one that arrives later draws behind input, so a click on another
+  // thread meanwhile is taken at once and this one's drawing given up (ADR 0127).
+  const shown = useDeferredValue(history.data)
   if (history.error) return <p className="p-6 text-danger">{message(history.error)}</p>
-  if (!history.data)
+  if (!shown)
     return (
       <div className="flex flex-col gap-3 p-6">
         <Skeleton className="h-6 w-1/3" />
@@ -2675,12 +2679,12 @@ export function ThreadView({ id }: { id: string }) {
     )
   return (
     <ThreadBody
-      thread={history.data.thread}
+      thread={shown.thread}
       id={id}
-      entries={history.data.entries}
-      total={history.data.total}
-      start={history.data.start}
-      tasksBefore={history.data.tasks}
+      entries={shown.entries}
+      total={shown.total}
+      start={shown.start}
+      tasksBefore={shown.tasks}
       onEarlier={history.earlier}
       loadingEarlier={history.loadingEarlier}
     />
