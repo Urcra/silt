@@ -14,6 +14,7 @@ use std::path::Path;
 use exn::{Exn, ResultExt};
 
 pub(crate) use self::daemon::cpu_ns;
+pub(crate) use self::real_shape::store;
 use crate::BenchError;
 use crate::budgets::{
     AGENT_EVENT, APP_HISTORY, APP_THREADS, BLOB_RANGE, BLOB_READ, BLOB_SIZE, BLOB_STORE, CAPTURE_VIEW_WAIT, CHECKOUT_RESCAN,

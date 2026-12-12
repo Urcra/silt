@@ -113,6 +113,81 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
     assert_eq!(store.delta_reader().read(FAMILY, 0..i64::MAX).expect("reads"), appended[..10], "and read so off the pool too");
 }
 
+/// A tool's output as a test run repeats it, 200 KiB a line.
+fn long_lines(count: usize) -> Vec<silt_log::Delta> {
+    let mut family = Family::new();
+    (0..count)
+        .map(|index| {
+            let op = Op::Conv(silt_log::ConvOp::Title(format!("{index}: {}", "test a ... ok\n".repeat(15_000))));
+            let delta = family.delta(ActorId(1), THREAD, Author::User, 5, family.thread_head(THREAD), op);
+            family.apply(delta.clone(), &mut std::collections::HashMap::new()).expect("applies");
+            delta
+        })
+        .collect()
+}
+
+/// The bytes the store keeps in rows, then in chunks.
+async fn stored_bytes(dir: &std::path::Path) -> (i64, i64) {
+    let raw = sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.join("silt.sqlite").display())).await.expect("connects");
+    let sizes = sqlx::query_as(
+        "SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM deltas),
+                (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM delta_chunks)",
+    )
+    .fetch_one(&raw)
+    .await
+    .expect("sizes");
+    raw.close().await;
+    sizes
+}
+
+#[tokio::test]
+async fn a_recording_session_s_long_lines_go_into_chunks_as_it_records() {
+    let (dir, store) = store_with_thread().await;
+    let appended = long_lines(40);
+    for delta in &appended {
+        store.append_deltas(FAMILY, std::slice::from_ref(delta)).await.expect("appends");
+    }
+    let (rows, chunks) = stored_bytes(dir.path()).await;
+    assert!(rows < 1 << 20, "{rows} bytes left in rows");
+    assert!(chunks < 1 << 20, "{chunks} bytes of chunks");
+    assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended);
+    for after in [0, 1, 2, 20, 38] {
+        let from = usize::try_from(after + 1).expect("a position");
+        assert_eq!(store.deltas_after(FAMILY, after).await.expect("loads"), appended[from..], "after {after}");
+    }
+    let ids = [appended[0].span.first(), appended[17].span.first(), appended[39].span.first()];
+    let wanted = [&appended[0], &appended[17], &appended[39]].map(Clone::clone);
+    assert_eq!(store.deltas_by_id(FAMILY, &ids).await.expect("reads"), wanted);
+}
+
+#[tokio::test]
+async fn compacting_packs_the_long_rows_a_store_kept_before_chunks_closed_by_their_bytes() {
+    let (dir, store) = store_with_thread().await;
+    let appended = long_lines(40);
+    store.append_deltas(FAMILY, &appended).await.expect("appends");
+    // Every delta in its row, as a store recording before kept fewer than
+    // a thousand.
+    let raw =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("silt.sqlite").display())).await.expect("connects");
+    for (seq, delta) in appended.iter().enumerate() {
+        sqlx::query("UPDATE deltas SET data = ? WHERE seq = ?")
+            .bind(silt_log::encode_stored(delta).expect("encodes"))
+            .bind(i64::try_from(seq).expect("a position"))
+            .execute(&raw)
+            .await
+            .expect("unpacks");
+    }
+    sqlx::query("DELETE FROM delta_chunks").execute(&raw).await.expect("unpacks");
+    raw.close().await;
+    assert!(stored_bytes(dir.path()).await.0 > 4 << 20);
+
+    store.compact().await.expect("compacts");
+    let (rows, chunks) = stored_bytes(dir.path()).await;
+    assert!(rows < 1 << 20, "{rows} bytes left in rows");
+    assert!(chunks < 1 << 20, "{chunks} bytes of chunks");
+    assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended);
+}
+
 #[tokio::test]
 async fn a_family_large_enough_to_decode_on_several_threads_reads_the_same() {
     let (_dir, store) = store_with_thread().await;
