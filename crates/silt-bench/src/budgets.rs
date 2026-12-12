@@ -187,6 +187,7 @@ pub const REAL_INBOX: &str = "real.inbox";
 pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
 pub const REAL_MEMORY_PEAK: &str = "real.memory.peak";
+pub const REAL_MEMORY_SETTLED: &str = "real.memory.settled";
 pub const REAL_IDLE: &str = "real.idle";
 
 /// What turns the large working trees' budgets enforced (ADR 0145).
@@ -718,6 +719,15 @@ pub const BUDGETS: &[Budget] = &[
         dev: Limit::Bytes(1024 * MIB),
         cloud: Limit::Bytes(1024 * MIB),
         ci: Limit::Bytes(1024 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    // Memory a request freed goes back within seconds (ADR 0187).
+    Budget {
+        name: REAL_MEMORY_SETTLED,
+        measures: "its resident memory 10 s after the search, with nothing more to do",
+        dev: Limit::Bytes(512 * MIB),
+        cloud: Limit::Bytes(512 * MIB),
+        ci: Limit::Bytes(512 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {

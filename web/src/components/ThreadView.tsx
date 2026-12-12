@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import { type VirtualItem, useVirtualizer } from '@tanstack/react-virtual'
 import {
   type ComponentProps,
   type ReactNode,
@@ -399,20 +399,25 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
   const notification = entry.kind === 'user' ? taskNotification(entry.text) : null
   if (notification)
     return (
-      <details data-testid="task-notification" className="group/task rounded-md border border-line bg-elevated text-xs">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
-          <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
-          <span className="min-w-0 truncate">{notification.summary}</span>
-          {notification.status && notification.status !== 'completed' && (
-            <span className="text-danger">· {notification.status}</span>
-          )}
-        </summary>
+      <Fold
+        data-testid="task-notification"
+        className="group/task rounded-md border border-line bg-elevated text-xs"
+        summary={
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
+            <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
+            <span className="min-w-0 truncate">{notification.summary}</span>
+            {notification.status && notification.status !== 'completed' && (
+              <span className="text-danger">· {notification.status}</span>
+            )}
+          </summary>
+        }
+      >
         {notification.result && (
           <div className="border-t border-line-subtle px-3 py-2 text-sm">
             <Markdown text={notification.result} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   if (entry.kind === 'user')
     return (
@@ -426,18 +431,22 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
     // `merged "title" from fork <id>: <summary>`, whose summary is Markdown that reads as such folded under the line.
     const [, said, summary] = /^([^:]*?from fork \S+): ([\s\S]+)$/.exec(entry.text) ?? [null, entry.text, null]
     return (
-      <details className="group/merge text-xs text-info">
-        <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
-          <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0">{said}</span>
-          {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
-        </summary>
+      <Fold
+        className="group/merge text-xs text-info"
+        summary={
+          <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
+            <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0">{said}</span>
+            {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
+          </summary>
+        }
+      >
         {summary && (
           <div className="mt-1.5 border-l-2 border-line pl-3 text-sm text-fg-1">
             <Markdown text={summary} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   }
   if (entry.kind === 'thinking') return <p className="text-xs text-fg-2 italic whitespace-pre-wrap">{entry.text}</p>
@@ -1845,6 +1854,22 @@ interface HistoryControls {
  * The history, a row at a time as it scrolls into view. Its own component, so scrolling, which draws it at each new
  * offset, draws neither the page nor the panel beside it.
  */
+/** How many threads' row sizes are kept for when they're opened again. */
+const SIZED_THREADS = 30
+const SIZES = new Map<string, VirtualItem[]>()
+
+/** Thread `thread`'s rows as last measured, by their keys: opened again, its rows are laid out where they'll stay rather
+ * than at a guess, measured, moved and measured again. */
+function keepSizes(thread: string, sizes: VirtualItem[]) {
+  SIZES.delete(thread)
+  if (sizes.length === 0) return
+  SIZES.set(thread, sizes)
+  for (const [oldest] of SIZES) {
+    if (SIZES.size <= SIZED_THREADS) break
+    SIZES.delete(oldest)
+  }
+}
+
 const HistoryList = memo(function HistoryList({
   thread,
   rows,
@@ -1894,7 +1919,11 @@ const HistoryList = memo(function HistoryList({
     estimateSize: () => 96,
     overscan: 6,
     scrollMargin: list.current?.offsetTop ?? 0,
+    initialMeasurementsCache: SIZES.get(thread),
   })
+  const sized = useRef(virtual)
+  sized.current = virtual
+  useEffect(() => () => keepSizes(thread, sized.current.takeSnapshot()), [thread])
   const scrollTo = useCallback((row: number) => virtual.scrollToIndex(row, { align: 'center' }), [virtual])
   // The column that scrolls is the page's, an element above this one, whose ref is set only after this list's own
   // layout effects ran: the list looks for it again once it's there, or a history already loaded drew no rows.
