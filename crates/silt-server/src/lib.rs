@@ -125,7 +125,13 @@ pub enum OpenError {
     #[error(transparent)]
     RedactionKey(#[from] silt_redact::KeyError),
     #[error("could not index the families the index was behind on")]
-    Index(#[from] ServerError),
+    Index(#[source] Box<ServerError>),
+}
+
+impl From<ServerError> for OpenError {
+    fn from(error: ServerError) -> Self {
+        Self::Index(Box::new(error))
+    }
 }
 
 /// One family's room, locked on its own so families sync independently.
