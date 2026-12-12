@@ -56,6 +56,11 @@ impl Frontier {
         }
     }
 
+    pub fn retain(&mut self, keep: impl FnMut(&DeltaId) -> bool) {
+        let mut keep = keep;
+        self.0.retain(|id| keep(id));
+    }
+
     pub fn remove(&mut self, id: &DeltaId) -> bool {
         match self.0.binary_search(id) {
             Ok(index) => {
