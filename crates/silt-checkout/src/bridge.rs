@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use silt_crdt::CausalError;
 use silt_crdt::{InodeId, InodeKind, Parent};
 use silt_log::{Author, Base, BaseText, Content, Delta, Family, FileView, LogError, Op, ViewKey};
-use silt_types::{ActorId, BlobHash, Frontier, GitOid, ThreadId};
+use silt_types::{ActorId, BlobHash, DeltaId, Frontier, GitOid, ThreadId};
 
 use crate::diff::text_edits;
 use crate::policy::TEXT_LIMIT;
@@ -581,6 +582,7 @@ impl<'a> Writer<'a> {
                 self.edit_text(actor, inode, &base, text, head)?;
             }
             DiskContent::Text(text) if editable => {
+                self.check_none_of_ours_unseen(actor, inode, &version)?;
                 let base = self.text_at(inode, Some(&version))?;
                 self.edit_text(file_actor(actor, inode), inode, &base, text, version)?;
             }
@@ -604,6 +606,28 @@ impl<'a> Writer<'a> {
         }
         if disk.executable != self.family.thread_view(self.thread).is_executable(inode) {
             self.tree_op(actor, Op::SetExecutable { inode, executable: disk.executable })?;
+        }
+        Ok(())
+    }
+
+    /// Refuses an edit of a file this checkout edited since `version`, the
+    /// one its disk last matched, as when Silt's data here was restored
+    /// from a backup and its later edits were pulled back: the disk holds
+    /// them, so edits based on `version` would make them again. Refused as
+    /// a broken chain of the checkout's own deltas, which recovers the
+    /// family into a fork (ADR 0009).
+    fn check_none_of_ours_unseen(&self, checkout: ActorId, inode: InodeId, version: &Frontier) -> Result<(), BridgeError> {
+        let Some(doc) = self.family.text_doc(inode) else {
+            return Ok(());
+        };
+        let graph = self.family.graph();
+        for actor in [checkout, file_actor(checkout, inode)] {
+            if let Some(ours) = doc.last_applied_by(actor)
+                && !graph.is_ancestor(ours, version)
+            {
+                let id = DeltaId::new(actor, graph.next_lamport());
+                return Err(LogError::from(CausalError::BrokenActorChain { id, previous: ours }).into());
+            }
         }
         Ok(())
     }

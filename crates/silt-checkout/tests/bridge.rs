@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, Mutex};
 
 use silt_checkout::{
-    Bridge, DiskAction, DiskContent, DiskEntry, DiskFile, ImportFile, TEXT_LIMIT, TextBase, import, text_base_hash,
+    Bridge, BridgeError, DiskAction, DiskContent, DiskEntry, DiskFile, ImportFile, TEXT_LIMIT, TextBase, import, text_base_hash,
 };
-use silt_log::{Author, Base, Content, Delta, Family, FileView, Op};
+use silt_crdt::CausalError;
+use silt_log::{Author, Base, Content, Delta, Family, FileView, LogError, Op};
 use silt_types::{ActorId, BlobHash, GitOid, ThreadId};
 
 const THREAD: ThreadId = ThreadId(1);
@@ -826,4 +827,28 @@ fn inserts_at_one_place_from_a_head_and_a_fork_both_survive_alike_everywhere() {
     forked.sync(&family, &pushed);
     assert_eq!(forked.disk["README.md"], text);
     assert_eq!(Checkout::new(5, &replayed(&family)).disk["README.md"], text);
+}
+
+/// A checkout whose own later edits reached the family without it, as when
+/// Silt's data was restored from a backup and they were pulled back, is
+/// refused with a broken chain of its own deltas, which recovers the family
+/// into a fork, rather than making them again from the version it kept.
+#[test]
+fn edits_of_a_checkout_older_than_its_own_edits_are_refused() {
+    let mut family = imported_family();
+    let mut a = Checkout::new(1, &family);
+    a.edit(&mut family, "README.md", Some("# readme\none\n"));
+    let backup = a.bridge.clone();
+    a.edit(&mut family, "README.md", Some("# readme\none\ntwo\n"));
+
+    a.bridge = backup;
+    let refused = a.bridge.ingest(
+        &mut family,
+        &mut bases(),
+        "README.md",
+        Some(Checkout::file("# readme\none\ntwo\nthree\n")),
+        &Author::User,
+        0,
+    );
+    assert!(matches!(refused, Err(BridgeError::Log(LogError::Causal(CausalError::BrokenActorChain { .. })))), "{refused:?}");
 }
