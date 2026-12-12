@@ -454,12 +454,31 @@ async fn read_plain(
     let (mut read, mut reading) = (Read::default(), Reading::default());
     let mut spans = Vec::with_capacity(own.len());
     let mut reverts = Vec::new();
+    let mut windows = Vec::new();
     let mut at = 0;
     while at < own.len() {
         let start = own[at] / WINDOW * WINDOW;
         let wanted = in_window(own, start);
         at += wanted.len();
-        for (_, delta) in read_window(store, id, start, wanted).await? {
+        windows.push((start, wanted.to_vec()));
+    }
+    // The next window is read and decoded on a blocking thread while this
+    // one's lines are read; the first through the pool, as the blocking
+    // thread's connection opens meanwhile, which a short history never needs.
+    let reader = store.delta_reader().clone();
+    let mut windows = windows.into_iter();
+    let first = windows.next();
+    let mut next = windows.next().map(|(start, wanted)| read_window_apart(&reader, id, start, wanted));
+    let mut current = match first {
+        Some((start, wanted)) => Some(read_window(store, id, start, &wanted).await?),
+        None => None,
+    };
+    while let Some(deltas) = current.take() {
+        if let Some(reading_window) = next.take() {
+            current = Some(reading_window.await.ok()??);
+            next = windows.next().map(|(start, wanted)| read_window_apart(&reader, id, start, wanted));
+        }
+        for (_, delta) in deltas {
             let from = read.entries.len();
             read.push(&mut reading, &delta, HistorySource::Own, false);
             spans.push((from..read.entries.len(), delta.span));
@@ -504,6 +523,23 @@ fn in_window(positions: &[usize], start: usize) -> &[usize] {
     let from = positions.partition_point(|position| *position < start);
     let to = positions.partition_point(|position| *position < start + WINDOW);
     &positions[from..to]
+}
+
+/// [`read_window`] on a blocking thread, through a connection of its own.
+fn read_window_apart(
+    reader: &silt_store::DeltaReader,
+    id: FamilyId,
+    start: usize,
+    wanted: Vec<usize>,
+) -> tokio::task::JoinHandle<Option<Vec<(usize, Delta)>>> {
+    let reader = reader.clone();
+    tokio::task::spawn_blocking(move || {
+        let seqs = i64::try_from(start).ok()?..i64::try_from(start + WINDOW).ok()?;
+        let stored = reader.stored_in(id, seqs).ok()?;
+        let relative: Vec<usize> = wanted.iter().map(|position| position - start).collect();
+        let deltas = stored.decode_at(&relative).ok()?;
+        (deltas.len() == wanted.len()).then(|| wanted.into_iter().zip(deltas).collect())
+    })
 }
 
 /// The family's deltas at `wanted`, in the window from `start`.
