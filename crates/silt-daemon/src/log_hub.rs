@@ -111,7 +111,7 @@ impl State {
     fn wake_others(&mut self, by: Option<Side>) {
         for (side, (events, asked)) in &mut self.wakes {
             if Some(*side) != by && !std::mem::replace(asked, true) {
-                let _ = events.send(Event::Job(Box::new(|_| Box::pin(async {}))));
+                let _ = events.send(Event::Job { name: "log hub: wake", job: Box::new(|_| Box::pin(async {})) });
             }
         }
     }

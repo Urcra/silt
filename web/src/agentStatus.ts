@@ -2,6 +2,17 @@ import { useEffect, useRef, useState } from 'react'
 import { api, type AgentStatus } from './api'
 import { useBusEvents, useTopic } from './bus'
 
+const reading = new Map<string, ReturnType<typeof api.live>>()
+
+/** What `api.live` answers for `thread`, one read shared by the views that ask together, as a thread opens (#682). */
+export function readLive(thread: string): ReturnType<typeof api.live> {
+  const under = reading.get(thread)
+  if (under) return under
+  const read = api.live(thread).finally(() => reading.delete(thread))
+  reading.set(thread, read)
+  return read
+}
+
 /** How the thread's agent stands here: fetched once, then followed on the event bus. */
 export function useAgentStatus(thread: string, here = true): AgentStatus | null {
   const [status, setStatus] = useState<AgentStatus | null>(null)
@@ -14,7 +25,7 @@ export function useAgentStatus(thread: string, here = true): AgentStatus | null 
     if (!here) return
     let current = true
     const before = heard.current
-    api.live(thread).then(
+    readLive(thread).then(
       // A status heard since the fetch went out is at least as new as its answer, which can come after it.
       (live) => current && heard.current === before && setStatus(live.agent),
       () => undefined,
