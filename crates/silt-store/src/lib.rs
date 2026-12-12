@@ -764,6 +764,20 @@ impl Store {
         rows.into_iter().map(|row| Ok((FamilyId(id_from(&row.family_id)?), row.seq))).collect()
     }
 
+    /// The position of each family appended to after `after`, a count of
+    /// the store's appends, and the count those reach. Unlike
+    /// [`Self::positions`], what this reads follows what was appended, not
+    /// how many families the store holds.
+    pub async fn appended_after(&self, after: i64) -> Result<(HashMap<FamilyId, i64>, i64), StoreError> {
+        let rows = sqlx::query!("SELECT family_id, seq, written FROM family_positions WHERE written > ?", after)
+            .fetch_all(&self.pool)
+            .await?;
+        let reached = rows.iter().map(|row| row.written).max().unwrap_or(after);
+        let positions =
+            rows.into_iter().map(|row| Ok((FamilyId(id_from(&row.family_id)?), row.seq))).collect::<Result<_, StoreError>>()?;
+        Ok((positions, reached))
+    }
+
     pub async fn position(&self, family: FamilyId) -> Result<Option<i64>, StoreError> {
         let family = id_bytes(family.0);
         Ok(sqlx::query_scalar!("SELECT seq FROM family_positions WHERE family_id = ?", family).fetch_optional(&self.pool).await?)

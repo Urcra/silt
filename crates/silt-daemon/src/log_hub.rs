@@ -87,6 +87,12 @@ struct State {
     /// The position of each family's last stored delta this process wrote
     /// or took in.
     positions: HashMap<FamilyId, i64>,
+    /// How far into the store's count of appends `positions` were read:
+    /// only families appended to after it are read again.
+    appended: i64,
+    /// Families to look at again whatever the count says, as one whose
+    /// deltas couldn't be taken in.
+    recheck: HashSet<FamilyId>,
     /// What each side has yet to take in, in the order it was committed;
     /// `None` is a process with one side, a hook's or a test's.
     waiting: HashMap<Option<Side>, Vec<Grown>>,
@@ -120,7 +126,7 @@ impl LogHub {
     /// this reads at least that much of it.
     pub(crate) async fn start(&self) -> Result<(), StoreError> {
         let mut state = self.0.state.lock().await;
-        state.positions = self.0.store.positions().await?;
+        (state.positions, state.appended) = self.0.store.appended_after(-1).await?;
         Ok(())
     }
 
@@ -214,7 +220,16 @@ impl LogHub {
         }
         let changed = self.0.store.changed().await?;
         if changed {
-            for (family, position) in self.0.store.positions().await? {
+            // Reading every family's position, one row at a time, took most
+            // of a turn's catch-up with several agents recording.
+            let (mut appended, reached) = self.0.store.appended_after(state.appended).await?;
+            state.appended = reached;
+            for family in std::mem::take(&mut state.recheck) {
+                if let Some(position) = self.0.store.position(family).await? {
+                    appended.entry(family).or_insert(position);
+                }
+            }
+            for (family, position) in appended {
                 let known = state.positions.get(&family).copied();
                 if known.is_some_and(|known| known >= position) || !follows(family) {
                     continue;
@@ -241,6 +256,7 @@ impl LogHub {
             Some(after) => state.positions.insert(grown.family, after),
             None => state.positions.remove(&grown.family),
         };
+        state.recheck.insert(grown.family);
         self.0.store.unseen().await;
     }
 
@@ -250,7 +266,7 @@ impl LogHub {
     pub(crate) async fn settle(&self) -> Result<(), StoreError> {
         let mut state = self.0.state.lock().await;
         if self.0.store.changed().await? {
-            state.positions = self.0.store.positions().await?;
+            (state.positions, state.appended) = self.0.store.appended_after(-1).await?;
         }
         Ok(())
     }
