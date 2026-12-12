@@ -32,6 +32,11 @@ const SNAPSHOT_ON_UNLOAD: usize = 50;
 /// and logoff, starts with at most this much of them stale.
 const KEEP_DIGESTS_EVERY: Duration = Duration::from_secs(3 * 60);
 
+/// How often the daemon looks at whether to hand memory back, so what a
+/// request's large reads freed goes back within seconds, not at the next
+/// unload (ADR 0187).
+const RELEASE_FREED_EVERY: Duration = Duration::from_secs(1);
+
 /// How often files' states no snapshot names are looked for.
 const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -45,6 +50,7 @@ const SWEEP_GRACE: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug)]
 pub(crate) struct Kept {
     released: Instant,
+    freed_released: Instant,
     digests_at: Instant,
     sweep_at: Instant,
     pub(crate) budget: u64,
@@ -56,7 +62,13 @@ impl Default for Kept {
     /// start writes are kept that long anyway.
     fn default() -> Self {
         let now = Instant::now();
-        Self { released: now, digests_at: now + KEEP_DIGESTS_EVERY, sweep_at: now + SWEEP_GRACE, budget: budget() }
+        Self {
+            released: now,
+            freed_released: now,
+            digests_at: now + KEEP_DIGESTS_EVERY,
+            sweep_at: now + SWEEP_GRACE,
+            budget: budget(),
+        }
     }
 }
 
@@ -132,6 +144,10 @@ impl Core {
             silt_os::return_freed_memory();
             self.pulse.note_since("release_ms", since);
         }
+        if self.kept.freed_released.elapsed() >= RELEASE_FREED_EVERY {
+            self.kept.freed_released = Instant::now();
+            silt_os::memory::release_freed();
+        }
         if self.resident && self.kept.digests_due(Instant::now()) {
             let since = Instant::now();
             self.keep_digests().await;
@@ -155,7 +171,8 @@ impl Core {
         let Ok(last_seq) = i64::try_from(len - 1) else {
             return;
         };
-        let Ok(stored) = self.store.stored_deltas_in(family, last_seq..i64::MAX).await else {
+        // The last it holds, and one after it if the store holds more.
+        let Ok(stored) = self.store.deltas_in(family, last_seq..last_seq + 2).await else {
             return;
         };
         let Some(held) = self.families.loaded_mut(&family) else {
@@ -167,7 +184,7 @@ impl Core {
         let Some(last) = held.log().last().map(|delta| delta.span.first()) else {
             return;
         };
-        if stored.decode(0..1).ok().and_then(|deltas| deltas.first().map(|delta| delta.span.first())) != Some(last) {
+        if stored.first().map(|delta| delta.span.first()) != Some(last) {
             return;
         }
         held.release_log(crate::load::read_covered(self.store.delta_reader().clone(), family, len, last));
@@ -1611,6 +1628,29 @@ mod tests {
         assert!(!core.families.loaded(&FAMILY).expect("held").log_decoded(), "the log stays let go of");
         let next = core.views.receiver.try_recv();
         assert!(matches!(next, Ok(Event::Request(Request::HistoryRead { .. }, _))), "the page goes on, ahead of other events");
+    }
+
+    #[tokio::test]
+    async fn a_history_the_store_kept_at_a_let_go_of_logs_length_is_read_without_a_copy() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, mut inbox) = loaded_core(store.clone(), data.path()).await;
+        core.families.get_mut(&FAMILY).expect("loads").log();
+        core.release_log(FAMILY).await;
+        let version = core.families.loaded(&FAMILY).expect("held").log_len() as u64;
+        // Unlike the thread's own, so it shows where the page came from.
+        let kept = br#"{"entries":[],"turns":[]}"#.to_vec();
+        let format = crate::history::STORED_FORMAT;
+        store.put_history(FAMILY, THREAD, &silt_store::StoredHistory { version, format, data: kept }).await.expect("keeps");
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the read");
+        let Some(Event::HistoryRead { thread, whole, copy }) = inbox.recv().await else {
+            panic!("the history is read off the core");
+        };
+        assert!(copy, "checked against the family as it is when taken");
+        core.history_read(thread, whole.map(|whole| *whole), copy);
+        assert!(core.history_kept_now(THREAD));
+        assert!(core.history_entries(THREAD).is_empty(), "as the store kept it, not read in a copy of the family");
     }
 
     #[tokio::test]

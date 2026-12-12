@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use crate::core::{Core, CoreError, RepoBases, to_response};
 use crate::off_core::Done;
 use crate::protocol::Response;
-use crate::views::{ChangeToRead, TurnRange, diff_stat, git_base};
+use crate::views::{ChangeToRead, TurnRange, counted_stat, git_base};
 
 /// How many diffs' stats are kept: the few a page shows at once.
 const KEPT: usize = 16;
@@ -130,7 +130,7 @@ fn changes_no_diff(delta: &Delta) -> bool {
 
 /// Each file's texts read and counted.
 fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>) -> Counted {
-    Counted::new(changes.into_iter().map(|change| diff_stat(&change.read(bases))).collect())
+    Counted::new(changes.into_iter().map(|change| counted_stat(change, bases)).collect())
 }
 
 impl Core {

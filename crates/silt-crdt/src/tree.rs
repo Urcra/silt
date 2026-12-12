@@ -223,6 +223,27 @@ impl FileTree {
         paths
     }
 
+    /// The path `inode`'s own name and its directories' names make, if it's
+    /// live. It's its path in [`Self::paths`] unless a name on the way is
+    /// claimed more than once: walking up costs the depth, not the tree.
+    pub fn placed_path(&self, inode: InodeId) -> Option<String> {
+        let mut names = Vec::new();
+        let mut current = inode;
+        for _ in 0..=self.placements.len() {
+            let placement = self.placements.get(&current)?;
+            names.push(placement.name.as_str());
+            match placement.parent {
+                Parent::Root => {
+                    names.reverse();
+                    return Some(names.join("/"));
+                }
+                Parent::Dir(parent) => current = parent,
+                Parent::Trash => return None,
+            }
+        }
+        None
+    }
+
     pub fn path_of(&self, inode: InodeId) -> Option<String> {
         self.paths().into_iter().find_map(|(path, found)| (found == inode).then_some(path))
     }
@@ -593,6 +614,26 @@ mod tests {
         assert_eq!(paths["src/same.rs"], InodeId(id(1, 2)));
         assert_eq!(paths["src/same.rs (conflict 00000000000000000000000000000002.2)"], InodeId(id(2, 2)));
         assert_eq!(paths.len(), 5, "{paths:?}");
+    }
+
+    #[test]
+    fn a_placed_path_is_built_from_names_and_trash_has_none() {
+        let src = InodeId(id(1, 0));
+        let tree = apply_all(&[
+            create(id(1, 0), InodeKind::Dir, Parent::Root, "src"),
+            create(id(1, 1), InodeKind::File, Parent::Dir(src), "main.rs"),
+            create(id(1, 2), InodeKind::File, Parent::Dir(src), "old.rs"),
+            TreeEvent { id: id(1, 3), op: TreeOp::Delete { inode: InodeId(id(1, 2)) } },
+            create(id(2, 5), InodeKind::File, Parent::Root, "lib.rs"),
+            create(id(1, 7), InodeKind::File, Parent::Root, "lib.rs"),
+        ]);
+        assert_eq!(tree.placed_path(InodeId(id(1, 1))).as_deref(), Some("src/main.rs"));
+        assert_eq!(tree.placed_path(src).as_deref(), Some("src"));
+        assert_eq!(tree.placed_path(InodeId(id(1, 2))), None);
+        assert_eq!(tree.placed_path(InodeId(id(9, 9))), None);
+        // The loser of a name has it as its placed path, not as its path.
+        assert_eq!(tree.placed_path(InodeId(id(1, 7))).as_deref(), Some("lib.rs"));
+        assert_eq!(tree.paths()["lib.rs"], InodeId(id(2, 5)));
     }
 
     #[test]
