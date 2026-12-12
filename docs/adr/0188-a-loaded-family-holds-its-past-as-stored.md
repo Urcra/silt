@@ -27,6 +27,8 @@ Holding transcript lines as references into the store was the other option consi
 
 **What's decoded to a known length is held at that length:** the log read whole, and the snapshot's fingerprints.
 
+**A decoded delta takes 320 bytes, not 416, before its strings** (#698). A comment's target, two anchors, is boxed: it made every operation 208 bytes. A frontier holds one id inline rather than two: most deltas have one parent, and an id is 32 bytes as an actor is a `u128`. Both encode as before. Every read of a log whole holds a quarter less, and decodes faster: the heaviest family's 104,000 deltas at `ci` take 32 MiB and 33 ms where they took 41 MiB and 49 ms. Its strings are 8 MB of that log, so sharing authors' strings wasn't worth changing their types.
+
 ## Consequences
 Measured on a 4-core, 16 GiB cloud machine, on `main` with #655, #657 and #687 merged (#689):
 
@@ -43,4 +45,5 @@ At `full`, the heaviest family's tree, with the snapshot's fingerprints, went fr
 - An operation that arrives out of order on a long family decodes its move log for a few minutes: that's another machine's concurrent work, and the log is sealed at the next tick.
 - Decoding a snapshot still checks every move log entry, so a damaged one is replayed as before.
 - `silt-crdt` depends on postcard, as `silt-log` already did; it does no I/O and builds for wasm32.
-- What stays is mostly owned elsewhere: the log read whole for the diff base (#654), kept histories (ADR 0181), and memory freed but not handed back (#677). A delta decoded takes 416 bytes before its strings (#698).
+- What stays is mostly owned elsewhere: the log read whole for the diff base (#654), kept histories (ADR 0181), and memory freed but not handed back (#677).
+- With the smaller delta on top (#698), single runs: `real.memory.heaviest` 335 and 335 MiB at `ci` and 1.30 GiB at `full`, `real.memory.peak` 632 and 633 MiB at `ci` and 10.40 GiB at `full`, `real.open.heaviest` 733 ms at `full` against 949 ms.
