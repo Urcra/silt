@@ -176,12 +176,17 @@ pub enum Event {
         cwd: PathBuf,
     },
     /// Work the other side, or a task carrying a request between the two,
-    /// has this side do in a turn of its own (ADR 0169).
-    Job(crate::sides::Job),
+    /// has this side do in a turn of its own (ADR 0169). `name` is what
+    /// the daemon's log calls its turn.
+    Job {
+        name: &'static str,
+        job: crate::sides::Job,
+    },
     /// The same, once the family it reads is held here, as a request that
     /// names it waits for it (ADR 0116).
     JobFor {
         family: FamilyId,
+        name: &'static str,
         job: crate::sides::Job,
     },
     /// A server's projects and their git notes settings (ADR 0042).
@@ -2155,7 +2160,7 @@ impl Core {
         }
         // The agent's side reads transcripts; with two sides it's nudged to,
         // and has told how its sessions stand.
-        self.send_agent(move |agents| Box::pin(agents.tail_marked_sessions(checkout))).await;
+        self.send_agent("core: tail marked sessions", move |agents| Box::pin(agents.tail_marked_sessions(checkout))).await;
         // What the marks just read asked of the checkout comes before what
         // the watcher heard, as it was theirs.
         if let Err(error) = self.work_through_files().await {
@@ -3609,7 +3614,9 @@ impl Core {
         // The conversation is the agent's side's to write (ADR 0169).
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent(move |agents| Box::pin(async move { agents.append_conv(family_id, thread, author, op).await }))
+                .on_agent("core: append conv", move |agents| {
+                    Box::pin(async move { agents.append_conv(family_id, thread, author, op).await })
+                })
                 .await?;
         }
         self.append_conv_with(family_id, thread, author, op, Vec::new(), None).await
@@ -4362,7 +4369,9 @@ impl Core {
         // side's to write (ADR 0169).
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent(move |agents| Box::pin(async move { agents.fork_thread_at(from, at, visibility).await }))
+                .on_agent("core: fork thread", move |agents| {
+                    Box::pin(async move { agents.fork_thread_at(from, at, visibility).await })
+                })
                 .await?;
         }
         let source = self.threads[&from].clone();
