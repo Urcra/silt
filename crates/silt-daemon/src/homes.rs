@@ -11,6 +11,10 @@ use silt_workspace::{Why, Workspace, WorkspaceId, Workspaces};
 use crate::core::{Core, CoreError};
 use crate::remote::Remote;
 
+/// What a family's workspace follows from: one of its threads' project and
+/// clone, and the workspace it was made in.
+type WorkspaceKey<'a> = (Option<(&'a str, &'a Path)>, Option<&'a WorkspaceId>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Home {
     Server(String),
@@ -61,12 +65,15 @@ impl Core {
         }
         // A family's workspace follows from its project and the workspace it
         // was made in, which many families share.
-        let mut workspaces: HashMap<(Option<(&str, &Path)>, Option<&WorkspaceId>), Workspace> = HashMap::new();
+        let mut workspaces: HashMap<WorkspaceKey<'_>, Workspace> = HashMap::new();
         let mut remotes = HashMap::new();
         for family in families {
             let record = records.get(&family).copied();
             let workspace = all.as_ref().map(|all| {
-                let key = (record.map(|record| (record.repo.as_str(), record.repo_root.as_path())), self.family_workspaces.get(&family));
+                let key = (
+                    record.map(|record| (record.repo.as_str(), record.repo_root.as_path())),
+                    self.family_workspaces.get(&family),
+                );
                 &*workspaces.entry(key).or_insert_with(|| self.family_workspace_in(all, family, record))
             });
             if let Some(remote) = self.remote_with(all.as_ref(), workspace, family, record) {

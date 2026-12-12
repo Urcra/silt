@@ -647,8 +647,11 @@ impl Core {
         let deleted: Vec<ThreadId> = listing.deleted.iter().copied().filter(|thread| homed.contains(thread)).collect();
         let purged: Vec<ThreadId> = listing.purged.iter().copied().filter(|thread| homed.contains(thread)).collect();
         let remotes = self.remotes_of(listing.families.iter().map(|family| family.id));
-        let own: Vec<_> =
-            listing.families.iter().filter(|family| remotes.get(&family.id).is_some_and(|remote| remote.config.url == server)).collect();
+        let own: Vec<_> = listing
+            .families
+            .iter()
+            .filter(|family| remotes.get(&family.id).is_some_and(|remote| remote.config.url == server))
+            .collect();
         for family in own {
             let sync = self.syncs.entry(family.id).or_default();
             let before = sync.view();
@@ -1296,7 +1299,8 @@ impl PushJob {
 
     async fn read(self, store: &Store) -> Result<(PushBatch, Vec<String>), String> {
         let PushJob { family, epoch, from, to, redactor } = self;
-        let range = i64::try_from(from).map_err(|error| error.to_string())?..i64::try_from(to).map_err(|error| error.to_string())?;
+        let range =
+            i64::try_from(from).map_err(|error| error.to_string())?..i64::try_from(to).map_err(|error| error.to_string())?;
         let stored = store.stored_deltas_in(family, range).await.map_err(|error| error.to_string())?;
         let store = store.clone();
         tokio::task::spawn_blocking(move || {

@@ -271,11 +271,9 @@ impl Core {
     }
 
     fn unpushed(&self, family: FamilyId) -> bool {
-        self.remote_of(family).is_some()
-            && self
-                .syncs
-                .get(&family)
-                .is_some_and(|sync| sync.diverged().is_none() && sync.pushed() < self.local_log_len(family) as u64)
+        // Where it syncs is asked last: that reads every thread.
+        self.syncs.get(&family).is_some_and(|sync| sync.diverged().is_none() && sync.pushed() < self.local_log_len(family) as u64)
+            && self.remote_of(family).is_some()
     }
 
     /// Removes the files' states that no snapshot and no family here names.
