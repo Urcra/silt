@@ -90,7 +90,9 @@ impl Core {
     /// stored files can't be read, and sweeps the files' states now and then.
     pub(crate) async fn keep_memory(&mut self) {
         if self.resident {
+            let since = Instant::now();
             self.unload_unused().await;
+            self.pulse.note_since("unload_ms", since);
             let held = self.families.loaded_ids();
             let bytes = held.iter().map(|family| self.families.weight(family)).sum();
             self.pulse.memory(held.len(), bytes, self.kept.budget);
@@ -109,11 +111,15 @@ impl Core {
             .into_iter()
             .filter(|family| self.families.snapshotted(family).is_some_and(|(_, outdated)| outdated))
             .collect();
+        let since = Instant::now();
+        self.pulse.note("outdated_snapshots", outdated.len() as u64);
         for family in outdated {
             self.snapshot_if_due(family).await;
         }
+        self.pulse.note_since("snapshots_ms", since);
         if self.kept.released.elapsed() >= UNUSED {
-            self.kept.released = Instant::now();
+            let since = Instant::now();
+            self.kept.released = since;
             let released: usize = self.families.loaded_values_mut().map(Family::release_files).sum();
             if released > 0 {
                 debug!(released, "let go of files unused for a while");
@@ -124,13 +130,18 @@ impl Core {
                 }
             }
             silt_os::return_freed_memory();
+            self.pulse.note_since("release_ms", since);
         }
         if self.resident && self.kept.digests_due(Instant::now()) {
+            let since = Instant::now();
             self.keep_digests().await;
+            self.pulse.note_since("digests_ms", since);
         }
         if self.resident && self.kept.sweep_due(Instant::now()) {
+            let since = Instant::now();
             self.sweep_file_states().await;
             self.start_blob_sweep();
+            self.pulse.note_since("sweep_ms", since);
         }
     }
 

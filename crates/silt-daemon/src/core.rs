@@ -1137,6 +1137,10 @@ impl Core {
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
         }
+        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } = request {
+            let hide = Hide { git: hide_git, others: hide_others };
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, reply);
+        }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();
             if !self.remotes.iter().any(|remote| remote.config.url == server) {
@@ -1798,22 +1802,14 @@ impl Core {
                 let turns = TurnRange { turn, to_turn };
                 to_response(self.find_thread(&thread).and_then(|thread| self.diff(thread, turns, base.as_deref(), only, hide)))
             }
-            Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } => {
-                let hide = Hide { git: hide_git, others: hide_others };
-                let turns = TurnRange { turn, to_turn };
-                let stats =
-                    self.find_thread(&thread).and_then(|thread| self.diff_stats_kept(thread, turns, base.as_deref(), hide));
-                if let Ok(stats) = &stats {
-                    self.pulse.note("files", stats.len() as u64);
-                }
-                to_response(stats)
-            }
             Request::ThreadSeen { thread, turn, to_turn, base, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
                 let turns = TurnRange { turn, to_turn };
                 to_response(self.find_thread(&thread).and_then(|thread| self.thread_seen(thread, turns, base.as_deref(), hide)))
             }
             Request::MarkThreadSeen { thread, mark } => to_response(self.mark_thread_seen(&thread, mark).await),
+            // Answered by `diff_stats_asked`, as they may be counted off the turn.
+            Request::DiffStats { .. } => Response::error("a diff's stats are answered apart"),
             Request::DiffTurns { thread, turn, to_turn, base, files, path, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
                 let only = Only { files, path: path.as_deref() };
@@ -2235,7 +2231,9 @@ impl Core {
     /// its writes wait for, and checkouts that can't be watched.
     async fn tick_files(&mut self) {
         if self.resident {
+            let since = Instant::now();
             self.drive_memory_threads().await;
+            self.pulse.note_since("memory_threads_ms", since);
             let (native, polled, rescanned) = self.watchers.modes();
             self.pulse.gauge("watched_roots", native);
             self.pulse.gauge("polled_roots", polled);
@@ -2246,9 +2244,11 @@ impl Core {
             self.drive_blob_fetches();
             self.drive_notes_settings();
         }
+        let since = Instant::now();
         if let Err(error) = self.check_commits().await {
             warn!(%error, "could not record new commits");
         }
+        self.pulse.note_since("check_commits_ms", since);
         let watched: Vec<CheckoutId> = self
             .checkouts
             .values()
@@ -3895,6 +3895,7 @@ impl Core {
     pub(crate) async fn check_commits(&mut self) -> Result<(), CoreError> {
         self.files_side()?;
         let ids: Vec<CheckoutId> = self.checkouts.keys().copied().collect();
+        self.pulse.note("checkouts", ids.len() as u64);
         for id in ids {
             if let Err(error) = self.check_commit(id).await {
                 warn!(%error, checkout = %id, "could not record a new commit");
@@ -3921,7 +3922,12 @@ impl Core {
         let (family_id, thread) = (checkout.family, checkout.record.thread);
         let known = match self.heads.get(&id) {
             Some(known) => Some(*known),
-            None => self.recorded_commit(family_id, thread),
+            None => {
+                if self.digested(family_id).is_none() {
+                    self.pulse.note("commits_read_from_logs", 1);
+                }
+                self.recorded_commit(family_id, thread)
+            }
         };
         if known == Some(head) {
             self.heads.insert(id, head);

@@ -51,7 +51,9 @@ impl Core {
             return;
         }
         self.memory_threads.last = Some(Instant::now());
-        for (project, folder) in self.memory_places() {
+        let places = self.memory_places();
+        self.pulse.note("memory_stores", places.len() as u64);
+        for (project, folder) in places {
             if let Err(error) = self.keep_memory_thread(project.as_deref(), &folder).await {
                 warn!(%error, folder = %folder.display(), "couldn't keep this memory in a thread");
             }
@@ -90,15 +92,24 @@ impl Core {
             (Some(_), None) => return Ok(()),
             // This machine's is the newer of two: it moves to the older one,
             // bringing what it holds, so both machines' folders converge.
-            (Some(_), Some(oldest)) => return self.adopt_memory_thread(oldest, folder).await,
+            (Some(_), Some(oldest)) => {
+                self.pulse.note("memory_threads_adopted", 1);
+                return self.adopt_memory_thread(oldest, folder).await;
+            }
             (None, _) => {}
         }
         if !folder.join(".git").exists() {
             silt_git::Repo::init_memory(folder, &name)?;
         }
         match listed {
-            Some(thread) => self.adopt_memory_thread(thread, folder).await,
-            None if self.may_make_memory_thread(project) => self.create_thread(folder, false, true, None).await.map(drop),
+            Some(thread) => {
+                self.pulse.note("memory_threads_adopted", 1);
+                self.adopt_memory_thread(thread, folder).await
+            }
+            None if self.may_make_memory_thread(project) => {
+                self.pulse.note("memory_threads_made", 1);
+                self.create_thread(folder, false, true, None).await.map(drop)
+            }
             None => Ok(()),
         }
     }
