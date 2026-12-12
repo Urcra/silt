@@ -113,10 +113,12 @@ pub enum BridgeError {
 /// Keeps one checkout and its thread's family in step (ADR 0008).
 ///
 /// Disk changes become deltas based on the version the disk last matched,
-/// so they merge with concurrent changes instead of overwriting them. Each
-/// file's text edits come from an actor derived from the checkout and the
-/// file, which keeps every actor's deltas a causal chain even though files
-/// are based on different versions.
+/// so they merge with concurrent changes instead of overwriting them. A
+/// file nothing else changed since is edited from the thread's head, by the
+/// checkout's actor; one changed concurrently is edited from the version the
+/// disk last matched, by an actor derived from the checkout and the file,
+/// which keeps every actor's deltas a causal chain even though files are
+/// based on different versions.
 #[derive(Debug, Clone)]
 pub struct Bridge {
     actor: ActorId,
@@ -203,7 +205,7 @@ impl Bridge {
     /// Whether this checkout made `delta`, so its effect is already on disk.
     pub fn is_own(&self, delta: &Delta) -> bool {
         match &delta.op {
-            Op::Text { inode, .. } => delta.span.actor == file_actor(self.actor, *inode),
+            Op::Text { inode, .. } => delta.span.actor == self.actor || delta.span.actor == file_actor(self.actor, *inode),
             _ => delta.span.actor == self.actor,
         }
     }
@@ -568,9 +570,19 @@ impl<'a> Writer<'a> {
             Some(FileView::Blob(_) | FileView::Unrecorded { .. }) | None => false,
         };
         match &disk.content {
+            // Nothing else changed the file since the disk last matched it,
+            // so the edit is based on the thread's head, as the checkout's
+            // own: based on `version` instead, each file edited would leave
+            // the head one more concurrent id wide, which every later delta
+            // would carry and be checked against (#670).
+            DiskContent::Text(text) if editable && self.family.content_unchanged_since(inode, &version) => {
+                let base = self.text_at(inode, None)?;
+                let head = self.family.thread_head(self.thread);
+                self.edit_text(actor, inode, &base, text, head)?;
+            }
             DiskContent::Text(text) if editable => {
-                let base = self.text_at(inode, &version)?;
-                self.edit_text(actor, inode, &base, text, version)?;
+                let base = self.text_at(inode, Some(&version))?;
+                self.edit_text(file_actor(actor, inode), inode, &base, text, version)?;
             }
             DiskContent::Text(text) => {
                 let content = self.text_content(text);
@@ -596,22 +608,26 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn text_at(&mut self, inode: InodeId, version: &Frontier) -> Result<String, BridgeError> {
+    /// The file's text at `version`, or with every edit when `None`.
+    fn text_at(&mut self, inode: InodeId, version: Option<&Frontier>) -> Result<String, BridgeError> {
         match self.family.file(inode).and_then(|view| view.base()) {
             Some(base) => Ok(self.bases.text(base).ok_or(LogError::MissingBase(base))?),
-            None => Ok(self.family.text_doc(inode).map(|doc| doc.text_at(self.family.graph(), version)).unwrap_or_default()),
+            None => Ok(self
+                .family
+                .text_doc(inode)
+                .map(|doc| version.map_or_else(|| doc.text(), |version| doc.text_at(self.family.graph(), version)))
+                .unwrap_or_default()),
         }
     }
 
     fn edit_text(
         &mut self,
-        checkout: ActorId,
+        actor: ActorId,
         inode: InodeId,
         base: &str,
         text: &str,
         mut parents: Frontier,
     ) -> Result<(), BridgeError> {
-        let actor = file_actor(checkout, inode);
         for op in text_edits(base, text) {
             parents = self.apply(actor, parents, Op::Text { inode, op })?;
         }

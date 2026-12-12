@@ -698,3 +698,35 @@ fn new_text_of_any_length_is_a_base_with_no_insert() {
         assert_eq!(family_text(&family, path), text);
     }
 }
+
+/// A branch switch rewrites every file, twice. Files nothing else changed
+/// are edited from the thread's head, so the head stays one id wide and so
+/// do the versions the checkout keeps: based on the version each file was
+/// last recorded at, every file would leave the head one concurrent id
+/// wider, and recording n files would cost n² (#670).
+#[test]
+fn rewriting_many_files_keeps_the_head_one_id_wide() {
+    let mut family = Family::new();
+    let mut a = Checkout::new(1, &family);
+    let mut b = Checkout::new(2, &family);
+    let paths: Vec<String> = (0..200).map(|n| format!("src/{}/file{n}.rs", n % 7)).collect();
+    for round in 0..3 {
+        let mut deltas = Vec::new();
+        for path in &paths {
+            deltas.extend(a.edit(&mut family, path, Some(&format!("// {path}, round {round}\n"))));
+            assert_eq!(family.thread_head(THREAD).len(), 1, "{path}, round {round}");
+        }
+        assert!(deltas.iter().all(|delta| delta.parents.len() <= 1), "no delta merges concurrent edits");
+        b.sync(&family, &deltas);
+    }
+    assert!(a.bridge.entries().values().all(|entry| entry.version.len() == 1));
+    assert_eq!(b.disk, a.disk);
+
+    // One file changed by the other checkout meanwhile still merges.
+    let theirs = b.edit(&mut family, &paths[0], Some("// theirs\n// src/0/file0.rs, round 2\n"));
+    let ours = a.edit(&mut family, &paths[0], Some("// src/0/file0.rs, round 2\n// ours\n"));
+    a.sync(&family, &theirs);
+    b.sync(&family, &ours);
+    assert_eq!(a.disk[&paths[0]], "// theirs\n// src/0/file0.rs, round 2\n// ours\n");
+    assert_eq!(b.disk, a.disk);
+}
