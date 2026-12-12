@@ -1330,11 +1330,9 @@ impl PushJob {
         let PushJob { family, epoch, from, to, redactor } = self;
         let range =
             i64::try_from(from).map_err(|error| error.to_string())?..i64::try_from(to).map_err(|error| error.to_string())?;
-        let stored = store.stored_deltas_in(family, range).await.map_err(|error| error.to_string())?;
+        let mut deltas = store.deltas_in(family, range).await.map_err(|error| error.to_string())?;
         let store = store.clone();
         tokio::task::spawn_blocking(move || {
-            let wanted = stored.len().min(usize::try_from(to - from).unwrap_or(usize::MAX));
-            let mut deltas = stored.decode(0..wanted).map_err(|error| error.to_string())?;
             if deltas.is_empty() {
                 return Err(format!("the store holds none of positions {from}..{to}"));
             }
