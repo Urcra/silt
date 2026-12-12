@@ -1002,3 +1002,69 @@ fn full_id(machine: &Machine, short: &str) -> String {
         .expect("the thread")
         .to_owned()
 }
+
+/// A screenshot in a tool's result is left out of a page of history, and
+/// read by its own URL from the machine and from the hosted app alike, as
+/// the image it is (#682).
+#[test]
+fn a_pictures_page_leaves_it_out_and_its_url_reads_it_on_both_sides() {
+    use base64::Engine as _;
+    let world = world();
+    let laptop = &world.laptop;
+    let png = b"\x89PNG\r\n\x1a\nscreenshot".to_vec();
+    let session = "55555555-6666-4777-8888-999999999999";
+    let slug: String =
+        laptop.repo.to_string_lossy().chars().map(|char| if char.is_ascii_alphanumeric() { char } else { '-' }).collect();
+    let project = laptop.claude_dir.join("projects").join(slug);
+    fs::create_dir_all(&project).expect("mkdir");
+    let line = |kind: &str, message: serde_json::Value| {
+        serde_json::json!({"type": kind, "sessionId": session, "cwd": laptop.repo, "message": message}).to_string()
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(&png);
+    let lines = [
+        line("user", serde_json::json!({"role": "user", "content": "look at the page"})),
+        line(
+            "assistant",
+            serde_json::json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_s", "name": "Screenshot", "input": {}}]}),
+        ),
+        line(
+            "user",
+            serde_json::json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_s", "content": [
+                {"type": "text", "text": "the page"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+            ]}]}),
+        ),
+        line("assistant", serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": "it looks right"}]})),
+    ];
+    fs::write(project.join(format!("{session}.jsonl")), lines.join("\n") + "\n").expect("write the transcript");
+    let thread = laptop.stdout(&["track"]).split_whitespace().last().expect("a thread").to_owned();
+
+    let picture = |page: &serde_json::Value| page["entries"].as_array()?.iter().find(|entry| entry["kind"] == "image").cloned();
+    let mut found = None;
+    assert!(
+        eventually(|| {
+            found = picture(&laptop.web("GET", &format!("/api/threads/{thread}/history?tail=50"), None));
+            found.is_some()
+        }),
+        "the page has the picture's entry"
+    );
+    let entry = found.expect("found");
+    assert_eq!(entry["image"]["data"], "", "a page leaves its data out: {entry}");
+    assert_eq!(entry["cut"]["bytes"], png.len(), "{entry}");
+    let url = format!("/threads/{thread}/history/{}/image?time={}", entry["index"], entry["time_ms"]);
+    let shown = |body: &str| body.ends_with("PNG\r\n\x1a\nscreenshot");
+    let (status, body) = laptop.web_answer("GET", &format!("/api{url}"), None);
+    assert!(status == "200" && shown(&body), "the machine serves the picture: {status} {body}");
+    let stale = format!("/api/threads/{thread}/history/{}/image?time=1", entry["index"]);
+    assert_eq!(laptop.web_answer("GET", &stale, None).0, "404", "another recording's time reads nothing");
+
+    let browser = HostedBrowser::sign_in(&world.server, "owner", world.root.path().join("cookies"));
+    let mut served = serde_json::Value::Null;
+    assert!(
+        eventually(|| {
+            served = browser.call("GET", &url, None);
+            served.as_str().is_some_and(shown)
+        }),
+        "the hosted app serves the picture: {served}"
+    );
+}

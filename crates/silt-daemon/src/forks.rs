@@ -109,7 +109,9 @@ impl Core {
         // The thread's own actor is the agent's side's to write as (ADR 0169).
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent(move |agents| Box::pin(async move { agents.append_op(family_id, thread, parents, op).await }))
+                .on_agent("forks: append op", move |agents| {
+                    Box::pin(async move { agents.append_op(family_id, thread, parents, op).await })
+                })
                 .await?;
         }
         self.append_op_as(self.thread_actor(thread), family_id, thread, parents, op).await
