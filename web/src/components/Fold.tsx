@@ -1,29 +1,27 @@
-import { type DetailsHTMLAttributes, type ReactNode, useState } from 'react'
+import { type ReactNode, useState } from 'react'
 
 /**
- * A `<details>` whose body is drawn only once it's first opened, then kept. A thread's folded work is most of what
- * its rows hold: drawn while closed, it was most of a switch between threads and most of a long thread's nodes.
+ * A `<details>` whose body is drawn only while it's open. A long thread's settled turns and runs are folded, and a
+ * closed `<details>` still holds all it folds: the longest thread's page held 145,000 nodes, its tools' images each
+ * read as they mounted unseen (#682).
  */
 export function Fold({
-  open = false,
+  open: opened = false,
   summary,
   children,
-  onToggle,
   ...props
-}: Omit<DetailsHTMLAttributes<HTMLDetailsElement>, 'children'> & { summary: ReactNode; children: ReactNode }) {
-  const [opened, setOpened] = useState(open)
-  if (open && !opened) setOpened(true)
+}: {
+  open?: boolean
+  summary: ReactNode
+  children: ReactNode
+  className?: string
+  'data-testid'?: string
+}) {
+  const [open, setOpen] = useState(opened)
   return (
-    <details
-      open={open}
-      onToggle={(event) => {
-        onToggle?.(event)
-        if (event.currentTarget.open) setOpened(true)
-      }}
-      {...props}
-    >
+    <details {...props} open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
       {summary}
-      {opened && children}
+      {open && children}
     </details>
   )
 }

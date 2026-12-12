@@ -98,7 +98,6 @@ import { DiffView } from './DiffView'
 import { FilesByStats } from './StatDiff'
 import { HandoffBody, OnlyHereNote } from './Handoff'
 import { useHandoffRows } from '../handoff'
-import { Fold } from './Fold'
 import { Markdown } from './Markdown'
 import { Mock } from './Mock'
 import { mocksOn } from '../mocks'
@@ -107,6 +106,7 @@ import { ShareDialog } from './ShareDialog'
 import { ArtifactCard, ShownImage } from './ArtifactCards'
 import { ArtifactActions, type Opened } from '../artifactActions'
 import { artifactsOf, shownImagesOf } from '../artifacts'
+import { Fold } from './Fold'
 import { CommandCard, ImageThumb, PlanSteps, ProposedPlan, QuestionCard, StepRow } from './ToolSteps'
 import { LiveQuestions } from '../liveQuestions'
 import { shown, unrecorded } from '../unrecorded'
@@ -2662,8 +2662,11 @@ export function ThreadView({ id }: { id: string }) {
   const full = short ? threads.data?.find((thread) => thread.id.endsWith(id))?.id : id
   const history = useHistory(short && threads.isPending ? null : (full ?? id))
   useTopic('threads')
-  useWarm(history.data?.thread ?? null)
-  useTopic(history.data ? `thread:${history.data.thread}` : null)
+  // Subscribed before its reads go out, once its full id is known, so none of them needs reading again for what
+  // changed before the subscription (#682).
+  const subscribed = history.data?.thread ?? full ?? null
+  useWarm(subscribed)
+  useTopic(subscribed ? `thread:${subscribed}` : null)
   useShown('thread', history.data?.thread ?? null, history.data !== undefined, true)
   // A history already held draws as the thread opens; one that arrives later draws behind input, so a click on another
   // thread meanwhile is taken at once and this one's drawing given up (ADR 0127).

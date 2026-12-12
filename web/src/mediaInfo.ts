@@ -183,7 +183,8 @@ export function artifactMedia(thread: string, artifact: ArtifactView): Media {
 }
 
 /** A prompt's image, video or sound, kept as a blob or carried in its line. */
-export function entryMedia(thread: string | undefined, image: ImageView, title: string): Media | null {
+/** An image a prompt or a tool carried: kept as a blob, in `image.data`, or, as a page of history leaves it out, at `src`. */
+export function entryMedia(thread: string | undefined, image: ImageView, title: string, src?: string): Media | null {
   const stored = image.stored
   if (stored && thread) {
     const name = stored.name ?? title
@@ -210,8 +211,8 @@ export function entryMedia(thread: string | undefined, image: ImageView, title: 
       name,
     )
   }
-  if (!image.data) return null
-  return { kind: 'image', title, src: `data:${image.media_type};base64,${image.data}` }
+  if (image.data) return { kind: 'image', title, src: `data:${image.media_type};base64,${image.data}` }
+  return src ? { kind: 'image', title, src } : null
 }
 
 /** Fetches `url` whole as a blob, telling `progress` how many bytes have come. */
