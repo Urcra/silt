@@ -12,6 +12,7 @@ The daemon already says when its listing may have changed. The web UI fetches th
 ## Decision
 **The web API keeps the listing it last sent, as JSON, until the daemon announces a change.** Both sides share a version of the listing through the front door. Every announcement that may change it bumps the version (`BusEvent::changes_listing`: `threads`, `thread`, `agent` and `mrs`), whether or not a page listens. A machine polled by the desktop app may have no page open.
 - `/api/threads` answers from the kept listing while the version is the one it was built at, without a turn of either side. Otherwise it asks the agent's side, as before, and keeps the answer under the version it read before asking. A change while the listing is being built then makes it stale at once.
+- Any request that isn't a view (`Request::is_view`) bumps the version too: a write from a page or `silt` may change the listing without an event, as sharing a thread changes its collaborators, and the page reads the listing again after it. A page's and another machine's reads are views, so they don't.
 - A listing is kept at most 60 seconds, so a change that no event tells of still shows within a minute.
 - The server listing's owner, collaborators and trash are compared, and a change announced, whenever a listing is kept, not only while a page listens.
 

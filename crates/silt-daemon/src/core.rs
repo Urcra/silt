@@ -1130,6 +1130,11 @@ impl Core {
         if matches!(request, Request::Hook { .. }) && reply.is_closed() {
             return;
         }
+        // What a request changes may show in the thread listing though no
+        // event says so, as sharing a thread does (ADR 0189).
+        if !request.is_view() {
+            self.listing.changed();
+        }
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
         }
