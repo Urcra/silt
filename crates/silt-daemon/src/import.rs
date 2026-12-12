@@ -576,7 +576,7 @@ impl Job {
         store.create_thread(&record).await?;
         let Building { mut family, batches, fold, .. } = building;
         for (deltas, rows) in batches {
-            log.commit(by, family_id, &deltas, store.append_deltas_with(family_id, &deltas, &rows, None)).await?;
+            log.commit_new(by, family_id, &deltas, store.append_deltas_with(family_id, &deltas, &rows, None)).await?;
         }
         let covers = if family.log_len() >= crate::load::SNAPSHOT_EVERY {
             match crate::load::save_snapshot(&store, family_id, &mut family).await {
