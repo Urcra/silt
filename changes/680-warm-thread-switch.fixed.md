@@ -1,1 +1,1 @@
-- Switching to a thread already read is quicker, and leaving a long thread no longer stalls the page: a message's Markdown is parsed once and kept, and a folded turn, run or thought draws what it holds only once it's opened.
+- Switching to a thread already read is quicker: a message's Markdown is parsed once and kept, a thread's rows open at the sizes they were last drawn at, and a click on another thread is no longer held up while one still loading draws.
