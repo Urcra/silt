@@ -19,6 +19,8 @@ Most of what a start or a list needs is small: each family's `seq` and which thr
 
 **Viewers share a room's state.** The hosted app reads a family's deltas only to open one of its threads, its merge request or its pages, through one copy per set of readable deltas, held with the room and weighed with it. A search reads the families with docs or sheets, whose text isn't in the index.
 
+**One writer takes what pushes queue.** A push's deltas and the index rows it adds go to the server's writer, which takes everything waiting into one transaction, each push's deltas under a savepoint of their own, and answers each push once they're committed. Index rows are written after the push is answered; whoever reads the index (a search, a page of history, a purge) waits for what was queued before. A push no longer waits, holding its room, for the previous push's index to be written, which held every push behind the one before (#743).
+
 **A purge rebuilds only the families it touches**: their deltas, digests and index rows, and the blob references.
 
 ## Consequences

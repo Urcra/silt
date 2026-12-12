@@ -586,7 +586,26 @@ async fn history_page(server: &Server, browser: &Browser, id: &str, page: &Page)
         drop(server.room(row.family).await);
     }
     server.indexed().await;
-    kept_page(server, row.id, page).await
+    let kept = kept_page(server, row.id, page).await?;
+    if !page.whole {
+        return Ok(kept);
+    }
+    // The index keeps entries as a page shows them; whole ones, as a
+    // picture's own URL asks for, are read from the room over the same range.
+    let Some(slot) = server.room(row.family).await else {
+        return Ok(kept);
+    };
+    let Some(history) = slot.index.history(row.id) else {
+        return Ok(kept);
+    };
+    let from = kept.from.unwrap_or(0);
+    let entries = kept
+        .entries
+        .iter()
+        .zip(history.entries.iter().skip(from))
+        .map(|(shown, (_, whole))| HistoryEntry { index: shown.index, rewound: shown.rewound, ..whole.clone() })
+        .collect();
+    Ok(HistoryPage { entries, ..kept })
 }
 
 /// A page of a thread's own history from the rows the index keeps of it,
@@ -653,7 +672,6 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let entry = read(&row.entry)?;
-        let entry = if page.whole { entry } else { silt_proto::view::cut_for_page(&entry) };
         entries.push(HistoryEntry { index: count(row.idx), rewound: row.rewound != 0, ..entry });
     }
     let tasks = sqlx::query_scalar!(
@@ -664,7 +682,7 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
     .fetch_all(server.db())
     .await?
     .iter()
-    .map(|entry| read(entry).map(|entry| silt_proto::view::cut_for_page(&entry)))
+    .map(|entry| read(entry))
     .collect::<Result<Vec<_>, _>>()?;
     Ok(HistoryPage { thread: thread.to_string(), total, entries, from: Some(offset), version: Some(version), tasks })
 }
