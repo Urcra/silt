@@ -18,8 +18,8 @@ use super::daemon::idle;
 use crate::budgets::{
     self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
     REAL_MEMORY_HEAVIEST, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM,
-    REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS,
-    Verdict,
+    REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_START_AGENT,
+    REAL_START_FILES, REAL_THREADS, Verdict,
 };
 use crate::daemon::{Daemon, Home};
 use crate::generate::{self, Generated, GeneratedThread, Scale};
@@ -32,6 +32,9 @@ const FIRST_PAGE: &str = "history?tail=50";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A word in most generated threads.
 const SEARCHED: &str = "frontier";
+/// How long after a search the thread list is asked, for the search to
+/// have reached the daemon.
+const SEARCH_UNDER_WAY: Duration = Duration::from_millis(50);
 /// The most lines of the daemon's log printed for a budget over its limit.
 const LOG_LINES: usize = 40;
 
@@ -195,7 +198,17 @@ async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<Be
     run.times.insert(REAL_THREADS, api.time("/api/threads").await?);
     run.times.insert(REAL_PROJECTS, api.time("/api/projects").await?);
     run.times.insert(REAL_INBOX, api.time("/api/inbox").await?);
-    run.times.insert(REAL_SEARCH, api.time(&format!("/api/search?q={SEARCHED}")).await?);
+    // The thread list asked once the search is under way waits for nothing
+    // the search does (ADR 0176).
+    let search = format!("/api/search?q={SEARCHED}");
+    let searching = api.time(&search);
+    let meanwhile = async {
+        tokio::time::sleep(SEARCH_UNDER_WAY).await;
+        api.time("/api/threads").await
+    };
+    let (searched, meanwhile) = tokio::join!(searching, meanwhile);
+    run.times.insert(REAL_SEARCH, searched?);
+    run.times.insert(REAL_SEARCH_THREADS, meanwhile?);
     if last {
         run.idle = Some(idle(&daemon)?);
     }

@@ -509,6 +509,8 @@ pub struct Core {
     /// Threads' history entries, as of the length of the family's log they
     /// were read at, and where they changed between the readings before.
     pub(crate) history_cache: Mutex<HashMap<ThreadId, crate::history::Kept>>,
+    /// Threads read for searches, off the core (ADR 0176).
+    pub(crate) search_reads: crate::search::SharedReads,
     watchers: Arc<Watchers>,
     /// A listing of a checkout's whole worktree taken while the hook that
     /// will compare it loads, for that comparison to take.
@@ -1096,6 +1098,7 @@ impl Core {
             settling: HashSet::new(),
             draining: HashSet::new(),
             history_cache: Mutex::default(),
+            search_reads: Arc::default(),
             views,
             prelisted: None,
             listed_unchanged: None,
@@ -1815,9 +1818,7 @@ impl Core {
                     self.find_thread(&thread).and_then(|thread| self.diff_turns(thread, turns, base.as_deref(), only, hide)),
                 )
             }
-            Request::Search { query, limit, filters } => {
-                to_response(self.search(&query, limit, &filters).await.map(|results| self.scoped_results(results)))
-            }
+            Request::Search { query, limit, filters } => return self.search(query, limit, filters, reply),
             Request::Reload => {
                 self.remotes = remote::load_sign_ins(&self.data_dir).into_iter().map(Remote::new).collect();
                 let fresh = redactor(&self.data_dir);
@@ -3833,10 +3834,6 @@ impl Core {
 
     pub(crate) fn thread_records(&self) -> &HashMap<ThreadId, ThreadRecord> {
         &self.threads
-    }
-
-    pub(crate) fn store(&self) -> &Store {
-        &self.store
     }
 
     /// The thread whose id starts or ends with `prefix` (ids are shown by
