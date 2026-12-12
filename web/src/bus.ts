@@ -6,6 +6,7 @@ import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { abortReads, token, type BusEvent } from './api'
 import { historyKey } from './historyLoad'
+import { letGo } from './opened'
 import { tell } from './pageLog'
 import { keys } from './query'
 import { apiUrl, hosted } from './served'
@@ -374,6 +375,9 @@ export function useBusInvalidation() {
     [queries],
   )
   useBusEvents((event) => {
+    // What a thread's opening asked for in one answer is read on its own from now on (ADR 0195).
+    if ('thread' in event && typeof event.thread === 'string') letGo(event.thread)
+    else if (event.event === 'lagged' || event.event === 'approvals') letGo()
     switch (event.event) {
       case 'threads':
         refetch(keys.threads)

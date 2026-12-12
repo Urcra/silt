@@ -18,6 +18,7 @@ import {
 } from 'react'
 import {
   api,
+  openThread,
   short,
   type CommentView,
   type AgentStatus,
@@ -29,7 +30,7 @@ import {
 } from '../api'
 import { isChat } from '../chats'
 import { CloudSession } from './Cloud'
-import { useTopic, useWarm } from '../bus'
+import { useTopic, useWarm, warm } from '../bus'
 import { readWhole } from '../diffParse'
 import { useHideGit, useHideOthers, useShared } from '../hideGit'
 import { useHistory } from '../historyLoad'
@@ -2635,6 +2636,11 @@ export function ThreadView({ id }: { id: string }) {
   // Subscribed before its reads go out, once its full id is known, so none of them needs reading again for what
   // changed before the subscription (#682).
   const subscribed = history.data?.thread ?? full ?? null
+  // A thread not kept current while away is read as it opens in one answer per side, rather than a read per part
+  // (ADR 0195). Before `useWarm`, which stops keeping it warm once shown.
+  useEffect(() => {
+    if (subscribed && !warm.has(subscribed)) openThread(subscribed)
+  }, [subscribed])
   useWarm(subscribed)
   useTopic(subscribed ? `thread:${subscribed}` : null)
   useShown('thread', history.data?.thread ?? null, history.data !== undefined, true)
