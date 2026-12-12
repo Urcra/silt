@@ -316,10 +316,17 @@ impl Index<&FamilyId> for Families {
 /// own, so a reader can wait for one without the core's runtime.
 #[derive(Clone)]
 pub(crate) struct Loader {
-    /// What someone waits for: a side, or a request. These go first.
-    urgent: mpsc::UnboundedSender<Job>,
-    /// What's loaded ahead of work no one waits on, as a start's rescans.
-    later: mpsc::UnboundedSender<Job>,
+    /// What someone waits for: a side, or a request. These go first, to
+    /// the small lane, which passes on those of large families.
+    urgent: mpsc::UnboundedSender<Queued>,
+    /// What's loaded ahead of work no one waits on, as a start's rescans,
+    /// in the large lane, one at a time as before.
+    later: mpsc::UnboundedSender<Queued>,
+    /// The family the small lane is on, and the large lane.
+    small_on: OnLane,
+    large_on: OnLane,
+    /// What someone waits for, sent and not yet loaded or passed on.
+    urgent_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// Counts the jobs asked for, to tell which came before a load.
     asked: Arc<AtomicU64>,
     loads: Arc<Loads>,
@@ -355,6 +362,8 @@ struct Job {
     urgent: bool,
     /// When it was asked for, as [`Loader::asked`] counts.
     asked: u64,
+    /// When it was asked for, to tell how long it waited in the queue.
+    queued: Instant,
 }
 
 #[derive(Debug)]
@@ -371,83 +380,191 @@ pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
     pub(crate) histories: Vec<WholeRead>,
 }
 
+/// A family storing less than this, in fewer deltas than
+/// [`SMALL_FAMILY_DELTAS`], loads in the small lane, so a small thread's
+/// page never waits behind the longest family's load (#713). At most one
+/// load of each lane runs at once: a large one as before, and one of at
+/// most this much beside it.
+const SMALL_FAMILY_BYTES: u64 = 16 << 20;
+
+/// Decoding takes time by the delta as well as by the byte: 104,000 deltas
+/// of text store under 16 MiB and take 190 ms to load.
+const SMALL_FAMILY_DELTAS: u64 = 5_000;
+
+/// A job that waited this long in its lane's queue is logged, with the
+/// family its lane was on when it was queued (ADR 0173).
+const SLOW_QUEUE: Duration = Duration::from_millis(100);
+
+/// Which of the loader's lanes loads a family, by what it stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Small,
+    Large,
+}
+
+impl Lane {
+    fn of(deltas: u64, stored: u64) -> Self {
+        if deltas < SMALL_FAMILY_DELTAS && stored < SMALL_FAMILY_BYTES { Self::Small } else { Self::Large }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Large => "large",
+        }
+    }
+}
+
+/// The family a lane is on, if any.
+type OnLane = Arc<std::sync::Mutex<LaneState>>;
+
+/// The family a lane is loading, and the threads whose histories those
+/// who joined the load want read in it.
+#[derive(Default)]
+struct LaneState {
+    family: Option<FamilyId>,
+    joined: Vec<ThreadId>,
+}
+
+fn on_lane(on: &OnLane) -> std::sync::MutexGuard<'_, LaneState> {
+    on.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A job as its lane got it: with the family the lane was on then, which
+/// it waits behind.
+#[derive(Debug)]
+struct Queued {
+    job: Job,
+    behind: Option<FamilyId>,
+}
+
+fn runtime() -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            warn!(%error, "families can't be loaded on demand");
+            None
+        }
+    }
+}
+
+/// Which lane a family loads in, from how many deltas it stores and, for
+/// one of few, in how many bytes.
+async fn lane_of(store: &Store, family: FamilyId) -> Lane {
+    let deltas = match store.position(family).await {
+        Ok(last) => last.map_or(0, |last| u64::try_from(last + 1).unwrap_or_default()),
+        Err(_) => return Lane::Large,
+    };
+    if deltas >= SMALL_FAMILY_DELTAS {
+        return Lane::Large;
+    }
+    Lane::of(deltas, store.stored_size(family).await.unwrap_or(u64::MAX))
+}
+
+/// What the lanes share: the counts, and each family's last urgent load,
+/// by the count of jobs asked for when it was done.
+#[derive(Clone)]
+struct Shared {
+    counted: Arc<Loads>,
+    asked: Arc<AtomicU64>,
+    loaded_urgently: Arc<std::sync::Mutex<HashMap<FamilyId, u64>>>,
+    /// What someone waits for that the small lane hasn't loaded or passed
+    /// on yet. While there's any, the large lane starts nothing no one waits
+    /// for, as one loader did: a start's rescans would take the cores from
+    /// it, and leave what's passed on waiting behind them.
+    urgent: Arc<std::sync::atomic::AtomicUsize>,
+    /// Told when none is left.
+    settled: Arc<tokio::sync::Notify>,
+}
+
+impl Shared {
+    fn urgent_done(&self) {
+        if self.urgent.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.settled.notify_one();
+        }
+    }
+}
+
 impl Loader {
+    /// The loader's two lanes, each a thread with its own store connection:
+    /// the small lane takes what someone waits for, loads it if its family
+    /// is small, and else passes it to the large lane, which loads those
+    /// first and then what no one waits for.
     pub(crate) fn start(data_dir: &Path, loads: Arc<Loads>) -> std::io::Result<Self> {
-        let (urgent, mut urgent_queue) = mpsc::unbounded_channel::<Job>();
-        let (later, mut later_queue) = mpsc::unbounded_channel::<Job>();
-        let dir = data_dir.to_owned();
-        let counted = Arc::clone(&loads);
+        let (urgent, mut urgent_queue) = mpsc::unbounded_channel::<Queued>();
+        let (later, mut later_queue) = mpsc::unbounded_channel::<Queued>();
+        let (passed, mut passed_queue) = mpsc::unbounded_channel::<Queued>();
         let asked = Arc::new(AtomicU64::new(0));
-        let asked_so_far = Arc::clone(&asked);
-        std::thread::Builder::new().name("silt-loader".into()).spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    warn!(%error, "families can't be loaded on demand");
-                    return;
-                }
-            };
+        let urgent_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Shared {
+            counted: Arc::clone(&loads),
+            asked: Arc::clone(&asked),
+            loaded_urgently: Arc::default(),
+            urgent: Arc::clone(&urgent_pending),
+            settled: Arc::default(),
+        };
+        let (small_on, large_on): (OnLane, OnLane) = (Arc::default(), Arc::default());
+
+        let (dir, on, large, lane_shared) = (data_dir.to_owned(), Arc::clone(&small_on), Arc::clone(&large_on), shared.clone());
+        std::thread::Builder::new().name("silt-loader-small".into()).spawn(move || {
+            let Some(runtime) = runtime() else { return };
             runtime.block_on(async move {
                 let store = Store::open(&dir).await;
-                // Each family's last urgent load, by the count of jobs asked
-                // for when it was done.
-                let mut loaded_urgently: HashMap<FamilyId, u64> = HashMap::new();
-                loop {
-                    let job = tokio::select! {
-                        biased;
-                        Some(job) = urgent_queue.recv() => job,
-                        Some(job) = later_queue.recv() => job,
-                        else => break,
-                    };
-                    // Someone asked for it meanwhile, and its urgent load
-                    // already answered whoever waited for this one too.
-                    if answered_already(&job, loaded_urgently.get(&job.family).copied()) {
-                        if let Reply::Later(reply) = job.reply {
-                            let _ = reply.send(Fetched { result: Err(CoreError::LoadedAlready), histories: Vec::new() });
-                        }
+                while let Some(queued) = urgent_queue.recv().await {
+                    if let Ok(store) = &store
+                        && lane_of(store, queued.job.family).await == Lane::Large
+                    {
+                        let behind = on_lane(&large).family;
+                        let _ = passed.send(Queued { job: queued.job, behind });
+                        lane_shared.urgent_done();
                         continue;
                     }
-                    counted.loading(job.family);
-                    let began = Instant::now();
-                    let loaded = match &store {
-                        Ok(store) => {
-                            let repo = job.root.as_deref().and_then(|root| Repo::discover(root).ok());
-                            load::family_unread(store, job.family, repo.as_ref()).await
-                        }
-                        Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
-                    };
-                    let histories = match (&store, &loaded) {
-                        (Ok(store), Ok(Loaded::Projected { family, .. })) if !job.threads.is_empty() => {
-                            read_histories(store, job.family, family, &job.threads).await
-                        }
-                        _ => Vec::new(),
-                    };
-                    let took = began.elapsed();
-                    if took >= SLOW_LOAD {
-                        let size = match &store {
-                            Ok(store) => store.family_size(job.family).await.ok(),
-                            Err(_) => None,
-                        };
-                        info!(family = %job.family, ms = took.as_millis(), size, waited = job.urgent, "a family took a while to load");
-                    }
-                    if job.urgent {
-                        loaded_urgently.insert(job.family, asked_so_far.load(Ordering::Relaxed));
-                    }
-                    let fetched = Fetched { result: loaded, histories };
-                    counted.idle();
-                    match job.reply {
-                        Reply::Waiting(reply) => {
-                            let _ = reply.send(fetched);
-                        }
-                        Reply::Later(reply) => {
-                            counted.ahead();
-                            let _ = reply.send(fetched);
-                        }
-                    }
+                    run_job(Lane::Small, &store, queued, &on, &lane_shared).await;
+                    lane_shared.urgent_done();
                 }
             });
         })?;
-        Ok(Self { urgent, later, asked, loads })
+
+        let (dir, on) = (data_dir.to_owned(), Arc::clone(&large_on));
+        std::thread::Builder::new().name("silt-loader-large".into()).spawn(move || {
+            let Some(runtime) = runtime() else { return };
+            runtime.block_on(async move {
+                let store = Store::open(&dir).await;
+                loop {
+                    let queued = if shared.urgent.load(Ordering::SeqCst) == 0 {
+                        tokio::select! {
+                            biased;
+                            Some(queued) = passed_queue.recv() => queued,
+                            Some(queued) = later_queue.recv() => queued,
+                            else => break,
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            Some(queued) = passed_queue.recv() => queued,
+                            () = shared.settled.notified() => continue,
+                        }
+                    };
+                    run_job(Lane::Large, &store, queued, &on, &shared).await;
+                }
+            });
+        })?;
+        Ok(Self { urgent, later, small_on, large_on, urgent_pending, asked, loads })
+    }
+
+    /// Joins the family's load if a lane is on it now, to have `threads`'
+    /// histories read in it too: whoever wants it next waits for that load
+    /// rather than asking for another, and its history read in yet another
+    /// copy (#713). False when no lane is on it.
+    pub(crate) fn join(&self, family: FamilyId, threads: &[ThreadId]) -> bool {
+        for on in [&self.small_on, &self.large_on] {
+            let mut state = on_lane(on);
+            if state.family == Some(family) {
+                state.joined.extend_from_slice(threads);
+                return true;
+            }
+        }
+        false
     }
 
     fn ask(&self) -> u64 {
@@ -458,9 +575,18 @@ impl Loader {
     fn load_blocking(&self, family: FamilyId, root: Option<PathBuf>) -> Result<Fetched, CoreError> {
         let began = Instant::now();
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
-        self.urgent
-            .send(Job { family, root, threads: Vec::new(), reply: Reply::Waiting(reply), urgent: true, asked: self.ask() })
-            .map_err(|_| CoreError::Invalid("the loader stopped".into()))?;
+        let job = Job {
+            family,
+            root,
+            threads: Vec::new(),
+            reply: Reply::Waiting(reply),
+            urgent: true,
+            asked: self.ask(),
+            queued: Instant::now(),
+        };
+        let behind = on_lane(&self.small_on).family;
+        self.urgent_pending.fetch_add(1, Ordering::SeqCst);
+        self.urgent.send(Queued { job, behind }).map_err(|_| CoreError::Invalid("the loader stopped".into()))?;
         let fetched = answer.recv().map_err(|_| CoreError::Invalid("the loader stopped".into()));
         let waited = began.elapsed();
         self.loads.waited(waited);
@@ -480,9 +606,86 @@ impl Loader {
     ) -> oneshot::Receiver<Fetched> {
         let (reply, answer) = oneshot::channel();
         let urgent = waits == Waits::Someone;
-        let queue = if urgent { &self.urgent } else { &self.later };
-        let _ = queue.send(Job { family, root, threads, reply: Reply::Later(reply), urgent, asked: self.ask() });
+        let (queue, on) = if urgent { (&self.urgent, &self.small_on) } else { (&self.later, &self.large_on) };
+        let job = Job { family, root, threads, reply: Reply::Later(reply), urgent, asked: self.ask(), queued: Instant::now() };
+        let behind = on_lane(on).family;
+        if urgent {
+            self.urgent_pending.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = queue.send(Queued { job, behind });
         answer
+    }
+}
+
+/// Loads a job's family in `lane`, reads the histories it asks for, and
+/// answers it, noting how long it waited in the lane's queue.
+async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queued: Queued, on: &OnLane, shared: &Shared) {
+    let Queued { job, behind } = queued;
+    // Someone asked for it meanwhile, and its urgent load already answered
+    // whoever waited for this one too.
+    let last_urgent = shared.loaded_urgently.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&job.family).copied();
+    if answered_already(&job, last_urgent) {
+        if let Reply::Later(reply) = job.reply {
+            let _ = reply.send(Fetched { result: Err(CoreError::LoadedAlready), histories: Vec::new() });
+        }
+        return;
+    }
+    let queued = job.queued.elapsed();
+    on_lane(on).family = Some(job.family);
+    shared.counted.loading(job.family);
+    let began = Instant::now();
+    let loaded = match store {
+        Ok(store) => {
+            let repo = job.root.as_deref().and_then(|root| Repo::discover(root).ok());
+            load::family_unread(store, job.family, repo.as_ref()).await
+        }
+        Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
+    };
+    // The threads asked for, then those of whoever joined the load, until
+    // none is left to join: the lane is let go of with none left.
+    let mut histories = Vec::new();
+    let mut threads = job.threads.clone();
+    loop {
+        if let (Ok(store), Ok(Loaded::Projected { family, .. })) = (store, &loaded)
+            && !threads.is_empty()
+        {
+            histories.extend(read_histories(store, job.family, family, &threads).await);
+        }
+        let mut state = on_lane(on);
+        threads = std::mem::take(&mut state.joined);
+        threads.retain(|thread| !histories.iter().any(|whole: &WholeRead| whole.thread == *thread));
+        if threads.is_empty() {
+            state.family = None;
+            break;
+        }
+    }
+    let took = began.elapsed();
+    let (family, lane_name, queued_ms, ms) = (job.family, lane.name(), queued.as_millis(), took.as_millis());
+    if took >= SLOW_LOAD {
+        let size = match store {
+            Ok(store) => store.family_size(job.family).await.ok(),
+            Err(_) => None,
+        };
+        info!(%family, ms, queued_ms, lane = lane_name, size, waited = job.urgent, "a family took a while to load");
+    }
+    if queued >= SLOW_QUEUE {
+        let behind = behind.map(|behind| behind.to_string());
+        info!(%family, queued_ms, ms, lane = lane_name, behind, waited = job.urgent, "a family's load waited in the loader's queue");
+    }
+    if job.urgent {
+        let asked = shared.asked.load(Ordering::Relaxed);
+        shared.loaded_urgently.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(job.family, asked);
+    }
+    let fetched = Fetched { result: loaded, histories };
+    shared.counted.idle(job.family);
+    match job.reply {
+        Reply::Waiting(reply) => {
+            let _ = reply.send(fetched);
+        }
+        Reply::Later(reply) => {
+            shared.counted.ahead();
+            let _ = reply.send(fetched);
+        }
     }
 }
 
@@ -492,7 +695,24 @@ mod tests {
 
     fn job(urgent: bool, asked: u64) -> Job {
         let (reply, _) = oneshot::channel();
-        Job { family: FamilyId(1), root: None, threads: Vec::new(), reply: Reply::Later(reply), urgent, asked }
+        Job {
+            family: FamilyId(1),
+            root: None,
+            threads: Vec::new(),
+            reply: Reply::Later(reply),
+            urgent,
+            asked,
+            queued: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_family_storing_little_loads_beside_a_large_ones_load() {
+        assert_eq!(Lane::of(0, 0), Lane::Small);
+        assert_eq!(Lane::of(SMALL_FAMILY_DELTAS - 1, SMALL_FAMILY_BYTES - 1), Lane::Small);
+        assert_eq!(Lane::of(SMALL_FAMILY_DELTAS - 1, SMALL_FAMILY_BYTES), Lane::Large, "large tool results");
+        assert_eq!(Lane::of(SMALL_FAMILY_DELTAS, 1 << 20), Lane::Large, "many short deltas");
+        assert_eq!(Lane::of(u64::MAX, u64::MAX), Lane::Large, "one whose size couldn't be read");
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl Core {
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let began = std::time::Instant::now();
         let (repo, base) = self.prepare_thread(thread, cwd, here).await?;
-        self.note_since("prepare_ms", began);
+        self.pulse.note_since("prepare_ms", began);
         if chat_folder.is_some() {
             self.bind_chat_folder(thread, repo.root()).await?;
         }
@@ -47,15 +47,10 @@ impl Core {
         let here = here || repo.is_folder();
         let began = std::time::Instant::now();
         self.take_lease(thread).await?;
-        self.note_since("lease_ms", began);
+        self.pulse.note_since("lease_ms", began);
         let resumed = self.check_out(thread, &repo, base, here, false, target).await?;
         self.warn_of_others_work(thread, thread).await;
         Ok(resumed)
-    }
-
-    /// Notes how long a step of a slow turn took, for the daemon's log.
-    fn note_since(&self, step: &'static str, began: std::time::Instant) {
-        self.pulse.note(step, u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX));
     }
 
     /// Starts a fork of a thread on this machine (ADR 0010), with the
@@ -70,15 +65,35 @@ impl Core {
         private: bool,
         turn: Option<usize>,
     ) -> Result<Resumed, CoreError> {
+        let started = self.fork_start(selector, cwd, here, agent, private, turn).await?;
+        let place = started.place()?;
+        self.fork_finish(started, place).await
+    }
+
+    /// A fork's first part: its family ready in the clone and the fork
+    /// recorded, before its checkout is made.
+    pub(crate) async fn fork_start(
+        &mut self,
+        selector: &str,
+        cwd: &Path,
+        here: bool,
+        agent: Option<&str>,
+        private: bool,
+        turn: Option<usize>,
+    ) -> Result<ForkStarted, CoreError> {
         let target = agent.map(resolve_agent).transpose()?;
         let source = self.find_thread(selector)?;
         // A chat's fork gets a folder of its own (ADR 0059).
         let chat_folder = self.is_chat(source).then(|| self.new_chat_folder_for(source)).transpose()?;
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
+        let since = std::time::Instant::now();
         let (repo, base) = self.prepare_thread(source, cwd, here).await?;
+        self.pulse.note_since("prepare_ms", since);
         let here = here || repo.is_folder();
         // A fork starts from the source's files as they are.
+        let since = std::time::Instant::now();
         self.files_recorded(source).await;
+        self.pulse.note_since("recorded_ms", since);
         let at = match turn {
             Some(turn) => {
                 let ended = self.turn_ended(source, turn).await?;
@@ -86,15 +101,27 @@ impl Core {
             }
             None => None,
         };
+        let since = std::time::Instant::now();
         let fork = self.fork_thread_at(source, at, private.then_some(silt_proto::Visibility::Private)).await?;
         if chat_folder.is_some() {
             self.bind_chat_folder(fork, repo.root()).await?;
         }
         self.register_thread_now(fork).await?;
         self.take_lease(fork).await?;
-        let mut resumed = self.check_out(fork, &repo, base, here, true, target).await?;
+        self.pulse.note_since("forked_ms", since);
+        Ok(ForkStarted { source, fork, root: repo.root().to_owned(), base, here, target })
+    }
+
+    /// A fork's last part, once its checkout's place is made: the checkout
+    /// written and its agent's session restored.
+    pub(crate) async fn fork_finish(&mut self, started: ForkStarted, place: PathBuf) -> Result<Resumed, CoreError> {
+        let ForkStarted { source, fork, root, here, target, .. } = started;
+        let repo = Repo::discover(&root)?;
+        let mut resumed = self.check_out_at(fork, &repo, place, here, true, target).await?;
+        let since = std::time::Instant::now();
         resumed.unrestored = self.bring_unread(source, fork).await?;
         resumed.unrestored.extend(self.not_kept_in(fork).await);
+        self.pulse.note_since("unrestored_ms", since);
         self.warn_of_others_work(source, fork).await;
         Ok(resumed)
     }
@@ -250,17 +277,19 @@ impl Core {
             return Err(CoreError::Invalid("--here needs a clean working tree".into()));
         }
 
-        let began = std::time::Instant::now();
+        let since = std::time::Instant::now();
         self.catch_up(record.family).await?;
-        self.note_since("catch_up_ms", began);
+        self.pulse.note_since("catch_up_ms", since);
+        let since = std::time::Instant::now();
         let base = self.genesis_commit(record.family)?;
         if let Some(base) = base {
             self.ensure_commit(&repo, record.family, thread, base).await?;
         }
+        self.pulse.note_since("commit_ms", since);
         self.fetch_text_bases(record.family).await?;
         let began = std::time::Instant::now();
         self.project_family(record.family, &repo)?;
-        self.note_since("project_ms", began);
+        self.pulse.note_since("project_ms", began);
         // A chat's folder is bound by whoever picked it, as a fork's isn't its source's.
         if record.repo_root.as_os_str().is_empty() && !silt_types::is_chat(&record.repo) {
             let updated = ThreadRecord { repo_root: repo.root().to_owned(), ..record };
@@ -282,25 +311,34 @@ impl Core {
         as_fork: bool,
         target: Option<&'static dyn Agent>,
     ) -> Result<Resumed, CoreError> {
+        let checkout_path = checkout_place(repo, thread, base, here)?;
+        self.check_out_at(thread, repo, checkout_path, here, as_fork, target).await
+    }
+
+    /// [`Self::check_out`] once its place, `checkout_path`, is made.
+    async fn check_out_at(
+        &mut self,
+        thread: ThreadId,
+        repo: &Repo,
+        checkout_path: PathBuf,
+        here: bool,
+        as_fork: bool,
+        target: Option<&'static dyn Agent>,
+    ) -> Result<Resumed, CoreError> {
         let family = self.threads[&thread].family;
-        let checkout_path = if here {
-            if let Some(base) = base {
-                repo.git(&["checkout", "-q", "--detach", &base.to_string()], None)?;
-            }
-            repo.root().to_owned()
-        } else {
-            managed_checkout_path(repo, thread, base)?
-        };
-        let began = std::time::Instant::now();
+        let since = std::time::Instant::now();
         self.import_tree_if_missing(thread, repo).await?;
+        self.pulse.note_since("import_ms", since);
+        let since = std::time::Instant::now();
         let checkout_id = self.attach_checkout(thread, &checkout_path, !here).await?;
-        self.note_since("attach_ms", began);
-        let began = std::time::Instant::now();
+        self.pulse.note_since("attach_ms", since);
+        let since = std::time::Instant::now();
         self.materialize(checkout_id).await?;
-        self.note_since("materialize_ms", began);
-        let began = std::time::Instant::now();
+        self.pulse.note_since("materialize_ms", since);
+
+        let since = std::time::Instant::now();
         let restored = self.restore_session(thread, family, (checkout_id, &checkout_path), as_fork, target).await?;
-        self.note_since("restore_ms", began);
+        self.pulse.note_since("restore_ms", since);
         let (agent, agent_cwd, start) = match restored {
             Some(restored) => (Some(restored.agent), restored.agent_cwd, Some(restored.start)),
             None => (target, checkout_path.clone(), None),
@@ -452,6 +490,9 @@ impl Core {
     }
 
     pub(crate) fn genesis_commit(&self, family: FamilyId) -> Result<Option<GitOid>, CoreError> {
+        if let Some(held) = self.families.get(&family) {
+            return Ok(held.commit_marks().iter().find(|mark| mark.genesis).map(|mark| mark.commit));
+        }
         Ok(self.local_log(family).iter().find_map(|delta| match &delta.op {
             Op::Git(GitOp::Genesis { commit, .. }) => Some(*commit),
             _ => None,
@@ -974,6 +1015,37 @@ fn relative_cwd(cwd: &str, checkout_root: &str) -> PathBuf {
         relative.to_owned()
     } else {
         PathBuf::new()
+    }
+}
+
+/// Makes the place a thread is checked out in: a managed checkout at its
+/// base, or the clone itself detached at it with `here`. Checking out a
+/// large project's files takes a while, so a fork does it between its
+/// sides' turns (#667).
+fn checkout_place(repo: &Repo, thread: ThreadId, base: Option<GitOid>, here: bool) -> Result<PathBuf, CoreError> {
+    if !here {
+        return managed_checkout_path(repo, thread, base);
+    }
+    if let Some(base) = base {
+        repo.git(&["checkout", "-q", "--detach", &base.to_string()], None)?;
+    }
+    Ok(repo.root().to_owned())
+}
+
+/// A fork recorded, its checkout's place still to make.
+pub(crate) struct ForkStarted {
+    source: ThreadId,
+    fork: ThreadId,
+    root: PathBuf,
+    base: Option<GitOid>,
+    here: bool,
+    target: Option<&'static dyn Agent>,
+}
+
+impl ForkStarted {
+    /// Makes the fork's checkout's place, blocking.
+    pub(crate) fn place(&self) -> Result<PathBuf, CoreError> {
+        checkout_place(&Repo::discover(&self.root)?, self.fork, self.base, self.here)
     }
 }
 

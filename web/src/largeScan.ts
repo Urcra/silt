@@ -4,15 +4,9 @@ import { sizeOf } from './handoff'
 import { keys } from './query'
 import { hosted } from './served'
 
-/** The daemon's warnings, asked now and then: a scan's warning comes while capture goes on. */
+/** The daemon's warnings, read again when the bus says they changed: a scan's warning comes while capture goes on. */
 export function useLargeScans() {
-  return useQuery({
-    queryKey: keys.largeScans,
-    queryFn: api.largeScans,
-    enabled: !hosted(),
-    refetchInterval: 15_000,
-    retry: false,
-  })
+  return useQuery({ queryKey: keys.largeScans, queryFn: api.largeScans, enabled: !hosted(), retry: false })
 }
 
 /** A count as people read it: `41,203`. */
