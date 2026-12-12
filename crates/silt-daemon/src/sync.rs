@@ -495,8 +495,19 @@ impl Core {
             let inodes: Vec<InodeId> = if merged {
                 self.families[&family_id].tree().inodes()
             } else {
-                deltas.iter().filter(|delta| !checkout.bridge.is_own(delta)).filter_map(touched_inode).collect()
+                // Most of what the agent's side takes in is the conversation,
+                // and edits one file many times over.
+                let mut seen = HashSet::new();
+                deltas
+                    .iter()
+                    .filter(|delta| !checkout.bridge.is_own(delta))
+                    .filter_map(touched_inode)
+                    .filter(|inode| seen.insert(*inode))
+                    .collect()
             };
+            if inodes.is_empty() {
+                continue;
+            }
             let thread = checkout.record.thread;
             self.fetch_bases_of(family_id, thread, &inodes).await;
             let checkout = &self.checkouts[&id];
@@ -505,6 +516,9 @@ impl Core {
                 &mut RepoBases::new(&checkout.repo, self.store.blobs()),
                 inodes,
             );
+            if actions.is_empty() {
+                continue;
+            }
             let again = self.perform(id, actions).await?;
             self.ingest_changed_meanwhile(id, again).await?;
         }
