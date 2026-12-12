@@ -152,8 +152,10 @@ impl Server {
                 slots.insert(*family, slot);
             }
         }
+        // What pushes to these families queued is written before they're
+        // indexed again; none can queue more while their rooms are held.
+        self.indexed().await;
         let mut purged = self.shared.purged.lock().await;
-        let _indexing = self.shared.indexing.lock().await;
         let mut now_purged = purged.clone();
         now_purged.extend(threads.iter().map(|(thread, _)| *thread));
         // What changes in memory is decided here and done only after the
