@@ -82,6 +82,21 @@ What they say:
 
 The folder of 191,000 files (#684) was added after the two runs; its rows are from two runs of its own.
 
+## The hosted app
+**`web/e2e/hosted.spec.ts`** (project `hosted`) measures the hosted app (`/app/`) the same way: `hosted-fixture.sh` starts a server, signs a machine in with a copy of the store and pushes it all (`silt sync --once`, 257,000 deltas in about 17 s), and the spec signs in from the browser. At no added latency, then at 50 and at 100 ms a round trip (CDP's network emulation, which adds the latency to each request), it times the first load to the sidebar's threads, five cold and six warm switches, and opening the heaviest and the longest, reported as `web.hosted.<rtt>ms.*` against the local daemon's limits: switching to work from another machine through the hosted app should feel as instant.
+
+On a cloud session's machine, on a perf build of `main` with #692, #696, #697 and #712 merged, two runs, beside the local daemon's on the same build:
+
+| Part | 0 ms | 50 ms | 100 ms | Local daemon |
+|---|---|---|---|---|
+| sidebar listed | 697–857 ms | 600–680 ms | 492–690 ms | 292–509 ms |
+| cold switch | 103–140 ms | 116–120 ms | 158–168 ms | 179 ms |
+| warm switch | 103–124 ms | 94–96 ms | 158–164 ms | 95 ms |
+| heaviest drawn | 125–132 ms | 121–143 ms | 170–196 ms | 163 ms |
+| longest drawn | 128–139 ms | 102–167 ms | 164–169 ms | 200 ms |
+
+The hosted app keeps up: a switch costs about one round trip more than its page's answer, as the hosted app asks for less per switch (no agents, approvals or checkouts) and its server answers a page in 10 to 20 ms. A warm switch costs a round trip the daemon's doesn't, as a hosted page keeps no thread warm (ADR 0127); past 100 ms a round trip, keeping them would be what holds a switch under 100 ms.
+
 ## Consequences
 - What a person sees on a real-sized store is in every gate's output, with where the time goes: the daemon's answer or the page.
 - The gate's perf part takes about four minutes more on a cloud session's machine; it reuses the store `silt-bench` generated.

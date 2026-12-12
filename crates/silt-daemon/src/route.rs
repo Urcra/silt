@@ -19,6 +19,11 @@ pub(crate) enum Routed {
     Files,
     /// Both, in order.
     Carried,
+    /// The files' side, once the agent's side has pulled the thread it
+    /// names whole from its server, ahead of what else it has to do: the
+    /// files' side's turn then waits neither on the network nor behind the
+    /// agent's side's background sync (#665).
+    PulledFirst,
     /// The agent's side, once the files' side has done what was asked of
     /// it so far, or after as long as a prompt waits.
     Prompt,
@@ -66,10 +71,18 @@ impl Request {
             | Self::DiffStats { turn: None, .. }
             | Self::FileAt { .. }
             | Self::BrowserDeltas { .. }
-            | Self::Resume { .. }
             | Self::Pull { .. }
             | Self::Revert { .. } => Routed::Files,
+            Self::Resume { .. } => Routed::PulledFirst,
             _ => Routed::Agent,
+        }
+    }
+
+    /// The thread a request continues, which is pulled first.
+    fn continued(&self) -> Option<String> {
+        match self {
+            Self::Resume { thread, .. } => Some(thread.clone()),
+            _ => None,
         }
     }
 }
@@ -94,6 +107,11 @@ impl Door {
 
     fn reach(&self) -> Reach {
         Reach::new(self.events.clone())
+    }
+
+    /// The side reached through the queue that goes first.
+    fn ahead(&self) -> Reach {
+        Reach::new(self.views.clone())
     }
 }
 
@@ -137,6 +155,16 @@ impl Doors {
                         tokio::time::timeout(PROMPT_WAIT, files.call("route: prompt waits for files", |_| Box::pin(async {})))
                             .await;
                     agent.send(request, reply);
+                });
+                true
+            }
+            Routed::PulledFirst => {
+                let (agent, files) = (self.agent.ahead(), files.clone());
+                tokio::spawn(async move {
+                    if let Some(thread) = request.continued() {
+                        crate::resume::pull_first(&agent, thread).await;
+                    }
+                    files.send(request, reply);
                 });
                 true
             }
@@ -296,8 +324,15 @@ mod tests {
     fn a_request_is_answered_where_what_it_needs_is() {
         assert_eq!(Request::Threads.routed(), Routed::Agent);
         assert_eq!(Request::LargeScans.routed(), Routed::Files);
-        let stats =
-            Request::DiffStats { thread: "t".into(), turn: None, to_turn: None, base: None, hide_git: false, hide_others: false };
+        let stats = Request::DiffStats {
+            thread: "t".into(),
+            turn: None,
+            to_turn: None,
+            base: None,
+            hide_git: false,
+            hide_others: false,
+            page: Default::default(),
+        };
         assert_eq!(stats.routed(), Routed::Files, "a diff is read where the files are recorded");
         let of_a_turn = Request::DiffStats {
             thread: "t".into(),
@@ -306,6 +341,7 @@ mod tests {
             base: None,
             hide_git: false,
             hide_others: false,
+            page: Default::default(),
         };
         assert_eq!(of_a_turn.routed(), Routed::Agent, "where a turn ended is the agent's side's to say");
         let behind = Request::FilesBehind { thread: "t".into() };
@@ -314,5 +350,8 @@ mod tests {
         assert_eq!(hook.routed(), Routed::Agent, "a hook's mark is the conversation's; what it asks of files is sent on");
         let wrapped = Request::OnServer { server: "https://silt.example".into(), asking: Box::new(Request::LargeScans) };
         assert_eq!(wrapped.routed(), Routed::Files);
+        let resume = Request::Resume { thread: "t".into(), cwd: "/clone".into(), here: false, agent: None };
+        assert_eq!(resume.routed(), Routed::PulledFirst, "its thread is pulled before the files' side's turn");
+        assert_eq!(resume.continued().as_deref(), Some("t"));
     }
 }

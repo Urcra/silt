@@ -34,6 +34,12 @@ impl Waiting {
     pub(crate) fn loads(&self, family: &FamilyId) -> bool {
         self.0.contains_key(family)
     }
+
+    /// Whether no event waits for anything to load or be read.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty() && self.1.is_empty() && self.2.is_empty()
+    }
 }
 
 impl Core {

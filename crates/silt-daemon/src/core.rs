@@ -89,6 +89,7 @@ pub enum Event {
     Pushed {
         family: FamilyId,
         epoch: u64,
+        sent: crate::sync::Sent,
         generation: Option<u64>,
         outcome: Outcome,
         error: Option<String>,
@@ -341,6 +342,9 @@ pub struct Core {
     pub(crate) events: mpsc::UnboundedSender<Event>,
     /// The web UI's requests that only read what a page shows.
     pub(crate) views: Views,
+    /// Sync's work no one waits on, such as taking in a page of a first
+    /// sync: taken only when nothing else is queued (#745).
+    pub(crate) background: Views,
     pub(crate) data_dir: PathBuf,
     /// The servers this machine is signed in to, the default first (ADR 0032).
     pub(crate) remotes: Vec<Remote>,
@@ -458,6 +462,10 @@ pub struct Core {
     pub(crate) uploaded: std::sync::Arc<std::sync::Mutex<HashSet<BlobHash>>>,
     /// Large files, sent after their deltas (ADR 0121).
     pub(crate) deferred: crate::sync::DeferredUploads,
+    /// Pushes under way, a few at a time (#664).
+    pub(crate) pushes: crate::sync::Pushes,
+    /// Pulls of families behind their servers, a few at a time (#665).
+    pub(crate) pulls: crate::sync::Pulls,
     /// Checkout writes waiting for a blob being fetched (ADR 0121).
     pub(crate) fetches: crate::sync::BlobFetches,
     /// Large files being written into checkouts off the core.
@@ -520,6 +528,9 @@ pub struct Core {
     /// Files that vanished from each checkout, waiting a moment for the
     /// other half of a rename.
     rename_waits: HashMap<CheckoutId, Vec<RenameWait>>,
+    /// That moment, [`RENAME_WAIT`]: a test sets it to tell a rename's
+    /// halves from a delete and a create whatever a busy machine takes.
+    pub(crate) rename_wait: Duration,
     /// Checkouts whose files too recent to trust by their stat were left
     /// for a look once they settled, which reads those still recent.
     pub(crate) settling: HashSet<CheckoutId>,
@@ -528,8 +539,6 @@ pub struct Core {
     /// Threads' history entries, as of the length of the family's log they
     /// were read at, and where they changed between the readings before.
     pub(crate) history_cache: Mutex<HashMap<ThreadId, crate::history::Kept>>,
-    /// Threads read for searches, off the core (ADR 0176).
-    pub(crate) search_reads: crate::search::SharedReads,
     watchers: Arc<Watchers>,
     /// A listing of a checkout's whole worktree taken while the hook that
     /// will compare it loads, for that comparison to take.
@@ -854,10 +863,15 @@ impl Core {
         // Queued rather than done here, so the socket is already taking
         // requests while they run; they still come before any request.
         for checkout in core.checkouts.values().filter(|_| files) {
+            // What changed while no daemon watched dates from its files: an
+            // agent whose transcript marks its tools may have edited while
+            // this daemon started, its tool closed seconds before this look.
+            let id = checkout.record.id;
+            let noticed = if core.marks_from_transcripts(id) { core.newest_change(id) } else { None };
             let _ = core.events.send(Event::Changed {
-                checkout: checkout.record.id,
+                checkout: id,
                 paths: vec![checkout.record.path.clone()],
-                noticed: Instant::now(),
+                noticed: noticed.unwrap_or_else(Instant::now),
                 settled: true,
             });
         }
@@ -1094,6 +1108,8 @@ impl Core {
             writing: crate::large_writes::Writing::default(),
             recordings: crate::record::Recordings::default(),
             deferred: Default::default(),
+            pushes: Default::default(),
+            pulls: Default::default(),
             handoffs: Default::default(),
             media_files,
             registry_checked: false,
@@ -1120,11 +1136,12 @@ impl Core {
             listed_from: HashSet::new(),
             control: crate::control::Control::default(),
             rename_waits: HashMap::new(),
+            rename_wait: RENAME_WAIT,
             settling: HashSet::new(),
             draining: HashSet::new(),
             history_cache: Mutex::default(),
-            search_reads: Arc::default(),
             views,
+            background: Views::default(),
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -1194,9 +1211,9 @@ impl Core {
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
         }
-        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } = request {
+        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others, page } = request {
             let hide = Hide { git: hide_git, others: hide_others };
-            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, reply);
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, reply);
         }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();
@@ -2210,7 +2227,7 @@ impl Core {
         if let Err(error) = self.work_through_files().await {
             warn!(%error, %checkout, "could not record what a tool or a turn changed");
         }
-        if self.awaits_tool_marks(checkout, noticed) {
+        if self.awaits_tool_marks(checkout, noticed) || self.awaits_naming(checkout, noticed) {
             self.settle_changes(checkout, paths, noticed);
             return;
         }
@@ -2821,8 +2838,13 @@ impl Core {
         let checkout = self.checkout(checkout_id)?;
         let (root, entries) = (checkout.record.path.clone(), checkout.bridge.entries());
         let unrecorded: Vec<String> = paths.iter().filter(|path| !entries.contains_key(*path)).cloned().collect();
+        let rename_wait = self.rename_wait;
         let waiting = self.rename_waits.entry(checkout_id).or_default();
-        waiting.retain(|wait| wait.at.elapsed() < RENAME_WAIT * 4);
+        // Forgotten after a while, unless still gone in this batch: that one
+        // is deleted below rather than waited for again, however late a busy
+        // machine looks at it.
+        let gone: HashSet<&String> = vanished.values().flatten().collect();
+        waiting.retain(|wait| wait.at.elapsed() < rename_wait.saturating_mul(4) || gone.contains(&wait.path));
         // Reading new files only pays when a file went, and only those of a
         // size that went.
         if vanished.is_empty() && waiting.is_empty() {
@@ -2960,12 +2982,13 @@ impl Core {
         root: &Path,
         vanished: impl Iterator<Item = ((BlobHash, u64), Vec<String>)>,
     ) -> Vec<String> {
+        let rename_wait = self.rename_wait;
         let waiting = self.rename_waits.entry(checkout_id).or_default();
         let mut held = Vec::new();
         for ((hash, size), paths) in vanished {
             for path in paths {
                 match waiting.iter().position(|wait| wait.path == path) {
-                    Some(index) if waiting[index].at.elapsed() >= RENAME_WAIT => {
+                    Some(index) if waiting[index].at.elapsed() >= rename_wait => {
                         waiting.remove(index);
                     }
                     Some(_) => held.push(path),
@@ -2979,7 +3002,7 @@ impl Core {
         if !held.is_empty() {
             let (events, paths) = (self.events.clone(), held.iter().map(|path| root.join(path)).collect());
             tokio::spawn(async move {
-                tokio::time::sleep(RENAME_WAIT).await;
+                tokio::time::sleep(rename_wait).await;
                 let _ = events.send(Event::Changed { checkout: checkout_id, paths, noticed: Instant::now(), settled: true });
             });
         }
@@ -3778,7 +3801,10 @@ impl Core {
         let family = self.families.get_mut(&family_id).expect("session's family is loaded");
         let delta = family.delta(actor, thread, author, now_ms(), family.thread_head(thread), Op::Conv(op));
         family.apply(delta.clone(), &mut HashMap::new())?;
-        let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body }).collect();
+        let rows = texts
+            .into_iter()
+            .map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body, time_ms: delta.time_ms })
+            .collect();
         Ok((delta, rows))
     }
 
@@ -3815,7 +3841,7 @@ impl Core {
 
     pub(crate) fn queue_index_pending(&mut self) {
         if !self.index_queued {
-            self.index_queued = self.events.send(Event::IndexPending).is_ok();
+            self.index_queued = self.background.sender.send(Event::IndexPending).is_ok();
         }
     }
 
@@ -5313,6 +5339,73 @@ mod tests {
         core.changed(id, vec![root], Instant::now(), true).await;
         assert!(!as_head(&core), "that look reads what's still recent");
         assert!(!core.settling.contains(&id));
+    }
+
+    /// A thread over a repository holding `src/main.rs`, and its checkout's
+    /// root.
+    async fn renaming(
+        data: &Path,
+        repo: &Path,
+    ) -> (Core, crate::sessions::CreatedThread, PathBuf, mpsc::UnboundedReceiver<Event>) {
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/main.rs"), "fn main() { println!(\"moved, not remade\"); }\n").expect("writes");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "main"]);
+        let store = Store::open(data).await.expect("opens");
+        let (events, inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data, events).await.expect("loads");
+        let created = core.create_thread(repo, false, true, None).await.expect("captures");
+        let root = core.checkout(created.checkout_id).expect("held").record.path.clone();
+        // Edited, so read: a file taken for git's can't be recognised elsewhere.
+        std::fs::write(root.join("src/main.rs"), "fn main() { println!(\"moved, not remade\"); }\nfn farewell() {}\n")
+            .expect("writes");
+        core.ingest_changes(created.checkout_id, vec![root.join("src/main.rs")]).await.expect("ingests");
+        // A daemon's, which waits for a rename's other half.
+        core.resident = true;
+        (core, created, root, inbox)
+    }
+
+    fn moves_and_deletes(core: &Core, created: &crate::sessions::CreatedThread) -> (usize, usize) {
+        let log = core.families.get(&created.family).expect("held").log();
+        let moves = log.iter().filter(|delta| matches!(delta.op, Op::Move { .. })).count();
+        let deletes = log.iter().filter(|delta| matches!(delta.op, Op::Delete { .. })).count();
+        (moves, deletes)
+    }
+
+    /// A busy watcher may report a rename's two halves apart (RENAME_WAIT):
+    /// a file gone and its bytes back elsewhere before the wait is over is
+    /// moved, however long the machine took between them.
+    #[tokio::test]
+    async fn a_file_gone_and_back_elsewhere_within_the_rename_wait_is_a_move() {
+        let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        let (mut core, created, root, _inbox) = renaming(data.path(), repo.path()).await;
+        core.rename_wait = Duration::from_secs(3600);
+        let bytes = std::fs::read(root.join("src/main.rs")).expect("reads");
+        std::fs::remove_file(root.join("src/main.rs")).expect("removes");
+        core.ingest_changes(created.checkout_id, vec![root.join("src/main.rs")]).await.expect("ingests");
+        assert_eq!(moves_and_deletes(&core, &created), (0, 0), "the vanished file waits for its other half");
+        std::fs::write(root.join("src/app.rs"), bytes).expect("writes");
+        core.ingest_changes(created.checkout_id, vec![root.join("src/app.rs")]).await.expect("ingests");
+        assert_eq!(moves_and_deletes(&core, &created), (1, 0), "a move, not a delete and a create");
+    }
+
+    /// Once the wait is over, the vanished file is deleted, and its bytes
+    /// back elsewhere later are a new file.
+    #[tokio::test]
+    async fn a_file_gone_for_longer_than_the_rename_wait_is_deleted() {
+        let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        let (mut core, created, root, _inbox) = renaming(data.path(), repo.path()).await;
+        core.rename_wait = Duration::ZERO;
+        let bytes = std::fs::read(root.join("src/main.rs")).expect("reads");
+        std::fs::remove_file(root.join("src/main.rs")).expect("removes");
+        core.ingest_changes(created.checkout_id, vec![root.join("src/main.rs")]).await.expect("ingests");
+        // The look again its wait asked for.
+        core.ingest_changes(created.checkout_id, vec![root.join("src/main.rs")]).await.expect("ingests");
+        assert_eq!(moves_and_deletes(&core, &created), (0, 1), "deleted once the wait is over");
+        std::fs::write(root.join("src/app.rs"), bytes).expect("writes");
+        core.ingest_changes(created.checkout_id, vec![root.join("src/app.rs")]).await.expect("ingests");
+        assert_eq!(moves_and_deletes(&core, &created), (0, 1), "the bytes back are a new file");
     }
 
     #[cfg(unix)]

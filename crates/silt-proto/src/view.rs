@@ -1285,6 +1285,105 @@ pub struct DiffStat {
     pub not_kept: Option<NotKeptFile>,
 }
 
+/// What a diff's files add up to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiffTotals {
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub files: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub added: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub removed: u64,
+    /// How long the whole diff is, in bytes.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub size: u64,
+}
+
+impl DiffTotals {
+    pub fn of(stats: &[DiffStat]) -> Self {
+        stats.iter().fold(Self::default(), |totals, stat| Self {
+            files: totals.files + 1,
+            added: totals.added + u64::from(stat.added),
+            removed: totals.removed + u64::from(stat.removed),
+            size: totals.size + stat.size,
+        })
+    }
+}
+
+/// Which of a diff's files a page lists (ADR 0193).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StatsPage {
+    #[serde(default)]
+    pub offset: usize,
+    /// At most [`StatsPage::MOST`]; [`StatsPage::FIRST`] when unset.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Only the files whose path holds this, whatever its case.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+impl StatsPage {
+    /// What a page lists unless it asks otherwise: as many files as a diff
+    /// read whole can have, so such a diff's come in one answer.
+    pub const FIRST: usize = 300;
+    pub const MOST: usize = 2000;
+
+    /// How many files it lists at most.
+    pub fn limit(&self) -> usize {
+        self.limit.unwrap_or(Self::FIRST).min(Self::MOST)
+    }
+
+    /// Whether it's a diff's first page, unfiltered: what the counts beside
+    /// a diff read.
+    pub fn is_first(&self) -> bool {
+        self.offset == 0 && self.filter.as_deref().is_none_or(|filter| filter.trim().is_empty())
+    }
+
+    /// The page of `stats`, in their order, with what they all add up to.
+    pub fn of(&self, stats: &[DiffStat], totals: DiffTotals) -> DiffStatsPage {
+        let limit = self.limit();
+        let wanted = self.filter.as_deref().map(str::trim).filter(|wanted| !wanted.is_empty()).map(str::to_lowercase);
+        let (matched, listed) = match wanted {
+            None => (stats.len(), stats.iter().skip(self.offset).take(limit).cloned().collect()),
+            Some(wanted) => {
+                let mut matched = 0;
+                let mut listed = Vec::new();
+                for stat in stats.iter().filter(|stat| stat.path.to_lowercase().contains(&wanted)) {
+                    if matched >= self.offset && listed.len() < limit {
+                        listed.push(stat.clone());
+                    }
+                    matched += 1;
+                }
+                (matched, listed)
+            }
+        };
+        DiffStatsPage { totals, matched: matched as u64, offset: self.offset as u64, stats: listed, counting: false }
+    }
+}
+
+/// A page of a diff's files, and what they all add up to: a diff of
+/// 200,000 files is 18 MB of stats, too many to send or draw at once
+/// (ADR 0193).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiffStatsPage {
+    /// Every file's, whatever the page's filter.
+    pub totals: DiffTotals,
+    /// How many files the filter matched: all of them without one.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub matched: u64,
+    /// Where in those `stats` starts.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub offset: u64,
+    pub stats: Vec<DiffStat>,
+    /// The diff's files are still being counted: `totals` has only how many
+    /// there are, and asking again waits for the rest.
+    #[serde(default)]
+    pub counting: bool,
+}
+
 /// A diffed file's sizes, on the sides where it's unrecorded: over the
 /// record limit, kept by path and size (ADR 0146).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
