@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT idx, rewound, entry FROM history_entries WHERE thread_id = ? AND idx >= ? AND idx < ? ORDER BY idx",
+  "describe": {
+    "columns": [
+      {
+        "name": "idx",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "history_entries",
+            "name": "idx"
+          }
+        }
+      },
+      {
+        "name": "rewound",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "history_entries",
+            "name": "rewound"
+          }
+        }
+      },
+      {
+        "name": "entry",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "history_entries",
+            "name": "entry"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fee261314ee28782906e098d6361191965eb3c5dbe30f46fa6bbeb12140e7992"
+}

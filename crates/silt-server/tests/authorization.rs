@@ -2051,3 +2051,63 @@ async fn an_artifacts_routes_grants_meta_and_pins_follow_the_thread() {
     let refused = person("erin").send(person("erin").request(Method::PUT, "/v1/me/artifact-pins").json(&pin)).await;
     assert_eq!(refused, StatusCode::NOT_FOUND, "erin can't pin what she can't read");
 }
+
+/// A page of a thread's own history comes from what the index kept of it,
+/// as reading its log tells it: a tail starts at its turn, carries the news
+/// of tasks before it, and marks what a revert rewound (ADR 0183).
+#[tokio::test]
+async fn the_hosted_app_pages_a_threads_history_from_what_the_index_kept() {
+    use silt_log::{ConvOp, SessionFile, SessionRef};
+    let mut world = world(Visibility::Org).await;
+    let session = SessionRef { agent: "claude-code".into(), id: "s".into() };
+    let line = |text: &str| Op::Conv(ConvOp::Native { session: session.clone(), file: SessionFile::Main, line: text.into() });
+    let family = &mut world.family;
+    let mut add =
+        |time, op| applied(family, family.delta(ActorId(1), THREAD, Author::User, time, family.thread_head(THREAD), op));
+    let first = add(10, line(r#"{"type":"user","message":{"role":"user","content":"Look into the lexer"}}"#));
+    let mut deltas = vec![
+        first.clone(),
+        add(
+            11,
+            line(
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{"description":"Investigate","prompt":"Investigate the lexer"}}]}}"#,
+            ),
+        ),
+        add(
+            12,
+            line(
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"fine"}]},"toolUseResult":{"agentId":"a1","status":"completed"}}"#,
+            ),
+        ),
+        add(13, line(r#"{"type":"user","message":{"role":"user","content":"Now the parser"}}"#)),
+    ];
+    let rewound =
+        add(14, line(r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"On it"}]}}"#));
+    deltas.push(rewound.clone());
+    deltas.push(add(15, Op::Conv(ConvOp::Rewound { to: first.span.first() })));
+    deltas.push(add(16, line(r#"{"type":"user","message":{"role":"user","content":"Then the printer"}}"#)));
+    assert_eq!(world.alice.push(deltas).await, StatusCode::OK);
+
+    let alice = Browser::sign_in(&world.alice, "alice").await;
+    let (status, whole) = alice.get(&format!("/threads/{THREAD}/history")).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    let entries = whole["entries"].as_array().cloned().expect("entries");
+    let total = entries.len();
+    assert_eq!(whole["total"], total);
+    let texts: Vec<&str> = entries.iter().map(|entry| entry["text"].as_str().unwrap_or_default()).collect();
+    let at = |text: &str| texts.iter().position(|said| said.contains(text)).expect(text);
+    assert!(entries[at("On it")]["rewound"].as_bool().expect("rewound"), "{entries:?}");
+    assert!(!entries[at("Then the printer")]["rewound"].as_bool().expect("rewound"));
+
+    let (_, tail) = alice.get(&format!("/threads/{THREAD}/history?tail=1")).await;
+    assert_eq!(tail["from"], at("Then the printer"), "a tail starts at its turn: {tail}");
+    assert_eq!(tail["entries"].as_array().map(Vec::len), Some(total - at("Then the printer")));
+    assert_eq!(tail["entries"][0]["index"], at("Then the printer"));
+    let tasks = tail["tasks"].as_array().cloned().unwrap_or_default();
+    assert!(tasks.iter().any(|entry| entry["task"]["call"] == "toolu_a"), "news of the earlier task: {tail}");
+    let (_, before) = alice.get(&format!("/threads/{THREAD}/history?tail=1&before={}", at("Then the printer"))).await;
+    assert_eq!(before["from"], at("Now the parser"), "{before}");
+    let (_, offset) = alice.get(&format!("/threads/{THREAD}/history?offset=1&limit=2")).await;
+    assert_eq!(offset["entries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(offset["entries"][0], entries[1]);
+}
