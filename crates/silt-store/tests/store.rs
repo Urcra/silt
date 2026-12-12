@@ -94,6 +94,15 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
         assert_eq!(decoded, appended[from..to], "{seqs:?}");
     }
 
+    for positions in
+        [vec![], vec![0], vec![5, 6, 998, 999, 1_000, 1_001, 2_499], vec![1_500, 2_000, 2_001, 2_498], vec![2_499, 2_500, 9_000]]
+    {
+        let read: Vec<(i64, _)> = store.delta_reader().deltas_at(FAMILY, &positions).collect::<Result<_, _>>().expect("reads");
+        let stored: Vec<i64> = positions.iter().copied().filter(|position| *position < 2_500).collect();
+        let expected: Vec<(i64, _)> = stored.iter().map(|position| (*position, appended[*position as usize].clone())).collect();
+        assert_eq!(read, expected, "{positions:?}: those stored, each with its position");
+    }
+
     let (sender, visited) = std::sync::mpsc::channel();
     let visit = move |delta| sender.send(delta).expect("received");
     drop(store.visit_deltas(FAMILY, 0..i64::MAX, visit).await.expect("visits"));

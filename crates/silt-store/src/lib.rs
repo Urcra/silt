@@ -27,7 +27,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 pub use adopted::{Adopted, NotKept, not_kept};
 pub use blobs::{Blob, BlobStore, ChunkError, Chunked, KeptFile, READ_TOUCH, hash_file};
-pub use delta_reader::{DeltaReader, Deltas, Pages, RawDeltas, StoredPage};
+pub use delta_reader::{DeltaReader, Deltas, DeltasAt, Pages, RawDeltas, StoredPage};
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
 pub use histories::StoredHistory;

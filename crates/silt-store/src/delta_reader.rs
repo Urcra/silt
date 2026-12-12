@@ -257,6 +257,14 @@ impl DeltaReader {
         self.deltas(family, seqs).collect()
     }
 
+    /// The family's deltas at `positions`, ascending, each with its
+    /// position: only the pages holding one of them are fetched, and in
+    /// those only the deltas asked for are decoded, the rest passed over.
+    pub fn deltas_at<'a>(&'a self, family: FamilyId, positions: &'a [i64]) -> DeltasAt<'a> {
+        let before = positions.last().map_or(0, |last| last.saturating_add(1));
+        DeltasAt { reader: self, cursor: Cursor::new(family, 0..before), positions, current: None, failed: false }
+    }
+
     /// The page after `cursor`'s position, read in one transaction so rows
     /// packed into a chunk meanwhile aren't missed: from the chunk holding
     /// the next delta, else of the rows after the last chunk.
@@ -299,6 +307,78 @@ impl DeltaReader {
                 Ok(Some(StoredPage { first, body: Body::Rows(rows) }))
             }
         }
+    }
+}
+
+/// A family's deltas at some positions, read a page at a time.
+pub struct DeltasAt<'a> {
+    reader: &'a DeltaReader,
+    cursor: Cursor,
+    /// Those still to read.
+    positions: &'a [i64],
+    /// The page being read: the position of its next delta, the one it
+    /// ends before, and its deltas from there.
+    current: Option<(i64, i64, RawDeltas)>,
+    failed: bool,
+}
+
+impl DeltasAt<'_> {
+    fn next_wanted(&mut self) -> Result<Option<(i64, Delta)>, StoreError> {
+        loop {
+            let Some(&wanted) = self.positions.first() else {
+                return Ok(None);
+            };
+            if self.current.as_ref().is_some_and(|(_, end, _)| wanted >= *end) {
+                self.current = None;
+            }
+            if let Some((at, _, raw)) = &mut self.current {
+                while *at < wanted {
+                    match raw.next() {
+                        Some(passed) => drop(passed?),
+                        None => break,
+                    }
+                    *at += 1;
+                }
+                if *at == wanted
+                    && let Some(found) = raw.next()
+                {
+                    let (format, data) = found?;
+                    *at += 1;
+                    self.positions = &self.positions[1..];
+                    return Ok(Some((wanted, silt_log::decode_stored(format, &data)?)));
+                }
+            }
+            // The page holding `wanted`, from the delta before it on.
+            self.cursor.after = wanted - 1;
+            let Some(page) = self.reader.next_page(&self.cursor)? else {
+                // Not stored: nothing from here on is.
+                self.positions = &[];
+                return Ok(None);
+            };
+            if page.is_empty() || page.seqs().start > wanted {
+                // Not stored, but those after it may be.
+                self.positions = &self.positions[1..];
+                self.current = None;
+                continue;
+            }
+            let seqs = page.seqs();
+            self.current = Some((seqs.start, seqs.end, page.into_raw()));
+        }
+    }
+}
+
+impl Iterator for DeltasAt<'_> {
+    type Item = Result<(i64, Delta), StoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let next = self.next_wanted().transpose();
+        if matches!(next, Some(Err(_))) {
+            self.failed = true;
+        }
+        next
     }
 }
 
