@@ -1,0 +1,1 @@
+- The server answers a push as soon as its deltas are stored, and reads them into its index (history, search, the thread list) after, so a machine's first push isn't held up by it ([ADR 0183](docs/adr/0183-the-server-holds-the-rooms-in-use.md)).

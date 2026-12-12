@@ -21,6 +21,8 @@ Most of what a start or a list needs is small: each family's `seq` and which thr
 
 **One writer takes what pushes queue.** A push's deltas and the index rows it adds go to the server's writer, which takes everything waiting into one transaction, each push's deltas under a savepoint of their own, and answers each push once they're committed. Index rows are written after the push is answered; whoever reads the index (a search, a page of history, a purge) waits for what was queued before. A push no longer waits, holding its room, for the previous push's index to be written, which held every push behind the one before (#743).
 
+**A push is answered before its deltas are read for the index.** As it's answered, the family's digest takes the room's `seq`, the threads the listing's view is worked out from, and the forks visibility follows; reading its transcripts for history, search and the thread list's summary, and notifying whoever it concerns, happens after, in order, under the room's lock. A room with pushes not yet taken in isn't let go of, and a purge drops what it rebuilds. Whoever reads the index, the hosted app's pages among them, waits for the pushes answered before it (#756).
+
 **A purge rebuilds only the families it touches**: their deltas, digests and index rows, and the blob references.
 
 ## Consequences
