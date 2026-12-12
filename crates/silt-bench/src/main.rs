@@ -98,6 +98,10 @@ enum Mode {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Build the real-shaped store in a dir; the scenario runs this in a
+    /// process of its own
+    #[command(hide = true)]
+    Generate { dir: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -112,6 +116,17 @@ fn main() -> ExitCode {
         };
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime");
+    if let Mode::Generate { dir } = &cli.mode {
+        let generated = read_profile(cli.profile.as_deref())
+            .and_then(|profile| runtime.block_on(generate::generate(&profile, cli.scale, dir)));
+        return match generated {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("silt-bench: {error:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match runtime.block_on(run(&cli)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,

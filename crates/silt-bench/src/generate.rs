@@ -409,13 +409,47 @@ pub async fn cached(
             fs::remove_dir_all(&dir).or_raise(failed)?;
         }
         eprintln!("silt-bench: generating a store shaped like the profile at {scale:?} scale in {}", dir.display());
-        let plan = Plan::new(profile, scale);
-        let generated = build(&plan, &dir).await?;
+        build_apart(&json, scale, &dir)?;
+        let generated = fs::read(dir.join("generated.json")).or_raise(failed)?;
+        let generated: Generated = serde_json::from_slice(&generated).or_raise(failed)?;
         warm(silt, &dir, &generated).await?;
         fs::write(dir.join(READY), "").or_raise(failed)?;
     }
     let generated = fs::read(dir.join("generated.json")).or_raise(failed)?;
     Ok((dir.join(DATA), serde_json::from_slice(&generated).or_raise(failed)?))
+}
+
+/// Builds the store in a process of its own (`silt-bench generate`), so
+/// what writing it took is given back before a daemon starts on it: the
+/// allocator keeps freed memory for this process otherwise.
+fn build_apart(profile: &[u8], scale: Scale, dir: &Path) -> Result<(), Exn<BenchError>> {
+    let failed = || BenchError("cannot generate the real-shaped store".into());
+    fs::create_dir_all(dir).or_raise(failed)?;
+    let profile_path = dir.join("profile.json");
+    fs::write(&profile_path, profile).or_raise(failed)?;
+    let bench = std::env::current_exe().or_raise(failed)?;
+    let scale = match scale {
+        Scale::Ci => "ci",
+        Scale::Full => "full",
+    };
+    let status = Command::new(bench)
+        .arg("generate")
+        .arg(dir)
+        .args(["--scale", scale])
+        .arg("--profile")
+        .arg(&profile_path)
+        .status()
+        .or_raise(failed)?;
+    if !status.success() {
+        return Err(fail(format!("generating the store in {} failed: {status}", dir.display())));
+    }
+    Ok(())
+}
+
+/// What `silt-bench generate` runs: the store `profile` describes at
+/// `scale`, built in `dir`.
+pub async fn generate(profile: &Profile, scale: Scale, dir: &Path) -> Result<(), Exn<BenchError>> {
+    build(&Plan::new(profile, scale), dir).await.map(|_| ())
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -610,17 +644,21 @@ fn uuid(ids: &mut Words) -> String {
 }
 
 /// One family being written: its deltas applied as they're made, stored in
-/// batches, and its snapshot taken where the plan says.
+/// batches, and its snapshot taken where the plan says. Its log is let go
+/// of once stored, so a family of gigabytes isn't held whole.
 struct Writer<'a> {
     store: &'a Store,
     id: FamilyId,
     family: Family,
     batch: Vec<Delta>,
+    /// About how many bytes of text `batch` holds.
+    batch_bytes: usize,
     time_ms: i64,
     snapshot_at: Option<u64>,
 }
 
 const BATCH: usize = 5_000;
+const BATCH_BYTES: usize = 64 << 20;
 /// 2026-06-01, when the generated store's first session starts.
 const FIRST_MS: i64 = 1_780_272_000_000;
 
@@ -638,11 +676,20 @@ impl Writer<'_> {
         delta
     }
 
+    /// Counts `bytes` of text in what was just pushed.
+    fn weigh(&mut self, bytes: usize) {
+        self.batch_bytes += bytes;
+    }
+
     async fn settle(&mut self, force: bool) -> Result<(), Exn<BenchError>> {
         let failed = || BenchError("cannot store a generated family".into());
         let due = self.snapshot_at.is_some_and(|at| self.family.log_len() as u64 >= at);
-        if force || due || self.batch.len() >= BATCH {
+        if force || due || self.batch.len() >= BATCH || self.batch_bytes >= BATCH_BYTES {
             self.store.append_deltas_unindexed(self.id, &std::mem::take(&mut self.batch)).await.or_raise(failed)?;
+            self.batch_bytes = 0;
+            self.family.note_logged().or_raise(failed)?;
+            // Nothing the generator does reads a family's log back.
+            self.family.release_log(Box::new(|| unreachable!("the generator never reads a family's log back")));
         }
         if due {
             self.snapshot_at = None;
@@ -749,6 +796,7 @@ async fn write_family(
         id: family_id,
         family: Family::new(),
         batch: Vec::new(),
+        batch_bytes: 0,
         time_ms: FIRST_MS + i64::try_from(words.next() % (180 * 86_400_000)).unwrap_or(0),
         snapshot_at: shape.snapshot_covers,
     };
@@ -1134,6 +1182,7 @@ fn edit(
     } else {
         let bytes = shape.inserted_mean.unwrap_or_else(|| plan.inserted_per_edit.at(words.unit()));
         let content = pool.cut(words, usize::try_from(bytes.clamp(1, 64 << 10)).unwrap_or(1));
+        writer.weigh(content.len());
         let pos = file.length;
         file.length += content.len();
         TextOp::Insert { pos, content }
@@ -1241,6 +1290,7 @@ fn native(
     session.parent = Some(uuid);
     let op = ConvOp::Native { session: session.reference.clone(), file: SessionFile::Main, line: line.to_string() };
     writer.push(session.actor, session.thread, session.author(None), Op::Conv(op));
+    writer.weigh(bytes);
 }
 
 #[cfg(test)]
