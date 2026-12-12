@@ -115,7 +115,7 @@ impl Core {
             (Some(crate::log_hub::Side::Files), Some(agents)) => agents.events(),
             _ => &self.events,
         };
-        let _ = events.send(Event::JobFor { family, job });
+        let _ = events.send(Event::JobFor { family, name: "recovery: recover diverged", job });
     }
 
     /// Moves `from`'s checkouts and sessions here to `to`, with fresh actors,
@@ -131,7 +131,7 @@ impl Core {
         let family = self.threads.get(&to).map(|record| record.family);
         // The checkouts are the files' side's to move, once it has read the
         // family as the server had it.
-        self.send_files(move |files| {
+        self.send_files("recovery: move checkouts", move |files| {
             Box::pin(async move {
                 if let Err(error) = files.move_checkouts(family, from, to).await {
                     warn!(%error, %from, %to, "could not move a thread's checkouts to its recovery");
