@@ -657,19 +657,6 @@ impl Core {
         self.changes_in(family_id, before, after, Only::default(), None)
     }
 
-    /// [`Self::changes`] with what `hide` names left out on both sides
-    /// (ADR 0069, ADR 0089).
-    pub(crate) fn changes_hiding(
-        &self,
-        family_id: FamilyId,
-        before: &VersionVector,
-        after: &VersionVector,
-        hide: Hide,
-    ) -> Vec<FileChange> {
-        let hidden = self.families().get(&family_id).and_then(|family| Hidden::of(family.log(), hide));
-        self.changes_in(family_id, before, after, Only::default(), hidden.as_ref())
-    }
-
     /// [`Self::changes`], in path order, only those `only` names, without
     /// the edits in `hidden`.
     fn changes_in(
@@ -689,7 +676,7 @@ impl Core {
     /// [`Self::changes_in`] with the texts still to read: those of git's
     /// and of blobs are read from disk, which for a change of thousands of
     /// files takes a while and needs nothing of the family.
-    fn changes_to_read(
+    pub(crate) fn changes_to_read(
         &self,
         family_id: FamilyId,
         before: &VersionVector,
@@ -718,13 +705,7 @@ impl Core {
         let (before_files, after_files) = (files_at(before), files_at(after));
         // A file's content is what its own deltas seen make it: one no delta
         // between the two versions touched is the same on both sides.
-        let differs = |id: DeltaId| before.contains(id) != after.contains(id);
-        let touched: HashSet<InodeId> = family
-            .log()
-            .iter()
-            .filter(|delta| differs(delta.span.first()) || differs(delta.span.last()))
-            .filter_map(touched_inode)
-            .collect();
+        let touched = family.touched_between(before, after);
         let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
         self.pulse.note("files_compared", inodes.len() as u64);
         let mut changed = Vec::new();
@@ -1131,6 +1112,11 @@ pub(crate) struct ChangeToRead {
 }
 
 impl ChangeToRead {
+    /// The change, its texts not read yet.
+    pub(crate) fn change(&self) -> &FileChange {
+        &self.change
+    }
+
     /// The change with its texts, each base read once.
     pub(crate) fn read(self, bases: &mut dyn BaseText) -> FileChange {
         let Self { mut change, old, new } = self;

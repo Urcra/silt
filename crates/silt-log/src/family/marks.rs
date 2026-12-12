@@ -3,10 +3,11 @@
 //! request's sides and a checkout's commit read these rather than the log,
 //! which a family loaded from its snapshot leaves unread (ADR 0117, #654).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use silt_types::{DeltaId, Frontier, GitOid, ThreadId};
+use silt_crdt::{InodeId, VersionVector};
+use silt_types::{DeltaId, Frontier, GitOid, Lamport, ThreadId};
 
 use crate::delta::{Author, ConvOp, Delta, GitOp, MrOp, Op, TurnMark};
 
@@ -23,6 +24,8 @@ pub struct ThreadMarks {
     scanned: bool,
     /// Its prompts' marks, in the log's order.
     prompts: Vec<DeltaId>,
+    /// [`thread_digest`] of its deltas.
+    digest: u64,
 }
 
 impl ThreadMarks {
@@ -40,6 +43,21 @@ impl ThreadMarks {
     pub fn prompts(&self) -> &[DeltaId] {
         &self.prompts
     }
+
+    /// The thread's deltas told in a number, whatever order they came in.
+    pub fn digest(&self) -> u64 {
+        self.digest
+    }
+}
+
+/// What the delta `id` adds to its thread's [`ThreadMarks::digest`]: a
+/// server holding the same deltas of a thread finds the same sum, so it can
+/// tell what a device computed of the thread is of the thread as it holds
+/// it (#667).
+pub fn thread_digest(id: DeltaId) -> u64 {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let bytes = id.actor.0.to_le_bytes().into_iter().chain(id.lamport.0.to_le_bytes());
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(PRIME))
 }
 
 /// A commit a thread was at.
@@ -64,11 +82,22 @@ pub struct MrMarks {
     pub approved: Option<DeltaId>,
 }
 
+/// A delta that changed a file: its first and last ids, which share an
+/// actor, and the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Touch {
+    first: DeltaId,
+    last: Lamport,
+    inode: InodeId,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Marks {
     threads: BTreeMap<ThreadId, ThreadMarks>,
     commits: Vec<CommitMark>,
     mrs: BTreeMap<DeltaId, MrMarks>,
+    /// Which file each delta that changed one changed, in the log's order.
+    touches: Vec<Touch>,
 }
 
 impl Marks {
@@ -82,6 +111,8 @@ impl Marks {
     }
 
     pub(super) fn record(&mut self, delta: &Delta) {
+        let thread = self.threads.entry(delta.thread).or_default();
+        thread.digest = thread.digest.wrapping_add(thread_digest(delta.span.first()));
         if delta.op.changes_files() {
             let thread = self.threads.entry(delta.thread).or_default();
             if delta.author == Author::Import {
@@ -92,6 +123,9 @@ impl Marks {
             } else {
                 thread.scanned = true;
             }
+        }
+        if let Some(inode) = delta.op.touched_inode(delta.span.first()) {
+            self.touches.push(Touch { first: delta.span.first(), last: delta.span.last().lamport, inode });
         }
         match &delta.op {
             Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) => {
@@ -130,5 +164,15 @@ impl Marks {
 
     pub(super) fn mr(&self, mr: DeltaId) -> Option<&MrMarks> {
         self.mrs.get(&mr)
+    }
+
+    /// The files a delta in one version and not the other changed.
+    pub(super) fn touched_between(&self, before: &VersionVector, after: &VersionVector) -> HashSet<InodeId> {
+        let differs = |id: DeltaId| before.contains(id) != after.contains(id);
+        self.touches
+            .iter()
+            .filter(|touch| differs(touch.first) || differs(DeltaId::new(touch.first.actor, touch.last)))
+            .map(|touch| touch.inode)
+            .collect()
     }
 }

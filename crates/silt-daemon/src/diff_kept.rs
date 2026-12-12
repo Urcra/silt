@@ -149,11 +149,18 @@ impl Core {
             let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide)));
             return;
         };
-        let log = family.log();
-        let (len, last) = (log.len(), log.last().map(|delta| delta.span));
+        // Read from the end, as the deltas a snapshot covers are left unread.
+        let len = family.log_len();
+        let last = len.checked_sub(1).and_then(|at| family.log_since(at)).and_then(<[Delta]>::first).map(|delta| delta.span);
         if let Some(kept) = self.kept_stats.kept.get_mut(&asked) {
-            let grown_only = kept.len <= len && (kept.len == 0 || log.get(kept.len - 1).map(|delta| delta.span) == kept.last);
-            if grown_only && kept.at.elapsed() < KEPT_FOR && log[kept.len..].iter().all(changes_no_diff) {
+            // A log only grows, and one replaced forgets what's kept of it.
+            let unchanged = |kept: &Kept| {
+                kept.len == len
+                    || kept.len.checked_sub(1).and_then(|at| family.log_since(at)).is_some_and(|since| {
+                        since.first().map(|delta| delta.span) == kept.last && since[1..].iter().all(changes_no_diff)
+                    })
+            };
+            if kept.len <= len && kept.at.elapsed() < KEPT_FOR && unchanged(kept) {
                 (kept.len, kept.last) = (len, last);
                 let counted = kept.answer.clone();
                 let _ = reply.send(self.counted_answer(counted));

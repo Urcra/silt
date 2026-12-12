@@ -22,7 +22,7 @@ pub use files::{MemoryFiles, NewFile, ReadFile, file_hash};
 use log::Log;
 pub use log::ReadCovered;
 use marks::Marks;
-pub use marks::{CommitMark, MrMarks, ThreadMarks};
+pub use marks::{CommitMark, MrMarks, ThreadMarks, thread_digest};
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_files};
 use turns::Turns;
 
@@ -1076,6 +1076,12 @@ impl Family {
     /// without reading the log.
     pub fn commit_marks(&self) -> &[CommitMark] {
         self.marks.commits()
+    }
+
+    /// The files a delta in one version and not the other changed, without
+    /// reading the log: a file no such delta changed is the same in both.
+    pub fn touched_between(&self, before: &VersionVector, after: &VersionVector) -> HashSet<InodeId> {
+        self.marks.touched_between(before, after)
     }
 
     /// How the merge request `mr` was merged, without reading the log.

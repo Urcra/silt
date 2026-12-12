@@ -1875,7 +1875,8 @@ impl Core {
             }
             Request::MrList { thread } => to_response(self.mr_list(thread.as_deref())),
             Request::MrShow { mr, hide_git, hide_others } => {
-                to_response(self.mr_show(&mr, Hide { git: hide_git, others: hide_others }))
+                self.mr_show_asked(&mr, Hide { git: hide_git, others: hide_others }, reply);
+                return;
             }
             Request::MrApprove { mr, keep } => to_response(self.mr_approve(&mr, &keep).await),
             Request::MrDecline { mr, reason } => to_response(self.mr_decline(&mr, reason).await),
@@ -4407,22 +4408,7 @@ pub(crate) fn based_chars(bases: &mut dyn BaseText, op: &Op) -> usize {
 }
 
 pub(crate) fn touched_inode(delta: &Delta) -> Option<InodeId> {
-    match &delta.op {
-        Op::Create { .. } => Some(InodeId(delta.span.first())),
-        Op::Move { inode, .. }
-        | Op::Delete { inode }
-        | Op::Text { inode, .. }
-        | Op::SetContent { inode, .. }
-        | Op::SetExecutable { inode, .. } => Some(*inode),
-        Op::Conv(_)
-        | Op::Git(_)
-        | Op::Lease { .. }
-        | Op::Fork { .. }
-        | Op::Merge { .. }
-        | Op::Mr(_)
-        | Op::Comment(_)
-        | Op::Page(_) => None,
-    }
+    delta.op.touched_inode(delta.span.first())
 }
 
 /// Whether a file's modification time can be trusted to change with its
