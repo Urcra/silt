@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use silt_proto::view::RecordLimitView;
-use silt_store::CheckoutId;
+use silt_store::{CheckoutId, ThreadRecord};
 use silt_types::FamilyId;
 use silt_workspace::{
     InvalidWorkspaces, MatchRule, OrgPolicy, Policy, ProjectSettings, ProjectsSettings, RecordLimit, Rules, SandboxChoice,
@@ -157,7 +157,10 @@ impl Core {
 
     /// The workspace of `repo`, cloned at `clone` if it is here.
     pub(crate) fn project_workspace(&self, repo: &str, clone: Option<&Path>) -> (Workspace, Why) {
-        let all = self.workspaces();
+        self.project_workspace_in(&self.workspaces(), repo, clone)
+    }
+
+    fn project_workspace_in(&self, all: &Workspaces, repo: &str, clone: Option<&Path>) -> (Workspace, Why) {
         let clone = clone.map(slashed).or_else(|| self.clones.get(repo).map(|path| slashed(path)));
         let resolved = all.resolve(repo, clone.as_deref(), self.project_workspaces.get(repo));
         (resolved.to_workspace(), resolved.why)
@@ -167,8 +170,13 @@ impl Core {
     /// workspaces, its project's. A project an org claims is in the org's,
     /// wherever its families were made (ADR 0172).
     pub(crate) fn family_workspace(&self, family: FamilyId) -> Workspace {
-        let all = self.workspaces();
         let record = self.threads.values().find(|record| record.family == family);
+        self.family_workspace_in(&self.workspaces(), family, record)
+    }
+
+    /// [`Self::family_workspace`] of every workspace `all`, `record` being
+    /// one of the family's threads.
+    pub(crate) fn family_workspace_in(&self, all: &Workspaces, family: FamilyId, record: Option<&ThreadRecord>) -> Workspace {
         if let Some(record) = record {
             let resolved = all.resolve(&record.repo, None, None);
             if matches!(resolved.why, Why::Claim(_)) {
@@ -179,7 +187,7 @@ impl Core {
             return workspace.clone();
         }
         match record {
-            Some(record) => self.project_workspace(&record.repo, Some(&record.repo_root)).0,
+            Some(record) => self.project_workspace_in(all, &record.repo, Some(&record.repo_root)).0,
             None => all.default_workspace().clone(),
         }
     }

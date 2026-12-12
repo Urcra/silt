@@ -89,6 +89,7 @@ pub enum Event {
     Pushed {
         family: FamilyId,
         epoch: u64,
+        sent: crate::sync::Sent,
         generation: Option<u64>,
         outcome: Outcome,
         error: Option<String>,
@@ -341,6 +342,9 @@ pub struct Core {
     pub(crate) events: mpsc::UnboundedSender<Event>,
     /// The web UI's requests that only read what a page shows.
     pub(crate) views: Views,
+    /// Sync's work no one waits on, such as taking in a page of a first
+    /// sync: taken only when nothing else is queued (#745).
+    pub(crate) background: Views,
     pub(crate) data_dir: PathBuf,
     /// The servers this machine is signed in to, the default first (ADR 0032).
     pub(crate) remotes: Vec<Remote>,
@@ -458,6 +462,10 @@ pub struct Core {
     pub(crate) uploaded: std::sync::Arc<std::sync::Mutex<HashSet<BlobHash>>>,
     /// Large files, sent after their deltas (ADR 0121).
     pub(crate) deferred: crate::sync::DeferredUploads,
+    /// Pushes under way, a few at a time (#664).
+    pub(crate) pushes: crate::sync::Pushes,
+    /// Pulls of families behind their servers, a few at a time (#665).
+    pub(crate) pulls: crate::sync::Pulls,
     /// Checkout writes waiting for a blob being fetched (ADR 0121).
     pub(crate) fetches: crate::sync::BlobFetches,
     /// Large files being written into checkouts off the core.
@@ -531,8 +539,6 @@ pub struct Core {
     /// Threads' history entries, as of the length of the family's log they
     /// were read at, and where they changed between the readings before.
     pub(crate) history_cache: Mutex<HashMap<ThreadId, crate::history::Kept>>,
-    /// Threads read for searches, off the core (ADR 0176).
-    pub(crate) search_reads: crate::search::SharedReads,
     watchers: Arc<Watchers>,
     /// A listing of a checkout's whole worktree taken while the hook that
     /// will compare it loads, for that comparison to take.
@@ -1102,6 +1108,8 @@ impl Core {
             writing: crate::large_writes::Writing::default(),
             recordings: crate::record::Recordings::default(),
             deferred: Default::default(),
+            pushes: Default::default(),
+            pulls: Default::default(),
             handoffs: Default::default(),
             media_files,
             registry_checked: false,
@@ -1132,8 +1140,8 @@ impl Core {
             settling: HashSet::new(),
             draining: HashSet::new(),
             history_cache: Mutex::default(),
-            search_reads: Arc::default(),
             views,
+            background: Views::default(),
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -1203,9 +1211,9 @@ impl Core {
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
         }
-        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } = request {
+        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others, page } = request {
             let hide = Hide { git: hide_git, others: hide_others };
-            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, reply);
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, reply);
         }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();
@@ -3793,7 +3801,10 @@ impl Core {
         let family = self.families.get_mut(&family_id).expect("session's family is loaded");
         let delta = family.delta(actor, thread, author, now_ms(), family.thread_head(thread), Op::Conv(op));
         family.apply(delta.clone(), &mut HashMap::new())?;
-        let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body }).collect();
+        let rows = texts
+            .into_iter()
+            .map(|(kind, body)| SearchRow { thread, delta: delta.span.first(), kind, body, time_ms: delta.time_ms })
+            .collect();
         Ok((delta, rows))
     }
 
@@ -3830,7 +3841,7 @@ impl Core {
 
     pub(crate) fn queue_index_pending(&mut self) {
         if !self.index_queued {
-            self.index_queued = self.events.send(Event::IndexPending).is_ok();
+            self.index_queued = self.background.sender.send(Event::IndexPending).is_ok();
         }
     }
 

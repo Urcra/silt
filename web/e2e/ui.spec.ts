@@ -132,7 +132,7 @@ test('shows a thread with compaction, turn diffs and comments', async ({ page })
   await page.getByLabel('diff base').selectOption('last-commit')
   await expect(changes.getByTestId('diff')).toContainText('+ fn farewell() {}')
   // Hiding git's changes leaves them out of the Changes tab's counts too, whatever the panel compares.
-  const counted = page.waitForRequest((request) => /\/diff\/stats\?git=hide$/.test(request.url()))
+  const counted = page.waitForRequest((request) => /\/diff\/stats\?git=hide&limit=300$/.test(request.url()))
   await page.getByRole('button', { name: 'How the diff shows' }).click()
   await page.getByRole('checkbox', { name: 'Hide git’s changes' }).check()
   await counted

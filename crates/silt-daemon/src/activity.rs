@@ -151,7 +151,7 @@ impl Behind {
 
     /// Says it, and returns the checkouts it differs for from what was
     /// last said.
-    fn say(&self, left: HashMap<CheckoutId, Left>) -> Vec<CheckoutId> {
+    pub(crate) fn say(&self, left: HashMap<CheckoutId, Left>) -> Vec<CheckoutId> {
         let mut said = self.0.write().unwrap_or_else(PoisonError::into_inner);
         let changed: Vec<CheckoutId> = said
             .keys()

@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT family_id AS \"family_id!\", MAX(seq) AS \"last!: i64\" FROM deltas GROUP BY family_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "family_id!",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "deltas",
+            "name": "family_id"
+          }
+        }
+      },
+      {
+        "name": "last!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "68ece795e925fe83614552965e7e7a1fd413e865e2f9ddc4aaa44b7d5b82e531"
+}
