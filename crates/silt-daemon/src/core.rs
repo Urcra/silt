@@ -61,6 +61,11 @@ pub enum Event {
         whole: Option<Box<crate::history::WholeRead>>,
         copy: bool,
     },
+    /// The store keeps no history of the thread to read on from, so it's
+    /// read whole off the core.
+    HistoryNotKept {
+        thread: ThreadId,
+    },
     /// Paths in a checkout may have changed, as the watcher noticed at
     /// `noticed`; `settled` once the agents' transcripts have had time to
     /// catch up.
@@ -483,6 +488,7 @@ pub struct Core {
     pub(crate) sample_stops: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What changed, for browsers listening (ADR 0021).
     pub(crate) bus: tokio::sync::broadcast::Sender<crate::protocol::BusEvent>,
+    pub(crate) listing: std::sync::Arc<crate::listing::Listing>,
     /// Phones on the local network (ADR 0112).
     pub(crate) lan: crate::lan::Lan,
     /// How each thread's agent stands as last stored (ADR 0022).
@@ -985,6 +991,7 @@ impl Core {
         });
         let models = std::sync::Arc::new(crate::models::LocalModelsHere::new(data_dir, store.clone()));
         let bus = front.bus().clone();
+        let listing = std::sync::Arc::clone(front.listing());
         let loader = if resident { Some(crate::families::Loader::start(data_dir, pulse.loads())?) } else { None };
         let mut core = Self {
             lan: crate::lan::Lan::new(data_dir, bus.clone()),
@@ -1087,6 +1094,7 @@ impl Core {
             page_clients: std::sync::Arc::default(),
             rooms: silt_proto::rooms::Hub::default(),
             bus,
+            listing,
             agent_runs: HashMap::new(),
             asks: crate::asks::Asks::load(data_dir),
             judges: crate::judges::Judges::load(data_dir),
@@ -1130,6 +1138,11 @@ impl Core {
         // since, a new prompt after the tool it started, say.
         if matches!(request, Request::Hook { .. }) && reply.is_closed() {
             return;
+        }
+        // What a request changes may show in the thread listing though no
+        // event says so, as sharing a thread does (ADR 0189).
+        if !request.is_view() {
+            self.listing.changed();
         }
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;

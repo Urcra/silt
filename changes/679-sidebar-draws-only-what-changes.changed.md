@@ -1,0 +1,1 @@
+- Moving between threads no longer draws every thread in the sidebar again, only the two whose open state changed, and a thread's menu is built when it's reached for rather than with every row, so unfolding a long project is quicker too.

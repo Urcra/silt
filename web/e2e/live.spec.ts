@@ -34,6 +34,12 @@ async function allThreads(page: Page) {
   await page.getByRole('navigation', { name: 'projects' }).getByRole('link', { name: 'All threads' }).click()
 }
 
+/** Opens All threads filtered to `text`: it draws only the rows in view, and the tests before have added many. */
+async function allThreadsWith(page: Page, text: string) {
+  await allThreads(page)
+  await page.getByRole('textbox', { name: 'filter threads' }).fill(text)
+}
+
 /** Opens a section of Settings, at the sidebar's bottom. */
 async function settings(page: Page, section: string) {
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
@@ -66,7 +72,7 @@ async function keptHere(page: Page): Promise<boolean | undefined> {
 /** Opens the thread's Live page. */
 async function goLive(page: Page, url: string) {
   await page.goto(url)
-  await allThreads(page)
+  await allThreadsWith(page, live.thread)
   await page.getByRole('link', { name: live.thread }).click({ button: 'right' })
   await page.getByRole('menuitem', { name: 'Join live' }).click()
 }
@@ -138,7 +144,7 @@ test("an agent started from the web UI takes everyone's drafts and asks before e
   const bob = await (await browser.newContext()).newPage()
   // Alice runs the agent from the thread's page; Bob edits on its Live page.
   await alice.goto(live.alice)
-  await allThreads(alice)
+  await allThreadsWith(alice, live.thread)
   await alice.getByRole('link', { name: live.thread }).click()
   await openFile(bob, live.bob)
   await bob.getByLabel('draft').fill('mind the tests')
@@ -1693,6 +1699,8 @@ test('each person pins, snoozes and settles threads for themselves, and sees wha
   await expect(sidebar(alice).getByRole('region', { name: 'pinned' })).toContainText('Add a farewell')
   await expect(sidebar(bob).getByRole('region', { name: 'pinned' })).toHaveCount(0)
   await act(alice, 'Unpin')
+  // Until the list has it unpinned, the pinned row is still there to be acted on, and goes as its menu opens.
+  await expect(sidebar(alice).getByRole('region', { name: 'pinned' })).toHaveCount(0)
   await act(alice, 'Snooze until something happens')
   // Snoozed threads fold behind a count under their project.
   const more = sidebar(alice).getByRole('button', { name: 'Show 1 snoozed' })
@@ -1767,7 +1775,7 @@ test("the server's org is set up by its admins in the web UI, and its members on
 
 test('the owner shares a thread from its page: who sees it, and who may write into it', async ({ page }) => {
   await page.goto(live.alice)
-  await allThreads(page)
+  await allThreadsWith(page, live.thread)
   await page.getByRole('link', { name: live.thread }).click()
   await page.getByRole('button', { name: 'Share' }).click()
   const dialog = page.getByRole('dialog', { name: /^Share / })
