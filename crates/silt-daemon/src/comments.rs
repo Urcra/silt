@@ -128,7 +128,7 @@ impl Core {
         let repo = self.family_repo(family_id)?;
         let family = self.families.get_mut(&family_id).expect("projected above");
         let path = path.trim_start_matches("./");
-        let hidden = Hidden::of(family.log(), hide).filter(|hidden| !hidden.is_empty());
+        let hidden = family.hidden(hide).filter(|hidden| !hidden.is_empty());
         let (version, inode) = match base {
             None if hidden.is_none() => {
                 let version = family.graph().version_vector(&family.thread_head(thread));
@@ -414,7 +414,7 @@ impl<'a> Places<'a> {
         let head = family.graph().version_vector(&family.thread_head(thread));
         let before = base.filter(|base| git_base(base).is_none()).and_then(|base| diff_base(family, thread, Some(base)).ok());
         let base_paths = before.as_ref().map(|version| family.tree().at(|id| version.contains(id)).paths());
-        let hidden = Hidden::of(family.log(), hide).filter(|hidden| !hidden.is_empty());
+        let hidden = family.hidden(hide).filter(|hidden| !hidden.is_empty());
         Self { family, hidden, paths, head, before, base_paths }
     }
 
