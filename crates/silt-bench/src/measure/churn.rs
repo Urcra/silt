@@ -31,6 +31,8 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// than the watcher waits before it takes a large change in.
 const QUIET_NS: u64 = 250_000_000;
 const QUIET: Duration = Duration::from_secs(10);
+/// The most threads the UI opens through both changes.
+const OPENED: usize = 24;
 
 pub async fn measure(
     silt: &Path,
@@ -83,6 +85,7 @@ pub async fn measure(
         unopened: generated.threads.iter().rev().filter(|thread| thread.deltas > 0).map(|thread| thread.id.clone()).collect(),
         longest: Duration::ZERO,
         asked: 0,
+        opened: 0,
         turn: None,
     };
     let checkout = Instant::now();
@@ -190,13 +193,15 @@ enum Running {
 }
 
 /// The UI asking as a person clicks around: the thread list, a thread not
-/// opened yet, and a small thread's Changes.
+/// opened yet (while a change is under way, [`OPENED`] at most), and a small
+/// thread's Changes.
 struct Ui<'a> {
     api: &'a Api,
     stats: String,
     unopened: Vec<String>,
     longest: Duration,
     asked: usize,
+    opened: usize,
     turn: Option<TurnTimes>,
 }
 
@@ -222,7 +227,15 @@ impl Ui<'_> {
                 }
             }
             self.longest = self.longest.max(self.api.time("/api/threads").await?);
-            if let Some(thread) = self.unopened.pop() {
+            // New threads are opened only while the change is under way,
+            // and few of them: each loads a family, and once it's over the
+            // bench's own loads would keep the daemon from going quiet and
+            // add to its memory.
+            if ended.is_none()
+                && self.opened < OPENED
+                && let Some(thread) = self.unopened.pop()
+            {
+                self.opened += 1;
                 self.longest = self.longest.max(self.api.time(&format!("/api/threads/{thread}/{FIRST_PAGE}")).await?);
             }
             self.longest = self.longest.max(self.api.time(&self.stats).await?);
@@ -237,11 +250,11 @@ impl Ui<'_> {
                 }
                 window = (Instant::now(), super::cpu_ns(pid)?);
             }
+            // Quiet from before it ended counts from when it ended.
             if let (Some(ended), Some(quiet)) = (ended, quiet_since)
-                && quiet >= ended
-                && quiet.elapsed() >= QUIET
+                && quiet.max(ended).elapsed() >= QUIET
             {
-                return Ok(quiet - ended);
+                return Ok(quiet.saturating_duration_since(ended));
             }
             if started.elapsed() > SETTLE_TIMEOUT {
                 return Err(fail("the daemon was still busy after 20 minutes"));
