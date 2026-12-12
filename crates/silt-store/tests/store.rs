@@ -748,3 +748,21 @@ async fn a_long_lived_store_empties_its_wal_once_writes_pause_and_readers_let_go
     assert!(wal_below(dir.path(), LIMIT, 100).await, "the WAL stayed at {} bytes", wal_bytes(dir.path()));
     assert_eq!(store.stored_file_states().await.expect("reads").len(), states.len());
 }
+
+#[tokio::test]
+async fn a_threads_history_is_kept_until_its_familys_log_is_replaced_or_the_thread_removed() {
+    let (_dir, store) = store_with_thread().await;
+    assert_eq!(store.history(THREAD).await.expect("reads"), None);
+    let kept = silt_store::StoredHistory { version: 3, format: 1, data: b"entries".repeat(100) };
+    store.put_history(FAMILY, THREAD, &kept).await.expect("keeps");
+    assert_eq!(store.history(THREAD).await.expect("reads"), Some(kept.clone()));
+    let newer = silt_store::StoredHistory { version: 7, format: 1, data: b"more".to_vec() };
+    store.put_history(FAMILY, THREAD, &newer).await.expect("keeps");
+    assert_eq!(store.history(THREAD).await.expect("reads"), Some(newer), "in place of the one before");
+
+    store.replace_deltas(FAMILY, &titles(2)).await.expect("replaces");
+    assert_eq!(store.history(THREAD).await.expect("reads"), None, "forgotten with the log it was read from");
+    store.put_history(FAMILY, THREAD, &kept).await.expect("keeps");
+    store.remove_thread(THREAD).await.expect("removes");
+    assert_eq!(store.history(THREAD).await.expect("reads"), None, "and with its thread");
+}
