@@ -1066,6 +1066,7 @@ struct Continue {
 pub struct CliError(pub String);
 
 fn main() -> std::process::ExitCode {
+    silt_os::memory::configure();
     // Windows gives a main thread 1 MiB, which a debug build's commands
     // outgrow, as futures run with `block_on` live on the caller's stack.
     let main = std::thread::Builder::new().name("silt".into()).stack_size(MAIN_STACK).spawn(run);

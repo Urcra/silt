@@ -178,6 +178,8 @@ pub fn server_run(listen: Option<String>, data: Option<PathBuf>) -> Result<(), E
         let listener =
             tokio::net::TcpListener::bind(&listen).await.or_raise(|| CliError(format!("cannot listen on {listen}")))?;
         eprintln!("silt server listening on {listen}, data in {}", data.display());
+        // What a request freed goes back within seconds, as the daemon's does (ADR 0187).
+        silt_os::memory::release_freed_every(std::time::Duration::from_secs(1));
         server.serve(listener).await.or_raise(|| CliError("the server stopped".into()))
     })
 }

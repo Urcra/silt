@@ -17,9 +17,9 @@ use silt_daemon::protocol::Request;
 use super::daemon::idle;
 use crate::budgets::{
     self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
-    REAL_MEMORY_HEAVIEST, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM,
-    REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_START_AGENT,
-    REAL_START_FILES, REAL_THREADS, Verdict,
+    REAL_MEMORY_HEAVIEST, REAL_MEMORY_SETTLED, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL,
+    REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS,
+    REAL_START_AGENT, REAL_START_FILES, REAL_THREADS, Verdict,
 };
 use crate::daemon::{Daemon, Home};
 use crate::generate::{self, Generated, GeneratedThread, Scale};
@@ -35,6 +35,9 @@ const SEARCHED: &str = "frontier";
 /// How long after a search the thread list is asked, for the search to
 /// have reached the daemon.
 const SEARCH_UNDER_WAY: Duration = Duration::from_millis(50);
+/// How long the daemon is left after the search before its resident
+/// memory is read, about as long as `idle` takes on the last start.
+const SETTLE: Duration = Duration::from_secs(12);
 /// The most lines of the daemon's log printed for a budget over its limit.
 const LOG_LINES: usize = 40;
 
@@ -78,7 +81,7 @@ pub async fn measure(
         let times: Vec<Duration> = runs.iter().filter_map(|run| run.times.get(name).copied()).collect();
         measured.push((name, Measured::Time(budgets::median(times).expect("measured on every start"))));
     }
-    for name in [REAL_MEMORY, REAL_MEMORY_HEAVIEST] {
+    for name in [REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_SETTLED] {
         let mut bytes: Vec<u64> = runs.iter().filter_map(|run| run.bytes.get(name).copied()).collect();
         bytes.sort_unstable();
         measured.push((name, Measured::Bytes(bytes[bytes.len() / 2])));
@@ -222,7 +225,10 @@ async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<Be
     run.times.insert(REAL_SEARCH_THREADS, meanwhile?);
     if last {
         run.idle = Some(idle(&daemon)?);
+    } else {
+        tokio::time::sleep(SETTLE).await;
     }
+    run.bytes.insert(REAL_MEMORY_SETTLED, resident(daemon.pid())?);
     Daemon::stop(daemon)?;
     run.log = notable(&home.data.join("logs").join("daemon.jsonl"));
     Ok(run)
