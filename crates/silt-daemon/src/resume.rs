@@ -9,7 +9,7 @@ use silt_log::{Author, Content, ConvOp, Delta, Family, FileView, GitOp, HistoryS
 use silt_proto::view::{Unrestorable, Unrestored};
 use silt_store::{CheckoutId, ThreadRecord};
 use silt_types::{BlobHash, DeltaId, FamilyId, GitOid, ThreadId};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::core::{CanonicalCwd, Core, CoreError, RepoBases, now_ms};
 use crate::disk;
@@ -902,10 +902,13 @@ pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
     let Ok(Some(PullFrom { family, remote, after, last })) = from else {
         return;
     };
+    let began = std::time::Instant::now();
     let Ok(mut page) = first_page(&remote, family, after, last).await else {
         return;
     };
+    let (mut pages, mut deltas) = (0, 0);
     while let Some((after, delta)) = page.last() {
+        (pages, deltas) = (pages + 1, deltas + page.len());
         let (fetching, after, last) = (remote.clone(), *after, Some(delta.span.first()));
         let next = tokio::spawn(async move { pull_page(&fetching, family, after, last).await });
         let taken = agents.call(move |core| Box::pin(async move { core.take_page(family, page).await })).await;
@@ -919,7 +922,14 @@ pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
         };
     }
     let _ = agents.call(move |core| Box::pin(async move { core.save_sync(family).await })).await;
+    if began.elapsed() >= SLOW_PULL_FIRST {
+        info!(%family, pages, deltas, ms = began.elapsed().as_millis(), "a thread asked for was pulled ahead of the rest");
+    }
 }
+
+/// A thread pulled ahead of the rest that took this long is logged: what
+/// asked for it waited.
+const SLOW_PULL_FIRST: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The first page after `after`, or from the start when a restarted server
 /// no longer has the history the cursor points into.
