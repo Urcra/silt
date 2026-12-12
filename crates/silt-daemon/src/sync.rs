@@ -162,7 +162,7 @@ impl Core {
             if self.pull_paused.get(&family).is_some_and(|(until, _)| Instant::now() < *until) {
                 continue;
             }
-            let sync = self.syncs.get_mut(&family).expect("inserted above");
+            let sync = self.syncs.entry(family).or_default();
             if let Some(pull) = sync.next_pull() {
                 let (events, remote, epoch) = (self.events.clone(), remote.clone(), self.sync_epoch(family));
                 tokio::spawn(async move {
