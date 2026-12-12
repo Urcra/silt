@@ -13,7 +13,7 @@ Four Claude Code sessions recording at once on the real-shaped store (`busy.grow
 ADR 0175 found the real store's search holding a fortieth of its tool results' bytes, because those were mostly images. Someone whose tool results are text, as most people's are, pays for the transcript three times over.
 
 ## Decision
-**A chunk closes at a thousand rows or at 512 KiB of them** (`CHUNK_BYTES`), whichever comes first. An append counts the bytes of the rows waiting (`length(data)`, which reads a row's header and not its bytes) along with the new deltas. Each chunk that fills is compressed and stored, as before. A line of 512 KiB or more goes straight into a chunk without first being written as a row. Readers already took a chunk by its `first_seq` and `last_seq`, so the store's format doesn't change, and builds before this read the new chunks as they are. There is nothing to migrate either: a family's waiting rows over the limit are packed by its next append, and `silt compact` packs those of every family.
+**A chunk closes at a thousand rows, at 512 KiB of them** (`CHUNK_BYTES`), **or at a delta of 64 KiB or more** (`LONG_ROW_BYTES`), whichever comes first. An append counts the bytes of the rows waiting (`length(data)`, which reads a row's header and not its bytes) along with the new deltas. Each chunk that fills is compressed and stored, as before. A long line, a tool's output most often, goes straight into a chunk without first being written as a row: written as a row, then again into a chunk, the long lines were most of the pages a busy machine wrote to its WAL (#706). Readers already took a chunk by its `first_seq` and `last_seq`, so the store's format doesn't change, and builds before this read the new chunks as they are. There is nothing to migrate either: a family's waiting rows over the limit are packed by its next append, and `silt compact` packs those of every family.
 
 512 KiB keeps the uncompressed bytes a live family holds to about what one tool's output can be, while a chunk is still long enough for zstd to find what its lines repeat.
 
@@ -37,7 +37,7 @@ In a Claude Code cloud session (4 cores), `ci` scale, three runs each:
 
 ## Consequences
 - A session's store grows by about half its transcript while it records, not 2.6 times it.
-- A family read while it records decodes more, smaller chunks. Each holds about 512 KiB of rows, and the chunk that closes it can hold one more line.
+- A family read while it records decodes more, smaller chunks: one at each long line, and otherwise about 512 KiB of rows.
 - A word that only appears in the middle of a long, varied tool output, past its first 12 KiB and before its last 4 KiB, isn't found by search. It's still in the thread.
 - Stores from before keep their whole-output search rows, and their waiting rows until each family records again or `silt compact` runs.
 - `busy.wal` stays near `AUTOCHECKPOINT_PAGES` while several agents record, and sometimes goes past it, until commits are batched (#706).

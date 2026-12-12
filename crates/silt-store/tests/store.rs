@@ -688,14 +688,18 @@ async fn an_agents_presence_and_messages_are_kept_once() {
         (found.seen_ms, found.ended_ms, found.idle, found.doing.as_deref()),
         (Some(10), None, true, Some("add a farewell"))
     );
+    store.session_seen("claude-code", "s1", 9_000).await.expect("seen");
+    assert_eq!(store.session_activity().await.expect("activity")[0].seen_ms, Some(10), "written at most every 10 s");
+    store.session_seen("claude-code", "s1", 10_010).await.expect("seen");
+    assert_eq!(store.session_activity().await.expect("activity")[0].seen_ms, Some(10_010));
 
-    store.session_ended("claude-code", "s1", 20).await.expect("ended");
-    store.session_seen("claude-code", "s1", 30).await.expect("seen");
+    store.session_ended("claude-code", "s1", 20_020).await.expect("ended");
+    store.session_seen("claude-code", "s1", 30_030).await.expect("seen");
     let ended = &store.session_activity().await.expect("activity")[0];
-    assert_eq!((ended.seen_ms, ended.ended_ms), (Some(10), Some(20)), "a hook heard late doesn't revive it");
-    store.session_revived("claude-code", "s1", 40).await.expect("revived");
+    assert_eq!((ended.seen_ms, ended.ended_ms), (Some(10_010), Some(20_020)), "a hook heard late doesn't revive it");
+    store.session_revived("claude-code", "s1", 40_040).await.expect("revived");
     let revived = &store.session_activity().await.expect("activity")[0];
-    assert_eq!((revived.seen_ms, revived.ended_ms, revived.idle), (Some(40), None, false));
+    assert_eq!((revived.seen_ms, revived.ended_ms, revived.idle), (Some(40_040), None, false));
     assert!(store.ended_sessions().await.expect("ended").is_empty());
 
     for (path, at) in [("a.rs", 1), ("b.rs", 2), ("a.rs", 3)] {

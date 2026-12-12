@@ -11,6 +11,10 @@ pub(crate) const CHUNK_ROWS: usize = 1000;
 /// lines of hundreds of KiB each, which would otherwise stay uncompressed
 /// for as long as it records.
 pub(crate) const CHUNK_BYTES: usize = 512 << 10;
+/// A delta this long closes its chunk, so its bytes are written once,
+/// compressed, rather than as a row and then again into a chunk: most of
+/// what a busy machine wrote to its WAL was tools' outputs written twice.
+pub(crate) const LONG_ROW_BYTES: usize = 64 << 10;
 
 /// The packing as it is, as chunks were stored before ADR 0035.
 pub(crate) const PLAIN: i64 = 0;
@@ -64,7 +68,7 @@ pub(crate) fn cuts(rows: impl IntoIterator<Item = usize>) -> Vec<usize> {
     for len in rows {
         count += 1;
         bytes += len;
-        if count >= CHUNK_ROWS || bytes >= CHUNK_BYTES {
+        if count >= CHUNK_ROWS || bytes >= CHUNK_BYTES || len >= LONG_ROW_BYTES {
             cuts.push(count);
             (count, bytes) = (0, 0);
         }
@@ -119,9 +123,10 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_closes_at_its_rows_or_its_bytes() {
+    fn a_chunk_closes_at_its_rows_its_bytes_or_a_long_row() {
         assert_eq!(cuts(std::iter::repeat_n(10, 2500)), vec![CHUNK_ROWS, CHUNK_ROWS]);
-        assert_eq!(cuts([CHUNK_BYTES - 1, 1, 5, CHUNK_BYTES * 3, 7]), vec![2, 2]);
+        assert_eq!(cuts([CHUNK_BYTES - 1, 1, 5, CHUNK_BYTES * 3, 7]), vec![1, 3]);
+        assert_eq!(cuts([10, LONG_ROW_BYTES - 1, 10, LONG_ROW_BYTES, 10]), vec![4]);
         assert!(cuts([]).is_empty());
     }
 

@@ -1,0 +1,1 @@
+- A machine recording several agents writes about half as much to its database. A long line goes straight into a compressed chunk, without first being written uncompressed. A session's last-seen time is written at most every 10 s. A hook that finds no messages for its agent writes nothing ([ADR 0184](docs/adr/0184-a-recording-sessions-store-stays-under-its-transcript.md)).
