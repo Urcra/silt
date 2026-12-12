@@ -422,6 +422,11 @@ pub(crate) mod tests {
             while quiet < 10 {
                 let busy = self.agent_turns().await + self.files_turns().await > 0
                     || !self.files.first_captures.is_empty()
+                    // What waits for a family, which loads off the loop for
+                    // however long a busy machine takes.
+                    || !self.files.commits_waiting.is_empty()
+                    || !self.files.waiting.is_empty()
+                    || !self.agent.waiting.is_empty()
                     || self.files.checkouts.keys().any(|checkout| self.files.files.pending(*checkout));
                 quiet = if busy { 0 } else { quiet + 1 };
                 tokio::time::sleep(Duration::from_millis(2)).await;

@@ -27,6 +27,7 @@ pub(crate) struct Working {
     pub(crate) open_tool: Option<String>,
     pub(crate) closed_tool: Option<(String, Instant)>,
     pub(crate) turn_closed: Option<Instant>,
+    pub(crate) read_to: Option<Instant>,
 }
 
 /// An agent that is running but hasn't written its session yet.
@@ -35,6 +36,7 @@ pub(crate) struct Starting {
     pub(crate) agent: String,
     pub(crate) thread: ThreadId,
     pub(crate) checkout: CheckoutId,
+    pub(crate) capture: Capture,
 }
 
 #[derive(Debug, Default)]
@@ -226,6 +228,7 @@ impl Core {
                     .map(str::to_owned),
                 closed_tool: session.closed_tool.clone(),
                 turn_closed: session.turn_closed,
+                read_to: session.read_to,
             })
             .collect();
         let pending = self
@@ -235,6 +238,7 @@ impl Core {
                 agent: pending.agent.id().to_owned(),
                 thread: pending.thread,
                 checkout: pending.checkout_id,
+                capture: pending.agent.capture(),
             })
             .collect();
         let at_work = self
