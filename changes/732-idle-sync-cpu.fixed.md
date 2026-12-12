@@ -1,0 +1,1 @@
+- A daemon signed in to a server with hundreds of threads uses less CPU while idle: finding each family's server no longer copies every workspace and looks through every thread twice.
