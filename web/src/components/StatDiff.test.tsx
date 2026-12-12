@@ -1,28 +1,64 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, expect, test, vi } from 'vitest'
-import type { DiffStat } from '../api'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import type { DiffStat, DiffStatsPage } from '../api'
 import { FilesByStats } from './StatDiff'
+
+beforeEach(() => {
+  // jsdom lays nothing out: a view is 400 px tall and a row 30, so the list draws the rows that fit in one.
+  vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(400)
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(30)
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  )
+})
 
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 const THREAD = '0123456789abcdef0123456789abcdef'
 
-test('a diff too large to read whole lists its files and reads only the one opened', async () => {
+/** A daemon holding a diff of `stats`: it answers a page of their stats, or a file's diff saying `said`. */
+function daemon(stats: DiffStat[], said: string) {
   const asked: string[] = []
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string) => {
       // A diff reads text and layout's settings too (ADR 0107); only the diffs asked for count here.
       if (!path.startsWith('/api/themes')) asked.push(path)
+      if (path.includes('/diff/stats')) {
+        const query = new URLSearchParams(path.split('?')[1])
+        const filter = query.get('filter') ?? ''
+        const matched = stats.filter((stat) => stat.path.includes(filter))
+        const offset = Number(query.get('offset') ?? 0)
+        const page: DiffStatsPage = {
+          totals: { files: stats.length, added: 0, removed: 0, size: 0 },
+          matched: matched.length,
+          offset,
+          stats: matched.slice(offset, offset + Number(query.get('limit') ?? 300)),
+          counting: false,
+        }
+        return new Response(JSON.stringify(page))
+      }
       return new Response(
-        JSON.stringify('diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+fn opened() {}\n'),
+        JSON.stringify(`diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+${said}\n`),
       )
     }),
   )
+  return asked
+}
+
+const ONE: DiffStat[] = [{ path: 'src/a.rs', old_path: null, added: 1, removed: 1, binary: false, size: 80 }]
+
+test('a diff too large to read whole draws only the files in view, and reads only the one opened', async () => {
   const stats: DiffStat[] = Array.from({ length: 450 }, (_, index) => ({
     path: index === 0 ? 'src/a.rs' : `.venv/lib/file${String(index).padStart(3, '0')}.py`,
     old_path: null,
@@ -31,65 +67,79 @@ test('a diff too large to read whole lists its files and reads only the one open
     binary: false,
     size: 2048,
   }))
+  const asked = daemon(stats, 'fn opened() {}')
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <FilesByStats thread={THREAD} stats={stats} of={{ base: '' }} />
+      <div style={{ overflowY: 'auto' }}>
+        <FilesByStats thread={THREAD} of={{ base: '' }} />
+      </div>
     </QueryClientProvider>,
   )
-  expect(screen.getAllByRole('button', { name: /^open / })).toHaveLength(200)
-  fireEvent.click(screen.getByRole('button', { name: /More files \(250 left\)/ }))
-  expect(screen.getAllByRole('button', { name: /^open / })).toHaveLength(400)
-  expect(asked).toEqual([])
+  await waitFor(() => expect(screen.getByRole('button', { name: 'open src/a.rs' })).toBeInTheDocument())
+  expect(screen.getAllByRole('button', { name: /^open / }).length).toBeLessThan(50)
+  expect(asked).toEqual([`/api/threads/${THREAD}/diff/stats?limit=300`])
 
   fireEvent.click(screen.getByRole('button', { name: 'open src/a.rs' }))
   await waitFor(() => expect(screen.getByText('fn opened() {}')).toBeInTheDocument(), { timeout: 10_000 })
-  expect(asked).toEqual([`/api/threads/${THREAD}/diff?path=src%2Fa.rs`])
-  // Querying 400 buttons by role, and drawing the opened file, take jsdom
-  // seconds under the whole suite's load.
+  expect(asked.slice(1)).toEqual([`/api/threads/${THREAD}/diff?path=src%2Fa.rs`])
 }, 20_000)
 
-test("with git's changes hidden, a file is read without them", async () => {
-  const asked: string[] = []
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (path: string) => {
-      // A diff reads text and layout's settings too (ADR 0107); only the diffs asked for count here.
-      if (!path.startsWith('/api/themes')) asked.push(path)
-      return new Response(
-        JSON.stringify('diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+fn mine() {}\n'),
-      )
-    }),
-  )
-  const stats: DiffStat[] = [{ path: 'src/a.rs', old_path: null, added: 1, removed: 1, binary: false, size: 80 }]
+test('a filter is asked of the daemon, which lists only the files it matches', async () => {
+  const asked = daemon([...ONE, { path: 'src/b.rs', old_path: null, added: 1, removed: 0, binary: false, size: 40 }], 'fn b() {}')
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <FilesByStats thread={THREAD} stats={stats} of={{ base: '', hideGit: true }} />
+      <div style={{ overflowY: 'auto' }}>
+        <FilesByStats thread={THREAD} of={{ base: '' }} filter="b.rs" />
+      </div>
     </QueryClientProvider>,
   )
-  fireEvent.click(screen.getByRole('button', { name: 'open src/a.rs' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: 'open src/b.rs' })).toBeInTheDocument())
+  expect(screen.queryByRole('button', { name: 'open src/a.rs' })).not.toBeInTheDocument()
+  expect(asked).toEqual([`/api/threads/${THREAD}/diff/stats?limit=300&filter=b.rs`])
+})
+
+test("with git's changes hidden, a file is read without them", async () => {
+  const asked = daemon(ONE, 'fn mine() {}')
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <div style={{ overflowY: 'auto' }}>
+        <FilesByStats thread={THREAD} of={{ base: '', hideGit: true }} />
+      </div>
+    </QueryClientProvider>,
+  )
+  fireEvent.click(await screen.findByRole('button', { name: 'open src/a.rs' }))
   await waitFor(() => expect(screen.getByText('fn mine() {}')).toBeInTheDocument())
-  expect(asked).toEqual([`/api/threads/${THREAD}/diff?git=hide&path=src%2Fa.rs`])
+  expect(asked).toEqual([
+    `/api/threads/${THREAD}/diff/stats?git=hide&limit=300`,
+    `/api/threads/${THREAD}/diff?git=hide&path=src%2Fa.rs`,
+  ])
 })
 
 test("with other agents' changes hidden too, a file is read without either", async () => {
-  const asked: string[] = []
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (path: string) => {
-      // A diff reads text and layout's settings too (ADR 0107); only the diffs asked for count here.
-      if (!path.startsWith('/api/themes')) asked.push(path)
-      return new Response(
-        JSON.stringify('diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+fn ours() {}\n'),
-      )
-    }),
-  )
-  const stats: DiffStat[] = [{ path: 'src/a.rs', old_path: null, added: 1, removed: 1, binary: false, size: 80 }]
+  const asked = daemon(ONE, 'fn ours() {}')
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <FilesByStats thread={THREAD} stats={stats} of={{ base: '', hideGit: true, hideOthers: true }} />
+      <div style={{ overflowY: 'auto' }}>
+        <FilesByStats thread={THREAD} of={{ base: '', hideGit: true, hideOthers: true }} />
+      </div>
     </QueryClientProvider>,
   )
-  fireEvent.click(screen.getByRole('button', { name: 'open src/a.rs' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'open src/a.rs' }))
   await waitFor(() => expect(screen.getByText('fn ours() {}')).toBeInTheDocument())
-  expect(asked).toEqual([`/api/threads/${THREAD}/diff?git=hide&others=hide&path=src%2Fa.rs`])
+  expect(asked).toEqual([
+    `/api/threads/${THREAD}/diff/stats?git=hide&others=hide&limit=300`,
+    `/api/threads/${THREAD}/diff?git=hide&others=hide&path=src%2Fa.rs`,
+  ])
+})
+
+test('a filter that matches none says so', async () => {
+  daemon(ONE, 'fn a() {}')
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <div style={{ overflowY: 'auto' }}>
+        <FilesByStats thread={THREAD} of={{ base: '' }} filter="nothing.rs" />
+      </div>
+    </QueryClientProvider>,
+  )
+  expect(await screen.findByText('No files match “nothing.rs”.')).toBeInTheDocument()
 })

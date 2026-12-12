@@ -4,7 +4,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, type DiffSpec, type ThreadSummary, type TurnInfo } from '../api'
+import { api, type DiffSpec, type DiffStat, type ThreadSummary, type TurnInfo } from '../api'
 import { useTopic } from '../bus'
 import { useTextSettings } from '../text'
 import type { DiffFile } from '../diffParse'
@@ -35,7 +35,7 @@ import { HiddenNote, HideGitBox, HideOthersBox } from './DiffPanel'
 import { type DiffLayout, DiffView } from './DiffView'
 import { FinishReview } from './FinishReview'
 import { OutdatedDrafts } from './OutdatedDrafts'
-import { SeenFiles } from './SeenFiles'
+import { PagedSeenFiles, type SeenFile, SeenFiles } from './SeenFiles'
 import { FilesByStats } from './StatDiff'
 import { ThreadHeader } from './ThreadView'
 
@@ -102,7 +102,7 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
   const ended = (turns.data?.length ?? 0) - (working ? 1 : 0)
   const reviewedTurn = picked ? picked[1] : ended > 0 ? ended : undefined
   const reload = () => queries.invalidateQueries({ queryKey: keys.comments(thread) })
-  const { stats, whole, diff, files, commenting, unsent, changed, pending, outdated, error } = useThreadDiff(
+  const { stats, totals, whole, diff, files, commenting, unsent, changed, pending, outdated, error } = useThreadDiff(
     thread,
     spec,
     review,
@@ -158,6 +158,13 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
     if (diff.hasNextPage && !diff.isFetchingNextPage) void diff.fetchNextPage()
   }, [diff])
   const [filter, setFilter] = useState('')
+  // A diff too large to read whole is filtered by the daemon, once typing pauses.
+  const [asked, setAsked] = useState('')
+  useEffect(() => {
+    const typed = filter.trim()
+    const timer = setTimeout(() => setAsked(typed), typed ? 200 : 0)
+    return () => clearTimeout(timer)
+  }, [filter])
   const filterBox = useRef<HTMLInputElement>(null)
   const pane = useRef<HTMLElement>(null)
   const [at, setAt] = useState<At | null>(null)
@@ -165,15 +172,29 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
   const opener = useRef<(() => void) | null>(null)
   const shown = filtered(files, filter)
   const hunks = shown.map((file) => file.hunks.length)
-  const totals = useMemo(
-    () =>
-      stats.data && {
-        added: stats.data.reduce((sum, file) => sum + file.added, 0),
-        removed: stats.data.reduce((sum, file) => sum + file.removed, 0),
-      },
-    [stats.data],
-  )
   const back = () => void navigate({ to: '/t/$id', params: { id: thread } })
+  const seenFile = (file: DiffStat): SeenFile => {
+    const seen = seenState(file.path)
+    const count = linesNew(marks.get(file.path))
+    const note =
+      seen === 'changed' ? (
+        <span className="text-info">
+          {count > 0 ? `${count} ${count === 1 ? 'line' : 'lines'} new since you saw it` : 'changed since you saw it'}
+        </span>
+      ) : undefined
+    return {
+      path: file.path,
+      added: file.added,
+      removed: file.removed,
+      binary: file.binary,
+      unrecorded: file.unrecorded,
+      notKept: file.not_kept,
+      seen,
+      note,
+    }
+  }
+  const seenCount = new Set([...marks.keys(), ...Object.keys(ticked)].filter((path) => seenState(path) === 'yes')).size
+  const seenHint = 'A file you marked seen comes back, half-ticked, when the agent changes it again.'
 
   const show = (file: DiffFile, hunk?: number) => {
     change({ file: file.path })
@@ -202,6 +223,20 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
           hunk: 0,
         }
       : { file: 0, hunk: 0 })
+  const fileLink = (path: string) => (
+    <button
+      type="button"
+      className="min-w-0 flex-1 truncate text-left text-inherit hover:text-fg-1"
+      title={path}
+      onClick={() => {
+        const index = shown.findIndex((file) => file.path === path)
+        if (index >= 0) go({ file: index, hunk: 0 })
+        else change({ file: path })
+      }}
+    >
+      {path}
+    </button>
+  )
   useActions(
     [
       { id: 'review:back', label: 'Back to the conversation', keys: 'escape', run: back },
@@ -270,7 +305,7 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
         thread={thread}
         summary={summary}
         people={[]}
-        changes={totals ?? null}
+        changes={totals && !stats.data?.counting ? { added: totals.added, removed: totals.removed } : null}
         panelOpen={false}
         waiting={status?.state === 'awaiting_input' || status?.state === 'awaiting_permission'}
         onChanges={back}
@@ -348,45 +383,25 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
             onChange={(event) => setFilter(event.target.value)}
             className="text-xs"
           />
-          <SeenFiles
-            files={filtered(stats.data ?? [], filter).map((file) => {
-              const seen = seenState(file.path)
-              const count = linesNew(marks.get(file.path))
-              const note =
-                seen === 'changed' ? (
-                  <span className="text-info">
-                    {count > 0 ? `${count} ${count === 1 ? 'line' : 'lines'} new since you saw it` : 'changed since you saw it'}
-                  </span>
-                ) : undefined
-              return {
-                path: file.path,
-                added: file.added,
-                removed: file.removed,
-                binary: file.binary,
-                unrecorded: file.unrecorded,
-                notKept: file.not_kept,
-                seen,
-                note,
-              }
-            })}
-            onSeen={head ? markSeen : undefined}
-            hint="A file you marked seen comes back, half-ticked, when the agent changes it again."
-            picked={cursor?.path ?? kept.file}
-            link={(path) => (
-              <button
-                type="button"
-                className="min-w-0 flex-1 truncate text-left text-inherit hover:text-fg-1"
-                title={path}
-                onClick={() => {
-                  const index = shown.findIndex((file) => file.path === path)
-                  if (index >= 0) go({ file: index, hunk: 0 })
-                  else change({ file: path })
-                }}
-              >
-                {path}
-              </button>
-            )}
-          />
+          {whole === false ? (
+            <PagedSeenFiles
+              ask={{ thread, spec, filter: asked }}
+              fileOf={seenFile}
+              seen={seenCount}
+              onSeen={head ? markSeen : undefined}
+              hint={seenHint}
+              picked={cursor?.path ?? kept.file}
+              link={fileLink}
+            />
+          ) : (
+            <SeenFiles
+              files={filtered(stats.data?.stats ?? [], filter).map(seenFile)}
+              onSeen={head ? markSeen : undefined}
+              hint={seenHint}
+              picked={cursor?.path ?? kept.file}
+              link={fileLink}
+            />
+          )}
         </div>
         <section ref={pane} aria-label="changes" className="min-w-0 flex-1 overflow-y-auto">
           <div className="flex flex-col gap-3 px-5 py-4">
@@ -394,9 +409,7 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
             {error && <p className="text-sm text-danger">{message(error)}</p>}
             {(stats.isPending || (whole && diff.isPending)) && <Skeleton className="h-32" />}
             <HiddenNote hidden={spec} />
-            {whole === false && (
-              <FilesByStats thread={thread} stats={filtered(stats.data ?? [], filter)} of={spec} commenting={commenting} />
-            )}
+            {whole === false && <FilesByStats thread={thread} of={spec} filter={asked} commenting={commenting} />}
             {whole && files.length === 0 && !diff.isPending && <p className="text-sm text-fg-2">No changes.</p>}
             {whole && shown.length > 0 && (
               <DiffView

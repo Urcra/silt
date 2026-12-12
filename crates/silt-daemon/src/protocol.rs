@@ -205,6 +205,9 @@ pub enum Request {
         hide_git: bool,
         #[serde(default)]
         hide_others: bool,
+        /// Which files to list; the totals count them all (ADR 0193).
+        #[serde(default)]
+        page: silt_proto::view::StatsPage,
     },
     /// For [`Request::Diff`]'s files the person marked seen, whether each is
     /// as they saw it, and the lines new since (ADR 0067).
@@ -3569,6 +3572,8 @@ mod tests {
             CommentView::decl(&config),
             CommitView::decl(&config),
             silt_proto::view::DiffStat::decl(&config),
+            silt_proto::view::DiffTotals::decl(&config),
+            silt_proto::view::DiffStatsPage::decl(&config),
             silt_proto::view::UnrecordedSizes::decl(&config),
             silt_proto::view::FileTurns::decl(&config),
             silt_proto::view::TurnRun::decl(&config),

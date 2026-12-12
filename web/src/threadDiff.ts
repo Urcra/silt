@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef } from 'react'
 import { api, type DiffSpec, type Hidden, hiddenLines } from './api'
 import { type DiffFile, parseFiles, readWhole } from './diffParse'
 import { commentBaseOf } from './diffSpec'
+import { useDiffStats } from './diffStats'
 import { keys } from './query'
 import { type Draft, type Lines, type ReviewState, linesOf, quoteOf, shownAt, sideOf } from './review'
 import type { Commenting } from './components/DiffView'
@@ -43,8 +44,10 @@ export function useThreadDiff(
   // Comments are placed as this diff numbers the lines, with git's rewrites or without (ADR 0069), and other agents'
   // edits (ADR 0089).
   const hidden: Hidden = { hideGit: spec.hideGit ?? false, hideOthers: spec.hideOthers ?? false }
-  const stats = useQuery({ queryKey: keys.diffStats(thread, spec), queryFn: () => api.diffStats(thread, spec) })
-  const whole = stats.data === undefined ? undefined : readWhole(stats.data)
+  // Its totals and first page of files, which is all of them when it's read whole (ADR 0193).
+  const stats = useDiffStats({ thread, spec })
+  const totals = stats.data?.totals
+  const whole = totals === undefined ? undefined : readWhole(totals)
   const diff = useInfiniteQuery({
     queryKey: keys.diffPages(thread, spec),
     queryFn: ({ pageParam }) => api.diff(thread, { ...spec, offset: pageParam, limit: FILES_PAGE }),
@@ -133,5 +136,18 @@ export function useThreadDiff(
     },
   }
   const unsent = (comments.data ?? []).filter((comment) => !comment.resolved && !comment.sent && linesOf(comment) !== null)
-  return { stats, whole, diff, text, files, commenting, unsent, changed, pending, outdated, error: stats.error ?? diff.error }
+  return {
+    stats,
+    totals,
+    whole,
+    diff,
+    text,
+    files,
+    commenting,
+    unsent,
+    changed,
+    pending,
+    outdated,
+    error: stats.error ?? diff.error,
+  }
 }

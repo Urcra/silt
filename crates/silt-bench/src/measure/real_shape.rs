@@ -237,7 +237,7 @@ fn api_id(thread: &GeneratedThread) -> String {
 async fn changes(api: &Api, thread: &GeneratedThread) -> Result<Duration, Exn<BenchError>> {
     let start = Instant::now();
     let (stats, _) = api.get(&format!("/api/threads/{}/diff/stats", api_id(thread))).await?;
-    if let Some(path) = stats.as_array().and_then(|stats| stats.first()).and_then(|first| first["path"].as_str()) {
+    if let Some(path) = stats["stats"].as_array().and_then(|stats| stats.first()).and_then(|first| first["path"].as_str()) {
         api.get(&format!("/api/threads/{}/diff?path={}", api_id(thread), encode(path))).await?;
     }
     Ok(start.elapsed())

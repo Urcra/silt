@@ -892,6 +892,7 @@ pub(crate) struct FileChange {
 }
 
 /// A changed file whose texts aren't read yet.
+#[derive(Clone)]
 pub(crate) struct ChangeToRead {
     change: FileChange,
     old: Option<FileView>,
@@ -899,6 +900,10 @@ pub(crate) struct ChangeToRead {
 }
 
 impl ChangeToRead {
+    pub(crate) fn path(&self) -> &str {
+        self.change.path()
+    }
+
     /// The change with its texts, each base read once.
     pub(crate) fn read(self, bases: &mut dyn BaseText) -> FileChange {
         let Self { mut change, old, new } = self;
