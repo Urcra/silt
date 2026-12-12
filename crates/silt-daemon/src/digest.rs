@@ -157,6 +157,7 @@ impl Core {
         let mut stale = self.read_current_digests(families).await?;
         stale.sort();
         self.stale_digests = stale;
+        self.place_older_digests();
         if !self.stale_digests.is_empty() {
             tracing::info!(stale = self.stale_digests.len(), "taking stale digests; requests wait for them");
             let _ = self.events.send(Event::Digests);

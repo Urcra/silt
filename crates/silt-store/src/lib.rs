@@ -2207,6 +2207,43 @@ impl Store {
         Ok(())
     }
 
+    /// Writes the time and kind of the thread's search rows written before
+    /// rows kept them, for those whose deltas are in `times`; returns how
+    /// many. Reading a row's delta id reads its text, so it's for work in
+    /// the background, a thread at a time.
+    pub async fn keep_search_times(&self, thread: ThreadId, times: &HashMap<DeltaId, i64>) -> Result<usize, StoreError> {
+        // Checked at runtime, as `search` is: an FTS5 table.
+        let rows = sqlx::query(
+            "SELECT search.rowid AS row_id, search.actor, search.lamport, search.kind
+             FROM search_threads JOIN search ON search.rowid = search_threads.row_id
+             WHERE search_threads.thread_id = ? AND search_threads.time_ms IS NULL",
+        )
+        .bind(id_bytes(thread.0))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let delta = DeltaId::new(
+                ActorId(id_from(row.get("actor"))?),
+                Lamport(u64::try_from(row.get::<i64, _>("lamport")).unwrap_or_default()),
+            );
+            if let Some(time) = times.get(&delta) {
+                kept.push((row.get::<i64, _>("row_id"), *time, row.get::<String, _>("kind")));
+            }
+        }
+        let mut tx = self.write_transaction().await?;
+        for (row_id, time, kind) in &kept {
+            sqlx::query("UPDATE search_threads SET time_ms = ?, kind = ? WHERE row_id = ?")
+                .bind(time)
+                .bind(kind)
+                .bind(row_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(kept.len())
+    }
+
     /// Full-text search; `query` uses SQLite FTS5 syntax and words are
     /// matched as prefixes.
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>, StoreError> {

@@ -747,3 +747,30 @@ async fn a_long_lived_store_empties_its_wal_once_writes_pause_and_readers_let_go
     assert!(wal_below(dir.path(), LIMIT, 100).await, "the WAL stayed at {} bytes", wal_bytes(dir.path()));
     assert_eq!(store.stored_file_states().await.expect("reads").len(), states.len());
 }
+
+#[tokio::test]
+async fn search_rows_written_before_they_kept_times_are_timed_later() {
+    let (dir, store) = store_with_thread().await;
+    let delta = DeltaId::new(ActorId(1), Lamport(4));
+    let other = DeltaId::new(ActorId(1), Lamport(5));
+    let row = |delta, body: &str| SearchRow { thread: THREAD, delta, kind: "user".into(), body: body.into(), time_ms: 9 };
+    store.append_deltas_with(FAMILY, &[], &[row(delta, "farewell one"), row(other, "farewell two")], None).await.expect("index");
+    // As rows written before the migration that added them are.
+    let raw =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("silt.sqlite").display())).await.expect("connects");
+    sqlx::query("UPDATE search_threads SET time_ms = NULL, kind = NULL").execute(&raw).await.expect("forgets");
+    raw.close().await;
+    let untimed = store.search("farewell", 10).await.expect("search");
+    assert!(untimed.iter().all(|hit| hit.time_ms.is_none() && hit.kind == "user"), "ranked by the index's own kind: {untimed:?}");
+
+    let kept = store.keep_search_times(THREAD, &std::collections::HashMap::from([(delta, 42)])).await.expect("keeps");
+    assert_eq!(kept, 1, "only the rows whose deltas' times are known");
+    let hits = store.search("farewell", 10).await.expect("search");
+    let time = |id| hits.iter().find(|hit| hit.delta == id).and_then(|hit| hit.time_ms);
+    assert_eq!((time(delta), time(other)), (Some(42), None));
+    assert_eq!(
+        store.keep_search_times(THREAD, &std::collections::HashMap::from([(delta, 42)])).await.expect("keeps"),
+        0,
+        "kept once"
+    );
+}

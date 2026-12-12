@@ -7,10 +7,9 @@
 //! off the core, a window at a time, and its digest keeps what was read.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use silt_agents::Transcripts;
 use silt_log::{Delta, Op};
@@ -26,20 +25,12 @@ use crate::protocol::{HistoryEntry, Response, SearchFilters, SearchResult, Threa
 use crate::remote::Remote;
 use crate::transcripts::native_entries;
 
-/// Families one search reads at once, within [`READ_BUDGET_MIB`].
-const FAMILIES_AT_ONCE: usize = 4;
+/// Deltas read at once while a family's threads are placed in the
+/// background: a stored chunk's worth, so a page holds at most two chunks.
+const READ_PAGE: i64 = 1000;
 
-/// The megabytes of stored deltas searches read at once: a family larger
-/// than this is read alone (#676).
-const READ_BUDGET_MIB: u32 = 256;
-
-/// Deltas decoded at once while a family is read for a search.
-const READ_WINDOW: usize = 512;
-
-static READING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(READ_BUDGET_MIB as usize);
-
-/// A search whose reads take this long is worth a line in the log.
-const SLOW_SEARCH: Duration = Duration::from_secs(2);
+/// Families placed at once in the background (#676).
+static READING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// A doc's or a sheet's text as it stands, which the index doesn't hold:
 /// it's the sum of every edit rather than any one delta.
@@ -188,12 +179,15 @@ fn has_page_data(log: &[Delta]) -> bool {
     log.iter().any(|delta| matches!(delta.op, Op::Page(_)))
 }
 
-/// What a search read of a thread from its family's deltas, for a family
-/// whose digest doesn't say: where its hits go, and its docs' and sheets'
+/// What was read of a thread from its family's deltas, for a family whose
+/// digest predates placings: where its hits go, and its docs' and sheets'
 /// text.
 pub(crate) struct ThreadRead {
     placing: Placing,
     edited: Vec<Edited>,
+    /// When each line it said was recorded, for its search rows written
+    /// before rows kept it.
+    times: HashMap<DeltaId, i64>,
 }
 
 /// A thread's placing folded from its own deltas, as its summary's fold
@@ -202,10 +196,14 @@ pub(crate) struct ThreadRead {
 struct Folding {
     transcripts: Transcripts,
     placing: Placing,
+    times: HashMap<DeltaId, i64>,
 }
 
 impl Folding {
     fn push(&mut self, delta: &Delta) {
+        if matches!(delta.op, Op::Conv(silt_log::ConvOp::Native { .. })) {
+            self.times.insert(delta.span.first(), delta.time_ms);
+        }
         let entries = native_entries(&mut self.transcripts, delta);
         self.placing.push(delta, &entries);
     }
@@ -231,74 +229,74 @@ fn edited_from_log(log: &[Delta], threads: &[ThreadId]) -> HashMap<ThreadId, Vec
         .collect()
 }
 
-/// Threads read for searches, each as of the length of its family's log.
-/// What's kept of each is small: its turns' marks, compactions, and docs.
-#[derive(Default)]
-pub(crate) struct Reads(HashMap<ThreadId, (usize, Arc<ThreadRead>)>);
-
-impl Reads {
-    fn get(&self, thread: ThreadId, version: usize) -> Option<Arc<ThreadRead>> {
-        self.0.get(&thread).filter(|(kept, _)| *kept == version).map(|(_, read)| Arc::clone(read))
-    }
-}
-
-pub(crate) type SharedReads = Arc<Mutex<Reads>>;
-
-/// What a search reads of a family whose digest doesn't place its hits.
-#[derive(Default)]
-struct Asking {
-    threads: HashSet<ThreadId>,
-    times: HashSet<DeltaId>,
-}
-
-/// What a search read of a family's threads, at its log's length then, for
-/// its digest to keep.
+/// What was read of a family's threads in the background, at its log's
+/// length then, for its digest to keep.
 type Written = (FamilyId, usize, Vec<(ThreadId, Arc<ThreadRead>)>);
 
-/// What was read of a family, at `version`, its log's length.
+/// What was read of a family's threads, at `version`, its log's length.
 struct FamilyRead {
     version: usize,
     threads: HashMap<ThreadId, ThreadRead>,
-    times: HashMap<DeltaId, i64>,
 }
 
-/// Reads what's asked of a family from the store off the core: its deltas
-/// a window at a time, each folded and dropped, within the bytes searches
-/// may read at once. Docs' and sheets' text needs the whole log, read only
-/// for a family that has page data.
-async fn read_family(store: &Store, family: FamilyId, asking: Asking) -> Result<FamilyRead, StoreError> {
-    let size = store.family_size(family).await.unwrap_or(0);
-    let permits = u32::try_from((size >> 20).clamp(1, u64::from(READ_BUDGET_MIB))).unwrap_or(READ_BUDGET_MIB);
-    let _permit = READING.acquire_many(permits).await.ok();
-    let stored = store.stored_deltas(family).await?;
-    let read = tokio::task::spawn_blocking(move || {
-        let threads: Vec<ThreadId> = asking.threads.into_iter().collect();
-        let mut folds: HashMap<ThreadId, Folding> = threads.iter().map(|thread| (*thread, Folding::default())).collect();
-        let mut times = HashMap::new();
-        let mut paged = false;
-        let len = stored.len();
-        for from in (0..len).step_by(READ_WINDOW) {
-            for delta in stored.decode(from..len.min(from + READ_WINDOW))? {
-                paged |= matches!(delta.op, Op::Page(_));
-                if asking.times.contains(&delta.span.first()) {
-                    times.insert(delta.span.first(), delta.time_ms);
-                }
-                if let Some(fold) = folds.get_mut(&delta.thread) {
-                    fold.push(&delta);
-                }
+/// Folds what a family's threads need placing from a page of its deltas,
+/// on a blocking thread: parsing lines is no work for the core's.
+async fn fold_page(
+    store: &Store,
+    family: FamilyId,
+    seqs: std::ops::Range<i64>,
+    mut folds: HashMap<ThreadId, Folding>,
+) -> Result<(HashMap<ThreadId, Folding>, usize, bool), StoreError> {
+    let page = store.stored_deltas_in(family, seqs.clone()).await?;
+    let wanted = page.len().min(usize::try_from(seqs.end - seqs.start).unwrap_or(0));
+    let folded = tokio::task::spawn_blocking(move || {
+        let deltas = page.decode(0..wanted)?;
+        let paged = deltas.iter().any(|delta| matches!(delta.op, Op::Page(_)));
+        for delta in &deltas {
+            if let Some(fold) = folds.get_mut(&delta.thread) {
+                fold.push(delta);
             }
         }
-        let mut edited = if paged { edited_from_log(&stored.decode(0..len)?, &threads) } else { HashMap::new() };
-        let threads = folds
-            .into_iter()
-            .map(|(thread, fold)| {
-                (thread, ThreadRead { placing: fold.placing, edited: edited.remove(&thread).unwrap_or_default() })
-            })
-            .collect();
-        Ok::<_, StoreError>(FamilyRead { version: len, threads, times })
+        Ok::<_, StoreError>((folds, deltas.len(), paged))
     })
     .await;
-    read.unwrap_or_else(|_| Err(StoreError::Corrupt { what: "a search's read of a family" }))
+    folded.unwrap_or_else(|_| Err(StoreError::Corrupt { what: "a page of a family read to place search hits" }))
+}
+
+/// Reads what placing a family's `threads` needs from the store, off the
+/// core: a page of its deltas at a time, each folded and dropped, so a read
+/// holds a page's chunks, not the family's. Docs' and sheets' text needs
+/// the whole log, read only for a family that has page data.
+async fn read_family(store: &Store, family: FamilyId, threads: Vec<ThreadId>) -> Result<FamilyRead, StoreError> {
+    let _permit = READING.acquire().await.ok();
+    let last = store.position(family).await?.unwrap_or(-1);
+    let mut folds: HashMap<ThreadId, Folding> = threads.iter().map(|thread| (*thread, Folding::default())).collect();
+    let (mut read, mut paged) = (0, false);
+    let mut from = 0;
+    while from <= last {
+        let to = from + READ_PAGE;
+        let (folded, decoded, page_data) = fold_page(store, family, from..to, folds).await?;
+        (folds, read, paged) = (folded, read + decoded, paged || page_data);
+        if decoded == 0 {
+            break;
+        }
+        from = to;
+    }
+    let mut edited = if paged {
+        let log = store.deltas(family).await?;
+        let threads = threads.clone();
+        tokio::task::spawn_blocking(move || edited_from_log(&log, &threads)).await.unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let threads = folds
+        .into_iter()
+        .map(|(thread, fold)| {
+            let edited = edited.remove(&thread).unwrap_or_default();
+            (thread, ThreadRead { placing: fold.placing, edited, times: fold.times })
+        })
+        .collect();
+    Ok(FamilyRead { version: read, threads })
 }
 
 /// What was asked, and the workspace a scoped request may read, which
@@ -364,10 +362,8 @@ struct Plan {
     limit: usize,
     /// The servers' hits, with the thread here they're in.
     servers: Vec<(Option<ThreadId>, SearchResult)>,
-    /// Docs' and sheets' hits known from digests.
+    /// Docs' and sheets' hits.
     edited: Vec<(ThreadId, SearchResult)>,
-    /// Threads whose docs and sheets are read with them.
-    edited_from: Vec<ThreadId>,
     /// The index's hits, each with the delta it's in.
     indexed: Vec<(ThreadId, SearchResult, DeltaId)>,
     /// The times a filtered search keeps hits between.
@@ -377,23 +373,11 @@ struct Plan {
 impl Plan {
     /// The hits, each timed and placed in its turn: the servers', then docs'
     /// and sheets' newest first, then the index's.
-    fn answer(
-        self,
-        placings: &HashMap<ThreadId, Placing>,
-        read: &HashMap<ThreadId, Arc<ThreadRead>>,
-        times: &HashMap<DeltaId, i64>,
-    ) -> Vec<SearchResult> {
-        let Self { query, limit, servers, mut edited, edited_from, indexed, window } = self;
-        for thread in edited_from {
-            let Some(read) = read.get(&thread) else { continue };
-            edited.extend(read.edited.iter().filter_map(|text| Some((thread, text.hit(thread, &query)?))));
-        }
+    fn answer(self, placings: &HashMap<ThreadId, Placing>) -> Vec<SearchResult> {
+        let Self { limit, servers, mut edited, indexed, window, .. } = self;
         edited.sort_by_key(|(_, hit)| std::cmp::Reverse(hit.time_ms));
         edited.truncate(limit);
-        let indexed = indexed.into_iter().map(|(thread, mut hit, delta)| {
-            hit.time_ms = hit.time_ms.or_else(|| times.get(&delta).copied());
-            (Some(thread), hit, Some(delta))
-        });
+        let indexed = indexed.into_iter().map(|(thread, hit, delta)| (Some(thread), hit, Some(delta)));
         let mut hits: Vec<(Option<ThreadId>, SearchResult, Option<DeltaId>)> = servers
             .into_iter()
             .map(|(thread, hit)| (thread, hit, None))
@@ -421,40 +405,8 @@ impl Plan {
         let servers = self.servers.iter().filter_map(|(thread, _)| *thread);
         let edited = self.edited.iter().map(|(thread, _)| *thread);
         let indexed = self.indexed.iter().map(|(thread, _, _)| *thread);
-        servers.chain(edited).chain(self.edited_from.iter().copied()).chain(indexed)
+        servers.chain(edited).chain(indexed)
     }
-}
-
-/// Reads the families asked of, as many at once as the bytes searches may
-/// read at once allow.
-async fn read_families(store: &Store, asking: HashMap<FamilyId, Asking>) -> Vec<(FamilyId, FamilyRead)> {
-    futures_util::stream::iter(asking)
-        .map(|(family, asking)| async move {
-            match read_family(store, family, asking).await {
-                Ok(read) => Some((family, read)),
-                Err(error) => {
-                    tracing::warn!(%error, %family, "could not read a family's deltas to place search hits in it");
-                    None
-                }
-            }
-        })
-        .buffer_unordered(FAMILIES_AT_ONCE)
-        .filter_map(std::future::ready)
-        .collect()
-        .await
-}
-
-/// The times of hits whose index rows were written before rows kept them,
-/// each read from its delta alone.
-async fn times_of(store: &Store, untimed: HashMap<FamilyId, Vec<DeltaId>>) -> HashMap<DeltaId, i64> {
-    let mut times = HashMap::new();
-    for (family, ids) in untimed {
-        match store.deltas_by_id(family, &ids).await {
-            Ok(deltas) => times.extend(deltas.iter().map(|delta| (delta.span.first(), delta.time_ms))),
-            Err(error) => tracing::warn!(%error, %family, "could not read when search hits were recorded"),
-        }
-    }
-    times
 }
 
 impl Core {
@@ -521,90 +473,22 @@ impl Core {
             }
             None => self.plan_here(&mut plan, found.here, |_| true),
         }
-        let mut placings = HashMap::new();
-        let mut read = HashMap::new();
-        let mut asking: HashMap<FamilyId, Asking> = HashMap::new();
-        {
-            let reads = self.search_reads.lock().unwrap_or_else(PoisonError::into_inner);
-            let family = |thread: ThreadId| self.threads[&thread].family;
-            let kept = |thread: ThreadId| reads.get(thread, self.local_log_len(family(thread)));
-            for thread in std::mem::take(&mut plan.edited_from) {
-                match kept(thread) {
-                    Some(known) => {
-                        let hits = known.edited.iter().filter_map(|text| text.hit(thread, &plan.query)).collect::<Vec<_>>();
-                        plan.edited.extend(hits.into_iter().map(|hit| (thread, hit)));
-                    }
-                    None => plan.edited_from.push(thread),
-                }
-            }
-            let unread: HashSet<ThreadId> = plan.edited_from.iter().copied().collect();
-            for thread in plan.threads().collect::<HashSet<_>>() {
-                match self.placing_of(thread).filter(|_| !unread.contains(&thread)) {
-                    Some(placing) => {
-                        placings.insert(thread, placing);
-                    }
-                    None => match kept(thread) {
-                        Some(known) => {
-                            placings.insert(thread, known.placing.clone());
-                            read.insert(thread, known);
-                        }
-                        None => {
-                            asking.entry(family(thread)).or_default().threads.insert(thread);
-                        }
-                    },
-                }
-            }
-        }
-        let mut untimed: HashMap<FamilyId, Vec<DeltaId>> = HashMap::new();
-        for (thread, hit, delta) in &plan.indexed {
-            if hit.time_ms.is_some() {
-                continue;
-            }
-            let family = self.threads[thread].family;
-            match asking.get_mut(&family) {
-                Some(asked) => {
-                    asked.times.insert(*delta);
-                }
-                None => untimed.entry(family).or_default().push(*delta),
-            }
-        }
-        let store = self.store.clone();
-        let reads = Arc::clone(&self.search_reads);
-        let events = self.events.clone();
-        tokio::spawn(async move {
-            let began = Instant::now();
-            let families = asking.len();
-            let (families_read, mut times) = tokio::join!(read_families(&store, asking), times_of(&store, untimed));
-            let took = began.elapsed();
-            if took >= SLOW_SEARCH {
-                tracing::info!(families, ms = took.as_millis(), "a search took a while to read the families its hits are in");
-            }
-            let mut written = Vec::new();
-            {
-                let mut kept = reads.lock().unwrap_or_else(PoisonError::into_inner);
-                for (family, family_read) in families_read {
-                    times.extend(family_read.times);
-                    let mut threads = Vec::new();
-                    for (thread, thread_read) in family_read.threads {
-                        let thread_read = Arc::new(thread_read);
-                        placings.insert(thread, thread_read.placing.clone());
-                        read.insert(thread, Arc::clone(&thread_read));
-                        kept.0.insert(thread, (family_read.version, Arc::clone(&thread_read)));
-                        threads.push((thread, thread_read));
-                    }
-                    written.push((family, family_read.version, threads));
-                }
-            }
-            let _ = reply.send(Response::ok(plan.answer(&placings, &read, &times)));
-            if !written.is_empty() {
-                let _ = events.send(Event::Job(Box::new(move |core| Box::pin(core.digest_reads(written)))));
-            }
-        });
+        // A thread neither its digest nor its held family places is placed in
+        // the background (`place_older_digests`): its hits go unplaced till then.
+        let placings: HashMap<ThreadId, Placing> = plan
+            .threads()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter_map(|thread| Some((thread, self.placing_of(thread)?)))
+            .collect();
+        // A hit whose index row was written before rows kept times is timed
+        // once the background has kept its time too.
+        let _ = reply.send(Response::ok(plan.answer(&placings)));
     }
 
     /// Where the thread's hits go, from its family's digest, or from what was
     /// folded of its log when the family is held; none for a family neither
-    /// says, which is read from the store.
+    /// says, until it's placed in the background.
     fn placing_of(&self, thread: ThreadId) -> Option<Placing> {
         let family = self.threads.get(&thread)?.family;
         if let Some(placing) = self.digested(family).and_then(|digest| digest.threads.get(&thread)?.placing.clone()) {
@@ -615,9 +499,62 @@ impl Core {
         })
     }
 
-    /// Keeps in each family's digest what a search read of it, while the
-    /// digest still says what the store holds: a digest taken before it held
-    /// threads' placings and docs is read once, not at every search.
+    /// Places, in the background, the threads of families whose digests
+    /// predate placings (ADR 0191): a family at a time, read from the store
+    /// a page at a time off the core, each kept in its digest by a job of the
+    /// core's own as it's read. Searches meanwhile answer from what's placed,
+    /// never waiting on it. Only a daemon does: a hook's core ends too soon.
+    pub(crate) fn place_older_digests(&self) {
+        if self.families().loader().is_none() {
+            return;
+        }
+        let unplaced: Vec<(FamilyId, Vec<ThreadId>)> = self
+            .digests
+            .iter()
+            .filter(|(family, _)| !self.families().is_loaded(family))
+            .filter_map(|(family, digest)| {
+                let threads: Vec<ThreadId> = digest
+                    .threads
+                    .iter()
+                    .filter(|(_, thread)| thread.placing.is_none() || thread.edited.is_none())
+                    .map(|(thread, _)| *thread)
+                    .collect();
+                (!threads.is_empty()).then_some((*family, threads))
+            })
+            .collect();
+        if unplaced.is_empty() {
+            return;
+        }
+        let families = unplaced.len();
+        tracing::info!(families, "placing search hits in families whose digests predate it, in the background");
+        let (store, events) = (self.store.clone(), self.events.clone());
+        tokio::spawn(async move {
+            let began = Instant::now();
+            for (family, threads) in unplaced {
+                match read_family(&store, family, threads).await {
+                    Ok(read) => {
+                        for (thread, thread_read) in &read.threads {
+                            if let Err(error) = store.keep_search_times(*thread, &thread_read.times).await {
+                                tracing::warn!(%error, %thread, "could not keep the times of a thread's older search rows");
+                            }
+                        }
+                        let threads = read.threads.into_iter().map(|(thread, read)| (thread, Arc::new(read))).collect();
+                        let written = vec![(family, read.version, threads)];
+                        let _ = events.send(Event::Job(Box::new(move |core| Box::pin(core.digest_reads(written)))));
+                    }
+                    Err(error) => tracing::warn!(%error, %family, "could not place search hits in a family"),
+                }
+            }
+            tracing::info!(
+                families,
+                ms = began.elapsed().as_millis(),
+                "search hits placed in families whose digests predated it"
+            );
+        });
+    }
+
+    /// Keeps in each family's digest what was read of it in the background,
+    /// while the digest still says what the store holds.
     async fn digest_reads(&mut self, written: Vec<Written>) {
         for (family, version, threads) in written {
             if self.families().is_loaded(&family) {
@@ -673,12 +610,17 @@ impl Core {
             if self.deleted.contains(&thread) || !shown(thread) {
                 continue;
             }
-            let digested = self.digested(record.family).and_then(|digest| digest.threads.get(&thread)?.edited.as_ref());
-            match digested {
-                Some(edited) => {
-                    plan.edited.extend(edited.iter().filter_map(|text| Some((thread, text.hit(thread, &plan.query)?))))
+            // A family neither held nor digested with its docs has them read
+            // in the background (`place_older_digests`).
+            let edited = match self.digested(record.family).and_then(|digest| digest.threads.get(&thread)?.edited.clone()) {
+                Some(edited) => Some(edited),
+                None if self.families().is_loaded(&record.family) => self.edited_now(record.family, thread),
+                None => None,
+            };
+            for text in edited.iter().flatten() {
+                if let Some(hit) = text.hit(thread, &plan.query) {
+                    plan.edited.push((thread, hit));
                 }
-                None => plan.edited_from.push(thread),
             }
         }
     }
@@ -861,22 +803,22 @@ mod tests {
             !core.families().is_loaded(&FAMILY),
             "the hits were placed from the family's deltas read off the core, not by loading it on the agent's side"
         );
-        assert!(core.search_reads.lock().expect("lock").0.is_empty(), "placed from the family's digest: nothing read");
     }
 
     #[tokio::test]
-    async fn a_digest_taken_before_placings_is_read_once_and_keeps_what_was_read() {
+    async fn a_search_answers_at_once_while_digests_taken_before_placings_are_placed_in_the_background() {
         let (data, _repo, store) = two_turns().await;
         let (mut core, mut inbox) = loaded_core(store.clone(), data.path()).await;
         for thread in core.digests.get_mut(&FAMILY).expect("digested").threads.values_mut() {
             (thread.placing, thread.edited) = (None, None);
         }
-        let mut found = search(&mut core, &mut inbox, "farewell").await;
-        found.sort_by_key(|hit| hit.turn);
-        let placed: Vec<_> = found.iter().map(|hit| (hit.turn, hit.time_ms)).collect();
-        assert_eq!(placed, [(Some(1), Some(11)), (Some(2), Some(14))], "read from the store off the core: {found:?}");
+        // As a daemon's first start after an update finds them.
+        let found = search(&mut core, &mut inbox, "farewell").await;
+        let placed: Vec<_> = found.iter().map(|hit| (hit.turn, hit.time_ms.is_some())).collect();
+        assert_eq!(placed, [(None, true), (None, true)], "timed by the index, not placed yet, and nothing waited for: {found:?}");
         assert!(!core.families().is_loaded(&FAMILY));
-        // What was read goes into the digest, in a job of the core's own.
+
+        core.place_older_digests();
         let job = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(Event::Job(job)) = inbox.recv().await {
@@ -888,9 +830,15 @@ mod tests {
         .expect("the digest's job");
         job(&mut core).await;
         let kept = &core.digested(FAMILY).expect("digested").threads[&THREAD];
-        assert!(kept.placing.is_some() && kept.edited == Some(Vec::new()), "kept for the next search");
+        assert!(kept.placing.is_some() && kept.edited == Some(Vec::new()), "placed from the store, a page at a time");
         let stored = store.digests().await.expect("reads");
-        assert!(String::from_utf8_lossy(&stored[&FAMILY].data).contains("placing"), "and for the next start");
+        assert!(String::from_utf8_lossy(&stored[&FAMILY].data).contains("placing"), "and kept for the next start");
+        assert!(!core.families().is_loaded(&FAMILY));
+
+        let mut found = search(&mut core, &mut inbox, "farewell").await;
+        found.sort_by_key(|hit| hit.turn);
+        let placed: Vec<_> = found.iter().map(|hit| (hit.turn, hit.time_ms)).collect();
+        assert_eq!(placed, [(Some(1), Some(11)), (Some(2), Some(14))], "{found:?}");
     }
 
     #[tokio::test]
