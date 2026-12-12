@@ -74,6 +74,8 @@ export function PagedStats({
     scrollMargin: margin,
   })
   const items = virtual.getVirtualItems()
+  const filter = ask.filter?.trim() ?? ''
+  const none = filter !== '' && first.data !== undefined && count === 0 && !first.isPlaceholderData
   // The pages past the first that the rows in view are on, asked for once each.
   const inView = [...new Set(items.map((item) => Math.floor(item.index / STATS_PAGE)))].filter((page) => page > 0)
   const wanted = inView.join(',')
@@ -85,9 +87,10 @@ export function PagedStats({
       ref={list}
       data-testid={testId}
       className={cx('relative', className)}
-      style={{ height: virtual.getTotalSize() }}
+      style={{ height: none ? undefined : virtual.getTotalSize() }}
       data-count={count}
     >
+      {none && <p className="px-2 py-1 text-xs text-fg-2">No files match “{filter}”.</p>}
       {items.map((item) => (
         <div
           key={item.key}

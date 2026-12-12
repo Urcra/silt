@@ -130,3 +130,15 @@ test("with other agents' changes hidden too, a file is read without either", asy
     `/api/threads/${THREAD}/diff?git=hide&others=hide&path=src%2Fa.rs`,
   ])
 })
+
+test('a filter that matches none says so', async () => {
+  daemon(ONE, 'fn a() {}')
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <div style={{ overflowY: 'auto' }}>
+        <FilesByStats thread={THREAD} of={{ base: '' }} filter="nothing.rs" />
+      </div>
+    </QueryClientProvider>,
+  )
+  expect(await screen.findByText('No files match “nothing.rs”.')).toBeInTheDocument()
+})
