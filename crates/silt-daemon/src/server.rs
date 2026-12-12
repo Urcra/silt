@@ -458,8 +458,8 @@ pub(crate) async fn turn(
         Event::AgentProbed { agent, offered } => core.agent_probed(agent, offered),
         Event::Judged(judged) => core.judged(*judged).await,
         Event::EscalationWaited { thread, id } => core.escalation_waited(thread, id),
-        Event::Pushed { family, epoch, generation, outcome, error } => {
-            core.pushed(family, epoch, generation, outcome, error).await
+        Event::Pushed { family, epoch, sent, generation, outcome, error } => {
+            core.pushed(family, epoch, sent, generation, outcome, error).await
         }
         Event::Pulled { family, epoch, generation, outcome, error } => {
             core.pulled(family, epoch, generation, outcome, error).await
