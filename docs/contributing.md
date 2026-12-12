@@ -170,6 +170,19 @@ Built rather than kept:
 
 The fixtures are cached in `target/silt-bench`. The large repository's committed tree is cached; each run clones it into `/tmp` and changes the clone, and the folder of sparse files is written for each run, as that takes no time, and both go when the run ends.
 
+### A store shaped like real use
+The `real.*` budgets measure a daemon on a store generated from a profile of someone's real store ([ADR 0175](adr/0175-budgets-on-a-store-shaped-like-real-use.md)): its start until each side answers, switching to a small, a typical and the heaviest thread, their Changes tab, the lists, search, memory and idle CPU.
+- `--scale ci` (the default, and the gate's) generates a smaller store with the heaviest family still heavy, about 600 MB in a minute or less; `--scale full` generates the profile as it is, which for `heavy-desktop.json` takes about 11 GB and a few minutes the first time, and the run itself several more.
+- `--profile <file>` takes another profile than `crates/silt-bench/profiles/heavy-desktop.json`.
+- The store is generated once for each profile and scale into `target/silt-bench`, started once and stopped, and copied for each of the three starts measured. When a budget is over, the run prints what the daemon's log said of each start.
+
+To profile your own store, and share its shape:
+```sh
+cargo build --profile perf -p silt-bench
+target/perf/silt-bench profile ~/.local/share/silt --out crates/silt-bench/profiles/<name>.json
+```
+It reads the store read-only, so it can run beside a daemon, and writes counts and sizes only: no names, titles, paths, ids or content. Look it over, then measure against it with `--profile crates/silt-bench/profiles/<name>.json --scale full`, and open a pull request with it if it shows a shape the committed profiles don't.
+
 ## The docs
 `cargo run -p silt-site` builds this site into `target/site`: the landing page, the guide, self-hosting, the reference, these pages, the changelog and the ADRs' index, as static HTML. It fails when a page links to a doc that isn't there, a changelog entry is misnamed, or two ADRs have one number.
 

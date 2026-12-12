@@ -24,6 +24,11 @@ impl Fixtures {
         Self { dir: root.join(format!("v{FIXTURE_VERSION}")) }
     }
 
+    /// Where the fixtures of this version are.
+    pub fn root(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn transcript(&self) -> io::Result<PathBuf> {
         let path = self.dir.join("transcript.jsonl");
         cached(&path, |p| p.is_file(), |tmp| write_transcript(tmp, TRANSCRIPT_BYTES))?;
@@ -391,7 +396,7 @@ impl Transcript {
 
 /// Text from a fixed-seed generator, so each run writes the same bytes and
 /// the search index sees varied words, as it does with real sessions.
-struct Words(u64);
+pub(crate) struct Words(pub(crate) u64);
 
 const WORDS: &[&str] = &[
     "the",
@@ -480,20 +485,42 @@ const WORDS: &[&str] = &[
 ];
 
 impl Words {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
 
-    fn word(&mut self) -> &'static str {
+    /// A number from 0 up to 1.
+    pub(crate) fn unit(&mut self) -> f64 {
+        #[expect(clippy::cast_precision_loss, reason = "53 bits of a random number")]
+        let unit = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
+        unit
+    }
+
+    /// Lines of words and code, `bytes` long.
+    pub(crate) fn text(&mut self, bytes: usize) -> String {
+        let mut text = String::with_capacity(bytes + 80);
+        while text.len() < bytes {
+            if self.next().is_multiple_of(3) {
+                text.push_str(&self.code(1));
+            } else {
+                text.push_str(&self.sentence(12));
+                text.push('\n');
+            }
+        }
+        text.truncate(bytes);
+        text
+    }
+
+    pub(crate) fn word(&mut self) -> &'static str {
         #[expect(clippy::cast_possible_truncation, reason = "taken modulo a short list")]
         let index = (self.next() % WORDS.len() as u64) as usize;
         WORDS[index]
     }
 
-    fn sentence(&mut self, words: usize) -> String {
+    pub(crate) fn sentence(&mut self, words: usize) -> String {
         (0..words).map(|_| self.word()).collect::<Vec<_>>().join(" ")
     }
 
@@ -507,14 +534,14 @@ impl Words {
         out
     }
 
-    fn token(&mut self, length: usize) -> String {
+    pub(crate) fn token(&mut self, length: usize) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         (0..length).map(|_| char::from(ALPHABET[(self.next() % 64) as usize])).collect()
     }
 
     /// About `lines` × 10 lines of Rust-looking source, as a file read
     /// returns.
-    fn code(&mut self, lines: usize) -> String {
+    pub(crate) fn code(&mut self, lines: usize) -> String {
         let mut code = String::new();
         for number in 0..lines * 10 {
             let (name, other) = (self.word(), self.word());

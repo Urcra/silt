@@ -483,6 +483,13 @@ impl StoredDeltas {
     }
 }
 
+/// The deltas of one row of `delta_chunks`, for a reader of the database
+/// that isn't a [`Store`], as `silt-bench profile` reads a store read-only.
+pub fn decode_chunk(codec: i64, data: &[u8]) -> Result<Vec<Delta>, StoreError> {
+    let packed = chunks::decode(codec, data)?;
+    chunks::unpack(&packed)?.into_iter().map(|(format, data)| Ok(silt_log::decode_stored(format, data)?)).collect()
+}
+
 /// What a run's token was made for (ADR 0065).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunToken {

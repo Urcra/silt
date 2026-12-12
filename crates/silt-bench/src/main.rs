@@ -9,7 +9,10 @@
 mod budgets;
 mod daemon;
 mod fixtures;
+mod generate;
 mod measure;
+mod profile;
+mod shape;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -22,7 +25,8 @@ use exn::{Exn, ResultExt};
 
 use budgets::{BUDGETS, Budget, Env, Machine, Measured, Status, Verdict};
 use fixtures::{Fixtures, TreeSize};
-use measure::Scenario;
+use generate::Scale;
+use measure::{Options, Scenario};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -57,19 +61,56 @@ struct Cli {
     /// copies what it reads
     #[arg(long, global = true, value_enum, default_value_t = TreeSize::Gate)]
     trees: TreeSize,
+    /// How much of the profile the real-shaped store holds (ADR 0175):
+    /// `ci` for the gate, `full` for the profile as it is
+    #[arg(long, global = true, value_enum, default_value_t = Scale::Ci)]
+    scale: Scale,
+    /// The profile the real-shaped store is generated from; by default
+    /// `profiles/heavy-desktop.json`
+    #[arg(long, global = true)]
+    profile: Option<PathBuf>,
 }
 
-#[derive(Subcommand, Clone, Copy, PartialEq, Eq)]
+/// The profile of the store real-shaped budgets were first set on.
+const HEAVY_DESKTOP: &str = include_str!("../profiles/heavy-desktop.json");
+
+fn read_profile(path: Option<&Path>) -> Result<shape::Profile, Exn<BenchError>> {
+    let text = match path {
+        Some(path) => std::fs::read_to_string(path).or_raise(|| BenchError(format!("cannot read {}", path.display())))?,
+        None => HEAVY_DESKTOP.to_owned(),
+    };
+    serde_json::from_str(&text).or_raise(|| BenchError("the profile doesn't read as one".into()))
+}
+
+#[derive(Subcommand, Clone, PartialEq, Eq)]
 enum Mode {
     /// Measure the enforced budgets, failing on any over its limit, and
     /// report the pending ones
     Check,
     /// Measure every budget and print them all
     Report,
+    /// Write the shape of the store in a data dir, read read-only: counts
+    /// and sizes, and nothing it says (ADR 0175)
+    Profile {
+        /// The data dir, as `$SILT_HOME`
+        data: PathBuf,
+        /// Where to write it; by default printed
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Mode::Profile { data, out } = &cli.mode {
+        return match write_profile(data, out.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("silt-bench: {error:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime");
     match runtime.block_on(run(&cli)) {
         Ok(true) => ExitCode::SUCCESS,
@@ -78,6 +119,16 @@ fn main() -> ExitCode {
             eprintln!("silt-bench: {error:?}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn write_profile(data: &Path, out: Option<&Path>) -> Result<(), Exn<BenchError>> {
+    let profile = profile::profile(data)?;
+    let mut json = serde_json::to_string_pretty(&profile).or_raise(|| BenchError("cannot write the profile".into()))?;
+    json.push('\n');
+    match out {
+        Some(out) => std::fs::write(out, json).or_raise(|| BenchError(format!("cannot write {}", out.display()))),
+        None => std::io::stdout().write_all(json.as_bytes()).or_raise(|| BenchError("cannot print the profile".into())),
     }
 }
 
@@ -122,10 +173,12 @@ async fn run(cli: &Cli) -> Result<bool, Exn<BenchError>> {
     }
 
     let wanted: Vec<&str> = selected.iter().map(|budget| budget.name).collect();
+    let profile = read_profile(cli.profile.as_deref())?;
+    let options = Options { keep: cli.keep, trees: cli.trees, profile: &profile, scale: cli.scale };
     let mut measured: HashMap<&str, Measured> = HashMap::new();
     for scenario in &scenarios {
         let start = Instant::now();
-        measured.extend(scenario.run(&silt, &fixtures, &wanted, cli.keep, cli.trees).await?);
+        measured.extend(scenario.run(&silt, &fixtures, &wanted, &options).await?);
         eprintln!("silt-bench: {scenario:?} measured in {:.1?}", start.elapsed());
     }
     if cli.mode == Mode::Check {
@@ -135,7 +188,7 @@ async fn run(cli: &Cli) -> Result<bool, Exn<BenchError>> {
         for scenario in &scenarios {
             if scenario.budgets().iter().any(|name| over(&selected, limits, &measured, name)) {
                 eprintln!("silt-bench: over budget; measuring {scenario:?} again");
-                for (name, again) in scenario.run(&silt, &fixtures, &wanted, cli.keep, cli.trees).await? {
+                for (name, again) in scenario.run(&silt, &fixtures, &wanted, &options).await? {
                     let better = measured.get(name).map_or(again, |first| budgets::better(*first, again));
                     measured.insert(name, better);
                 }
