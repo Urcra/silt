@@ -32,6 +32,9 @@ struct Front {
     /// The ways into the daemon's sides, for the web UI it starts.
     doors: Doors,
     bus: broadcast::Sender<BusEvent>,
+    /// The thread listing the web API last sent, which the sides say when
+    /// to build again (ADR 0189).
+    listing: Arc<crate::listing::Listing>,
     themes: Arc<Themes>,
     /// The program this daemon started from, and that file as it was then,
     /// to tell when an install replaced it.
@@ -105,6 +108,7 @@ impl FrontDoor {
             store,
             doors,
             bus,
+            listing: Arc::default(),
             themes,
             exe: std::env::current_exe().ok().and_then(|exe| ExeStamp::of(&exe).map(|stamp| (exe, stamp))),
             working: AtomicUsize::new(0),
@@ -117,6 +121,10 @@ impl FrontDoor {
 
     pub(crate) fn bus(&self) -> &broadcast::Sender<BusEvent> {
         &self.0.bus
+    }
+
+    pub(crate) fn listing(&self) -> &Arc<crate::listing::Listing> {
+        &self.0.listing
     }
 
     pub(crate) fn watchers(&self) -> Arc<Watchers> {
@@ -175,7 +183,8 @@ impl FrontDoor {
                     crate::media::prune_previews(&data_dir, store.blobs());
                 })
                 .await;
-                crate::web::start(front.doors.clone(), front.bus.clone(), Arc::clone(&front.themes)).await
+                crate::web::start(front.doors.clone(), front.bus.clone(), Arc::clone(&front.listing), Arc::clone(&front.themes))
+                    .await
             })
             .await?;
         Ok(web)
