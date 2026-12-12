@@ -392,6 +392,8 @@ pub struct Core {
     pub(crate) blob_check: crate::memory::BlobCheck,
     /// What the views across families read of those not held (ADR 0116).
     pub(crate) digests: HashMap<FamilyId, crate::digest::Digest>,
+    /// The store's position in each family its digest was taken or read at.
+    pub(crate) digest_positions: HashMap<FamilyId, i64>,
     pub(crate) waiting: crate::loading::Waiting,
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
     /// Families whose stored digests don't say what the store holds.
@@ -1046,6 +1048,7 @@ impl Core {
             kept: crate::memory::Kept::default(),
             blob_check: Default::default(),
             digests: HashMap::new(),
+            digest_positions: HashMap::new(),
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
             stale_digests: Vec::new(),
@@ -2148,6 +2151,21 @@ impl Core {
         {
             return;
         }
+        if let Some(family) = self.checkouts.get(&checkout).map(|held| held.family).filter(|family| self.unheld(*family)) {
+            match self.disk_as_recorded(checkout, &paths).await {
+                Ok(true) => {
+                    self.pulse.note("rescans_without_family", 1);
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => warn!(%error, %checkout, "could not compare the checkout with what it records"),
+            }
+            // The rest is done once the family is loaded, as before.
+            let job: crate::sides::Job =
+                Box::new(move |core| Box::pin(async move { core.changed(checkout, paths, noticed, settled).await }));
+            let _ = self.events.send(Event::JobFor { family, job });
+            return;
+        }
         if !settled && self.marks_from_transcripts(checkout) {
             self.settle_changes(checkout, paths, noticed);
             return;
@@ -2511,6 +2529,10 @@ impl Core {
     /// The files under `paths` that may have changed, found by their stat
     /// alone.
     pub(crate) async fn list_changes(&mut self, checkout_id: CheckoutId, paths: Vec<PathBuf>) -> Result<Changes, CoreError> {
+        let family = self.checkout(checkout_id)?.family;
+        if self.unheld(family) && self.disk_as_recorded(checkout_id, &paths).await? {
+            return Ok(Changes::default());
+        }
         let limit = self.checkout_record_limit(checkout_id).await?;
         let checkout = self.checkout(checkout_id)?;
         let root = checkout.record.path.clone();
@@ -2617,6 +2639,74 @@ impl Core {
             self.checkout(checkout_id)?.repo.attributes_changed();
         }
         Ok(Changes { worklist, listed, ignores_changed, unsettled, new_sizes })
+    }
+
+    /// Whether what's on disk at `paths` is as the checkout's entries record
+    /// it, told without its family (ADR 0194), so that [`Self::list_changes`]
+    /// with the family would find nothing to look at: every file listed is
+    /// as recorded and settled, and no recorded file is missing. For the
+    /// whole checkout, the thread has no file its entries don't, as the
+    /// fingerprint of its files in the family's digest says; that digest
+    /// must say what the store holds now. Anything unsure is a no.
+    pub(crate) async fn disk_as_recorded(&mut self, checkout_id: CheckoutId, paths: &[PathBuf]) -> Result<bool, CoreError> {
+        let limit = self.checkout_record_limit(checkout_id).await?;
+        let root = self.checkout(checkout_id)?.record.path.clone();
+        let mut probes = Vec::new();
+        for path in paths {
+            let Ok(relative) = path.strip_prefix(&root) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if !relative.is_empty()
+                && (disk::is_internal(&relative)
+                    || self.writing.holds_back(checkout_id, &relative)
+                    || self.recording_holds_back(checkout_id, &relative))
+            {
+                continue;
+            }
+            // A file named is always looked at.
+            if !path.is_dir() {
+                return Ok(false);
+            }
+            let files = self.files_under(checkout_id, &relative).await?;
+            probes.push(if relative.is_empty() { Probe::Root(files) } else { Probe::Dir(files) });
+        }
+        let checkout = self.checkout(checkout_id)?;
+        let (family, thread) = (checkout.family, checkout.record.thread);
+        let entries = checkout.bridge.entries();
+        // Left unread under a limit raised since: whether it's to be read
+        // now is the family's to say.
+        if entries
+            .values()
+            .any(|entry| entry.hash.is_none() && RecordLimit::MIN.exceeded_by(entry.size) && !limit.exceeded_by(entry.size))
+        {
+            return Ok(false);
+        }
+        if probes.iter().any(|probe| matches!(probe, Probe::Root(_))) {
+            let printed = self.digest_as_stored_now(family).await.and_then(|digest| digest.threads.get(&thread)?.files.clone());
+            let checkout = self.checkout(checkout_id)?;
+            let entries = checkout.bridge.entries();
+            if printed.as_deref().is_none_or(|printed| printed != crate::digest::files_print(entries.keys().map(String::as_str)))
+            {
+                return Ok(false);
+            }
+        }
+        let checkout = self.checkout(checkout_id)?;
+        let (entries, now) = (checkout.bridge.entries(), now_ms());
+        let modes_count = checkout.repo.tracks_file_mode();
+        let mut recorded = Recorded::new(entries);
+        let mut as_recorded = |file: &ListedFile| match (recorded.get(&file.path), file.stat) {
+            (Some(entry), Some(stat)) => {
+                entry.size == stat.size
+                    && entry.mtime_ns == stat.mtime_ns
+                    && (entry.executable == file.executable || !modes_count)
+                    && settled(stat.mtime_ns, now)
+            }
+            _ => false,
+        };
+        let Candidates { paths, .. } =
+            candidates(probes, entries.keys(), std::iter::empty(), |_| false, |file| !as_recorded(file));
+        Ok(paths.is_empty())
     }
 
     /// Reads and records what [`Self::plan_ingest`] found.
@@ -4545,6 +4635,7 @@ pub(crate) struct Planned {
 }
 
 /// What [`Core::list_changes`] found, for [`Core::plan_listed`].
+#[derive(Default)]
 pub(crate) struct Changes {
     pub(crate) worklist: Vec<String>,
     /// Those git just listed, so they are there.
@@ -4619,7 +4710,6 @@ fn settled(mtime_ns: i64, now_ms: i64) -> bool {
     mtime_ns != 0 && mtime_ns < (now_ms - SETTLE_MS).saturating_mul(1_000_000)
 }
 
-/// What was found at a path that changed in a checkout.
 /// Whether a commit's check waits for its family to be loaded, in a turn
 /// of its own, rather than loading it in this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4628,6 +4718,7 @@ pub(crate) enum Defer {
     No,
 }
 
+/// What was found at a path that changed in a checkout.
 enum Probe {
     /// The checkout's root, with the files under it.
     Root(Vec<ListedFile>),
