@@ -96,6 +96,9 @@ struct State {
     /// How each side of a daemon is given a turn, and whether it was asked
     /// to take one since its last.
     wakes: HashMap<Side, (mpsc::UnboundedSender<Event>, bool)>,
+    /// New families being written outside the log's order, which no one
+    /// takes in from the store meanwhile.
+    new: HashSet<FamilyId>,
 }
 
 impl State {
@@ -182,6 +185,40 @@ impl LogHub {
         Ok(())
     }
 
+    /// Runs `write`, which appends `deltas` to a family no one else knows
+    /// yet, without holding the log while it lasts: nothing else appends to
+    /// it, and what other sides commit meanwhile needn't wait. Its deltas
+    /// are left for every other side once written, as `commit`'s are.
+    pub(crate) async fn commit_new<W>(&self, by: By, family: FamilyId, deltas: &[Delta], write: W) -> Result<(), StoreError>
+    where
+        W: Future<Output = Result<(), StoreError>>,
+    {
+        let first = {
+            let mut state = self.0.state.lock().await;
+            state.new.insert(family);
+            !state.positions.contains_key(&family)
+        };
+        let written = write.await;
+        let mut state = self.0.state.lock().await;
+        state.new.remove(&family);
+        written?;
+        if let Some(position) = self.0.store.position(family).await? {
+            state.positions.insert(family, position);
+        }
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        for (side, waiting) in &mut state.waiting {
+            if *side != by.side {
+                let grown =
+                    Grown { family, deltas: deltas.to_vec(), first, projected: by.projected, after: None, elsewhere: false };
+                waiting.push(grown);
+            }
+        }
+        state.wake_others(by.side);
+        Ok(())
+    }
+
     /// `by` replaced the family's log in the store, and holds it as it is
     /// now. Nothing stored before counts as still to take in, and every
     /// other side reads the family again at its next turn, appending
@@ -216,7 +253,7 @@ impl LogHub {
         if changed {
             for (family, position) in self.0.store.positions().await? {
                 let known = state.positions.get(&family).copied();
-                if known.is_some_and(|known| known >= position) || !follows(family) {
+                if known.is_some_and(|known| known >= position) || !follows(family) || state.new.contains(&family) {
                     continue;
                 }
                 let deltas = self.0.store.deltas_after(family, known.unwrap_or(-1)).await?;
@@ -306,6 +343,45 @@ mod tests {
 
     async fn taken(hub: &LogHub, side: Side) -> Vec<Grown> {
         hub.take(Some(side), |_| true).await.expect("takes").grown
+    }
+
+    #[tokio::test]
+    async fn a_new_familys_write_holds_no_side_up_and_reaches_the_other_once() {
+        let (_data, store) = store().await;
+        let hub = LogHub::new(store.clone());
+        hub.start().await.expect("starts");
+        hub.join(Side::Agent).await;
+        hub.join(Side::Files).await;
+        let said = next(&[], 1, "said");
+        let (written, write) = tokio::sync::oneshot::channel::<()>();
+        let committing = {
+            let (hub, store, said) = (hub.clone(), store.clone(), said.clone());
+            tokio::spawn(async move {
+                let by = By { side: Some(Side::Agent), projected: true };
+                let write = async {
+                    store.append_deltas(FAMILY, std::slice::from_ref(&said)).await?;
+                    let _ = write.await;
+                    Ok(())
+                };
+                hub.commit_new(by, FAMILY, std::slice::from_ref(&said), write).await
+            })
+        };
+        // Stored, not yet noted: no side waits, and none takes it from the store.
+        while store.position(FAMILY).await.expect("reads").is_none() {
+            tokio::task::yield_now().await;
+        }
+        let during = tokio::time::timeout(std::time::Duration::from_secs(5), hub.take(Some(Side::Files), |_| true))
+            .await
+            .expect("waits for no write")
+            .expect("takes");
+        assert!(during.grown.is_empty(), "{:?}", during.grown);
+        let _ = written.send(());
+        committing.await.expect("ran").expect("commits");
+        let files = taken(&hub, Side::Files).await;
+        assert_eq!(files.len(), 1);
+        assert!(files[0].first && files[0].projected && !files[0].elsewhere);
+        assert_eq!(files[0].deltas, [said]);
+        assert!(taken(&hub, Side::Agent).await.is_empty(), "who wrote it holds it");
     }
 
     #[tokio::test]
