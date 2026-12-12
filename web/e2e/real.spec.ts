@@ -604,8 +604,10 @@ test('a thread in a folder of 191,000 files: its Changes and the large scan', as
   const counted = (await now(page)) - timed.clicked
   const since = await now(page)
   await tab.click()
-  const rows = page.getByTestId('diff-by-file').locator('li')
-  await expect(rows.first()).toBeVisible({ timeout: 120_000 })
+  // A file's row, in the list paged by "More files" (today's) or the one drawing only the rows in view (#722).
+  const files = page.getByTestId('diff-by-file')
+  const rows = files.locator(':scope > ul > li, [data-index]')
+  await expect(files.getByRole('button', { name: /^open / }).first()).toBeVisible({ timeout: 120_000 })
   const listed = (await now(page)) - since
   const quiet = await settled(page)
   const opening = await blocked(page, timed.clicked)
@@ -641,18 +643,46 @@ test('a thread in a folder of 191,000 files: its Changes and the large scan', as
     300,
     `Changes clicked to its first rows; settled after ${(quiet - since).toFixed(0)} ms; ${opening.total.toFixed(0)} ms blocked since the click`,
   )
-  // Listing more, as someone looking through them does.
+  // Looking through more of them: five pages of "More files", or, where the list draws only the rows in view, 40
+  // wheel notches down it and the rows there drawn.
   const more = page.getByRole('button', { name: /More files/ })
   const moreAt = await now(page)
-  for (let pages = 0; pages < 5 && (await more.count()) > 0; pages++) await more.click()
-  const paged = await worstInteraction(page, moreAt)
-  report(
-    'web.real.folder.more',
-    paged.duration,
-    'ms',
-    100,
-    `worst of 5 "More files" clicks to paint; ${await rows.count()} rows listed`,
-  )
+  if ((await more.count()) > 0) {
+    for (let pages = 0; pages < 5 && (await more.count()) > 0; pages++) await more.click()
+    const paged = await worstInteraction(page, moreAt)
+    report(
+      'web.real.folder.more',
+      paged.duration,
+      'ms',
+      100,
+      `worst of 5 "More files" clicks to paint; ${await rows.count()} rows listed`,
+    )
+  } else {
+    const box = await files.boundingBox()
+    await page.mouse.move((box?.x ?? 0) + (box?.width ?? 0) / 2, Math.min(600, (box?.y ?? 0) + 200))
+    for (let notch = 0; notch < 40; notch++) {
+      await page.mouse.wheel(0, 600)
+      await page.waitForTimeout(16)
+    }
+    // The rows scrolled to hold their files once their page of stats is in, not a placeholder.
+    const filled = await expect
+      .poll(() => files.getByRole('button', { name: /^open / }).count(), { timeout: 30_000 })
+      .toBeGreaterThan(0)
+      .then(() => true)
+      .catch(() => false)
+    const drawnAt = (await now(page)) - moreAt
+    const scrolling = await blocked(page, moreAt)
+    const index = await files.evaluate((list) =>
+      Math.max(0, ...[...list.querySelectorAll('[data-index]')].map((row) => Number((row as HTMLElement).dataset.index))),
+    )
+    report(
+      'web.real.folder.scroll',
+      scrolling.total,
+      'ms',
+      200,
+      `blocked over 40 notches, to row ${index}; ${filled ? `its files drawn ${drawnAt.toFixed(0)} ms after the first notch` : 'its files never drawn'}; ${await rows.count()} rows in the DOM`,
+    )
+  }
   const card = page.getByText(/One scan took in/)
   report('web.real.folder.scan', (await card.count()) > 0 ? 0 : 1, 'count', 1, 'the large-scan notice shown (0 when it is)')
   const cdp = await cdpOf(page)
