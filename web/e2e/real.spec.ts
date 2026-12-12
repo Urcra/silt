@@ -58,7 +58,8 @@ test.afterAll(() => {
     '| Budget | Measured | Limit | |',
     '|---|---|---|---|',
     ...results.map(
-      (r) => `| \`${r.name}\` | ${r.value.toFixed(r.unit === 'MB' ? 1 : 0)} ${r.unit} | < ${r.limit.toFixed(0)} ${r.unit} | ${r.value < r.limit ? '' : 'over'} ${r.note} |`,
+      (r) =>
+        `| \`${r.name}\` | ${r.value.toFixed(r.unit === 'MB' ? 1 : 0)} ${r.unit} | < ${r.limit.toFixed(0)} ${r.unit} | ${r.value < r.limit ? '' : 'over'} ${r.note} |`,
     ),
   ].join('\n')
   console.log(table)
@@ -73,6 +74,8 @@ const INSTRUMENT = () => {
     lastMutation: 0,
   }
   ;(window as unknown as { perf: typeof perf }).perf = perf
+  // A switch asks for dozens of things; the default 250 entries fill in a few.
+  performance.setResourceTimingBufferSize(1_000_000)
   new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) perf.longTasks.push({ start: entry.startTime, duration: entry.duration })
   }).observe({ type: 'longtask', buffered: true })
@@ -96,13 +99,20 @@ const INSTRUMENT = () => {
   })
 }
 
-type Perf = { longTasks: { start: number; duration: number }[]; events: { name: string; start: number; duration: number; delay: number }[]; lastMutation: number }
+type Perf = {
+  longTasks: { start: number; duration: number }[]
+  events: { name: string; start: number; duration: number; delay: number }[]
+  lastMutation: number
+}
 
 const now = (page: Page) => page.evaluate(() => performance.now())
 
 /** Long tasks since `since`, in the page's clock: their total and the longest. */
 async function blocked(page: Page, since: number): Promise<{ total: number; longest: number; count: number }> {
-  const tasks = await page.evaluate((since) => (window as unknown as { perf: Perf }).perf.longTasks.filter((t) => t.start >= since), since)
+  const tasks = await page.evaluate(
+    (since) => (window as unknown as { perf: Perf }).perf.longTasks.filter((t) => t.start >= since),
+    since,
+  )
   return {
     total: tasks.reduce((sum, t) => sum + t.duration, 0),
     longest: Math.max(0, ...tasks.map((t) => t.duration)),
@@ -112,7 +122,10 @@ async function blocked(page: Page, since: number): Promise<{ total: number; long
 
 /** The slowest interaction since `since`, input to the next paint, as INP counts it. */
 async function worstInteraction(page: Page, since: number): Promise<{ duration: number; delay: number }> {
-  const events = await page.evaluate((since) => (window as unknown as { perf: Perf }).perf.events.filter((e) => e.start >= since), since)
+  const events = await page.evaluate(
+    (since) => (window as unknown as { perf: Perf }).perf.events.filter((e) => e.start >= since),
+    since,
+  )
   return {
     duration: Math.max(0, ...events.map((e) => e.duration)),
     delay: Math.max(0, ...events.map((e) => e.delay)),
@@ -128,7 +141,8 @@ async function settled(page: Page, quiet = 1000, cap = 30_000): Promise<number> 
         const perf = (window as unknown as { perf: Perf }).perf
         const tick = () => {
           const at = performance.now()
-          if (at - Math.max(perf.lastMutation, started) >= quiet || at - started > cap) resolve(Math.max(perf.lastMutation, started))
+          if (at - Math.max(perf.lastMutation, started) >= quiet || at - started > cap)
+            resolve(Math.max(perf.lastMutation, started))
           else setTimeout(tick, 50)
         }
         tick()
@@ -204,7 +218,24 @@ async function switchTo(page: Page, id: string, click: () => Promise<void>, sett
     return { clicked: timed.clicked, drawn: timed.drawn }
   })
   const done = settle ? await settled(page) : drawn
-  return { clicked, drawn: drawn - clicked, settled: Math.max(done, drawn) - clicked }
+  // When the thread's first page was asked for and answered, to tell the daemon's time from the page's.
+  const page1 = await page.evaluate(
+    ({ id, clicked }) => {
+      const asked = performance
+        .getEntriesByType('resource')
+        .find(
+          (entry) => entry.startTime >= clicked && entry.name.includes(`/threads/${id}`) && entry.name.includes('history?tail='),
+        )
+      return asked
+        ? { asked: asked.startTime - clicked, answered: (asked as PerformanceResourceTiming).responseEnd - clicked }
+        : null
+    },
+    { id, clicked },
+  )
+  const split = page1
+    ? `first page asked at ${page1.asked.toFixed(0)} ms, answered at ${page1.answered.toFixed(0)} ms`
+    : 'no page asked'
+  return { clicked, drawn: drawn - clicked, settled: Math.max(done, drawn) - clicked, split }
 }
 
 /** The sidebar's buttons that show more threads: a project's older ones, the older projects, folded projects. */
@@ -255,7 +286,13 @@ test('first load: the thread list, its scrolling and its filter', async ({ page 
   const mem = await memory(cdp)
   const count = await rows.count()
   report('web.real.load.listed', listed - nav, 'ms', 1000, `${count} rows`)
-  report('web.real.load.settled', quiet - nav, 'ms', 1500, `${load.total.toFixed(0)} ms blocked, longest ${load.longest.toFixed(0)} ms`)
+  report(
+    'web.real.load.settled',
+    quiet - nav,
+    'ms',
+    1500,
+    `${load.total.toFixed(0)} ms blocked, longest ${load.longest.toFixed(0)} ms`,
+  )
   report('web.real.load.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap`)
 
   // Scrolling the whole list, as a person looks down it.
@@ -287,7 +324,9 @@ test('the sidebar: first load to every project listed, and scrolling it', async 
   const nav = page.getByRole('navigation', { name: 'projects' })
   await expect(nav.locator('a[href*="/t/"]').first()).toBeVisible({ timeout: 120_000 })
   const shown = await now(page)
-  const start = await page.evaluate(() => (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming).startTime)
+  const start = await page.evaluate(
+    () => (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming).startTime,
+  )
   report('web.real.sidebar.shown', shown - start, 'ms', 1000)
   // Unfold everything, as someone looking for an old thread does.
   const since = await now(page)
@@ -320,11 +359,13 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
 
   const cold: number[] = []
   const coldSettled: number[] = []
+  const splits: string[] = []
   for (const thread of threads.slice(1)) {
     const link = await sidebarLink(page, thread.id)
     const timed = await switchTo(page, thread.id, () => link.click())
     cold.push(timed.drawn)
     coldSettled.push(timed.settled)
+    splits.push(timed.split)
   }
   const warm: number[] = []
   for (const thread of threads) {
@@ -332,7 +373,13 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
     warm.push((await switchTo(page, thread.id, () => link.click())).drawn)
   }
   const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!
-  report('web.real.switch.cold', median(cold), 'ms', 200, `median of ${cold.length}, worst ${Math.max(...cold).toFixed(0)} ms`)
+  report(
+    'web.real.switch.cold',
+    median(cold),
+    'ms',
+    200,
+    `median of ${cold.length}, worst ${Math.max(...cold).toFixed(0)} ms; ${splits[0]}`,
+  )
   report('web.real.switch.cold.settled', median(coldSettled), 'ms', 500, `worst ${Math.max(...coldSettled).toFixed(0)} ms`)
   report('web.real.switch.warm', median(warm), 'ms', 100, `median of ${warm.length}, worst ${Math.max(...warm).toFixed(0)} ms`)
 
@@ -348,7 +395,13 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
   const last = await switchTo(page, a.id, () => linkA.click(), false)
   const rapid = await worstInteraction(page, since)
   const rapidBlocked = await blocked(page, since)
-  report('web.real.switch.rapid', rapid.duration, 'ms', 100, `worst click to paint of 11; last drawn in ${last.drawn.toFixed(0)} ms; ${rapidBlocked.total.toFixed(0)} ms blocked`)
+  report(
+    'web.real.switch.rapid',
+    rapid.duration,
+    'ms',
+    100,
+    `worst click to paint of 11; last drawn in ${last.drawn.toFixed(0)} ms; ${rapidBlocked.total.toFixed(0)} ms blocked`,
+  )
 
   // ADR 0127: a click on a small thread right after one on the heaviest, still loading, waits for nothing else.
   const heavy = await sidebarLink(page, picks().heaviest.id)
@@ -358,7 +411,7 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
     await page.waitForTimeout(30)
     await small.click()
   })
-  report('web.real.switch.behind_slow', behind.drawn, 'ms', 200, 'small thread clicked 30 ms after the heaviest')
+  report('web.real.switch.behind_slow', behind.drawn, 'ms', 200, `small thread clicked 30 ms after the heaviest; ${behind.split}`)
 })
 
 for (const which of ['heaviest', 'longest'] as const) {
@@ -374,21 +427,35 @@ for (const which of ['heaviest', 'longest'] as const) {
     const link = await sidebarLink(page, target.id)
     const timed = await switchTo(page, target.id, () => link.click())
     const opening = await blocked(page, timed.clicked)
-    report(`web.real.open.${which}`, timed.drawn, 'ms', 300, `${target.deltas} deltas`)
-    report(`web.real.open.${which}.settled`, timed.settled, 'ms', 1000, `${opening.total.toFixed(0)} ms blocked, longest ${opening.longest.toFixed(0)} ms`)
+    report(`web.real.open.${which}`, timed.drawn, 'ms', 300, `${target.deltas} deltas; ${timed.split}`)
+    report(
+      `web.real.open.${which}.settled`,
+      timed.settled,
+      'ms',
+      1000,
+      `${opening.total.toFixed(0)} ms blocked, longest ${opening.longest.toFixed(0)} ms`,
+    )
 
     // Scrolling works once a wheel notch moves the history within a frame or two.
     const history = page.getByTestId('history')
-    const scroller = history.locator('xpath=ancestor::*[contains(@class,"overflow-y-auto") or contains(@class,"overflow-auto")][1]')
+    const scroller = history.locator(
+      'xpath=ancestor::*[contains(@class,"overflow-y-auto") or contains(@class,"overflow-auto")][1]',
+    )
     const box = await history.boundingBox()
     await page.mouse.move((box?.x ?? 0) + (box?.width ?? 0) / 2, 400)
     const scrollStart = await now(page)
     const top = await scroller.evaluate((el) => el.scrollTop).catch(() => 0)
     await page.mouse.wheel(0, -600)
-    await page.waitForFunction((top) => {
-      const el = document.querySelector('[data-testid="history"]')?.closest('.overflow-y-auto, .overflow-auto')
-      return el !== null && el !== undefined && el.scrollTop !== top
-    }, top, { timeout: 30_000 }).catch(() => undefined)
+    await page
+      .waitForFunction(
+        (top) => {
+          const el = document.querySelector('[data-testid="history"]')?.closest('.overflow-y-auto, .overflow-auto')
+          return el !== null && el !== undefined && el.scrollTop !== top
+        },
+        top,
+        { timeout: 30_000 },
+      )
+      .catch(() => undefined)
     const moved = (await now(page)) - scrollStart
     const sincePaint = await now(page)
     for (let notch = 0; notch < 100; notch++) {
@@ -397,7 +464,13 @@ for (const which of ['heaviest', 'longest'] as const) {
     }
     await page.waitForTimeout(300)
     const scroll = await blocked(page, sincePaint)
-    report(`web.real.open.${which}.scroll`, scroll.total, 'ms', 500, `100 notches up; first notch moved it in ${moved.toFixed(0)} ms`)
+    report(
+      `web.real.open.${which}.scroll`,
+      scroll.total,
+      'ms',
+      500,
+      `100 notches up; first notch moved it in ${moved.toFixed(0)} ms`,
+    )
 
     const after = await memory(cdp)
     report(`web.real.open.${which}.heap`, after.heapMb, 'MB', 150, `+${(after.heapMb - before.heapMb).toFixed(0)} MB`)
@@ -423,7 +496,13 @@ for (const which of ['heaviest', 'longest'] as const) {
       .then(() => true)
       .catch(() => false)
     const toTop = (await now(page)) - jumpStart
-    report(`web.real.jump.top.${which}`, reachedTop ? toTop : 60_000, 'ms', 1000, reachedTop ? '' : 'never reached its start in 60 s')
+    report(
+      `web.real.jump.top.${which}`,
+      reachedTop ? toTop : 60_000,
+      'ms',
+      1000,
+      reachedTop ? '' : 'never reached its start in 60 s',
+    )
     jumpStart = await now(page)
     await scrollEl.evaluate((el) => el.scrollTo({ top: el.scrollHeight }))
     await page.keyboard.press('End')
@@ -451,7 +530,13 @@ test('the Changes tab of the heaviest thread, and its largest diff', async ({ pa
   const opening = await blocked(page, since)
   const clickPaint = await worstInteraction(page, since)
   report('web.real.changes.listed', listed, 'ms', 300, `the tab's click painted in ${clickPaint.duration.toFixed(0)} ms`)
-  report('web.real.changes.settled', quiet - since, 'ms', 1000, `${opening.total.toFixed(0)} ms blocked, longest ${opening.longest.toFixed(0)} ms`)
+  report(
+    'web.real.changes.settled',
+    quiet - since,
+    'ms',
+    1000,
+    `${opening.total.toFixed(0)} ms blocked, longest ${opening.longest.toFixed(0)} ms`,
+  )
   const cdp = await cdpOf(page)
   const mem = await memory(cdp)
   report('web.real.changes.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap`)
@@ -476,7 +561,13 @@ test('search, typed as a person types: the palette, and the Search page', async 
   await page.evaluate(() => new Promise(requestAnimationFrame))
   const answered = (await now(page)) - typedAt
   const typing = await blocked(page, since)
-  report('web.real.search.typing', typed.duration, 'ms', 100, `palette, worst key to paint; ${typing.total.toFixed(0)} ms blocked`)
+  report(
+    'web.real.search.typing',
+    typed.duration,
+    'ms',
+    100,
+    `palette, worst key to paint; ${typing.total.toFixed(0)} ms blocked`,
+  )
   report('web.real.search.palette', answered, 'ms', 500, 'last key to its hits drawn, 200 ms of it waiting for typing to pause')
   await page.keyboard.press('Escape')
 
@@ -494,7 +585,13 @@ test('search, typed as a person types: the palette, and the Search page', async 
   const quiet = await settled(page)
   const drawing = await blocked(page, since)
   const hits = await page.getByTestId('search-results').locator('a').count()
-  report('web.real.search.results', results, 'ms', 500, `Enter to results, ${hits} links; settled after ${(quiet - since).toFixed(0)} ms, ${drawing.total.toFixed(0)} ms blocked`)
+  report(
+    'web.real.search.results',
+    results,
+    'ms',
+    500,
+    `Enter to results, ${hits} links; settled after ${(quiet - since).toFixed(0)} ms, ${drawing.total.toFixed(0)} ms blocked`,
+  )
 })
 
 test('a live turn streaming into a long open thread', async ({ page }) => {
@@ -506,11 +603,16 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
   // `silt track` prints a short id; the sidebar links the whole one.
   const base = new URL(world.url)
   const token = base.hash.replace('#token=', '')
-  const listed = (await (await fetch(`${base.origin}/api/threads`, { headers: { Authorization: `Bearer ${token}` } })).json()) as {
+  const listed = (await (
+    await fetch(`${base.origin}/api/threads`, { headers: { Authorization: `Bearer ${token}` } })
+  ).json()) as {
     id: string
     title?: string
   }[]
-  const liveId = (listed.find((thread) => thread.id.endsWith(live.thread)) ?? listed.find((thread) => thread.title?.includes('look at the module')))?.id
+  const liveId = (
+    listed.find((thread) => thread.id.endsWith(live.thread)) ??
+    listed.find((thread) => thread.title?.includes('look at the module'))
+  )?.id
   console.log(`live thread ${live.thread}: ${liveId ?? `not listed among ${listed.length}`}`)
   if (!liveId) throw new Error(`the live thread ${live.thread} isn't listed`)
   // A tool call and its result every 250 ms, each told to the daemon by its hook, as Claude Code's are.
@@ -520,7 +622,13 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
   const stream = (async () => {
     while (streaming) {
       appendFileSync(live.transcript, liveRound(live.cwd, live.session, round).join('\n') + '\n')
-      const input = JSON.stringify({ session_id: live.session, hook_event_name: 'PostToolUse', cwd: live.cwd, transcript_path: live.transcript, tool_name: 'Read' })
+      const input = JSON.stringify({
+        session_id: live.session,
+        hook_event_name: 'PostToolUse',
+        cwd: live.cwd,
+        transcript_path: live.transcript,
+        tool_name: 'Read',
+      })
       try {
         execFileSync(SILT, ['hook', 'PostToolUse'], { input, env, cwd: live.cwd, stdio: ['pipe', 'ignore', 'ignore'] })
       } catch {
@@ -552,7 +660,13 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
     lags.push(Date.now() - written)
   }
   lags.sort((x, y) => x - y)
-  report('web.real.live.lag', lags[2]!, 'ms', 500, `median of 5 rounds from the hook answered to the reply drawn at the end; worst ${lags[4]}`)
+  report(
+    'web.real.live.lag',
+    lags[2]!,
+    'ms',
+    500,
+    `median of 5 rounds from the hook answered to the reply drawn at the end; worst ${lags[4]}`,
+  )
   // Then scrolling up through it, while it streams.
   const history = page.getByTestId('history')
   const box = await history.boundingBox()
@@ -569,14 +683,33 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
   const p95 = frames[Math.floor(frames.length * 0.95)] ?? 0
   const dropped = frames.filter((f) => f > 50).length
   const live_ = await blocked(page, since)
-  report('web.real.live.frame_p95', p95, 'ms', 33, `${frames.length} frames, ${dropped} over 50 ms, longest ${frames.at(-1)?.toFixed(0)} ms; ${round - 1000} rounds streamed`)
-  report('web.real.live.blocked', live_.total, 'ms', 500, `over ~${((await now(page)) - since) / 1000 | 0} s, longest ${live_.longest.toFixed(0)} ms`)
+  report(
+    'web.real.live.frame_p95',
+    p95,
+    'ms',
+    33,
+    `${frames.length} frames, ${dropped} over 50 ms, longest ${frames.at(-1)?.toFixed(0)} ms; ${round - 1000} rounds streamed`,
+  )
+  report(
+    'web.real.live.blocked',
+    live_.total,
+    'ms',
+    500,
+    `over ~${(((await now(page)) - since) / 1000) | 0} s, longest ${live_.longest.toFixed(0)} ms`,
+  )
 
   // The streaming thread is open while someone switches away and back.
   const other = ordinary(1)[0]!
   const away = await switchTo(page, other.id, async () => (await sidebarLink(page, other.id)).click(), false)
+  const leaving = await blocked(page, away.clicked)
   const back = await switchTo(page, liveId, async () => (await sidebarLink(page, liveId)).click(), false)
-  report('web.real.live.switch', Math.max(away.drawn, back.drawn), 'ms', 200, `away ${away.drawn.toFixed(0)} ms, back ${back.drawn.toFixed(0)} ms`)
+  report(
+    'web.real.live.switch',
+    Math.max(away.drawn, back.drawn),
+    'ms',
+    200,
+    `away ${away.drawn.toFixed(0)} ms (${away.split}; ${leaving.total.toFixed(0)} ms blocked, longest ${leaving.longest.toFixed(0)} ms), back ${back.drawn.toFixed(0)} ms (${back.split})`,
+  )
 })
 
 test('moving between screens, and memory over a long session of switching', async ({ page }) => {
@@ -588,7 +721,11 @@ test('moving between screens, and memory over a long session of switching', asyn
   const nav = page.getByRole('navigation', { name: 'projects' })
   const screens: [string, () => Promise<void>, () => Promise<void>][] = [
     ['inbox', () => nav.getByRole('link', { name: /Inbox/ }).click(), () => expect(page).toHaveURL(/\/inbox/)],
-    ['threads', () => nav.getByRole('link', { name: 'All threads' }).click(), () => expect(page.getByTestId('threads').getByRole('row').nth(5)).toBeVisible()],
+    [
+      'threads',
+      () => nav.getByRole('link', { name: 'All threads' }).click(),
+      () => expect(page.getByTestId('threads').getByRole('row').nth(5)).toBeVisible(),
+    ],
     ['artifacts', () => nav.getByRole('link', { name: 'Artifacts' }).click(), () => expect(page).toHaveURL(/\/artifacts/)],
     ['mrs', () => nav.getByRole('link', { name: /Merge requests/ }).click(), () => expect(page).toHaveURL(/\/mrs/)],
     ['settings', () => page.getByRole('link', { name: 'Settings' }).first().click(), () => expect(page).toHaveURL(/\/settings/)],
@@ -601,7 +738,13 @@ test('moving between screens, and memory over a long session of switching', asyn
     const quiet = await settled(page)
     const held = await blocked(page, since)
     const interaction = await worstInteraction(page, since)
-    report(`web.real.screen.${name}`, Math.max(at - since, interaction.duration), 'ms', 200, `settled after ${(quiet - since).toFixed(0)} ms, ${held.total.toFixed(0)} ms blocked`)
+    report(
+      `web.real.screen.${name}`,
+      Math.max(at - since, interaction.duration),
+      'ms',
+      200,
+      `settled after ${(quiet - since).toFixed(0)} ms, ${held.total.toFixed(0)} ms blocked`,
+    )
   }
 
   // A long session: threads and screens, over and over, the heap measured after a collection at each end.
@@ -627,5 +770,11 @@ test('moving between screens, and memory over a long session of switching', asyn
   const endTab = tabMb()
   report('web.real.memory.tab', endTab, 'MB', 400, `the renderer's PSS after the session, from ${startTab.toFixed(0)} MB`)
   report('web.real.memory.tab_growth', endTab - startTab, 'MB', 50)
-  report('web.real.memory.growth', end.heapMb - start.heapMb, 'MB', 20, `${start.heapMb.toFixed(0)} → ${end.heapMb.toFixed(0)} MB over ${rounds * (threads.length + screens.length)} switches; nodes ${start.nodes} → ${end.nodes}, listeners ${start.listeners} → ${end.listeners}`)
+  report(
+    'web.real.memory.growth',
+    end.heapMb - start.heapMb,
+    'MB',
+    20,
+    `${start.heapMb.toFixed(0)} → ${end.heapMb.toFixed(0)} MB over ${rounds * (threads.length + screens.length)} switches; nodes ${start.nodes} → ${end.nodes}, listeners ${start.listeners} → ${end.listeners}`,
+  )
 })

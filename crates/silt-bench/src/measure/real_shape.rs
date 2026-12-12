@@ -129,13 +129,7 @@ impl Picks {
 /// A fresh copy of the generated store's data dir in `to`, for the
 /// browser's scenario (`web/e2e/real.spec.ts`), and what it holds: the
 /// threads `RealShape` opens, and every family's first thread.
-pub async fn store(
-    silt: &Path,
-    fixtures: &Path,
-    profile: &Profile,
-    scale: Scale,
-    to: &Path,
-) -> Result<Value, Exn<BenchError>> {
+pub async fn store(silt: &Path, fixtures: &Path, profile: &Profile, scale: Scale, to: &Path) -> Result<Value, Exn<BenchError>> {
     let (data, generated) = generate::cached(fixtures, profile, scale, silt).await?;
     let picks = Picks::of(profile, &generated)?;
     copy(&data, to)?;
