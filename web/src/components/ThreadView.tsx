@@ -97,6 +97,7 @@ import { DiffView } from './DiffView'
 import { FilesByStats } from './StatDiff'
 import { HandoffBody, OnlyHereNote } from './Handoff'
 import { useHandoffRows } from '../handoff'
+import { Fold } from './Fold'
 import { Markdown } from './Markdown'
 import { Mock } from './Mock'
 import { mocksOn } from '../mocks'
@@ -398,20 +399,25 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
   const notification = entry.kind === 'user' ? taskNotification(entry.text) : null
   if (notification)
     return (
-      <details data-testid="task-notification" className="group/task rounded-md border border-line bg-elevated text-xs">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
-          <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
-          <span className="min-w-0 truncate">{notification.summary}</span>
-          {notification.status && notification.status !== 'completed' && (
-            <span className="text-danger">· {notification.status}</span>
-          )}
-        </summary>
+      <Fold
+        data-testid="task-notification"
+        className="group/task rounded-md border border-line bg-elevated text-xs"
+        summary={
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
+            <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
+            <span className="min-w-0 truncate">{notification.summary}</span>
+            {notification.status && notification.status !== 'completed' && (
+              <span className="text-danger">· {notification.status}</span>
+            )}
+          </summary>
+        }
+      >
         {notification.result && (
           <div className="border-t border-line-subtle px-3 py-2 text-sm">
             <Markdown text={notification.result} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   if (entry.kind === 'user')
     return (
@@ -425,18 +431,22 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
     // `merged "title" from fork <id>: <summary>`, whose summary is Markdown that reads as such folded under the line.
     const [, said, summary] = /^([^:]*?from fork \S+): ([\s\S]+)$/.exec(entry.text) ?? [null, entry.text, null]
     return (
-      <details className="group/merge text-xs text-info">
-        <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
-          <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0">{said}</span>
-          {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
-        </summary>
+      <Fold
+        className="group/merge text-xs text-info"
+        summary={
+          <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
+            <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0">{said}</span>
+            {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
+          </summary>
+        }
+      >
         {summary && (
           <div className="mt-1.5 border-l-2 border-line pl-3 text-sm text-fg-1">
             <Markdown text={summary} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   }
   if (entry.kind === 'thinking') return <p className="text-xs text-fg-2 italic whitespace-pre-wrap">{entry.text}</p>
@@ -461,16 +471,18 @@ function Thought({ entries, took, ...props }: EntryProps & { entries: HistoryEnt
   const verbose = useContext(TranscriptDetail) === 'verbose'
   const thoughts = useContext(ThoughtsOpen)
   return (
-    <details
+    <Fold
       key={`${verbose}-${thoughts.times}`}
       open={verbose || thoughts.open}
       data-testid="thought"
       className="group/think border-l-2 border-line pl-3 text-xs text-fg-2"
+      summary={
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-fg-1 max-md:min-h-11">
+          <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/think:rotate-90" />
+          {took ? `Thought for ${took}` : 'Thought'}
+        </summary>
+      }
     >
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-fg-1 max-md:min-h-11">
-        <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/think:rotate-90" />
-        {took ? `Thought for ${took}` : 'Thought'}
-      </summary>
       <div className="mt-1.5 flex flex-col gap-1.5">
         {entries.map((entry) => (
           <Entry key={entry.index} entry={entry} {...props}>
@@ -478,7 +490,7 @@ function Thought({ entries, took, ...props }: EntryProps & { entries: HistoryEnt
           </Entry>
         ))}
       </div>
-    </details>
+    </Fold>
   )
 }
 
@@ -613,20 +625,27 @@ function RunFold({
   }
   return (
     <div data-testid="run" className="rounded-md border border-line bg-elevated text-xs">
-      <details key={`${verbose}-${thoughts.times}`} open={open} data-testid="tools" className="group/tools">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
-          <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/tools:rotate-90" />
-          {/* A run that is so far only thoughts and the step under way is named by its thinking; the step shows below. */}
-          {current && steps.length === 1 ? (
-            <span className="min-w-0 truncate">{thought ? `Thought for ${thought}` : 'Thought'}</span>
-          ) : (
-            <>
-              <span className="min-w-0 truncate">{only ? stepLabel(only) : toolSummary(tools, live, 3)}</span>
-              {thought && <span className="shrink-0 text-fg-3">· thought for {thought}</span>}
-            </>
-          )}
-          {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
-        </summary>
+      <Fold
+        key={`${verbose}-${thoughts.times}`}
+        open={open}
+        data-testid="tools"
+        className="group/tools"
+        summary={
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
+            <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/tools:rotate-90" />
+            {/* A run that is so far only thoughts and the step under way is named by its thinking; the step shows below. */}
+            {current && steps.length === 1 ? (
+              <span className="min-w-0 truncate">{thought ? `Thought for ${thought}` : 'Thought'}</span>
+            ) : (
+              <>
+                <span className="min-w-0 truncate">{only ? stepLabel(only) : toolSummary(tools, live, 3)}</span>
+                {thought && <span className="shrink-0 text-fg-3">· thought for {thought}</span>}
+              </>
+            )}
+            {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
+          </summary>
+        }
+      >
         <div className="flex flex-col gap-1.5 border-t border-line-subtle px-3 py-2">
           {items.map((item) =>
             item.kind === 'thought' ? (
@@ -636,7 +655,7 @@ function RunFold({
             ),
           )}
         </div>
-      </details>
+      </Fold>
       {current && (
         <div className="flex flex-col gap-1.5 border-t border-line-subtle px-3 py-2">
           {led?.kind === 'thought' && (
@@ -1322,23 +1341,25 @@ const TranscriptRow = memo(function TranscriptRow({
         )}
         {folded ? (
           <>
-            <details
+            <Fold
               key={`${verbose}-${thoughts.times}`}
               open={verbose || (thoughts.open && row.entries.some((entry) => entry.kind === 'thinking'))}
               data-testid="worked"
               className="group/worked text-xs text-fg-2"
+              summary={
+                <summary className="cursor-pointer list-none hover:text-fg-1 max-md:min-h-11">
+                  <Icon
+                    name="chevronRight"
+                    className="mr-1.5 inline h-3 w-3 align-[-1px] transition-transform group-open/worked:rotate-90"
+                  />
+                  <span className="text-fg-1">{worked ? `Worked for ${worked}` : 'Worked'}</span> ·{' '}
+                  {toolSummary(row.entries, false, 2)}
+                  {failedIn(row.entries) > 0 && <span className="text-danger"> · {failedIn(row.entries)} failed on the way</span>}
+                </summary>
+              }
             >
-              <summary className="cursor-pointer list-none hover:text-fg-1 max-md:min-h-11">
-                <Icon
-                  name="chevronRight"
-                  className="mr-1.5 inline h-3 w-3 align-[-1px] transition-transform group-open/worked:rotate-90"
-                />
-                <span className="text-fg-1">{worked ? `Worked for ${worked}` : 'Worked'}</span> ·{' '}
-                {toolSummary(row.entries, false, 2)}
-                {failedIn(row.entries) > 0 && <span className="text-danger"> · {failedIn(row.entries)} failed on the way</span>}
-              </summary>
               <div className="mt-3 flex flex-col gap-3.5 border-l-2 border-line pl-3 text-sm text-fg-1">{work.map(drawn)}</div>
-            </details>
+            </Fold>
             {reply.map(drawn)}
           </>
         ) : activity.length > 0 ? (

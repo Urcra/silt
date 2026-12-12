@@ -1,5 +1,5 @@
-import { memo, useDeferredValue, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
+import { type ReactElement, memo, useDeferredValue, useState } from 'react'
+import parseMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { languageOf, useHighlighted } from '../highlight'
 import { COMPONENTS } from './markdownParts'
@@ -78,27 +78,48 @@ const PROSE = 'min-w-0 leading-(--chat-leading) break-words text-fg-1 [&>:first-
 /** Whether the caller gave a size of its own; else the conversation's, as text and layout set it (ADR 0107). */
 const sized = (className?: string) => /(^|\s)text-(2xs|xs|sm|base|lg|ui|ui-lg|label)(\s|$)/.test(className ?? '')
 
+/** How much text the kept Markdown may come from, in characters: a few hundred messages, a few MB of elements. */
+const KEPT_CHARS = 1_000_000
+const PLUGINS = [remarkGfm]
+const KEPT = new Map<string, ReactElement>()
+let keptChars = 0
+
+/**
+ * `text` as React elements, kept by the text it came from: a thread opened again, or a row scrolled back into view,
+ * draws from what was parsed before rather than parse it again, which was most of a switch between threads.
+ * react-markdown's default export is a plain function of its options, without hooks, so its elements can be kept.
+ */
+function parsed(text: string, keep = true): ReactElement {
+  const kept = KEPT.get(text)
+  if (kept) {
+    // The most recently drawn are the last given up.
+    KEPT.delete(text)
+    KEPT.set(text, kept)
+    return kept
+  }
+  const tree = parseMarkdown({ children: text, remarkPlugins: PLUGINS, components: COMPONENTS, skipHtml: true })
+  if (!keep || text.length > KEPT_CHARS / 4) return tree
+  KEPT.set(text, tree)
+  keptChars += text.length
+  for (const [oldest] of KEPT) {
+    if (keptChars <= KEPT_CHARS) break
+    KEPT.delete(oldest)
+    keptChars -= oldest.length
+  }
+  return tree
+}
+
 /**
  * A message as Markdown. Its HTML is shown as text and its images by name
  * only: an agent's words are other people's content, which may be hostile.
  */
 export const Markdown = memo(function Markdown({ text, className }: { text: string; className?: string }) {
-  return (
-    <div className={cx(PROSE, !sized(className) && 'text-chat', className)}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={COMPONENTS} skipHtml>
-        {text}
-      </ReactMarkdown>
-    </div>
-  )
+  return <div className={cx(PROSE, !sized(className) && 'text-chat', className)}>{parsed(text)}</div>
 })
 
-/** One block of a message being streamed, parsed again only when its own text changes. */
-const MarkdownBlock = memo(function MarkdownBlock({ text }: { text: string }) {
-  return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={COMPONENTS} skipHtml>
-      {text}
-    </ReactMarkdown>
-  )
+/** One block of a message being streamed, parsed again only when its own text changes; kept once it's whole. */
+const MarkdownBlock = memo(function MarkdownBlock({ text, whole }: { text: string; whole: boolean }) {
+  return parsed(text, whole)
 })
 
 /**
@@ -112,8 +133,8 @@ export function StreamingMarkdown({ text, className }: { text: string; className
   return (
     <div className={cx(PROSE, !sized(className) && 'text-chat', className)}>
       {blocks.map((block, index) => (
-        // Blocks only grow at the end, so each keeps its place.
-        <MarkdownBlock key={index} text={block} />
+        // Blocks only grow at the end, so each keeps its place; only the last is still being written.
+        <MarkdownBlock key={index} text={block} whole={index < blocks.length - 1} />
       ))}
     </div>
   )
