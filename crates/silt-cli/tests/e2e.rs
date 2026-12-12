@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use common::eventually;
+
 /// The stand-in for Claude Code, built beside `silt`.
 fn fake_claude() -> PathBuf {
     let silt = Path::new(env!("CARGO_BIN_EXE_silt"));
@@ -162,18 +164,6 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success());
 }
 
-/// Whether `check` holds within ten seconds. A check that panics, as a
-/// command that fails while the daemon catches up does, counts as not yet.
-fn eventually(mut check: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut check)).unwrap_or(false) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
 
 #[test]
 fn records_a_session_with_attributed_edits_and_survives_a_restart() {
