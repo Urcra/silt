@@ -51,7 +51,7 @@ On the `heavy-desktop.json` store at `full` scale, cloud container (16 GiB, 4 co
 
 The peak is now the search's own, from what it holds at once, not the search's added to what the Changes tab freed. At `ci` the search took 335 ms against 276 to 307 ms: large buffers are mapped afresh rather than reused from the arenas.
 
-Four recorded sessions (`busy.retained`) leave 210 to 225 MiB more resident than before they began, against 292 to 309 MiB: what's left is in use, not freed and kept (settled is within 4 MiB of the peak), and is #673's.
+Four recorded sessions (`busy.retained`) leave 213 to 218 MiB more resident than before they began, against 292 to 309 MiB: what's left is in use, not freed and kept (settled is within 4 MiB of the peak), and is #673's.
 
 ## Consequences
 - A daemon's resident memory follows what it holds within a couple of seconds of a request ending, so one large request's peak no longer adds to the next.
