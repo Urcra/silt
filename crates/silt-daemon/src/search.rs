@@ -346,7 +346,7 @@ impl Core {
         tokio::spawn(async move {
             let found = found(&store, &remotes, &asked).await;
             let _ = events.send(Event::Job {
-                name: "search: answer",
+                name: "search: place hits",
                 job: Box::new(move |core| {
                     Box::pin(async move {
                         let unscoped = std::mem::replace(&mut core.scope, asked.scope.clone());
