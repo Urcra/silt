@@ -96,8 +96,13 @@ impl Reach {
     }
 
     /// Has that side do `job` in a turn of its own, without waiting for it.
-    pub(crate) fn send(&self, job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static) {
-        let _ = self.events.send(Event::Job(Box::new(job)));
+    /// `name` is what the daemon's log calls its turn.
+    pub(crate) fn send(
+        &self,
+        name: &'static str,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static,
+    ) {
+        let _ = self.events.send(Event::Job { name, job: Box::new(job) });
     }
 
     /// Has that side do `job` in a turn of its own, and waits for what it
@@ -105,14 +110,16 @@ impl Reach {
     /// side asking the agent's.
     pub(crate) async fn call<T: Send + 'static>(
         &self,
+        name: &'static str,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
-        self.call_holding(None, job).await
+        self.call_holding(name, None, job).await
     }
 
     /// [`Self::call`], once that side holds `family`, which the job reads.
     async fn call_holding<T: Send + 'static>(
         &self,
+        name: &'static str,
         family: Option<FamilyId>,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
@@ -126,8 +133,8 @@ impl Reach {
             })
         });
         let _ = self.events.send(match family {
-            Some(family) => Event::JobFor { family, job },
-            None => Event::Job(job),
+            Some(family) => Event::JobFor { family, name, job },
+            None => Event::Job { name, job },
         });
         answer.await.map_err(|_| CoreError::Invalid("the daemon is stopping".into()))
     }
@@ -171,17 +178,25 @@ impl Core {
 
     /// Has the files' side do `job`: in a turn of its own once it gets to
     /// it, or here and now in a process with one side. Never waited for.
-    pub(crate) async fn send_files(&mut self, job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static) {
+    pub(crate) async fn send_files(
+        &mut self,
+        name: &'static str,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static,
+    ) {
         match (self.side, &self.other) {
-            (Some(Side::Agent), Some(files)) => files.send(job),
+            (Some(Side::Agent), Some(files)) => files.send(name, job),
             _ => job(self).await,
         }
     }
 
     /// Has the agent's side do `job`, without waiting for it.
-    pub(crate) async fn send_agent(&mut self, job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static) {
+    pub(crate) async fn send_agent(
+        &mut self,
+        name: &'static str,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static,
+    ) {
         match (self.side, &self.other) {
-            (Some(Side::Files), Some(agent)) => agent.send(job),
+            (Some(Side::Files), Some(agent)) => agent.send(name, job),
             _ => job(self).await,
         }
     }
@@ -191,9 +206,10 @@ impl Core {
     /// deltas, in the middle of work on files.
     pub(crate) async fn on_agent<T: Send + 'static>(
         &mut self,
+        name: &'static str,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
-        self.on_agent_holding(None, job).await
+        self.on_agent_holding(name, None, job).await
     }
 
     /// [`Self::on_agent`] for what reads `family` there: the agent's side
@@ -201,20 +217,22 @@ impl Core {
     /// is what says where a turn ended.
     pub(crate) async fn on_agent_reading<T: Send + 'static>(
         &mut self,
+        name: &'static str,
         family: FamilyId,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
-        self.on_agent_holding(Some(family), job).await
+        self.on_agent_holding(name, Some(family), job).await
     }
 
     async fn on_agent_holding<T: Send + 'static>(
         &mut self,
+        name: &'static str,
         family: Option<FamilyId>,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
         match (self.side, &self.other) {
             (Some(Side::Files), Some(agent)) => {
-                let done = agent.call_holding(family, job).await?;
+                let done = agent.call_holding(name, family, job).await?;
                 // What it wrote is taken in before going on from it.
                 Box::pin(self.catch_up_with_store()).await?;
                 Ok(done)

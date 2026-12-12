@@ -249,7 +249,10 @@ impl Core {
         let events = self.events.clone();
         tokio::spawn(async move {
             tokio::time::sleep(HOOK_WAIT).await;
-            let _ = events.send(Event::Job(Box::new(move |core| Box::pin(core.waited_enough(waited, session)))));
+            let _ = events.send(Event::Job {
+                name: "capture: waited enough",
+                job: Box::new(move |core| Box::pin(core.waited_enough(waited, session))),
+            });
         });
     }
 
