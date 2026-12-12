@@ -36,8 +36,9 @@ fn instant_of(at: SystemTime) -> Instant {
 /// hooks: agents flush their transcripts late, and some only write a tool
 /// call once it finished.
 const TRANSCRIPT_LAG: Duration = Duration::from_millis(400);
-/// How long a step holds a checkout's changes back for its agent's tool
-/// marks at most, however often its files keep changing.
+/// How long a checkout's changes are held back for its agent's tool marks
+/// at most: a watcher's from when they were noticed, a step's however
+/// often its files keep changing.
 const MARKS_AWAITED_AT_MOST: Duration = Duration::from_secs(5);
 /// How often a session kept in a store rather than a file is read again.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(3);
@@ -100,6 +101,9 @@ pub(crate) struct Session {
     /// when: edits the watcher reports just after still belong to them.
     pub(crate) closed_tool: Option<(String, Instant)>,
     pub(crate) turn_closed: Option<Instant>,
+    /// When its transcripts were last read to their end: the marks of all
+    /// they held by then are applied.
+    pub(crate) read_to: Option<Instant>,
     /// Between the agent starting and exiting, as far as Silt knows.
     pub(crate) live: bool,
     /// Size and mtime of each side file when it was last attached.
@@ -659,6 +663,7 @@ impl Core {
             in_turn: false,
             closed_tool: None,
             turn_closed: None,
+            read_to: None,
             live: true,
             attached: HashMap::new(),
             recorded,
@@ -743,6 +748,7 @@ impl Core {
                 in_turn: false,
                 closed_tool: None,
                 turn_closed: None,
+                read_to: None,
                 live: false,
                 attached: HashMap::new(),
                 recorded: HashSet::new(),
@@ -874,9 +880,10 @@ impl Core {
         let tokens: Vec<u64> = self
             .pending
             .iter()
-            .filter(|pending| {
-                pending.checkout_id == checkout && !pending.searching && pending.agent.capture() != Capture::Snapshot
-            })
+            // Even one the background search is looking for: that search may
+            // have started before the agent wrote its session, and the edit
+            // that brought this here is credited by what's found now.
+            .filter(|pending| pending.checkout_id == checkout && pending.agent.capture() != Capture::Snapshot)
             .map(|pending| pending.token)
             .collect();
         for token in tokens {
@@ -958,6 +965,14 @@ impl Core {
     /// unknown, and record what it wrote last.
     pub(crate) async fn end_session(&mut self, thread: ThreadId) -> Result<&'static str, CoreError> {
         self.adopted.remove(&thread);
+        if self.side == Some(crate::log_hub::Side::Agent) {
+            self.send_files("sessions: wrapper ended", move |files| {
+                Box::pin(async move {
+                    files.adopted.remove(&thread);
+                })
+            })
+            .await;
+        }
         self.find_waiting(thread, Waiting::GiveUp).await?;
         let ids = self.live_sessions(thread, |_| true);
         // Edits still waiting for the transcript are taken in now, while
@@ -973,7 +988,7 @@ impl Core {
         }
         // Once for all the thread's sessions, with their last marks read.
         for checkout in &checkouts {
-            self.scan_ended_here(*checkout).await?;
+            self.scan_dated(*checkout).await?;
         }
         for id in &ids {
             self.close_open_tool(id).await?;
@@ -994,7 +1009,30 @@ impl Core {
         self.adopted.insert(thread);
         tracing::info!(%thread, "took over recording the agent from its wrapper");
         self.take_over_sessions(thread).await?;
+        // The files' side watches what its wrapper recorded until now too: its
+        // wrapper holds the recording lock while it runs, which alone would
+        // leave the thread's checkouts to it (ADR 0169).
+        if self.side == Some(crate::log_hub::Side::Agent) {
+            self.send_files("sessions: adopted", move |files| Box::pin(files.adopted_here(thread))).await;
+        }
         Ok("adopted")
+    }
+
+    /// The files' side of [`Self::adopt`]: the thread's checkouts are this
+    /// side's to record from now, and what changed in them while the wrapper
+    /// recorded is looked for once, dated by when its files changed.
+    async fn adopted_here(&mut self, thread: ThreadId) {
+        self.adopted.insert(thread);
+        let held: Vec<(CheckoutId, PathBuf)> = self
+            .checkouts
+            .iter()
+            .filter(|(_, checkout)| checkout.record.thread == thread)
+            .map(|(id, checkout)| (*id, checkout.record.path.clone()))
+            .collect();
+        for (checkout, path) in held {
+            let noticed = if self.marks_from_transcripts(checkout) { self.newest_change(checkout) } else { None };
+            self.changed(checkout, vec![path], noticed.unwrap_or_else(Instant::now), true).await;
+        }
     }
 
     /// Records the thread's running agent from here on: its sessions are
@@ -1078,7 +1116,7 @@ impl Core {
 
     /// When the checkout's newest file was last modified, as the worktree's
     /// listing finds it.
-    fn newest_change(&self, checkout: CheckoutId) -> Option<Instant> {
+    pub(crate) fn newest_change(&self, checkout: CheckoutId) -> Option<Instant> {
         let listing = self.checkouts.get(&checkout)?.repo.worktree_listing_under("").ok()?;
         let newest = listing.iter().filter_map(|file| file.stat).map(|stat| stat.mtime_ns).max()?;
         let newest = SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(newest).ok()?);
@@ -1190,6 +1228,7 @@ impl Core {
 
     /// Whether any of the session's transcripts has more to read.
     async fn tail_session_up_to(&mut self, session_id: &str, limit: u64) -> Result<bool, CoreError> {
+        let reading = Instant::now();
         if self.session(session_id).is_some_and(|session| session.transcript.is_none()) {
             self.read_log_of(session_id);
         }
@@ -1226,6 +1265,9 @@ impl Core {
             more |= self.tail_file(session_id, &key, &path, limit).await?;
         }
         self.attach_side_files(session_id, &transcript).await?;
+        if !more && let Some(session) = self.session_mut(session_id) {
+            session.read_to = Some(reading);
+        }
         Ok(more)
     }
 
@@ -1550,30 +1592,56 @@ impl Core {
     /// Whether edits noticed at `noticed` should wait for the transcripts
     /// again: an agent that marks its turns and tools only there runs in
     /// the clone, and so far no tool of its is known to have made them.
-    /// Its prompt and tool marks may still be on the way, and a busy
-    /// machine writes and reads them late, so they get the whole settling
-    /// window.
+    /// Its prompt and tool marks may still be on the way, so they wait
+    /// until its transcripts are read through what it wrote in the whole
+    /// settling window after the edit, or for its session while it's still
+    /// looked for. A busy machine reads them late, so that's counted in
+    /// reads rather than by a clock; [`MARKS_AWAITED_AT_MOST`] only ends a
+    /// wait for a transcript that's never read.
     pub(crate) fn awaits_tool_marks(&self, checkout: CheckoutId, noticed: Instant) -> bool {
         let Some(held) = self.checkouts.get(&checkout) else {
             return false;
         };
+        if noticed.elapsed() >= MARKS_AWAITED_AT_MOST {
+            return false;
+        }
         let here: HashSet<CheckoutId> = self.rows_at(&held.record.path).collect();
+        let unread = |read_to: Option<Instant>| read_to.is_none_or(|read| read < noticed + attribution::MARK_SETTLE);
         let transcript_agent = if self.side == Some(crate::log_hub::Side::Files) {
             let told = self.told.now();
-            told.sessions
-                .iter()
-                .any(|session| here.contains(&session.checkout) && session.live && session.capture == Capture::Transcript)
+            told.pending.iter().any(|pending| here.contains(&pending.checkout) && pending.capture == Capture::Transcript)
+                || told.sessions.iter().any(|session| {
+                    here.contains(&session.checkout)
+                        && session.live
+                        && session.capture == Capture::Transcript
+                        && unread(session.read_to)
+                })
         } else {
-            self.sessions.iter().any(|session| {
-                here.contains(&session.record.checkout_id) && session.live && session.agent.capture() == Capture::Transcript
-            })
+            self.pending
+                .iter()
+                .any(|pending| here.contains(&pending.checkout_id) && pending.agent.capture() == Capture::Transcript)
+                || self.sessions.iter().any(|session| {
+                    here.contains(&session.record.checkout_id)
+                        && session.live
+                        && session.agent.capture() == Capture::Transcript
+                        && unread(session.read_to)
+                })
         };
         transcript_agent
-            && noticed.elapsed() < attribution::MARK_SETTLE
             && matches!(self.author_noticed(checkout, noticed), Author::User | Author::Agent { tool_use_id: None, .. })
     }
 
-    fn author_noticed(&self, checkout: CheckoutId, noticed: Instant) -> Author {
+    /// Whether edits a watcher noticed at `noticed` should wait for a hook
+    /// to name them: several of the thread's agents have a tool open, and
+    /// the one whose file tool wrote them names them as it ends (ADR 0089),
+    /// however late a busy machine runs its hook.
+    pub(crate) fn awaits_naming(&self, checkout: CheckoutId, noticed: Instant) -> bool {
+        self.checkouts.contains_key(&checkout)
+            && noticed.elapsed() < MARKS_AWAITED_AT_MOST
+            && matches!(self.author_noticed(checkout, noticed), Author::Agents { .. })
+    }
+
+    pub(crate) fn author_noticed(&self, checkout: CheckoutId, noticed: Instant) -> Author {
         let Some(held) = self.checkouts.get(&checkout) else {
             return Author::User;
         };

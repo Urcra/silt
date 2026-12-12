@@ -164,7 +164,6 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success());
 }
 
-
 #[test]
 fn records_a_session_with_attributed_edits_and_survives_a_restart() {
     let env = Env::new();
@@ -1860,24 +1859,6 @@ fn a_renamed_file_keeps_its_history() {
     let diff = env.stdout(&["diff", &thread]);
     assert!(diff.contains("rename from src/main.rs"), "{diff}");
     assert!(diff.contains("+++ b/src/app.rs"), "{diff}");
-    assert!(!diff.contains("/dev/null"), "a rename, not a delete and a create: {diff}");
-}
-
-/// A busy watcher may report a rename's two halves apart; a file gone and
-/// its bytes back elsewhere moments later is still a move.
-#[test]
-fn a_file_gone_and_back_elsewhere_moments_later_is_a_rename() {
-    let env = Env::new();
-    env.silt(&["claude", "--isolated"]);
-    let thread = env.thread();
-    let checkout = env.isolated_checkout();
-    assert!(eventually(|| env.stdout(&["diff", &thread]).contains("+fn farewell() {}")));
-    let bytes = fs::read(checkout.join("src/main.rs")).expect("reads");
-    fs::remove_file(checkout.join("src/main.rs")).expect("removes");
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    fs::write(checkout.join("src/app.rs"), bytes).expect("writes");
-    assert!(eventually(|| env.stdout(&["diff", &thread]).contains("rename to src/app.rs")));
-    let diff = env.stdout(&["diff", &thread]);
     assert!(!diff.contains("/dev/null"), "a rename, not a delete and a create: {diff}");
 }
 

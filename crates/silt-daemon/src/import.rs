@@ -532,6 +532,7 @@ fn imported_session(
         in_turn: false,
         closed_tool: None,
         turn_closed: None,
+        read_to: None,
         live: false,
         attached: HashMap::new(),
         recorded: HashSet::new(),
