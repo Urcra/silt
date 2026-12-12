@@ -265,6 +265,9 @@ async function sidebarLink(page: Page, id: string) {
 
 const picks = () => world.held.picks
 
+/** The tab's memory past which the review of 201,000 files is stopped. */
+const REVIEW_CEILING_MB = 2048
+
 /** The whole id of a thread `silt track` printed the end of. */
 async function fullId(short: string, title: string): Promise<string> {
   const base = new URL(world.url)
@@ -588,7 +591,22 @@ test('a thread in a folder of 191,000 files: its Changes and the large scan', as
       ? `diff/stats asked at ${(asked.startTime - clicked).toFixed(0)} ms, answered at ${(asked.responseEnd - clicked).toFixed(0)} ms, ${(asked.decodedBodySize / 1024 / 1024).toFixed(1)} MB`
       : 'no diff/stats asked'
   }, timed.clicked)
+  // How many times the page asked for the stats while the first answer was still being counted.
+  const statsAsked = await page.evaluate((clicked) => {
+    const asked = performance
+      .getEntriesByType('resource')
+      .filter((entry) => entry.startTime >= clicked && entry.name.includes('/diff/stats')) as PerformanceResourceTiming[]
+    const first = Math.min(...asked.map((entry) => entry.responseEnd))
+    return { during: asked.filter((entry) => entry.startTime < first).length, all: asked.length }
+  }, timed.clicked)
   report('web.real.folder.counted', counted, 'ms', 1000, `click to the Changes tab counting its 201,000 files; ${stats}`)
+  report(
+    'web.real.folder.stats_asked',
+    statsAsked.during,
+    'count',
+    2,
+    `diff/stats asked while the first was counting; ${statsAsked.all} in all by the count`,
+  )
   report(
     'web.real.folder.listed',
     listed,
@@ -613,6 +631,51 @@ test('a thread in a folder of 191,000 files: its Changes and the large scan', as
   const cdp = await cdpOf(page)
   const mem = await memory(cdp)
   report('web.real.folder.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap, tab ${tabMb().toFixed(0)} MB`)
+
+  // The expanded review of the same changes (/t/<id>/review), which crashed the tab on the heaviest thread at the
+  // full scale (#694): its memory and DOM once it settles, or that it crashed.
+  let crashed = false
+  page.on('crash', () => (crashed = true))
+  // A runner has 7 GB: past this the page is closed and the review reported over, rather than taking the run down.
+  let peak = 0
+  let stopped = false
+  const reviewStarted = Date.now()
+  const watch = setInterval(() => {
+    peak = Math.max(peak, tabMb())
+    if (peak > REVIEW_CEILING_MB && !stopped) {
+      stopped = true
+      void page.close()
+    }
+  }, 500)
+  const reviewAt = await now(page)
+  const expand = page.getByRole('button', { name: 'Expand the review' })
+  if ((await expand.count()) > 0) await expand.click()
+  else {
+    const url = new URL(world.url)
+    await page.goto(`${url.origin}/t/${id}/review${url.search}${url.hash}`)
+  }
+  await expect(page)
+    .toHaveURL(/\/review/, { timeout: 60_000 })
+    .catch(() => undefined)
+  const reviewSettled = await settled(page, 1000, 120_000).catch(() => Number.NaN)
+  clearInterval(watch)
+  if (crashed || stopped || Number.isNaN(reviewSettled)) {
+    const why = stopped ? `passed ${REVIEW_CEILING_MB} MB and was closed` : crashed ? 'crashed' : 'stopped answering'
+    const after = ((Date.now() - reviewStarted) / 1000).toFixed(0)
+    report('web.real.folder.review.tab', peak, 'MB', 400, `opening the review, the tab ${why} after ${after} s (#694)`)
+    return
+  }
+  const reviewBlocked = await blocked(page, reviewAt)
+  const reviewMem = await memory(cdp)
+  report(
+    'web.real.folder.review.settled',
+    reviewSettled - reviewAt,
+    'ms',
+    1000,
+    `${reviewBlocked.total.toFixed(0)} ms blocked, longest ${reviewBlocked.longest.toFixed(0)} ms`,
+  )
+  report('web.real.folder.review.tab', Math.max(peak, tabMb()), 'MB', 400, `at most; heap ${reviewMem.heapMb.toFixed(0)} MB`)
+  report('web.real.folder.review.dom', reviewMem.nodes, 'nodes', 20_000, `${reviewMem.listeners} listeners`)
 })
 
 test('search, typed as a person types: the palette, and the Search page', async ({ page }) => {
