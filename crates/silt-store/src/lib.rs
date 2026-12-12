@@ -2,9 +2,11 @@ mod acknowledged;
 mod adopted;
 mod blobs;
 mod chunks;
+mod delta_reader;
 mod file_states;
 mod folder_dirs;
 mod folder_files;
+mod histories;
 mod named;
 mod not_kept;
 mod packed;
@@ -24,8 +26,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 pub use adopted::{Adopted, NotKept, not_kept};
 pub use blobs::{Blob, BlobStore, ChunkError, Chunked, KeptFile, READ_TOUCH, hash_file};
+pub use delta_reader::DeltaReader;
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
+pub use histories::StoredHistory;
 pub use named::Naming;
 pub use not_kept::NotKeptNote;
 pub use plugin_calls::{GrantRecord, PluginCallRecord};
@@ -512,6 +516,8 @@ pub struct Store {
     /// Families' files' states, kept apart from their snapshots (ADR 0116,
     /// ADR 0151).
     file_states: FileStates,
+    /// Reads stored deltas off the pool, as a log is read when first needed.
+    delta_reader: DeltaReader,
     watch: Arc<tokio::sync::Mutex<Watch>>,
     /// How many times this process wrote a thread's or a checkout's row,
     /// through any handle to this store.
@@ -582,6 +588,7 @@ impl Store {
             pool,
             blobs: BlobStore::with_rows(dir.join("blobs"), dir.join("silt.sqlite")),
             file_states: FileStates::new(dir.join("silt.sqlite"), dir.join("files")),
+            delta_reader: DeltaReader::new(dir.join("silt.sqlite")),
             watch: Arc::new(tokio::sync::Mutex::new(watch)),
             records: Arc::default(),
         })
@@ -1269,6 +1276,7 @@ impl Store {
             .await?;
         sqlx::query!("DELETE FROM search_threads WHERE thread_id = ?1", id).execute(&mut *tx).await?;
         sqlx::query!("DELETE FROM thread_state WHERE thread_id = ?1", id).execute(&mut *tx).await?;
+        histories::forget_thread_in(&mut tx, thread).await?;
         sqlx::query!("DELETE FROM threads WHERE id = ?1", id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -2468,6 +2476,7 @@ async fn set_session_offset_in(
 /// Also forgets the family's search rows: the deltas they came from are
 /// indexed again when they come back.
 async fn clear_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId) -> Result<(), StoreError> {
+    histories::forget_in(tx, family).await?;
     let family = id_bytes(family.0);
     sqlx::query!(
         "DELETE FROM search WHERE rowid IN (SELECT row_id FROM search_threads

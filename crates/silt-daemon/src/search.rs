@@ -421,13 +421,14 @@ impl Core {
         let events = self.events.clone();
         tokio::spawn(async move {
             let found = found(&store, &remotes, &asked).await;
-            let _ = events.send(Event::Job(Box::new(move |core| {
+            let job: crate::sides::Job = Box::new(move |core| {
                 Box::pin(async move {
                     let unscoped = std::mem::replace(&mut core.scope, asked.scope.clone());
                     core.searched(asked, found, reply);
                     core.scope = unscoped;
                 })
-            })));
+            });
+            let _ = events.send(Event::Job { name: "search: pick hits", job });
         });
     }
 
@@ -540,7 +541,8 @@ impl Core {
                         }
                         let threads = read.threads.into_iter().map(|(thread, read)| (thread, Arc::new(read))).collect();
                         let written = vec![(family, read.version, threads)];
-                        let _ = events.send(Event::Job(Box::new(move |core| Box::pin(core.digest_reads(written)))));
+                        let job: crate::sides::Job = Box::new(move |core| Box::pin(core.digest_reads(written)));
+                        let _ = events.send(Event::Job { name: "search: keep placings", job });
                     }
                     Err(error) => tracing::warn!(%error, %family, "could not place search hits in a family"),
                 }
@@ -778,7 +780,7 @@ mod tests {
                 biased;
                 response = &mut answer => break response.expect("answered"),
                 Some(event) = inbox.recv() => {
-                    if let Event::Job(job) = event {
+                    if let Event::Job { job, .. } = event {
                         job(core).await;
                     }
                 }
@@ -821,7 +823,7 @@ mod tests {
         core.place_older_digests();
         let job = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(Event::Job(job)) = inbox.recv().await {
+                if let Some(Event::Job { job, .. }) = inbox.recv().await {
                     break job;
                 }
             }
@@ -857,7 +859,7 @@ mod tests {
             tokio::select! {
                 response = &mut answer => break response.expect("answered"),
                 Some(event) = inbox.recv() => {
-                    if let Event::Job(job) = event {
+                    if let Event::Job { job, .. } = event {
                         job(&mut core).await;
                     }
                 }
