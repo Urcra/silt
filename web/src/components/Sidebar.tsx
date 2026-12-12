@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { Fragment, type ReactNode, memo, useEffect, useRef, useState } from 'react'
+import { type ReactNode, memo, useCallback, useEffect, useRef, useState } from 'react'
 import { useAgentStatus } from '../agentStatus'
 import { api, type ThreadSummary } from '../api'
 import type { AskView } from '../api.generated'
@@ -29,6 +29,7 @@ import { keys } from '../query'
 import { type Section, inListOrder, needsYou, old, section, sections, unread } from '../sections'
 import { hosted, serverName } from '../served'
 import { formatKeys } from '../shortcuts'
+import { SidebarScroll, useSidebarScroll } from '../sidebarScroll'
 import { WAIT_KINDS, inProgress, threadDoing, waitKind } from '../threadLook'
 import { ago, agoWithSuffix } from '../time'
 import { Button, Dot, type DotTone, Icon, type IconName, Kbd, Popover, SectionLabel, Skeleton, Spinner, cx } from '../ui'
@@ -38,6 +39,7 @@ import { AgentMark } from './AgentMark'
 import { MachineChip, MachineInitial, MachineStripe } from './MachineMark'
 import { ThreadActions } from './RowActions'
 import { useRowActions } from './rowActions'
+import { type Measure, SidebarRows } from './SidebarRows'
 import { ThreadMark } from './ThreadMark'
 import { WorkspaceSwitcher } from './WorkspaceSwitcher'
 import { SnowDrift } from './Seasonal'
@@ -167,17 +169,29 @@ const ThreadItem = memo(function ThreadItem({
   nested = false,
   current = true,
   asked,
+  index,
+  measure,
 }: {
   thread: ThreadSummary
   nested?: boolean
   current?: boolean
   /** The ask this thread answers, which nests it under the thread that asked (ADR 0120). */
   asked?: AskView
+  /** Its place in a list drawing only what's in view, which measures it. */
+  index?: number
+  measure?: Measure
 }) {
   const now = useNow()
   const title = thread.title ?? 'Untitled thread'
   const actions = useRowActions()
   const item = useRef<HTMLLIElement>(null)
+  const kept = useCallback(
+    (row: HTMLLIElement | null) => {
+      item.current = row
+      measure?.(row)
+    },
+    [measure],
+  )
   const marked = useMachineMark(thread)
   const elsewhere = backendOf(thread) !== undefined
   const open = useRouterState({ select: (state) => state.location.pathname === `/t/${thread.id}` }) && !elsewhere
@@ -187,7 +201,8 @@ const ThreadItem = memo(function ThreadItem({
   }, [open, current])
   return (
     <li
-      ref={item}
+      ref={kept}
+      data-index={index}
       className="group relative flex items-center [-webkit-touch-callout:none] pointer-coarse:select-none"
       {...actions.handlers}
     >
@@ -304,6 +319,9 @@ function NeedsYouItem({ thread }: { thread: ThreadSummary }) {
   )
 }
 
+const callerThread = (caller: Caller) => caller.thread
+const itself = (thread: ThreadSummary) => thread
+
 /**
  * One project's threads, those busy in the last few minutes by title and then newest first, folded away
  * by its name, with what's old, settled or snoozed behind a count. An older project is one row until opened, and then has nothing to hold back.
@@ -364,14 +382,30 @@ function ProjectGroup({
       </div>
       {open && (
         <>
-          <ul>
-            {(showRest || older ? [...shown, ...rest] : shown).map((caller) => (
-              <Fragment key={caller.thread.id}>
-                <ThreadItem thread={caller.thread} nested asked={askedIn(asks, caller.thread.id)} />
-                {caller.asked.length > 0 && <AskFold caller={caller} />}
-              </Fragment>
-            ))}
-          </ul>
+          <SidebarRows
+            rows={showRest || older ? [...shown, ...rest] : shown}
+            threadOf={callerThread}
+            render={(caller, index, measure) =>
+              caller.asked.length === 0 ? (
+                <ThreadItem
+                  key={caller.thread.id}
+                  thread={caller.thread}
+                  nested
+                  asked={askedIn(asks, caller.thread.id)}
+                  index={index}
+                  measure={measure}
+                />
+              ) : (
+                // A thread and its asks, measured together.
+                <li key={caller.thread.id} data-index={index} ref={measure}>
+                  <ul>
+                    <ThreadItem thread={caller.thread} nested asked={askedIn(asks, caller.thread.id)} />
+                    <AskFold caller={caller} />
+                  </ul>
+                </li>
+              )
+            }
+          />
           {rest.length > 0 && !older && (
             <button
               type="button"
@@ -428,11 +462,11 @@ function ChatGroup({ threads, now }: { threads: ThreadSummary[]; now: number }) 
       </div>
       {open && (
         <>
-          <ul>
-            {(showRest ? [...shown, ...rest] : shown).map((thread) => (
-              <ThreadItem key={thread.id} thread={thread} />
-            ))}
-          </ul>
+          <SidebarRows
+            rows={showRest ? [...shown, ...rest] : shown}
+            threadOf={itself}
+            render={(thread, index, measure) => <ThreadItem key={thread.id} thread={thread} index={index} measure={measure} />}
+          />
           {rest.length > 0 && (
             <button
               type="button"
@@ -935,9 +969,11 @@ export const Sidebar = memo(function Sidebar() {
   const queueOpen = usePathIs((path) => path === '/needs-you')
   const reviews = mine.filter((thread) => thread.review).length
   const unreadInbox = (inbox.data ?? []).filter((entry) => !entry.read).length
+  const scroll = useSidebarScroll()
   return (
-    <>
+    <SidebarScroll.Provider value={scroll}>
       <nav
+        ref={scroll.scroll}
         aria-label="projects"
         className="flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-2.5 pb-2 text-ui [&>*]:shrink-0"
       >
@@ -1069,6 +1105,6 @@ export const Sidebar = memo(function Sidebar() {
       <div className="shrink-0 px-2 pb-2">
         <MachineFooter threads={mine} all={machines.all} loading={machines.loading} lost={machines.lost} />
       </div>
-    </>
+    </SidebarScroll.Provider>
   )
 })
