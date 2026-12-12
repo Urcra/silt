@@ -23,6 +23,6 @@ Most of what a start or a list needs is small: each family's `seq` and which thr
 
 ## Consequences
 - A start reads a few hundred small rows, whatever the store holds, and memory follows the families in use.
-- The first read of a family after a start or after it was let go of replays its deltas: about 0.3 s for the largest at the `ci` scale, where everything held made it 10 ms. Paging a thread's history without its room is what would close that.
+- The first read of a family's deltas after a start or after it was let go of replays them: about 0.3 s for the largest at the `ci` scale. A page of a thread's own history doesn't: the index keeps each thread's history entries as rows (`history_entries`), with whether each opens a turn, has news of a task or was rewound, so a page is a few lookups (#704). A fork's or a thread that pulled's history, which reaches into other threads, still reads the room.
 - The digest is a second place the log is projected to. Changing what it holds bumps its version, which re-indexes every family once, in the background, after the next start.
 - A viewer who sees only part of a family still costs its room, as before.
