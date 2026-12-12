@@ -294,15 +294,21 @@ pub struct SearchHit {
 /// that, [`checkpoint_in_background`] copies them away from commits, so
 /// writing a batch costs one write of its pages rather than two (ADR 0034).
 pub const AUTOCHECKPOINT_PAGES: &str = "16384";
+/// The size SQLite cuts the WAL back to whenever it starts writing it over
+/// from the beginning, once everything in it was copied.
+const WAL_KEPT_BYTES: &str = "16777216";
 /// How often the WAL is looked at while commits come, and once it's copied.
 const CHECKPOINT_BUSY: std::time::Duration = std::time::Duration::from_millis(500);
 const CHECKPOINT_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Copies what commits leave in the WAL into the database file once they
 /// pause, and empties the WAL, until the pool closes. Copying while a batch
-/// is still being written would compete with it for the disk. SQLite never
-/// shrinks a WAL it reuses, so without emptying it a daemon would keep the
-/// largest WAL it ever wrote, up to [`AUTOCHECKPOINT_PAGES`].
+/// is still being written would compete with it for the disk, so it waits
+/// for a pause, but for no longer than [`CHECKPOINT_IDLE`]: several agents
+/// recording at once may never pause, and the WAL would grow to
+/// [`AUTOCHECKPOINT_PAGES`] and past it. SQLite never shrinks a WAL it
+/// reuses, so without emptying it a daemon would keep the largest WAL it
+/// ever wrote.
 pub fn checkpoint_in_background(pool: SqlitePool) {
     tokio::spawn(async move {
         let Ok(connection) = pool.acquire().await else {
@@ -315,14 +321,18 @@ pub fn checkpoint_in_background(pool: SqlitePool) {
         if sqlx::query("PRAGMA busy_timeout = 0").execute(&mut connection).await.is_err() {
             return;
         }
-        let (mut seen, mut copied) = (None, true);
+        let (mut seen, mut copied, mut tried) = (None, true, std::time::Instant::now());
         while !pool.is_closed() {
             // Pragmas, which sqlx's macros can't describe.
             if let Ok(version) = sqlx::query_scalar::<_, i64>("PRAGMA data_version").fetch_one(&mut connection).await {
-                if seen.replace(version) != Some(version) {
-                    copied = false;
-                } else if !copied {
+                let changed = seen.replace(version) != Some(version);
+                if changed && copied {
+                    tried = std::time::Instant::now();
+                }
+                copied &= !changed;
+                if !copied && (!changed || tried.elapsed() >= CHECKPOINT_IDLE) {
                     copied = copy_then_empty(&mut connection).await;
+                    tried = std::time::Instant::now();
                 }
             }
             tokio::time::sleep(if copied { CHECKPOINT_IDLE } else { CHECKPOINT_BUSY }).await;
@@ -565,7 +575,7 @@ impl Store {
             .busy_timeout(std::time::Duration::from_secs(10))
             .foreign_keys(true);
         if long_lived {
-            options = options.pragma("wal_autocheckpoint", AUTOCHECKPOINT_PAGES);
+            options = options.pragma("wal_autocheckpoint", AUTOCHECKPOINT_PAGES).pragma("journal_size_limit", WAL_KEPT_BYTES);
         }
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options.clone()).await?;
         MIGRATOR.run(&pool).await?;
@@ -2288,9 +2298,9 @@ async fn remove_disk_file_in(
 /// values bound to one statement.
 const ROWS_PER_INSERT: usize = 500;
 
-/// Appends deltas after the family's last (ADR 0035): whole chunks of the
-/// rows waiting and the new deltas go straight into compressed chunks, and
-/// only what's left over keeps its bytes in its row.
+/// Appends deltas after the family's last (ADR 0035): the rows waiting and
+/// the new deltas go into compressed chunks as each chunk fills, by its rows
+/// or its bytes, and only what's left over keeps its bytes in its row.
 async fn append_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId, deltas: &[Delta]) -> Result<(), StoreError> {
     if deltas.is_empty() {
         return Ok(());
@@ -2301,21 +2311,45 @@ async fn append_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId, del
         .await?;
     let packed = packed_in(tx, &family).await?;
     let encoded = deltas.iter().map(silt_log::encode_stored).collect::<Result<Vec<_>, _>>()?;
-    let waiting = usize::try_from(next - packed - 1).unwrap_or_default();
-    let whole = (waiting + deltas.len()) / chunks::CHUNK_ROWS;
-    let chunked = (whole * chunks::CHUNK_ROWS).saturating_sub(waiting);
-    if whole > 0 {
-        let rows = sqlx::query!("SELECT format, data FROM deltas WHERE family_id = ? AND seq > ? ORDER BY seq", family, packed)
-            .fetch_all(&mut *tx)
-            .await?;
+    // `length` of a blob reads its row's header, not its bytes.
+    let waiting = sqlx::query_scalar!(
+        r#"SELECT length(data) AS "len!: i64" FROM deltas WHERE family_id = ? AND seq > ? ORDER BY seq"#,
+        family,
+        packed
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let cuts =
+        chunks::cuts(waiting.iter().map(|len| usize::try_from(*len).unwrap_or_default()).chain(encoded.iter().map(Vec::len)));
+    let folded: usize = cuts.iter().sum();
+    let chunked = folded.saturating_sub(waiting.len());
+    if folded > 0 {
+        let through = packed + folded as i64;
+        let rows = sqlx::query!(
+            "SELECT format, data FROM deltas WHERE family_id = ? AND seq > ? AND seq <= ? ORDER BY seq",
+            family,
+            packed,
+            through
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         let items: Vec<(i64, &[u8])> = rows
             .iter()
             .map(|row| (row.format, row.data.as_slice()))
             .chain(encoded[..chunked].iter().map(|data| (silt_log::DELTA_FORMAT, data.as_slice())))
             .collect();
-        let whole = items.as_chunks::<{ chunks::CHUNK_ROWS }>().0;
-        for (first, data) in (packed + 1..).step_by(chunks::CHUNK_ROWS).zip(chunks::compress_each(whole)?) {
-            let last = first + chunks::CHUNK_ROWS as i64 - 1;
+        let mut rest = items.as_slice();
+        let whole: Vec<&[(i64, &[u8])]> = cuts
+            .iter()
+            .map(|len| {
+                let (chunk, after) = rest.split_at(*len);
+                rest = after;
+                chunk
+            })
+            .collect();
+        let mut first = packed + 1;
+        for (chunk, data) in whole.iter().zip(chunks::compress_each(&whole)?) {
+            let last = first + chunk.len() as i64 - 1;
             sqlx::query!(
                 "INSERT INTO delta_chunks (family_id, first_seq, last_seq, codec, data) VALUES (?, ?, ?, ?, ?)",
                 family,
@@ -2326,8 +2360,11 @@ async fn append_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId, del
             )
             .execute(&mut *tx)
             .await?;
+            first = last + 1;
         }
-        sqlx::query!("UPDATE deltas SET data = x'' WHERE family_id = ? AND seq > ?", family, packed).execute(&mut *tx).await?;
+        sqlx::query!("UPDATE deltas SET data = x'' WHERE family_id = ? AND seq > ? AND seq <= ?", family, packed, through)
+            .execute(&mut *tx)
+            .await?;
     }
     let rows: Vec<(i64, &Delta, &[u8])> = (next..)
         .zip(deltas.iter().zip(&encoded))
