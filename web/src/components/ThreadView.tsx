@@ -1922,6 +1922,11 @@ const HistoryList = memo(function HistoryList({
         toEnd()
       },
     }
+    // A cached query's `queryFn` keeps the thread view's closures, `controls` among them: left set, it kept the
+    // virtualizer and every row it measured, and through them the whole page, after the view was gone (#683).
+    return () => {
+      controls.current = null
+    }
   }, [controls, toEnd])
   useEffect(() => {
     if (!following.current) return

@@ -486,27 +486,29 @@ pub const PAGE_OUTPUT: usize = 4 * 1024;
 /// its end, where its summary is, and an image without its data. A thread
 /// with thousands of reads and screenshots was tens of megabytes to parse.
 pub fn cut_for_page(entry: &HistoryEntry) -> HistoryEntry {
-    if let Some(image) = entry.image.as_ref().filter(|image| !image.data.is_empty()) {
+    cut_owned(entry.clone())
+}
+
+/// [`cut_for_page`] of an entry read for a page alone: what's cut away is
+/// never copied, which for a thread of screenshots was most of reading it.
+pub fn cut_owned(mut entry: HistoryEntry) -> HistoryEntry {
+    if let Some(image) = entry.image.as_mut().filter(|image| !image.data.is_empty()) {
         let bytes = image.data.len() / 4 * 3;
-        return HistoryEntry {
-            image: Some(ImageView { data: String::new(), ..image.clone() }),
-            cut: Some(CutView { lines: 0, bytes }),
-            ..entry.clone()
-        };
+        image.data = String::new();
+        entry.cut = Some(CutView { lines: 0, bytes });
+        return entry;
     }
     if entry.kind != "tool_result" || entry.text.len() <= PAGE_OUTPUT {
-        return entry.clone();
+        return entry;
     }
     let mut start = entry.text.len() - PAGE_OUTPUT;
     while !entry.text.is_char_boundary(start) {
         start += 1;
     }
     let start = entry.text[start..].find('\n').map_or(start, |at| start + at + 1);
-    HistoryEntry {
-        text: entry.text[start..].to_owned(),
-        cut: Some(CutView { lines: entry.text.lines().count(), bytes: entry.text.len() }),
-        ..entry.clone()
-    }
+    entry.cut = Some(CutView { lines: entry.text.lines().count(), bytes: entry.text.len() });
+    entry.text.drain(..start);
+    entry
 }
 
 /// The picture entry `entry` carried, as bytes, when it's the one recorded
@@ -1564,6 +1566,37 @@ pub struct PhonePairing {
 pub struct DeviceChange {
     pub name: Option<String>,
     pub capabilities: Option<Capabilities>,
+}
+
+/// A strong validator of a view's JSON, for its `ETag`: the same view
+/// built again has the same one, so an asker holding it is answered
+/// `304 Not Modified` (ADR 0189).
+pub fn etag_of(body: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    body.hash(&mut hasher);
+    format!("\"{:016x}-{:x}\"", hasher.finish(), body.len())
+}
+
+/// Whether an `If-None-Match` header's value names `etag`.
+pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').map(str::trim).any(|tag| tag == "*" || tag.trim_start_matches("W/") == etag)
+}
+
+#[cfg(test)]
+mod etag_tests {
+    use super::*;
+
+    #[test]
+    fn if_none_match_names_the_tag_among_others() {
+        let etag = etag_of(b"[]");
+        assert_eq!(etag, etag_of(b"[]"));
+        assert_ne!(etag, etag_of(b"[1]"));
+        assert!(etag_matches(&etag, &etag));
+        assert!(etag_matches(&format!("\"other\", W/{etag}"), &etag));
+        assert!(etag_matches("*", &etag));
+        assert!(!etag_matches("\"other\"", &etag));
+    }
 }
 
 #[cfg(test)]
