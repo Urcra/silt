@@ -190,7 +190,7 @@ async function switchTo(page: Page, id: string, click: () => Promise<void>, sett
     (id) => {
       const timed = window as unknown as { clicked?: number; drawn?: number }
       if (timed.drawn !== undefined) return true
-      if (!location.pathname.endsWith(`/t/${id}`)) return false
+      if (!location.pathname.includes(`/t/${id}`)) return false
       const history = document.querySelector('[data-testid="history"]:not([data-old])')
       if (!history?.querySelector('[data-index]')) return false
       requestAnimationFrame(() => (timed.drawn ??= performance.now()))
@@ -199,17 +199,29 @@ async function switchTo(page: Page, id: string, click: () => Promise<void>, sett
     id,
     { timeout: 120_000, polling: 'raf' },
   )
-  const { clicked, drawn } = await page.evaluate(() => window as unknown as { clicked: number; drawn: number })
+  const { clicked, drawn } = await page.evaluate(() => {
+    const timed = window as unknown as { clicked: number; drawn: number }
+    return { clicked: timed.clicked, drawn: timed.drawn }
+  })
   const done = settle ? await settled(page) : drawn
   return { clicked, drawn: drawn - clicked, settled: Math.max(done, drawn) - clicked }
+}
+
+/** The sidebar's buttons that show more threads: a project's older ones, the older projects, folded projects. */
+function unfolders(page: Page) {
+  const nav = page.getByRole('navigation', { name: 'projects' })
+  return nav
+    .locator('button[aria-expanded="false"]')
+    .filter({ hasText: /^(Show \d+ |Older projects)/ })
+    .or(nav.locator('section > div > button[aria-expanded="false"]'))
 }
 
 /** Shows thread `id`'s link in the sidebar, unfolding its project and its older threads, and gives it. */
 async function sidebarLink(page: Page, id: string) {
   const nav = page.getByRole('navigation', { name: 'projects' })
-  const link = nav.locator(`a[href$="/t/${id}"]`)
-  for (let tries = 0; tries < 20 && (await link.count()) === 0; tries++) {
-    const folded = nav.locator('button[aria-expanded="false"]')
+  const link = nav.locator(`a[href*="/t/${id}"]`)
+  for (let tries = 0; tries < 40 && (await link.count()) === 0; tries++) {
+    const folded = unfolders(page)
     if ((await folded.count()) === 0) break
     await folded.first().click()
   }
@@ -280,7 +292,7 @@ test('the sidebar: first load to every project listed, and scrolling it', async 
   // Unfold everything, as someone looking for an old thread does.
   const since = await now(page)
   for (let tries = 0; tries < 40; tries++) {
-    const folded = nav.locator('button[aria-expanded="false"]')
+    const folded = unfolders(page)
     if ((await folded.count()) === 0) break
     await folded.first().click()
   }
@@ -445,22 +457,44 @@ test('the Changes tab of the heaviest thread, and its largest diff', async ({ pa
   report('web.real.changes.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap`)
 })
 
-test('search, typed as a person types', async ({ page }) => {
+test('search, typed as a person types: the palette, and the Search page', async ({ page }) => {
   test.setTimeout(10 * 60_000)
-  await open(page, '/search')
-  const box = page.getByRole('searchbox').or(page.getByRole('textbox')).first()
-  await expect(box).toBeVisible({ timeout: 60_000 })
+  const from = ordinary(1)[0]!
+  await open(page, `/t/${from.id}`)
+  await expect(page.getByTestId('history').locator('[data-index]').first()).toBeVisible({ timeout: 120_000 })
   await settled(page)
-  const since = await now(page)
-  await box.click()
-  await page.keyboard.type('frontier', { delay: 120 })
+  // The palette searches what was said once typing pauses (ADR 0101's useSettled).
+  let since = await now(page)
+  await page.keyboard.press('Control+k')
+  const command = page.getByRole('textbox', { name: 'command' })
+  await expect(command).toBeVisible()
+  const searched = page.waitForResponse((response) => response.url().includes('/api/search'), { timeout: 120_000 })
+  await command.pressSequentially('frontier', { delay: 120 })
   const typedAt = await now(page)
   const typed = await worstInteraction(page, since)
-  await expect(page.getByTestId('search-results').locator('a').first()).toBeVisible({ timeout: 120_000 })
-  const results = (await now(page)) - typedAt
+  await searched
+  await page.evaluate(() => new Promise(requestAnimationFrame))
+  const answered = (await now(page)) - typedAt
   const typing = await blocked(page, since)
-  report('web.real.search.typing', typed.duration, 'ms', 100, `worst key to paint; ${typing.total.toFixed(0)} ms blocked`)
-  report('web.real.search.results', results, 'ms', 500, 'last key to the first result shown')
+  report('web.real.search.typing', typed.duration, 'ms', 100, `palette, worst key to paint; ${typing.total.toFixed(0)} ms blocked`)
+  report('web.real.search.palette', answered, 'ms', 500, 'last key to its hits drawn, 200 ms of it waiting for typing to pause')
+  await page.keyboard.press('Escape')
+
+  // The Search page, asked with Enter.
+  await page.getByRole('navigation', { name: 'projects' }).getByRole('button', { name: 'Search' }).isVisible()
+  const url = new URL(world.url)
+  await page.goto(`${url.origin}/search${url.search}${url.hash}`)
+  const box = page.getByRole('textbox', { name: 'search' })
+  await expect(box).toBeVisible({ timeout: 60_000 })
+  await box.fill('frontier')
+  since = await now(page)
+  await box.press('Enter')
+  await expect(page.getByTestId('search-results')).toBeVisible({ timeout: 120_000 })
+  const results = (await now(page)) - since
+  const quiet = await settled(page)
+  const drawing = await blocked(page, since)
+  const hits = await page.getByTestId('search-results').locator('a').count()
+  report('web.real.search.results', results, 'ms', 500, `Enter to results, ${hits} links; settled after ${(quiet - since).toFixed(0)} ms, ${drawing.total.toFixed(0)} ms blocked`)
 })
 
 test('a live turn streaming into a long open thread', async ({ page }) => {
@@ -469,6 +503,16 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
   await open(page, `/t/${live.thread}`)
   await expect(page.getByTestId('history').getByText('reply 999: changed it')).toBeVisible({ timeout: 120_000 })
   await settled(page)
+  // `silt track` prints a short id; the sidebar links the whole one.
+  const base = new URL(world.url)
+  const token = base.hash.replace('#token=', '')
+  const listed = (await (await fetch(`${base.origin}/api/threads`, { headers: { Authorization: `Bearer ${token}` } })).json()) as {
+    id: string
+    title?: string
+  }[]
+  const liveId = (listed.find((thread) => thread.id.endsWith(live.thread)) ?? listed.find((thread) => thread.title?.includes('look at the module')))?.id
+  console.log(`live thread ${live.thread}: ${liveId ?? `not listed among ${listed.length}`}`)
+  if (!liveId) throw new Error(`the live thread ${live.thread} isn't listed`)
   // A tool call and its result every 250 ms, each told to the daemon by its hook, as Claude Code's are.
   let round = 1000
   let streaming = true
@@ -498,8 +542,18 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
     requestAnimationFrame(step)
   })
   const since = await now(page)
-  // Reading along at its end, then scrolling up through it, while it streams.
-  await page.waitForTimeout(3000)
+  // Reading along at its end: from a round's hook answered to its reply drawn.
+  const lags: number[] = []
+  for (let sample = 0; sample < 5; sample++) {
+    const wanted = round + 1
+    await expect.poll(() => round, { timeout: 30_000 }).toBeGreaterThan(wanted)
+    const written = Date.now()
+    await expect(page.getByTestId('history').getByText(`reply ${wanted}: changed it`)).toBeVisible({ timeout: 30_000 })
+    lags.push(Date.now() - written)
+  }
+  lags.sort((x, y) => x - y)
+  report('web.real.live.lag', lags[2]!, 'ms', 500, `median of 5 rounds from the hook answered to the reply drawn at the end; worst ${lags[4]}`)
+  // Then scrolling up through it, while it streams.
   const history = page.getByTestId('history')
   const box = await history.boundingBox()
   await page.mouse.move((box?.x ?? 0) + (box?.width ?? 0) / 2, 400)
@@ -508,7 +562,6 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
     await page.waitForTimeout(50)
   }
   await page.waitForTimeout(2000)
-  const shownRound = await page.evaluate(() => document.querySelector('[data-testid="history"]')?.textContent?.match(/reply (\d+)/g)?.length ?? 0)
   streaming = false
   await stream
   const frames = await page.evaluate(() => (window as unknown as { frames_: number[] }).frames_)
@@ -516,13 +569,13 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
   const p95 = frames[Math.floor(frames.length * 0.95)] ?? 0
   const dropped = frames.filter((f) => f > 50).length
   const live_ = await blocked(page, since)
-  report('web.real.live.frame_p95', p95, 'ms', 33, `${frames.length} frames, ${dropped} over 50 ms, longest ${frames.at(-1)?.toFixed(0)} ms; ${round - 1000} rounds streamed; ${shownRound} replies drawn`)
+  report('web.real.live.frame_p95', p95, 'ms', 33, `${frames.length} frames, ${dropped} over 50 ms, longest ${frames.at(-1)?.toFixed(0)} ms; ${round - 1000} rounds streamed`)
   report('web.real.live.blocked', live_.total, 'ms', 500, `over ~${((await now(page)) - since) / 1000 | 0} s, longest ${live_.longest.toFixed(0)} ms`)
 
   // The streaming thread is open while someone switches away and back.
   const other = ordinary(1)[0]!
   const away = await switchTo(page, other.id, async () => (await sidebarLink(page, other.id)).click(), false)
-  const back = await switchTo(page, live.thread, async () => (await sidebarLink(page, live.thread)).click(), false)
+  const back = await switchTo(page, liveId, async () => (await sidebarLink(page, liveId)).click(), false)
   report('web.real.live.switch', Math.max(away.drawn, back.drawn), 'ms', 200, `away ${away.drawn.toFixed(0)} ms, back ${back.drawn.toFixed(0)} ms`)
 })
 
@@ -560,12 +613,12 @@ test('moving between screens, and memory over a long session of switching', asyn
   const startTab = tabMb()
   const rounds = 5
   for (let r = 0; r < rounds; r++) {
-    for (const thread of threads) {
-      await switchTo(page, thread.id, () => go(thread), false)
-    }
     for (const [, goScreen, shown] of screens) {
       await goScreen()
       await shown()
+    }
+    for (const thread of threads) {
+      await switchTo(page, thread.id, () => go(thread), false)
     }
   }
   await go(threads[0]!)
