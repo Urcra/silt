@@ -354,10 +354,13 @@ fn the_web_ui_reads_a_diff_a_page_of_files_at_a_time() {
         .arg(format!("{base}/api/threads/{thread}/diff/stats"))
         .output()
         .expect("curl runs");
-    let stats: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).expect("the diff's files");
+    let page: serde_json::Value = serde_json::from_slice(&output.stdout).expect("a page of the diff's files");
+    assert_eq!(page["totals"]["files"].as_u64(), Some(3), "{page}");
+    assert_eq!(page["totals"]["size"].as_u64(), Some(whole.len() as u64), "{page}");
+    let stats = page["stats"].as_array().expect("its files");
     assert_eq!(stats.len(), 3, "{stats:?}");
     let mut by_path = String::new();
-    for stat in &stats {
+    for stat in stats {
         let path = stat["path"].as_str().expect("a path");
         let one = diff(&format!("?path={path}"));
         assert_eq!(one.matches("diff --git").count(), 1, "{one}");

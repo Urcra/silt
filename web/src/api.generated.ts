@@ -877,6 +877,31 @@ unrecorded?: UnrecordedSizes | null,
  */
 not_kept?: NotKeptFile | null, };
 
+export type DiffTotals = { files: number, added: number, removed: number, 
+/**
+ * How long the whole diff is, in bytes.
+ */
+size: number, };
+
+export type DiffStatsPage = { 
+/**
+ * Every file's, whatever the page's filter.
+ */
+totals: DiffTotals, 
+/**
+ * How many files the filter matched: all of them without one.
+ */
+matched: number, 
+/**
+ * Where in those `stats` starts.
+ */
+offset: number, stats: Array<DiffStat>, 
+/**
+ * The diff's files are still being counted: `totals` has only how many
+ * there are, and asking again waits for the rest.
+ */
+counting: boolean, };
+
 export type UnrecordedSizes = { old: number | null, new: number | null, };
 
 export type FileTurns = { path: string, runs: Array<TurnRun>, };

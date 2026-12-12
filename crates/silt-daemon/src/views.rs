@@ -880,6 +880,7 @@ pub(crate) struct FileChange {
 }
 
 /// A changed file whose texts aren't read yet.
+#[derive(Clone)]
 pub(crate) struct ChangeToRead {
     change: FileChange,
     old: Option<FileView>,
@@ -887,6 +888,10 @@ pub(crate) struct ChangeToRead {
 }
 
 impl ChangeToRead {
+    pub(crate) fn path(&self) -> &str {
+        self.change.path()
+    }
+
     /// The change, its texts not read yet.
     pub(crate) fn change(&self) -> &FileChange {
         &self.change
