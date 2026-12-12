@@ -15,11 +15,11 @@ Almost none of that work needs the side. It reads the transcript, parses each re
 - finds where the session ran: its repository, project and starting commit (and fetches the commit into the clone a managed checkout came from);
 - exports a session of an agent that keeps it in a store, or reads its transcript and side transcripts, building the family's deltas and search rows with the same reader a live capture uses (`sessions::read_line`), turn marks included;
 - reads and redacts its side files into blobs;
-- stores the family's home, its thread's record and its deltas, in the same batches as before, committed through the log service as the agent's side, and a snapshot of the family.
+- stores the family's home, its thread's record and its deltas, in the same batches as before, and a snapshot of the family.
 
 It then hands back the family it built. In one short turn, the side pins the family's workspace, takes the thread and the family as built, records the import, learns the secrets it was redacted of, and says the listing changed.
 
-**Committing as the agent's side outside its turn is safe for a new family.** Its ids are chosen fresh and nothing holds it, so nothing else appends to it meanwhile. The files' side takes the deltas in as it did when they were committed in the turn.
+**A new family is written without holding the log service** (`LogHub::commit_new`). A commit holds the service while its write lasts, so that nothing else is committed between the write and noting where the family ends. Each side's turn starts by taking what was committed, so while a 100 MB session was stored, every turn of both sides waited 60 to 190 ms for the batch being written. A new family's ids are chosen fresh and nothing holds it, so nothing else appends to it meanwhile. Its write holds the service only to mark the family as being written, which no side then takes in from the store, and afterwards to note where it ends. Its deltas are then left for the files' side, as the agent side's commits are.
 
 **A session being imported is remembered,** so asking twice meanwhile doesn't import it twice.
 
