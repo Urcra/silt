@@ -11,6 +11,8 @@ pub(crate) enum Done {
     Written(crate::large_writes::Written),
     /// A file over the record limit was read to record it.
     Recorded(Box<crate::record::Read>),
+    /// A session was imported into a family of its own, and stored.
+    Imported(Box<crate::import::Imported>),
 }
 
 impl Core {
@@ -34,6 +36,7 @@ impl Core {
         match done {
             Done::Written(written) => self.written(written).await,
             Done::Recorded(read) => self.recorded(*read).await,
+            Done::Imported(imported) => self.imported(*imported).await,
         }
     }
 }

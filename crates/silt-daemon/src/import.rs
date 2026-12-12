@@ -4,22 +4,22 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-use silt_agents::{Agent, Capture, Found, OnDisk, complete_lines_ending};
+use silt_agents::{Agent, Capture, Found, Mark, OnDisk, complete_lines_ending};
 use silt_checkout::{ImportFile, import};
 use silt_git::{FileMode, Repo};
-use silt_log::{Delta, Family};
-use silt_store::{CheckoutId, ImportRecord, SearchRow, SessionRecord, ThreadRecord};
-use silt_types::{FamilyId, ThreadId};
+use silt_log::{ConvOp, Delta, Family, Op, SessionRef, TurnMark};
+use silt_redact::Redactor;
+use silt_store::{ImportRecord, SearchRow, Store, ThreadRecord};
+use silt_types::{ActorId, FamilyId, ThreadId};
 
 use tokio::sync::oneshot;
 
-use crate::core::{Core, CoreError, Event, now_ms};
+use crate::core::{Core, CoreError, Event, now_ms, to_response};
 use crate::homes::Home;
 use crate::protocol::{BusEvent, FoundFolder, FoundSessions, ImportCandidate, ImportedThread, Response, Sent, error_chain};
 use crate::remote::Remote;
-use crate::sessions::{Session, resolve_agent};
+use crate::sessions::{ReadLine, agent_author, read_line, resolve_agent};
 
 /// An import from the web UI under way: the sessions still to import, how
 /// many there were, how many threads it made, and the sessions it couldn't
@@ -169,22 +169,14 @@ impl Core {
         });
     }
 
-    /// The next of an import's sessions, then the rest after whatever else
-    /// is waiting. A session that can't be imported doesn't stop the others;
-    /// the answer names it once they're done.
+    /// The next of an import's sessions, then the rest once it's taken in.
+    /// A session that can't be imported doesn't stop the others; the answer
+    /// names it once they're done.
     pub(crate) async fn import_next(&mut self, mut run: ImportRun, reply: oneshot::Sender<Response>) {
         if let Some(candidate) = run.left.pop_front() {
-            let (agent, id) = (candidate.agent.clone(), candidate.id.clone());
-            match self.import_session(candidate).await {
-                Ok(Some(_)) => run.made += 1,
-                Ok(None) => {}
-                Err(error) => run.failed.push(format!("{agent} session {id}: {}", error_chain(&error))),
-            }
-            self.announce(BusEvent::Importing { done: run.total - run.left.len(), total: run.total });
+            return self.import(candidate, Then::Run(run, reply)).await;
         }
-        if !run.left.is_empty() {
-            let _ = self.events.send(Event::Importing { run, reply });
-        } else if let Some(first) = run.failed.first() {
+        if let Some(first) = run.failed.first() {
             let others = match run.failed.len() {
                 1 => String::new(),
                 more => format!(" and {} more", more - 1),
@@ -200,98 +192,120 @@ impl Core {
         known_sessions(&self.store).await
     }
 
-    /// Imports one session into a new thread, or `None` when it was
-    /// recorded or imported before.
-    pub(crate) async fn import_session(&mut self, candidate: ImportCandidate) -> Result<Option<ImportedThread>, CoreError> {
+    /// Imports one session into a new thread, answering `None` when it was
+    /// recorded or imported before. Its files are read, and its family made
+    /// and stored, off the core; the core then takes in the thread (ADR 0185).
+    pub(crate) async fn import(&mut self, candidate: ImportCandidate, then: Then) {
+        let key = (candidate.agent.clone(), candidate.id.clone());
+        match self.import_job(candidate).await {
+            Ok(Some(job)) => {
+                self.sessions_importing.insert(key);
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let (agent, candidate, thread, family) = (job.agent, job.candidate.clone(), job.thread, job.family);
+                    let built = job.run().await;
+                    let imported = Imported { agent, candidate, thread, family, built, then };
+                    let _ = events.send(Event::Done(Box::new(crate::off_core::Done::Imported(Box::new(imported)))));
+                });
+            }
+            Ok(None) => self.imported_then(then, &key, Ok(None)).await,
+            Err(error) => self.imported_then(then, &key, Err(error)).await,
+        }
+    }
+
+    /// What the core decides before an import leaves it.
+    async fn import_job(&self, candidate: ImportCandidate) -> Result<Option<Job>, CoreError> {
         let agent = resolve_agent(&candidate.agent)?;
         if !silt_agents::is_safe_id(&candidate.id) {
             return Err(CoreError::Invalid(format!("{:?} isn't a session id", candidate.id)));
         }
-        if self.known_sessions().await?.contains(&(agent.id().to_owned(), candidate.id.clone())) {
+        let key = (agent.id().to_owned(), candidate.id.clone());
+        if self.sessions_importing.contains(&key) || self.known_sessions().await?.contains(&key) {
             return Ok(None);
         }
-        let started = candidate
-            .started_ms
-            .or_else(|| fs::metadata(&candidate.transcript).ok()?.modified().ok().map(system_ms))
-            .unwrap_or_else(now_ms);
-        let cwd = candidate.cwd.clone().unwrap_or_default();
-        let repo = candidate.cwd.as_deref().filter(|cwd| cwd.is_dir()).and_then(|cwd| Repo::discover(cwd).ok());
-        let project = match &repo {
-            Some(repo) => repo.project()?,
-            None => String::new(),
-        };
-        let base = match &repo {
-            Some(repo) => repo.commit_at(started)?,
-            None => None,
-        };
-        // A session that ran in a managed checkout is a thread of the clone
-        // the checkout was made from, which then needs its commit.
-        let clone = repo.as_ref().and_then(Repo::managed_source);
-        if let (Some(clone), Some(repo), Some(base)) = (&clone, &repo, base)
-            && let Err(error) = clone.fetch_from_checkout(repo, base)
-        {
-            tracing::warn!(%error, "could not fetch an imported session's commit into its clone");
-        }
-        let clone_root = clone.as_ref().or(repo.as_ref()).map(|repo| repo.root().to_owned());
-
-        // Exported before the thread is made, so a session that can't be
-        // leaves no empty thread behind and is offered again.
-        let snapshot = if agent.capture() == Capture::Snapshot {
-            let found = Found { id: candidate.id.clone(), transcript: candidate.transcript.clone() };
-            let ran_in = cwd.clone();
-            let lines = tokio::task::spawn_blocking(move || agent.snapshot(&found, &ran_in))
-                .await?
-                .map_err(|source| CoreError::Agent { doing: "export the session", source })?;
-            Some(lines)
-        } else {
-            None
-        };
-
         let thread = ThreadId(uuid::Uuid::now_v7().as_u128());
-        let family_id = FamilyId(uuid::Uuid::now_v7().as_u128());
-        self.set_home(family_id, Home::Local).await?;
+        Ok(Some(Job {
+            agent,
+            candidate,
+            thread,
+            family: FamilyId(uuid::Uuid::now_v7().as_u128()),
+            actor: self.thread_actor(thread),
+            by: crate::log_hub::By { side: self.side, projected: true },
+            store: self.store.clone(),
+            log: self.log.clone(),
+            redactor: self.redactor.clone(),
+        }))
+    }
+
+    /// Takes in an import made off the core, then answers or goes on.
+    pub(crate) async fn imported(&mut self, imported: Imported) {
+        let Imported { agent, candidate, thread, family, built, then } = imported;
+        let key = (agent.id().to_owned(), candidate.id.clone());
+        let taken = match built {
+            Ok(built) => self.take_import(agent, candidate, thread, family, built).await.map(Some),
+            Err(error) => Err(error),
+        };
+        self.imported_then(then, &key, taken).await;
+    }
+
+    async fn imported_then(&mut self, then: Then, key: &(String, String), taken: Result<Option<ImportedThread>, CoreError>) {
+        self.sessions_importing.remove(key);
+        match then {
+            Then::Reply(reply) => {
+                let _ = reply.send(to_response(taken));
+            }
+            Then::Run(mut run, reply) => {
+                match taken {
+                    Ok(Some(_)) => run.made += 1,
+                    Ok(None) => {}
+                    Err(error) => run.failed.push(format!("{} session {}: {}", key.0, key.1, error_chain(&error))),
+                }
+                self.announce(BusEvent::Importing { done: run.total - run.left.len(), total: run.total });
+                if run.left.is_empty() {
+                    Box::pin(self.import_next(run, reply)).await;
+                } else {
+                    // After whatever else is waiting.
+                    let _ = self.events.send(Event::Importing { run, reply });
+                }
+            }
+        }
+    }
+
+    /// Takes in the thread of a session whose family was made and stored
+    /// off the core: a few records, and the family held projected.
+    async fn take_import(
+        &mut self,
+        agent: &'static dyn Agent,
+        candidate: ImportCandidate,
+        thread: ThreadId,
+        family_id: FamilyId,
+        built: Built,
+    ) -> Result<ImportedThread, CoreError> {
+        let Built { started, project, clone_root, checkout_root, record, family, covers, lines, secrets } = built;
+        self.homes.insert(family_id, Home::Local);
         let (workspace, _) = self.project_workspace(&project, clone_root.as_deref());
         self.pin_workspace(family_id, &workspace.id).await?;
-        let record = ThreadRecord {
-            id: thread,
-            family: family_id,
-            repo_root: clone_root.unwrap_or_default(),
-            repo: project.clone(),
-            created_ms: started,
-            owner: String::new(),
-        };
-        self.store.create_thread(&record).await?;
         self.register_thread(&record);
         self.threads.insert(thread, record);
-        let mut family = Family::new();
-        let deltas = import(&mut family, self.thread_actor(thread), thread, base.map(|commit| (commit, None)), &[], started)?;
-        // Held projected here from its first delta on.
-        let by = crate::log_hub::By { side: self.side, projected: true };
-        self.log.commit(by, family_id, &deltas, self.store.append_deltas(family_id, &deltas)).await?;
         self.families.insert(family_id, family);
-        self.announce_family(family_id, &deltas);
+        if let Some(covers) = covers {
+            self.families.set_snapshotted(&family_id, covers);
+        }
+        self.learn_secrets(secrets);
         self.store
             .add_import(
                 &ImportRecord { agent: agent.id().to_owned(), session_id: candidate.id.clone(), thread, family: family_id },
                 now_ms(),
             )
             .await?;
-
-        let checkout_root = repo.as_ref().map_or_else(|| cwd.clone(), |repo| repo.root().to_owned());
-        self.sessions.push(imported_session(agent, &candidate, thread, family_id, &cwd));
-        self.recorded_at = Some(started);
-        let read = self.read_imported(agent, &candidate, &checkout_root, started, snapshot).await;
-        self.recorded_at = None;
-        self.sessions.retain(|session| session.record.session_id != candidate.id || session.record.thread != thread);
-        let lines = read?;
         // The folder its agent ran in is a clone the person works in, so its project
         // can start threads; a clone already known, which a worktree's session also
         // names, stays the one.
         if !project.is_empty() && !self.clones.contains_key(&project) {
             self.remember_clone(&checkout_root).await;
         }
-        self.announce(BusEvent::Threads);
-        Ok(Some(ImportedThread {
+        self.announce_family(family_id, &[]);
+        Ok(ImportedThread {
             thread: thread.to_string(),
             agent: agent.id().to_owned(),
             session_id: candidate.id,
@@ -299,76 +313,7 @@ impl Core {
             cwd: candidate.cwd,
             started_ms: started,
             lines,
-        }))
-    }
-
-    /// Records everything the session's files hold, or its `snapshot`, with
-    /// the times its records carry. How many records it read.
-    async fn read_imported(
-        &mut self,
-        agent: &'static dyn Agent,
-        candidate: &ImportCandidate,
-        checkout_root: &Path,
-        started: i64,
-        snapshot: Option<Vec<String>>,
-    ) -> Result<usize, CoreError> {
-        let thread = self.session(&candidate.id).map(|session| session.record.thread).expect("pushed by the caller");
-        let family = self.threads[&thread].family;
-        let reference = self.session(&candidate.id).expect("pushed by the caller").reference();
-        self.append_session_started(family, thread, reference, candidate.cwd.as_deref().unwrap_or(Path::new("")), checkout_root)
-            .await?;
-        if let Some(lines) = snapshot {
-            return self.import_lines(&candidate.id, "main", lines, started).await;
-        }
-        let mut files = vec![("main".to_owned(), candidate.transcript.clone())];
-        files.extend(
-            agent.side_transcripts(&candidate.transcript).into_iter().map(|(name, path)| (format!("subagent:{name}"), path)),
-        );
-        let mut read = 0;
-        for (key, path) in files {
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let (lines, _) = complete_lines_ending(&bytes);
-            let lines = lines.into_iter().map(|(line, _)| line).collect();
-            read += self.import_lines(&candidate.id, &key, lines, started).await?;
-        }
-        if let Some(dir) = agent.session_dir(&candidate.transcript) {
-            let reference = self.session(&candidate.id).expect("pushed by the caller").reference();
-            let op = silt_log::ConvOp::SessionDir { session: reference.clone(), dir: dir.to_string_lossy().into_owned() };
-            self.append_conv(family, thread, crate::sessions::agent_author(&reference), op).await?;
-        }
-        self.attach_side_files(&candidate.id, &candidate.transcript).await?;
-        self.close_open_tool(&candidate.id).await?;
-        Ok(read)
-    }
-
-    /// Stages and stores one file's records in batches, a batch ending
-    /// before each turn mark so marks follow the records they belong to.
-    async fn import_lines(&mut self, session_id: &str, key: &str, lines: Vec<String>, started: i64) -> Result<usize, CoreError> {
-        let count = lines.len();
-        let mut time = started;
-        let mut deltas: Vec<Delta> = Vec::new();
-        let mut rows: Vec<SearchRow> = Vec::new();
-        let mut family = None;
-        for line in lines {
-            time = silt_agents::record_time(&line).unwrap_or(time);
-            self.recorded_at = Some(time);
-            let staged = self.stage_line(session_id, key, line)?;
-            family = Some(staged.family);
-            deltas.push(staged.delta);
-            rows.extend(staged.rows);
-            if !staged.marks.is_empty() || deltas.len() >= BATCH {
-                self.persist_with(staged.family, &std::mem::take(&mut deltas), &std::mem::take(&mut rows), None).await?;
-                for mark in staged.marks {
-                    self.apply_mark(session_id, mark, Instant::now()).await?;
-                }
-            }
-        }
-        if let Some(family) = family.filter(|_| !deltas.is_empty()) {
-            self.persist_with(family, &deltas, &rows, None).await?;
-        }
-        Ok(count)
+        })
     }
 
     /// Gives a thread with a genesis that never had a file the genesis
@@ -507,37 +452,315 @@ impl Core {
     }
 }
 
-/// The session being imported, while its records are read: never live, in
-/// no checkout.
-fn imported_session(
+/// What follows an import: answering it, or the next of a run's sessions.
+pub(crate) enum Then {
+    Reply(oneshot::Sender<Response>),
+    Run(ImportRun, oneshot::Sender<Response>),
+}
+
+/// An import made off the core, for the core to take in.
+pub(crate) struct Imported {
     agent: &'static dyn Agent,
-    candidate: &ImportCandidate,
+    candidate: ImportCandidate,
     thread: ThreadId,
     family: FamilyId,
-    cwd: &Path,
-) -> Session {
-    Session {
-        record: SessionRecord {
-            agent: agent.id().to_owned(),
-            session_id: candidate.id.clone(),
+    built: Result<Built, CoreError>,
+    then: Then,
+}
+
+/// An import as it leaves the core: the ids the core chose, and what it
+/// needs to make and store the family by itself.
+struct Job {
+    agent: &'static dyn Agent,
+    candidate: ImportCandidate,
+    thread: ThreadId,
+    family: FamilyId,
+    actor: ActorId,
+    by: crate::log_hub::By,
+    store: Store,
+    log: crate::log_hub::LogHub,
+    redactor: Redactor,
+}
+
+/// A session's family, made and stored.
+struct Built {
+    started: i64,
+    project: String,
+    clone_root: Option<PathBuf>,
+    checkout_root: PathBuf,
+    record: ThreadRecord,
+    family: Family,
+    /// How much of its log a snapshot stored covers.
+    covers: Option<usize>,
+    lines: usize,
+    /// Secrets its side files were redacted of.
+    secrets: Vec<String>,
+}
+
+/// Where a session ran, as git has it.
+struct Place {
+    started: i64,
+    cwd: PathBuf,
+    project: String,
+    base: Option<silt_types::GitOid>,
+    clone_root: Option<PathBuf>,
+    checkout_root: PathBuf,
+}
+
+impl Job {
+    /// Reads the session, makes its family and stores it, holding no side.
+    /// Its family is new, and nothing else knows its ids until the core
+    /// takes it in, so nothing else writes to it meanwhile.
+    async fn run(self) -> Result<Built, CoreError> {
+        let Self { agent, candidate, thread, family: family_id, actor, by, store, log, redactor } = self;
+        let place = {
+            let candidate = candidate.clone();
+            tokio::task::spawn_blocking(move || place_of(&candidate)).await??
+        };
+        // Exported before anything is stored, so a session that can't be
+        // leaves nothing behind and is offered again.
+        let snapshot = if agent.capture() == Capture::Snapshot {
+            let found = Found { id: candidate.id.clone(), transcript: candidate.transcript.clone() };
+            let ran_in = place.cwd.clone();
+            let lines = tokio::task::spawn_blocking(move || agent.snapshot(&found, &ran_in))
+                .await?
+                .map_err(|source| CoreError::Agent { doing: "export the session", source })?;
+            Some(lines)
+        } else {
+            None
+        };
+        let (mut building, lines) = {
+            let candidate = candidate.clone();
+            let (base, cwd, checkout_root, started) =
+                (place.base, place.cwd.clone(), place.checkout_root.clone(), place.started);
+            tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
+                let mut building = Building::new(agent, &candidate, thread, actor, started);
+                building.genesis(base)?;
+                building.session_started(&candidate, &cwd, &checkout_root)?;
+                let lines = building.read(&candidate, snapshot)?;
+                Ok((building, lines))
+            })
+            .await??
+        };
+        let mut secrets = Vec::new();
+        if building.read_files {
+            for (name, path) in agent.attachments(&candidate.transcript) {
+                let Ok(bytes) = tokio::fs::read(&path).await else {
+                    continue;
+                };
+                let bytes = match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        let (redacted, found) = redactor.replace_found(&text);
+                        secrets.extend(found);
+                        redacted.into_bytes()
+                    }
+                    Err(error) => error.into_bytes(),
+                };
+                let blob = store.blobs().put(&bytes).await?;
+                building.stage(ConvOp::Attachment { session: building.reference.clone(), name, blob }, Vec::new())?;
+            }
+            building.close_open_tool()?;
+        }
+        store.set_family_home(family_id, Home::Local.stored()).await?;
+        let record = ThreadRecord {
+            id: thread,
+            family: family_id,
+            repo_root: place.clone_root.clone().unwrap_or_default(),
+            repo: place.project.clone(),
+            created_ms: place.started,
+            owner: String::new(),
+        };
+        store.create_thread(&record).await?;
+        let Building { mut family, batches, .. } = building;
+        for (deltas, rows) in batches {
+            log.commit(by, family_id, &deltas, store.append_deltas_with(family_id, &deltas, &rows, None)).await?;
+        }
+        let covers = if family.log_len() >= crate::load::SNAPSHOT_EVERY {
+            match crate::load::save_snapshot(&store, family_id, &mut family).await {
+                Ok(covers) => Some(covers),
+                Err(error) => {
+                    tracing::warn!(%error, family = %family_id, "could not save a snapshot of the imported family");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Built {
+            started: place.started,
+            project: place.project,
+            clone_root: place.clone_root,
+            checkout_root: place.checkout_root,
+            record,
+            family,
+            covers,
+            lines,
+            secrets,
+        })
+    }
+}
+
+/// Where the session ran, and the commit it started from. A session that
+/// ran in a managed checkout is a thread of the clone the checkout was made
+/// from, which is given its commit.
+fn place_of(candidate: &ImportCandidate) -> Result<Place, CoreError> {
+    let started = candidate
+        .started_ms
+        .or_else(|| fs::metadata(&candidate.transcript).ok()?.modified().ok().map(system_ms))
+        .unwrap_or_else(now_ms);
+    let cwd = candidate.cwd.clone().unwrap_or_default();
+    let repo = candidate.cwd.as_deref().filter(|cwd| cwd.is_dir()).and_then(|cwd| Repo::discover(cwd).ok());
+    let project = match &repo {
+        Some(repo) => repo.project()?,
+        None => String::new(),
+    };
+    let base = match &repo {
+        Some(repo) => repo.commit_at(started)?,
+        None => None,
+    };
+    let clone = repo.as_ref().and_then(Repo::managed_source);
+    if let (Some(clone), Some(repo), Some(base)) = (&clone, &repo, base)
+        && let Err(error) = clone.fetch_from_checkout(repo, base)
+    {
+        tracing::warn!(%error, "could not fetch an imported session's commit into its clone");
+    }
+    let clone_root = clone.as_ref().or(repo.as_ref()).map(|repo| repo.root().to_owned());
+    let checkout_root = repo.as_ref().map_or_else(|| cwd.clone(), |repo| repo.root().to_owned());
+    Ok(Place { started, cwd, project, base, clone_root, checkout_root })
+}
+
+/// A new family being made of a session's records, in the batches they're
+/// stored in, as recording them live would make it.
+struct Building {
+    agent: &'static dyn Agent,
+    reference: SessionRef,
+    thread: ThreadId,
+    actor: ActorId,
+    family: Family,
+    batches: Vec<(Vec<Delta>, Vec<SearchRow>)>,
+    /// The time the next delta is stamped with: the last record's.
+    time: i64,
+    /// Whether the session's own files were read, rather than an export.
+    read_files: bool,
+}
+
+impl Building {
+    fn new(agent: &'static dyn Agent, candidate: &ImportCandidate, thread: ThreadId, actor: ActorId, started: i64) -> Self {
+        Self {
+            agent,
+            reference: SessionRef { agent: agent.id().to_owned(), id: candidate.id.clone() },
             thread,
-            checkout_id: CheckoutId(-1),
-        },
-        family,
-        agent,
-        agent_cwd: cwd.to_owned(),
-        transcript: Some(candidate.transcript.clone()),
-        offsets: HashMap::new(),
-        readers: HashMap::new(),
-        in_turn: false,
-        closed_tool: None,
-        turn_closed: None,
-        live: false,
-        attached: HashMap::new(),
-        recorded: HashSet::new(),
-        snapshot_running: false,
-        last_snapshot: None::<Instant>,
-        log_unread: false,
+            actor,
+            family: Family::new(),
+            batches: vec![(Vec::new(), Vec::new())],
+            time: started,
+            read_files: false,
+        }
+    }
+
+    fn genesis(&mut self, base: Option<silt_types::GitOid>) -> Result<(), CoreError> {
+        let deltas = import(&mut self.family, self.actor, self.thread, base.map(|commit| (commit, None)), &[], self.time)?;
+        self.batches[0].0.extend(deltas);
+        Ok(())
+    }
+
+    fn session_started(&mut self, candidate: &ImportCandidate, cwd: &Path, checkout_root: &Path) -> Result<(), CoreError> {
+        let op = ConvOp::SessionStarted {
+            session: self.reference.clone(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            checkout_root: checkout_root.to_string_lossy().into_owned(),
+        };
+        self.stage(op, Vec::new())?;
+        self.session_dir(candidate)
+    }
+
+    fn session_dir(&mut self, candidate: &ImportCandidate) -> Result<(), CoreError> {
+        if let Some(dir) = self.agent.session_dir(&candidate.transcript) {
+            let op = ConvOp::SessionDir { session: self.reference.clone(), dir: dir.to_string_lossy().into_owned() };
+            self.stage(op, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Everything the session's files hold, or its `snapshot`, with the
+    /// times its records carry. How many records it read.
+    fn read(&mut self, candidate: &ImportCandidate, snapshot: Option<Vec<String>>) -> Result<usize, CoreError> {
+        if let Some(lines) = snapshot {
+            return self.lines("main", lines);
+        }
+        let mut files = vec![("main".to_owned(), candidate.transcript.clone())];
+        files.extend(
+            self.agent.side_transcripts(&candidate.transcript).into_iter().map(|(name, path)| (format!("subagent:{name}"), path)),
+        );
+        let mut read = 0;
+        for (key, path) in files {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let (lines, _) = complete_lines_ending(&bytes);
+            let lines = lines.into_iter().map(|(line, _)| line).collect();
+            read += self.lines(&key, lines)?;
+        }
+        self.session_dir(candidate)?;
+        self.read_files = true;
+        Ok(read)
+    }
+
+    /// One file's records, a batch ending before each turn mark so marks
+    /// follow the records they belong to.
+    fn lines(&mut self, key: &str, lines: Vec<String>) -> Result<usize, CoreError> {
+        let count = lines.len();
+        let mut reader = self.agent.reader();
+        for line in lines {
+            self.time = silt_agents::record_time(&line).unwrap_or(self.time);
+            let ReadLine { op, texts, marks, .. } = read_line(self.agent, reader.as_mut(), &self.reference, key, line);
+            self.stage(op, texts)?;
+            for mark in marks {
+                self.mark(turn_mark(mark))?;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Ends the turn of a session that stopped with a tool still open, so
+    /// the tool doesn't go on taking the credit for later edits.
+    fn close_open_tool(&mut self) -> Result<(), CoreError> {
+        if self.family.open_tool(&self.reference).is_some() {
+            self.mark(TurnMark::Stopped)?;
+        }
+        Ok(())
+    }
+
+    fn mark(&mut self, mark: TurnMark) -> Result<(), CoreError> {
+        if self.family.has_turn_mark(&self.reference, &mark) {
+            return Ok(());
+        }
+        self.stage(ConvOp::Turn { session: self.reference.clone(), mark }, Vec::new())
+    }
+
+    fn stage(&mut self, op: ConvOp, texts: Vec<(String, String)>) -> Result<(), CoreError> {
+        let (family, thread) = (&mut self.family, self.thread);
+        let author = agent_author(&self.reference);
+        let delta = family.delta(self.actor, thread, author, self.time, family.thread_head(thread), Op::Conv(op));
+        family.apply(delta.clone(), &mut HashMap::new())?;
+        let first = delta.span.first();
+        let rows = texts.into_iter().map(|(kind, body)| SearchRow { thread, delta: first, kind, body });
+        if self.batches.last().is_none_or(|(deltas, _)| deltas.len() >= BATCH) {
+            self.batches.push((Vec::new(), Vec::new()));
+        }
+        let (deltas, batch_rows) = self.batches.last_mut().expect("pushed above");
+        deltas.push(delta);
+        batch_rows.extend(rows);
+        Ok(())
+    }
+}
+
+fn turn_mark(mark: Mark) -> TurnMark {
+    match mark {
+        Mark::PromptSubmitted => TurnMark::PromptSubmitted,
+        Mark::ToolStarted { tool_use_id, tool } => TurnMark::ToolStarted { tool_use_id, tool },
+        Mark::ToolFinished { tool_use_id } => TurnMark::ToolFinished { tool_use_id },
+        Mark::Stopped => TurnMark::Stopped,
     }
 }
 
