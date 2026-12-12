@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::capture::PROMPT_WAIT;
 use crate::core::{CoreError, Event, to_response};
+use crate::forks::{Listed, MrDisk, list_checkouts};
 use crate::protocol::{Request, Response};
 use crate::sides::Reach;
 
@@ -179,6 +180,14 @@ async fn start_agent(
     agents.call(move |core| Box::pin(core.acp_start_placed(plan, placed))).await?
 }
 
+/// The checkouts listed on a blocking thread, between the files' side's
+/// turns (#700).
+async fn listed_off_turn(checkouts: Vec<(silt_store::CheckoutId, std::path::PathBuf)>) -> Result<Listed, CoreError> {
+    tokio::task::spawn_blocking(move || list_checkouts(checkouts))
+        .await
+        .map_err(|error| CoreError::Invalid(format!("listing the checkouts stopped: {error}")))
+}
+
 /// Answers a request that needs both sides, asking each for its part in
 /// turn.
 async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
@@ -253,8 +262,17 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         }
         Request::MrCreate { thread, cwd, title, summary } => {
             let opened = async {
+                let (asked, at) = (thread.clone(), cwd.clone());
+                let checkouts = files
+                    .call(move |core| {
+                        Box::pin(async move { core.mr_disk(MrDisk::Fork { selector: asked.as_deref(), cwd: &at }) })
+                    })
+                    .await??;
+                let listed = listed_off_turn(checkouts).await?;
                 let to_open = files
-                    .call(move |core| Box::pin(async move { core.mr_to_open(thread.as_deref(), &cwd, title, summary).await }))
+                    .call(move |core| {
+                        Box::pin(async move { core.mr_to_open(thread.as_deref(), &cwd, title, summary, listed).await })
+                    })
                     .await??;
                 agents.call(move |core| Box::pin(core.mr_open(to_open))).await?
             }
@@ -263,7 +281,12 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         }
         Request::MrApprove { mr, keep } => {
             let merged = async {
-                let to_merge = files.call(move |core| Box::pin(async move { core.mr_to_merge(&mr, &keep).await })).await??;
+                let asked = mr.clone();
+                let checkouts =
+                    files.call(move |core| Box::pin(async move { core.mr_disk(MrDisk::Target { mr: &asked }) })).await??;
+                let listed = listed_off_turn(checkouts).await?;
+                let to_merge =
+                    files.call(move |core| Box::pin(async move { core.mr_to_merge(&mr, &keep, listed).await })).await??;
                 let merged = agents.call(move |core| Box::pin(core.mr_merge(to_merge))).await??;
                 files.call(move |core| Box::pin(core.mr_merged(merged))).await?
             }

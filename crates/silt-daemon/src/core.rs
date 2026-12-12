@@ -2874,6 +2874,12 @@ impl Core {
         self.listed_unchanged = Some((checkout, unchanged));
     }
 
+    /// Leaves a listing of the whole checkout taken elsewhere for its next
+    /// comparison, which reads it rather than walking the checkout again.
+    pub(crate) fn prelist(&mut self, checkout: CheckoutId, listing: Result<Vec<ListedFile>, silt_git::GitError>) {
+        self.prelisted = Some((checkout, std::thread::spawn(move || listing)));
+    }
+
     pub(crate) async fn files_under(&mut self, checkout: CheckoutId, relative: &str) -> Result<Vec<ListedFile>, CoreError> {
         let prelisted = self.prelisted.take_if(|(listed, _)| *listed == checkout && relative.is_empty());
         if let Some(Ok(files)) = prelisted.map(|(_, listing)| listing.join()) {

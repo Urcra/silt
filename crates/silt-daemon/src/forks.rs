@@ -237,7 +237,7 @@ impl Core {
         title: Option<String>,
         summary: Option<String>,
     ) -> Result<MrSummary, CoreError> {
-        let to_open = self.mr_to_open(selector, cwd, title, summary).await?;
+        let to_open = self.mr_to_open(selector, cwd, title, summary, Listed::new()).await?;
         self.mr_open(to_open).await
     }
 
@@ -249,11 +249,12 @@ impl Core {
         cwd: &Path,
         title: Option<String>,
         summary: Option<String>,
+        listed: Listed,
     ) -> Result<MrToOpen, CoreError> {
         let thread = self.thread_at(selector, cwd)?;
         self.ensure_writer(thread)?;
         let since = std::time::Instant::now();
-        self.take_in_disk(thread).await?;
+        self.take_in_disk(thread, listed).await?;
         self.pulse.note_since("take_in_ms", since);
         let since = std::time::Instant::now();
         let (family_id, family) = self.loaded_family(thread)?;
@@ -312,13 +313,34 @@ impl Core {
     /// is opened or merged as the person sees the files, even before
     /// capture has taken in what they just saved: a binary saved before a
     /// text file can be taken in after it.
-    async fn take_in_disk(&mut self, thread: ThreadId) -> Result<(), CoreError> {
+    /// Each checkout is compared with its listing in `listed` when it has
+    /// one, taken off the side's turn, else listed now.
+    async fn take_in_disk(&mut self, thread: ThreadId, mut listed: Listed) -> Result<(), CoreError> {
         let checkouts: Vec<CheckoutId> =
             self.checkouts.iter().filter(|(_, checkout)| checkout.record.thread == thread).map(|(id, _)| *id).collect();
         for checkout in checkouts {
+            if let Some(listing) = listed.remove(&checkout) {
+                self.prelist(checkout, listing);
+            }
             self.rescan(checkout).await?;
         }
         Ok(())
+    }
+
+    /// Where the checkouts of the thread `selector` names, or of the target
+    /// of the merge request it names, are, to list them before a request
+    /// is opened or merged.
+    pub(crate) fn mr_disk(&self, of: MrDisk<'_>) -> Result<Vec<(CheckoutId, std::path::PathBuf)>, CoreError> {
+        let thread = match of {
+            MrDisk::Fork { selector, cwd } => self.thread_at(selector, cwd)?,
+            MrDisk::Target { mr } => self.find_mr(mr)?.1.target,
+        };
+        Ok(self
+            .checkouts
+            .iter()
+            .filter(|(_, checkout)| checkout.record.thread == thread)
+            .map(|(id, checkout)| (*id, checkout.record.path.clone()))
+            .collect())
     }
 
     /// Merge requests involving `selector`'s thread, or all of them.
@@ -488,17 +510,22 @@ impl Core {
     /// Merges a merge request into its target on the device that holds the
     /// target, and tells the target's agent, on a daemon's one side.
     pub(crate) async fn mr_approve(&mut self, selector: &str, keep: &BTreeMap<String, MrSide>) -> Result<MrSummary, CoreError> {
-        let to_merge = self.mr_to_merge(selector, keep).await?;
+        let to_merge = self.mr_to_merge(selector, keep, Listed::new()).await?;
         let merged = self.mr_merge(to_merge).await?;
         self.mr_merged(merged).await
     }
 
     /// The files' side's part of merging a request: what's on disk in its
     /// target recorded, and the side each binary conflict keeps.
-    pub(crate) async fn mr_to_merge(&mut self, selector: &str, keep: &BTreeMap<String, MrSide>) -> Result<MrToMerge, CoreError> {
+    pub(crate) async fn mr_to_merge(
+        &mut self,
+        selector: &str,
+        keep: &BTreeMap<String, MrSide>,
+        listed: Listed,
+    ) -> Result<MrToMerge, CoreError> {
         let (family, request) = self.open_request(selector)?;
         let since = std::time::Instant::now();
-        self.take_in_disk(request.target).await?;
+        self.take_in_disk(request.target, listed).await?;
         self.pulse.note_since("take_in_ms", since);
         let since = std::time::Instant::now();
         let picks = {
@@ -686,6 +713,26 @@ impl Core {
             }
         }
     }
+}
+
+/// Checkouts listed off the side's turn, for it to compare (#700).
+pub(crate) type Listed = HashMap<CheckoutId, Result<Vec<silt_git::ListedFile>, silt_git::GitError>>;
+
+/// Whose checkouts a merge request records first.
+pub(crate) enum MrDisk<'a> {
+    /// The fork's, as it's opened.
+    Fork { selector: Option<&'a str>, cwd: &'a Path },
+    /// The target's, as it's merged.
+    Target { mr: &'a str },
+}
+
+/// Lists each checkout, blocking: walking a large one takes a while, so a
+/// request's task does it before the files' side's turn compares them.
+pub(crate) fn list_checkouts(checkouts: Vec<(CheckoutId, std::path::PathBuf)>) -> Listed {
+    checkouts
+        .into_iter()
+        .filter_map(|(id, root)| Some((id, silt_git::Repo::discover(&root).ok()?.worktree_listing_under(""))))
+        .collect()
 }
 
 /// A merge request to open, as the files' side found it.
