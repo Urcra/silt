@@ -1494,6 +1494,12 @@ export type HandoffView = {
  */
 only_on: Array<OnlyOn>, run: HandoffRun | null, };
 
+export type ThreadOpened = { live?: LiveState, turns?: Array<TurnInfo>, comments?: Array<CommentView>, queue?: Array<Queued>, behind?: FilesBehind, 
+/**
+ * The thread's design system; `null` when it has none.
+ */
+design?: ThreadDesign | null, approvals?: Array<ApprovalView>, unwritten?: Array<string>, waiting?: Array<WaitingFile>, handoff?: HandoffView, };
+
 export type SetRecordLimit = { repo: string | null, workspace: string | null, mib: number | null, };
 
 export type ArtifactFile = { blob: string, size: number, media_type: string, };
