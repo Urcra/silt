@@ -374,6 +374,11 @@ impl Server {
             }),
         };
         server.catch_up(behind).await?;
+        let pending = server.shared.index.lock().await.pending();
+        if !pending.is_empty() {
+            let server = server.clone();
+            tokio::spawn(async move { server.index_pending(pending).await });
+        }
         if let Some(jobs) = jobs {
             bridge::start(Arc::downgrade(&server.shared), jobs);
         }
@@ -1430,7 +1435,9 @@ impl Server {
     /// The family's room, locked, loaded if it isn't held; `None` for a
     /// family the server doesn't have, or that a purge dropped.
     pub(crate) async fn room(&self, family: FamilyId) -> Option<OwnedMutexGuard<RoomSlot>> {
-        self.shared.index.lock().await.digest(family)?;
+        if !self.shared.index.lock().await.knows(family) {
+            return None;
+        }
         match self.held_room(family, false).await {
             Ok(slot) => slot,
             Err(error) => {
@@ -1466,7 +1473,7 @@ impl Server {
             };
             let mut slot = shared.lock_owned().await;
             if slot.retired {
-                if !make && self.shared.index.lock().await.digest(family).is_none() {
+                if !make && !self.shared.index.lock().await.knows(family) {
                     return Ok(None);
                 }
                 continue;
@@ -1674,8 +1681,9 @@ impl Server {
         }
     }
 
-    /// Indexes again the families whose digests are missing, out of date or
-    /// behind their stored deltas, at a start.
+    /// Indexes the deltas stored past what the index holds of a family, as
+    /// when the server ended between storing a push and indexing it, at a
+    /// start: there are few.
     async fn catch_up(&self, behind: Vec<(FamilyId, i64)>) -> Result<(), ServerError> {
         if behind.is_empty() {
             return Ok(());
@@ -1700,6 +1708,37 @@ impl Server {
         Ok(())
     }
 
+    /// Indexes the families the index has nothing of, as after an update,
+    /// while requests are answered: one asked for meanwhile is indexed as
+    /// its room loads, under its lock, so each is indexed once.
+    async fn index_pending(&self, pending: Vec<FamilyId>) {
+        let started = Instant::now();
+        let mut logged = Instant::now();
+        let total = pending.len();
+        tracing::info!(
+            families = total,
+            "indexing every family once, as this version keeps its index; requests are answered meanwhile"
+        );
+        for (done, family) in pending.into_iter().enumerate() {
+            if self.shared.index.lock().await.is_pending(family) {
+                match self.held_room(family, false).await {
+                    Ok(slot) => drop(slot),
+                    Err(error) => tracing::warn!(%error, %family, "could not index a family; it's indexed when it's next read"),
+                }
+            }
+            if logged.elapsed() > Duration::from_secs(5) {
+                logged = Instant::now();
+                tracing::info!(
+                    done = done + 1,
+                    families = total,
+                    took_ms = started.elapsed().as_millis(),
+                    "indexing every family once"
+                );
+            }
+        }
+        tracing::info!(families = total, took_ms = started.elapsed().as_millis(), "indexed every family");
+    }
+
     /// The index as kept, and the families it's behind on, with through
     /// which stored `seq` each is indexed.
     async fn kept_index(db: &SqlitePool) -> Result<(Index, Vec<(FamilyId, i64)>), ServerError> {
@@ -1713,10 +1752,14 @@ impl Server {
         let kept = index::kept(db).await?;
         let mut index = Index::default();
         let mut behind = Vec::new();
-        if kept.is_empty() && !heads.is_empty() {
+        // An index another version wrote, or none, is worked out again for
+        // every family, in the background (`index_pending`).
+        if kept.is_empty() || kept.iter().any(|kept| kept.digest.is_none()) {
             let mut tx = write_transaction(db).await?;
             index::clear(&mut tx).await?;
             tx.commit().await?;
+            index.pend(heads.keys().copied());
+            return Ok((index, behind));
         }
         let mut known = HashSet::new();
         for kept in kept {
@@ -1729,15 +1772,15 @@ impl Server {
                     index.absorb(kept.family, digest);
                     index.set_through(kept.family, kept.through);
                 }
-                (None, Some(_)) => behind.push((kept.family, 0)),
                 (_, None) => {
                     let mut tx = write_transaction(db).await?;
                     index::forget(&mut tx, kept.family, []).await?;
                     tx.commit().await?;
                 }
+                (None, Some(_)) => unreachable!("an index with a digest it can't read is worked out again"),
             }
         }
-        behind.extend(heads.keys().filter(|family| !known.contains(family)).map(|family| (*family, 0)));
+        index.pend(heads.keys().filter(|family| !known.contains(family)).copied());
         behind.sort();
         Ok((index, behind))
     }

@@ -781,15 +781,25 @@ async fn a_restart_reads_the_kept_index_and_catches_up_on_what_it_lacks() {
     client = restarted(data.path(), client).await;
     assert_eq!(found(&client).await, 1, "the start indexed what the index lacked");
 
+    // An index another version kept, or none, is worked out again in the
+    // background, while requests are answered.
+    async fn indexed(client: &Client, families: &[silt_proto::FamilyInfo]) -> bool {
+        for _ in 0..100 {
+            if client.listing().await.families == families && found(client).await == 1 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
     change(data.path(), "UPDATE family_digests SET version = 0").await;
     client = restarted(data.path(), client).await;
-    assert_eq!(found(&client).await, 1, "a digest of another version is worked out again");
+    assert!(indexed(&client, &families).await, "a digest of another version is worked out again");
     change(data.path(), "DELETE FROM family_digests").await;
     client = restarted(data.path(), client).await;
-    assert_eq!(found(&client).await, 1, "a server without digests indexes every family");
-    assert_eq!(client.listing().await.families, families);
     let pulled: PullReply = client.pull("after=0").await.json().await.expect("pull reply");
-    assert_eq!(pulled.deltas.len(), work.len());
+    assert_eq!(pulled.deltas.len(), work.len(), "a family not indexed yet is pulled, indexing it");
+    assert!(indexed(&client, &families).await, "a server without digests indexes every family");
 }
 
 #[tokio::test]

@@ -117,6 +117,8 @@ pub(crate) struct Index {
     /// Through which stored `seq` each family's deltas are indexed, written
     /// or on their way.
     through: HashMap<FamilyId, i64>,
+    /// Families with deltas the index has nothing of yet.
+    pending: HashSet<FamilyId>,
 }
 
 /// A thread's own history entries, its turns and what reverts rewound,
@@ -421,7 +423,28 @@ impl Index {
         }
         self.comment_people.extend(digest.comments.iter().map(|(id, people)| (*id, people.clone())));
         self.reply_roots.extend(digest.reply_roots.iter().map(|(reply, root)| (*reply, *root)));
+        self.pending.remove(&family);
         self.families.insert(family, digest);
+    }
+
+    /// Notes families with deltas the index has nothing of yet.
+    pub(crate) fn pend(&mut self, families: impl IntoIterator<Item = FamilyId>) {
+        self.pending.extend(families);
+    }
+
+    pub(crate) fn is_pending(&self, family: FamilyId) -> bool {
+        self.pending.contains(&family)
+    }
+
+    pub(crate) fn pending(&self) -> Vec<FamilyId> {
+        let mut pending: Vec<FamilyId> = self.pending.iter().copied().collect();
+        pending.sort();
+        pending
+    }
+
+    /// Whether the server has deltas of `family`, indexed or not yet.
+    pub(crate) fn knows(&self, family: FamilyId) -> bool {
+        self.families.contains_key(&family) || self.pending.contains(&family)
     }
 
     /// Forgets the families a purge dropped, and works out again what is
@@ -429,9 +452,11 @@ impl Index {
     pub(crate) fn rebuild(&mut self, dropped: &[FamilyId]) {
         let mut families = std::mem::take(&mut self.families);
         let mut through = std::mem::take(&mut self.through);
+        let mut pending = std::mem::take(&mut self.pending);
         for family in dropped {
             families.remove(family);
             through.remove(family);
+            pending.remove(family);
         }
         let version = self.forks_version + 1;
         *self = Self::default();
@@ -439,6 +464,7 @@ impl Index {
             self.absorb(family, digest);
         }
         self.through = through;
+        self.pending = pending;
         self.forks_version = version;
     }
 
