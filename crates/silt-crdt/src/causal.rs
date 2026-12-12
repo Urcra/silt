@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 
 use silt_types::{ActorId, DeltaId, DeltaSpan, Frontier, Lamport};
 
@@ -283,16 +283,76 @@ impl CausalGraph {
         (only_a, only_b)
     }
 
-    /// Removes ids that are ancestors of other ids in the set.
+    /// Removes ids that are ancestors of other ids in the set, in one walk
+    /// back from all of them rather than one per pair.
     pub fn minimize(&self, ids: impl IntoIterator<Item = DeltaId>) -> Frontier {
-        let ids: Frontier = ids.into_iter().collect();
-        let dominated = |id: &DeltaId| {
-            ids.ids().iter().filter(|other| *other != id).any(|other| self.is_ancestor(*id, &Frontier::single(*other)))
+        let ids: BTreeSet<DeltaId> = ids.into_iter().collect();
+        let below: Vec<DeltaId> =
+            ids.iter().filter_map(|id| self.parents_of(*id)).flat_map(|parents| parents.ids().to_vec()).collect();
+        self.unreached(below, ids).into_iter().collect()
+    }
+
+    /// Moves `head`, a set where no id is another's ancestor, past the
+    /// newest delta, which ends at `last` and whose first id has `parents`.
+    /// Nothing descends from the newest delta, and no id of `head` descends
+    /// from another, so only parents outside `head` are walked back from,
+    /// looking for the ids of `head` old enough to be their ancestors, and
+    /// only as far back as the oldest of those: the cost follows what lies
+    /// between them, not the width of `head` squared (#670).
+    pub fn advance(&self, head: &mut Frontier, last: DeltaId, parents: &Frontier) {
+        let starts: Vec<DeltaId> = parents.ids().iter().filter(|id| !head.contains(id)).copied().collect();
+        head.retain(|id| !parents.contains(id));
+        if let Some(newest) = starts.iter().map(|id| id.lamport).max() {
+            let candidates: BTreeSet<DeltaId> = head.ids().iter().filter(|id| id.lamport < newest).copied().collect();
+            if !candidates.is_empty() {
+                let left = self.unreached(starts, candidates);
+                head.retain(|id| id.lamport >= newest || left.contains(id));
+            }
+        }
+        head.insert(last);
+    }
+
+    /// The `targets` that are neither one of `starts` nor their ancestor.
+    /// Walks back newest first, so a run is first met at the newest point
+    /// reached in it and is never walked again, and goes no further back
+    /// than the oldest target left.
+    fn unreached(&self, starts: Vec<DeltaId>, mut targets: BTreeSet<DeltaId>) -> BTreeSet<DeltaId> {
+        let mut by_age: BTreeSet<(Lamport, ActorId)> = targets.iter().map(|id| (id.lamport, id.actor)).collect();
+        let Some(mut floor) = by_age.first().map(|(lamport, _)| *lamport) else {
+            return targets;
         };
-        ids.ids().iter().filter(|id| !dominated(id)).copied().collect()
+        let mut queue: BinaryHeap<(Lamport, ActorId)> =
+            starts.into_iter().filter(|id| id.lamport >= floor).map(|id| (id.lamport, id.actor)).collect();
+        let mut visited = HashSet::new();
+        while let Some((lamport, actor)) = queue.pop() {
+            if lamport < floor {
+                break;
+            }
+            let Some((run_index, _)) = self.find(DeltaId::new(actor, lamport)) else {
+                continue;
+            };
+            if !visited.insert(run_index) {
+                continue;
+            }
+            let run = &self.runs[run_index];
+            let covered = DeltaId::new(actor, run.span.start)..=DeltaId::new(actor, lamport);
+            let found: Vec<DeltaId> = targets.range(covered).copied().collect();
+            for id in &found {
+                targets.remove(id);
+                by_age.remove(&(id.lamport, id.actor));
+            }
+            match by_age.first() {
+                Some((lowest, _)) => floor = *lowest,
+                None => break,
+            }
+            queue.extend(run.parents.ids().iter().filter(|id| id.lamport >= floor).map(|id| (id.lamport, id.actor)));
+        }
+        targets
     }
 
     fn find(&self, id: DeltaId) -> Option<(usize, u64)> {
+        #[cfg(test)]
+        tests::LOOKED_UP.with(|looked_up| looked_up.set(looked_up.get() + 1));
         let runs = self.by_actor.get(&id.actor)?;
         let position = runs.partition_point(|index| self.runs[*index].span.start <= id.lamport);
         let run_index = *runs.get(position.checked_sub(1)?)?;
@@ -385,6 +445,13 @@ impl CausalGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Deltas looked up in a graph on this thread.
+        pub(super) static LOOKED_UP: Cell<u64> = const { Cell::new(0) };
+    }
 
     fn id(actor: u128, lamport: u64) -> DeltaId {
         DeltaId::new(ActorId(actor), Lamport(lamport))
@@ -571,5 +638,93 @@ mod tests {
         let graph = diamond();
         assert_eq!(graph.minimize([id(1, 3), id(1, 8), id(2, 6)]), frontier(&[id(1, 8), id(2, 6)]));
         assert_eq!(graph.minimize([id(1, 8), id(2, 6), id(1, 9)]), frontier(&[id(1, 9)]));
+    }
+
+    fn naive_minimize(graph: &CausalGraph, ids: &[DeltaId]) -> Frontier {
+        let ids: Frontier = ids.iter().copied().collect();
+        ids.ids()
+            .iter()
+            .filter(|id| !ids.ids().iter().any(|other| other != *id && graph.is_ancestor(**id, &Frontier::single(*other))))
+            .copied()
+            .collect()
+    }
+
+    /// Builds a graph from `steps`, each (actor, length, picks of earlier
+    /// ids for parents), and returns it with every span added, in order.
+    fn random_graph(steps: &[(u8, u8, Vec<u16>)]) -> (CausalGraph, Vec<(DeltaSpan, Frontier)>) {
+        let mut graph = CausalGraph::new();
+        let mut added: Vec<(DeltaSpan, Frontier)> = Vec::new();
+        let mut known: Vec<DeltaId> = Vec::new();
+        for (actor, len, picks) in steps {
+            let actor = ActorId(u128::from(*actor) + 1);
+            let mut parents: Vec<DeltaId> =
+                picks.iter().filter(|_| !known.is_empty()).map(|pick| known[usize::from(*pick) % known.len()]).collect();
+            parents.extend(graph.last_of_actor(actor));
+            let parents = naive_minimize(&graph, &parents);
+            let span = DeltaSpan::new(actor, graph.next_lamport(), u64::from(*len) + 1);
+            graph.add(span, &parents).expect("a valid random delta");
+            known.extend((span.start.0..span.end().0).map(|lamport| DeltaId::new(actor, Lamport(lamport))));
+            added.push((span, parents));
+        }
+        (graph, added)
+    }
+
+    fn steps() -> impl Strategy<Value = Vec<(u8, u8, Vec<u16>)>> {
+        prop::collection::vec((0u8..5, 0u8..3, prop::collection::vec(any::<u16>(), 0..4)), 1..40)
+    }
+
+    proptest! {
+        #[test]
+        fn minimize_agrees_with_pairwise_checks(steps in steps(), picks in prop::collection::vec(any::<u16>(), 0..8)) {
+            let (graph, added) = random_graph(&steps);
+            let ids: Vec<DeltaId> = picks.iter().map(|pick| {
+                let (span, _) = added[usize::from(*pick) % added.len()];
+                span.id_at(u64::from(*pick) % span.len)
+            }).collect();
+            prop_assert_eq!(graph.minimize(ids.iter().copied()), naive_minimize(&graph, &ids));
+        }
+
+        #[test]
+        fn advancing_a_head_agrees_with_minimizing_it(steps in steps(), own in prop::collection::vec(any::<bool>(), 40)) {
+            let (graph, added) = random_graph(&steps);
+            let mut head = Frontier::root();
+            let mut expected = Frontier::root();
+            for ((span, parents), own) in added.iter().zip(own) {
+                if !own {
+                    continue;
+                }
+                graph.advance(&mut head, span.last(), parents);
+                let mut ids = expected.ids().to_vec();
+                ids.push(span.last());
+                expected = naive_minimize(&graph, &ids);
+                prop_assert_eq!(&head, &expected);
+            }
+        }
+    }
+
+    /// One file's edits after another's, each based on the version its file
+    /// was last recorded at, as a checkout records a large change: the head
+    /// grows one id a file. Advancing it must cost about the same per delta
+    /// however wide it is, or recording n files costs n² (#670).
+    #[test]
+    fn advancing_a_wide_head_costs_the_same_per_delta() {
+        fn looked_up_for(files: u64) -> u64 {
+            let mut graph = CausalGraph::new();
+            graph.add(span(1, 0, 1), &Frontier::root()).expect("base");
+            let base = Frontier::single(id(1, 0));
+            let mut head = base.clone();
+            LOOKED_UP.with(|looked_up| looked_up.set(0));
+            for file in 0..files {
+                let added = DeltaSpan::new(ActorId(u128::from(file) + 2), graph.next_lamport(), 1);
+                graph.add(added, &base).expect("an edit");
+                graph.advance(&mut head, added.last(), &base);
+            }
+            assert_eq!(head.len() as u64, files);
+            let minimized = graph.minimize(head.ids().iter().copied());
+            assert_eq!(minimized, head);
+            LOOKED_UP.with(Cell::get)
+        }
+        let (small, large) = (looked_up_for(500), looked_up_for(4_000));
+        assert!(large <= small * 8 + 8, "8× the files looked up {large} deltas against {small}: worse than linear");
     }
 }

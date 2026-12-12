@@ -485,7 +485,7 @@ export type BusEvent = { "event": "threads" } | { "event": "thread", thread: str
  * when the words these pieces add to began, as `AgentStatus`'s
  * `said_after`.
  */
-after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
+after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
 
 export type DataClass = "location";
 
@@ -1518,6 +1518,12 @@ export type HandoffView = {
  * other machine's.
  */
 only_on: Array<OnlyOn>, run: HandoffRun | null, };
+
+export type ThreadOpened = { live?: LiveState, turns?: Array<TurnInfo>, comments?: Array<CommentView>, queue?: Array<Queued>, behind?: FilesBehind, 
+/**
+ * The thread's design system; `null` when it has none.
+ */
+design?: ThreadDesign | null, approvals?: Array<ApprovalView>, unwritten?: Array<string>, waiting?: Array<WaitingFile>, handoff?: HandoffView, };
 
 export type SetRecordLimit = { repo: string | null, workspace: string | null, mib: number | null, };
 
