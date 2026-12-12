@@ -208,6 +208,7 @@ pub fn resumable_in(app: &Path, id: &str) -> bool {
 }
 
 /// A tool call waiting for its result, which comes as the next step.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Pending {
     id: String,
     name: String,
@@ -218,7 +219,7 @@ struct Pending {
 /// Reads a transcript, pairing each tool call with the step that answers
 /// it: agy writes a reply's calls in one step, then one step per call, in
 /// order, and gives the calls no ids of their own.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct AntigravityReader {
     pending: VecDeque<Pending>,
     /// Subagents by conversation id, with the call that started each, or
@@ -237,6 +238,14 @@ pub struct AntigravityReader {
 }
 
 impl Reader for AntigravityReader {
+    fn saved(&self) -> Option<serde_json::Value> {
+        crate::saved_as(self)
+    }
+
+    fn restore(&mut self, saved: serde_json::Value) -> bool {
+        crate::restore_as(self, saved)
+    }
+
     fn push(&mut self, line: &str) -> Read {
         let mut read = Read::default();
         let Ok(step) = serde_json::from_str::<Value>(line) else {

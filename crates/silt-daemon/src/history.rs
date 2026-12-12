@@ -101,6 +101,23 @@ struct Reading {
     last_prompt: Option<(usize, String)>,
 }
 
+/// What reading on from a history needs, as the store keeps it with it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedReading {
+    reader: silt_agents::history::SavedReader,
+    last_prompt: Option<(usize, String)>,
+}
+
+impl Reading {
+    fn saved(&self) -> Option<SavedReading> {
+        Some(SavedReading { reader: self.reader.saved()?, last_prompt: self.last_prompt.clone() })
+    }
+
+    fn restored(saved: SavedReading) -> Option<Self> {
+        Some(Self { reader: HistoryReader::restored(saved.reader)?, last_prompt: saved.last_prompt })
+    }
+}
+
 /// A history read, entries and turns.
 #[derive(Default)]
 struct Read {
@@ -194,7 +211,7 @@ pub(crate) struct WholeRead {
 }
 
 /// How a history kept in the store is written.
-const STORED_FORMAT: i64 = 1;
+const STORED_FORMAT: i64 = 2;
 
 /// A history of fewer entries is read whole quickly enough, so it isn't
 /// kept in the store.
@@ -204,12 +221,16 @@ const STORED_FROM: usize = 1000;
 struct ToStore<'a> {
     entries: &'a [(DeltaId, HistoryEntry)],
     turns: &'a [TurnInfo],
+    reading: Option<SavedReading>,
 }
 
 #[derive(serde::Deserialize)]
 struct FromStore {
     entries: Vec<(DeltaId, HistoryEntry)>,
     turns: Vec<TurnInfo>,
+    /// None when one of its transcripts' readers couldn't say what it
+    /// remembered: the history is read whole again once its log grows.
+    reading: Option<SavedReading>,
 }
 
 impl WholeRead {
@@ -219,18 +240,40 @@ impl WholeRead {
         if self.read.entries.len() < STORED_FROM {
             return None;
         }
-        let data = serde_json::to_vec(&ToStore { entries: &self.read.entries, turns: &self.read.turns }).ok()?;
+        let reading = self.reading.as_ref().and_then(Reading::saved);
+        let data = serde_json::to_vec(&ToStore { entries: &self.read.entries, turns: &self.read.turns, reading }).ok()?;
         Some(silt_store::StoredHistory { version: self.version as u64, format: STORED_FORMAT, data })
     }
 
-    /// The history the store kept of `thread`, if it was read at `version`
-    /// of its family's log, as it is now.
-    pub(crate) fn from_store(thread: ThreadId, stored: &silt_store::StoredHistory, version: usize) -> Option<Self> {
-        if stored.format != STORED_FORMAT || stored.version != version as u64 {
+    /// The history the store kept of `thread`, at the length of its
+    /// family's log it was read at, with what reading on from it needs
+    /// where that was kept too.
+    pub(crate) fn from_store(thread: ThreadId, stored: &silt_store::StoredHistory) -> Option<Self> {
+        if stored.format != STORED_FORMAT {
             return None;
         }
-        let FromStore { entries, turns } = serde_json::from_slice(&stored.data).ok()?;
-        Some(Self { thread, version, read: Read { entries, turns }, reading: None })
+        let version = usize::try_from(stored.version).ok()?;
+        let FromStore { entries, turns, reading } = serde_json::from_slice(&stored.data).ok()?;
+        let reading = reading.and_then(Reading::restored);
+        Some(Self { thread, version, read: Read { entries, turns }, reading })
+    }
+
+    /// Reads on over `added`, the family's deltas from its version on, as
+    /// the core reads on from a history it keeps; false, leaving it as it
+    /// was, when it can't: nothing says how to read on from it, or what was
+    /// added changed what came before.
+    pub(crate) fn read_on(&mut self, added: &[Delta]) -> bool {
+        let Some(reading) = self.reading.as_mut() else {
+            return false;
+        };
+        let Some(appended) = only_appended(added, self.thread) else {
+            return false;
+        };
+        for delta in appended {
+            self.read.push(reading, delta, HistorySource::Own, false);
+        }
+        self.version += added.len();
+        true
     }
 
     /// The length of the family's log it was read at.
@@ -1299,11 +1342,12 @@ mod tests {
             assert_eq!(third.same_before(first.version), 2);
         }
 
-        /// A long history kept in the store is read back as it was read
-        /// whole, at the log's length it was read at alone, and read again
-        /// whole once its log grows, as nothing says how to read on from it.
+        /// A long history kept in the store reads back as it was read
+        /// whole, and on over what its log added since as reading it whole
+        /// would (#688). One kept without what reading on needs is read
+        /// whole again once its log grows.
         #[tokio::test]
-        async fn a_long_history_kept_in_the_store_reads_back_until_its_log_grows() {
+        async fn a_long_history_kept_in_the_store_reads_back_and_on() {
             let (_data, _repo, mut core) = core().await;
             core.families.hold(
                 FAMILY,
@@ -1319,15 +1363,39 @@ mod tests {
             let whole = read_whole(family, THREAD);
             let version = family.log_len();
             let stored = whole.to_store().expect("long enough to keep");
-            assert!(WholeRead::from_store(THREAD, &stored, version + 1).is_none(), "read at another length of the log");
-            let back = WholeRead::from_store(THREAD, &stored, version).expect("reads back");
+            let back = WholeRead::from_store(THREAD, &stored).expect("reads back");
+            assert_eq!(back.version(), version);
             assert_eq!(back.read.entries, whole.read.entries);
             assert_eq!(back.read.turns, whole.read.turns);
-            assert!(back.reading.is_none());
+            assert!(back.reading.is_some(), "with what reading on needs");
 
-            core.take_whole(back);
-            assert!(core.history_kept_now(THREAD));
-            write(&mut core, reply("one more"));
+            let mut grown = WholeRead::from_store(THREAD, &stored).expect("reads back");
+            for op in [prompt("and again"), submitted(), reply("once more")] {
+                write(&mut core, op);
+            }
+            let family = core.families.get(&FAMILY).expect("held");
+            let added = family.log_since(version).expect("known").to_vec();
+            assert!(grown.read_on(&added));
+            assert_eq!(grown.version(), family.log_len());
+            let again = read_whole(family, THREAD);
+            assert_eq!(grown.read.entries, again.read.entries, "read on as read whole");
+            assert_eq!(grown.read.turns, again.read.turns);
+            let rewind = family.delta(
+                ActorId(2),
+                THREAD,
+                Author::User,
+                1,
+                family.thread_head(THREAD),
+                Op::Conv(ConvOp::Rewound { to: added[0].span.first() }),
+            );
+            let before = grown.read.entries.len();
+            assert!(!grown.read_on(&[rewind]), "a rewind changes what came before");
+            assert_eq!((grown.read.entries.len(), grown.version()), (before, family.log_len()), "left as it was");
+
+            let mut unsaid = WholeRead::from_store(THREAD, &stored).expect("reads back");
+            unsaid.reading = None;
+            core.take_whole(unsaid);
+            assert!(!core.history_kept_now(THREAD), "older than the log");
             assert!(core.history_unkept(THREAD), "nothing to read on from");
             let kept = core.kept_history(THREAD);
             assert_eq!(kept.entries.as_slice(), read_again(&core).entries.as_slice());

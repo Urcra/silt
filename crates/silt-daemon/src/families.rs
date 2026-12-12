@@ -384,18 +384,33 @@ async fn read_histories(
     let version = family.log_len();
     let mut histories = Vec::new();
     let mut unread = Vec::new();
+    let mut grown = Vec::new();
     for thread in threads {
-        match store.history(*thread).await {
-            Ok(Some(stored)) if let Some(whole) = WholeRead::from_store(*thread, &stored, version) => histories.push(whole),
-            Ok(_) => unread.push(*thread),
+        let kept = match store.history(*thread).await {
+            Ok(kept) => kept.and_then(|stored| WholeRead::from_store(*thread, &stored)),
             Err(error) => {
                 warn!(%error, %thread, "could not read the history kept of the thread; it's read whole");
-                unread.push(*thread);
+                None
             }
+        };
+        match kept {
+            Some(whole) if whole.version() == version => histories.push(whole),
+            Some(mut whole) if whole.version() < version => {
+                if read_on(store, id, family, &mut whole).await {
+                    grown.push(whole);
+                } else {
+                    unread.push(*thread);
+                }
+            }
+            _ => unread.push(*thread),
         }
     }
+    // Kept again at the log's length now, so the next start reads on from here.
+    let mut to_store: Vec<(ThreadId, silt_store::StoredHistory)> =
+        grown.iter().filter_map(|whole| Some((whole.thread, whole.to_store()?))).collect();
+    histories.extend(grown);
     if unread.is_empty() {
-        return (histories, Vec::new());
+        return (histories, to_store);
     }
     // A stored delta that no longer applied when it was loaded leaves the
     // log shorter than the store's; it's read as it's held then.
@@ -408,9 +423,29 @@ async fn read_histories(
     } else {
         unread.iter().map(|thread| read_whole(family, *thread)).collect()
     };
-    let to_store = read.iter().filter_map(|whole| Some((whole.thread, whole.to_store()?))).collect();
+    to_store.extend(read.iter().filter_map(|whole| Some((whole.thread, whole.to_store()?))));
     histories.extend(read);
     (histories, to_store)
+}
+
+/// Reads `whole`, kept at an earlier length of the family's log, on over
+/// what the log added since: from the family where it knows them without
+/// reading its log whole, else from the store, decoding only those.
+async fn read_on(store: &Store, id: FamilyId, family: &Family, whole: &mut WholeRead) -> bool {
+    let from = whole.version();
+    if let Some(added) = family.log_since(from) {
+        return whole.read_on(added);
+    }
+    let Ok(start) = i64::try_from(from) else {
+        return false;
+    };
+    let added = match store.stored_deltas_in(id, start..i64::MAX).await {
+        // As many as the log holds after it, else a stored delta no longer
+        // applied and positions don't match.
+        Ok(stored) if stored.len() == family.log_len() - from => stored.decode(0..stored.len()),
+        _ => return false,
+    };
+    added.is_ok_and(|added| whole.read_on(&added))
 }
 
 /// Keeps the histories read whole in the store.
