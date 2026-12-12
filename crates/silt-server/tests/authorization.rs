@@ -199,7 +199,7 @@ async fn each_person_sees_and_writes_by_visibility() {
                 0,
                 first.clone(),
                 Op::Comment(CommentOp::Added {
-                    target: CommentTarget::Message { delta: first.ids()[0] },
+                    target: Box::new(CommentTarget::Message { delta: first.ids()[0] }),
                     text: "hello".into(),
                     by: (*person).into(),
                 }),
@@ -297,7 +297,7 @@ async fn a_merge_request_shares_a_private_fork_read_past_before() {
         family.delta(ActorId(500), FORK, Author::User, 0, forked.span.last().into(), file("quiet.rs", Content::Empty)),
     );
     let comment = Op::Comment(CommentOp::Added {
-        target: CommentTarget::Message { delta: head.ids()[0] },
+        target: Box::new(CommentTarget::Message { delta: head.ids()[0] }),
         text: "after the fork".into(),
         by: "bob".into(),
     });
@@ -922,7 +922,7 @@ async fn each_person_chooses_which_notifications_notify_them() {
     let bob = &world.people.iter().find(|(name, _)| *name == "bob").expect("bob").1;
     let head = world.family.thread_head(THREAD);
     let comment = Op::Comment(CommentOp::Added {
-        target: CommentTarget::Message { delta: head.ids()[0] },
+        target: Box::new(CommentTarget::Message { delta: head.ids()[0] }),
         text: "nice".into(),
         by: "bob".into(),
     });
@@ -1313,7 +1313,7 @@ async fn the_hosted_app_reads_what_each_person_sees() {
     }));
     let titled = add(Op::Conv(ConvOp::Title("Tokenizer".into())));
     let commented = add(Op::Comment(CommentOp::Added {
-        target: CommentTarget::Message { delta: said.span.first() },
+        target: Box::new(CommentTarget::Message { delta: said.span.first() }),
         text: "which tokenizer?".into(),
         by: "bob".into(),
     }));
