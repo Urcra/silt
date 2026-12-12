@@ -45,6 +45,10 @@ pub(crate) struct ThreadDigest {
     /// taken before there was one, or of a family not held.
     #[serde(default)]
     pub(crate) files: Option<String>,
+    /// Its docs' and sheets' text, which search reads (ADR 0176); none in
+    /// a digest taken before, whose threads a search reads from the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited: Option<Vec<crate::search::Edited>>,
 }
 
 /// The fingerprint of a set of paths, given in order.
@@ -125,6 +129,7 @@ impl Core {
                         let files = paths.iter().filter(|(_, inode)| view.tree().kind(**inode) != Some(InodeKind::Dir));
                         files_print(files.map(|(path, _)| path.as_str()))
                     }),
+                    edited: self.edited_now(family, record.id),
                 };
                 (record.id, digest)
             })
