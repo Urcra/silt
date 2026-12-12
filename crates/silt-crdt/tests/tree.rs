@@ -44,8 +44,6 @@ enum Action {
     Move { replica: usize, inode: u8, parent: u8, name: u8 },
     Delete { replica: usize, inode: u8 },
     Deliver { from: usize, to: usize, fraction: u8 },
-    /// Encodes the replica's move log, as a family does now and then
-    /// (ADR 0188), and with `stored` reads its tree back from that encoding.
     Seal { replica: usize, stored: bool },
 }
 
@@ -117,6 +115,8 @@ fn run(replica_count: usize, actions: &[Action]) -> Result<(), TestCaseError> {
                 let count = source.events.len() * usize::from(*fraction) / 255;
                 deliver(&source, &mut replicas[*to], count);
             }
+            // Encodes the move log, as a family does now and then (ADR 0188),
+            // and with `stored` reads the tree back from that encoding.
             Action::Seal { replica, stored } => {
                 let tree = &mut replicas[*replica].tree;
                 let paths = tree.paths();

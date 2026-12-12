@@ -466,13 +466,13 @@ mod tests {
 
     #[test]
     fn a_move_log_out_of_stamp_order_is_refused() {
-        let mut tree = moved_about();
-        let last = tree.log.split_after(Stamp::from(id(1, 3)));
-        tree.log.push(LogEntry { stamp: Stamp::from(id(1, 0)), ..last[0].clone() });
+        let tree = moved_about();
+        let mut entries = Vec::new();
+        tree.log.for_each(|entry| entries.push(entry.clone()));
+        entries.swap(1, 3);
         let mut encoded = postcard::to_extend(&tree.kinds, Vec::new()).expect("encodes");
         encoded = postcard::to_extend(&tree.placements, encoded).expect("encodes");
-        encoded = postcard::to_extend(&tree.log.len(), encoded).expect("encodes");
-        tree.log.for_each(|entry| encoded = postcard::to_extend(entry, std::mem::take(&mut encoded)).expect("encodes"));
+        encoded = postcard::to_extend(&entries, encoded).expect("encodes");
         assert!(FileTree::decode(&encoded).is_err());
         assert!(postcard::from_bytes::<FileTree>(&encoded).is_err());
     }
