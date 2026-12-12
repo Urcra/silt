@@ -13,6 +13,9 @@ use crate::{BlobStore, Store, StoreError};
 /// Rows in each insert: three parameters each, well within SQLite's limit.
 const ROWS_PER_INSERT: usize = 1000;
 
+/// Hashes looked for in one query, well within SQLite's limit on parameters.
+const HASHES_PER_QUERY: usize = 1000;
+
 /// Reads files' states where a family uses a file, which may be on a
 /// runtime's thread, so through a connection of its own that doesn't wait
 /// on the pool's.
@@ -45,6 +48,28 @@ impl FileStates {
         })
         .unwrap_or(false)
             || self.legacy.contains(hash)
+    }
+
+    /// Whether every one of `hashes` is stored, asked for
+    /// [`HASHES_PER_QUERY`] at a time.
+    pub fn contains_all(&self, hashes: &[BlobHash]) -> bool {
+        let mut wanted: Vec<&[u8]> = hashes.iter().map(|hash| hash.0.as_slice()).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut missing: Vec<&[u8]> = Vec::new();
+        for batch in wanted.chunks(HASHES_PER_QUERY) {
+            let found = self.with(|connection| {
+                let places = vec!["?"; batch.len()].join(",");
+                let mut statement = connection.prepare(&format!("SELECT hash FROM file_states WHERE hash IN ({places})"))?;
+                let rows = statement.query_map(rusqlite::params_from_iter(batch.iter()), |row| row.get::<_, Vec<u8>>(0))?;
+                rows.collect::<rusqlite::Result<std::collections::HashSet<Vec<u8>>>>()
+            });
+            let Ok(found) = found else {
+                return false;
+            };
+            missing.extend(batch.iter().filter(|hash| !found.contains(**hash)).copied());
+        }
+        missing.iter().all(|hash| hash_of(hash).is_ok_and(|hash| self.legacy.contains(hash)))
     }
 
     fn row(&self, hash: BlobHash) -> io::Result<Option<Vec<u8>>> {
@@ -207,6 +232,22 @@ mod tests {
         assert!(!states.contains(BlobStore::hash(b"another")));
         assert_eq!(states.read(BlobStore::hash(b"another")).expect_err("not stored").kind(), io::ErrorKind::NotFound);
         assert!(!dir.path().join("files").exists(), "nothing is written under files/");
+    }
+
+    #[tokio::test]
+    async fn many_states_are_looked_up_a_batch_at_a_time() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path()).await;
+        let states: Vec<Vec<u8>> = (0..2500_u32).map(|n| format!("state {n}").into_bytes()).collect();
+        let stored: Vec<&[u8]> = states.iter().map(Vec::as_slice).collect();
+        store.put_snapshot_with_states(FamilyId(1), &snapshot(), &stored).await.expect("stores");
+        let mut hashes: Vec<BlobHash> = stored.iter().map(|state| BlobStore::hash(state)).collect();
+        assert!(store.file_states().contains_all(&hashes), "over several batches");
+        hashes.push(hashes[0]);
+        assert!(store.file_states().contains_all(&hashes), "one named twice");
+        hashes.push(BlobStore::hash(b"another"));
+        assert!(!store.file_states().contains_all(&hashes));
+        assert!(store.file_states().contains_all(&[]));
     }
 
     #[tokio::test]

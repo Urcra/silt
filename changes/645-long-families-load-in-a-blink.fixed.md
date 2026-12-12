@@ -1,0 +1,1 @@
+- A thread with a long history opens in a fraction of a second rather than minutes the first time: loading its history no longer looks up every file it ever touched in the store first.
