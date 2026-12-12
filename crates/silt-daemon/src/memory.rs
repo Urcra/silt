@@ -30,9 +30,9 @@ const SNAPSHOT_ON_UNLOAD: usize = 50;
 /// and logoff, starts with at most this much of them stale.
 const KEEP_DIGESTS_EVERY: Duration = Duration::from_secs(3 * 60);
 
-/// How often the daemon looks at how much it freed since memory was last
-/// handed back, so what a request's large reads freed goes back within
-/// seconds, not at the next unload (ADR 0187).
+/// How often the daemon looks at whether to hand memory back, so what a
+/// request's large reads freed goes back within seconds, not at the next
+/// unload (ADR 0187).
 const RELEASE_FREED_EVERY: Duration = Duration::from_secs(1);
 
 /// How often files' states no snapshot names are looked for.

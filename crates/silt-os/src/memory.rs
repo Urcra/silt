@@ -10,31 +10,52 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Allocations from this size on are mapped on their own, and unmapped as
 /// they're freed. glibc raises its threshold, up to 32 MiB, each time such
-/// a block is freed, so a daemon's large temporary buffers (a history read,
-/// a search's texts, a diff) would otherwise come from the arenas and stay.
+/// a block is freed, so a daemon's largest temporary buffers would come
+/// from the arenas and fragment them. Lower, at 1 MiB, mapping each buffer
+/// afresh made a search a quarter slower.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const MAP_FROM: libc::c_int = 1 << 20;
+const MAP_FROM: libc::c_int = 16 << 20;
 
-/// How much more the arenas may hold free than they did at their least
-/// since the last trim before it's handed back. A trim leaves the chunks
-/// it hands back counted as free, so what they held free once trimmed
-/// isn't resident.
+/// How much more the process may hold resident than at its least since
+/// the last trim before a trim is tried. Resident memory is what's watched,
+/// not what the arenas hold free: `mallinfo2` walks every free chunk of
+/// every arena under its lock, and once a second on a large daemon's heap
+/// that was 3.5% of a core with nothing to do.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const FREED_KEPT: usize = 64 << 20;
+const GROWN_BY: usize = 64 << 20;
 
-/// The least the arenas held free since the last trim.
+/// How little resident memory may change between two looks for the
+/// process to be taken as done: a trim locks each arena as it walks it,
+/// which would hold up a request still at work.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-static LEAST_FREE: AtomicUsize = AtomicUsize::new(0);
+const SETTLED: usize = 4 << 20;
+
+/// The least the process held resident since the last trim.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static LEAST_RESIDENT: AtomicUsize = AtomicUsize::new(0);
+
+/// What the process held resident at the last look.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static LAST_RESIDENT: AtomicUsize = AtomicUsize::new(0);
 
 /// Set while a trim runs, so ticks don't pile them up.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 static TRIMMING: AtomicBool = AtomicBool::new(false);
 
-/// Whether to trim, the arenas holding `free` now and `least` at their
-/// least since the last trim.
+/// Whether to trim, the process holding `resident` now, `last` at the last
+/// look and `least` at its least since the last trim. What a trim couldn't
+/// hand back, being in use, is the least it's measured from next.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn trim_due(free: usize, least: usize) -> bool {
-    free.saturating_sub(least) > FREED_KEPT
+fn trim_due(resident: usize, last: usize, least: usize) -> bool {
+    resident.saturating_sub(least) > GROWN_BY && resident.abs_diff(last) <= SETTLED
+}
+
+/// The process's resident memory, from `/proc/self/statm`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn resident() -> Option<usize> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: usize = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * rustix::param::page_size())
 }
 
 /// Sets the allocator up for a long-running process, before its threads
@@ -48,21 +69,22 @@ pub fn configure() {
     }
 }
 
-/// Hands memory freed since back to the system once more than a little
-/// was freed since the last time, on a thread of its own: a trim walks
-/// every arena. Cheap enough for each tick when there's nothing to hand
-/// back.
+/// Hands memory freed since back to the system once the process grew by
+/// more than a little since the last time and has stopped growing, on a
+/// thread of its own: a trim walks every arena. Cheap enough for each tick
+/// when there's nothing to hand back: one read of `/proc/self/statm`.
 pub fn release_freed() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        #[expect(unsafe_code, reason = "glibc's mallinfo2 has no safe wrapper")]
-        // SAFETY: mallinfo2 only reads the arenas' counts, under their locks.
-        let free = unsafe { libc::mallinfo2() }.fordblks;
-        let least = LEAST_FREE.fetch_min(free, Ordering::AcqRel).min(free);
-        if !trim_due(free, least) || TRIMMING.swap(true, Ordering::AcqRel) {
+        let Some(resident) = resident() else {
+            return;
+        };
+        let last = LAST_RESIDENT.swap(resident, Ordering::AcqRel);
+        let least = LEAST_RESIDENT.fetch_min(resident, Ordering::AcqRel).min(resident);
+        if !trim_due(resident, last, least) || TRIMMING.swap(true, Ordering::AcqRel) {
             return;
         }
-        LEAST_FREE.store(free, Ordering::Release);
+        LEAST_RESIDENT.store(resident, Ordering::Release);
         let spawned = std::thread::Builder::new().name("silt-trim".into()).spawn(|| {
             return_freed_memory();
             TRIMMING.store(false, Ordering::Release);
@@ -121,17 +143,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_trim_is_due_once_enough_was_freed_since_the_least() {
-        assert!(!trim_due(0, 0));
-        assert!(!trim_due(FREED_KEPT, 0));
-        assert!(trim_due(FREED_KEPT + 1, 0));
+    fn a_trim_is_due_once_the_process_grew_since_its_least() {
+        assert!(!trim_due(0, 0, 0));
+        assert!(!trim_due(GROWN_BY, GROWN_BY, 0));
+        assert!(trim_due(GROWN_BY + 1, GROWN_BY + 1, 0));
     }
 
     #[test]
-    fn what_a_trim_left_counted_as_free_isnt_freed_again() {
-        let trimmed = 2 * FREED_KEPT;
-        assert!(!trim_due(trimmed, trimmed));
-        assert!(!trim_due(trimmed + FREED_KEPT / 2, trimmed));
-        assert!(trim_due(trimmed + FREED_KEPT + 1, trimmed));
+    fn what_a_trim_left_in_use_isnt_trimmed_for_again() {
+        let kept = 2 * GROWN_BY;
+        assert!(!trim_due(kept, kept, kept));
+        assert!(!trim_due(kept + GROWN_BY / 2, kept + GROWN_BY / 2, kept));
+        assert!(trim_due(kept + GROWN_BY + 1, kept + GROWN_BY + 1, kept));
+    }
+
+    #[test]
+    fn no_trim_while_the_process_is_still_growing_or_freeing() {
+        let held = 2 * GROWN_BY;
+        assert!(!trim_due(held, held - SETTLED - 1, 0));
+        assert!(!trim_due(held, held + SETTLED + 1, 0));
+        assert!(trim_due(held, held - SETTLED, 0));
+    }
+
+    #[test]
+    fn resident_memory_is_read() {
+        assert!(resident().is_some_and(|bytes| bytes > 0));
     }
 }
