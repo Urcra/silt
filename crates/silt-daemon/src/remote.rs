@@ -297,6 +297,14 @@ impl Remote {
         Ok(())
     }
 
+    /// Hands the server what this device computed of a merge request, for
+    /// the hosted app to show without asking a device (ADR 0192).
+    pub async fn keep_mr_view(&self, mr: &str, view: &silt_proto::KeptMrView) -> Result<(), RemoteError> {
+        let response = self.request(reqwest::Method::PUT, &format!("/v1/mrs/{mr}/view")).json(view).send().await?;
+        checked(response).await?;
+        Ok(())
+    }
+
     pub async fn thread_seen(&self) -> Result<Vec<silt_proto::ThreadSeen>, RemoteError> {
         let response = self.request(reqwest::Method::GET, "/v1/me/thread-seen").send().await?;
         Ok(checked(response).await?.json().await?)
