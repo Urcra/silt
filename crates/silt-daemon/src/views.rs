@@ -449,7 +449,7 @@ impl Core {
         Ok(match diff_range(family, thread, turns, base)? {
             DiffRange::Git { .. } => None,
             DiffRange::Versions { from, to } => {
-                let hidden = Hidden::of(family.log(), hide);
+                let hidden = family.hidden(hide);
                 Some((family_id, self.changes_to_read(family_id, &from, &to, Only::default(), hidden.as_ref())))
             }
         })
@@ -913,6 +913,76 @@ impl ChangeToRead {
     }
 }
 
+impl ChangeToRead {
+    /// What its sides' texts are read from, when each is a base or no file:
+    /// the same two read the same, whatever the paths.
+    fn bases(&self) -> Option<Sides> {
+        let change = &self.change;
+        if change.binary || change.unrecorded().is_some() || change.not_kept.is_some() {
+            return None;
+        }
+        let side = |view: &Option<FileView>| match view {
+            None => Some(None),
+            Some(view) => view.base().map(Some),
+        };
+        Some((side(&self.old)?, side(&self.new)?))
+    }
+}
+
+/// What a change between two bases counts, its paths aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    added: u32,
+    removed: u32,
+    /// The length of its diff past the `---` and `+++` lines, if the texts
+    /// differ.
+    hunks: Option<u64>,
+}
+
+/// Counts by the bases changed, so a file counted once isn't read again:
+/// a diff of 190,000 files reads as many blobs from git. Bounded: a few
+/// such diffs, about 20 MB.
+static COUNTED: std::sync::LazyLock<std::sync::Mutex<HashMap<Sides, Counts>>> = std::sync::LazyLock::new(Default::default);
+
+/// A change's sides by what their texts are read from.
+type Sides = (Option<Base>, Option<Base>);
+const COUNTED_AT_MOST: usize = 256 * 1024;
+
+/// The `---` and `+++` lines of a change's diff.
+fn names_len(change: &FileChange) -> u64 {
+    let name = |path: Option<&String>, side: &str| path.map_or(9, |path| side.len() + path.len()) as u64;
+    // "--- " and "+++ " with their newlines; "/dev/null" is 9.
+    10 + name(change.old_path.as_ref(), "a/") + name(change.new_path.as_ref(), "b/")
+}
+
+/// [`diff_stat`] of the change once its texts are read, or as counted
+/// before for the same bases.
+pub(crate) fn counted_stat(change: ChangeToRead, bases: &mut dyn BaseText) -> DiffStat {
+    let Some(key) = change.bases() else {
+        return diff_stat(&change.read(bases));
+    };
+    let known = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied();
+    if let Some(counts) = known {
+        // Its texts unread, so the same as either side's: only its header.
+        let mut stat = diff_stat(&change.change);
+        stat.added = counts.added;
+        stat.removed = counts.removed;
+        stat.size += counts.hunks.map_or(0, |hunks| names_len(&change.change) + hunks);
+        return stat;
+    }
+    let change = change.read(bases);
+    let stat = diff_stat(&change);
+    let header = FileChange { old_text: String::new(), new_text: String::new(), ..change.clone() };
+    let hunks = (change.old_text != change.new_text)
+        .then(|| stat.size.saturating_sub(diff_stat(&header).size).saturating_sub(names_len(&change)));
+    let mut counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if counted.len() >= COUNTED_AT_MOST {
+        counted.clear();
+    }
+    counted.insert(key, Counts { added: stat.added, removed: stat.removed, hunks });
+    stat
+}
+
 fn text_of(view: Option<FileView>, bases: &mut dyn BaseText) -> String {
     match view {
         Some(FileView::Text(text)) => text,
@@ -1236,6 +1306,50 @@ fn media_type_by_name(path: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads no base: whatever's asked of it is a failure.
+    struct Unreadable;
+
+    impl BaseText for Unreadable {
+        fn text(&mut self, base: Base) -> Option<String> {
+            panic!("{base} was read again")
+        }
+    }
+
+    #[test]
+    fn a_file_counted_once_is_counted_the_same_from_its_bases_without_reading_them() {
+        let base = |byte: u8| Base::Git(GitOid([byte; 20]));
+        let mut texts: HashMap<Base, String> = HashMap::new();
+        texts.insert(base(1), "one\ntwo\nthree\n".into());
+        texts.insert(base(2), "one\n2\nthree\nfour".into());
+        texts.insert(base(3), "x".into());
+        let change = |old: Option<u8>, new: Option<u8>, paths: (&str, &str)| ChangeToRead {
+            change: FileChange {
+                inode: None,
+                old_path: old.map(|_| paths.0.to_owned()),
+                new_path: new.map(|_| paths.1.to_owned()),
+                old_text: String::new(),
+                new_text: String::new(),
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            },
+            old: old.map(|byte| FileView::GitText(GitOid([byte; 20]))),
+            new: new.map(|byte| FileView::GitText(GitOid([byte; 20]))),
+        };
+        // Added, removed, changed, and moved unchanged.
+        for (old, new) in [(None, Some(3)), (Some(1), None), (Some(1), Some(2)), (Some(2), Some(2))] {
+            let first = counted_stat(change(old, new, ("src/a.rs", "src/a.rs")), &mut texts);
+            assert_eq!(first, diff_stat(&change(old, new, ("src/a.rs", "src/a.rs")).read(&mut texts)));
+            // The same bases under other paths: their header differs, nothing else.
+            let paths = ("lib/old/name.rs", "lib/new.rs");
+            let again = counted_stat(change(old, new, paths), &mut Unreadable);
+            assert_eq!(again, diff_stat(&change(old, new, paths).read(&mut texts)), "{old:?} to {new:?}");
+        }
+    }
 
     #[test]
     fn a_changed_binary_file_is_listed_as_such() {
