@@ -438,6 +438,25 @@ impl Core {
         })
     }
 
+    /// [`Self::diff_changes`] with the texts still to read, and the family
+    /// they're of; `None` against a branch, whose files are git's.
+    pub(crate) fn diff_changes_to_read(
+        &self,
+        thread: ThreadId,
+        turns: TurnRange,
+        base: Option<&str>,
+        hide: Hide,
+    ) -> Result<Option<(FamilyId, Vec<ChangeToRead>)>, CoreError> {
+        let (family_id, family) = self.diff_family(thread)?;
+        Ok(match diff_range(family, thread, turns, base)? {
+            DiffRange::Git { .. } => None,
+            DiffRange::Versions { from, to } => {
+                let hidden = Hidden::of(family.log(), hide);
+                Some((family_id, self.changes_to_read(family_id, &from, &to, Only::default(), hidden.as_ref())))
+            }
+        })
+    }
+
     /// How the files at `head` differ from a commit's tree in this machine's
     /// clone, such as its main branch as it is now.
     fn diff_against_git(
@@ -661,11 +680,26 @@ impl Core {
         only: Only<'_>,
         hidden: Option<&Hidden>,
     ) -> Vec<FileChange> {
+        let to_read = self.changes_to_read(family_id, before, after, only, hidden);
+        let repo = self.family_repo(family_id).ok();
+        let mut bases = RepoBases::maybe(repo.as_ref(), self.store.blobs());
+        to_read.into_iter().map(|change| change.read(&mut bases)).collect()
+    }
+
+    /// [`Self::changes_in`] with the texts still to read: those of git's
+    /// and of blobs are read from disk, which for a change of thousands of
+    /// files takes a while and needs nothing of the family.
+    fn changes_to_read(
+        &self,
+        family_id: FamilyId,
+        before: &VersionVector,
+        after: &VersionVector,
+        only: Only<'_>,
+        hidden: Option<&Hidden>,
+    ) -> Vec<ChangeToRead> {
         let Some(family) = self.families().get(&family_id) else {
             return Vec::new();
         };
-        let repo = self.family_repo(family_id).ok();
-        let mut bases = RepoBases::maybe(repo.as_ref(), self.store.blobs());
         let hidden = hidden.filter(|hidden| !hidden.is_empty());
         let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.is_some_and(|hidden| hidden.contains(id));
         let file_at = |inode: InodeId, vv: &VersionVector| match hidden {
@@ -682,34 +716,35 @@ impl Core {
                 .collect()
         };
         let (before_files, after_files) = (files_at(before), files_at(after));
+        // A file's content is what its own deltas seen make it: one no delta
+        // between the two versions touched is the same on both sides.
+        let differs = |id: DeltaId| before.contains(id) != after.contains(id);
+        let touched: HashSet<InodeId> = family
+            .log()
+            .iter()
+            .filter(|delta| differs(delta.span.first()) || differs(delta.span.last()))
+            .filter_map(touched_inode)
+            .collect();
         let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
-        let mut base_texts: HashMap<Base, String> = HashMap::new();
-        let mut text_of = |view: &Option<FileView>| -> String {
-            match view {
-                Some(FileView::Text(text)) => text.clone(),
-                Some(view @ (FileView::GitText(_) | FileView::TextBlob(_))) => {
-                    let base = view.base().expect("a text base");
-                    base_texts.entry(base).or_insert_with(|| bases.text(base).unwrap_or_default()).clone()
-                }
-                Some(FileView::Blob(_) | FileView::Unrecorded { .. }) | None => String::new(),
-            }
-        };
+        self.pulse.note("files_compared", inodes.len() as u64);
         let mut changed = Vec::new();
         for inode in inodes {
-            let (old_path, new_path) = (before_files.get(&inode).cloned(), after_files.get(&inode).cloned());
-            let old = old_path.as_ref().and_then(|_| file_at(inode, before));
-            let new = new_path.as_ref().and_then(|_| file_at(inode, after));
+            let (old_path, new_path) = (before_files.get(&inode), after_files.get(&inode));
+            if old_path == new_path && !touched.contains(&inode) {
+                continue;
+            }
+            if !(old_path.is_some_and(|path| only.has(path)) || new_path.is_some_and(|path| only.has(path))) {
+                continue;
+            }
+            let old = old_path.and_then(|_| file_at(inode, before));
+            let new = new_path.and_then(|_| file_at(inode, after));
             // Two versions never read are told apart by the deltas that set them (ADR 0146).
             let unread_changed =
                 matches!(old, Some(FileView::Unrecorded { .. })) && source_at(inode, before) != source_at(inode, after);
             if old == new && old_path == new_path && !unread_changed {
                 continue;
             }
-            if !(old_path.as_deref().is_some_and(|path| only.has(path)) || new_path.as_deref().is_some_and(|path| only.has(path)))
-            {
-                continue;
-            }
-            changed.push((inode, old_path, new_path, old, new));
+            changed.push((inode, old_path.cloned(), new_path.cloned(), old, new));
         }
         changed.sort_by(|(_, old_a, new_a, ..), (_, old_b, new_b, ..)| {
             new_a.as_ref().or(old_a.as_ref()).cmp(&new_b.as_ref().or(old_b.as_ref()))
@@ -718,18 +753,22 @@ impl Core {
         // thousands of files shows them a page at a time.
         page_of(changed, only.files)
             .into_iter()
-            .map(|(inode, old_path, new_path, old, new)| FileChange {
-                inode: Some(inode),
-                binary: [&old, &new].iter().any(|view| matches!(view, Some(FileView::Blob(_) | FileView::Unrecorded { .. }))),
-                old_blob: blob_of(old.as_ref()),
-                new_blob: blob_of(new.as_ref()),
-                old_unrecorded: unread(old.as_ref(), || source_at(inode, before)),
-                new_unrecorded: unread(new.as_ref(), || source_at(inode, after)),
-                not_kept: self.not_kept_file([blob_of(new.as_ref()), blob_of(old.as_ref())]),
-                old_text: text_of(&old),
-                new_text: text_of(&new),
-                old_path,
-                new_path,
+            .map(|(inode, old_path, new_path, old, new)| ChangeToRead {
+                change: FileChange {
+                    inode: Some(inode),
+                    binary: [&old, &new].iter().any(|view| matches!(view, Some(FileView::Blob(_) | FileView::Unrecorded { .. }))),
+                    old_blob: blob_of(old.as_ref()),
+                    new_blob: blob_of(new.as_ref()),
+                    old_unrecorded: unread(old.as_ref(), || source_at(inode, before)),
+                    new_unrecorded: unread(new.as_ref(), || source_at(inode, after)),
+                    not_kept: self.not_kept_file([blob_of(new.as_ref()), blob_of(old.as_ref())]),
+                    old_text: String::new(),
+                    new_text: String::new(),
+                    old_path,
+                    new_path,
+                },
+                old,
+                new,
             })
             .collect()
     }
@@ -1084,6 +1123,38 @@ pub(crate) struct FileChange {
     pub(crate) not_kept: Option<silt_proto::view::NotKeptFile>,
 }
 
+/// A changed file whose texts aren't read yet.
+pub(crate) struct ChangeToRead {
+    change: FileChange,
+    old: Option<FileView>,
+    new: Option<FileView>,
+}
+
+impl ChangeToRead {
+    /// The change with its texts, each base read once.
+    pub(crate) fn read(self, bases: &mut dyn BaseText) -> FileChange {
+        let Self { mut change, old, new } = self;
+        let (old_base, new_base) = (old.as_ref().and_then(FileView::base), new.as_ref().and_then(FileView::base));
+        change.old_text = text_of(old, bases);
+        change.new_text = match new_base {
+            // Moved, not changed.
+            Some(_) if new_base == old_base => change.old_text.clone(),
+            _ => text_of(new, bases),
+        };
+        change
+    }
+}
+
+fn text_of(view: Option<FileView>, bases: &mut dyn BaseText) -> String {
+    match view {
+        Some(FileView::Text(text)) => text,
+        Some(view @ (FileView::GitText(_) | FileView::TextBlob(_))) => {
+            view.base().and_then(|base| bases.text(base)).unwrap_or_default()
+        }
+        Some(FileView::Blob(_) | FileView::Unrecorded { .. }) | None => String::new(),
+    }
+}
+
 /// A side of a change that's over the record limit: its size, and the delta
 /// that set it, which tells two such contents apart (ADR 0146).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1137,7 +1208,7 @@ impl Only<'_> {
 }
 
 /// A file's counts and size, as its part of the diff has them.
-fn diff_stat(change: &FileChange) -> DiffStat {
+pub(crate) fn diff_stat(change: &FileChange) -> DiffStat {
     let rendered = render_diff(std::slice::from_ref(change));
     let (mut added, mut removed) = (0, 0);
     // Past the headers, a line's first character says what it is.
