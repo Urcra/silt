@@ -153,6 +153,18 @@ fn bundles_carry_commits_origin_does_not_have() {
 }
 
 #[test]
+fn a_clone_without_remote_branches_bundles_the_whole_history_as_any_such_clone() {
+    let origin = source_repo();
+    let lone = Repo::discover(origin.path()).expect("discovers");
+    assert!(lone.tracks_no_remote().expect("reads"), "an origin URL alone, never fetched, tracks nothing");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let clone = dir.path().join("a");
+    let status = Command::new("git").args(["clone", "-q"]).arg(origin.path()).arg(&clone).status().expect("clone");
+    assert!(status.success());
+    assert!(!Repo::discover(&clone).expect("discovers").tracks_no_remote().expect("reads"));
+}
+
+#[test]
 fn linked_paths_are_shared_and_prepare_runs_in_the_checkout() {
     use silt_git::conventions::{LinkOutcome, PrepareOutcome, link_shared_paths, run_prepare};
     let dir = source_repo();

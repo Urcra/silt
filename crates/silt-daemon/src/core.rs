@@ -383,6 +383,10 @@ pub struct Core {
     pub(crate) sync_errors: HashMap<String, String>,
     /// The HEAD commit each checkout was last seen at.
     pub(crate) heads: HashMap<CheckoutId, GitOid>,
+    /// The bundle made of each commit, by the commits it left out and the
+    /// project it was made in, none when there was nothing to bundle:
+    /// sessions started at the same commit share it (#736).
+    pub(crate) bundled: HashMap<BundleKey, Option<BlobHash>>,
     /// What each checkout's HEAD files looked like then.
     pub(crate) head_stamps: HashMap<CheckoutId, silt_git::HeadStamp>,
     pub(crate) kept: crate::memory::Kept,
@@ -539,6 +543,18 @@ const FILES_ACTOR: u128 = 0x66696c_65735f73_6964655f_6163746f;
 
 /// Pulled deltas whose search rows are written in one turn of the daemon.
 const INDEX_BATCH: i64 = 5000;
+
+/// Most bundles remembered for reuse before they're all let go of.
+const BUNDLES_KEPT: usize = 256;
+
+/// What a bundle of `commit` holds follows from: the commits it leaves out,
+/// and the project whose remotes it leaves out, none for a clone without.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct BundleKey {
+    project: Option<String>,
+    commit: GitOid,
+    known: Vec<GitOid>,
+}
 
 /// A worktree's listing, being taken on a thread of its own.
 type Prelisting = std::thread::JoinHandle<Result<Vec<ListedFile>, silt_git::GitError>>;
@@ -1039,6 +1055,7 @@ impl Core {
             updates: std::sync::Arc::new(crate::updates::Updates::new(data_dir)),
             sync_errors: HashMap::new(),
             heads: HashMap::new(),
+            bundled: HashMap::new(),
             head_stamps: HashMap::new(),
             kept: crate::memory::Kept::default(),
             blob_check: Default::default(),
@@ -3871,14 +3888,34 @@ impl Core {
         commit: GitOid,
         known: &[GitOid],
     ) -> Result<(), CoreError> {
-        // Bundling a long history takes git a while; off the event loop.
-        let (root, known_commits) = (repo.root().to_owned(), known.to_vec());
-        let bundled = tokio::task::spawn_blocking(move || Repo::discover(&root)?.bundle(commit, &known_commits)).await?;
-        let Some(bytes) = bundled? else {
+        // A bundle leaves out what's on the clone's remotes, which every
+        // clone of a project shares; without any, it's the whole history,
+        // the same in any clone.
+        let project = if repo.tracks_no_remote()? { None } else { Some(repo.project()?) };
+        let key = BundleKey { project, commit, known: known.to_vec() };
+        let made = self.bundled.get(&key).copied().filter(|blob| blob.is_none_or(|blob| self.store.blobs().contains(blob)));
+        let blob = match made {
+            Some(blob) => blob,
+            None => {
+                // Bundling a long history takes git a while; off the event loop.
+                let (root, known_commits) = (repo.root().to_owned(), known.to_vec());
+                let bundled =
+                    tokio::task::spawn_blocking(move || Repo::discover(&root)?.bundle(commit, &known_commits)).await??;
+                let blob = match bundled {
+                    Some(bytes) => Some(self.store.blobs().put(&bytes).await?),
+                    None => None,
+                };
+                if self.bundled.len() >= BUNDLES_KEPT {
+                    self.bundled.clear();
+                }
+                self.bundled.insert(key, blob);
+                blob
+            }
+        };
+        let Some(blob) = blob else {
             return Ok(());
         };
         self.push_to_mirror(family_id, thread, repo, commit);
-        let blob = self.store.blobs().put(&bytes).await?;
         let actor = self.files_actor(thread);
         let family = self.families.get_mut(&family_id).expect("thread's family is loaded");
         let op = Op::Git(GitOp::Bundle { commits: vec![commit], blob });
