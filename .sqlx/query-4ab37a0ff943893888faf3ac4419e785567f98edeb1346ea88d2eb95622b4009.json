@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT d.family_id AS \"family_id!: Vec<u8>\" FROM deltas d\n             WHERE d.seq > (SELECT COALESCE(MAX(c.last_seq), -1) FROM delta_chunks c WHERE c.family_id = d.family_id)\n             GROUP BY d.family_id HAVING SUM(length(d.data)) >= ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "family_id!: Vec<u8>",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "deltas",
+            "name": "family_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4ab37a0ff943893888faf3ac4419e785567f98edeb1346ea88d2eb95622b4009"
+}

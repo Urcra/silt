@@ -331,7 +331,11 @@ mod tests {
 
     fn comment(actor: u128, thread: u128) -> Delta {
         let target = CommentTarget::Message { delta: DeltaId::new(ActorId(actor), Lamport(0)) };
-        delta(actor, thread, Op::Comment(CommentOp::Added { target, text: "nice".to_owned(), by: "me".to_owned() }))
+        delta(
+            actor,
+            thread,
+            Op::Comment(CommentOp::Added { target: Box::new(target), text: "nice".to_owned(), by: "me".to_owned() }),
+        )
     }
 
     fn ledger(threads: Vec<(u128, u128, UserId, bool)>) -> Ledger {

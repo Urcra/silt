@@ -88,7 +88,9 @@ impl KeptHistory {
 /// transcripts as read so far and the prompt the next turn starts with.
 pub(crate) struct Kept {
     history: KeptHistory,
-    reading: Reading,
+    /// None for a history read from the store, which reads it again whole
+    /// once its log grows.
+    reading: Option<Reading>,
     /// When it was last read, so the least recently read goes first.
     used: std::time::Instant,
 }
@@ -126,7 +128,7 @@ impl Read {
                 reading.last_prompt = Some((index, shown.text.clone()));
             }
             let entry = shown.into_entry(index, delta.thread.to_string(), origin, time_ms, rewound);
-            self.entries.push((delta.span.first(), silt_proto::view::cut_for_page(&entry)));
+            self.entries.push((delta.span.first(), silt_proto::view::cut_owned(entry)));
         }
         if source == HistorySource::Own
             && let Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) = delta.op
@@ -188,10 +190,49 @@ pub(crate) struct WholeRead {
     pub(crate) thread: ThreadId,
     version: usize,
     read: Read,
-    reading: Reading,
+    reading: Option<Reading>,
+}
+
+/// How a history kept in the store is written.
+const STORED_FORMAT: i64 = 1;
+
+/// A history of fewer entries is read whole quickly enough, so it isn't
+/// kept in the store.
+const STORED_FROM: usize = 1000;
+
+#[derive(serde::Serialize)]
+struct ToStore<'a> {
+    entries: &'a [(DeltaId, HistoryEntry)],
+    turns: &'a [TurnInfo],
+}
+
+#[derive(serde::Deserialize)]
+struct FromStore {
+    entries: Vec<(DeltaId, HistoryEntry)>,
+    turns: Vec<TurnInfo>,
 }
 
 impl WholeRead {
+    /// The history to keep in the store, if it's long enough to be worth
+    /// it, so a first page after a restart needn't read it whole (#650).
+    pub(crate) fn to_store(&self) -> Option<silt_store::StoredHistory> {
+        if self.read.entries.len() < STORED_FROM {
+            return None;
+        }
+        let data = serde_json::to_vec(&ToStore { entries: &self.read.entries, turns: &self.read.turns }).ok()?;
+        Some(silt_store::StoredHistory { version: self.version as u64, format: STORED_FORMAT, data })
+    }
+
+    /// The history the store kept of `thread`, if it was read at `version`
+    /// of its family's log, as it is now.
+    pub(crate) fn from_store(thread: ThreadId, stored: &silt_store::StoredHistory, version: usize) -> Option<Self> {
+        if stored.format != STORED_FORMAT || stored.version != version as u64 {
+            return None;
+        }
+        let FromStore { entries, turns } = serde_json::from_slice(&stored.data).ok()?;
+        Some(Self { thread, version, read: Read { entries, turns }, reading: None })
+    }
+
     /// The length of the family's log it was read at.
     pub(crate) fn version(&self) -> usize {
         self.version
@@ -219,10 +260,18 @@ fn read_items<'a>(items: impl IntoIterator<Item = (&'a Delta, HistorySource, boo
 
 /// `thread`'s history in `family`, read whole, as the loader reads it in a
 /// family it just loaded, before the core holds it.
+/// [`read_whole`] from the family's log as read apart from it.
+pub(crate) fn read_whole_in(family: &Family, log: &[Delta], thread: ThreadId) -> WholeRead {
+    let (read, reading) =
+        family.read_history_in(log, thread, |items| read_items(items.iter().map(|item| (item.delta, item.source, item.rewound))));
+    WholeRead { thread, version: family.log_len(), read, reading: Some(reading) }
+}
+
+/// Its log isn't kept read whole, unless it was already.
 pub(crate) fn read_whole(family: &Family, thread: ThreadId) -> WholeRead {
-    let items = family.history(thread).into_iter().map(|item| (item.delta, item.source, item.rewound));
-    let (read, reading) = read_items(items);
-    WholeRead { thread, version: family.log_len(), read, reading }
+    let (read, reading) =
+        family.read_history(thread, |items| read_items(items.iter().map(|item| (item.delta, item.source, item.rewound))));
+    WholeRead { thread, version: family.log_len(), read, reading: Some(reading) }
 }
 
 /// A history's items, cloned off the family, to read whole on a blocking
@@ -236,14 +285,14 @@ pub(crate) struct ToRead {
 impl ToRead {
     pub(crate) fn read(self) -> WholeRead {
         let (read, reading) = read_items(self.items.iter().map(|(delta, source, rewound)| (delta, *source, *rewound)));
-        WholeRead { thread: self.thread, version: self.version, read, reading }
+        WholeRead { thread: self.thread, version: self.version, read, reading: Some(reading) }
     }
 }
 
 /// Keeps `history`, letting go of the least recently read when too many are
 /// kept: clearing them all made switching back to any thread read its whole
 /// history again.
-fn keep(cache: &mut HashMap<ThreadId, Kept>, thread: ThreadId, history: KeptHistory, reading: Reading) {
+fn keep(cache: &mut HashMap<ThreadId, Kept>, thread: ThreadId, history: KeptHistory, reading: Option<Reading>) {
     cache.remove(&thread);
     while cache.len() >= HISTORIES_KEPT {
         let Some(oldest) = cache.iter().min_by_key(|(_, kept)| kept.used).map(|(thread, _)| *thread) else {
@@ -285,18 +334,19 @@ impl Core {
             if kept.history.version == length {
                 return kept.history.clone();
             }
-            if length > kept.history.version
-                && let Some(added) = self.log_since(family, kept.history.version)
+            let Kept { history, reading, .. } = kept;
+            if length > history.version
+                && let Some(reading) = reading.as_mut()
+                && let Some(added) = self.log_since(family, history.version)
                 && let Some(appended) = only_appended(added, thread)
             {
-                let history = &mut kept.history;
                 let before = history.entries.len();
                 let mut read = Read {
                     entries: std::mem::take(Arc::make_mut(&mut history.entries)),
                     turns: std::mem::take(Arc::make_mut(&mut history.turns)),
                 };
                 for delta in appended {
-                    read.push(&mut kept.reading, delta, HistorySource::Own, false);
+                    read.push(reading, delta, HistorySource::Own, false);
                 }
                 history.entries = Arc::new(read.entries);
                 history.turns = Arc::new(read.turns);
@@ -307,7 +357,17 @@ impl Core {
                 return history.clone();
             }
         }
-        let (read, reading) = read_items(self.history_items(thread));
+        let family_id = self.threads[&thread].family;
+        let (read, reading) = match self.families.get(&family_id) {
+            Some(family) => {
+                let whole = read_whole(family, thread);
+                (whole.read, whole.reading)
+            }
+            None => {
+                let (read, reading) = read_items(self.history_items(thread));
+                (read, Some(reading))
+            }
+        };
         let history = match cache.remove(&thread) {
             Some(before) => before.history.grown(length, read),
             None => KeptHistory::new(length, read),
@@ -328,7 +388,9 @@ impl Core {
         };
         let version = kept.history.version;
         version != length
-            && (length < version || self.log_since(family, version).and_then(|added| only_appended(added, thread)).is_none())
+            && (kept.reading.is_none()
+                || length < version
+                || self.log_since(family, version).and_then(|added| only_appended(added, thread)).is_none())
     }
 
     /// The thread's history, cloned as it is now, to read whole off the core.
@@ -723,7 +785,7 @@ impl Core {
         let Some(family) = self.threads.get(&thread).map(|record| record.family) else {
             return Ok(None);
         };
-        self.on_agent_reading(family, move |agents| Box::pin(async move { here(agents) })).await
+        self.on_agent_reading("history: read on agent", family, move |agents| Box::pin(async move { here(agents) })).await
     }
 
     /// How much of the family's log the thread's turn `turn` ended with,
@@ -900,28 +962,32 @@ impl Core {
         }
         turns
     }
+}
 
-    /// The thread's history in order, marking where its own turns started
-    /// and where its agent compacted its context, to place a search hit.
-    pub(crate) fn timeline(&self, thread: ThreadId) -> Option<Timeline> {
-        let family = self.families.get(&self.threads.get(&thread)?.family)?;
-        let mut reader = HistoryReader::default();
-        let items = family
-            .history(thread)
-            .into_iter()
-            .map(|item| Moment {
-                delta: item.delta.span.first(),
-                time_ms: item.delta.time_ms,
-                prompt: item.source == HistorySource::Own
-                    && matches!(item.delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })),
-                said: matches!(item.delta.op, Op::Conv(ConvOp::Native { .. })),
-                compaction: entry_texts(&mut reader, item.delta)
-                    .iter()
-                    .any(|shown| shown.kind == "compaction" && shown.side.is_none()),
-            })
-            .collect();
-        Some(Timeline { items })
-    }
+/// The history in order, marking where its own turns started and where its
+/// agent compacted its context, to place a search hit.
+pub(crate) fn timeline_of<'a>(items: impl IntoIterator<Item = silt_log::HistoryItem<'a>>) -> Timeline {
+    let mut reader = HistoryReader::default();
+    let items = items
+        .into_iter()
+        .map(|item| Moment {
+            delta: item.delta.span.first(),
+            time_ms: item.delta.time_ms,
+            prompt: item.source == HistorySource::Own
+                && matches!(item.delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })),
+            said: matches!(item.delta.op, Op::Conv(ConvOp::Native { .. })),
+            compaction: entry_texts(&mut reader, item.delta)
+                .iter()
+                .any(|shown| shown.kind == "compaction" && shown.side.is_none()),
+        })
+        .collect();
+    Timeline { items }
+}
+
+/// The history's entries, each with the delta it came from, cut as a page
+/// carries them.
+pub(crate) fn entries_of<'a>(items: impl IntoIterator<Item = silt_log::HistoryItem<'a>>) -> Vec<(DeltaId, HistoryEntry)> {
+    read_items(items.into_iter().map(|item| (item.delta, item.source, item.rewound))).0.entries
 }
 
 #[derive(Debug)]
@@ -940,6 +1006,16 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    /// How many moments it holds, as what keeping it costs.
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// When the delta was recorded, if it's in the history.
+    pub(crate) fn time_of(&self, delta: silt_types::DeltaId) -> Option<i64> {
+        self.items.iter().find(|moment| moment.delta == delta).map(|moment| moment.time_ms)
+    }
+
     /// Where a hit is: at its delta when known, else after the last thing
     /// said by its time.
     fn position(&self, delta: Option<silt_types::DeltaId>, at: i64) -> Option<usize> {
@@ -1115,10 +1191,10 @@ mod tests {
         let mut cache = HashMap::new();
         let threads: Vec<ThreadId> = (0..=HISTORIES_KEPT as u128).map(ThreadId).collect();
         for thread in &threads[..HISTORIES_KEPT] {
-            keep(&mut cache, *thread, KeptHistory::new(1, entries(&["a"])), Reading::default());
+            keep(&mut cache, *thread, KeptHistory::new(1, entries(&["a"])), Some(Reading::default()));
         }
         cache.get_mut(&threads[0]).expect("kept").used = std::time::Instant::now();
-        keep(&mut cache, threads[HISTORIES_KEPT], KeptHistory::new(1, entries(&["a"])), Reading::default());
+        keep(&mut cache, threads[HISTORIES_KEPT], KeptHistory::new(1, entries(&["a"])), Some(Reading::default()));
         assert_eq!(cache.len(), HISTORIES_KEPT);
         assert!(cache.contains_key(&threads[0]), "read again lately, it stays");
         assert!(!cache.contains_key(&threads[1]), "read least lately, it goes");
@@ -1235,6 +1311,44 @@ mod tests {
             let third = core.kept_history(THREAD);
             assert_eq!(third.same_before(second.version), 2, "and one at the second reads on from its end");
             assert_eq!(third.same_before(first.version), 2);
+        }
+
+        /// A long history kept in the store is read back as it was read
+        /// whole, at the log's length it was read at alone, and read again
+        /// whole once its log grows, as nothing says how to read on from it.
+        #[tokio::test]
+        async fn a_long_history_kept_in_the_store_reads_back_until_its_log_grows() {
+            let (_data, _repo, mut core) = core().await;
+            core.families.hold(
+                FAMILY,
+                crate::load::Loaded::Projected { family: Box::new(silt_log::Family::new()), covered: 0, outdated: false },
+                None,
+            );
+            write(&mut core, prompt("count"));
+            write(&mut core, submitted());
+            for count in 0..STORED_FROM {
+                write(&mut core, reply(&count.to_string()));
+            }
+            let family = core.families.get(&FAMILY).expect("held");
+            let whole = read_whole(family, THREAD);
+            let version = family.log_len();
+            let stored = whole.to_store().expect("long enough to keep");
+            assert!(WholeRead::from_store(THREAD, &stored, version + 1).is_none(), "read at another length of the log");
+            let back = WholeRead::from_store(THREAD, &stored, version).expect("reads back");
+            assert_eq!(back.read.entries, whole.read.entries);
+            assert_eq!(back.read.turns, whole.read.turns);
+            assert!(back.reading.is_none());
+
+            core.take_whole(back);
+            assert!(core.history_kept_now(THREAD));
+            write(&mut core, reply("one more"));
+            assert!(core.history_unkept(THREAD), "nothing to read on from");
+            let kept = core.kept_history(THREAD);
+            assert_eq!(kept.entries.as_slice(), read_again(&core).entries.as_slice());
+            assert!(!core.history_unkept(THREAD), "read whole, it reads on again");
+
+            let short = read_whole(core.families.get(&FAMILY).expect("held"), ThreadId(8));
+            assert!(short.to_store().is_none(), "a short history isn't kept");
         }
 
         #[tokio::test]

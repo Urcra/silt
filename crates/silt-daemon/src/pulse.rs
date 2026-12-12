@@ -286,6 +286,12 @@ impl Pulse {
         }
     }
 
+    /// Notes the milliseconds since `since` as `name`, for a part of a turn
+    /// that isn't a step of its own.
+    pub(crate) fn note_since(&self, name: &'static str, since: Instant) {
+        self.note(name, u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
+    }
+
     /// Counts toward the side's minute, for its health line: `watch_events`,
     /// `rescans`.
     pub(crate) fn count(&self, name: &'static str, by: u64) {

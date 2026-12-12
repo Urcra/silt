@@ -33,6 +33,7 @@ pub(crate) fn routes() -> Router<Server> {
     Router::new()
         .route("/app/api/threads", get(threads))
         .route("/app/api/threads/{id}/history", get(history))
+        .route("/app/api/threads/{id}/history/{index}/image", get(history_image))
         .route("/app/api/threads/{id}/artifacts/{blob}", get(artifact_content))
         .route("/app/api/threads/{id}/blobs/{blob}", get(thread_blob))
         .route("/app/api/threads/{id}/blobs/{blob}/state", get(thread_blob_state))
@@ -467,9 +468,39 @@ async fn history(
     Path(id): Path<String>,
     Query(page): Query<Page>,
 ) -> Result<Json<HistoryPage>, ApiError> {
+    Ok(Json(history_page(&server, &browser, &id, &page).await?))
+}
+
+/// Which recording of an entry its picture is asked of.
+#[derive(Deserialize)]
+struct ImageQuery {
+    time: i64,
+}
+
+/// The picture a history entry carried, as the image it is, which a page
+/// shows by its URL rather than read into its own memory (#682).
+async fn history_image(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+    Path((id, index)): Path<(String, usize)>,
+    Query(at): Query<ImageQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    let one = Page { offset: Some(index), limit: Some(1), whole: true, tail: None, before: None };
+    let page = history_page(&server, &browser, &id, &one).await?;
+    let bytes = page
+        .entries
+        .first()
+        .filter(|entry| entry.index == index)
+        .and_then(|entry| silt_proto::view::image_bytes(entry, at.time))
+        .ok_or_else(not_found)?;
+    let size = bytes.len() as u64;
+    Ok(silt_media::serve::source(std::io::Cursor::new(bytes), size, &format!("{id}-{index}-{}", at.time), None, None).await)
+}
+
+async fn history_page(server: &Server, browser: &Browser, id: &str, page: &Page) -> Result<HistoryPage, ApiError> {
     let viewer = server.viewer(browser.user).await?;
-    let readable = Readable::rows(&server, browser.user, &viewer).await?;
-    let row = readable.row(&id)?;
+    let readable = Readable::rows(server, browser.user, &viewer).await?;
+    let row = readable.row(id)?;
     let thread = row.id.to_string();
     let paged = |all: &[(DeltaId, HistoryEntry)], rewound: Option<&HashSet<DeltaId>>| {
         let total = all.len();
@@ -491,14 +522,14 @@ async fn history(
         let tasks = silt_proto::view::task_news(all[..offset].iter().map(|(_, entry)| entry));
         HistoryPage { thread: thread.clone(), total, entries, from: Some(offset), version: None, tasks }
     };
-    if let Some(entries) = lineage_entries(&server, &viewer, row).await {
-        return Ok(Json(paged(&entries, None)));
+    if let Some(entries) = lineage_entries(server, &viewer, row).await {
+        return Ok(paged(&entries, None));
     }
     let index = server.shared.index.lock().await;
     let Some(history) = index.history(row.id) else {
-        return Ok(Json(paged(&[], None)));
+        return Ok(paged(&[], None));
     };
-    Ok(Json(paged(&history.entries, Some(&history.rewound))))
+    Ok(paged(&history.entries, Some(&history.rewound)))
 }
 
 /// A fork's or a thread that pulled's whole history, worked out from what

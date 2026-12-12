@@ -51,7 +51,6 @@ pub enum Event {
     Loaded {
         family: FamilyId,
         result: Box<Result<crate::load::Loaded, CoreError>>,
-        size: Option<u64>,
         histories: Vec<crate::history::WholeRead>,
     },
     /// A thread's history read whole off the core, or nothing if that
@@ -176,12 +175,17 @@ pub enum Event {
         cwd: PathBuf,
     },
     /// Work the other side, or a task carrying a request between the two,
-    /// has this side do in a turn of its own (ADR 0169).
-    Job(crate::sides::Job),
+    /// has this side do in a turn of its own (ADR 0169). `name` is what
+    /// the daemon's log calls its turn.
+    Job {
+        name: &'static str,
+        job: crate::sides::Job,
+    },
     /// The same, once the family it reads is held here, as a request that
     /// names it waits for it (ADR 0116).
     JobFor {
         family: FamilyId,
+        name: &'static str,
         job: crate::sides::Job,
     },
     /// A server's projects and their git notes settings (ADR 0042).
@@ -509,6 +513,8 @@ pub struct Core {
     /// Threads' history entries, as of the length of the family's log they
     /// were read at, and where they changed between the readings before.
     pub(crate) history_cache: Mutex<HashMap<ThreadId, crate::history::Kept>>,
+    /// Threads read for searches, off the core (ADR 0176).
+    pub(crate) search_reads: crate::search::SharedReads,
     watchers: Arc<Watchers>,
     /// A listing of a checkout's whole worktree taken while the hook that
     /// will compare it loads, for that comparison to take.
@@ -1096,6 +1102,7 @@ impl Core {
             settling: HashSet::new(),
             draining: HashSet::new(),
             history_cache: Mutex::default(),
+            search_reads: Arc::default(),
             views,
             prelisted: None,
             listed_unchanged: None,
@@ -1129,6 +1136,10 @@ impl Core {
         }
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
+        }
+        if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } = request {
+            let hide = Hide { git: hide_git, others: hide_others };
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, reply);
         }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();
@@ -1791,22 +1802,14 @@ impl Core {
                 let turns = TurnRange { turn, to_turn };
                 to_response(self.find_thread(&thread).and_then(|thread| self.diff(thread, turns, base.as_deref(), only, hide)))
             }
-            Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others } => {
-                let hide = Hide { git: hide_git, others: hide_others };
-                let turns = TurnRange { turn, to_turn };
-                let stats =
-                    self.find_thread(&thread).and_then(|thread| self.diff_stats_kept(thread, turns, base.as_deref(), hide));
-                if let Ok(stats) = &stats {
-                    self.pulse.note("files", stats.len() as u64);
-                }
-                to_response(stats)
-            }
             Request::ThreadSeen { thread, turn, to_turn, base, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
                 let turns = TurnRange { turn, to_turn };
                 to_response(self.find_thread(&thread).and_then(|thread| self.thread_seen(thread, turns, base.as_deref(), hide)))
             }
             Request::MarkThreadSeen { thread, mark } => to_response(self.mark_thread_seen(&thread, mark).await),
+            // Answered by `diff_stats_asked`, as they may be counted off the turn.
+            Request::DiffStats { .. } => Response::error("a diff's stats are answered apart"),
             Request::DiffTurns { thread, turn, to_turn, base, files, path, hide_git, hide_others } => {
                 let hide = Hide { git: hide_git, others: hide_others };
                 let only = Only { files, path: path.as_deref() };
@@ -1815,9 +1818,7 @@ impl Core {
                     self.find_thread(&thread).and_then(|thread| self.diff_turns(thread, turns, base.as_deref(), only, hide)),
                 )
             }
-            Request::Search { query, limit, filters } => {
-                to_response(self.search(&query, limit, &filters).await.map(|results| self.scoped_results(results)))
-            }
+            Request::Search { query, limit, filters } => return self.search(query, limit, filters, reply),
             Request::Reload => {
                 self.remotes = remote::load_sign_ins(&self.data_dir).into_iter().map(Remote::new).collect();
                 let fresh = redactor(&self.data_dir);
@@ -2155,7 +2156,7 @@ impl Core {
         }
         // The agent's side reads transcripts; with two sides it's nudged to,
         // and has told how its sessions stand.
-        self.send_agent(move |agents| Box::pin(agents.tail_marked_sessions(checkout))).await;
+        self.send_agent("core: tail marked sessions", move |agents| Box::pin(agents.tail_marked_sessions(checkout))).await;
         // What the marks just read asked of the checkout comes before what
         // the watcher heard, as it was theirs.
         if let Err(error) = self.work_through_files().await {
@@ -2230,7 +2231,9 @@ impl Core {
     /// its writes wait for, and checkouts that can't be watched.
     async fn tick_files(&mut self) {
         if self.resident {
+            let since = Instant::now();
             self.drive_memory_threads().await;
+            self.pulse.note_since("memory_threads_ms", since);
             let (native, polled, rescanned) = self.watchers.modes();
             self.pulse.gauge("watched_roots", native);
             self.pulse.gauge("polled_roots", polled);
@@ -2241,9 +2244,11 @@ impl Core {
             self.drive_blob_fetches();
             self.drive_notes_settings();
         }
+        let since = Instant::now();
         if let Err(error) = self.check_commits().await {
             warn!(%error, "could not record new commits");
         }
+        self.pulse.note_since("check_commits_ms", since);
         let watched: Vec<CheckoutId> = self
             .checkouts
             .values()
@@ -3609,7 +3614,9 @@ impl Core {
         // The conversation is the agent's side's to write (ADR 0169).
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent(move |agents| Box::pin(async move { agents.append_conv(family_id, thread, author, op).await }))
+                .on_agent("core: append conv", move |agents| {
+                    Box::pin(async move { agents.append_conv(family_id, thread, author, op).await })
+                })
                 .await?;
         }
         self.append_conv_with(family_id, thread, author, op, Vec::new(), None).await
@@ -3834,10 +3841,6 @@ impl Core {
         &self.threads
     }
 
-    pub(crate) fn store(&self) -> &Store {
-        &self.store
-    }
-
     /// The thread whose id starts or ends with `prefix` (ids are shown by
     /// their last digits).
     pub(crate) fn find_thread(&self, prefix: &str) -> Result<ThreadId, CoreError> {
@@ -3891,6 +3894,7 @@ impl Core {
     pub(crate) async fn check_commits(&mut self) -> Result<(), CoreError> {
         self.files_side()?;
         let ids: Vec<CheckoutId> = self.checkouts.keys().copied().collect();
+        self.pulse.note("checkouts", ids.len() as u64);
         for id in ids {
             if let Err(error) = self.check_commit(id).await {
                 warn!(%error, checkout = %id, "could not record a new commit");
@@ -3917,7 +3921,12 @@ impl Core {
         let (family_id, thread) = (checkout.family, checkout.record.thread);
         let known = match self.heads.get(&id) {
             Some(known) => Some(*known),
-            None => self.recorded_commit(family_id, thread),
+            None => {
+                if self.digested(family_id).is_none() {
+                    self.pulse.note("commits_read_from_logs", 1);
+                }
+                self.recorded_commit(family_id, thread)
+            }
         };
         if known == Some(head) {
             self.heads.insert(id, head);
@@ -4361,7 +4370,9 @@ impl Core {
         // side's to write (ADR 0169).
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent(move |agents| Box::pin(async move { agents.fork_thread_at(from, at, visibility).await }))
+                .on_agent("core: fork thread", move |agents| {
+                    Box::pin(async move { agents.fork_thread_at(from, at, visibility).await })
+                })
                 .await?;
         }
         let source = self.threads[&from].clone();
