@@ -78,11 +78,14 @@ pub(crate) struct ThreadDigest {
     pub(crate) pulled: bool,
     /// Its turns so far.
     pub(crate) turns: usize,
+    /// Its deltas told in a number, as a device's
+    /// [`silt_log::ThreadMarks::digest`] tells those it holds (ADR 0192).
+    pub(crate) marks: u64,
 }
 
 /// The version of what [`Digest`] holds; a digest of another is worked out
 /// again from its family's deltas.
-pub(crate) const DIGEST_VERSION: i64 = 3;
+pub(crate) const DIGEST_VERSION: i64 = 4;
 
 /// What a title shows of a first prompt.
 pub(crate) fn first_line(prompt: &str) -> String {
@@ -248,6 +251,7 @@ impl Digest {
         if matches!(delta.author, silt_log::Author::Others { .. }) {
             own.shared = true;
         }
+        own.marks = own.marks.wrapping_add(silt_log::thread_digest(delta.span.first()));
         if emit && let Some(blob) = delta.blob() {
             rows.push(Row::Blob { blob, family, delta: delta.span.first() });
         }
@@ -585,6 +589,17 @@ impl Index {
     /// The thread a merge request offers its fork's work to.
     pub(crate) fn request_target(&self, mr: DeltaId) -> Option<ThreadId> {
         self.targets.get(&mr).copied()
+    }
+
+    /// The merge request a page names by its short id, with its target.
+    pub(crate) fn request_named(&self, short: &str) -> Option<(DeltaId, ThreadId)> {
+        self.targets.iter().find(|(mr, _)| crate::browse::short(**mr) == short).map(|(mr, target)| (*mr, *target))
+    }
+
+    /// The thread's deltas told in a number, as a device's
+    /// [`silt_log::ThreadMarks::digest`] tells those it holds.
+    pub(crate) fn thread_digest(&self, thread: ThreadId) -> u64 {
+        self.families.values().find_map(|digest| digest.threads.get(&thread)).map_or(0, |own| own.marks)
     }
 
     pub(crate) fn forks(&self) -> &HashMap<ThreadId, ThreadId> {
