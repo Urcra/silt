@@ -115,12 +115,13 @@ impl Core {
         Ok(())
     }
 
-    /// Reads the stored digests of `families`, and queues taking again those
-    /// that don't say what the store holds now: in another format, or older
-    /// than what was stored since, as by a hook while the daemon was down.
-    /// They're taken a family at a time between other events, so the first
-    /// start after an update, which takes every one, answers meanwhile.
-    pub(crate) async fn read_digests(&mut self, families: &HashSet<FamilyId>) -> Result<(), CoreError> {
+    /// Holds the stored digests of `families` that say what the store holds
+    /// now, and returns the others. The files' side holds these too: what
+    /// it reads of a family it doesn't record into, such as the last commit
+    /// a checkout's thread has, it then reads without loading the family,
+    /// which for a long one takes minutes on Windows. Taking the stale ones
+    /// again is the agent's side's.
+    pub(crate) async fn read_current_digests(&mut self, families: &HashSet<FamilyId>) -> Result<Vec<FamilyId>, CoreError> {
         let stored = self.store.digests().await?;
         let mut stale = Vec::new();
         for family in families {
@@ -132,6 +133,16 @@ impl Core {
                 None => stale.push(*family),
             }
         }
+        Ok(stale)
+    }
+
+    /// Reads the stored digests of `families`, and queues taking again those
+    /// that don't say what the store holds now: in another format, or older
+    /// than what was stored since, as by a hook while the daemon was down.
+    /// They're taken a family at a time between other events, so the first
+    /// start after an update, which takes every one, answers meanwhile.
+    pub(crate) async fn read_digests(&mut self, families: &HashSet<FamilyId>) -> Result<(), CoreError> {
+        let mut stale = self.read_current_digests(families).await?;
         stale.sort();
         self.stale_digests = stale;
         if !self.stale_digests.is_empty() {

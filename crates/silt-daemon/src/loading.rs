@@ -3,14 +3,14 @@
 //! a history the daemon doesn't keep, while it's read whole off the core
 //! (ADR 0127).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use silt_types::{FamilyId, ThreadId};
 use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::core::{Core, CoreError, Event};
-use crate::families::Fetched;
+use crate::families::{Fetched, Waits};
 use crate::history::WholeRead;
 use crate::load::Loaded;
 use crate::protocol::Request;
@@ -19,7 +19,14 @@ use crate::protocol::Request;
 /// the requests waiting for the stale digests to be taken, and those
 /// waiting for each history being read whole.
 #[derive(Default)]
-pub(crate) struct Waiting(HashMap<FamilyId, Vec<Event>>, Vec<Event>, HashMap<ThreadId, Vec<Event>>);
+pub(crate) struct Waiting(
+    HashMap<FamilyId, Vec<Event>>,
+    Vec<Event>,
+    HashMap<ThreadId, Vec<Event>>,
+    /// The families being loaded that someone waits for, so a load queued
+    /// behind work no one waits on is asked for again ahead of it.
+    HashSet<FamilyId>,
+);
 
 impl Waiting {
     /// Whether the family is being loaded for events that wait for it.
@@ -63,7 +70,9 @@ impl Core {
         let Some(family) = named.into_iter().find(|family| self.waiting.0.contains_key(family) || self.unheld(*family)) else {
             return Some(event);
         };
-        self.load_later(family, Vec::new());
+        // A page or a command waits for its answer; a rescan doesn't.
+        let waits = if matches!(event, Event::Request(..)) { Waits::Someone } else { Waits::NoOne };
+        self.load_later(family, Vec::new(), waits);
         self.waiting.0.entry(family).or_default().push(event);
         None
     }
@@ -95,7 +104,7 @@ impl Core {
         }
         let family = self.threads[&thread].family;
         if self.waiting.0.contains_key(&family) || self.unheld(family) {
-            self.load_later(family, vec![thread]);
+            self.load_later(family, vec![thread], Waits::Someone);
             self.waiting.0.entry(family).or_default().push(event);
             return None;
         }
@@ -120,7 +129,8 @@ impl Core {
         if let Some(loader) = self.families.loader()
             && self.families.loaded(&family).is_some_and(|held| !held.log_decoded())
         {
-            let answer = loader.load_later(family, self.families.root(&family).map(ToOwned::to_owned), vec![thread]);
+            let root = self.families.root(&family).map(ToOwned::to_owned);
+            let answer = loader.load_later(family, root, vec![thread], Waits::Someone);
             tokio::spawn(async move {
                 let whole = answer.await.ok().and_then(|mut fetched| fetched.histories.pop()).map(Box::new);
                 let _ = events.send(Event::HistoryRead { thread, whole, copy: true });
@@ -190,15 +200,20 @@ impl Core {
         self.families.knows(&family) && !self.families.is_loaded(&family) && self.families.loader().is_some()
     }
 
-    fn load_later(&mut self, family: FamilyId, threads: Vec<ThreadId>) {
-        if self.waiting.0.contains_key(&family) {
+    fn load_later(&mut self, family: FamilyId, threads: Vec<ThreadId>, waits: Waits) {
+        let asked_already = self.waiting.0.contains_key(&family);
+        let urgent_already = self.waiting.3.contains(&family);
+        if asked_already && (waits == Waits::NoOne || urgent_already) {
             return;
         }
         let Some(loader) = self.families.loader() else {
             return;
         };
+        if waits == Waits::Someone {
+            self.waiting.3.insert(family);
+        }
         let root = self.families.root(&family).map(ToOwned::to_owned);
-        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads);
+        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits);
         let events = self.events.clone();
         tokio::spawn(async move {
             let loaded = answer.await.unwrap_or_else(|_| Fetched {
@@ -236,9 +251,10 @@ impl Core {
                     self.take_whole(whole);
                 }
             }
-            Ok(_) => {}
+            Ok(_) | Err(CoreError::LoadedAlready) => {}
             Err(error) => warn!(%error, %family, "could not load the family; what needs it loads it again"),
         }
+        self.waiting.3.remove(&family);
         for event in self.waiting.0.remove(&family).unwrap_or_default() {
             self.send_on(event);
         }

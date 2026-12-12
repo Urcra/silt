@@ -18,7 +18,7 @@ use silt_log::{Delta, Family};
 use silt_store::Store;
 use silt_types::{FamilyId, ThreadId};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::core::CoreError;
 use crate::history::{WholeRead, read_whole};
@@ -326,9 +326,33 @@ impl Index<&FamilyId> for Families {
 /// own, so a reader can wait for one without the core's runtime.
 #[derive(Clone)]
 pub(crate) struct Loader {
-    jobs: mpsc::UnboundedSender<Job>,
+    /// What someone waits for: a side, or a request. These go first.
+    urgent: mpsc::UnboundedSender<Job>,
+    /// What's loaded ahead of work no one waits on, as a start's rescans.
+    later: mpsc::UnboundedSender<Job>,
+    /// Counts the jobs asked for, to tell which came before a load.
+    asked: Arc<AtomicU64>,
     loads: Arc<Loads>,
 }
+
+/// Whether someone waits for a family being loaded, which decides which of
+/// the loader's queues it goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waits {
+    Someone,
+    NoOne,
+}
+
+/// Whether a job no one waits for was answered by an urgent load of its
+/// family done after it was asked for, `loaded_urgently` being when that
+/// load was done, as the jobs asked for counted then.
+fn answered_already(job: &Job, loaded_urgently: Option<u64>) -> bool {
+    !job.urgent && loaded_urgently.is_some_and(|done| done >= job.asked)
+}
+
+/// A family that takes this long to load is logged: it holds up whoever
+/// waits for it, and anything queued behind it.
+const SLOW_LOAD: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 struct Job {
@@ -338,6 +362,9 @@ struct Job {
     /// core needn't (ADR 0127).
     threads: Vec<ThreadId>,
     reply: Reply,
+    urgent: bool,
+    /// When it was asked for, as [`Loader::asked`] counts.
+    asked: u64,
 }
 
 #[derive(Debug)]
@@ -358,9 +385,12 @@ pub(crate) struct Fetched<T = Result<Loaded, CoreError>> {
 
 impl Loader {
     pub(crate) fn start(data_dir: &Path, loads: Arc<Loads>) -> std::io::Result<Self> {
-        let (jobs, mut queued) = mpsc::unbounded_channel::<Job>();
+        let (urgent, mut urgent_queue) = mpsc::unbounded_channel::<Job>();
+        let (later, mut later_queue) = mpsc::unbounded_channel::<Job>();
         let dir = data_dir.to_owned();
         let counted = Arc::clone(&loads);
+        let asked = Arc::new(AtomicU64::new(0));
+        let asked_so_far = Arc::clone(&asked);
         std::thread::Builder::new().name("silt-loader".into()).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,
@@ -371,8 +401,26 @@ impl Loader {
             };
             runtime.block_on(async move {
                 let store = Store::open(&dir).await;
-                while let Some(job) = queued.recv().await {
+                // Each family's last urgent load, by the count of jobs asked
+                // for when it was done.
+                let mut loaded_urgently: HashMap<FamilyId, u64> = HashMap::new();
+                loop {
+                    let job = tokio::select! {
+                        biased;
+                        Some(job) = urgent_queue.recv() => job,
+                        Some(job) = later_queue.recv() => job,
+                        else => break,
+                    };
+                    // Someone asked for it meanwhile, and its urgent load
+                    // already answered whoever waited for this one too.
+                    if answered_already(&job, loaded_urgently.get(&job.family).copied()) {
+                        if let Reply::Later(reply) = job.reply {
+                            let _ = reply.send(Fetched { result: Err(CoreError::LoadedAlready), size: None, histories: Vec::new() });
+                        }
+                        continue;
+                    }
                     counted.loading(job.family);
+                    let began = Instant::now();
                     let loaded = match &store {
                         Ok(store) => {
                             let repo = job.root.as_deref().and_then(|root| Repo::discover(root).ok());
@@ -390,6 +438,13 @@ impl Loader {
                         }
                         _ => Vec::new(),
                     };
+                    let took = began.elapsed();
+                    if took >= SLOW_LOAD {
+                        info!(family = %job.family, ms = took.as_millis(), size, waited = job.urgent, "a family took a while to load");
+                    }
+                    if job.urgent {
+                        loaded_urgently.insert(job.family, asked_so_far.load(Ordering::Relaxed));
+                    }
                     let fetched = Fetched { result: loaded, size, histories };
                     counted.idle();
                     match job.reply {
@@ -404,15 +459,19 @@ impl Loader {
                 }
             });
         })?;
-        Ok(Self { jobs, loads })
+        Ok(Self { urgent, later, asked, loads })
+    }
+
+    fn ask(&self) -> u64 {
+        self.asked.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Loads the family, waiting for it.
     fn load_blocking(&self, family: FamilyId, root: Option<PathBuf>) -> Result<Fetched, CoreError> {
         let began = Instant::now();
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
-        self.jobs
-            .send(Job { family, root, threads: Vec::new(), reply: Reply::Waiting(reply) })
+        self.urgent
+            .send(Job { family, root, threads: Vec::new(), reply: Reply::Waiting(reply), urgent: true, asked: self.ask() })
             .map_err(|_| CoreError::Invalid("the loader stopped".into()))?;
         let fetched = answer.recv().map_err(|_| CoreError::Invalid("the loader stopped".into()));
         let waited = began.elapsed();
@@ -422,15 +481,38 @@ impl Loader {
     }
 
     /// Loads the family and reads the `threads`' histories in it, answering
-    /// when done.
+    /// when done; ahead of what no one waits for when `waits` says someone
+    /// does.
     pub(crate) fn load_later(
         &self,
         family: FamilyId,
         root: Option<PathBuf>,
         threads: Vec<ThreadId>,
+        waits: Waits,
     ) -> oneshot::Receiver<Fetched> {
         let (reply, answer) = oneshot::channel();
-        let _ = self.jobs.send(Job { family, root, threads, reply: Reply::Later(reply) });
+        let urgent = waits == Waits::Someone;
+        let queue = if urgent { &self.urgent } else { &self.later };
+        let _ = queue.send(Job { family, root, threads, reply: Reply::Later(reply), urgent, asked: self.ask() });
         answer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(urgent: bool, asked: u64) -> Job {
+        let (reply, _) = oneshot::channel();
+        Job { family: FamilyId(1), root: None, threads: Vec::new(), reply: Reply::Later(reply), urgent, asked }
+    }
+
+    #[test]
+    fn a_load_no_one_waits_for_is_skipped_once_an_urgent_one_answered_it() {
+        assert!(answered_already(&job(false, 3), Some(5)), "asked before the urgent load was done");
+        assert!(answered_already(&job(false, 5), Some(5)));
+        assert!(!answered_already(&job(false, 6), Some(5)), "asked after it: the family may have changed since");
+        assert!(!answered_already(&job(false, 3), None), "no urgent load of it yet");
+        assert!(!answered_already(&job(true, 3), Some(5)), "someone waits on it: always loaded");
     }
 }
