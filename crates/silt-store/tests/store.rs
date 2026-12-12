@@ -83,6 +83,11 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
     for range in [0..0, 0..1, 998..1_002, 999..1_000, 1_999..2_001, 2_400..2_500, 0..2_500] {
         assert_eq!(stored.decode(range.clone()).expect("decodes"), appended[range.clone()], "{range:?}");
     }
+    for positions in [vec![], vec![0], vec![0, 1, 999, 1_000, 1_998, 2_000, 2_400, 2_499], vec![2_100, 2_200]] {
+        let decoded = stored.decode_at(&positions).expect("decodes");
+        let expected: Vec<_> = positions.iter().map(|position| appended[*position].clone()).collect();
+        assert_eq!(decoded, expected, "{positions:?}");
+    }
 
     for seqs in [0..1, 0..2_500, 998..1_002, 1_999..i64::MAX, 2_499..i64::MAX] {
         let from = usize::try_from(seqs.start).expect("a position");

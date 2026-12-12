@@ -432,7 +432,7 @@ impl Core {
         Ok(match diff_range(family, thread, turns, base)? {
             DiffRange::Git { head, rev } => self.diff_against_git(family_id, &head, rev, only)?,
             DiffRange::Versions { from, to } => {
-                let hidden = Hidden::of(family.log(), hide);
+                let hidden = family.hidden(hide);
                 self.changes_in(family_id, &from, &to, only, hidden.as_ref())
             }
         })
@@ -666,7 +666,7 @@ impl Core {
         after: &VersionVector,
         hide: Hide,
     ) -> Vec<FileChange> {
-        let hidden = self.families().get(&family_id).and_then(|family| Hidden::of(family.log(), hide));
+        let hidden = self.families().get(&family_id).and_then(|family| family.hidden(hide));
         self.changes_in(family_id, before, after, Only::default(), hidden.as_ref())
     }
 
