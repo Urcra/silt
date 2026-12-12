@@ -862,7 +862,7 @@ pub fn comments_in(log: &[Delta], thread: ThreadId) -> Vec<Comment> {
                 replies.sort_by_key(|reply| Stamp::from(reply.id));
                 Some(Comment {
                     id,
-                    target: target.clone(),
+                    target: (**target).clone(),
                     text: text.clone(),
                     by: by.clone(),
                     time_ms: delta.time_ms,
@@ -1301,7 +1301,7 @@ impl Family {
                     return Err(LogError::NotAFile(*inode));
                 }
             }
-            Op::Comment(CommentOp::Added { target: CommentTarget::Code { inode, .. }, .. }) => {
+            Op::Comment(CommentOp::Added { target, .. }) if let CommentTarget::Code { inode, .. } = &**target => {
                 if self.tree.kind(*inode).is_none() {
                     return Err(LogError::NotAFile(*inode));
                 }

@@ -106,7 +106,8 @@ impl Core {
             user => user,
         };
         let head = self.families[&family_id].thread_head(thread);
-        let delta = self.append_op(family_id, thread, head, Op::Comment(CommentOp::Added { target, text, by })).await?;
+        let delta =
+            self.append_op(family_id, thread, head, Op::Comment(CommentOp::Added { target: Box::new(target), text, by })).await?;
         self.comments(selector, None, hide)?
             .into_iter()
             .find(|comment| comment.id == short_mr(delta.span.first()))
