@@ -580,7 +580,7 @@ function Approval({
 type MrTab = 'changes' | 'conversation' | 'review'
 
 /** Characters of a request's summary shown before Show the whole summary. */
-const SUMMARY_SHOWN = 2000
+const SUMMARY_SHOWN = 800
 
 /** A request's summary: one written before summaries named only their first files named every file, as many
  * elements as a build has files. */
