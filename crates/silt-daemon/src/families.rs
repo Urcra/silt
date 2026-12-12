@@ -426,11 +426,16 @@ async fn keep_histories(store: &Store, family: FamilyId, histories: Vec<(ThreadI
     }
 }
 
-/// A family storing less than this loads in the small lane, so a small
-/// thread's page never waits behind the longest family's load (#713). At
-/// most one load of each lane runs at once: a large one as before, and one
-/// of at most this much beside it.
+/// A family storing less than this, in fewer deltas than
+/// [`SMALL_FAMILY_DELTAS`], loads in the small lane, so a small thread's
+/// page never waits behind the longest family's load (#713). At most one
+/// load of each lane runs at once: a large one as before, and one of at
+/// most this much beside it.
 const SMALL_FAMILY_BYTES: u64 = 16 << 20;
+
+/// Decoding takes time by the delta as well as by the byte: 104,000 deltas
+/// of text store under 16 MiB and take 190 ms to load.
+const SMALL_FAMILY_DELTAS: u64 = 5_000;
 
 /// A job that waited this long in its lane's queue is logged, with the
 /// family its lane was on when it was queued (ADR 0173).
@@ -444,8 +449,8 @@ enum Lane {
 }
 
 impl Lane {
-    fn of(stored: u64) -> Self {
-        if stored < SMALL_FAMILY_BYTES { Self::Small } else { Self::Large }
+    fn of(deltas: u64, stored: u64) -> Self {
+        if deltas < SMALL_FAMILY_DELTAS && stored < SMALL_FAMILY_BYTES { Self::Small } else { Self::Large }
     }
 
     fn name(self) -> &'static str {
@@ -504,11 +509,17 @@ impl Loader {
                         Some(job) = later_queue.recv() => job,
                         else => break,
                     };
-                    let stored = match &store {
-                        Some(store) => store.stored_size(job.family).await.unwrap_or(u64::MAX),
-                        None => u64::MAX,
+                    let (deltas, stored) = match &store {
+                        Some(store) => {
+                            let deltas = match store.position(job.family).await {
+                                Ok(last) => last.map_or(0, |last| u64::try_from(last + 1).unwrap_or_default()),
+                                Err(_) => u64::MAX,
+                            };
+                            (deltas, store.stored_size(job.family).await.unwrap_or(u64::MAX))
+                        }
+                        None => (u64::MAX, u64::MAX),
                     };
-                    let lane = &lanes[&Lane::of(stored)];
+                    let lane = &lanes[&Lane::of(deltas, stored)];
                     let behind = *lane.on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let queue = if job.urgent { &lane.urgent } else { &lane.later };
                     let _ = queue.send(Queued { job, behind });
@@ -672,10 +683,11 @@ mod tests {
 
     #[test]
     fn a_family_storing_little_loads_beside_a_large_ones_load() {
-        assert_eq!(Lane::of(0), Lane::Small);
-        assert_eq!(Lane::of(SMALL_FAMILY_BYTES - 1), Lane::Small);
-        assert_eq!(Lane::of(SMALL_FAMILY_BYTES), Lane::Large);
-        assert_eq!(Lane::of(u64::MAX), Lane::Large, "one whose size couldn't be read");
+        assert_eq!(Lane::of(0, 0), Lane::Small);
+        assert_eq!(Lane::of(SMALL_FAMILY_DELTAS - 1, SMALL_FAMILY_BYTES - 1), Lane::Small);
+        assert_eq!(Lane::of(SMALL_FAMILY_DELTAS - 1, SMALL_FAMILY_BYTES), Lane::Large, "large tool results");
+        assert_eq!(Lane::of(SMALL_FAMILY_DELTAS, 1 << 20), Lane::Large, "many short deltas");
+        assert_eq!(Lane::of(u64::MAX, u64::MAX), Lane::Large, "one whose size couldn't be read");
     }
 
     #[test]
