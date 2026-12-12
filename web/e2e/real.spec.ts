@@ -20,6 +20,8 @@ interface Held {
   siltHome: string
   work: string
   live: { thread: string; session: string; cwd: string; transcript: string }
+  /** The thread in the folder of 191,000 files, as `silt track` printed it. */
+  folder: string
   held: {
     picks: Record<'small' | 'typical' | 'heaviest' | 'longest' | 'starting', { id: string; deltas: number }>
     threads: { id: string; deltas: number; in_project: boolean; checkout: boolean; files: number }[]
@@ -247,6 +249,9 @@ function unfolders(page: Page) {
     .or(nav.locator('section > div > button[aria-expanded="false"]'))
 }
 
+/** Where in the sidebar's list each thread's row was last drawn. */
+const drawnAt = new Map<string, number>()
+
 /** Shows thread `id`'s link in the sidebar, unfolding its project and its older threads, and gives it. */
 async function sidebarLink(page: Page, id: string) {
   const nav = page.getByRole('navigation', { name: 'projects' })
@@ -256,12 +261,51 @@ async function sidebarLink(page: Page, id: string) {
     if ((await folded.count()) === 0) break
     await folded.first().click()
   }
+  // A long list draws only the rows in view: go back to where the row was drawn, else look down the list for it.
+  const was = drawnAt.get(id)
+  if ((await link.count()) === 0 && was !== undefined) {
+    await nav.evaluate(async (list, top) => {
+      list.scrollTop = top
+      await new Promise(requestAnimationFrame)
+    }, was)
+  }
+  if ((await link.count()) === 0) {
+    await nav.evaluate((list) => (list.scrollTop = 0))
+    for (let step = 0; step < 400 && (await link.count()) === 0; step++) {
+      const atEnd = await nav.evaluate(async (list) => {
+        const was = list.scrollTop
+        list.scrollTop += list.clientHeight * 0.8
+        await new Promise(requestAnimationFrame)
+        return list.scrollTop === was
+      })
+      if (atEnd) break
+    }
+  }
   await expect(link).toHaveCount(1)
   await link.scrollIntoViewIfNeeded()
+  drawnAt.set(id, await nav.evaluate((list) => list.scrollTop))
   return link
 }
 
 const picks = () => world.held.picks
+
+/** The tab's memory past which the review of 201,000 files is stopped. */
+const REVIEW_CEILING_MB = 2048
+
+/** The whole id of a thread `silt track` printed the end of. */
+async function fullId(short: string, title: string): Promise<string> {
+  const base = new URL(world.url)
+  const token = base.hash.replace('#token=', '')
+  const listed = (await (
+    await fetch(`${base.origin}/api/threads`, { headers: { Authorization: `Bearer ${token}` } })
+  ).json()) as {
+    id: string
+    title?: string
+  }[]
+  const id = (listed.find((thread) => thread.id.endsWith(short)) ?? listed.find((thread) => thread.title?.includes(title)))?.id
+  if (!id) throw new Error(`thread ${short} isn't among the ${listed.length} listed`)
+  return id
+}
 
 /** Ordinary threads in projects, by how many deltas they hold. */
 function ordinary(count: number) {
@@ -385,14 +429,14 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
 
   // Back and forth between two threads as fast as someone comparing them.
   const [a, b] = [threads[1]!, threads[2]!]
-  const linkA = await sidebarLink(page, a.id)
-  const linkB = await sidebarLink(page, b.id)
+  await sidebarLink(page, a.id)
+  await sidebarLink(page, b.id)
   const since = await now(page)
   for (let at = 0; at < 10; at++) {
-    await (at % 2 === 0 ? linkA : linkB).click()
+    await (await sidebarLink(page, (at % 2 === 0 ? a : b).id)).click()
     await page.waitForTimeout(80)
   }
-  const last = await switchTo(page, a.id, () => linkA.click(), false)
+  const last = await switchTo(page, a.id, async () => (await sidebarLink(page, a.id)).click(), false)
   const rapid = await worstInteraction(page, since)
   const rapidBlocked = await blocked(page, since)
   report(
@@ -404,12 +448,15 @@ test('switching thread to thread, cold, warm, rapid, and behind a slow one', asy
   )
 
   // ADR 0127: a click on a small thread right after one on the heaviest, still loading, waits for nothing else.
-  const heavy = await sidebarLink(page, picks().heaviest.id)
-  const small = await sidebarLink(page, picks().small.id)
+  await sidebarLink(page, picks().heaviest.id)
+  await sidebarLink(page, picks().small.id)
   const behind = await switchTo(page, picks().small.id, async () => {
-    await heavy.click()
+    // Both rows are drawn when the list holds them; looking one up again between the clicks would stretch the 30 ms.
+    const nav = page.getByRole('navigation', { name: 'projects' })
+    const small = nav.locator(`a[href*="/t/${picks().small.id}"]`)
+    await (await sidebarLink(page, picks().heaviest.id)).click()
     await page.waitForTimeout(30)
-    await small.click()
+    await ((await small.count()) > 0 ? small : await sidebarLink(page, picks().small.id)).click()
   })
   report('web.real.switch.behind_slow', behind.drawn, 'ms', 200, `small thread clicked 30 ms after the heaviest; ${behind.split}`)
 })
@@ -540,6 +587,152 @@ test('the Changes tab of the heaviest thread, and its largest diff', async ({ pa
   const cdp = await cdpOf(page)
   const mem = await memory(cdp)
   report('web.real.changes.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap`)
+})
+
+test('a thread in a folder of 191,000 files: its Changes and the large scan', async ({ page }) => {
+  test.setTimeout(10 * 60_000)
+  const id = await fullId(world.folder, 'look at the module')
+  const from = ordinary(1)[0]!
+  await open(page, `/t/${from.id}`)
+  await expect(page.getByTestId('history').locator('[data-index]').first()).toBeVisible({ timeout: 120_000 })
+  await settled(page)
+  const link = await sidebarLink(page, id)
+  const timed = await switchTo(page, id, () => link.click(), false)
+  // The Changes tab counts the thread's files once its stats are in.
+  const tab = page.getByRole('tab', { name: /Changes|Files/ })
+  await expect(tab).toContainText('201', { timeout: 120_000 })
+  const counted = (await now(page)) - timed.clicked
+  const since = await now(page)
+  await tab.click()
+  // A file's row, in the list paged by "More files" (today's) or the one drawing only the rows in view (#722).
+  const files = page.getByTestId('diff-by-file')
+  const rows = files.locator(':scope > ul > li, [data-index]')
+  await expect(files.getByRole('button', { name: /^open / }).first()).toBeVisible({ timeout: 120_000 })
+  const listed = (await now(page)) - since
+  const quiet = await settled(page)
+  const opening = await blocked(page, timed.clicked)
+  report('web.real.folder.open', timed.drawn, 'ms', 200, timed.split)
+  const stats = await page.evaluate((clicked) => {
+    const asked = performance
+      .getEntriesByType('resource')
+      .find((entry) => entry.startTime >= clicked && entry.name.includes('/diff/stats')) as PerformanceResourceTiming | undefined
+    return asked
+      ? `diff/stats asked at ${(asked.startTime - clicked).toFixed(0)} ms, answered at ${(asked.responseEnd - clicked).toFixed(0)} ms, ${(asked.decodedBodySize / 1024 / 1024).toFixed(1)} MB`
+      : 'no diff/stats asked'
+  }, timed.clicked)
+  // How many times the page asked for the stats while the first answer was still being counted.
+  const statsAsked = await page.evaluate((clicked) => {
+    const asked = performance
+      .getEntriesByType('resource')
+      .filter((entry) => entry.startTime >= clicked && entry.name.includes('/diff/stats')) as PerformanceResourceTiming[]
+    const first = Math.min(...asked.map((entry) => entry.responseEnd))
+    return { during: asked.filter((entry) => entry.startTime < first).length, all: asked.length }
+  }, timed.clicked)
+  report('web.real.folder.counted', counted, 'ms', 1000, `click to the Changes tab counting its 201,000 files; ${stats}`)
+  report(
+    'web.real.folder.stats_asked',
+    statsAsked.during,
+    'count',
+    2,
+    `diff/stats asked while the first was counting; ${statsAsked.all} in all by the count`,
+  )
+  report(
+    'web.real.folder.listed',
+    listed,
+    'ms',
+    300,
+    `Changes clicked to its first rows; settled after ${(quiet - since).toFixed(0)} ms; ${opening.total.toFixed(0)} ms blocked since the click`,
+  )
+  // Looking through more of them: five pages of "More files", or, where the list draws only the rows in view, 40
+  // wheel notches down it and the rows there drawn.
+  const more = page.getByRole('button', { name: /More files/ })
+  const moreAt = await now(page)
+  if ((await more.count()) > 0) {
+    for (let pages = 0; pages < 5 && (await more.count()) > 0; pages++) await more.click()
+    const paged = await worstInteraction(page, moreAt)
+    report(
+      'web.real.folder.more',
+      paged.duration,
+      'ms',
+      100,
+      `worst of 5 "More files" clicks to paint; ${await rows.count()} rows listed`,
+    )
+  } else {
+    const box = await files.boundingBox()
+    await page.mouse.move((box?.x ?? 0) + (box?.width ?? 0) / 2, Math.min(600, (box?.y ?? 0) + 200))
+    for (let notch = 0; notch < 40; notch++) {
+      await page.mouse.wheel(0, 600)
+      await page.waitForTimeout(16)
+    }
+    // The rows scrolled to hold their files once their page of stats is in, not a placeholder.
+    const filled = await expect
+      .poll(() => files.getByRole('button', { name: /^open / }).count(), { timeout: 30_000 })
+      .toBeGreaterThan(0)
+      .then(() => true)
+      .catch(() => false)
+    const drawnAt = (await now(page)) - moreAt
+    const scrolling = await blocked(page, moreAt)
+    const index = await files.evaluate((list) =>
+      Math.max(0, ...[...list.querySelectorAll('[data-index]')].map((row) => Number((row as HTMLElement).dataset.index))),
+    )
+    report(
+      'web.real.folder.scroll',
+      scrolling.total,
+      'ms',
+      200,
+      `blocked over 40 notches, to row ${index}; ${filled ? `its files drawn ${drawnAt.toFixed(0)} ms after the first notch` : 'its files never drawn'}; ${await rows.count()} rows in the DOM`,
+    )
+  }
+  const card = page.getByText(/One scan took in/)
+  report('web.real.folder.scan', (await card.count()) > 0 ? 0 : 1, 'count', 1, 'the large-scan notice shown (0 when it is)')
+  const cdp = await cdpOf(page)
+  const mem = await memory(cdp)
+  report('web.real.folder.dom', mem.nodes, 'nodes', 20_000, `${mem.heapMb.toFixed(0)} MB heap, tab ${tabMb().toFixed(0)} MB`)
+
+  // The expanded review of the same changes (/t/<id>/review), which crashed the tab on the heaviest thread at the
+  // full scale (#694): its memory and DOM once it settles, or that it crashed.
+  let crashed = false
+  page.on('crash', () => (crashed = true))
+  // A runner has 7 GB: past this the page is closed and the review reported over, rather than taking the run down.
+  let peak = 0
+  let stopped = false
+  const reviewStarted = Date.now()
+  const watch = setInterval(() => {
+    peak = Math.max(peak, tabMb())
+    if (peak > REVIEW_CEILING_MB && !stopped) {
+      stopped = true
+      void page.close()
+    }
+  }, 500)
+  const reviewAt = await now(page)
+  const expand = page.getByRole('button', { name: 'Expand the review' })
+  if ((await expand.count()) > 0) await expand.click()
+  else {
+    const url = new URL(world.url)
+    await page.goto(`${url.origin}/t/${id}/review${url.search}${url.hash}`)
+  }
+  await expect(page)
+    .toHaveURL(/\/review/, { timeout: 60_000 })
+    .catch(() => undefined)
+  const reviewSettled = await settled(page, 1000, 120_000).catch(() => Number.NaN)
+  clearInterval(watch)
+  if (crashed || stopped || Number.isNaN(reviewSettled)) {
+    const why = stopped ? `passed ${REVIEW_CEILING_MB} MB and was closed` : crashed ? 'crashed' : 'stopped answering'
+    const after = ((Date.now() - reviewStarted) / 1000).toFixed(0)
+    report('web.real.folder.review.tab', peak, 'MB', 400, `opening the review, the tab ${why} after ${after} s (#694)`)
+    return
+  }
+  const reviewBlocked = await blocked(page, reviewAt)
+  const reviewMem = await memory(cdp)
+  report(
+    'web.real.folder.review.settled',
+    reviewSettled - reviewAt,
+    'ms',
+    1000,
+    `${reviewBlocked.total.toFixed(0)} ms blocked, longest ${reviewBlocked.longest.toFixed(0)} ms`,
+  )
+  report('web.real.folder.review.tab', Math.max(peak, tabMb()), 'MB', 400, `at most; heap ${reviewMem.heapMb.toFixed(0)} MB`)
+  report('web.real.folder.review.dom', reviewMem.nodes, 'nodes', 20_000, `${reviewMem.listeners} listeners`)
 })
 
 test('search, typed as a person types: the palette, and the Search page', async ({ page }) => {
@@ -700,9 +893,12 @@ test('a live turn streaming into a long open thread', async ({ page }) => {
 
   // The streaming thread is open while someone switches away and back.
   const other = ordinary(1)[0]!
-  const away = await switchTo(page, other.id, async () => (await sidebarLink(page, other.id)).click(), false)
+  // Each link is found, its project unfolded, before the timer starts at the click.
+  const otherLink = await sidebarLink(page, other.id)
+  const away = await switchTo(page, other.id, () => otherLink.click(), false)
   const leaving = await blocked(page, away.clicked)
-  const back = await switchTo(page, liveId, async () => (await sidebarLink(page, liveId)).click(), false)
+  const liveLink = await sidebarLink(page, liveId)
+  const back = await switchTo(page, liveId, () => liveLink.click(), false)
   report(
     'web.real.live.switch',
     Math.max(away.drawn, back.drawn),
@@ -761,7 +957,8 @@ test('moving between screens, and memory over a long session of switching', asyn
       await shown()
     }
     for (const thread of threads) {
-      await switchTo(page, thread.id, () => go(thread), false)
+      const link = await sidebarLink(page, thread.id)
+      await switchTo(page, thread.id, () => link.click(), false)
     }
   }
   await go(threads[0]!)
