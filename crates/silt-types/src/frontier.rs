@@ -8,14 +8,19 @@ use crate::{DeltaId, GitOid};
 /// Stored sorted and deduplicated. Whether the ids form an antichain (none is
 /// an ancestor of another) depends on the causal graph, which this type cannot
 /// see; the causal graph is responsible for producing minimal frontiers.
+///
+/// One id is held inline, as most deltas have one parent: a second made
+/// every delta and graph run 32 bytes larger (ADR 0188).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(from = "SmallVec<[DeltaId; 2]>")]
-pub struct Frontier(SmallVec<[DeltaId; 2]>);
+#[serde(from = "Ids")]
+pub struct Frontier(Ids);
+
+type Ids = SmallVec<[DeltaId; 1]>;
 
 /// Frontiers arrive from other people too, so a received one is sorted and
 /// deduplicated like any other.
-impl From<SmallVec<[DeltaId; 2]>> for Frontier {
-    fn from(ids: SmallVec<[DeltaId; 2]>) -> Self {
+impl From<Ids> for Frontier {
+    fn from(ids: Ids) -> Self {
         ids.into_iter().collect()
     }
 }
@@ -69,7 +74,7 @@ impl Frontier {
 
 impl FromIterator<DeltaId> for Frontier {
     fn from_iter<I: IntoIterator<Item = DeltaId>>(iter: I) -> Self {
-        let mut ids: SmallVec<[DeltaId; 2]> = iter.into_iter().collect();
+        let mut ids: Ids = iter.into_iter().collect();
         ids.sort_unstable();
         ids.dedup();
         Self(ids)

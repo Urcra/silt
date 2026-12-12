@@ -429,11 +429,12 @@ pub(crate) async fn turn(
         Event::Request(Request::Shutdown, reply) => return Ok(Some(reply)),
         Event::Request(request, reply) => core.request(request, reply).await,
         Event::Changed { checkout, paths, noticed, settled } => core.changed(checkout, paths, noticed, settled).await,
-        Event::Loaded { family, result, size, histories } => {
-            core.loaded(family, *result, size, histories);
+        Event::Loaded { family, result, histories } => {
+            core.loaded(family, *result, histories);
             core.take_in_unapplied(family).await;
         }
         Event::HistoryRead { thread, whole, copy } => core.history_read(thread, whole.map(|whole| *whole), copy),
+        Event::HistoryNotKept { thread } => core.history_not_kept(thread),
         Event::Digests => core.take_stale_digest().await,
         Event::FirstCapture { checkout } => core.capture_first(checkout).await,
         Event::LargeChange { checkout } => core.record_large_change(checkout).await,
@@ -483,7 +484,7 @@ pub(crate) async fn turn(
         Event::NotesSettings { server, projects } => core.notes_settings_read(&server, projects),
         Event::Control(event) => core.control_event(event).await,
         Event::RememberClone { cwd } => core.remember_clone(&cwd).await,
-        Event::Job(job) | Event::JobFor { job, .. } => job(core).await,
+        Event::Job { job, .. } | Event::JobFor { job, .. } => job(core).await,
     }
     // What the event asked of checkouts: its own deltas are recorded
     // and told already.
@@ -537,6 +538,7 @@ fn label(event: &Event) -> String {
         Event::Digests => "Digests",
         Event::Loaded { .. } => "Loaded",
         Event::HistoryRead { .. } => "HistoryRead (whole)",
+        Event::HistoryNotKept { .. } => "HistoryNotKept",
         Event::Changed { paths, .. } => return format!("Changed ({} paths)", paths.len()),
         Event::Tick => "Tick",
         Event::FirstCapture { .. } => "FirstCapture",
@@ -562,7 +564,7 @@ fn label(event: &Event) -> String {
         Event::EscalationWaited { .. } => "EscalationWaited",
         Event::Control(_) => "Control",
         Event::RememberClone { .. } => "RememberClone",
-        Event::Job(_) | Event::JobFor { .. } => "Job",
+        Event::Job { name, .. } | Event::JobFor { name, .. } => return format!("Job ({name})"),
         Event::NotesSettings { .. } => "NotesSettings",
     };
     name.to_owned()

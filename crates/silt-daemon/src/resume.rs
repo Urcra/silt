@@ -384,7 +384,9 @@ impl Core {
         // Syncing is the agent's side's; what it pulls reaches this one as
         // anything it commits does.
         if self.side == Some(crate::log_hub::Side::Files) {
-            return self.on_agent(move |agents| Box::pin(async move { agents.catch_up(family).await })).await?;
+            return self
+                .on_agent("resume: catch up", move |agents| Box::pin(async move { agents.catch_up(family).await }))
+                .await?;
         }
         let Some(PullFrom { remote, after, last, .. }) = self.pull_from(family) else {
             return Ok(());
@@ -547,7 +549,7 @@ impl Core {
         // copy meanwhile, rather than after this one.
         if let Some(other) = &self.other {
             let root = repo.root().to_owned();
-            other.send(move |core| {
+            other.send("resume: project family", move |core| {
                 Box::pin(async move {
                     let projected =
                         Repo::discover(&root).map_err(CoreError::from).and_then(|repo| core.project_family(family_id, &repo));
@@ -578,7 +580,9 @@ impl Core {
 
     pub(crate) async fn take_lease(&mut self, thread: ThreadId) -> Result<(), CoreError> {
         if self.side == Some(crate::log_hub::Side::Files) {
-            return self.on_agent(move |agents| Box::pin(async move { agents.take_lease(thread).await })).await?;
+            return self
+                .on_agent("resume: take lease", move |agents| Box::pin(async move { agents.take_lease(thread).await }))
+                .await?;
         }
         let Some(remote) = self.remote_for(thread).cloned() else {
             return Ok(());
@@ -657,7 +661,7 @@ impl Core {
         if self.side == Some(crate::log_hub::Side::Files) {
             let checkout = checkout.to_owned();
             return self
-                .on_agent(move |agents| {
+                .on_agent("resume: restore session", move |agents| {
                     Box::pin(
                         async move { agents.restore_session(thread, family_id, (checkout_id, &checkout), as_fork, target).await },
                     )
@@ -897,7 +901,7 @@ struct PullFrom {
 /// whatever is still missing as it would have.
 pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
     let from = agents
-        .call(move |core| {
+        .call("resume: pull from", move |core| {
             Box::pin(
                 async move { core.find_thread(&selector).ok().and_then(|thread| core.pull_from(core.threads[&thread].family)) },
             )
@@ -915,7 +919,8 @@ pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
         (pages, deltas) = (pages + 1, deltas + page.len());
         let (fetching, after, last) = (remote.clone(), *after, Some(delta.span.first()));
         let next = tokio::spawn(async move { pull_page(&fetching, family, after, last).await });
-        let taken = agents.call(move |core| Box::pin(async move { core.take_page(family, page).await })).await;
+        let taken =
+            agents.call("resume: take page", move |core| Box::pin(async move { core.take_page(family, page).await })).await;
         if !matches!(taken, Ok(Ok(false))) {
             next.abort();
             break;
@@ -925,7 +930,7 @@ pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
             _ => break,
         };
     }
-    let _ = agents.call(move |core| Box::pin(async move { core.save_sync(family).await })).await;
+    let _ = agents.call("resume: save sync", move |core| Box::pin(async move { core.save_sync(family).await })).await;
     if began.elapsed() >= SLOW_PULL_FIRST {
         info!(%family, pages, deltas, ms = began.elapsed().as_millis(), "a thread asked for was pulled ahead of the rest");
     }
