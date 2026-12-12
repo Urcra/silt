@@ -330,20 +330,24 @@ impl Core {
         tokio::spawn(async move {
             // The asked thread forks from its caller's, whose files are
             // recorded first.
-            let _ = files.call(move |core| Box::pin(core.files_recorded(caller))).await;
-            let begun = agents.call(move |core| Box::pin(core.ask_begin(caller, input))).await;
+            let _ = files.call("asks: files recorded", move |core| Box::pin(core.files_recorded(caller))).await;
+            let begun = agents.call("asks: begin", move |core| Box::pin(core.ask_begin(caller, input))).await;
             let asking = match begun {
                 Ok(Ok(Begun::Asking(asking))) => asking,
                 Ok(Ok(Begun::Followed(id))) => {
-                    return agents.send(move |core| Box::pin(async move { core.ask_answered(caller, wait, Ok(id), reply) }));
+                    return agents.send("asks: answered", move |core| {
+                        Box::pin(async move { core.ask_answered(caller, wait, Ok(id), reply) })
+                    });
                 }
                 Ok(Err(error)) | Err(error) => {
-                    return agents.send(move |core| Box::pin(async move { core.ask_answered(caller, wait, Err(error), reply) }));
+                    return agents.send("asks: answered", move |core| {
+                        Box::pin(async move { core.ask_answered(caller, wait, Err(error), reply) })
+                    });
                 }
             };
             let (asked, own, callers) = (asking.asked, asking.own.clone(), asking.caller_checkout.clone());
-            let made = files.call(move |core| Box::pin(core.ask_checkout(asked, own, callers))).await;
-            agents.send(move |core| {
+            let made = files.call("asks: make checkout", move |core| Box::pin(core.ask_checkout(asked, own, callers))).await;
+            agents.send("asks: checkout made", move |core| {
                 Box::pin(async move {
                     let started = match made {
                         Ok(Ok(())) => core.ask_start(*asking).await,
@@ -668,14 +672,14 @@ impl Core {
         let agents = crate::sides::Reach::new(self.events.clone());
         tokio::spawn(async move {
             let taken = files
-                .call(move |core| {
+                .call("asks: take changes", move |core| {
                     Box::pin(async move {
                         core.files_recorded(from).await;
                         core.take_changes(into, from).await
                     })
                 })
                 .await;
-            agents.send(move |core| {
+            agents.send("asks: changes taken", move |core| {
                 Box::pin(async move {
                     let said = match taken {
                         Ok(Ok(files)) => Ok(core.ask_taken(&id, &files)),

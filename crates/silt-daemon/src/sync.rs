@@ -227,7 +227,8 @@ impl Core {
         if !self.is_agents() || std::mem::replace(&mut self.pushes.asked, true) {
             return;
         }
-        let _ = self.events.send(Event::Job(Box::new(|core: &mut Core| Box::pin(core.drive_pushes()))));
+        let _ =
+            self.events.send(Event::Job { name: "sync: push", job: Box::new(|core: &mut Core| Box::pin(core.drive_pushes())) });
     }
 
     /// [`Self::drive_pushes`], `answered` first: a family whose push was
@@ -442,7 +443,7 @@ impl Core {
         for delta in deltas {
             if let Op::Conv(ConvOp::Native { .. }) = &delta.op {
                 for entry in crate::transcripts::all_entries(&mut self.index_transcripts, delta) {
-                    if let Some(body) = entry.searchable_text().filter(|text| !text.trim().is_empty()) {
+                    if let Some(body) = entry.indexed_text().filter(|text| !text.trim().is_empty()) {
                         rows.push(SearchRow {
                             thread: delta.thread,
                             delta: delta.span.first(),
@@ -708,7 +709,7 @@ impl Core {
                 self.save_sync(family.id).await;
             }
         }
-        let before = self.heard().then(|| self.listed_state());
+        let before = self.listing_followed().then(|| self.listed_state());
         let remote_threads: HashSet<_> = listing.threads.iter().map(|thread| thread.id).collect();
         self.follow_trash(&deleted, &purged, &remote_threads, requested).await;
         let homed = self.homed_threads(server);
