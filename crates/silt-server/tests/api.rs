@@ -827,13 +827,24 @@ async fn a_family_let_go_of_loads_again_as_it_was() {
 #[tokio::test]
 async fn a_family_loads_from_its_snapshot_and_what_was_stored_since() {
     let data = tempfile::tempdir().expect("temp dir");
+    std::fs::write(data.path().join("server.toml"), "room_budget_mib = 0\n").expect("writes the config");
     let base = start(data.path()).await;
     let (client, _) = Client::login(data.path(), &base).await;
     let all = deltas(1203);
-    // Past a thousand deltas, the family's snapshot is kept.
+    // A room let go of past a thousand deltas since its snapshot keeps one.
     let reply: PushReply = client.push(all[..1200].to_vec()).await.json().await.expect("push reply");
     assert_eq!(reply.seq, 1200);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let url = format!("sqlite://{}", data.path().join("server.sqlite").display());
+    let mut db = <sqlx::SqliteConnection as sqlx::Connection>::connect(&url).await.expect("connects");
+    let mut kept = None;
+    for _ in 0..100 {
+        kept = sqlx::query_scalar::<_, i64>("SELECT through FROM room_snapshots").fetch_optional(&mut db).await.expect("reads");
+        if kept.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(kept, Some(1200), "the snapshot is kept as the room is let go of");
     client.push(all[1200..1202].to_vec()).await;
 
     let client = Client { base: start(data.path()).await, ..client };
