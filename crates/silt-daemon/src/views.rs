@@ -707,13 +707,18 @@ impl Core {
             None => family.file_at(inode, vv),
         };
         let source_at = |inode: InodeId, vv: &VersionVector| family.content_source_where(inode, |id| seen(vv, id));
+        let now = family.graph().version_vector(family.graph().frontier());
         let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
-            let tree = family.tree().at(|id| seen(vv, id));
-            tree.paths()
-                .into_iter()
-                .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
-                .map(|(path, inode)| (inode, path))
-                .collect()
+            let files = |tree: &silt_crdt::FileTree| -> BTreeMap<InodeId, String> {
+                tree.paths()
+                    .into_iter()
+                    .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+                    .map(|(path, inode)| (inode, path))
+                    .collect()
+            };
+            // The family as it is now needs no copy of its tree: a diff of a
+            // large thread's head would hold two.
+            if hidden.is_none() && *vv == now { files(family.tree()) } else { files(&family.tree().at(|id| seen(vv, id))) }
         };
         let (before_files, after_files) = (files_at(before), files_at(after));
         // A file's content is what its own deltas seen make it: one no delta
