@@ -426,8 +426,8 @@ pub(crate) async fn turn(
         Event::Request(Request::Shutdown, reply) => return Ok(Some(reply)),
         Event::Request(request, reply) => core.request(request, reply).await,
         Event::Changed { checkout, paths, noticed, settled } => core.changed(checkout, paths, noticed, settled).await,
-        Event::Loaded { family, result, size, histories } => {
-            core.loaded(family, *result, size, histories);
+        Event::Loaded { family, result, histories } => {
+            core.loaded(family, *result, histories);
             core.take_in_unapplied(family).await;
         }
         Event::HistoryRead { thread, whole, copy } => core.history_read(thread, whole.map(|whole| *whole), copy),
