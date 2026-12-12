@@ -156,8 +156,12 @@ pub(crate) struct RoomSlot {
     stored: u64,
     /// Through which stored `seq` the family's snapshot goes.
     snapshotted: i64,
+    /// The last stored `seq` the room holds.
+    last: i64,
     /// What it weighs against the budget, as its entry reads it.
     weight: Arc<AtomicU64>,
+    /// What every room held weighs.
+    held: Arc<AtomicU64>,
 }
 
 /// A room in the server's map: its slot, and what letting rooms go of
@@ -192,7 +196,7 @@ const ROOM_UNUSED: Duration = Duration::from_secs(10 * 60);
 const ROOMS_SWEPT_EVERY: Duration = Duration::from_secs(60);
 
 impl RoomSlot {
-    fn new(generation: u64, weight: Arc<AtomicU64>) -> Self {
+    fn new(generation: u64, weight: Arc<AtomicU64>, held: Arc<AtomicU64>) -> Self {
         Self {
             room: Room::new(generation),
             index: index::FamilyIndex::default(),
@@ -202,13 +206,22 @@ impl RoomSlot {
             browsed: Vec::new(),
             stored: 0,
             snapshotted: 0,
+            last: 0,
             weight,
+            held,
         }
+    }
+
+    /// Enough deltas were stored past the family's snapshot to keep one anew.
+    fn snapshot_due(&self) -> bool {
+        usize::try_from(self.last - self.snapshotted).unwrap_or(0) >= SNAPSHOT_EVERY
     }
 
     fn weigh(&self) {
         let copies: u64 = self.browsed.iter().map(|(.., size)| *size).sum();
-        self.weight.store(self.stored + copies, Ordering::Relaxed);
+        let before = self.weight.swap(self.stored + copies, Ordering::Relaxed);
+        self.held.fetch_add(self.stored + copies, Ordering::Relaxed);
+        self.held.fetch_sub(before, Ordering::Relaxed);
     }
 
     /// The deltas `viewer` may read, kept for whoever may read the same
@@ -279,6 +292,8 @@ struct Shared {
     /// What the rooms held may weigh before the least recently used are
     /// let go of.
     room_budget: u64,
+    /// What the rooms held weigh.
+    held: Arc<AtomicU64>,
     waiters: Waiters,
     index: Mutex<Index>,
     /// Held while a push's index rows are written, which happens after the
@@ -356,6 +371,7 @@ impl Server {
                 rooms: RwLock::new(HashMap::new()),
                 started: Instant::now(),
                 room_budget: config.room_budget_mib.saturating_mul(1 << 20),
+                held: Arc::default(),
                 waiters: Waiters::default(),
                 index: Mutex::new(index),
                 indexing: Arc::default(),
@@ -393,7 +409,9 @@ impl Server {
             loop {
                 tokio::time::sleep(ROOMS_SWEPT_EVERY).await;
                 let Some(shared) = swept.upgrade() else { break };
-                Server { shared }.let_go(true).await;
+                let server = Server { shared };
+                server.let_go(true).await;
+                server.snapshot_due().await;
             }
         });
         let blobs = server.shared.blobs.clone();
@@ -1014,14 +1032,15 @@ async fn push(
     let indexed = server.observe(family, &mut slot_ref.index, &stored, through).await;
     slot_ref.stored += stored.iter().map(|delta| silt_log::stored_len(delta) as u64).sum::<u64>();
     slot_ref.weigh();
-    if usize::try_from(through - slot_ref.snapshotted).unwrap_or(usize::MAX) >= SNAPSHOT_EVERY {
-        server.snapshot(family, &slot_ref.room, through);
-        slot_ref.snapshotted = through;
-    }
+    slot_ref.last = through;
     // Taken under the room's lock, so index writes keep the order of
     // their pushes and a purge can't come between.
     let indexing = Arc::clone(&server.shared.indexing).lock_owned().await;
     drop(slot);
+    if server.shared.held.load(Ordering::Relaxed) > server.shared.room_budget {
+        let server = server.clone();
+        tokio::spawn(async move { server.let_go(false).await });
+    }
     let indexer = server.clone();
     tokio::spawn(async move {
         indexer.write_index(&indexed).await;
@@ -1473,7 +1492,7 @@ impl Server {
                     let mut rooms = self.shared.rooms.write().await;
                     let entry = rooms.entry(family).or_insert_with(|| {
                         let weight = Arc::new(AtomicU64::new(0));
-                        let slot = RoomSlot::new(self.shared.generation, Arc::clone(&weight));
+                        let slot = RoomSlot::new(self.shared.generation, Arc::clone(&weight), Arc::clone(&self.shared.held));
                         RoomEntry { slot: Arc::new(Mutex::new(slot)), weight, used: AtomicU64::new(used) }
                     });
                     Arc::clone(&entry.slot)
@@ -1596,6 +1615,21 @@ impl Server {
         Ok(Some(loaded))
     }
 
+    /// Keeps a snapshot of each room held that has many deltas past its
+    /// last, unless someone holds it: rooms in use for long would otherwise
+    /// have one only when let go of.
+    async fn snapshot_due(&self) {
+        let held: Vec<(FamilyId, SharedRoom)> =
+            self.shared.rooms.read().await.iter().map(|(family, entry)| (*family, Arc::clone(&entry.slot))).collect();
+        for (family, slot) in held {
+            let Ok(mut slot) = slot.try_lock() else { continue };
+            if slot.loaded && !slot.retired && slot.snapshot_due() {
+                self.snapshot(family, &slot.room, slot.last);
+                slot.snapshotted = slot.last;
+            }
+        }
+    }
+
     /// Keeps the room's deltas, through stored `seq` `through`, as its
     /// family's snapshot, off the caller's turn.
     fn snapshot(&self, family: FamilyId, room: &Room, through: i64) {
@@ -1630,6 +1664,7 @@ impl Server {
     async fn take_loaded(&self, family: FamilyId, slot: &mut RoomSlot, loaded: Loaded) {
         let Loaded { room, index, digest, rows, stored, last, snapshotted, snapshot_due } = loaded;
         slot.snapshotted = snapshotted;
+        slot.last = last;
         if snapshot_due && rows.is_empty() {
             self.snapshot(family, &room, last);
             slot.snapshotted = last;
@@ -1677,8 +1712,15 @@ impl Server {
             }
             let Ok(mut slot) = entry.slot.try_lock() else { continue };
             slot.retired = true;
+            if slot.snapshot_due() {
+                let (room, last) = (std::mem::take(&mut slot.room), slot.last);
+                let server = self.clone();
+                tokio::task::spawn_blocking(move || server.snapshot(family, &room, last));
+            }
             drop(slot);
-            weight = weight.saturating_sub(entry.weight.load(Ordering::Relaxed));
+            let let_go = entry.weight.swap(0, Ordering::Relaxed);
+            self.shared.held.fetch_sub(let_go, Ordering::Relaxed);
+            weight = weight.saturating_sub(let_go);
             rooms.remove(&family);
             released += 1;
         }

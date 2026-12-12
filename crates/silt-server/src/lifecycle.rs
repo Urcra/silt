@@ -245,6 +245,7 @@ impl Server {
                         slot.index = held;
                         slot.stored = stored;
                         slot.snapshotted = 0;
+                        slot.last = through;
                         slot.views.clear();
                         slot.browsed.clear();
                         slot.weigh();
@@ -255,6 +256,9 @@ impl Server {
                     (None, slot) => {
                         if let Some(slot) = slot {
                             slot.retired = true;
+                            slot.stored = 0;
+                            slot.browsed.clear();
+                            slot.weigh();
                         }
                         dropped.push(family);
                     }
