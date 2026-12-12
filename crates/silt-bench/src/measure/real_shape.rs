@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use exn::{Exn, ResultExt};
@@ -17,10 +19,11 @@ use silt_daemon::protocol::Request;
 use super::daemon::idle;
 use crate::budgets::{
     self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
-    REAL_MEMORY_HEAVIEST, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM,
-    REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_START_AGENT,
-    REAL_START_FILES, REAL_THREADS, Verdict,
+    REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL,
+    REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS,
+    REAL_START_AGENT, REAL_START_FILES, REAL_THREADS, Verdict,
 };
+use crate::cgroup::Limited;
 use crate::daemon::{Daemon, Home};
 use crate::generate::{self, Generated, GeneratedThread, Scale};
 use crate::shape::Profile;
@@ -44,11 +47,15 @@ pub async fn measure(
     fixtures: &Path,
     profile: &Profile,
     scale: Scale,
+    daemon_memory: Option<u64>,
 ) -> Result<Vec<(&'static str, Measured)>, Exn<BenchError>> {
     if scale == Scale::Full {
         eprintln!("silt-bench: the real.* limits are set for the ci scale; at the full scale they only track");
     }
     let (data, generated) = generate::cached(fixtures, profile, scale, silt).await?;
+    if let Some(bytes) = daemon_memory {
+        eprintln!("silt-bench: each measured daemon is held to {:.1} GiB, page cache included", gib(bytes));
+    }
     let picks = Picks::of(profile, &generated)?;
     eprintln!(
         "silt-bench: {} threads, {} deltas; opening the small ({} deltas), typical ({}), heaviest ({}) and longest ({})",
@@ -65,7 +72,7 @@ pub async fn measure(
         let home = Home::new(silt, &run_root);
         copy(&data, &home.data)?;
         let last = start + 1 == STARTS;
-        runs.push(one_start(&home, &picks, last).await?);
+        runs.push(one_start(&home, &picks, last, daemon_memory).await?);
         // The last copy stays for `--keep` to look into.
         if !last {
             fs::remove_dir_all(&run_root).or_raise(|| BenchError("cannot remove a copy of the store".into()))?;
@@ -73,15 +80,27 @@ pub async fn measure(
     }
 
     let mut measured: Vec<(&'static str, Measured)> = Vec::new();
-    let names: Vec<&'static str> = runs[0].times.keys().copied().collect();
+    let mut names: Vec<&'static str> = runs.iter().flat_map(|run| run.times.keys().copied()).collect();
+    names.sort_unstable();
+    names.dedup();
+    // A start whose daemon was killed measured only what came before.
     for name in names {
         let times: Vec<Duration> = runs.iter().filter_map(|run| run.times.get(name).copied()).collect();
-        measured.push((name, Measured::Time(budgets::median(times).expect("measured on every start"))));
+        if let Some(median) = budgets::median(times) {
+            measured.push((name, Measured::Time(median)));
+        }
     }
-    for name in [REAL_MEMORY, REAL_MEMORY_HEAVIEST] {
+    for name in [REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK] {
         let mut bytes: Vec<u64> = runs.iter().filter_map(|run| run.bytes.get(name).copied()).collect();
         bytes.sort_unstable();
-        measured.push((name, Measured::Bytes(bytes[bytes.len() / 2])));
+        if let Some(median) = bytes.get(bytes.len() / 2) {
+            measured.push((name, Measured::Bytes(*median)));
+        }
+    }
+    for (index, run) in runs.iter().enumerate() {
+        if let Some(killed) = &run.killed {
+            eprintln!("silt-bench: on start {}, {killed}", index + 1);
+        }
     }
     if let Some(share) = runs.iter().find_map(|run| run.idle) {
         measured.push((REAL_IDLE, Measured::CoreShare(share)));
@@ -147,6 +166,9 @@ struct Run {
     idle: Option<f64>,
     /// The lines of the daemon's log that say where its time went.
     log: Vec<String>,
+    /// What the daemon was asked when it exited unasked, as the kernel
+    /// kills it when the machine runs out of memory.
+    killed: Option<String>,
 }
 
 /// A fresh copy of the generated data dir, its logs left behind.
@@ -164,10 +186,56 @@ fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
     Ok(())
 }
 
-async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<BenchError>> {
+async fn one_start(home: &Home, picks: &Picks, last: bool, memory: Option<u64>) -> Result<Run, Exn<BenchError>> {
     let mut run = Run::default();
+    let limited = match memory {
+        Some(bytes) => Some(Limited::new(&format!("silt-bench-{}", std::process::id()), bytes)?),
+        None => None,
+    };
     let start = Instant::now();
     let mut daemon = home.spawn()?;
+    if let Some(limited) = &limited {
+        limited.add(daemon.pid())?;
+    }
+    let peak = Peak::watch(daemon.pid());
+    let mut step = "starting";
+    let asked = ask(home, picks, last, start, &mut daemon, &mut run, &mut step).await;
+    let held = peak.stop();
+    match asked {
+        Ok(()) => {
+            run.bytes.insert(REAL_MEMORY_PEAK, peak_resident(daemon.pid()).unwrap_or(held).max(held));
+            Daemon::stop(daemon)?;
+        }
+        Err(error) => match daemon.exited() {
+            Some(status) => {
+                // At least what it held when last looked at.
+                run.bytes.insert(REAL_MEMORY_PEAK, held);
+                let by = match (&limited, memory) {
+                    (Some(limited), Some(bytes)) if limited.oom_kills() > 0 => {
+                        format!(", killed for going over its limit of {:.1} GiB", gib(bytes))
+                    }
+                    _ => String::new(),
+                };
+                run.killed =
+                    Some(format!("the daemon exited ({status}) while {step}, having held at least {:.1} GiB{by}", gib(held)));
+            }
+            None => return Err(error),
+        },
+    }
+    run.log = notable(&home.data.join("logs").join("daemon.jsonl"));
+    Ok(run)
+}
+
+/// Asks what the UI asks, in order, noting in `step` what's being asked.
+async fn ask(
+    home: &Home,
+    picks: &Picks,
+    last: bool,
+    start: Instant,
+    daemon: &mut Daemon,
+    run: &mut Run,
+    step: &mut &'static str,
+) -> Result<(), Exn<BenchError>> {
     daemon.ready()?;
     let url = home.request(&Request::OpenWeb { cwd: None, once: false })?;
     let api = Api::new(url.as_str().ok_or_else(|| fail(format!("the daemon gave no web address: {url}")))?)?;
@@ -186,6 +254,7 @@ async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<Be
         }
     }
     run.bytes.insert(REAL_MEMORY, resident(daemon.pid())?);
+    *step = "opening threads";
     // Threads are opened first, while their families are still unread: the
     // search after reads every family.
     for (pick, cold, warm) in [
@@ -203,12 +272,15 @@ async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<Be
     for (pick, name) in
         [(&picks.small, REAL_CHANGES_SMALL), (&picks.typical, REAL_CHANGES_TYPICAL), (&picks.heaviest, REAL_CHANGES_HEAVIEST)]
     {
+        *step = "showing a thread's changes";
         run.times.insert(name, changes(&api, pick).await?);
     }
     run.bytes.insert(REAL_MEMORY_HEAVIEST, resident(daemon.pid())?);
+    *step = "listing";
     run.times.insert(REAL_THREADS, api.time("/api/threads").await?);
     run.times.insert(REAL_PROJECTS, api.time("/api/projects").await?);
     run.times.insert(REAL_INBOX, api.time("/api/inbox").await?);
+    *step = "searching";
     // The thread list asked once the search is under way waits for nothing
     // the search does (ADR 0176).
     let search = format!("/api/search?q={SEARCHED}");
@@ -221,11 +293,15 @@ async fn one_start(home: &Home, picks: &Picks, last: bool) -> Result<Run, Exn<Be
     run.times.insert(REAL_SEARCH, searched?);
     run.times.insert(REAL_SEARCH_THREADS, meanwhile?);
     if last {
-        run.idle = Some(idle(&daemon)?);
+        *step = "idle";
+        run.idle = Some(idle(daemon)?);
     }
-    Daemon::stop(daemon)?;
-    run.log = notable(&home.data.join("logs").join("daemon.jsonl"));
-    Ok(run)
+    Ok(())
+}
+
+#[expect(clippy::cast_precision_loss, reason = "a size to show")]
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1u32 << 30)
 }
 
 fn api_id(thread: &GeneratedThread) -> String {
@@ -293,14 +369,50 @@ impl Api {
 
 /// The daemon's resident memory.
 fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
-    let status =
-        fs::read_to_string(format!("/proc/{pid}/status")).or_raise(|| BenchError("cannot read the daemon's memory".into()))?;
+    status_bytes(pid, "VmRSS:").ok_or_else(|| fail("the daemon's status has no VmRSS"))
+}
+
+/// The most resident memory the daemon held since it started, as the
+/// kernel counts it.
+fn peak_resident(pid: u32) -> Option<u64> {
+    status_bytes(pid, "VmHWM:")
+}
+
+fn status_bytes(pid: u32, field: &str) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     status
         .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .find_map(|line| line.strip_prefix(field))
         .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
         .map(|kib| kib * 1024)
-        .ok_or_else(|| fail("the daemon's status has no VmRSS"))
+}
+
+/// The daemon's peak resident memory, looked at every so often, so that
+/// what it held is known even once the kernel killed it.
+struct Peak {
+    held: Arc<AtomicU64>,
+    watching: tokio::task::JoinHandle<()>,
+}
+
+impl Peak {
+    const EVERY: Duration = Duration::from_millis(100);
+
+    fn watch(pid: u32) -> Self {
+        let held = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&held);
+        let watching = tokio::spawn(async move {
+            while let Some(peak) = peak_resident(pid) {
+                seen.fetch_max(peak, Ordering::Relaxed);
+                tokio::time::sleep(Self::EVERY).await;
+            }
+        });
+        Self { held, watching }
+    }
+
+    fn stop(&self) -> u64 {
+        self.watching.abort();
+        self.held.load(Ordering::Relaxed)
+    }
 }
 
 /// The lines of the daemon's log that say where a start's time went

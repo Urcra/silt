@@ -4,6 +4,7 @@
 - Date: 2026-12-12
 - Amends: [ADR 0034](0034-performance-budgets.md) (a fixture generated from a profile of a real store)
 - Builds on: [ADR 0037](0037-cloud-machine-budgets.md), [ADR 0126](0126-budgets-for-a-github-actions-runner.md), [ADR 0145](0145-budgets-for-large-working-trees.md), [ADR 0173](0173-the-daemons-log-says-where-its-time-goes.md)
+- Amended by: [ADR 0182](0182-a-ceiling-on-the-daemons-memory.md) (`real.memory.peak`; the generator in a process of its own; a start whose daemon is killed)
 
 ## Context
 The budgets' fixtures (ADR 0034) are built for one thing each: a 100 MB transcript, a 50,000-file repository, a family of ten forks. None looks like a store used for months. The slow start (#631), the slow thread pages (#644) and the slow family loads (#645) were found by hand, on one person's Windows machine, in an 8.4 GB store: 1,168 threads, a family of 417,000 deltas with a 104 MB snapshot, families of gigabytes of tool results, 45 checkouts, a folder of 191,000 files. Finding them meant copying that store to another machine (ADR 0173).

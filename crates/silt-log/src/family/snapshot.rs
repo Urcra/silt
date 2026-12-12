@@ -191,17 +191,7 @@ impl Family {
     /// Takes a snapshot. Its new files are to be stored before it, and
     /// then told to [`Self::snapshot_stored`].
     pub fn snapshot(&mut self) -> Result<TakenSnapshot, postcard::Error> {
-        let mut encoded = Vec::new();
-        let start = self.logged.len();
-        let new = match self.log.since(start) {
-            Some(new) => new,
-            None => &self.log.all()[start..],
-        };
-        for delta in new {
-            encoded.clear();
-            encoded = postcard::to_extend(delta, encoded)?;
-            self.logged.push(Logged { id: delta.span.first(), fingerprint: fingerprint(&encoded) });
-        }
+        self.note_logged()?;
         let rest = Written {
             graph: &self.graph,
             threads: &self.threads,
@@ -213,6 +203,25 @@ impl Family {
         self.tree.seal();
         let data = Read::encode(&self.tree, &self.files.index(&files), &rest)?;
         Ok(TakenSnapshot { data, files })
+    }
+
+    /// Notes what the next snapshot holds of each delta applied since the
+    /// last, as taking it does, so the log can be let go of before then
+    /// without the snapshot reading it back.
+    pub fn note_logged(&mut self) -> Result<(), postcard::Error> {
+        let (log, logged) = (&self.log, &mut self.logged);
+        let start = logged.len();
+        let new = match log.since(start) {
+            Some(new) => new,
+            None => &log.all()[start..],
+        };
+        let mut encoded = Vec::new();
+        for delta in new {
+            encoded.clear();
+            encoded = postcard::to_extend(delta, encoded)?;
+            logged.push(Logged { id: delta.span.first(), fingerprint: fingerprint(&encoded) });
+        }
+        Ok(())
     }
 
     /// Notes that `snapshot`'s new files were stored, read back with `read`,

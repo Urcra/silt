@@ -186,6 +186,7 @@ pub const REAL_SEARCH_THREADS: &str = "real.search.threads";
 pub const REAL_INBOX: &str = "real.inbox";
 pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
+pub const REAL_MEMORY_PEAK: &str = "real.memory.peak";
 pub const REAL_IDLE: &str = "real.idle";
 
 /// What turns the large working trees' budgets enforced (ADR 0145).
@@ -708,6 +709,15 @@ pub const BUDGETS: &[Budget] = &[
         dev: Limit::Bytes(1536 * MIB),
         cloud: Limit::Bytes(1536 * MIB),
         ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    // A ceiling for an 8 GB machine, at any scale (ADR 0182).
+    Budget {
+        name: REAL_MEMORY_PEAK,
+        measures: "the most resident memory the daemon held at any point of a start, search included",
+        dev: Limit::Bytes(1024 * MIB),
+        cloud: Limit::Bytes(1024 * MIB),
+        ci: Limit::Bytes(1024 * MIB),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {
