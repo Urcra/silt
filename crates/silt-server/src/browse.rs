@@ -483,6 +483,10 @@ struct Page {
     offset: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
+    /// The history's version the reader holds: the page starts where it
+    /// changed since, when that's earlier.
+    #[serde(default)]
+    known: Option<usize>,
     /// Entries as they were recorded, with images and long outputs whole.
     #[serde(default)]
     whole: bool,
@@ -544,11 +548,14 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
     let id = crate::id_bytes(thread.0);
     let count = |value: i64| usize::try_from(value).unwrap_or(0);
     let at = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
-    let total =
-        sqlx::query_scalar!(r#"SELECT COALESCE(MAX(idx) + 1, 0) AS "total!: i64" FROM history_entries WHERE thread_id = ?"#, id)
-            .fetch_one(server.db())
-            .await?;
-    let total = count(total);
+    let kept = sqlx::query!(
+        r#"SELECT COALESCE(MAX(idx) + 1, 0) AS "total!: i64", COALESCE(MAX(changed), 0) AS "version!: i64"
+         FROM history_entries WHERE thread_id = ?"#,
+        id
+    )
+    .fetch_one(server.db())
+    .await?;
+    let (total, version) = (count(kept.total), count(kept.version));
     let (offset, limit) = match page.tail {
         Some(tail) => {
             let end = page.before.unwrap_or(total).min(total);
@@ -569,6 +576,22 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
         }
         None => (page.offset.unwrap_or(0).min(total), page.limit.unwrap_or(total)),
     };
+    // As the daemon's `page_range`: from where it changed since `known`, when
+    // that's earlier; a version this server didn't write names nothing kept.
+    let same = match page.known {
+        None => total,
+        Some(known) if known > version => 0,
+        Some(known) => sqlx::query_scalar!(
+            r#"SELECT MIN(idx) AS "first?: i64" FROM history_entries WHERE thread_id = ? AND changed > ?"#,
+            id,
+            at(known)
+        )
+        .fetch_one(server.db())
+        .await?
+        .map_or(total, count),
+    };
+    let offset = offset.min(same).min(total);
+    let limit = limit.min(total - offset);
     let (from, until) = (at(offset), at(offset.saturating_add(limit)));
     let rows = sqlx::query!(
         "SELECT idx, rewound, entry FROM history_entries WHERE thread_id = ? AND idx >= ? AND idx < ? ORDER BY idx",
@@ -595,7 +618,7 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
     .iter()
     .map(|entry| read(entry).map(|entry| silt_proto::view::cut_for_page(&entry)))
     .collect::<Result<Vec<_>, _>>()?;
-    Ok(HistoryPage { thread: thread.to_string(), total, entries, from: Some(offset), version: None, tasks })
+    Ok(HistoryPage { thread: thread.to_string(), total, entries, from: Some(offset), version: Some(version), tasks })
 }
 
 /// A fork's or a thread that pulled's whole history, worked out from what

@@ -2110,4 +2110,47 @@ async fn the_hosted_app_pages_a_threads_history_from_what_the_index_kept() {
     let (_, offset) = alice.get(&format!("/threads/{THREAD}/history?offset=1&limit=2")).await;
     assert_eq!(offset["entries"].as_array().map(Vec::len), Some(2));
     assert_eq!(offset["entries"][0], entries[1]);
+
+    // A page asked for since a version starts where the history changed,
+    // as the daemon's do.
+    let version = whole["version"].as_u64().expect("a version");
+    let since = |known: u64, offset: usize| format!("/threads/{THREAD}/history?offset={offset}&limit=100&known={known}");
+    let (_, unchanged) = alice.get(&since(version, total)).await;
+    assert_eq!((&unchanged["from"], &unchanged["version"]), (&total.into(), &version.into()), "{unchanged}");
+    let family = &mut world.family;
+    let said = applied(
+        family,
+        family.delta(
+            ActorId(1),
+            THREAD,
+            Author::User,
+            17,
+            family.thread_head(THREAD),
+            line(r#"{"type":"user","message":{"role":"user","content":"And the docs"}}"#),
+        ),
+    );
+    assert_eq!(world.alice.push(vec![said]).await, StatusCode::OK);
+    let (_, appended) = alice.get(&since(version, total)).await;
+    assert_eq!(appended["from"], total, "only what was added: {appended}");
+    assert_eq!(appended["entries"].as_array().map(Vec::len), Some(1));
+    let appended_at = appended["version"].as_u64().expect("a version");
+    assert!(appended_at > version);
+    let family = &mut world.family;
+    let rewind = applied(
+        family,
+        family.delta(
+            ActorId(1),
+            THREAD,
+            Author::User,
+            18,
+            family.thread_head(THREAD),
+            Op::Conv(ConvOp::Rewound { to: first.span.first() }),
+        ),
+    );
+    assert_eq!(world.alice.push(vec![rewind]).await, StatusCode::OK);
+    let (_, rewound) = alice.get(&since(appended_at, total + 1)).await;
+    assert_eq!(rewound["from"], 1, "from the first entry the rewind marked: {rewound}");
+    assert!(rewound["entries"][0]["rewound"].as_bool().expect("rewound"));
+    let (_, unknown) = alice.get(&since(u64::from(u32::MAX), total + 1)).await;
+    assert_eq!(unknown["from"], 0, "a version this server didn't write names nothing kept");
 }

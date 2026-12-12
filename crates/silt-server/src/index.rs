@@ -78,11 +78,13 @@ pub(crate) struct ThreadDigest {
     pub(crate) pulled: bool,
     /// Its turns so far.
     pub(crate) turns: usize,
+    /// Counts changes to its own history: entries added, or rewound.
+    pub(crate) history_version: usize,
 }
 
 /// The version of what [`Digest`] holds; a digest of another is worked out
 /// again from its family's deltas.
-pub(crate) const DIGEST_VERSION: i64 = 3;
+pub(crate) const DIGEST_VERSION: i64 = 4;
 
 /// What a title shows of a first prompt.
 pub(crate) fn first_line(prompt: &str) -> String {
@@ -205,11 +207,14 @@ pub(crate) enum Row {
         index: usize,
         delta: DeltaId,
         entry: Box<silt_proto::view::HistoryEntry>,
+        /// The thread's history version it was added at.
+        changed: usize,
     },
     /// Those of a thread's deltas a revert rewound.
     Rewound {
         thread: ThreadId,
         deltas: Vec<DeltaId>,
+        changed: usize,
     },
     /// A turn, commit, fork, merge request or merge, as the graph shows it.
     Graph(Box<GraphEvent>),
@@ -252,12 +257,10 @@ impl Digest {
             rows.push(Row::Blob { blob, family, delta: delta.span.first() });
         }
         let entries_before = held.histories.get(&thread).map_or(0, |history| history.entries.len());
-        if let Op::Conv(conv) = &delta.op {
-            let rewound = held.histories.entry(thread).or_default().take(delta, conv);
-            if emit && !rewound.is_empty() {
-                rows.push(Row::Rewound { thread, deltas: rewound });
-            }
-        }
+        let rewound = match &delta.op {
+            Op::Conv(conv) => held.histories.entry(thread).or_default().take(delta, conv),
+            _ => Vec::new(),
+        };
         if let Op::Merge { mr: None, .. } = delta.op {
             held.histories.entry(thread).or_default().pulled = true;
             own.pulled = true;
@@ -405,13 +408,23 @@ impl Digest {
             }
             _ => None,
         };
+        let entries_after = held.histories.get(&thread).map_or(0, |history| history.entries.len());
+        let mut changed = 0;
+        if entries_after > entries_before || !rewound.is_empty() {
+            let own = self.threads.entry(thread).or_default();
+            own.history_version += 1;
+            changed = own.history_version;
+        }
         if !emit {
             return rows;
         }
         rows.extend(event);
+        if !rewound.is_empty() {
+            rows.push(Row::Rewound { thread, deltas: rewound, changed });
+        }
         if let Some(history) = held.histories.get(&thread) {
             for (index, (id, entry)) in history.entries.iter().enumerate().skip(entries_before) {
-                rows.push(Row::Entry { thread, index, delta: *id, entry: Box::new(entry.clone()) });
+                rows.push(Row::Entry { thread, index, delta: *id, entry: Box::new(entry.clone()), changed });
             }
         }
         rows.insert(0, activity);
@@ -603,8 +616,8 @@ struct Folded<'a> {
     touches: BTreeMap<(ThreadId, &'a str), i64>,
     activity: BTreeMap<ThreadId, Activity<'a>>,
     blobs: Vec<(BlobHash, FamilyId, DeltaId)>,
-    entries: Vec<(ThreadId, usize, DeltaId, &'a silt_proto::view::HistoryEntry)>,
-    rewound: Vec<(ThreadId, DeltaId)>,
+    entries: Vec<(ThreadId, usize, DeltaId, &'a silt_proto::view::HistoryEntry, usize)>,
+    rewound: Vec<(ThreadId, DeltaId, usize)>,
     graph: Vec<&'a GraphEvent>,
 }
 
@@ -631,8 +644,12 @@ fn fold(rows: &[Row]) -> Folded<'_> {
             }
             Row::Merged { thread } => folded.activity.entry(*thread).or_default().merged = true,
             Row::Blob { blob, family, delta } => folded.blobs.push((*blob, *family, *delta)),
-            Row::Entry { thread, index, delta, entry } => folded.entries.push((*thread, *index, *delta, entry)),
-            Row::Rewound { thread, deltas } => folded.rewound.extend(deltas.iter().map(|delta| (*thread, *delta))),
+            Row::Entry { thread, index, delta, entry, changed } => {
+                folded.entries.push((*thread, *index, *delta, entry, *changed));
+            }
+            Row::Rewound { thread, deltas, changed } => {
+                folded.rewound.extend(deltas.iter().map(|delta| (*thread, *delta, *changed)));
+            }
             Row::Graph(event) => folded.graph.push(event),
         }
     }
@@ -683,16 +700,17 @@ pub(crate) async fn write(tx: &mut Transaction<'_, Sqlite>, rows: &[Row]) -> Res
     }
     for entries in folded.entries.chunks(ROWS_PER_INSERT / 2) {
         let mut insert = QueryBuilder::<Sqlite>::new(
-            "INSERT OR REPLACE INTO history_entries (thread_id, idx, delta, opens, task, rewound, entry) ",
+            "INSERT OR REPLACE INTO history_entries (thread_id, idx, delta, opens, task, rewound, entry, changed) ",
         );
-        insert.push_values(entries, |mut row, (thread, index, delta, entry)| {
+        insert.push_values(entries, |mut row, (thread, index, delta, entry, changed)| {
             row.push_bind(crate::id_bytes(thread.0))
                 .push_bind(i64::try_from(*index).unwrap_or(i64::MAX))
                 .push_bind(delta.to_string())
                 .push_bind(silt_proto::view::opens_turn(&entry.kind) && entry.side.is_none())
                 .push_bind(entry.task.is_some())
                 .push_bind(false)
-                .push_bind(serde_json::to_vec(entry).unwrap_or_default());
+                .push_bind(serde_json::to_vec(entry).unwrap_or_default())
+                .push_bind(i64::try_from(*changed).unwrap_or(i64::MAX));
         });
         insert.build().execute(&mut **tx).await?;
     }
@@ -713,11 +731,17 @@ pub(crate) async fn write(tx: &mut Transaction<'_, Sqlite>, rows: &[Row]) -> Res
         });
         insert.build().execute(&mut **tx).await?;
     }
-    for (thread, delta) in &folded.rewound {
-        let (thread, delta) = (crate::id_bytes(thread.0), delta.to_string());
-        sqlx::query!("UPDATE history_entries SET rewound = 1 WHERE thread_id = ? AND delta = ?", thread, delta)
-            .execute(&mut **tx)
-            .await?;
+    for (thread, delta, changed) in &folded.rewound {
+        let (thread, delta, changed) =
+            (crate::id_bytes(thread.0), delta.to_string(), i64::try_from(*changed).unwrap_or(i64::MAX));
+        sqlx::query!(
+            "UPDATE history_entries SET rewound = 1, changed = ? WHERE thread_id = ? AND delta = ?",
+            changed,
+            thread,
+            delta
+        )
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }
