@@ -3882,25 +3882,10 @@ impl Core {
         let Some(bytes) = bundled? else {
             return Ok(());
         };
+        self.push_to_mirror(family_id, thread, repo, commit);
         let blob = self.store.blobs().put(&bytes).await?;
-        self.record_bundled(family_id, thread, repo.root(), commit, blob).await
-    }
-
-    /// Records a bundle of `commit`, made from the clone at `root` and put
-    /// in the blob store as `blob`.
-    pub(crate) async fn record_bundled(
-        &mut self,
-        family_id: FamilyId,
-        thread: ThreadId,
-        root: &Path,
-        commit: GitOid,
-        blob: BlobHash,
-    ) -> Result<(), CoreError> {
-        self.push_to_mirror(family_id, thread, root, commit);
         let actor = self.files_actor(thread);
-        let Some(family) = self.families.get_mut(&family_id) else {
-            return Err(CoreError::Invalid(format!("family {family_id} isn't held to record its bundle in")));
-        };
+        let family = self.families.get_mut(&family_id).expect("thread's family is loaded");
         let op = Op::Git(GitOp::Bundle { commits: vec![commit], blob });
         let delta = family.delta(actor, thread, Author::Import, now_ms(), family.thread_head(thread), op);
         family.apply(delta.clone(), &mut HashMap::new())?;
@@ -4032,12 +4017,12 @@ impl Core {
 
     /// Pushes a commit origin lacks to the server's git mirror, in the
     /// background; the bundle recorded next to it covers a failure.
-    fn push_to_mirror(&self, family: FamilyId, thread: ThreadId, root: &Path, commit: GitOid) {
+    fn push_to_mirror(&self, family: FamilyId, thread: ThreadId, repo: &Repo, commit: GitOid) {
         let Some(remote) = self.remote_of(family) else {
             return;
         };
         let (url, headers) = remote.git_mirror(family);
-        let root = root.to_owned();
+        let root = repo.root().to_owned();
         tokio::task::spawn_blocking(move || {
             let pushed = Repo::discover(&root).map_err(|error| error.to_string()).and_then(|repo| {
                 repo.push_to_mirror(&url, &headers, commit, &thread.to_string()).map_err(|error| error.to_string())

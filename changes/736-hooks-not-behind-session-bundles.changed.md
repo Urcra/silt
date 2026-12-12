@@ -1,1 +1,0 @@
-- When several agents start at once, their hooks no longer wait while git bundles each new session's commit for other machines: the bundle is made off the daemon's turn and recorded once it's ready.
