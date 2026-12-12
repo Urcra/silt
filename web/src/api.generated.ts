@@ -895,7 +895,12 @@ matched: number,
 /**
  * Where in those `stats` starts.
  */
-offset: number, stats: Array<DiffStat>, };
+offset: number, stats: Array<DiffStat>, 
+/**
+ * The diff's files are still being counted: `totals` has only how many
+ * there are, and asking again waits for the rest.
+ */
+counting: boolean, };
 
 export type UnrecordedSizes = { old: number | null, new: number | null, };
 

@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { type DiffSpec, api } from './api'
+import { type DiffSpec, type DiffStatsPage, api } from './api'
 import { MANY_FILES } from './diffParse'
 import { keys } from './query'
 
@@ -31,6 +31,9 @@ export function statsQuery(ask: StatsAsk) {
     queryFn: ({ signal }: { signal: AbortSignal }) =>
       api.diffStats(ask.thread, ask.spec, { offset: page * STATS_PAGE, limit: STATS_PAGE, filter }, signal),
     staleTime: ask.settled ? Infinity : undefined,
+    // A diff too large to read whole answers its first page while its files are counted: asked again, the daemon
+    // answers once they are.
+    refetchInterval: (query: { state: { data?: DiffStatsPage } }) => (query.state.data?.counting ? 100 : false),
     // A filter typed further shows the files it matched until those it matches now are in.
     placeholderData: filter ? keepPreviousData : undefined,
   }

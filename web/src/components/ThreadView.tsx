@@ -1034,7 +1034,7 @@ function TurnBar({
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-2">
         <span className="font-mono text-2xs">
           {facts.join(' · ')}
-          {files && files.files > 0 && (
+          {files && files.files > 0 && !stats.data?.counting && (
             <>
               {' · '}
               <Counts added={files.added} removed={files.removed} />
@@ -2264,7 +2264,7 @@ function ThreadBody({
   const unfold = useCallback(() => setUnfolded(thread), [thread])
   const codeComments = (comments.data ?? []).filter((comment) => comment.location.at !== 'entry' && comment.location.at !== 'doc')
   const counted = stats.data?.totals
-  const totals = counted ? { added: counted.added, removed: counted.removed } : null
+  const totals = counted && !stats.data?.counting ? { added: counted.added, removed: counted.removed } : null
   const allComments = comments.data ?? NO_COMMENTS
   const entryProps = useMemo<EntryProps>(
     () => ({

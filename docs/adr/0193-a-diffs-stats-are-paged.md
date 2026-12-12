@@ -22,6 +22,10 @@ On a machine with 8 GB shared with a browser, an editor and the agent CLI, that 
 
 **The daemon still counts every file once.** Totals need every file's counts. The kept stats (ADR 0169, #657) hold the counted files and their totals, and each ask is answered with the page it names, so another page of the same diff costs a slice rather than a count. Asks that come while a count is under way each wait for that count with their own page. Only the page is serialized: on the 201,000-file thread, 300 files are about 30 KB.
 
+Kept stats answer a diff's first page for 30 s at most, as before (`KEPT_FOR`), since a diff reads things outside the log. A later page or a filtered one is answered from what's kept for the same version of the files however old it is. It lists the files that first page counted, and counting 200,000 again for each page scrolled to took as long as the first count.
+
+**The first page comes before the count.** A diff of more files than one read whole has answers its first page as soon as its files are found, with that page's files counted and `counting: true`. Its `totals` then hold only how many files there are. The page asks again, and that ask waits for the count already under way. So a thread of 200,000 files shows how many it changed and lists its first files while their lines are still being counted.
+
 **The UI draws the rows in view.** `PagedStats` lists a diff's files with a virtualizer in whatever element scrolls around it. It asks for a page of stats only once a row on that page comes into view, and keeps only the pages of rows in view. The Changes panel, a turn's "What this turn changed" and the review route's main pane (`FilesByStats`) use it, and so does the review's sidebar for a diff too large to read whole (`PagedSeenFiles`). The sidebar's filter is asked of the daemon once typing pauses for 200 ms. A diff read whole is listed and drawn as before, from its first page.
 
 **Asked once.** The thread's tab, its panel, its review and the graph read the same first page through one query (`useDiffStats`), keyed by the diff, the filter and the page. The query passes its `AbortSignal`, so a fetch no one shows any more is given up. A view subscribing to a thread's events no longer starts a fetch under way over. The `Refetcher` already let one finish.
@@ -32,6 +36,6 @@ The web API is answered by the daemon whose binary embeds the UI asking it, and 
 
 ## Consequences
 - The Changes tab and review of any thread draw their first screen from one page, and the tab holds the rows on screen, however many files the diff has.
-- The daemon still counts a large diff whole before its first page, so the first count of a thread of 200,000 files still waits for that (#656 makes it cheaper). Pages after the first come from what's kept.
+- A large diff's first page still waits for its files to be found in the files' side's turn (#656 makes that cheaper), but not for their lines to be counted. Its line counts show once they are. Pages after the first come from what's kept.
 - Scrolling far into a large diff asks for each page it passes over. Pages scrolled past are let go of and asked for again if scrolled back to.
 - Jumping to a file of a large diff from the review's sidebar doesn't scroll the main pane to it, as before: only a diff read whole is laid out file by file.

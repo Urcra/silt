@@ -44,6 +44,7 @@ function daemon(stats: DiffStat[], said: string) {
           matched: matched.length,
           offset,
           stats: matched.slice(offset, offset + Number(query.get('limit') ?? 300)),
+          counting: false,
         }
         return new Response(JSON.stringify(page))
       }

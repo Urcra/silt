@@ -305,7 +305,7 @@ function Review({ thread, summary }: { thread: string; summary: ThreadSummary })
         thread={thread}
         summary={summary}
         people={[]}
-        changes={totals ? { added: totals.added, removed: totals.removed } : null}
+        changes={totals && !stats.data?.counting ? { added: totals.added, removed: totals.removed } : null}
         panelOpen={false}
         waiting={status?.state === 'awaiting_input' || status?.state === 'awaiting_permission'}
         onChanges={back}

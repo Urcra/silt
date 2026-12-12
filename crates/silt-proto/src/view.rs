@@ -1320,9 +1320,20 @@ impl StatsPage {
     pub const FIRST: usize = 300;
     pub const MOST: usize = 2000;
 
+    /// How many files it lists at most.
+    pub fn limit(&self) -> usize {
+        self.limit.unwrap_or(Self::FIRST).min(Self::MOST)
+    }
+
+    /// Whether it's a diff's first page, unfiltered: what the counts beside
+    /// a diff read.
+    pub fn is_first(&self) -> bool {
+        self.offset == 0 && self.filter.as_deref().is_none_or(|filter| filter.trim().is_empty())
+    }
+
     /// The page of `stats`, in their order, with what they all add up to.
     pub fn of(&self, stats: &[DiffStat], totals: DiffTotals) -> DiffStatsPage {
-        let limit = self.limit.unwrap_or(Self::FIRST).min(Self::MOST);
+        let limit = self.limit();
         let wanted = self.filter.as_deref().map(str::trim).filter(|wanted| !wanted.is_empty()).map(str::to_lowercase);
         let (matched, listed) = match wanted {
             None => (stats.len(), stats.iter().skip(self.offset).take(limit).cloned().collect()),
@@ -1338,7 +1349,7 @@ impl StatsPage {
                 (matched, listed)
             }
         };
-        DiffStatsPage { totals, matched: matched as u64, offset: self.offset as u64, stats: listed }
+        DiffStatsPage { totals, matched: matched as u64, offset: self.offset as u64, stats: listed, counting: false }
     }
 }
 
@@ -1357,6 +1368,10 @@ pub struct DiffStatsPage {
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub offset: u64,
     pub stats: Vec<DiffStat>,
+    /// The diff's files are still being counted: `totals` has only how many
+    /// there are, and asking again waits for the rest.
+    #[serde(default)]
+    pub counting: bool,
 }
 
 /// A diffed file's sizes, on the sides where it's unrecorded: over the

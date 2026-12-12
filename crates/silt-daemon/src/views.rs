@@ -1124,6 +1124,7 @@ pub(crate) struct FileChange {
 }
 
 /// A changed file whose texts aren't read yet.
+#[derive(Clone)]
 pub(crate) struct ChangeToRead {
     change: FileChange,
     old: Option<FileView>,
