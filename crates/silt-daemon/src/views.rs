@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use silt_agents::{Entry, Transcripts};
 use silt_crdt::{InodeId, InodeKind, VersionVector};
 use silt_log::{
-    Author, Base, BaseText, ConvOp, Delta, Family, FileView, GitOp, Hidden, Hide, HistoryItem, HistorySource, Op, TurnMark,
+    Author, Base, BaseText, ConvOp, Delta, Family, FileView, Hidden, Hide, HistoryItem, HistorySource, Op, ThreadMarks, TurnMark,
 };
 use silt_store::ThreadRecord;
 use silt_types::{BlobHash, DeltaId, FamilyId, Frontier, GitOid, ThreadId};
@@ -657,19 +657,6 @@ impl Core {
         self.changes_in(family_id, before, after, Only::default(), None)
     }
 
-    /// [`Self::changes`] with what `hide` names left out on both sides
-    /// (ADR 0069, ADR 0089).
-    pub(crate) fn changes_hiding(
-        &self,
-        family_id: FamilyId,
-        before: &VersionVector,
-        after: &VersionVector,
-        hide: Hide,
-    ) -> Vec<FileChange> {
-        let hidden = self.families().get(&family_id).and_then(|family| family.hidden(hide));
-        self.changes_in(family_id, before, after, Only::default(), hidden.as_ref())
-    }
-
     /// [`Self::changes`], in path order, only those `only` names, without
     /// the edits in `hidden`.
     fn changes_in(
@@ -689,7 +676,7 @@ impl Core {
     /// [`Self::changes_in`] with the texts still to read: those of git's
     /// and of blobs are read from disk, which for a change of thousands of
     /// files takes a while and needs nothing of the family.
-    fn changes_to_read(
+    pub(crate) fn changes_to_read(
         &self,
         family_id: FamilyId,
         before: &VersionVector,
@@ -707,24 +694,23 @@ impl Core {
             None => family.file_at(inode, vv),
         };
         let source_at = |inode: InodeId, vv: &VersionVector| family.content_source_where(inode, |id| seen(vv, id));
+        let now = family.graph().version_vector(family.graph().frontier());
         let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
-            let tree = family.tree().at(|id| seen(vv, id));
-            tree.paths()
-                .into_iter()
-                .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
-                .map(|(path, inode)| (inode, path))
-                .collect()
+            let files = |tree: &silt_crdt::FileTree| -> BTreeMap<InodeId, String> {
+                tree.paths()
+                    .into_iter()
+                    .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+                    .map(|(path, inode)| (inode, path))
+                    .collect()
+            };
+            // The family as it is now needs no copy of its tree: a diff of a
+            // large thread's head would hold two.
+            if hidden.is_none() && *vv == now { files(family.tree()) } else { files(&family.tree().at(|id| seen(vv, id))) }
         };
         let (before_files, after_files) = (files_at(before), files_at(after));
         // A file's content is what its own deltas seen make it: one no delta
         // between the two versions touched is the same on both sides.
-        let differs = |id: DeltaId| before.contains(id) != after.contains(id);
-        let touched: HashSet<InodeId> = family
-            .log()
-            .iter()
-            .filter(|delta| differs(delta.span.first()) || differs(delta.span.last()))
-            .filter_map(touched_inode)
-            .collect();
+        let touched = family.touched_between(before, after);
         let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
         self.pulse.note("files_compared", inodes.len() as u64);
         let mut changed = Vec::new();
@@ -901,6 +887,11 @@ pub(crate) struct ChangeToRead {
 }
 
 impl ChangeToRead {
+    /// The change, its texts not read yet.
+    pub(crate) fn change(&self) -> &FileChange {
+        &self.change
+    }
+
     /// The change with its texts, each base read once.
     pub(crate) fn read(self, bases: &mut dyn BaseText) -> FileChange {
         let Self { mut change, old, new } = self;
@@ -1202,10 +1193,9 @@ pub(crate) fn diff_base(family: &Family, thread: ThreadId, base: Option<&str>) -
     let in_thread = graph.version_vector(&head);
     // The version at each commit; the files are imported after genesis.
     let commits = || {
-        family.log().iter().filter(|delta| in_thread.contains(delta.span.first())).filter_map(|delta| match &delta.op {
-            Op::Git(GitOp::Genesis { commit, .. }) => Some((imported_version(family, delta.thread), *commit)),
-            Op::Git(GitOp::Committed { commit, .. }) => Some((Frontier::single(delta.span.last()), *commit)),
-            _ => None,
+        family.commit_marks().iter().filter(|mark| in_thread.contains(mark.delta)).map(|mark| {
+            let version = if mark.genesis { imported_version(family, mark.thread) } else { Frontier::single(mark.last) };
+            (version, mark.commit)
         })
     };
     let version = match base {
@@ -1244,12 +1234,7 @@ fn start_version(family: &Family, thread: ThreadId) -> Frontier {
 
 /// The version right after the thread's files were imported.
 fn imported_version(family: &Family, thread: ThreadId) -> Frontier {
-    family
-        .log()
-        .iter()
-        .rev()
-        .find(|delta| delta.thread == thread && delta.author == Author::Import && delta.op.changes_files())
-        .map_or_else(Frontier::root, |delta| Frontier::single(delta.span.last()))
+    family.thread_marks(thread).and_then(ThreadMarks::imported).map_or_else(Frontier::root, Frontier::single)
 }
 
 /// Where the turn from `start` ended, before `next`: at its agent's stop,
@@ -1273,12 +1258,11 @@ fn turn_end(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier
 /// files a thread started from are no turn's change.
 pub(crate) fn prompt_marks(family: &Family, thread: ThreadId) -> Vec<Frontier> {
     let graph = family.graph();
-    let scanned = silt_log::first_scan_end(family.log(), thread);
-    family
-        .conversation(thread)
-        .filter(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })))
-        .map(|delta| graph.minimize(std::iter::once(delta.span.first()).chain(scanned)))
-        .collect()
+    let Some(marks) = family.thread_marks(thread) else {
+        return Vec::new();
+    };
+    let scanned = marks.first_scan_end();
+    marks.prompts().iter().map(|prompt| graph.minimize(std::iter::once(*prompt).chain(scanned))).collect()
 }
 
 /// An image's, a video's or a sound's media type by its file's extension.

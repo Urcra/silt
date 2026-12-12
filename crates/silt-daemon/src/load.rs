@@ -115,12 +115,50 @@ async fn unread(store: &Store, family_id: FamilyId, snapshot: &Snapshot, repo: &
     };
     let read = read_covered(store.delta_reader().clone(), family_id, covered, last);
     let files = Some(file_reader(store));
-    let Ok(mut family) = Family::from_snapshot_unread(&snapshot.data, snapshot.format, covered, last, read, files) else {
+    let family = match Family::from_snapshot_unread(&snapshot.data, snapshot.format, covered, last, read, files) {
+        Ok(family) => Ok(family),
+        // Taken before marks were kept: they're found from the deltas a
+        // chunk at a time when first needed, rather than keeping the whole
+        // log for them, and the snapshot is taken again once they are, as
+        // an outdated one is (#710).
+        Err(silt_log::SnapshotError::Unmarked) => {
+            let marking = store.delta_reader().clone();
+            let marks: silt_log::ReadMarks = Arc::new(move || {
+                marks_of(&marking, family_id, covered).unwrap_or_else(|error| {
+                    warn!(%error, "could not read the stored deltas to find a family's marks");
+                    silt_log::Marks::default()
+                })
+            });
+            let read = read_covered(store.delta_reader().clone(), family_id, covered, last);
+            Family::from_snapshot_unread_marked(
+                &snapshot.data,
+                snapshot.format,
+                covered,
+                last,
+                read,
+                Some(file_reader(store)),
+                marks,
+            )
+        }
+        Err(error) => Err(error),
+    };
+    let Ok(mut family) = family else {
         return Ok(None);
     };
     apply_stored(&mut family, after.collect(), &mut RepoBases::new(repo, store.blobs()));
     let outdated = is_outdated(Some(snapshot));
     Ok(Some(Loaded::Projected { family: Box::new(family), covered, outdated }))
+}
+
+/// The marks of the family's first `covered` stored deltas, streamed a page
+/// at a time: a long family's log decoded whole is gigabytes.
+fn marks_of(reader: &DeltaReader, family_id: FamilyId, covered: usize) -> Result<silt_log::Marks, CoreError> {
+    let mut marks = silt_log::Marks::default();
+    let end = i64::try_from(covered).unwrap_or(i64::MAX);
+    for delta in reader.deltas(family_id, 0..end) {
+        marks.record(&delta?);
+    }
+    Ok(marks)
 }
 
 /// Reads the family's first `covered` stored deltas again from the store,
@@ -186,6 +224,9 @@ pub(crate) fn replay(
 
 #[cfg(test)]
 mod tests {
+    /// More deltas than one stored page holds, so the marks are read across pages.
+    const MORE_THAN_A_PAGE: usize = 4106;
+
     use std::collections::HashMap;
 
     use silt_crdt::{InodeId, InodeKind, Parent, TextOp};
@@ -418,6 +459,60 @@ mod tests {
         assert_eq!(grown.version(), whole.version());
         assert_eq!(grown.entries(), whole.entries(), "read on as read whole");
         assert!(!family.log_decoded());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_taken_before_marks_is_read_without_keeping_the_log() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path()).await.expect("opens");
+        let family_id = FamilyId(8);
+        let repo_dir = tempfile::tempdir().expect("temp dir");
+        let repo = Repo::init(repo_dir.path()).expect("inits");
+        let thread = silt_store::ThreadRecord {
+            id: ThreadId(1),
+            family: family_id,
+            repo_root: repo_dir.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let stored = typed(MORE_THAN_A_PAGE);
+        store.append_deltas(family_id, &stored).await.expect("stores");
+        let (mut family, _) = replay(None, stored.clone(), &mut HashMap::new(), None);
+        save_snapshot(&store, family_id, &mut family).await.expect("saves");
+        // As format 7 wrote it: the same, without the marks after the rest.
+        let mut marks = silt_log::Marks::default();
+        for delta in &stored {
+            marks.record(delta);
+        }
+        let saved = store.snapshot(family_id).await.expect("reads").expect("saved");
+        let unmarked = saved.data.len() - postcard::to_allocvec(&marks).expect("encodes").len();
+        let before = Snapshot { format: SNAPSHOT_FORMAT - 1, covers: saved.covers, data: saved.data[..unmarked].to_vec() };
+        store.put_snapshot_with_states(family_id, &before, &[]).await.expect("stores");
+
+        let load = || async {
+            let Loaded::Projected { family, covered, outdated } =
+                family_unread(&store, family_id, Some(&repo)).await.expect("loads")
+            else {
+                panic!("a family with a clone is projected");
+            };
+            (family, covered, outdated)
+        };
+        let thread = ThreadId(1);
+        let (loaded, covered, outdated) = load().await;
+        assert_eq!((covered, outdated), (stored.len(), true), "read from its snapshot, to take again");
+        assert!(!loaded.marks_known(), "its marks are found when first asked for");
+        assert_eq!(loaded.thread_marks(thread), family.thread_marks(thread), "found from the store a chunk at a time");
+        assert!(!loaded.log_decoded(), "the log is left unread");
+        assert_eq!(text(&loaded), Some(FileView::Text("x".repeat(MORE_THAN_A_PAGE))));
+
+        // As a tick finds them, off the turn, and hands them over.
+        let (mut loaded, ..) = load().await;
+        let (marked, read) = loaded.marks_reader().expect("still to find");
+        loaded.give_marks(marked, read());
+        assert!(loaded.marks_known() && !loaded.log_decoded());
+        assert_eq!(loaded.thread_marks(thread), family.thread_marks(thread));
     }
 
     #[tokio::test]
