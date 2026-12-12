@@ -370,12 +370,38 @@ impl Core {
 
     /// The files' side's last part: the clone's HEAD kept as a bundle, for
     /// another machine to get from the server (ADR 0009).
+    ///
+    /// Git takes a quarter of a second to bundle even a small clone, and a
+    /// hook of every session waits behind the files' side's turns: the
+    /// bundle is made and stored off the turn, and recorded in one of its
+    /// own once it's there.
     pub(crate) async fn bundle_placed(&mut self, placed: &Placed) -> Result<(), CoreError> {
         let Some(commit) = placed.head else {
             return Ok(());
         };
-        let repo = Repo::discover(&placed.clone)?;
-        self.record_bundle(placed.family, placed.thread, &repo, commit, &[]).await
+        let (family, thread, root) = (placed.family, placed.thread, Repo::discover(&placed.clone)?.root().to_owned());
+        let (blobs, events) = (self.store.blobs().clone(), self.events.clone());
+        tokio::spawn(async move {
+            let from = root.clone();
+            let bundled = match tokio::task::spawn_blocking(move || Repo::discover(&from)?.bundle(commit, &[])).await {
+                Ok(Ok(Some(bytes))) => blobs.put(&bytes).await.map_err(CoreError::from),
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => Err(error.into()),
+                Err(error) => Err(error.into()),
+            };
+            let blob = match bundled {
+                Ok(blob) => blob,
+                Err(error) => return warn!(%error, "could not keep the clone's commit for other machines"),
+            };
+            let _ = events.send(Event::Job(Box::new(move |core| {
+                Box::pin(async move {
+                    if let Err(error) = core.record_bundled(family, thread, &root, commit, blob).await {
+                        warn!(%error, "could not keep the clone's commit for other machines");
+                    }
+                })
+            })));
+        });
+        Ok(())
     }
 
     /// Records that the session runs in the cloud, once per thread.
