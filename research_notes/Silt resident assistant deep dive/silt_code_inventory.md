@@ -170,7 +170,7 @@ Silt already has four separate hand-written loops that start an agent outside a 
 - **How invasive the third authority is.**
   - Socket: one new enum value and one arm in `serve_as` (2 sites), plus a way for the assistant's MCP server to connect as that authority. Options: a third listener (as `listen_for_agents`), or a token wrapper like `Scoped` on the agents' socket.
   - Core: `self.scope` works by filtering inside handlers, and only three call sites honour it. Every read handler the assistant may call must learn the filter. The cheapest uniform place is at the response: filter `Threads` by `ThreadSummary.workspace`; resolve a thread selector through `find_thread` (already scoped at `core.rs:3845`), which covers every per-thread read and action; filter `MrList` by the target thread's family; `Graph` by family; `Projects` by `project_workspace`; `Inbox` by each entry's thread; `Devices` by the workspace's server binding; `AgentUsage` by the workspace's env (which picks the agent's home).
-  - `find_thread` being scoped is the load-bearing piece: about 150 variants name a thread by selector.
+  - `find_thread` being scoped is the load-bearing piece: 128 of the 270 variants carry a `thread` field (counted in `protocol.rs:57-1549`), and the handlers I read resolve it through `find_thread` (`crates/silt-daemon/src/core.rs:3838-3846`), which already applies `self.in_scope(record.family)`. I did not check all 128.
 - **A sandboxed thread run must not be able to pose as the assistant.** The assistant's token has to be a different kind from a run token (a different table or a `kind` column), or a thread's agent holding its run token could ask for assistant-class requests.
 - **Unsandboxed agents can already reach the main socket.** Any agent not in Silt's sandbox can run `silt` or open the socket with the person's uid, so `Authority::Person` is reachable from an unsandboxed assistant session. The classification only binds a session that is sandboxed, which ties this question to KQ1's.
 
@@ -249,6 +249,7 @@ Silt already has four separate hand-written loops that start an agent outside a 
 - I did not read `web/src/components/Workspaces.tsx` or `AutoSettings.tsx` to describe how person-versus-org rules are drawn; I only confirmed they are the two components that touch these fields.
 - Whether an older server rejects or drops an unknown `Policy` field was not tested; the inference rests on `serde_json::from_str(..).unwrap_or_default()` and the absence of a `deny_unknown_fields` attribute on `Policy` (`crates/silt-workspace/src/policy.rs:84-88`).
 - How host widenings are asked (as opposed to folders and plugin calls) was not traced; `Access` shows "what the gateway refused" but I found no request that grants a host to a running thread.
+- ADR 0102 names the folder tool `silt_folder_request`, but a search of `crates/` finds no tool of that name; I did not locate the code path by which an agent asks for a folder, only where grants are kept (`folders.rs`) and answered (`ApprovalAnswer`).
 
 ## 4. The stream and the memory as reserved projects
 
@@ -342,7 +343,7 @@ Almost every fact of the model-free digest is already computed for a view, most 
 - `Digest { log_len, threads: HashMap<ThreadId, ThreadDigest>, requests, graph }`, `DIGEST_FORMAT = 1`, stored as `family_digests`. — `crates/silt-daemon/src/digest.rs:19-41`, `crates/silt-store/migrations/20261123200738_family_digests.up.sql:4`
 - ADR 0116: startup "loads threads, checkouts, sync states and digests, and no family"; families unload after 30 minutes unused or past `SILT_FAMILY_BUDGET_MB` (1024). — `docs/adr/0116-memory-that-follows-the-work.md` (Decision)
 - Reading a thread's history (`HistoryRead`) names a family and loads it if it isn't held. — same ADR ("Families load when something names them")
-- The existing MCP tools (25 names in `silt-mcp`, plus the memory three and folder and plugin tools added by the CLI backend): `silt_history_read`, `silt_history_search`, `silt_thread_search`, `silt_file_history`, `silt_fork_read`, `silt_in_flight`, `silt_agents`, `silt_message`, `silt_askable`, `silt_ask`, `silt_ask_wait`, `silt_ask_stop`, `silt_ask_take`, `silt_escalate`, `silt_skills`, `silt_use_skill`, `silt_show`, the `silt_artifact*` family. — `crates/silt-mcp/src/lib.rs:78-407`, `crates/silt-cli/src/mcp.rs:254-284`
+- The existing MCP tools (25 names in `silt-mcp`, plus `silt_memory_search`, `silt_memory_read`, `silt_memory_write` and `silt_plugin_wait` and the plugins' own tools added by the CLI backend): `silt_history_read`, `silt_history_search`, `silt_thread_search`, `silt_file_history`, `silt_fork_read`, `silt_in_flight`, `silt_agents`, `silt_message`, `silt_askable`, `silt_ask`, `silt_ask_wait`, `silt_ask_stop`, `silt_ask_take`, `silt_escalate`, `silt_skills`, `silt_use_skill`, `silt_show`, the `silt_artifact*` family. — `crates/silt-mcp/src/lib.rs:78-407`, `crates/silt-cli/src/mcp.rs:254-284`
 - Tool answers are capped at `MAX_OUTPUT` 64 KiB. — `crates/silt-mcp/src/lib.rs:11-12`
 
 ### Inferences
