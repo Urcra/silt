@@ -356,8 +356,11 @@ async fn turns(
                 Some(event) => event,
                 None => return Ok(None),
             },
+            // Sync's background work last: a command, a hook or the other
+            // side waits for none of it (#745).
+            Some(event) = core.background.receiver.recv() => event,
         };
-        let queued = inbox.len() + core.views.receiver.len();
+        let queued = inbox.len() + core.views.receiver.len() + core.background.receiver.len();
         let what = label(&event);
         if let Some(idle) = idle {
             idle.store(core.idle(), Ordering::Relaxed);
