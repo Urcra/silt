@@ -282,6 +282,11 @@ impl Index {
         self.targets.get(&mr).copied()
     }
 
+    /// The merge request a page names by its short id, with its target.
+    pub(crate) fn request_named(&self, short: &str) -> Option<(DeltaId, ThreadId)> {
+        self.targets.iter().find(|(mr, _)| crate::browse::short(**mr) == short).map(|(mr, target)| (*mr, *target))
+    }
+
     /// The thread's deltas told in a number, as a device's
     /// [`silt_log::ThreadMarks::digest`] tells those it holds.
     pub(crate) fn thread_digest(&self, thread: ThreadId) -> u64 {

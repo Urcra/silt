@@ -333,34 +333,11 @@ async fn mr_details(
         }
         return Ok(Json(details));
     }
-    let (_, request, _) = crate::browse::seen_request(&server, browser.user, &id).await?;
-    // A view with nothing left out is the one devices hand over.
-    let kept = if hide_git || hide_others { None } else { server.shared.kept_mr_views.lock().await.get(request.id) };
-    let holds = match &kept {
-        Some(_) => kept_view(&server, &request).await,
+    // The person sees it, as it was found among what they read.
+    let found = server.shared.index.lock().await.request_named(&own.mr.id);
+    let view = match found {
+        Some((mr, target)) => mr_view(&server, browser, (mr, target, own.mr.status == "open"), (hide_git, hide_others)).await?,
         None => None,
-    };
-    let key = MrView { user: browser.user, mr: request.id.to_string(), hide_git, hide_others };
-    let cached =
-        server.shared.mr_views.lock().await.get(&key).filter(|(at, _)| at.elapsed() < MR_VIEW_FOR).map(|(_, view)| view.clone());
-    let view = match (holds, cached) {
-        (Some(kept), _) => Some(kept_details(&server, browser.user, request.id, &kept).await?),
-        (None, Some(view)) => Some(view),
-        (None, None) => {
-            let command = RemoteCommand::MrShow { mr: request.id.to_string(), hide_git, hide_others };
-            let asked = ask_any_device(&server, browser, request.target, command).await;
-            match asked {
-                Ok(view) => {
-                    server.shared.mr_views.lock().await.insert(key, (std::time::Instant::now(), view.clone()));
-                    Some(view)
-                }
-                // Changes a device computed earlier beat none.
-                Err(_) => match &kept {
-                    Some(kept) => Some(kept_details(&server, browser.user, request.id, kept).await?),
-                    None => None,
-                },
-            }
-        }
     };
     if let Some(view) = view {
         for field in ["diff", "conflicts", "files", "binary_conflicts"] {
@@ -371,6 +348,41 @@ async fn mr_details(
         silt_proto::view::brief_mr(&mut details);
     }
     Ok(Json(details))
+}
+
+/// A merge request's changes, as the server kept them while they hold,
+/// else as one of the person's devices shows them (ADR 0192).
+async fn mr_view(
+    server: &Server,
+    browser: Browser,
+    (mr, target, open): (DeltaId, ThreadId, bool),
+    (hide_git, hide_others): (bool, bool),
+) -> Result<Option<Value>, Refused> {
+    // A view with nothing left out is the one devices hand over.
+    let kept = if hide_git || hide_others { None } else { server.shared.kept_mr_views.lock().await.get(mr) };
+    if kept.is_some()
+        && let Some(holds) = kept_view(server, mr, target, open).await
+    {
+        return Ok(Some(kept_details(server, browser.user, mr, &holds).await?));
+    }
+    let key = MrView { user: browser.user, mr: mr.to_string(), hide_git, hide_others };
+    let cached =
+        server.shared.mr_views.lock().await.get(&key).filter(|(at, _)| at.elapsed() < MR_VIEW_FOR).map(|(_, view)| view.clone());
+    if cached.is_some() {
+        return Ok(cached);
+    }
+    let command = RemoteCommand::MrShow { mr: mr.to_string(), hide_git, hide_others };
+    match ask_any_device(server, browser, target, command).await {
+        Ok(view) => {
+            server.shared.mr_views.lock().await.insert(key, (std::time::Instant::now(), view.clone()));
+            Ok(Some(view))
+        }
+        // Changes a device computed earlier beat none.
+        Err(_) => match &kept {
+            Some(kept) => Ok(Some(kept_details(server, browser.user, mr, kept).await?)),
+            None => Ok(None),
+        },
+    }
 }
 
 #[derive(Deserialize)]
@@ -488,14 +500,10 @@ async fn keep_view(
 /// The view kept of `request`, when it's of the request as the server
 /// holds it: of its target's deltas while it's open, or once it no longer
 /// is.
-async fn kept_view(server: &Server, request: &silt_log::MergeRequest) -> Option<Arc<KeptMrView>> {
-    let kept = server.shared.kept_mr_views.lock().await.get(request.id)?;
-    let open = request.status == silt_log::MrStatus::Open;
-    let holds = if open {
-        kept.open && kept.target_digest == server.shared.index.lock().await.thread_digest(request.target)
-    } else {
-        !kept.open
-    };
+async fn kept_view(server: &Server, mr: DeltaId, target: ThreadId, open: bool) -> Option<Arc<KeptMrView>> {
+    let kept = server.shared.kept_mr_views.lock().await.get(mr)?;
+    let holds =
+        if open { kept.open && kept.target_digest == server.shared.index.lock().await.thread_digest(target) } else { !kept.open };
     holds.then_some(kept)
 }
 
