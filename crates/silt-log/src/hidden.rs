@@ -126,7 +126,7 @@ mod tests {
         let counted = Arc::clone(&reads);
         let read: crate::ReadCovered = Box::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
-            vec![said]
+            vec![said.clone()]
         });
         let unread =
             crate::Family::from_snapshot_unread(&snapshot.data, crate::SNAPSHOT_FORMAT, 1, last, read, Some(files.reader()))
