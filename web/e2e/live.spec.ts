@@ -95,15 +95,15 @@ test('two people edit one thread live, see each other and their drafts', async (
   await alice.getByTestId('editor').locator('.cm-content').click()
   await alice.keyboard.press('ControlOrMeta+Home')
   await alice.keyboard.type('// alice was here\n')
-  await expect(bob.getByTestId('editor')).toContainText('// alice was here', { timeout: 15_000 })
+  await expect(bob.getByTestId('editor')).toContainText('// alice was here')
 
   await bob.getByTestId('editor').locator('.cm-content').click()
   await bob.keyboard.press('ControlOrMeta+End')
   await bob.keyboard.type('fn bob() {}\n')
-  await expect(alice.getByTestId('editor')).toContainText('fn bob() {}', { timeout: 15_000 })
+  await expect(alice.getByTestId('editor')).toContainText('fn bob() {}')
 
   await expect
-    .poll(() => readFileSync(join(live.work, 'alice', 'repo', 'src', 'main.rs'), 'utf8'), { timeout: 15_000 })
+    .poll(() => readFileSync(join(live.work, 'alice', 'repo', 'src', 'main.rs'), 'utf8'))
     .toBe('// alice was here\nfn main() {}\nfn farewell() {}\nfn bob() {}\n')
 
   await bob.getByLabel('draft').fill('now add tests for bob')
@@ -129,7 +129,7 @@ test('following a co-viewer shows their file and line', async ({ browser }) => {
   await alice.getByRole('button', { name: 'Follow bob' }).click()
   await expect(alice.getByTestId('editor').locator('.cm-activeLine')).toHaveText('fn farewell() {}')
   await bob.keyboard.press('ArrowUp')
-  await expect(alice.getByTestId('editor').locator('.cm-activeLine')).toHaveText('fn main() {}', { timeout: 10_000 })
+  await expect(alice.getByTestId('editor').locator('.cm-activeLine')).toHaveText('fn main() {}')
 
   await alice.getByRole('button', { name: 'Stop following bob' }).click()
   await expect(alice.getByRole('button', { name: 'Follow bob' })).toBeVisible()
@@ -151,14 +151,20 @@ test("an agent started from the web UI takes everyone's drafts and asks before e
   await expect(alice.getByTestId('drafts')).toContainText('bob is drafting: mind the tests')
 
   // The preset picked counts at once, even while the daemon is still taking it: starting the agent then starts it there.
+  // Its answer is held until the agent has been asked to start, however long that takes.
+  let answerPreset = () => {}
+  const presetHeld = new Promise<void>((resolve) => {
+    answerPreset = resolve
+  })
   await alice.route('**/agent/preset', async (route) => {
     const taken = await route.fetch()
-    await new Promise((resolve) => setTimeout(resolve, 1500))
+    await presetHeld
     await route.fulfill({ response: taken })
   })
   await pick(alice, 'permissions', 'ask_for_everything')
   await pick(alice, 'agent to start', { label: 'Fake agent' })
   await alice.getByLabel('draft').press('Enter')
+  answerPreset()
   await expect(alice.getByTestId('agent-state')).toHaveText('Fake agent is ready')
   await alice.unrouteAll({ behavior: 'wait' })
   await expect(bob.getByTestId('agent-state')).toHaveText("alice's Fake agent is ready")
@@ -170,20 +176,24 @@ test("an agent started from the web UI takes everyone's drafts and asks before e
   await expect(alice.getByText('not now')).toBeVisible()
   await expect(alice.getByLabel('draft')).toHaveValue('add acp')
   await expect(alice.getByTestId('sending')).toHaveCount(0)
-  // The prompt shows as sent at once, while the daemon takes its time.
+  // The prompt shows as sent at once, while the daemon takes its time: held until it has shown.
   await alice.unroute('**/agent/prompt')
+  let sendPrompt = () => {}
+  const promptHeld = new Promise<void>((resolve) => {
+    sendPrompt = resolve
+  })
   await alice.route('**/agent/prompt', async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 2000))
+    await promptHeld
     await route.fallback()
   })
   await alice.getByLabel('draft').press('Enter')
-  await expect(alice.getByTestId('sending')).toHaveText('add acp', { timeout: 1000 })
+  await expect(alice.getByTestId('sending')).toHaveText('add acp')
   await expect(alice.getByLabel('draft')).toHaveValue('')
   await expect(alice.getByText('not now')).toHaveCount(0)
+  sendPrompt()
   await alice.unroute('**/agent/prompt')
   const asked = alice.getByRole('group', { name: 'permission' })
-  // The prompt was held back 2 s above, and a loaded machine takes a while more to bring the agent's ask.
-  await expect(asked).toContainText('Edit src/main.rs', { timeout: 15000 })
+  await expect(asked).toContainText('Edit src/main.rs')
   await expect(alice.getByTestId('agent-state')).toHaveText('Fake agent is waiting for your permission')
   await expect(alice.getByRole('region', { name: 'needs you' })).toContainText('asks to run')
   await asked.getByRole('button', { name: 'Allow' }).click()
@@ -195,7 +205,7 @@ test("an agent started from the web UI takes everyone's drafts and asks before e
   await expect(reply).toContainText('bob: mind the tests')
   await expect(alice.getByText('add acp', { exact: true })).toBeVisible()
   await expect(bob.getByLabel('draft')).toHaveValue('')
-  await expect(bob.getByTestId('editor')).toContainText('fn acp() {}', { timeout: 15_000 })
+  await expect(bob.getByTestId('editor')).toContainText('fn acp() {}')
 
   await stopAgent(alice)
   await expect(alice.getByPlaceholder('Ask for the next step; sending starts the agent')).toBeVisible()
@@ -262,7 +272,7 @@ test("an agent started from the web UI takes everyone's drafts and asks before e
       return turn ? ((await get(`diff?turn=${turn.number}`)) as string) : 'no such turn'
     }, live.thread)
   // The agent's reply can come before the daemon records its edit.
-  await expect.poll(changed, { timeout: 15_000 }).toContain('+fn acp() {}')
+  await expect.poll(changed).toContain('+fn acp() {}')
   await alice.context().close()
   await bob.context().close()
 })
@@ -274,7 +284,7 @@ async function startInNewThread(page: Page, agent: string) {
   await pick(page, 'agent to start', { label: agent })
   await page.getByLabel('first prompt').press('Enter')
   // Making the worktree and starting the agent take more than the default 5 s under the gate's load.
-  await expect(page.getByTestId('agent-state')).toHaveText(`${agent} is ready`, { timeout: 20_000 })
+  await expect(page.getByTestId('agent-state')).toHaveText(`${agent} is ready`)
 }
 
 test('the server-hosted app shows an agent waiting on the machine running it', async ({ browser }) => {
@@ -317,7 +327,7 @@ test('the server-hosted app shows an agent waiting on the machine running it', a
   await there.getByLabel('draft').fill('Ask me from the browser')
   await there.getByLabel('draft').press('Enter')
   const question = there.getByRole('region', { name: 'question' }).last()
-  await expect(question).toContainText('waiting on you', { timeout: 15_000 })
+  await expect(question).toContainText('waiting on you')
   await question.getByRole('radio', { name: /Chunks completed/ }).click()
   await expect(machine.getByText('Counting chunks.')).toBeVisible()
   await expect(async () => {
@@ -356,7 +366,7 @@ test('the server-hosted app continues a thread on a chosen device', async ({ bro
 
   await there.getByLabel('draft').fill('second turn')
   await there.getByLabel('draft').press('Enter')
-  await expect(machine.getByText(/^Done: [\s\S]*second turn$/)).toBeVisible({ timeout: 15_000 })
+  await expect(machine.getByText(/^Done: [\s\S]*second turn$/)).toBeVisible()
   await stopAgent(there)
   await expect(machine.getByPlaceholder('Ask for the next step; sending starts the agent')).toBeVisible()
   await machine.context().close()
@@ -384,12 +394,12 @@ test("another of Alice's machines directs the agent running on the first, throug
   }).toPass({ timeout: 20_000 })
   await laptop.getByRole('group', { name: 'permission' }).getByRole('button', { name: 'Allow' }).click()
   await expect(machine.getByText(/^Done: [\s\S]*from the desk$/)).toBeVisible()
-  await expect(state).toHaveText('Fake agent on alice is ready', { timeout: 10_000 })
+  await expect(state).toHaveText('Fake agent on alice is ready')
 
   await laptop.getByLabel('draft').fill('from the laptop')
   await laptop.getByLabel('draft').press('Enter')
   await expect(asked).toContainText('Edit src/main.rs')
-  await expect(laptop.getByRole('group', { name: 'permission' })).toBeVisible({ timeout: 10_000 })
+  await expect(laptop.getByRole('group', { name: 'permission' })).toBeVisible()
   await laptop.getByRole('group', { name: 'permission' }).getByRole('button', { name: 'Reject' }).click()
   await expect(machine.getByText('I was not allowed to edit.').last()).toBeVisible()
   await stopAgent(laptop)
@@ -410,7 +420,7 @@ test('a new thread starts a Claude Code cloud session through claude, and lists 
     .getByRole('region', { name: 'Cloud sessions' })
     .getByRole('listitem')
     .filter({ hasText: 'tidy the readme in the cloud' })
-  await expect(launch).toContainText('waiting for its thread', { timeout: 20_000 })
+  await expect(launch).toContainText('waiting for its thread')
   await expect(launch.getByRole('link', { name: 'claude.ai' })).toHaveAttribute(
     'href',
     'https://claude.ai/code/session_01FakeCloud',
@@ -563,7 +573,7 @@ test('a phone paired by QR code answers a permission, but may not prompt until a
 
   await phone.goto(`${live.server}/app/t/${thread}`)
   const there = phone.getByRole('main')
-  await expect(there.getByTestId('agent-state')).toHaveText('Fake agent is ready', { timeout: 15_000 })
+  await expect(there.getByTestId('agent-state')).toHaveText('Fake agent is ready')
   await there.getByLabel('draft').fill('may I?')
   await there.getByRole('button', { name: 'Send' }).tap()
   await expect(there.getByText('this device may not send prompts; change that on the Devices page')).toBeVisible()
@@ -658,12 +668,12 @@ test('a revert takes the files back to a turn and keeps the later turns, rewound
       return ((await response.json()) as string).split('+fn acp() {}').length - 1
     }, thread)
   // The agent's reply can come before the daemon records its edit.
-  await expect.poll(edits, { timeout: 15_000 }).toBe(2)
+  await expect.poll(edits).toBe(2)
 
   await page.getByRole('button', { name: 'revert to turn 1' }).click()
   await page.getByRole('button', { name: 'Revert', exact: true }).click()
   await expect(page.getByText(/^Reverted to turn 1/)).toBeVisible()
-  await expect.poll(edits, { timeout: 15_000 }).toBe(1)
+  await expect.poll(edits).toBe(1)
   const history = page.getByTestId('history')
   await expect(
     history.getByTestId('entry').filter({ has: page.getByText('revert drops this', { exact: true }) }),
@@ -915,7 +925,7 @@ test('an agent shows a video that plays in place and in the viewer, and an image
   }, src)
   expect(part).toEqual([206, expect.stringMatching(/^bytes 0-99\/\d+$/), 'video/webm'])
   await video.getByRole('button', { name: /^play Login flow/ }).click()
-  await expect(video.getByTestId('video-time')).not.toHaveText(/^0:00 \//, { timeout: 10_000 })
+  await expect(video.getByTestId('video-time')).not.toHaveText(/^0:00 \//)
   await video.getByRole('button', { name: 'open in the viewer' }).click()
   const viewer = page.getByTestId('media-viewer')
   await expect(viewer.getByTestId('video-player')).toBeFocused()
@@ -992,7 +1002,7 @@ test('an agent shows a sound that plays in place with its waveform, as an artifa
   }, src)
   expect(part).toEqual([206, 'audio/mpeg'])
   await sound.getByRole('button', { name: /^play Welcome message/ }).click()
-  await expect(sound.getByTestId('audio-time')).not.toHaveText(/^0:00 \//, { timeout: 10_000 })
+  await expect(sound.getByTestId('audio-time')).not.toHaveText(/^0:00 \//)
   await sound.getByRole('button', { name: 'pause (k)' }).click()
   await sound.getByRole('group', { name: /^sound:/ }).press('0')
   await expect(sound.getByTestId('audio-time')).toHaveText(/^0:00 \//)
@@ -1205,7 +1215,7 @@ test('a thread started in the background from a branch plans its first prompt an
   await startInTheBackground(page)
 
   // Once its worktree is made and the agent started, as `startInNewThread` waits for.
-  await expect(page.getByText('Fake agent started in a new thread')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByText('Fake agent started in a new thread')).toBeVisible()
   await expect(form.getByLabel('first prompt')).toHaveValue('')
   const waiting = page.getByRole('region', { name: 'needs you' })
   await waiting.getByRole('group').first().getByRole('link').first().click()
@@ -1621,7 +1631,7 @@ test('two agents in two projects queue prompts, are answered from the Needs you 
   await page.goto(request)
   await guide.getByRole('button', { name: "Ask the fork's agent" }).click()
   // The fake agent answers with its whole prompt, primed with the conversation.
-  await expect(guide.getByTestId('guide')).toContainText('Write a change guide for the reviewers', { timeout: 15_000 })
+  await expect(guide.getByTestId('guide')).toContainText('Write a change guide for the reviewers')
   await expect(guide).toContainText('by Fake agent')
 
   await page.getByRole('link', { name: 'Merge requests' }).click()
@@ -1717,7 +1727,7 @@ test('each person pins, snoozes and settles threads for themselves, and sees wha
   await alice.getByTestId('editor').locator('.cm-content').click()
   await alice.keyboard.press('ControlOrMeta+End')
   await alice.keyboard.type('fn later() {}\n')
-  await expect(shared(bob).getByRole('img', { name: 'unread' })).toBeVisible({ timeout: 20_000 })
+  await expect(shared(bob).getByRole('img', { name: 'unread' })).toBeVisible()
   await shared(bob).click()
   await expect(shared(bob).getByRole('img', { name: 'unread' })).toHaveCount(0)
 
@@ -2138,7 +2148,7 @@ test('a doc and a sheet are edited in place, and what was typed is kept (ADR 007
   await sheet.getByLabel('cell B3').fill('=SUM(B1:B2)')
   await sheet.getByLabel('cell B3').press('Enter')
   // Its value comes once the daemon has the formula and the sheet is read again, two round trips under load.
-  await expect(sheet.getByRole('row').nth(3).getByRole('gridcell').nth(1)).toHaveText('8', { timeout: 15_000 })
+  await expect(sheet.getByRole('row').nth(3).getByRole('gridcell').nth(1)).toHaveText('8')
 
   // A second sheet, in its own tab; the first keeps its cells.
   await sheet.getByRole('button', { name: 'Add a sheet' }).click()
@@ -2188,9 +2198,7 @@ test("two views of a whiteboard see each other's cursors, and a note moved by on
   await page.mouse.down()
   await page.mouse.move(at!.x + 120, at!.y + 220, { steps: 5 })
   await page.mouse.up()
-  await expect
-    .poll(async () => (await theirs.locator('[data-item="goal"] rect').boundingBox())!.y, { timeout: 10_000 })
-    .toBeGreaterThan(at!.y + 100)
+  await expect.poll(async () => (await theirs.locator('[data-item="goal"] rect').boundingBox())!.y).toBeGreaterThan(at!.y + 100)
   await other.close()
 })
 
@@ -2229,7 +2237,7 @@ test('on a whiteboard people draw, connect, resize, rename and delete, and add a
   await page.mouse.down()
   await page.mouse.move(handle.x + 86, handle.y + 46, { steps: 5 })
   await page.mouse.up()
-  await expect.poll(async () => (await note.boundingBox())!.width, { timeout: 10_000 }).toBeGreaterThan(before.width + 40)
+  await expect.poll(async () => (await note.boundingBox())!.width).toBeGreaterThan(before.width + 40)
   await board.locator('[data-item="goal"]').dblclick()
   await board.getByLabel("the note's text").fill('Ship rooms by Friday')
   await board.getByLabel("the note's text").press('Enter')
@@ -2284,7 +2292,7 @@ test('each artifact viewer has no serious accessibility problem axe finds', asyn
           : page.getByTestId('artifact-card').last()
       ).click()
     // The artifact is read from the daemon once its card is clicked, longer than the default 5 s under load.
-    await expect(page.getByTestId(viewer)).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByTestId(viewer)).toBeVisible()
     const checked = await new AxeBuilder({ page }).include(`[data-testid="${viewer}"]`).withTags(['wcag2a', 'wcag2aa']).analyze()
     for (const violation of checked.violations.filter((one) => one.impact === 'serious' || one.impact === 'critical'))
       found.push(

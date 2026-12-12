@@ -7,6 +7,7 @@ import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Page, expect, test } from '@playwright/test'
 import { chip, pick, runFixture, teardown } from './fixture'
+import { settled, trackRequests } from './settled'
 
 const SILT = join(import.meta.dirname, '..', '..', 'target', 'debug', 'silt')
 
@@ -45,9 +46,10 @@ const VARIANTS = [
 async function open(page: Page, path: string) {
   const origin = new URL(world.alice).origin
   await page.clock.setFixedTime(started)
+  trackRequests(page)
   await page.goto(world.alice)
   await page.goto(`${origin}${path}`)
-  await page.waitForLoadState('networkidle')
+  await settled(page)
 }
 
 /**
@@ -73,6 +75,7 @@ async function shoot(page: Page, name: string, ready: (page: Page) => Promise<vo
     await page.setViewportSize({ width: variant.width, height: variant.height })
     await page.emulateMedia({ colorScheme: variant.colorScheme, reducedMotion: 'reduce' })
     await ready(page)
+    await settled(page)
     await expect(page).toHaveScreenshot(`${name}-${variant.name}.png`, {
       ...shotOptions(page),
       // The embedded type specimen rasterizes its own font slightly differently across machines.
@@ -196,7 +199,7 @@ test("a theme's file edited while the page is open restyles it (ADR 0098)", asyn
     await pickThemes(page, { ...NOUS, light: 'live-edit' })
     await expect.poll(bg).toBe('#fafafa')
     write('#eef4ff')
-    await expect.poll(bg, { timeout: 10_000 }).toBe('#eef4ff')
+    await expect.poll(bg).toBe('#eef4ff')
   } finally {
     await pickThemes(page, NOUS)
     rmSync(file, { force: true })
@@ -241,7 +244,7 @@ test('a theme that ships its own font loads it from its folder (ADR 0099)', asyn
   try {
     await pickThemes(page, { ...NOUS, light: 'shipped' })
     await page.reload()
-    await page.waitForLoadState('networkidle')
+    await settled(page)
     const loaded = await page.evaluate(async () => {
       await document.fonts.load('italic 100 16px "Shipped Mono"')
       return document.fonts.check('italic 100 16px "Shipped Mono"')
