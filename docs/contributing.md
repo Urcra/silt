@@ -175,6 +175,7 @@ The `real.*` budgets measure a daemon on a store generated from a profile of som
 - `--scale ci` (the default, and the gate's) generates a smaller store with the heaviest family still heavy, about 600 MB in a minute or less; `--scale full` generates the profile as it is, which for `heavy-desktop.json` takes about 11 GB and a few minutes the first time, and the run itself several more.
 - `--profile <file>` takes another profile than `crates/silt-bench/profiles/heavy-desktop.json`.
 - The store is generated once for each profile and scale into `target/silt-bench`, started once and stopped, and copied for each of the three starts measured. When a budget is over, the run prints what the daemon's log said of each start.
+- The `multi.*`, `app.real.*` and `server.*` budgets measure that store moving between machines through a server, and the server holding it ([ADR 0180](adr/0180-budgets-for-more-than-one-machine.md)): handing a thread off to a brand-new, an up-to-date and a day-behind machine, a live line reaching another machine, switching machines, forking and merging, the hosted app, and several machines pulling it at once. Each machine is a data dir of its own in the scenario's scratch dir; `--keep` leaves them, with each daemon's `logs/daemon.jsonl` and the server's log, to look into. Measure one area with `--only`, as `--only multi.new.resume.small`.
 
 To profile your own store, and share its shape:
 ```sh

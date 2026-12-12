@@ -93,13 +93,13 @@ pub async fn measure(
 /// The threads opened, from what was generated.
 #[derive(serde::Serialize)]
 pub struct Picks {
-    small: GeneratedThread,
-    typical: GeneratedThread,
-    heaviest: GeneratedThread,
-    longest: GeneratedThread,
+    pub(super) small: GeneratedThread,
+    pub(super) typical: GeneratedThread,
+    pub(super) heaviest: GeneratedThread,
+    pub(super) longest: GeneratedThread,
     /// Another small thread, whose changes are asked for as the daemon
     /// starts, so the small one's are still unread when they're timed.
-    starting: GeneratedThread,
+    pub(super) starting: GeneratedThread,
 }
 
 impl Picks {
@@ -150,7 +150,7 @@ struct Run {
 }
 
 /// A fresh copy of the generated data dir, its logs left behind.
-fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
+pub(super) fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
     let failed = || BenchError(format!("cannot copy the generated store to {}", to.display()));
     fs::create_dir_all(to.parent().expect("in the run's dir")).or_raise(failed)?;
     let status = Command::new("cp").args(["-a", "--reflink=auto"]).arg(data).arg(to).status().or_raise(failed)?;
@@ -243,7 +243,7 @@ async fn changes(api: &Api, thread: &GeneratedThread) -> Result<Duration, Exn<Be
     Ok(start.elapsed())
 }
 
-fn encode(text: &str) -> String {
+pub(super) fn encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => char::from(byte).to_string(),
@@ -253,14 +253,14 @@ fn encode(text: &str) -> String {
 }
 
 /// The web API, as the UI on this machine calls it.
-struct Api {
+pub(super) struct Api {
     client: reqwest::Client,
     base: String,
     token: String,
 }
 
 impl Api {
-    fn new(url: &str) -> Result<Self, Exn<BenchError>> {
+    pub(super) fn new(url: &str) -> Result<Self, Exn<BenchError>> {
         let (page, token) = url.trim().split_once("#token=").ok_or_else(|| fail(format!("no token in {url}")))?;
         let base = page.split_once("/?").map_or(page.trim_end_matches('/'), |(base, _)| base).to_owned();
         let client = reqwest::Client::builder()
@@ -271,7 +271,7 @@ impl Api {
     }
 
     /// The answer to `path`, and when it was read whole.
-    async fn get(&self, path: &str) -> Result<(Value, Instant), Exn<BenchError>> {
+    pub(super) async fn get(&self, path: &str) -> Result<(Value, Instant), Exn<BenchError>> {
         let failed = || BenchError(format!("the daemon didn't answer {path}"));
         let response = self.client.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.or_raise(failed)?;
         let status = response.status();
@@ -284,7 +284,7 @@ impl Api {
         Ok((value, read))
     }
 
-    async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
+    pub(super) async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
         let start = Instant::now();
         let (_, read) = self.get(path).await?;
         Ok(read - start)
@@ -292,7 +292,7 @@ impl Api {
 }
 
 /// The daemon's resident memory.
-fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
+pub(super) fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
     let status =
         fs::read_to_string(format!("/proc/{pid}/status")).or_raise(|| BenchError("cannot read the daemon's memory".into()))?;
     status
@@ -306,7 +306,7 @@ fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
 /// The lines of the daemon's log that say where a start's time went
 /// (ADR 0173): its loads, its first turn, slow turns and what they waited
 /// for, and warnings.
-fn notable(log: &Path) -> Vec<String> {
+pub(super) fn notable(log: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(log) else {
         return Vec::new();
     };

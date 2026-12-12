@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-12
 - Amends: [ADR 0034](0034-performance-budgets.md) (a fixture generated from a profile of a real store)
+- Amended by: [ADR 0180](0180-budgets-for-more-than-one-machine.md) (the store moving between machines, and on a server)
 - Builds on: [ADR 0037](0037-cloud-machine-budgets.md), [ADR 0126](0126-budgets-for-a-github-actions-runner.md), [ADR 0145](0145-budgets-for-large-working-trees.md), [ADR 0173](0173-the-daemons-log-says-where-its-time-goes.md)
 
 ## Context
