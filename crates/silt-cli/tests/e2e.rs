@@ -1546,9 +1546,23 @@ fn a_subagent_of_an_agent_speaking_v1_is_kept_inside_the_call_that_started_it() 
 fn once_stopped_an_agent_speaking_v1_that_goes_on_by_itself_is_stopped() {
     let env = Env::new();
     let api = Api::open(&env);
-    let thread = start_fake_acp(&env, &api, "v1", "add acp Detached");
+    // It goes on by itself only once stopped, however long a busy machine
+    // takes to stop it.
+    let markers = tempfile::tempdir().expect("temp dir");
+    let go_on = markers.path().join("go-on");
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let agents = serde_json::json!([{"id": "v1", "name": "Fake v1", "command": fake, "env": {"FAKE_GO_ON_WHEN": go_on}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let started = api.ok(
+        "POST",
+        "/api/agents/start",
+        Some(serde_json::json!({"clone": env.repo, "agent": "v1", "prompt": "add acp Detached"})),
+    );
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
     settled_history(&api, &thread, "Done: add acp Detached");
     api.ok("POST", &format!("/api/threads/{thread}/agent/cancel"), None);
+    fs::write(&go_on, "").expect("lets it go on");
     let stopped = eventually(|| api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "stopped");
     assert!(stopped, "the agent was stopped once it went on");
     let entries = history_entries(&api, &thread);
