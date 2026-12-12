@@ -153,6 +153,11 @@ impl ClientSync {
         }
     }
 
+    /// Whether a pull is in flight.
+    pub fn pulling(&self) -> bool {
+        self.pull_in_flight.is_some()
+    }
+
     pub fn next_pull(&mut self) -> Option<Pull> {
         if self.pull_in_flight.is_some() {
             return None;

@@ -443,6 +443,8 @@ pub struct Core {
     pub(crate) deferred: crate::sync::DeferredUploads,
     /// Pushes under way, a few at a time (#664).
     pub(crate) pushes: crate::sync::Pushes,
+    /// Pulls of families behind their servers, a few at a time (#665).
+    pub(crate) pulls: crate::sync::Pulls,
     /// Checkout writes waiting for a blob being fetched (ADR 0121).
     pub(crate) fetches: crate::sync::BlobFetches,
     /// Large files being written into checkouts off the core.
@@ -1072,6 +1074,7 @@ impl Core {
             recordings: crate::record::Recordings::default(),
             deferred: Default::default(),
             pushes: Default::default(),
+            pulls: Default::default(),
             handoffs: Default::default(),
             media_files,
             registry_checked: false,

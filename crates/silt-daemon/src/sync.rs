@@ -159,25 +159,56 @@ impl Core {
             }
         }
         self.ask_to_push();
-        for (family, remote) in self.remotes_of(self.families.ids()) {
+        self.drive_pulls();
+    }
+
+    /// Starts the pulls that are due: a wait for what's new of each family
+    /// the server has nothing more of, and, of those it holds more of, at
+    /// most [`PULLS_CATCHING_UP`] at once, the families used last first. A
+    /// new machine so pulls the thread a person opens or resumes ahead of
+    /// the rest of its first sync, and its side isn't handed a page of
+    /// every family at once (#665).
+    fn drive_pulls(&mut self) {
+        let mut catching_up = 0;
+        let mut behind = Vec::new();
+        let mut waits = Vec::new();
+        let mut remotes = self.remotes_of(self.families.ids());
+        for &family in remotes.keys() {
+            let sync = self.syncs.entry(family).or_default();
+            let is_behind = self.pulls.behind(family, sync.pulled());
+            if sync.pulling() {
+                catching_up += usize::from(is_behind);
+                continue;
+            }
             if self.pull_paused.get(&family).is_some_and(|(until, _)| Instant::now() < *until) {
                 continue;
             }
-            let sync = self.syncs.entry(family).or_default();
-            if let Some(pull) = sync.next_pull() {
-                let (events, remote, epoch) = (self.events.clone(), remote.clone(), self.sync_epoch(family));
-                tokio::spawn(async move {
-                    let (generation, outcome, error) = remote.pull(family, pull.after, pull.last, PULL_WAIT).await;
-                    let _ = events.send(Event::Pulled {
-                        family,
-                        epoch,
-                        generation,
-                        outcome,
-                        error: error.map(|error| error.to_string()),
-                    });
-                });
+            if is_behind {
+                behind.push(family);
+            } else {
+                waits.push(family);
             }
         }
+        behind.sort_by_key(|family| self.families.unused_for(family));
+        behind.truncate(PULLS_CATCHING_UP.saturating_sub(catching_up));
+        for family in behind.into_iter().chain(waits) {
+            if let Some(remote) = remotes.remove(&family) {
+                self.start_pull(family, remote);
+            }
+        }
+    }
+
+    fn start_pull(&mut self, family: FamilyId, remote: Remote) {
+        let epoch = self.sync_epoch(family);
+        let Some(pull) = self.syncs.entry(family).or_default().next_pull() else {
+            return;
+        };
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let (generation, outcome, error) = remote.pull(family, pull.after, pull.last, PULL_WAIT).await;
+            let _ =
+                events.send(Event::Pulled { family, epoch, generation, outcome, error: error.map(|error| error.to_string()) });
+        });
     }
 
     /// Starts pushes of what the store holds past what each family's server
@@ -317,6 +348,7 @@ impl Core {
             return;
         }
         self.pulse.count(if error.is_some() { "pull_failures" } else { "pulls" }, 1);
+        self.pulls.answered(family, &outcome);
         self.note_family_error(family, error);
         let effects = self.syncs.entry(family).or_default().on_pull(generation, outcome);
         self.handle_effects(family, effects).await;
@@ -665,6 +697,7 @@ impl Core {
             .filter(|family| remotes.get(&family.id).is_some_and(|remote| remote.config.url == server))
             .collect();
         for family in own {
+            self.pulls.server_seq.insert(family.id, family.seq);
             let sync = self.syncs.entry(family.id).or_default();
             let before = sync.view();
             if sync.observe_view(family.view) {
@@ -1271,6 +1304,36 @@ pub(crate) struct Pushes {
 /// Most threads registered with their servers at once.
 const REGISTERING: usize = 8;
 
+/// Most pulls under way at once of families the server holds more of than
+/// this machine: on a new machine, every family (#665).
+const PULLS_CATCHING_UP: usize = 4;
+
+#[derive(Debug, Default)]
+pub(crate) struct Pulls {
+    /// How far each family's server holds it, as its last listing said.
+    server_seq: HashMap<FamilyId, u64>,
+    /// How far its server held each family, as listed, when a pull of it
+    /// found nothing more: what a person may not see of a family is held
+    /// on the server, and listed, all the same.
+    emptied: HashMap<FamilyId, u64>,
+}
+
+impl Pulls {
+    /// Whether the family's server holds more of it than was pulled, as
+    /// far as its listing says, and a pull since didn't find it has none.
+    fn behind(&self, family: FamilyId, pulled: u64) -> bool {
+        self.server_seq
+            .get(&family)
+            .is_some_and(|seq| pulled < *seq && self.emptied.get(&family).is_none_or(|emptied| emptied < seq))
+    }
+
+    fn answered(&mut self, family: FamilyId, outcome: &Outcome) {
+        if matches!(outcome, Outcome::Pulled(deltas) if deltas.is_empty()) {
+            self.emptied.insert(family, self.server_seq.get(&family).copied().unwrap_or_default());
+        }
+    }
+}
+
 /// A push to make: the family's stored deltas `from..to`, at most, to read,
 /// redact and send away from the daemon's sides.
 pub(crate) struct PushJob {
@@ -1630,6 +1693,22 @@ mod tests {
         // And after the long wait, again.
         let much_later = later + WITHHELD_RETRY;
         assert_eq!(asks(&mut fetches, hash, Fetch::Withheld, much_later, Duration::from_secs(60)), 1);
+    }
+
+    #[test]
+    fn a_family_is_caught_up_with_once_a_pull_finds_nothing_more_until_its_server_holds_more() {
+        let family = FamilyId(1);
+        let mut pulls = Pulls::default();
+        assert!(!pulls.behind(family, 0), "not listed yet");
+        pulls.server_seq.insert(family, 40);
+        assert!(pulls.behind(family, 10));
+        assert!(!pulls.behind(family, 40));
+        pulls.answered(family, &Outcome::Pulled(Vec::new()));
+        assert!(!pulls.behind(family, 10), "what's left it may not see");
+        pulls.server_seq.insert(family, 41);
+        assert!(pulls.behind(family, 10), "the server holds more since");
+        pulls.answered(family, &Outcome::Failed);
+        assert!(pulls.behind(family, 10), "a failed pull found nothing out");
     }
 
     #[test]
