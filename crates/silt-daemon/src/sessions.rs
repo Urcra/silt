@@ -78,13 +78,7 @@ pub(crate) struct ReadLine {
 }
 
 /// Reads one record of the session's file `key` with that file's reader.
-pub(crate) fn read_line(
-    agent: &dyn Agent,
-    reader: &mut dyn Reader,
-    reference: &SessionRef,
-    key: &str,
-    line: String,
-) -> ReadLine {
+pub(crate) fn read_line(agent: &dyn Agent, reader: &mut dyn Reader, reference: &SessionRef, key: &str, line: String) -> ReadLine {
     let parsed = reader.push(&line);
     let op = ConvOp::Native { session: reference.clone(), file: source_of(key), line };
     let texts: Vec<(String, String)> = parsed

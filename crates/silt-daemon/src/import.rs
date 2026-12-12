@@ -19,8 +19,8 @@ use crate::core::{Core, CoreError, Event, now_ms, to_response};
 use crate::homes::Home;
 use crate::protocol::{BusEvent, FoundFolder, FoundSessions, ImportCandidate, ImportedThread, Response, Sent, error_chain};
 use crate::remote::Remote;
-use crate::views::FamilyFold;
 use crate::sessions::{ReadLine, agent_author, read_line, resolve_agent};
+use crate::views::FamilyFold;
 
 /// An import from the web UI under way: the sessions still to import, how
 /// many there were, how many threads it made, and the sessions it couldn't
@@ -534,8 +534,7 @@ impl Job {
         };
         let (mut building, lines) = {
             let candidate = candidate.clone();
-            let (base, cwd, checkout_root, started) =
-                (place.base, place.cwd.clone(), place.checkout_root.clone(), place.started);
+            let (base, cwd, checkout_root, started) = (place.base, place.cwd.clone(), place.checkout_root.clone(), place.started);
             tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
                 let mut building = Building::new(agent, &candidate, thread, actor, started);
                 building.genesis(base)?;
