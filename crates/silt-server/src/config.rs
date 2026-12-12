@@ -43,6 +43,11 @@ pub struct Config {
     /// (ADR 0121). A larger one stays on the machine that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_file_mib: Option<u64>,
+    /// What the families held in memory may weigh, as their deltas are
+    /// stored, in MiB, before the least recently used are let go of
+    /// (ADR 0183).
+    #[serde(default = "default_room_budget_mib")]
+    pub room_budget_mib: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +77,7 @@ impl Default for Config {
             artifact_proxy: default_artifact_proxy(),
             artifact_assets_mib: default_artifact_assets_mib(),
             max_file_mib: None,
+            room_budget_mib: default_room_budget_mib(),
         }
     }
 }
@@ -86,6 +92,10 @@ impl Config {
             _ => Ok(()),
         }
     }
+}
+
+fn default_room_budget_mib() -> u64 {
+    256
 }
 
 fn default_artifact_assets_mib() -> u64 {

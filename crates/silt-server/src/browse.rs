@@ -23,7 +23,7 @@ use silt_proto::{AgentReport, InboxRead, SearchQuery, ThreadState, Visibility};
 use silt_types::{DeltaId, DeviceId, FamilyId, ThreadId};
 
 use crate::app::Browser;
-use crate::index::Conversation;
+use crate::index::ThreadDigest;
 use crate::{ApiError, Caller, Server, UserId, Viewer, bad_request, id_from, not_found, now_ms};
 
 /// The most a page's save or added file may send: the largest asset, as base64.
@@ -94,13 +94,19 @@ struct Row {
     holder: Option<DeviceId>,
 }
 
-/// What the person may read: their threads, and each family's readable deltas.
+/// What the person may read: their threads, and each family's readable
+/// deltas, read only once something needs them (ADR 0183).
 struct Readable {
     rows: Vec<Row>,
-    deltas: HashMap<FamilyId, Arc<Browsed>>,
+    viewer: Arc<Viewer>,
+    deltas: std::sync::Mutex<HashMap<FamilyId, Arc<Browsed>>>,
     collaborators: HashMap<ThreadId, Vec<String>>,
     me: String,
 }
+
+/// A family's merge request, with when its fork last moved as the reader
+/// may read it.
+type Request = (FamilyId, MergeRequest, Option<i64>);
 
 /// The deltas of a family that a reader may read, and what is worked out
 /// from them. Its room keeps it until the room changes, for every reader
@@ -185,19 +191,78 @@ impl Browsed {
 impl Readable {
     async fn load(server: &Server, user: UserId) -> Result<Self, ApiError> {
         let viewer = server.viewer(user).await?;
-        let mut readable = Self::rows(server, user, &viewer).await?;
-        for family in readable.rows.iter().map(|row| row.family).collect::<BTreeSet<_>>() {
-            let Some(mut slot) = server.room(family).await else {
-                continue;
-            };
-            readable.deltas.insert(family, slot.browsed(family, &viewer));
+        Self::rows(server, user, &viewer).await
+    }
+
+    /// What the person may read of `family`, read once per `Readable`.
+    async fn family(&self, server: &Server, family: FamilyId) -> Arc<Browsed> {
+        if let Some(browsed) = self.deltas.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&family) {
+            return Arc::clone(browsed);
         }
-        Ok(readable)
+        let browsed = match server.room(family).await {
+            Some(mut slot) => slot.browsed(family, &self.viewer),
+            None => Arc::new(Browsed::new(Vec::new())),
+        };
+        self.deltas.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(family, Arc::clone(&browsed));
+        browsed
+    }
+
+    /// What the person may read of the family of `row`.
+    async fn of(&self, server: &Server, row: &Row) -> Arc<Browsed> {
+        self.family(server, row.family).await
+    }
+
+    /// The families of the person's threads.
+    fn families(&self) -> BTreeSet<FamilyId> {
+        self.rows.iter().map(|row| row.family).collect()
+    }
+
+    /// The merge requests the person may read: from a family's digest when
+    /// they may read all of it, else from what they may read of it.
+    async fn requests(&self, server: &Server) -> Vec<Request> {
+        let mut requests = Vec::new();
+        let mut partly = Vec::new();
+        {
+            let index = server.shared.index.lock().await;
+            for family in self.families() {
+                match index.digest(family) {
+                    Some(digest) if digest.whole_for(family, &self.viewer) => {
+                        requests.extend(digest.merge_requests().into_iter().map(|request| {
+                            let moved = digest.threads.get(&request.fork).and_then(|fork| fork.moved_ms);
+                            (family, request, moved)
+                        }));
+                    }
+                    Some(digest) if !digest.requests.is_empty() => partly.push(family),
+                    _ => {}
+                }
+            }
+        }
+        for family in partly {
+            let browsed = self.family(server, family).await;
+            requests.extend(browsed.requests().iter().map(|request| {
+                let moved = browsed.log.iter().filter(|delta| delta.thread == request.fork).map(|delta| delta.time_ms).max();
+                (family, request.clone(), moved)
+            }));
+        }
+        requests
+    }
+
+    /// What the thread list shows of each of the person's threads, from its
+    /// own deltas, which whoever sees the thread may read.
+    async fn digests(&self, server: &Server) -> HashMap<ThreadId, ThreadDigest> {
+        let index = server.shared.index.lock().await;
+        self.rows
+            .iter()
+            .map(|row| {
+                let own = index.digest(row.family).and_then(|digest| digest.threads.get(&row.id)).cloned().unwrap_or_default();
+                (row.id, own)
+            })
+            .collect()
     }
 
     /// The threads the person sees, without their families' deltas, for
     /// what the index answers.
-    async fn rows(server: &Server, user: UserId, viewer: &Viewer) -> Result<Self, ApiError> {
+    async fn rows(server: &Server, user: UserId, viewer: &Arc<Viewer>) -> Result<Self, ApiError> {
         let rows = sqlx::query!(
             r#"SELECT t.id, t.family_id, t.repo, t.created_ms, t.visibility, u.name AS owner,
                COALESCE(l.device_id, t.made_on) AS "holder?: Vec<u8>"
@@ -224,7 +289,7 @@ impl Readable {
             .collect();
         let collaborators = crate::collab::collaborators(server.db()).await?;
         let me = sqlx::query_scalar!("SELECT name FROM users WHERE id = ?", user).fetch_one(server.db()).await?;
-        Ok(Self { rows, deltas: HashMap::new(), collaborators, me })
+        Ok(Self { rows, viewer: Arc::clone(viewer), deltas: std::sync::Mutex::default(), collaborators, me })
     }
 
     fn row(&self, selector: &str) -> Result<&Row, ApiError> {
@@ -236,16 +301,6 @@ impl Readable {
         }
     }
 
-    fn of(&self, row: &Row) -> &[Delta] {
-        self.deltas.get(&row.family).map_or(&[], |browsed| browsed.log.as_slice())
-    }
-
-    fn requests(&self) -> Vec<(FamilyId, MergeRequest)> {
-        self.deltas
-            .iter()
-            .flat_map(|(family, browsed)| browsed.requests().iter().map(|request| (*family, request.clone())))
-            .collect()
-    }
 }
 
 /// A thread's history entries, each with the delta it came from: its own,
@@ -350,59 +405,45 @@ pub(crate) fn first_prompt(history: &[(DeltaId, HistoryEntry)]) -> Option<&str> 
 /// The titles of the threads the person sees, as their thread list shows them.
 pub(crate) async fn titles(server: &Server, user: UserId) -> Result<HashMap<ThreadId, Option<String>>, ApiError> {
     let readable = Readable::load(server, user).await?;
-    let conversations = conversations(server, &readable).await;
-    Ok(readable
-        .rows
-        .iter()
-        .map(|row| {
-            let log = readable.of(row);
-            let own: Vec<&Delta> = log.iter().filter(|delta| delta.thread == row.id).collect();
-            (row.id, title(&own, conversations[&row.id].first_prompt.as_deref()))
-        })
-        .collect())
+    Ok(readable.digests(server).await.into_iter().map(|(thread, own)| (thread, own.title())).collect())
 }
 
 fn summary(
     readable: &Readable,
     row: &Row,
-    conversation: &Conversation,
-    requests: &[(FamilyId, MergeRequest)],
+    own: &ThreadDigest,
+    requests: &[Request],
     states: &HashMap<ThreadId, ThreadState>,
     running: &HashMap<ThreadId, (DeviceId, AgentReport)>,
     machines: &HashMap<DeviceId, String>,
 ) -> ThreadSummary {
-    let log = readable.of(row);
-    let own: Vec<&Delta> = log.iter().filter(|delta| delta.thread == row.id).collect();
     let collaborators = readable.collaborators.get(&row.id).cloned().unwrap_or_default();
     ThreadSummary {
         id: row.id.to_string(),
         repo: row.repo.clone(),
-        title: title(&own, conversation.first_prompt.as_deref()),
-        agent: agent_of(&own),
+        title: own.title(),
+        agent: own.agent.as_deref().map(agent_command),
         created_ms: row.created_ms,
-        messages: conversation.messages,
-        edits: own.iter().filter(|delta| matches!(delta.op, Op::Text { .. })).count(),
-        shared: own.iter().any(|delta| matches!(delta.author, silt_log::Author::Others { .. })),
+        messages: own.messages,
+        edits: own.edits,
+        shared: own.shared,
         location: "remote".into(),
-        forked_from: own.iter().find_map(|delta| match delta.op {
-            Op::Fork { from } => Some(from.to_string()),
-            _ => None,
-        }),
+        forked_from: own.forked_from.map(|from| from.to_string()),
         writable: row.owner == readable.me || collaborators.contains(&readable.me),
         owner: row.owner.clone(),
         collaborators,
         agent_state: running.get(&row.id).map(|(_, agent)| agent.state),
         background: running.get(&row.id).map_or(0, |(_, agent)| agent.background),
-        last_ms: own.iter().filter(|delta| delta.op.is_activity()).map(|delta| delta.time_ms).max().unwrap_or(row.created_ms),
-        merged: requests.iter().any(|(_, request)| request.fork == row.id && request.status == MrStatus::Approved),
+        last_ms: own.active_ms.unwrap_or(row.created_ms),
+        merged: requests.iter().any(|(_, request, _)| request.fork == row.id && request.status == MrStatus::Approved),
         review: row.owner == readable.me
-            && requests.iter().any(|(_, request)| request.target == row.id && request.status == MrStatus::Open),
+            && requests.iter().any(|(_, request, _)| request.target == row.id && request.status == MrStatus::Open),
         mine: Mine::of(states.get(&row.id)),
         visibility: row.visibility.clone(),
         server: None,
         local_only: false,
         workspace: None,
-        cloud: silt_proto::view::cloud_session(own.iter().copied()),
+        cloud: own.cloud.clone(),
         machine: row.holder.and_then(|holder| machines.get(&holder).cloned()),
         terminal: running.get(&row.id).is_some_and(|(_, agent)| agent.terminal),
         agent_settings: None,
@@ -414,15 +455,17 @@ async fn states(server: &Server, browser: Browser) -> Result<HashMap<ThreadId, T
     Ok(states.into_iter().map(|state| (state.thread, state)).collect())
 }
 
+/// The thread list, from the index's digests rather than the families'
+/// deltas (ADR 0034, ADR 0183).
 async fn threads(
     State(server): State<Server>,
     Extension(browser): Extension<Browser>,
 ) -> Result<Json<Vec<ThreadSummary>>, ApiError> {
     let readable = Readable::load(&server, browser.user).await?;
-    let requests = readable.requests();
+    let requests = readable.requests(&server).await;
     let states = states(&server, browser).await?;
     let running = server.shared.control.running().await;
-    let conversations = conversations(&server, &readable).await;
+    let digests = readable.digests(&server).await;
     let machines: HashMap<DeviceId, String> = crate::accounts::devices_of(server.db(), browser.user)
         .await?
         .into_iter()
@@ -432,15 +475,9 @@ async fn threads(
         readable
             .rows
             .iter()
-            .map(|row| summary(&readable, row, &conversations[&row.id], &requests, &states, &running, &machines))
+            .map(|row| summary(&readable, row, &digests[&row.id], &requests, &states, &running, &machines))
             .collect(),
     ))
-}
-
-/// What the listing shows of each thread's conversation, as the index keeps it.
-async fn conversations(server: &Server, readable: &Readable) -> HashMap<ThreadId, Conversation> {
-    let index = server.shared.index.lock().await;
-    readable.rows.iter().map(|row| (row.id, index.conversation(row.id))).collect()
 }
 
 #[derive(Deserialize)]
@@ -494,8 +531,10 @@ async fn history(
     if let Some(entries) = lineage_entries(&server, &viewer, row).await {
         return Ok(Json(paged(&entries, None)));
     }
-    let index = server.shared.index.lock().await;
-    let Some(history) = index.history(row.id) else {
+    let Some(slot) = server.room(row.family).await else {
+        return Ok(Json(paged(&[], None)));
+    };
+    let Some(history) = slot.index.history(row.id) else {
         return Ok(Json(paged(&[], None)));
     };
     Ok(Json(paged(&history.entries, Some(&history.rewound))))
@@ -505,7 +544,7 @@ async fn history(
 /// the person may read of its family; `None` for a thread whose own deltas
 /// are its history, which the index pages through faster.
 async fn lineage_entries(server: &Server, viewer: &Viewer, row: &Row) -> Option<ThreadEntries> {
-    if !server.shared.index.lock().await.has_lineage(row.id) {
+    if !server.shared.index.lock().await.has_lineage(row.family, row.id) {
         return None;
     }
     let mut slot = server.room(row.family).await?;
@@ -528,7 +567,7 @@ async fn artifact_content(
     };
     let media_type = match lineage_entries(&server, &viewer, row).await {
         Some(entries) => named(&entries),
-        None => server.shared.index.lock().await.history(row.id).and_then(|history| named(&history.entries)),
+        None => server.room(row.family).await.and_then(|slot| slot.index.history(row.id).and_then(|history| named(&history.entries))),
     }
     .ok_or_else(not_found)?;
     let hash: silt_types::BlobHash = blob.parse().map_err(|_| bad_request("invalid blob hash"))?;
@@ -1168,9 +1207,16 @@ async fn artifact_listing(
             .into_iter()
             .map(|row| (row.thread_id, row.artifact_id))
             .collect();
+    let with_artifacts: HashSet<FamilyId> = {
+        let index = server.shared.index.lock().await;
+        readable.families().into_iter().filter(|family| index.digest(*family).is_some_and(|digest| digest.artifacts)).collect()
+    };
     let mut rows = Vec::new();
     for row in &readable.rows {
-        let Some(browsed) = readable.deltas.get(&row.family) else { continue };
+        if !with_artifacts.contains(&row.family) {
+            continue;
+        }
+        let browsed = readable.of(&server, row).await;
         let entries = browsed.entries(row.id);
         let latest = latest_artifacts(entries.iter().map(|(_, entry)| entry));
         if latest.is_empty() {
@@ -1491,7 +1537,7 @@ pub(crate) async fn readable_artifact(
     };
     let found = match lineage_entries(server, &viewer, row).await {
         Some(entries) => pick(&entries),
-        None => server.shared.index.lock().await.history(row.id).and_then(|history| pick(&history.entries)),
+        None => server.room(row.family).await.and_then(|slot| slot.index.history(row.id).and_then(|history| pick(&history.entries))),
     };
     found.ok_or_else(not_found)
 }
@@ -1640,8 +1686,8 @@ async fn turns(
     let viewer = server.viewer(browser.user).await?;
     let readable = Readable::rows(&server, browser.user, &viewer).await?;
     let row = readable.row(&id)?;
-    let index = server.shared.index.lock().await;
-    Ok(Json(index.history(row.id).map(indexed_turns).unwrap_or_default()))
+    let slot = server.room(row.family).await;
+    Ok(Json(slot.as_ref().and_then(|slot| slot.index.history(row.id)).map(indexed_turns).unwrap_or_default()))
 }
 
 /// [`turn_infos`], from what the index keeps of the thread.
@@ -1680,11 +1726,14 @@ fn turn_infos(log: &[Delta], thread: ThreadId, history: &[(DeltaId, HistoryEntry
 /// The command of the agent that recorded the thread's latest session.
 fn agent_of(own: &[&Delta]) -> Option<String> {
     own.iter().rev().find_map(|delta| match &delta.op {
-        Op::Conv(ConvOp::Native { session, .. }) => {
-            Some(silt_agents::agent(&session.agent).map_or_else(|| session.agent.clone(), |agent| agent.command().to_owned()))
-        }
+        Op::Conv(ConvOp::Native { session, .. }) => Some(agent_command(&session.agent)),
         _ => None,
     })
+}
+
+/// The command of the agent a transcript names.
+fn agent_command(agent: &str) -> String {
+    silt_agents::agent(agent).map_or_else(|| agent.to_owned(), |known| known.command().to_owned())
 }
 
 /// The history graph over what the person may read (ADR 0029, 0030).
@@ -1703,12 +1752,14 @@ async fn graph(
         },
         None => None,
     };
-    for (family, browsed) in &readable.deltas {
+    for family in readable.families() {
         if query.family.as_ref().is_some_and(|wanted| *wanted != family.to_string())
-            || thread_family.is_some_and(|wanted| wanted != *family)
+            || thread_family.is_some_and(|wanted| wanted != family)
         {
             continue;
         }
+        let browsed = readable.family(&server, family).await;
+        let family = &family;
         let log = browsed.log.as_slice();
         let requests = browsed.requests();
         let threads: HashMap<ThreadId, &Row> =
@@ -1799,7 +1850,8 @@ async fn commits(
     let row = readable.row(&id)?;
     let mirror = server.git_root().join(format!("{}.git", row.family));
     let mut views = Vec::new();
-    for commit in silt_log::commits_in(readable.of(row), row.id) {
+    let browsed = readable.of(&server, row).await;
+    for commit in silt_log::commits_in(&browsed.log, row.id) {
         let id = commit.commit.to_string();
         views.push(silt_proto::view::CommitView {
             subject: mirror_subject(&mirror, &id).await,
@@ -1851,7 +1903,7 @@ async fn waiting_files(server: &Server, browser: &Browser, id: &str) -> Result<V
     let readable = Readable::load(server, browser.user).await?;
     let row = readable.row(id)?;
     let (thread, family_id) = (row.id, row.family);
-    let log = readable.of(row).to_vec();
+    let log = readable.of(server, row).await.log.clone();
     let git_dir = server.git_root().join(format!("{family_id}.git"));
     let blobs = server.blobs().clone();
     let missing = tokio::task::spawn_blocking(move || {
@@ -1923,7 +1975,7 @@ pub(crate) async fn seen_doc(
 ) -> Result<(silt_types::ArtifactId, silt_crdt::TextDoc), ApiError> {
     let readable = Readable::load(server, user).await?;
     let row = readable.row(selector)?;
-    let browsed = readable.deltas.get(&row.family).ok_or_else(not_found)?;
+    let browsed = readable.of(server, row).await;
     let entries = browsed.entries(row.id);
     let kind = silt_proto::view::latest_artifacts(entries.iter().map(|(_, entry)| entry))
         .into_iter()
@@ -1948,7 +2000,7 @@ pub(crate) async fn seen_sheet(
 ) -> Result<(silt_types::ArtifactId, silt_log::page::SheetCells), ApiError> {
     let readable = Readable::load(server, user).await?;
     let row = readable.row(selector)?;
-    let browsed = readable.deltas.get(&row.family).ok_or_else(not_found)?;
+    let browsed = readable.of(server, row).await;
     let entries = browsed.entries(row.id);
     let kind = silt_proto::view::latest_artifacts(entries.iter().map(|(_, entry)| entry))
         .into_iter()
@@ -1965,7 +2017,8 @@ pub(crate) async fn seen_sheet(
 pub(crate) async fn seen_thread(server: &Server, user: UserId, selector: &str) -> Result<SeenThread, ApiError> {
     let readable = Readable::load(server, user).await?;
     let row = readable.row(selector)?;
-    let log = readable.of(row);
+    let browsed = readable.of(server, row).await;
+    let log = &browsed.log;
     Ok(SeenThread {
         thread: row.id,
         family: row.family,
@@ -1983,10 +2036,11 @@ pub(crate) async fn seen_request(
     selector: &str,
 ) -> Result<(FamilyId, MergeRequest, String), ApiError> {
     let readable = Readable::load(server, user).await?;
-    let (family, request) = readable
-        .requests()
+    let (family, request, _) = readable
+        .requests(server)
+        .await
         .into_iter()
-        .find(|(_, request)| short(request.id) == selector || request.id.to_string() == selector)
+        .find(|(_, request, _)| short(request.id) == selector || request.id.to_string() == selector)
         .ok_or_else(not_found)?;
     Ok((family, request, readable.me))
 }
@@ -1998,7 +2052,8 @@ pub(crate) async fn comments(
 ) -> Result<Json<Vec<CommentView>>, ApiError> {
     let readable = Readable::load(&server, browser.user).await?;
     let row = readable.row(&id)?;
-    let log = readable.of(row);
+    let browsed = readable.of(&server, row).await;
+    let log = &browsed.log;
     let history = entries(log, row.id);
     let comments = comments_in(log, row.id);
     let commented: BTreeSet<silt_types::ArtifactId> = comments
@@ -2008,13 +2063,10 @@ pub(crate) async fn comments(
             _ => None,
         })
         .collect();
-    let docs: HashMap<_, _> = match readable.deltas.get(&row.family) {
-        Some(browsed) => commented
-            .into_iter()
-            .map(|artifact| (artifact, silt_log::doc_crdt_in(log, browsed.graph(), row.id, artifact)))
-            .collect(),
-        None => HashMap::new(),
-    };
+    let docs: HashMap<_, _> = commented
+        .into_iter()
+        .map(|artifact| (artifact, silt_log::doc_crdt_in(log, browsed.graph(), row.id, artifact)))
+        .collect();
     let on_cells: BTreeSet<(silt_types::ArtifactId, u16)> = comments
         .iter()
         .filter_map(|comment| match comment.target {
@@ -2022,13 +2074,10 @@ pub(crate) async fn comments(
             _ => None,
         })
         .collect();
-    let sheets: HashMap<_, _> = match readable.deltas.get(&row.family) {
-        Some(browsed) => on_cells
-            .into_iter()
-            .map(|(artifact, sheet)| ((artifact, sheet), silt_log::sheet_cells_in(log, browsed.graph(), row.id, artifact, sheet)))
-            .collect(),
-        None => HashMap::new(),
-    };
+    let sheets: HashMap<_, _> = on_cells
+        .into_iter()
+        .map(|(artifact, sheet)| ((artifact, sheet), silt_log::sheet_cells_in(log, browsed.graph(), row.id, artifact, sheet)))
+        .collect();
     Ok(Json(
         comments
             .into_iter()
@@ -2094,10 +2143,10 @@ fn status_text(status: &MrStatus) -> String {
     }
 }
 
-fn mr_summary(log: &[Delta], request: &MergeRequest) -> MrSummary {
+/// `moved` is when its fork last moved, as the reader may read it.
+fn mr_summary(request: &MergeRequest, moved: Option<i64>) -> MrSummary {
     let open = request.status == MrStatus::Open;
     let asked = request.changes_requested.as_ref().filter(|_| open);
-    let moved = log.iter().filter(|delta| delta.thread == request.fork).map(|delta| delta.time_ms).max();
     MrSummary {
         id: short(request.id),
         fork: request.fork.to_string(),
@@ -2117,9 +2166,9 @@ async fn merge_requests(
     Extension(browser): Extension<Browser>,
 ) -> Result<Json<Vec<MrSummary>>, ApiError> {
     let readable = Readable::load(&server, browser.user).await?;
-    let mut requests = readable.requests();
-    requests.sort_by_key(|(_, request)| request.opened_ms);
-    Ok(Json(requests.iter().map(|(family, request)| mr_summary(&readable.deltas[family].log, request)).collect()))
+    let mut requests = readable.requests(&server).await;
+    requests.sort_by_key(|(_, request, _)| request.opened_ms);
+    Ok(Json(requests.iter().map(|(_, request, moved)| mr_summary(request, *moved)).collect()))
 }
 
 pub(crate) async fn merge_request(
@@ -2128,19 +2177,20 @@ pub(crate) async fn merge_request(
     Path(id): Path<String>,
 ) -> Result<Json<MrDetails>, ApiError> {
     let readable = Readable::load(&server, browser.user).await?;
-    let (family, request) = readable
-        .requests()
+    let (family, request, moved) = readable
+        .requests(&server)
+        .await
         .into_iter()
-        .find(|(_, request)| short(request.id) == id || request.id.to_string() == id)
+        .find(|(_, request, _)| short(request.id) == id || request.id.to_string() == id)
         .ok_or_else(not_found)?;
-    let browsed = &readable.deltas[&family];
+    let browsed = readable.family(&server, family).await;
     let conversation = browsed
         .entries(request.fork)
         .iter()
         .map(|(_, entry)| ShowLine::Entry { kind: entry.kind.clone(), text: entry.text.clone() })
         .collect();
     Ok(Json(MrDetails {
-        mr: mr_summary(&browsed.log, &request),
+        mr: mr_summary(&request, moved),
         diff: String::new(),
         conflicts: Vec::new(),
         conversation,
@@ -2190,14 +2240,20 @@ pub(crate) async fn edited_hits(
         return Ok(Vec::new());
     }
     let readable = Readable::load(server, user).await?;
+    // Only families that showed a doc or a sheet are read.
+    let edited: HashSet<FamilyId> = {
+        let index = server.shared.index.lock().await;
+        readable.families().into_iter().filter(|family| index.digest(*family).is_some_and(|digest| digest.edited)).collect()
+    };
     let mut found = Vec::new();
     for row in &readable.rows {
         if query.repo.as_ref().is_some_and(|repo| *repo != row.repo)
             || query.author.as_ref().is_some_and(|author| *author != row.owner)
+            || !edited.contains(&row.family)
         {
             continue;
         }
-        let Some(browsed) = readable.deltas.get(&row.family) else { continue };
+        let browsed = readable.of(server, row).await;
         let entries = browsed.entries(row.id);
         for (artifact, time_ms) in silt_proto::view::latest_artifacts(entries.iter().map(|(_, entry)| entry)) {
             if !matches!(artifact.kind.as_str(), "doc" | "sheet")
@@ -2312,7 +2368,7 @@ async fn org(
 
 async fn projects(State(server): State<Server>, Extension(browser): Extension<Browser>) -> Result<Json<Vec<Project>>, ApiError> {
     let readable = Readable::load(&server, browser.user).await?;
-    let requests = readable.requests();
+    let requests = readable.requests(&server).await;
     let Json(reply) = crate::projects::list(State(server), Extension(browser.caller())).await?;
     Ok(Json(
         reply
@@ -2321,8 +2377,8 @@ async fn projects(State(server): State<Server>, Extension(browser): Extension<Br
             .map(|info| {
                 let open = requests
                     .iter()
-                    .filter(|(_, request)| request.status == MrStatus::Open)
-                    .filter(|(_, request)| readable.rows.iter().any(|row| row.id == request.target && row.repo == info.repo))
+                    .filter(|(_, request, _)| request.status == MrStatus::Open)
+                    .filter(|(_, request, _)| readable.rows.iter().any(|row| row.id == request.target && row.repo == info.repo))
                     .count();
                 Project {
                     open_mrs: u32::try_from(open).unwrap_or(u32::MAX),
@@ -2421,7 +2477,7 @@ pub(crate) async fn projected_files(
     let readable = Readable::load(server, user).await?;
     let row = readable.row(selector)?;
     let (thread, family_id) = (row.id, row.family);
-    let log = readable.of(row).to_vec();
+    let log = readable.of(server, row).await.log.clone();
     let git_dir = server.git_root().join(format!("{family_id}.git"));
     let blobs = server.blobs().clone();
     tokio::task::spawn_blocking(move || {
@@ -2544,9 +2600,9 @@ mod tests {
         add(&mut family, 5, line(r#"{"type":"user","message":{"role":"user","content":"second"}}"#));
         add(&mut family, 6, ConvOp::Rewound { to: first.span.first() });
 
-        let mut index = crate::index::Index::default();
+        let (mut digest, mut index) = (crate::index::Digest::default(), crate::index::FamilyIndex::default());
         for delta in &log {
-            index.observe(FamilyId(1), delta);
+            digest.observe(&mut index, FamilyId(1), delta, true);
         }
         let history = index.history(thread).expect("kept");
         let read = entries(&log, thread);

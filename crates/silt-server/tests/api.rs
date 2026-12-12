@@ -745,3 +745,72 @@ async fn merge_requests_notify_only_about_threads_the_asker_sees() {
     assert_eq!(notifications.len(), 1);
     assert_eq!((notifications[0].kind.as_str(), notifications[0].thread), ("mr_opened", THREAD));
 }
+
+#[tokio::test]
+async fn a_restart_reads_the_kept_index_and_catches_up_on_what_it_lacks() {
+    use silt_proto::SearchReply;
+    async fn found(client: &Client) -> usize {
+        client.get_json::<SearchReply>("/v1/search?q=tokeniz").await.hits.len()
+    }
+    async fn change(data: &Path, statement: &str) {
+        let url = format!("sqlite://{}", data.join("server.sqlite").display());
+        let mut db = <sqlx::SqliteConnection as sqlx::Connection>::connect(&url).await.expect("connects");
+        sqlx::query(statement).execute(&mut db).await.expect("changes the index");
+    }
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (client, _) = Client::login(data.path(), &base).await;
+    client.register("github.com/u/r").await;
+    let work = lexer_work();
+    assert_eq!(client.push(work.clone()).await.status(), StatusCode::OK);
+    let families = client.listing().await.families;
+    assert_eq!(families.len(), 1);
+    assert_eq!(found(&client).await, 1);
+
+    async fn restarted(data: &Path, client: Client) -> Client {
+        Client { base: start(data).await, ..client }
+    }
+    let mut client = restarted(data.path(), client).await;
+    assert_eq!(client.listing().await.families, families, "the digest answers as the room did");
+    assert_eq!(found(&client).await, 1, "a start doesn't index the deltas again");
+
+    // As if the server ended between storing the last delta and indexing it.
+    let last = i64::try_from(work.len()).expect("fits");
+    change(data.path(), "DELETE FROM search").await;
+    change(data.path(), &format!("UPDATE family_digests SET indexed_seq = {}", last - 1)).await;
+    client = restarted(data.path(), client).await;
+    assert_eq!(found(&client).await, 1, "the start indexed what the index lacked");
+
+    change(data.path(), "UPDATE family_digests SET version = 0").await;
+    client = restarted(data.path(), client).await;
+    assert_eq!(found(&client).await, 1, "a digest of another version is worked out again");
+    change(data.path(), "DELETE FROM family_digests").await;
+    client = restarted(data.path(), client).await;
+    assert_eq!(found(&client).await, 1, "a server without digests indexes every family");
+    assert_eq!(client.listing().await.families, families);
+    let pulled: PullReply = client.pull("after=0").await.json().await.expect("pull reply");
+    assert_eq!(pulled.deltas.len(), work.len());
+}
+
+#[tokio::test]
+async fn a_family_let_go_of_loads_again_as_it_was() {
+    let data = tempfile::tempdir().expect("temp dir");
+    std::fs::write(data.path().join("server.toml"), "room_budget_mib = 0\n").expect("writes the config");
+    let base = start(data.path()).await;
+    let (client, _) = Client::login(data.path(), &base).await;
+    let all = deltas(4);
+    let reply: PushReply = client.push(all[..2].to_vec()).await.json().await.expect("push reply");
+    assert_eq!(reply.seq, 2);
+    // With no room to spare, a family is let go of once nobody holds it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pulled: PullReply = client.pull("after=0").await.json().await.expect("pull reply");
+    assert_eq!(pulled.deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), vec![1, 2]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reply: PushReply = client.push(all.clone()).await.json().await.expect("push reply");
+    assert_eq!((reply.accepted, reply.seq), (2, 4), "what it held before is known after it loads again");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pulled: PullReply =
+        client.pull(&format!("after=2&last={}", all[1].span.first())).await.json().await.expect("pull reply");
+    assert_eq!(pulled.deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(client.listing().await.families[0].seq, 4);
+}

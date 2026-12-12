@@ -1,11 +1,12 @@
 //! The self-hostable sync server (ADR 0009): one SQLite database, a blob
 //! store and a [`Room`] per family, behind a small HTTP API.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, Request, State};
@@ -102,6 +103,8 @@ pub enum ServerError {
     Json(#[from] serde_json::Error),
     #[error("the deltas kept after a purge no longer fit together")]
     Kept(#[from] PushError),
+    #[error(transparent)]
+    Stored(#[from] silt_log::StoredError),
 }
 
 /// Why the server's data could not be opened.
@@ -121,20 +124,41 @@ pub enum OpenError {
     HttpClient(#[from] reqwest::Error),
     #[error(transparent)]
     RedactionKey(#[from] silt_redact::KeyError),
+    #[error("could not index the families the index was behind on")]
+    Index(#[from] ServerError),
 }
 
 /// One family's room, locked on its own so families sync independently.
+/// It's loaded from the database when first needed and let go of when
+/// unused (ADR 0183).
 pub(crate) struct RoomSlot {
     pub(crate) room: Room,
-    /// Set by a purge that dropped the family: whoever looked the room up
-    /// before then finds out once they hold its lock.
+    /// What the index holds of the family while its room is loaded.
+    pub(crate) index: index::FamilyIndex,
+    loaded: bool,
+    /// Set by a purge that dropped the family, or once the room was let go
+    /// of: whoever looked the room up before then finds out once they hold
+    /// its lock.
     pub(crate) retired: bool,
     /// Listing views by viewer serial, with the `seq` they were worked
     /// out at: clients list every few seconds, and a view reads every delta.
     pub(crate) views: HashMap<u64, (u64, u64)>,
     /// What the hosted app reads of the family, by which deltas a reader
-    /// may read, with the `seq` it was taken at.
-    pub(crate) browsed: Vec<(u64, Vec<bool>, Arc<browse::Browsed>)>,
+    /// may read, with the `seq` it was taken at and its stored size.
+    pub(crate) browsed: Vec<(u64, Vec<bool>, Arc<browse::Browsed>, u64)>,
+    /// The stored size of the room's deltas.
+    stored: u64,
+    /// What it weighs against the budget, as its entry reads it.
+    weight: Arc<AtomicU64>,
+}
+
+/// A room in the server's map: its slot, and what letting rooms go of
+/// reads without locking it.
+struct RoomEntry {
+    slot: SharedRoom,
+    weight: Arc<AtomicU64>,
+    /// When it was last looked up, in milliseconds since the server started.
+    used: AtomicU64,
 }
 
 /// How far everything visibility is worked out from has changed: the
@@ -150,27 +174,48 @@ const VIEWS_KEPT: usize = 64;
 /// Copies of a family the hosted app reads, each for readers who may read
 /// the same deltas, kept per room.
 const BROWSED_KEPT: usize = 4;
+/// How long a room may go unused before it's let go of.
+const ROOM_UNUSED: Duration = Duration::from_secs(10 * 60);
+/// How often unused rooms are looked for.
+const ROOMS_SWEPT_EVERY: Duration = Duration::from_secs(60);
 
 impl RoomSlot {
-    fn new(room: Room) -> Self {
-        Self { room, retired: false, views: HashMap::new(), browsed: Vec::new() }
+    fn new(generation: u64, weight: Arc<AtomicU64>) -> Self {
+        Self {
+            room: Room::new(generation),
+            index: index::FamilyIndex::default(),
+            loaded: false,
+            retired: false,
+            views: HashMap::new(),
+            browsed: Vec::new(),
+            stored: 0,
+            weight,
+        }
+    }
+
+    fn weigh(&self) {
+        let copies: u64 = self.browsed.iter().map(|(.., size)| *size).sum();
+        self.weight.store(self.stored + copies, Ordering::Relaxed);
     }
 
     /// The deltas `viewer` may read, kept for whoever may read the same
     /// ones until the room changes.
     pub(crate) fn browsed(&mut self, family: FamilyId, viewer: &Viewer) -> Arc<browse::Browsed> {
         let seq = self.room.seq();
-        self.browsed.retain(|(at, _, _)| *at == seq);
+        self.browsed.retain(|(at, ..)| *at == seq);
         let readable = viewer.readable(family.0, &self.room);
-        if let Some((_, _, browsed)) = self.browsed.iter().find(|(_, kept, _)| *kept == readable) {
+        if let Some((_, _, browsed, _)) = self.browsed.iter().find(|(_, kept, ..)| *kept == readable) {
             return Arc::clone(browsed);
         }
-        let log = self.room.deltas().iter().zip(&readable).filter(|(_, readable)| **readable).map(|(delta, _)| delta.clone());
-        let browsed = Arc::new(browse::Browsed::new(log.collect()));
+        let log: Vec<Delta> =
+            self.room.deltas().iter().zip(&readable).filter(|(_, readable)| **readable).map(|(delta, _)| delta.clone()).collect();
+        let size = log.iter().map(|delta| silt_log::stored_len(delta) as u64).sum();
+        let browsed = Arc::new(browse::Browsed::new(log));
         if self.browsed.len() >= BROWSED_KEPT {
             self.browsed.remove(0);
         }
-        self.browsed.push((seq, readable, Arc::clone(&browsed)));
+        self.browsed.push((seq, readable, Arc::clone(&browsed), size));
+        self.weigh();
         browsed
     }
 
@@ -192,6 +237,19 @@ impl RoomSlot {
 
 pub(crate) type SharedRoom = Arc<Mutex<RoomSlot>>;
 
+/// A family's room as replayed from its stored deltas, with what the index
+/// works out from them: its digest, and the rows of deltas stored past
+/// `through`.
+struct Loaded {
+    room: Room,
+    index: index::FamilyIndex,
+    digest: index::Digest,
+    rows: Vec<index::Row>,
+    stored: u64,
+    /// The last stored `seq`.
+    last: i64,
+}
+
 struct Shared {
     db: SqlitePool,
     blobs: BlobStore,
@@ -199,7 +257,11 @@ struct Shared {
     /// Held only to look rooms up, except by a purge, which holds it
     /// throughout so no room appears meanwhile. Room locks come after it,
     /// then `purged`, then `index`, then `indexing`.
-    rooms: RwLock<HashMap<FamilyId, SharedRoom>>,
+    rooms: RwLock<HashMap<FamilyId, RoomEntry>>,
+    started: Instant,
+    /// What the rooms held may weigh before the least recently used are
+    /// let go of.
+    room_budget: u64,
     waiters: Waiters,
     index: Mutex<Index>,
     /// Held while a push's index rows are written, which happens after the
@@ -245,8 +307,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Opens the server's data in `data_dir` and loads every family. Each
-    /// start gets a new generation, so clients re-check what they synced.
+    /// Opens the server's data in `data_dir`, reading each family's digest
+    /// rather than its deltas (ADR 0183). Each start gets a new generation,
+    /// so clients re-check what they synced.
     pub async fn open(data_dir: &Path) -> Result<Self, OpenError> {
         let config = Config::load(data_dir)?;
         Self::open_with(data_dir, config).await
@@ -258,35 +321,7 @@ impl Server {
         let redaction_key = silt_redact::RedactionKey::load_or_create(&data_dir.join(silt_redact::KEY_FILE))?;
         let generation = u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().expect("8 bytes"));
         let purged = lifecycle::load_purged(&db).await?;
-        let mut stored: BTreeMap<FamilyId, Vec<Delta>> = BTreeMap::new();
-        let rows = sqlx::query!("SELECT family_id, format, data FROM deltas ORDER BY family_id, seq").fetch_all(&db).await?;
-        for row in rows {
-            let family = FamilyId(id_from(&row.family_id));
-            let delta = silt_log::decode_stored(row.format, &row.data)?;
-            stored.entry(family).or_default().push(delta);
-        }
-        let mut rooms: HashMap<FamilyId, Room> = HashMap::new();
-        let mut index = Index::default();
-        let mut index_rows = Vec::new();
-        for (family, deltas) in stored {
-            // Purged threads' deltas stay only where a kept one builds on
-            // them, as when they were purged.
-            let kept = silt_log::kept_after_purge(&deltas, &purged);
-            let room = rooms.entry(family).or_insert_with(|| Room::new(generation));
-            for (delta, kept) in deltas.into_iter().zip(kept) {
-                if !kept {
-                    continue;
-                }
-                index_rows.extend(index.observe(family, &delta));
-                if let Err(error) = room.push(vec![delta]) {
-                    tracing::warn!(%error, "skipping a stored delta that no longer applies");
-                }
-            }
-        }
-        let mut tx = write_transaction(&db).await?;
-        index::clear(&mut tx).await?;
-        index::write(&mut tx, &index_rows).await?;
-        tx.commit().await?;
+        let (index, behind) = Self::kept_index(&db).await?;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
         let vapid = push::load_or_make_key(data_dir)?;
         let (bridge, jobs) = match config.forges.is_empty() {
@@ -301,9 +336,9 @@ impl Server {
                 db,
                 blobs: BlobStore::with_rows(data_dir.join("blobs"), data_dir.join("server.sqlite")),
                 generation,
-                rooms: RwLock::new(
-                    rooms.into_iter().map(|(family, room)| (family, Arc::new(Mutex::new(RoomSlot::new(room))))).collect(),
-                ),
+                rooms: RwLock::new(HashMap::new()),
+                started: Instant::now(),
+                room_budget: config.room_budget_mib.saturating_mul(1 << 20),
                 waiters: Waiters::default(),
                 index: Mutex::new(index),
                 indexing: Arc::default(),
@@ -327,9 +362,18 @@ impl Server {
                 http,
             }),
         };
+        server.catch_up(behind).await?;
         if let Some(jobs) = jobs {
             bridge::start(Arc::downgrade(&server.shared), jobs);
         }
+        let swept = Arc::downgrade(&server.shared);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ROOMS_SWEPT_EVERY).await;
+                let Some(shared) = swept.upgrade() else { break };
+                Server { shared }.let_go(true).await;
+            }
+        });
         let blobs = server.shared.blobs.clone();
         tokio::spawn(async move {
             match blobs.move_in_rows().await {
@@ -745,15 +789,24 @@ async fn logout_device(State(server): State<Server>, Extension(caller): Extensio
 async fn listing(State(server): State<Server>, Extension(caller): Extension<Caller>) -> Result<Json<Listing>, ApiError> {
     let viewer = server.viewer(caller.user).await?;
     let mut families = Vec::new();
-    for (id, shared) in server.rooms().await {
+    // A family's digest answers for whoever may read all of it; anyone
+    // else's view is worked out from its room (ADR 0183).
+    let mut partly = Vec::new();
+    for (id, digest) in server.shared.index.lock().await.families() {
         if !viewer.sees_family(id.0) {
             continue;
         }
-        let mut slot = shared.lock().await;
-        if !slot.retired {
+        match digest.whole_for(id, &viewer) {
+            true => families.push(FamilyInfo { id, seq: digest.seq, view: viewer.whole_view(digest.threads.keys().copied()) }),
+            false => partly.push(id),
+        }
+    }
+    for id in partly {
+        if let Some(mut slot) = server.room(id).await {
             families.push(FamilyInfo { id, seq: slot.room.seq(), view: slot.view(id, &viewer) });
         }
     }
+    families.sort_by_key(|family| family.id);
     let rows = sqlx::query!(
         r#"SELECT t.id, t.family_id, t.repo, t.created_ms, l.device_id AS "device_id?", l.epoch AS "epoch?", u.name AS owner,
              t.visibility, t.made_on
@@ -898,13 +951,15 @@ async fn push(
     let family = FamilyId::from_str(&family).map_err(|_| bad_request("invalid family id"))?;
     orgs::require_threads(server.db()).await?;
     claim_family(&server, family, caller).await?;
-    let mut slot = server.room_or_new(family).await;
+    let mut slot = server.room_or_new(family).await?;
+    let slot_ref = &mut *slot;
     // Under the room's lock, so a purge can't finish between this filter
     // and the push.
     let pushed = server.without_purged(body.deltas).await;
-    let room = &mut slot.room;
+    let room = &mut slot_ref.room;
     let (known, new): (Vec<&Delta>, Vec<&Delta>) = pushed.iter().partition(|delta| room.position(delta.span.first()).is_some());
-    let (new, claims) = collab::admit(&server, caller.user, family, new).await?;
+    let declared = collab::declared(&slot_ref.index, &new);
+    let (new, claims) = collab::admit(&server, caller.user, family, &declared, new).await?;
     // Building on history the caller can't read would let them pull it in
     // their own thread; such parents count as missing, so the answer tells
     // hidden history and none apart no better (ADR 0016).
@@ -933,14 +988,17 @@ async fn push(
     insert_deltas(&mut tx, &family_id, last + 1, &stored).await?;
     tx.commit().await?;
     let outcome = prepared.commit();
-    let index_rows = server.observe(family, &stored).await;
+    let through = last + i64::try_from(stored.len()).unwrap_or(i64::MAX);
+    let indexed = server.observe(family, &mut slot_ref.index, &stored, through).await;
+    slot_ref.stored += stored.iter().map(|delta| silt_log::stored_len(delta) as u64).sum::<u64>();
+    slot_ref.weigh();
     // Taken under the room's lock, so index writes keep the order of
     // their pushes and a purge can't come between.
     let indexing = Arc::clone(&server.shared.indexing).lock_owned().await;
     drop(slot);
     let indexer = server.clone();
     tokio::spawn(async move {
-        indexer.write_index(&index_rows).await;
+        indexer.write_index(&indexed).await;
         drop(indexing);
     });
     if !stored.is_empty() {
@@ -1331,7 +1389,7 @@ impl Server {
 
     /// Whether `user` may read a delta that refers to blob `hash`.
     pub(crate) async fn readable_blob(&self, user: UserId, hash: BlobHash) -> Result<bool, ApiError> {
-        let references = self.shared.index.lock().await.blob_references(hash);
+        let references = index::blob_references(&self.shared.db, hash).await?;
         let viewer = self.viewer(user).await?;
         for (family, id) in references {
             if let Some(slot) = self.room(family).await
@@ -1354,41 +1412,237 @@ impl Server {
 }
 
 impl Server {
-    /// The family's room, locked, unless a purge dropped it.
+    /// The family's room, locked, loaded if it isn't held; `None` for a
+    /// family the server doesn't have, or that a purge dropped.
     pub(crate) async fn room(&self, family: FamilyId) -> Option<OwnedMutexGuard<RoomSlot>> {
-        let shared = self.shared.rooms.read().await.get(&family).cloned()?;
-        let slot = shared.lock_owned().await;
-        (!slot.retired).then_some(slot)
-    }
-
-    /// The family's room, locked, made if there is none.
-    async fn room_or_new(&self, family: FamilyId) -> OwnedMutexGuard<RoomSlot> {
-        loop {
-            let found = self.shared.rooms.read().await.get(&family).cloned();
-            let shared = match found {
-                Some(shared) => shared,
-                None => Arc::clone(
-                    self.shared
-                        .rooms
-                        .write()
-                        .await
-                        .entry(family)
-                        .or_insert_with(|| Arc::new(Mutex::new(RoomSlot::new(Room::new(self.shared.generation))))),
-                ),
-            };
-            let slot = shared.lock_owned().await;
-            if !slot.retired {
-                return slot;
+        if self.shared.index.lock().await.digest(family).is_none() {
+            return None;
+        }
+        match self.held_room(family, false).await {
+            Ok(slot) => slot,
+            Err(error) => {
+                tracing::warn!(%error, %family, "could not load a family's room");
+                None
             }
         }
     }
 
-    /// Every room, unlocked, by family.
-    pub(crate) async fn rooms(&self) -> Vec<(FamilyId, SharedRoom)> {
-        let mut rooms: Vec<(FamilyId, SharedRoom)> =
-            self.shared.rooms.read().await.iter().map(|(family, room)| (*family, Arc::clone(room))).collect();
-        rooms.sort_by_key(|(family, _)| *family);
-        rooms
+    /// The family's room, locked, made if there is none.
+    async fn room_or_new(&self, family: FamilyId) -> Result<OwnedMutexGuard<RoomSlot>, ServerError> {
+        Ok(self.held_room(family, true).await?.expect("a room is made when there is none"))
+    }
+
+    async fn held_room(&self, family: FamilyId, make: bool) -> Result<Option<OwnedMutexGuard<RoomSlot>>, ServerError> {
+        loop {
+            let used = u64::try_from(self.shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let found = self.shared.rooms.read().await.get(&family).map(|entry| {
+                entry.used.store(used, Ordering::Relaxed);
+                Arc::clone(&entry.slot)
+            });
+            let shared = match found {
+                Some(shared) => shared,
+                None => {
+                    let mut rooms = self.shared.rooms.write().await;
+                    let entry = rooms.entry(family).or_insert_with(|| {
+                        let weight = Arc::new(AtomicU64::new(0));
+                        let slot = RoomSlot::new(self.shared.generation, Arc::clone(&weight));
+                        RoomEntry { slot: Arc::new(Mutex::new(slot)), weight, used: AtomicU64::new(used) }
+                    });
+                    Arc::clone(&entry.slot)
+                }
+            };
+            let mut slot = shared.lock_owned().await;
+            if slot.retired {
+                if !make && self.shared.index.lock().await.digest(family).is_none() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if !slot.loaded {
+                let through = self.shared.index.lock().await.through(family);
+                match self.replay(family, through).await? {
+                    Some(loaded) => {
+                        let started = Instant::now();
+                        self.take_loaded(family, &mut slot, loaded).await;
+                        tracing::debug!(%family, took_ms = started.elapsed().as_millis(), "loaded a family's room");
+                    }
+                    None if make => slot.loaded = true,
+                    None => return Ok(None),
+                }
+                let server = self.clone();
+                tokio::spawn(async move { server.let_go(false).await });
+            }
+            return Ok(Some(slot));
+        }
+    }
+
+    /// The family's stored deltas replayed into a room, with the index's rows
+    /// for those stored past `through`; `None` for a family with none.
+    async fn replay(&self, family: FamilyId, through: i64) -> Result<Option<Loaded>, ServerError> {
+        let family_id = id_bytes(family.0);
+        let rows = sqlx::query!("SELECT seq, format, data FROM deltas WHERE family_id = ? ORDER BY seq", family_id)
+            .fetch_all(&self.shared.db)
+            .await?;
+        let Some(last) = rows.last().map(|row| row.seq) else {
+            return Ok(None);
+        };
+        let mut stored = Vec::with_capacity(rows.len());
+        for row in &rows {
+            stored.push((row.seq, row.data.len() as u64, silt_log::decode_stored(row.format, &row.data)?));
+        }
+        drop(rows);
+        let deltas: Vec<Delta> = stored.iter().map(|(.., delta)| delta.clone()).collect();
+        // Purged threads' deltas stay only where a kept one builds on them,
+        // as when they were purged.
+        let kept = silt_log::kept_after_purge(&deltas, &*self.shared.purged.lock().await);
+        drop(deltas);
+        let mut loaded = Loaded {
+            room: Room::new(self.shared.generation),
+            index: index::FamilyIndex::default(),
+            digest: index::Digest::default(),
+            rows: Vec::new(),
+            stored: 0,
+            last,
+        };
+        for ((seq, size, delta), kept) in stored.into_iter().zip(kept) {
+            if !kept {
+                continue;
+            }
+            if let Err(error) = loaded.room.push(vec![delta]) {
+                tracing::warn!(%error, "skipping a stored delta that no longer applies");
+                continue;
+            }
+            let delta = loaded.room.deltas().last().expect("just pushed");
+            loaded.rows.extend(loaded.digest.observe(&mut loaded.index, family, delta, seq > through));
+            loaded.stored += size;
+        }
+        Ok(Some(loaded))
+    }
+
+    /// Holds a replayed room, writing what the index lacked of it.
+    async fn take_loaded(&self, family: FamilyId, slot: &mut RoomSlot, loaded: Loaded) {
+        let Loaded { room, index, digest, rows, stored, last } = loaded;
+        slot.room = room;
+        slot.index = index;
+        slot.loaded = true;
+        slot.stored = stored;
+        slot.views.clear();
+        slot.browsed.clear();
+        slot.weigh();
+        let mut held = self.shared.index.lock().await;
+        if rows.is_empty() && held.digest(family) == Some(&digest) {
+            return;
+        }
+        let indexed = index::Indexed::new(family, rows, &digest, last);
+        held.absorb(family, digest);
+        held.set_through(family, last);
+        drop(held);
+        let _indexing = self.shared.indexing.lock().await;
+        self.write_index(&indexed).await;
+    }
+
+    /// Lets go of rooms nobody holds: those unused for a while when
+    /// `idle`, then the least recently used while the rooms held weigh
+    /// more than the budget.
+    async fn let_go(&self, idle: bool) {
+        let mut rooms = self.shared.rooms.write().await;
+        let now = u64::try_from(self.shared.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let unused = u64::try_from(ROOM_UNUSED.as_millis()).unwrap_or(u64::MAX);
+        let mut weight: u64 = rooms.values().map(|entry| entry.weight.load(Ordering::Relaxed)).sum();
+        let mut order: Vec<(u64, FamilyId)> =
+            rooms.iter().map(|(family, entry)| (entry.used.load(Ordering::Relaxed), *family)).collect();
+        order.sort_unstable();
+        let mut released = 0usize;
+        for (used, family) in order {
+            let stale = idle && now.saturating_sub(used) > unused;
+            if !stale && weight <= self.shared.room_budget {
+                break;
+            }
+            let Some(entry) = rooms.get(&family) else { continue };
+            // Whoever holds the slot, or is about to lock it, still uses it.
+            if Arc::strong_count(&entry.slot) > 1 {
+                continue;
+            }
+            let Ok(mut slot) = entry.slot.try_lock() else { continue };
+            slot.retired = true;
+            drop(slot);
+            weight = weight.saturating_sub(entry.weight.load(Ordering::Relaxed));
+            rooms.remove(&family);
+            released += 1;
+        }
+        if released > 0 {
+            drop(rooms);
+            silt_os::return_freed_memory();
+            tracing::debug!(released, weight, "let go of rooms");
+        }
+    }
+
+    /// Indexes again the families whose digests are missing, out of date or
+    /// behind their stored deltas, at a start.
+    async fn catch_up(&self, behind: Vec<(FamilyId, i64)>) -> Result<(), ServerError> {
+        if behind.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let families = behind.len();
+        for (family, through) in behind {
+            let Some(loaded) = self.replay(family, through).await? else { continue };
+            let Loaded { digest, rows, last, .. } = loaded;
+            let indexed = index::Indexed::new(family, rows, &digest, last);
+            let mut tx = self.write_transaction().await?;
+            if through == 0 {
+                index::forget(&mut tx, family, digest.threads.keys().copied()).await?;
+            }
+            index::keep(&mut tx, &indexed).await?;
+            tx.commit().await?;
+            let mut index = self.shared.index.lock().await;
+            index.absorb(family, digest);
+            index.set_through(family, last);
+        }
+        tracing::info!(families, took_ms = started.elapsed().as_millis(), "indexed the families the index was behind on");
+        Ok(())
+    }
+
+    /// The index as kept, and the families it's behind on, with through
+    /// which stored `seq` each is indexed.
+    async fn kept_index(db: &SqlitePool) -> Result<(Index, Vec<(FamilyId, i64)>), ServerError> {
+        let heads: HashMap<FamilyId, i64> =
+            sqlx::query!(r#"SELECT family_id AS "family_id!", MAX(seq) AS "last!: i64" FROM deltas GROUP BY family_id"#)
+                .fetch_all(db)
+                .await?
+                .into_iter()
+                .map(|row| (FamilyId(id_from(&row.family_id)), row.last))
+                .collect();
+        let kept = index::kept(db).await?;
+        let mut index = Index::default();
+        let mut behind = Vec::new();
+        if kept.is_empty() && !heads.is_empty() {
+            let mut tx = write_transaction(db).await?;
+            index::clear(&mut tx).await?;
+            tx.commit().await?;
+        }
+        let mut known = HashSet::new();
+        for kept in kept {
+            known.insert(kept.family);
+            match (kept.digest, heads.get(&kept.family)) {
+                (Some(digest), Some(last)) => {
+                    if kept.through < *last {
+                        behind.push((kept.family, kept.through));
+                    }
+                    index.absorb(kept.family, digest);
+                    index.set_through(kept.family, kept.through);
+                }
+                (None, Some(_)) => behind.push((kept.family, 0)),
+                (_, None) => {
+                    let mut tx = write_transaction(db).await?;
+                    index::forget(&mut tx, kept.family, []).await?;
+                    tx.commit().await?;
+                }
+            }
+        }
+        behind.extend(heads.keys().filter(|family| !known.contains(family)).map(|family| (*family, 0)));
+        behind.sort();
+        Ok((index, behind))
     }
 
     /// What `user` can see right now: the snapshot taken since nothing it is
@@ -1410,10 +1664,17 @@ impl Server {
         Ok(viewer)
     }
 
-    /// Takes stored deltas into the index, returning the rows to write.
-    async fn observe(&self, family: FamilyId, deltas: &[Delta]) -> Vec<index::Row> {
+    /// Takes deltas a push stored, through stored `seq` `through`, into the
+    /// family's digest and the room's index, returning what to write.
+    async fn observe(&self, family: FamilyId, held: &mut index::FamilyIndex, deltas: &[Delta], through: i64) -> index::Indexed {
         let mut index = self.shared.index.lock().await;
-        deltas.iter().flat_map(|delta| index.observe(family, delta)).collect()
+        let digest = index.digest_mut(family);
+        let rows: Vec<index::Row> = deltas.iter().flat_map(|delta| digest.observe(held, family, delta, true)).collect();
+        let digest = digest.clone();
+        let indexed = index::Indexed::new(family, rows, &digest, through);
+        index.absorb(family, digest);
+        index.set_through(family, through);
+        indexed
     }
 
     /// Waits for the index rows of every push answered so far.
@@ -1425,16 +1686,16 @@ impl Server {
         write_transaction(&self.shared.db).await
     }
 
-    /// Writes index rows. The index is rebuilt from the deltas at every
-    /// start, so a failed write only leaves search short until then.
-    async fn write_index(&self, rows: &[index::Row]) {
+    /// Writes a family's index. A failed write leaves it behind its stored
+    /// deltas, which the next start catches up on.
+    async fn write_index(&self, indexed: &index::Indexed) {
         let written = async {
             let mut tx = self.write_transaction().await?;
-            index::write(&mut tx, rows).await?;
+            index::keep(&mut tx, indexed).await?;
             tx.commit().await
         };
         if let Err(error) = written.await {
-            tracing::warn!(%error, "could not write the search index; it is rebuilt at the next start");
+            tracing::warn!(%error, "could not write the search index; the next start catches up");
         }
     }
 

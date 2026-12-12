@@ -71,6 +71,7 @@ pub(crate) async fn admit(
     server: &Server,
     user: UserId,
     family: FamilyId,
+    declared: &HashMap<(ThreadId, silt_types::ArtifactId), Option<silt_proto::artifact::Capabilities>>,
     deltas: Vec<&Delta>,
 ) -> Result<(Vec<Delta>, Vec<ActorId>), ApiError> {
     let mut ledger = Ledger::load(server.db(), user, &deltas).await?;
@@ -92,17 +93,32 @@ pub(crate) async fn admit(
     if !pages.is_empty() {
         let name = sqlx::query_scalar!("SELECT name FROM users WHERE id = ?", user).fetch_one(server.db()).await?;
         ledger.me = silt_proto::page::person_id(&name);
-        let index = server.shared.index.lock().await;
         for (thread, artifact) in pages {
             // A version recorded in this same push declares them too.
             let declared = pushed_capabilities(&own, thread, artifact)
-                .or_else(|| index.artifact_capabilities(thread, &artifact.to_string()));
+                .or_else(|| declared.get(&(thread, artifact)).cloned().flatten());
             ledger.pages.insert((thread, artifact), declared);
         }
     }
     let viewer = server.viewer(user).await?;
     let (admitted, claims) = admission(user, family, deltas, &ledger, &viewer)?;
     Ok((admitted.into_iter().cloned().collect(), claims))
+}
+
+/// What the room's history declares of each page `deltas` write, for
+/// [`admit`] (ADR 0072).
+pub(crate) fn declared(
+    held: &crate::index::FamilyIndex,
+    deltas: &[&Delta],
+) -> HashMap<(ThreadId, silt_types::ArtifactId), Option<silt_proto::artifact::Capabilities>> {
+    deltas
+        .iter()
+        .filter_map(|delta| match &delta.op {
+            Op::Page(op) => Some((delta.thread, op.artifact())),
+            _ => None,
+        })
+        .map(|(thread, artifact)| ((thread, artifact), held.artifact_capabilities(thread, &artifact.to_string())))
+        .collect()
 }
 
 /// The capabilities the latest version of `artifact` recorded in `deltas`
