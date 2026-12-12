@@ -18,11 +18,13 @@ export default defineConfig({
   fullyParallel: false,
   workers: Number(process.env.SILT_E2E_WORKERS ?? 2),
   projects: [
-    { name: 'e2e', testIgnore: /(perf|real)\.spec\.ts/ },
+    { name: 'e2e', testIgnore: /(perf|real|hosted)\.spec\.ts/ },
     // Timed (ADR 0034), so alone, once the others are done.
     { name: 'perf', testMatch: /perf\.spec\.ts/, dependencies: ['e2e'] },
     // On the store shaped like real use, reported only (ADR 0179); it needs silt-bench beside `$SILT`.
     { name: 'real', testMatch: /real\.spec\.ts/, dependencies: ['perf'] },
+    // The hosted app on a server holding that store, with latency added, reported only (ADR 0179).
+    { name: 'hosted', testMatch: /hosted\.spec\.ts/, dependencies: ['real'] },
   ],
   reporter: 'list',
   use: { browserName: 'chromium', trace: 'retain-on-failure', launchOptions: { executablePath } },

@@ -195,6 +195,8 @@ const SIDES_FIXED: &str = "until the end of a large change is recorded a bounded
 const REAL_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0175)";
 /// Where the browser's budgets on the real-shaped store are measured (ADR 0179).
 const WEB_REAL: &str = "web/e2e/real.spec.ts on the perf build, reported only until each is met (ADR 0179)";
+/// Where the hosted app's budgets on the real-shaped store are measured (ADR 0179).
+const WEB_HOSTED: &str = "web/e2e/hosted.spec.ts on the perf build, reported only until each is met (ADR 0179)";
 const MIB: u64 = 1 << 20;
 
 const fn millis(ms: u64) -> Limit {
@@ -378,6 +380,14 @@ pub const BUDGETS: &[Budget] = &[
             "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
         ),
         status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.hosted",
+        measures: "the hosted app on a server holding the store, at 0, 50 and 100 ms a round trip: first load, switching, the heaviest and longest",
+        dev: Limit::Described("sidebar < 1 s, cold switch < 200 ms, warm < 100 ms, a long thread drawn < 300 ms"),
+        cloud: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
+        ci: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
+        status: Status::Elsewhere(WEB_HOSTED),
     },
     Budget {
         name: "web.real.search",
