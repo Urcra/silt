@@ -2,7 +2,7 @@ import { useRouterState } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ThreadSummary } from '../api'
-import { SidebarScroll } from '../sidebarScroll'
+import { InVirtualList, SidebarScroll } from '../sidebarScroll'
 
 /** From how many rows a list in the sidebar draws only those in view; shorter ones draw every row, as before. */
 export const VIRTUAL_FROM = 80
@@ -80,10 +80,12 @@ function Virtual<T>({
   const before = items.length > 0 ? items[0]!.start - margin : 0
   const after = items.length > 0 ? virtual.getTotalSize() - (items.at(-1)!.end - margin) : 0
   return (
-    <ul ref={list}>
-      {before > 0 && <li aria-hidden="true" style={{ height: before }} />}
-      {items.map((item) => render(rows[item.index]!, item.index, virtual.measureElement))}
-      {after > 0 && <li aria-hidden="true" style={{ height: after }} />}
-    </ul>
+    <InVirtualList.Provider value>
+      <ul ref={list}>
+        {before > 0 && <li aria-hidden="true" style={{ height: before }} />}
+        {items.map((item) => render(rows[item.index]!, item.index, virtual.measureElement))}
+        {after > 0 && <li aria-hidden="true" style={{ height: after }} />}
+      </ul>
+    </InVirtualList.Provider>
   )
 }

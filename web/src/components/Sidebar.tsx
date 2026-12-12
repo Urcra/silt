@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { type ReactNode, memo, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, type ReactNode, memo, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useAgentStatus } from '../agentStatus'
 import { api, type ThreadSummary } from '../api'
 import type { AskView } from '../api.generated'
@@ -29,7 +29,7 @@ import { keys } from '../query'
 import { type Section, inListOrder, needsYou, old, section, sections, unread } from '../sections'
 import { hosted, serverName } from '../served'
 import { formatKeys } from '../shortcuts'
-import { SidebarScroll, useSidebarScroll } from '../sidebarScroll'
+import { InVirtualList, SidebarScroll, useSidebarScroll } from '../sidebarScroll'
 import { WAIT_KINDS, inProgress, threadDoing, waitKind } from '../threadLook'
 import { ago, agoWithSuffix } from '../time'
 import { Button, Dot, type DotTone, Icon, type IconName, Kbd, Popover, SectionLabel, Skeleton, Spinner, cx } from '../ui'
@@ -195,10 +195,12 @@ const ThreadItem = memo(function ThreadItem({
   const marked = useMachineMark(thread)
   const elsewhere = backendOf(thread) !== undefined
   const open = useRouterState({ select: (state) => state.location.pathname === `/t/${thread.id}` }) && !elsewhere
-  // The thread open shows in the list however far down its project is.
+  // The thread open shows in the list however far down its project is. A list drawing only what's in view does that
+  // itself: there a row mounts each time it's scrolled near, and would pull the list back to it.
+  const virtual = useContext(InVirtualList)
   useEffect(() => {
-    if (open && current) item.current?.scrollIntoView?.({ block: 'nearest' })
-  }, [open, current])
+    if (open && current && !virtual) item.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, current, virtual])
   return (
     <li
       ref={kept}
@@ -395,7 +397,7 @@ function ProjectGroup({
                   index={index}
                   measure={measure}
                 />
-              ) : (
+              ) : measure ? (
                 // A thread and its asks, measured together.
                 <li key={caller.thread.id} data-index={index} ref={measure}>
                   <ul>
@@ -403,6 +405,11 @@ function ProjectGroup({
                     <AskFold caller={caller} />
                   </ul>
                 </li>
+              ) : (
+                <Fragment key={caller.thread.id}>
+                  <ThreadItem thread={caller.thread} nested asked={askedIn(asks, caller.thread.id)} />
+                  <AskFold caller={caller} />
+                </Fragment>
               )
             }
           />

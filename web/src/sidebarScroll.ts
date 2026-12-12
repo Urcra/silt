@@ -1,5 +1,8 @@
 import { type RefObject, createContext, useEffect, useMemo, useRef } from 'react'
 
+/** Whether a row is in a list drawing only what's in view, which mounts it each time it's scrolled near. */
+export const InVirtualList = createContext(false)
+
 /** The sidebar's scrolling list, and a way to hear that something in it changed size, which moves what's below. */
 export interface SidebarScroll {
   scroll: RefObject<HTMLElement | null>
