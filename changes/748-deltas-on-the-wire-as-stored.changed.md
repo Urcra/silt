@@ -1,0 +1,1 @@
+- **Protocol 32: update every machine and the server together.** Pushes and pulls carry deltas in the encoding they're stored in rather than JSON, so neither end decodes JSON to encode it again and transcripts aren't escaped twice on the wire ([ADR 0197](docs/adr/0197-deltas-on-the-wire-as-they-are-stored.md)).
