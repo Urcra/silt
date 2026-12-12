@@ -205,6 +205,7 @@ impl Request {
             | Self::ThreadErase { .. }
             | Self::ModelPull { .. }
             | Self::ModelRemove { .. }
+            | Self::ModelSet { .. }
             | Self::ModelSearch { .. }
             | Self::ModelFiles { .. }
             | Self::RuntimePull { .. }
