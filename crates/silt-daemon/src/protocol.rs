@@ -3614,6 +3614,7 @@ mod tests {
             silt_proto::view::HandoffState::decl(&config),
             silt_proto::view::HandoffRun::decl(&config),
             silt_proto::view::HandoffView::decl(&config),
+            silt_proto::view::ThreadOpened::decl(&config),
             silt_proto::view::SetRecordLimit::decl(&config),
             silt_proto::artifact::ArtifactFile::decl(&config),
             silt_proto::view::ArtifactListed::decl(&config),

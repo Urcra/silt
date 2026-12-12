@@ -59,6 +59,8 @@ pub(crate) fn routes() -> Router<Server> {
         .route("/app/api/threads/{id}/artifacts/{artifact}/pin", axum::routing::put(pin_artifact))
         .route("/app/api/threads/{id}/artifacts/{artifact}/archive", axum::routing::put(archive_artifact))
         .route("/app/api/threads/{id}/turns", get(turns))
+        .route("/app/api/threads/{id}/opened", get(opened))
+        .route("/app/api/threads/{id}/opened/files", get(opened_files))
         .route("/app/api/threads/{id}/commits", get(commits))
         .route("/app/api/threads/{id}/waiting", get(waiting))
         .route("/app/api/threads/{id}/behind", get(files_behind))
@@ -1661,6 +1663,38 @@ pub(crate) async fn frame_file(
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(silt_design::frame::FILE_POLICY));
     headers.insert("cross-origin-resource-policy", HeaderValue::from_static("cross-origin"));
     response
+}
+
+/// What a thread's page reads as it opens, as a daemon's agent's side
+/// answers it (ADR 0195): the parts a server has, each read as its own
+/// route reads it, and left out if it fails.
+async fn opened(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+    Path(id): Path<String>,
+) -> Result<Json<silt_proto::view::ThreadOpened>, ApiError> {
+    Readable::load(&server, browser.user).await?.row(&id)?;
+    let part = || (State(server.clone()), Extension(browser), Path(id.clone()));
+    let ((s1, b1, p1), (s2, b2, p2), (s3, b3, p3)) = (part(), part(), part());
+    let (turns, comments, behind) = tokio::join!(turns(s1, b1, p1), comments(s2, b2, p2), files_behind(s3, b3, p3));
+    Ok(Json(silt_proto::view::ThreadOpened {
+        turns: turns.ok().map(|Json(turns)| turns),
+        comments: comments.ok().map(|Json(comments)| comments),
+        behind: behind.ok().map(|Json(behind)| behind),
+        ..Default::default()
+    }))
+}
+
+/// What a thread's page reads as it opens, as a daemon's files' side
+/// answers it (ADR 0195).
+async fn opened_files(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+    Path(id): Path<String>,
+) -> Result<Json<silt_proto::view::ThreadOpened>, ApiError> {
+    let waiting = waiting_files(&server, &browser, &id).await?;
+    let handoff = silt_proto::view::handoff_view(None, &waiting, None);
+    Ok(Json(silt_proto::view::ThreadOpened { waiting: Some(waiting), handoff: Some(handoff), ..Default::default() }))
 }
 
 async fn turns(

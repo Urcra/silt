@@ -188,6 +188,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/history/{index}/image", get(history_image))
         .route("/api/threads/{id}/show", get(show))
         .route("/api/threads/{id}/turns", get(turns))
+        .route("/api/threads/{id}/opened", get(opened))
+        .route("/api/threads/{id}/opened/files", get(opened_files))
         .route("/api/threads/{id}/unwritten", get(unwritten))
         .route("/api/threads/{id}/commits", get(commits))
         .route("/api/threads/{id}/waiting", get(waiting))
@@ -1034,6 +1036,65 @@ async fn history_image(
 
 async fn show(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
     ask(&web, Request::Show { thread }).await
+}
+
+/// What a thread's page reads as it opens from the agent's side, in one
+/// answer (ADR 0195): each part asked for as its own route asks, all at
+/// once, and left out if it fails.
+async fn opened(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    let silt_log::Hide { git: hide_git, others: hide_others } = silt_proto::view::GitQuery::default().hide();
+    let parts = [
+        Request::Live { thread: thread.clone() },
+        Request::Turns { thread: thread.clone() },
+        Request::Comments { thread: thread.clone(), base: None, hide_git, hide_others, cwd: no_clone() },
+        Request::Queue { thread: thread.clone() },
+        Request::FilesBehind { thread: thread.clone() },
+        Request::ThreadDesignSystem { thread: thread.clone() },
+        Request::Approvals { thread: Some(thread), all: false },
+    ];
+    let [live, turns, comments, queue, behind, design, approvals] = answers(&web, parts).await;
+    Json(silt_proto::view::ThreadOpened {
+        live,
+        turns: turns.and_then(typed),
+        comments: comments.and_then(typed),
+        queue,
+        behind: behind.and_then(typed),
+        design,
+        approvals,
+        ..Default::default()
+    })
+    .into_response()
+}
+
+/// What a thread's page reads as it opens from the files' side, in one
+/// answer (ADR 0195), apart from the agent's side's so neither waits on
+/// the other.
+async fn opened_files(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    let parts =
+        [Request::Unwritten { thread: thread.clone() }, Request::Waiting { thread: thread.clone() }, Request::Handoff { thread }];
+    let [unwritten, waiting, handoff] = answers(&web, parts).await;
+    Json(silt_proto::view::ThreadOpened {
+        unwritten: unwritten.and_then(typed),
+        waiting: waiting.and_then(typed),
+        handoff: handoff.and_then(typed),
+        ..Default::default()
+    })
+    .into_response()
+}
+
+/// Each request's answer, asked for all at once; none for one that failed.
+async fn answers<const N: usize>(web: &Web, requests: [Request; N]) -> [Option<serde_json::Value>; N] {
+    futures_util::future::join_all(requests.map(|request| answer(web, request)))
+        .await
+        .into_iter()
+        .map(Result::ok)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| std::array::from_fn(|_| None))
+}
+
+fn typed<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+    serde_json::from_value(value).ok()
 }
 
 async fn turns(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
