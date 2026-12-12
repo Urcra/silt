@@ -161,10 +161,8 @@ fn marks_of(reader: &DeltaReader, family_id: FamilyId, covered: usize) -> Result
     for start in (0..covered).step_by(MARKED_AT_ONCE) {
         let end = (start + MARKED_AT_ONCE).min(covered);
         let (from, to) = (i64::try_from(start).unwrap_or(i64::MAX), i64::try_from(end).unwrap_or(i64::MAX));
-        // The last chunk read may hold more than the range asks for.
-        let stored = reader.stored_in(family_id, from..to)?;
-        for delta in stored.decode(0..end - start)? {
-            marks.record(&delta);
+        for delta in reader.deltas(family_id, from..to) {
+            marks.record(&delta?);
         }
     }
     Ok(marks)
