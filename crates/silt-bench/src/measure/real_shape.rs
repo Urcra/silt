@@ -28,7 +28,7 @@ use crate::{BenchError, fail};
 
 const STARTS: usize = 3;
 /// As the UI asks for a thread's first page (`FIRST_PAGE` in historyLoad.ts).
-const FIRST_PAGE: &str = "history?tail=50";
+pub(super) const FIRST_PAGE: &str = "history?tail=50";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A word in most generated threads.
 const SEARCHED: &str = "frontier";
@@ -136,7 +136,7 @@ struct Run {
 }
 
 /// A fresh copy of the generated data dir, its logs left behind.
-fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
+pub(super) fn copy(data: &Path, to: &Path) -> Result<(), Exn<BenchError>> {
     let failed = || BenchError(format!("cannot copy the generated store to {}", to.display()));
     fs::create_dir_all(to.parent().expect("in the run's dir")).or_raise(failed)?;
     let status = Command::new("cp").args(["-a", "--reflink=auto"]).arg(data).arg(to).status().or_raise(failed)?;
@@ -219,7 +219,7 @@ async fn changes(api: &Api, thread: &GeneratedThread) -> Result<Duration, Exn<Be
     Ok(start.elapsed())
 }
 
-fn encode(text: &str) -> String {
+pub(super) fn encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => char::from(byte).to_string(),
@@ -229,14 +229,14 @@ fn encode(text: &str) -> String {
 }
 
 /// The web API, as the UI on this machine calls it.
-struct Api {
+pub(super) struct Api {
     client: reqwest::Client,
     base: String,
     token: String,
 }
 
 impl Api {
-    fn new(url: &str) -> Result<Self, Exn<BenchError>> {
+    pub(super) fn new(url: &str) -> Result<Self, Exn<BenchError>> {
         let (page, token) = url.trim().split_once("#token=").ok_or_else(|| fail(format!("no token in {url}")))?;
         let base = page.split_once("/?").map_or(page.trim_end_matches('/'), |(base, _)| base).to_owned();
         let client = reqwest::Client::builder()
@@ -247,7 +247,7 @@ impl Api {
     }
 
     /// The answer to `path`, and when it was read whole.
-    async fn get(&self, path: &str) -> Result<(Value, Instant), Exn<BenchError>> {
+    pub(super) async fn get(&self, path: &str) -> Result<(Value, Instant), Exn<BenchError>> {
         let failed = || BenchError(format!("the daemon didn't answer {path}"));
         let response = self.client.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.or_raise(failed)?;
         let status = response.status();
@@ -260,7 +260,20 @@ impl Api {
         Ok((value, read))
     }
 
-    async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
+    /// Posts `body` to `path`, returning the answer.
+    pub(super) async fn post(&self, path: &str, body: &Value) -> Result<Value, Exn<BenchError>> {
+        let failed = || BenchError(format!("the daemon didn't answer {path}"));
+        let response =
+            self.client.post(format!("{}{path}", self.base)).bearer_auth(&self.token).json(body).send().await.or_raise(failed)?;
+        let status = response.status();
+        let body = response.bytes().await.or_raise(failed)?;
+        if !status.is_success() {
+            return Err(fail(format!("the daemon refused {path}: {status} {}", String::from_utf8_lossy(&body))));
+        }
+        Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    pub(super) async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
         let start = Instant::now();
         let (_, read) = self.get(path).await?;
         Ok(read - start)
@@ -268,21 +281,30 @@ impl Api {
 }
 
 /// The daemon's resident memory.
-fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
+pub(super) fn resident(pid: u32) -> Result<u64, Exn<BenchError>> {
+    status_kib(pid, "VmRSS:")
+}
+
+/// The most the daemon has held resident since it started.
+pub(super) fn peak(pid: u32) -> Result<u64, Exn<BenchError>> {
+    status_kib(pid, "VmHWM:")
+}
+
+fn status_kib(pid: u32, field: &str) -> Result<u64, Exn<BenchError>> {
     let status =
         fs::read_to_string(format!("/proc/{pid}/status")).or_raise(|| BenchError("cannot read the daemon's memory".into()))?;
     status
         .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .find_map(|line| line.strip_prefix(field))
         .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
         .map(|kib| kib * 1024)
-        .ok_or_else(|| fail("the daemon's status has no VmRSS"))
+        .ok_or_else(|| fail(format!("the daemon's status has no {field}")))
 }
 
 /// The lines of the daemon's log that say where a start's time went
 /// (ADR 0173): its loads, its first turn, slow turns and what they waited
 /// for, and warnings.
-fn notable(log: &Path) -> Vec<String> {
+pub(super) fn notable(log: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(log) else {
         return Vec::new();
     };

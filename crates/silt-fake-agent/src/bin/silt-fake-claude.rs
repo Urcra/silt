@@ -25,7 +25,12 @@
 //! `git-by-hand`, the same with the merge run between two turns, outside
 //! any tool call, as a person would; `folder`, one turn asking Silt's
 //! Folders for `FAKE_FOLDER`, then waiting to be restarted, and once
-//! resumed, `folder-seen` written in the checkout with what's there.
+//! resumed, `folder-seen` written in the checkout with what's there;
+//! `load`, started or resumed, a long session for the performance bench: `FAKE_TURNS` turns
+//! (10) of `FAKE_TOOLS` tools (6) each, edits spread over `FAKE_EDIT_FILES`
+//! files (40) and commands answering `FAKE_RESULT_BYTES` bytes (64 KiB),
+//! `FAKE_STEP_MS` (0) between steps as a model's time, and when it
+//! started and each hook's time appended to `FAKE_HOOK_TIMES` as JSON lines.
 //!
 //! `-p --output-format stream-json` answers the message on stdin as print
 //! mode does, in two chunks: `Sampled:` and the message's first words, or
@@ -117,6 +122,7 @@ fn run() -> Step {
     let transcript = dir.join(format!("{session}.jsonl"));
     let run = Run { session, settings, cwd, dir, transcript };
     match (resume, env::var("FAKE_SCRIPT").as_deref()) {
+        (_, Ok("load")) => load(&run),
         (true, Ok("folder")) => folder_resumed(&run),
         (false, Ok("folder")) => folder(&run, &config),
         (true, _) => resumed(&run, &config),
@@ -256,9 +262,14 @@ impl Run {
         if let Some(output) = output.or(logged.as_deref()) {
             command.stdout(fs::File::create(output).map_err(io)?);
         }
+        let started = std::time::Instant::now();
         let mut child = command.stdin(Stdio::piped()).spawn().map_err(|error| Failed(1, format!("{program}: {error}")))?;
         feed_hook(&mut child, input.to_string().as_bytes())?;
         let status = child.wait().map_err(io)?;
+        if let Some(times) = env::var_os("FAKE_HOOK_TIMES") {
+            let took = json!({"event": event, "us": started.elapsed().as_micros(), "at": silt_fake_agent::millis()});
+            append(Path::new(&times), &format!("{took}\n"))?;
+        }
         match status.code() {
             Some(0) => Ok(()),
             code => Err(Failed(code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1), String::new())),
@@ -391,6 +402,56 @@ fn folder_resumed(run: &Run) -> Step {
     // Claude Code takes its first prompt last, after the flags.
     let told = env::args().skip(1).last().filter(|arg| !arg.starts_with('-')).unwrap_or_default();
     write(&run.cwd.join("folder-told"), told.as_bytes())?;
+    run.session_hook("SessionEnd", json!({"reason": "prompt_input_exit"}))
+}
+
+fn number(variable: &str, default: usize) -> usize {
+    env::var(variable).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+}
+
+/// A long session's turns, as the bench drives several at once.
+fn load(run: &Run) -> Step {
+    if let Some(times) = env::var_os("FAKE_HOOK_TIMES") {
+        append(Path::new(&times), &format!("{}\n", json!({"event": "exec", "at": silt_fake_agent::millis()})))?;
+    }
+    fs::create_dir_all(&run.dir).map_err(io)?;
+    let (turns, tools, files) = (number("FAKE_TURNS", 10), number("FAKE_TOOLS", 6), number("FAKE_EDIT_FILES", 40).max(1));
+    let result_bytes = number("FAKE_RESULT_BYTES", 64 << 10);
+    let step = Duration::from_millis(u64::try_from(number("FAKE_STEP_MS", 0)).unwrap_or(0));
+    let output: String = "test result: ok. 1 passed; 0 failed; compiling and checking the crate again\n"
+        .chars()
+        .cycle()
+        .take(result_bytes)
+        .collect();
+    run.session_hook("SessionStart", json!({"source": "startup"}))?;
+    run.say(&json!({"type": "ai-title", "aiTitle": "A long session", "sessionId": run.session}))?;
+    let mut tool = 0usize;
+    for turn in 0..turns {
+        run.prompt(&format!("Turn {turn}: change the next modules and run the tests"))?;
+        for _ in 0..tools {
+            std::thread::sleep(step);
+            tool += 1;
+            let id = format!("toolu_{tool}");
+            if tool.is_multiple_of(3) {
+                let command = json!({"command": "cargo test"});
+                run.start(&id, "Bash", &command)?;
+                run.hook("PostToolUse", &run.about("PostToolUse", "Bash", &id, &command), None)?;
+                run.say(&json!({
+                    "type": "user",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": output, "is_error": false}]},
+                }))?;
+            } else {
+                let path = run.cwd.join("src").join("load").join(format!("m{}.rs", tool % files));
+                let input = json!({"file_path": path, "old_string": "", "new_string": format!("pub fn f{tool}() {{}}")});
+                run.start(&id, "Edit", &input)?;
+                append(&path, &format!("pub fn f{tool}() {{ let step = {tool}; println!(\"{{step}}\"); }}\n"))?;
+                run.finish(&id, "Edit", &input)?;
+            }
+        }
+        std::thread::sleep(step);
+        run.reply(&format!("Turn {turn} done: the modules changed and the tests pass."))?;
+        run.hook("Stop", &run.about("Stop", "", "", &Value::Null), None)?;
+    }
     run.session_hook("SessionEnd", json!({"reason": "prompt_input_exit"}))
 }
 
