@@ -412,6 +412,18 @@ export function useBusInvalidation() {
       case 'approvals':
         refetch(['approvals'])
         break
+      case 'status':
+        refetch(keys.status)
+        break
+      case 'workspaces':
+        refetch(keys.workspaces)
+        break
+      case 'plugins':
+        refetch(keys.plugins)
+        break
+      case 'large_scans':
+        refetch(keys.largeScans)
+        break
       case 'appearance':
         refetch(keys.themes)
         break
