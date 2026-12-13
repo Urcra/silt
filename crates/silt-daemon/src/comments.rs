@@ -333,7 +333,9 @@ impl Core {
         self.materialize_commented(family_id, thread);
         let family = &self.families[&family_id];
         let entries = self.history_entries(thread);
-        let places = Places::new(family, thread, base, hide);
+        // Placing code comments reads every path of the thread's tree: half a
+        // second on the heaviest thread, for a thread with none (#766).
+        let places = std::cell::OnceCell::new();
         let mut docs = std::collections::HashMap::new();
         let mut sheets = std::collections::HashMap::new();
         Ok(family
@@ -342,7 +344,9 @@ impl Core {
             .map(|comment| {
                 let location = match comment.target.clone() {
                     CommentTarget::Message { delta } => entry_location(&entries, delta),
-                    CommentTarget::Code { inode, start, end } => places.locate(inode, &start, &end),
+                    CommentTarget::Code { inode, start, end } => {
+                        places.get_or_init(|| Places::new(family, thread, base, hide)).locate(inode, &start, &end)
+                    }
                     CommentTarget::Page { artifact, start, end } => {
                         let doc = docs.entry(artifact).or_insert_with(|| family.doc_crdt(thread, artifact));
                         silt_proto::edited::doc_comment_location(doc, artifact, &start, &end)
