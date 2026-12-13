@@ -623,7 +623,7 @@ impl Core {
     pub(crate) async fn take_lease(&mut self, thread: ThreadId) -> Result<(), CoreError> {
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent("resume: take lease", move |agents| Box::pin(async move { agents.take_lease(thread).await }))
+                .on_agent_ahead("resume: take lease", move |agents| Box::pin(async move { agents.take_lease(thread).await }))
                 .await?;
         }
         let Some(remote) = self.remote_for(thread).cloned() else {
@@ -703,7 +703,7 @@ impl Core {
         if self.side == Some(crate::log_hub::Side::Files) {
             let checkout = checkout.to_owned();
             return self
-                .on_agent("resume: restore session", move |agents| {
+                .on_agent_ahead("resume: restore session", move |agents| {
                     Box::pin(
                         async move { agents.restore_session(thread, family_id, (checkout_id, &checkout), as_fork, target).await },
                     )
