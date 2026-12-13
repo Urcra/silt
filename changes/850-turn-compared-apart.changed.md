@@ -1,0 +1,1 @@
+- Opening a long thread right after a start, the page no longer waits seconds while its turn bars' Changes are counted: the files a turn changed are worked out away from the daemon's other work, once for the turn's counts, its diff and its review marks.

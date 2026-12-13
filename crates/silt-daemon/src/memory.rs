@@ -280,6 +280,7 @@ impl Core {
     /// family takes a while to free.
     pub(crate) fn let_go(&mut self, family: FamilyId) {
         self.kept_stats.forget(family);
+        self.turn_compared.forget(family);
         if let Some(held) = self.families.unload(family) {
             std::thread::spawn(move || {
                 drop(held);

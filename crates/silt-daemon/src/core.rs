@@ -435,6 +435,10 @@ pub struct Core {
     pub(crate) digest_positions: HashMap<FamilyId, i64>,
     pub(crate) waiting: crate::loading::Waiting,
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
+    pub(crate) turn_compared: crate::turn_compared::TurnCompared,
+    /// How many inodes a family has past which a turn's files are compared
+    /// off the turn.
+    pub(crate) compared_apart_from: usize,
     /// Families whose marks are being found off the turn (#710).
     pub(crate) marking: HashSet<FamilyId>,
     /// Families a resume projected from their deltas, with no snapshot here
@@ -1137,6 +1141,8 @@ impl Core {
             digest_positions: HashMap::new(),
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
+            turn_compared: crate::turn_compared::TurnCompared::default(),
+            compared_apart_from: crate::turn_compared::COMPARED_APART_FROM,
             marking: HashSet::new(),
             projected_unsnapshotted: HashMap::new(),
             snapshots_due: HashMap::new(),
@@ -1273,6 +1279,9 @@ impl Core {
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
         }
+        let Some((request, reply)) = self.park_for_compare(request, reply) else {
+            return;
+        };
         if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others, page } = request {
             let hide = Hide { git: hide_git, others: hide_others };
             return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, Some(reply));
