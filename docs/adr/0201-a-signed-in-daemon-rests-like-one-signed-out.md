@@ -28,6 +28,9 @@ A first version waited for news alone: the server named the families that moved,
 This changes the wire format: `PROTOCOL` is 32, and every machine and the server update together.
 
 ## Consequences
+- Machine A at rest (`ci` scale, perf build, the same machine): 2.02 % of a core and 348 wake-ups a second before; 1.30–1.45 % and about 315 with the tick alone; 0.35–0.37 % and 15 with one pull per server. Its agent's side's thread went from about 2,700 wake-ups in 30 s to 120.
+- A live line from A to B (`multi.live`, median of 10): 80–182 ms before, about 15 ms with the tick alone, 18–41 ms with one pull per server. The difference with the tick alone is the batch being asked again after each answer, a few ms on each side, and B's agent's side indexing what it just pulled for search, in turns of 100–250 ms, while the first lines arrive (#799).
+- Pushing, catching up and a new machine's listing are unchanged: `multi.push.first`, `multi.push.day`, `multi.catchup`, `multi.new.listed` and `multi.new.synced` are within run-to-run noise.
 - At rest, a signed-in daemon ticks every 2 s, waits on one request per server, and is woken by its answer every 20 s.
 - A live line arrives sooner: its push starts at its turn's end, and the other machine's batch answers with it.
 - Any answer to a batch re-asks for all its families: on a store of 600 families, a request of about 40 KB and a read of 600 heads on the server, for each line another machine pushes.

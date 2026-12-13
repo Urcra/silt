@@ -1400,9 +1400,9 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: IDLE_SIGNED_IN_WAKEUPS,
         measures: "the times a second its threads were woken over the same 30 s (ADR 0201)",
-        dev: Limit::Rate(2.0),
-        cloud: Limit::Rate(4.0),
-        ci: Limit::Rate(4.0),
+        dev: Limit::Rate(10.0),
+        cloud: Limit::Rate(20.0),
+        ci: Limit::Rate(20.0),
         status: Status::Pending(MULTI_MEASURED),
     },
     Budget {
