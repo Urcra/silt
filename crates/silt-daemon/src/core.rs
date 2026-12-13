@@ -2370,9 +2370,11 @@ impl Core {
     }
 
     /// Whether nothing needs the tick soon: no agent running or awaited, no
-    /// backlog draining and no server whose long polls the tick keeps going.
+    /// backlog draining and no sync under way. Being signed in isn't reason
+    /// enough: a caught-up daemon's pulls wait for news, and a push starts
+    /// when a log grows (#780).
     pub(crate) fn idle(&self) -> bool {
-        self.remotes.is_empty()
+        !self.syncing()
             && self.pending.is_empty()
             && self.acp.is_empty()
             && self.draining.is_empty()

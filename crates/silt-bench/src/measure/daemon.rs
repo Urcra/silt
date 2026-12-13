@@ -257,15 +257,32 @@ fn cpu_share(pid: u32, over: Duration) -> Result<f64, Exn<BenchError>> {
 /// `/proc/<pid>/stat` are 10 ms, a tenth of the whole budget over its
 /// window, so each thread's `schedstat` is summed instead.
 pub(crate) fn cpu_ns(pid: u32) -> Result<u64, Exn<BenchError>> {
+    Ok(scheduled(pid)?.ran_ns)
+}
+
+/// What the scheduler counted of the process's threads, summed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Scheduled {
+    /// Nanoseconds they ran.
+    pub(crate) ran_ns: u64,
+    /// The times they were given a CPU: each is a wake-up.
+    pub(crate) slices: u64,
+}
+
+pub(crate) fn scheduled(pid: u32) -> Result<Scheduled, Exn<BenchError>> {
     let failed = || BenchError("cannot read the daemon's CPU time".into());
-    let mut total = 0;
+    let unreadable = || BenchError("the daemon's schedstat is unreadable".into());
+    let mut total = Scheduled::default();
     for task in fs::read_dir(format!("/proc/{pid}/task")).or_raise(failed)? {
         // A thread that ended meanwhile has nothing to add.
         let Ok(schedstat) = fs::read_to_string(task.or_raise(failed)?.path().join("schedstat")) else {
             continue;
         };
-        let ran = schedstat.split_whitespace().next().ok_or_else(|| fail("the daemon's schedstat is unreadable"))?;
-        total += ran.parse::<u64>().or_raise(|| BenchError("the daemon's schedstat is unreadable".into()))?;
+        let mut fields = schedstat.split_whitespace();
+        let ran = fields.next().ok_or_else(|| fail("the daemon's schedstat is unreadable"))?;
+        let slices = fields.nth(1).ok_or_else(|| fail("the daemon's schedstat is unreadable"))?;
+        total.ran_ns += ran.parse::<u64>().or_raise(unreadable)?;
+        total.slices += slices.parse::<u64>().or_raise(unreadable)?;
     }
     Ok(total)
 }
