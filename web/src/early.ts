@@ -81,7 +81,10 @@ function start() {
     const answer = { ok: true, data }
     reads.set(path, { answer: Promise.resolve(answer), settled: answer })
   }
-  for (const path of paths) {
+  // On a thread's page, its history's last page too, read again once the page listens for the thread (`firstReads.ts`).
+  const thread = window.location.pathname.slice(base.length).match(/^t\/([0-9a-f]{32})(?:\/|$)/)?.[1]
+  const asked = thread ? [...paths, `/api/threads/${thread}/history?tail=50`] : paths
+  for (const path of asked) {
     if (reads.has(path)) continue
     const read: EarlyRead = {
       answer: fetch(base + path.slice(1), { headers: { Authorization: `Bearer ${token}`, 'X-Silt-Request': '1' } })

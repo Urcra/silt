@@ -47,9 +47,9 @@ test("the hosted app's page reads under /app/ only what its first screen shows",
   )
 })
 
-test("a thread's page loads its scripts beside the app's, other pages fetch them, and nothing of a thread is read early", async () => {
+test("a thread's page loads its scripts beside the app's, other pages fetch them, and only its history is read early", async () => {
   const asked = await runEarly('daemon', `/t/${THREAD}`)
-  expect(asked.some((url) => url.includes(THREAD))).toBe(false)
+  expect(asked.filter((url) => url.includes(THREAD))).toEqual([`/api/threads/${THREAD}/history?tail=50 Bearer abc123`])
   expect(document.head.querySelector('link[rel="modulepreload"]')?.getAttribute('href')).toBe('/assets/thread.js')
   await runEarly('daemon', '/threads')
   expect(document.head.querySelector('link[rel="prefetch"]')?.getAttribute('href')).toBe('/assets/thread.js')
@@ -134,5 +134,24 @@ test('once the socket listens, what early answers filled is read again, and thos
   expect(takeEarly('/api/themes')).toBeUndefined()
   invalidated.mockClear()
   earlyUnheard(queries)
+  expect(invalidated).not.toHaveBeenCalled()
+})
+
+test("a thread's history read early is read again once the page listens for the thread, once it's in", async () => {
+  await runEarly('daemon', `/t/${THREAD}`)
+  const { historyHeard, takeEarly } = await import('./firstReads')
+  const queries = new QueryClient()
+  const invalidated = vi.spyOn(queries, 'invalidateQueries')
+  // Heard while the read is still out: nothing is read again until the history is in.
+  const stop = historyHeard(queries, THREAD)
+  expect(invalidated).not.toHaveBeenCalled()
+  const answer = await takeEarly(`/api/threads/${THREAD}/history?tail=50`)
+  queries.setQueryData([...keys.history(THREAD), 'loaded'], answer?.data)
+  expect(invalidated).toHaveBeenCalledWith({ queryKey: keys.history(THREAD) })
+  stop()
+  // Taken, then heard: read again at once. Heard again: nothing more.
+  invalidated.mockClear()
+  expect(historyHeard(queries, THREAD)).toBeTypeOf('function')
+  historyHeard(queries, THREAD)
   expect(invalidated).not.toHaveBeenCalled()
 })

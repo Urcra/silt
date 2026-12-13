@@ -31,7 +31,7 @@ export type Ask = { offset: number; limit: number; known: number | null } | { ta
 
 export type Fetch = (ask: Ask) => Promise<HistoryPage>
 
-function fromPage(page: HistoryPage): Loaded {
+export function fromPage(page: HistoryPage): Loaded {
   return {
     thread: page.thread,
     total: page.total,

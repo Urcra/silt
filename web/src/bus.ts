@@ -5,7 +5,7 @@
 import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { abortReads, token, type BusEvent } from './api'
-import { earlyUnheard } from './firstReads'
+import { earlyStillUnheard, earlyUnheard, historyHeard } from './firstReads'
 import { historyKey } from './historyLoad'
 import { letGo } from './opened'
 import { tell } from './pageLog'
@@ -296,10 +296,14 @@ export function useTopic(topic: string | null) {
     if (!topic) return undefined
     const held = bus.holds(topic)
     const unsubscribe = bus.subscribe(topic)
+    const thread = topic.startsWith('thread:') ? topic.slice('thread:'.length) : null
+    // A history read before the page listened, as the page was parsed, is read again once it's in.
+    const stopWaiting = !held && thread ? historyHeard(queries, thread) : () => undefined
     // A view subscribes once it has what it shows, so whatever changed in between was announced to no one: fetch it
-    // again. Not when the topic was held all along, as a thread kept warm or the sidebar's threads are, and not a read
-    // still under way, which answers after the subscription.
-    if (!held) {
+    // again. Not when the topic was held all along, as a thread kept warm or the sidebar's threads are, not a read
+    // still under way, which answers after the subscription, and not what the early answers filled while they're
+    // still to be read again once the socket listens.
+    if (!held && !(topic !== 'inbox' && !thread && earlyStillUnheard())) {
       for (const queryKey of topicKeys(topic)) {
         void queries.invalidateQueries(
           { queryKey, predicate: (query) => query.state.fetchStatus !== 'fetching' },
@@ -307,7 +311,10 @@ export function useTopic(topic: string | null) {
         )
       }
     }
-    return unsubscribe
+    return () => {
+      stopWaiting()
+      unsubscribe()
+    }
   }, [topic, queries])
 }
 

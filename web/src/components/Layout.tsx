@@ -1,6 +1,6 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
-import { type ReactNode, useLayoutEffect, useRef, useState } from 'react'
+import { type ReactNode, startTransition, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { useBusConnected } from '../bus'
 import { useOpenAsked } from '../desktop'
@@ -149,6 +149,48 @@ function Reconnecting() {
  * no top bar or status bar; each page has its own header. On a phone the
  * sidebar is a drawer, and a tab bar runs along the bottom.
  */
+/** The thread the page was loaded at, if it was: its page is drawn before the sidebar. */
+const loadedAtThread = window.location.pathname.match(/\/t\/([0-9a-f]+)/)?.[1] ?? null
+
+/** Longest the sidebar waits for the thread the page was loaded at. */
+const SIDEBAR_AFTER_MS = 300
+
+/**
+ * Whether to draw the sidebar yet. A page loaded at a thread, as another machine's page is when the desktop app switches
+ * to it, draws the thread first and the sidebar after, as a transition: drawn together they took ~100 ms longer to
+ * show the thread (#766). Elsewhere it's drawn at once.
+ */
+function useSidebarDrawn(): boolean {
+  const queries = useQueryClient()
+  const [drawn, setDrawn] = useState(loadedAtThread === null)
+  useEffect(() => {
+    if (drawn || !loadedAtThread) return undefined
+    const thread = loadedAtThread
+    const shown = () =>
+      queries
+        .getQueriesData({ queryKey: ['thread'] })
+        .some(([key, data]) => data !== undefined && key[2] === 'history' && String(key[1]).endsWith(thread))
+    let done = false
+    const draw = () => {
+      if (done) return
+      done = true
+      stop()
+      clearTimeout(timer)
+      // After the thread's first paint.
+      requestAnimationFrame(() => startTransition(() => setDrawn(true)))
+    }
+    const stop = queries.getQueryCache().subscribe(() => shown() && draw())
+    const timer = setTimeout(draw, SIDEBAR_AFTER_MS)
+    if (shown()) draw()
+    return () => {
+      done = true
+      stop()
+      clearTimeout(timer)
+    }
+  }, [drawn, queries])
+  return drawn
+}
+
 export function Layout() {
   useGlobalActions()
   useThemeActions()
@@ -162,6 +204,7 @@ export function Layout() {
   // The drawer was opened on this page; going elsewhere closes it.
   const [drawerOn, setDrawerOn] = useState<string | null>(null)
   const sidebarShown = drawerOn === path
+  const sidebarDrawn = useSidebarDrawn()
   // Each page opens at its top, not where the one before was scrolled to; a thread then goes to its end, or
   // where a link names, itself. Before the page's own effects run, so it never undoes theirs.
   // Writing the scroll forces a layout of all that was just drawn; on the first page there's nothing to undo.
@@ -185,9 +228,7 @@ export function Layout() {
               : 'hidden md:flex',
           )}
         >
-          <ErrorBoundary>
-            <Sidebar />
-          </ErrorBoundary>
+          <ErrorBoundary>{sidebarDrawn && <Sidebar />}</ErrorBoundary>
         </aside>
         <div
           {...sidebar.handle}

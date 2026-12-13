@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import { linkToken } from './links'
-import { preloadThreadView } from './threadPage'
+import { preloadThreadView, threadView } from './threadPage'
 import { takeTokenFromUrl } from './api'
 import { earlyAnswers, seedEarly } from './firstReads'
 import { queryClient } from './query'
@@ -31,7 +31,11 @@ if (linked) {
   )
 } else {
   startPageLog()
-  void Promise.all([takeTokenFromUrl(), earlyAnswers()]).finally(() => {
+  // On a thread's page, its page's code, preloaded beside the app's, runs before the first render, which then draws the
+  // thread too rather than after it.
+  const onThread = /\/t\/[0-9a-f]+/.test(window.location.pathname)
+  const threadPage = onThread ? Promise.race([threadView(), new Promise((done) => setTimeout(done, 150))]) : undefined
+  void Promise.all([takeTokenFromUrl(), earlyAnswers(), threadPage]).finally(() => {
     seedEarly(queryClient)
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
