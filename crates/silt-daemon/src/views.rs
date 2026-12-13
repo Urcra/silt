@@ -829,7 +829,7 @@ impl Core {
 
     /// Those of `compared` that changed, their states read now, in their
     /// paths' order and paged.
-    fn changes_compared(
+    pub(crate) fn changes_compared(
         &self,
         family: &Family,
         before: &VersionVector,
@@ -875,9 +875,16 @@ const VIEWED_IN_TURN: usize = 2000;
 /// A file in both or either of a diff's versions, by its path in each.
 #[derive(Clone)]
 pub(crate) struct Compared {
-    inode: InodeId,
-    old_path: Option<String>,
-    new_path: Option<String>,
+    pub(crate) inode: InodeId,
+    pub(crate) old_path: Option<String>,
+    pub(crate) new_path: Option<String>,
+}
+
+/// A counted file: which it is, and its path where the diff starts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Listed {
+    pub(crate) inode: InodeId,
+    pub(crate) old_path: Option<String>,
 }
 
 impl Compared {
@@ -1118,6 +1125,12 @@ pub(crate) struct ChangeToRead {
 }
 
 impl ChangeToRead {
+    /// Which file it is, and where the diff starts it, for patching what's
+    /// counted by what a turn touched; `None` for a file Silt doesn't hold.
+    pub(crate) fn listed(&self) -> Option<Listed> {
+        Some(Listed { inode: self.change.inode?, old_path: self.change.old_path.clone() })
+    }
+
     pub(crate) fn path(&self) -> &str {
         self.change.path()
     }
