@@ -1,0 +1,1 @@
+- A thread started in a large folder, and the thread list asked for meanwhile, answer as quickly again as before loads ran in two lanes: the daemon no longer opens its store once more for each lane as it starts, and small families load through connections already made.
