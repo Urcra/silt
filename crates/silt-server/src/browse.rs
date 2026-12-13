@@ -1842,9 +1842,12 @@ async fn opened(
 ) -> Result<Json<silt_proto::view::ThreadOpened>, ApiError> {
     Readable::load(&server, browser.user).await?.row(&id)?;
     let part = || (State(server.clone()), Extension(browser), Path(id.clone()));
-    let ((s1, b1, p1), (s2, b2, p2), (s3, b3, p3)) = (part(), part(), part());
-    let (turns, comments, behind) = tokio::join!(turns(s1, b1, p1), comments(s2, b2, p2), files_behind(s3, b3, p3));
+    let ((s1, b1, p1), (s2, b2, p2), (s3, b3, p3), (s4, b4, p4)) = (part(), part(), part(), part());
+    let (live, turns, comments, behind) =
+        tokio::join!(crate::relayed::live(s4, b4, p4), turns(s1, b1, p1), comments(s2, b2, p2), files_behind(s3, b3, p3));
     Ok(Json(silt_proto::view::ThreadOpened {
+        // Asked after it otherwise, once this answer had come without it (#782).
+        live: live.ok().map(|Json(live)| live),
         turns: turns.ok().map(|Json(turns)| turns),
         comments: comments.ok().map(|Json(comments)| comments),
         behind: behind.ok().map(|Json(behind)| behind),

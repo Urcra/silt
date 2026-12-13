@@ -1102,10 +1102,9 @@ fn a_threads_opening_reads_come_in_one_answer_per_side_on_both() {
     let hosted = |path: &str| browser.call("GET", &format!("/threads/{full}/{path}"), None);
     assert!(eventually(|| hosted("turns").as_array().is_some_and(|turns| !turns.is_empty())), "the server has the thread");
     let agent = hosted("opened");
-    for part in ["turns", "comments", "behind"] {
+    for part in ["live", "turns", "comments", "behind"] {
         assert_eq!(agent[part], hosted(part), "the hosted app's {part}: {agent}");
     }
-    assert!(agent.get("live").is_none(), "a server has no agent: {agent}");
     let files = hosted("opened/files");
     for part in ["waiting", "handoff"] {
         assert_eq!(files[part], hosted(part), "the hosted app's {part}: {files}");

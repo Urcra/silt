@@ -737,7 +737,7 @@ async fn relay_from(
 
 /// How the thread's agent stands as its device last reported, shaped as a
 /// daemon's live state.
-async fn live(
+pub(crate) async fn live(
     State(server): State<Server>,
     Extension(browser): Extension<Browser>,
     Path(id): Path<String>,
