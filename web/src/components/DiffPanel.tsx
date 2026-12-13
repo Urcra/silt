@@ -1,3 +1,4 @@
+import { statsServed } from '../diffStats'
 import { memo, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { Hidden } from '../api'
@@ -82,7 +83,9 @@ export const DiffPanel = memo(function DiffPanel({
     onCommented,
     agent,
   )
-  const drawing = stats.isPending || (whole && diff.isPending)
+  // A server holds no thread's diff yet: said once, rather than asked for again and again.
+  const served = statsServed({})
+  const drawing = served && (stats.isPending || (whole && diff.isPending))
   useShown('changes', thread, !drawing)
   const shownReviewed = text !== undefined && reviewed !== undefined
   useEffect(() => {
@@ -196,6 +199,11 @@ export const DiffPanel = memo(function DiffPanel({
         </div>
       )}
       <OutdatedDrafts drafts={outdated} review={review} />
+      {!served && (
+        <p className="text-sm text-fg-2">
+          This server doesn&apos;t hold a thread&apos;s changes. Open the thread on a machine to see them.
+        </p>
+      )}
       {error && <p className="text-sm text-danger">{message(error)}</p>}
       {drawing && <Skeleton className="h-32" />}
       <HiddenNote hidden={of} />
