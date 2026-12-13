@@ -399,9 +399,17 @@ const MAX_PLACED: usize = 500;
 
 /// What placing a thread's anchored lines needs: its files' paths now and
 /// at a diff base, both versions, and what a diff leaves out (ADR 0069,
-/// ADR 0089).
+/// ADR 0089). Worked out for the first code comment placed: the paths of a
+/// large thread took a page opening it ~200 ms with none to place.
 struct Places<'a> {
     family: &'a Family,
+    thread: ThreadId,
+    base: Option<&'a str>,
+    hide: Hide,
+    found: std::cell::OnceCell<Found>,
+}
+
+struct Found {
     hidden: Option<Hidden>,
     paths: std::sync::Arc<std::collections::BTreeMap<String, InodeId>>,
     head: VersionVector,
@@ -410,13 +418,21 @@ struct Places<'a> {
 }
 
 impl<'a> Places<'a> {
-    fn new(family: &'a Family, thread: ThreadId, base: Option<&str>, hide: Hide) -> Self {
-        let paths = family.thread_view(thread).paths();
-        let head = family.graph().version_vector(&family.thread_head(thread));
-        let before = base.filter(|base| git_base(base).is_none()).and_then(|base| diff_base(family, thread, Some(base)).ok());
-        let base_paths = before.as_ref().map(|version| family.tree().at(|id| version.contains(id)).paths());
-        let hidden = family.hidden(hide).filter(|hidden| !hidden.is_empty());
-        Self { family, hidden, paths, head, before, base_paths }
+    fn new(family: &'a Family, thread: ThreadId, base: Option<&'a str>, hide: Hide) -> Self {
+        Self { family, thread, base, hide, found: std::cell::OnceCell::new() }
+    }
+
+    fn found(&self) -> &Found {
+        self.found.get_or_init(|| {
+            let (family, thread) = (self.family, self.thread);
+            let paths = family.thread_view(thread).paths();
+            let head = family.graph().version_vector(&family.thread_head(thread));
+            let before =
+                self.base.filter(|base| git_base(base).is_none()).and_then(|base| diff_base(family, thread, Some(base)).ok());
+            let base_paths = before.as_ref().map(|version| family.tree().at(|id| version.contains(id)).paths());
+            let hidden = family.hidden(self.hide).filter(|hidden| !hidden.is_empty());
+            Found { hidden, paths, head, before, base_paths }
+        })
     }
 
     /// Where lines anchored in `inode` are now, outdated once their text is
@@ -425,12 +441,13 @@ impl<'a> Places<'a> {
         let named = |paths: &std::collections::BTreeMap<String, InodeId>| {
             paths.iter().find(|(_, found)| **found == inode).map(|(path, _)| path.clone())
         };
-        let path = named(&self.paths).or_else(|| self.base_paths.as_ref().and_then(named));
+        let found = self.found();
+        let path = named(&found.paths).or_else(|| found.base_paths.as_ref().and_then(named));
         let doc = self.family.text_doc(inode);
-        let now = doc.and_then(|doc| place(doc, &self.head, self.hidden.as_ref(), start, end));
+        let now = doc.and_then(|doc| place(doc, &found.head, found.hidden.as_ref(), start, end));
         let then = doc
-            .zip(self.before.as_ref())
-            .and_then(|(doc, version)| place(doc, version, self.hidden.as_ref(), start, end))
+            .zip(found.before.as_ref())
+            .and_then(|(doc, version)| place(doc, version, found.hidden.as_ref(), start, end))
             .filter(|(.., outdated)| !outdated)
             .map(|(start, end, _)| LineSpan { start, end });
         match (path, now) {
