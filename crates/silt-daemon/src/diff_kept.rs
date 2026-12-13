@@ -273,6 +273,7 @@ impl Core {
         // family left read is gigabytes held (#650).
         let len = family.log_len();
         let last = len.checked_sub(1).and_then(|at| family.log_since(at)).and_then(|tail| tail.first()).map(|delta| delta.span);
+        let recording = self.thread_recording_large_change(thread);
         if let Some(kept) = self.kept_stats.kept.get_mut(&asked) {
             let same_last = match kept.len.checked_sub(1) {
                 None => true,
@@ -284,6 +285,18 @@ impl Core {
                 (kept.len, kept.last) = (len, last);
                 let counted = kept.answer.clone();
                 let _ = reply.send(self.counted_answer(&counted, &page));
+                return;
+            }
+            // Counted again for each chunk a large change records, its files
+            // were listed on this side between chunks and counted on every
+            // core but one: recording took three times as long with its
+            // Changes open. What was counted is answered, still counting,
+            // until the change is recorded.
+            if grown_only && recording {
+                let (stats, totals) = &*kept.answer.0;
+                let mut answer = page.of(stats, *totals);
+                answer.counting = true;
+                let _ = reply.send(to_response(Ok(answer)));
                 return;
             }
         }
@@ -406,6 +419,13 @@ impl Core {
                 tracing::debug!(%error, "couldn't keep a diff's counted stats on disk");
             }
         });
+    }
+
+    /// Whether a large change of one of `thread`'s checkouts is still being
+    /// recorded, a chunk a turn.
+    fn thread_recording_large_change(&self, thread: ThreadId) -> bool {
+        self.large_changes_left()
+            .any(|(checkout, left)| left > 0 && self.checkouts.get(&checkout).is_some_and(|held| held.record.thread == thread))
     }
 
     fn counted_answer(&self, counted: &Counted, page: &StatsPage) -> Response {

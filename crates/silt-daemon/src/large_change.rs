@@ -304,6 +304,61 @@ mod tests {
         }
     }
 
+    /// The thread's Changes' first page as the files' side answers it,
+    /// asked again while it says it's counting, as the page asks.
+    async fn changes(fixture: &mut Fixture) -> silt_proto::view::DiffStatsPage {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let (range, hide) = (crate::views::TurnRange { turn: None, to_turn: None }, silt_log::Hide::default());
+        fixture.core.diff_stats_asked(&fixture.thread.to_string(), range, None, hide, Default::default(), reply);
+        let answer = loop {
+            if let Ok(answer) = answer.try_recv() {
+                break answer;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), fixture.inbox.recv()).await.expect("counts them") {
+                Some(Event::Done(done)) => fixture.core.done(*done).await,
+                _ => continue,
+            }
+        };
+        let crate::protocol::Response::Ok { data } = answer else { panic!("answered: {answer:?}") };
+        serde_json::from_value(data).expect("a page of stats")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_threads_changes_are_counted_again_once_its_large_change_is_recorded_not_for_each_chunk() {
+        let mut fixture = recorded_cache().await;
+        let mut before = changes(&mut fixture).await;
+        while before.counting {
+            before = changes(&mut fixture).await;
+        }
+        let counted = fixture.core.kept_stats.counted();
+        for n in 0..FILES {
+            std::fs::write(fixture.root.join(format!("cache/{n:05}")), format!("blob {n}\nedited\n")).expect("writes");
+        }
+        let root = fixture.root.clone();
+        fixture.core.ingest_changes(fixture.checkout, vec![root]).await.expect("queues");
+        let checkout = loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), fixture.inbox.recv()).await.expect("asks for a turn");
+            if let Some(Event::LargeChange { checkout }) = event {
+                break checkout;
+            }
+        };
+        let log = fixture.log_len();
+        fixture.core.record_large_change(checkout).await;
+        assert!(fixture.log_len() > log && fixture.core.large_changes.contains_key(&checkout), "a chunk recorded, more to come");
+
+        let during = changes(&mut fixture).await;
+        assert!(during.counting, "still counting while the change is recorded");
+        assert_eq!(during.totals, before.totals, "what was counted before it");
+        assert_eq!(fixture.core.kept_stats.counted(), counted, "not counted again");
+
+        fixture.record_queued().await;
+        let mut after = changes(&mut fixture).await;
+        while after.counting {
+            after = changes(&mut fixture).await;
+        }
+        assert_eq!(after.totals.added, before.totals.added + FILES as u64, "counted again once it's recorded");
+    }
+
     fn move_cache(root: &Path) {
         std::fs::rename(root.join("cache"), root.join("cache-backup")).expect("moves");
     }
