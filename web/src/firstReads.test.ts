@@ -1,0 +1,98 @@
+import { QueryClient } from '@tanstack/react-query'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { FIRST_PAGE } from './historyLoad'
+import { keys } from './query'
+
+const THREAD = '0123456789abcdef0123456789abcdef'
+
+/** Runs early.ts as index.html does, on a page served by `servedBy` at `path`, and gives the URLs it read. */
+async function runEarly(servedBy: string, path = '/', hash = '#token=abc123') {
+  document.head.innerHTML = `<base href="${servedBy === 'server' ? '/app/' : '/'}" /><meta name="silt-served-by" content="${servedBy}" />`
+  window.history.replaceState(null, '', `${path}${hash}`)
+  const asked: string[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: RequestInit) => {
+      asked.push(`${url} ${(init.headers as Record<string, string>).Authorization}`)
+      return new Response(JSON.stringify({ url }), { status: url.endsWith('/inbox') ? 500 : 200 })
+    }),
+  )
+  vi.stubGlobal('THREAD_PAGE', ['assets/thread.js'])
+  vi.resetModules()
+  await import('./early')
+  return asked
+}
+
+beforeEach(() => {
+  window.siltEarly = undefined
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  document.head.innerHTML = ''
+  window.siltEarly = undefined
+})
+
+test("a daemon's page reads its first screen as it's parsed, with the token from the link", async () => {
+  const asked = await runEarly('daemon')
+  expect(asked).toContain('/api/threads Bearer abc123')
+  expect(asked).toContain('/api/status Bearer abc123')
+  expect(asked.some((url) => url.includes('history'))).toBe(false)
+})
+
+test("the hosted app's page reads under /app/ only what its first screen shows", async () => {
+  const asked = await runEarly('server', '/app/threads', '')
+  expect(asked.map((line) => line.split(' ')[0]).sort()).toEqual(
+    ['/app/api/inbox', '/app/api/projects', '/app/api/themes', '/app/api/threads'].sort(),
+  )
+})
+
+test("a thread's page also reads the history's first page and what it opens with, and loads its scripts", async () => {
+  const asked = await runEarly('daemon', `/t/${THREAD}`)
+  // The same page historyLoad asks for, so the request takes the early read.
+  expect(asked).toContain(`/api/threads/${THREAD}/history?tail=${FIRST_PAGE} Bearer abc123`)
+  expect(asked).toContain(`/api/threads/${THREAD}/opened Bearer abc123`)
+  expect(document.head.querySelector('link[rel="modulepreload"]')?.getAttribute('href')).toBe('/assets/thread.js')
+})
+
+test('nothing is read for a one-time code, a link to an artifact, or a phone on the network', async () => {
+  expect(await runEarly('daemon', '/', '#code=abc')).toEqual([])
+  expect(await runEarly('lan')).toEqual([])
+  document.head.innerHTML = '<meta name="silt-link" content="artifact" />'
+  vi.resetModules()
+  await import('./early')
+  expect(window.siltEarly).toBeUndefined()
+})
+
+test('each early answer is taken once; a refused one is left for the request to ask again', async () => {
+  await runEarly('daemon')
+  const { takeEarly } = await import('./firstReads')
+  const answer = await takeEarly('/api/threads')
+  expect(answer).toEqual({ ok: true, data: { url: '/api/threads' } })
+  expect(takeEarly('/api/threads')).toBeUndefined()
+  expect((await takeEarly('/api/inbox'))?.ok).toBe(false)
+})
+
+test('the answers in before the first render fill their queries; those still out are left to the requests', async () => {
+  await runEarly('daemon')
+  const { earlyAnswers, seedEarly, takeEarly } = await import('./firstReads')
+  await earlyAnswers()
+  const queries = new QueryClient()
+  seedEarly(queries)
+  expect(queries.getQueryData(keys.threads)).toEqual({ url: '/api/threads' })
+  expect(queries.getQueryData(keys.inbox(false))).toBeUndefined()
+  // Seeded, it isn't taken again by a request; themes, which aren't seeded, are.
+  expect(takeEarly('/api/threads')).toBeUndefined()
+  expect(takeEarly('/api/themes')).toBeDefined()
+})
+
+test('a request takes the early answer without fetching, and fetches again after a refusal for its error', async () => {
+  await runEarly('daemon')
+  const { api } = await import('./api')
+  const fetched = vi.mocked(fetch)
+  const before = fetched.mock.calls.length
+  expect(await api.threads()).toEqual({ url: '/api/threads' })
+  expect(fetched.mock.calls.length).toBe(before)
+  await expect(api.inbox(false)).rejects.toThrow('request failed (500)')
+  expect(fetched.mock.calls.length).toBe(before + 1)
+})

@@ -1,12 +1,13 @@
-// The routes in the first screen's chunk, the new thread, All threads and a thread;
-// router.tsx loads every other page in its own chunk when it's opened.
+// The routes in the first screen's chunk, the new thread and All threads, and a thread's, whose page loads in a chunk of
+// its own as its route matches; router.tsx loads every other page in its own chunk when it's opened.
 
 import { useParams, useSearch } from '@tanstack/react-router'
+import { Suspense, lazy } from 'react'
 import { hosted } from '../served'
 import { usePhone } from '../shell'
+import { threadView } from '../threadPage'
 import { NewThread } from './NewThread'
 import { ThreadList } from './ThreadList'
-import { ThreadView } from './ThreadView'
 
 /**
  * `/` is an empty new thread (ADR 0044). A server starts no agents, so there
@@ -31,7 +32,14 @@ export function NewRoute() {
 /** All threads, in the first chunk too: a server's `/` is it. */
 export const ThreadsRoute = ThreadList
 
+/** A thread's page, with Markdown and the diff: most of the app's code, which the list and a new thread don't need. */
+const ThreadView = lazy(() => threadView().then((module) => ({ default: module.ThreadView })))
+
 export function ThreadRoute() {
   const { id } = useParams({ from: '/t/$id' })
-  return <ThreadView key={id} id={id} />
+  return (
+    <Suspense fallback={null}>
+      <ThreadView key={id} id={id} />
+    </Suspense>
+  )
 }
