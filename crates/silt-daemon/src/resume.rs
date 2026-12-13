@@ -38,7 +38,7 @@ impl Core {
         };
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let began = std::time::Instant::now();
-        let (repo, base) = self.prepare_thread(thread, cwd, here).await?;
+        let (repo, base) = self.prepare_thread(thread, cwd, here, false).await?;
         self.pulse.note_since("prepare_ms", began);
         if chat_folder.is_some() {
             self.bind_chat_folder(thread, repo.root()).await?;
@@ -87,7 +87,7 @@ impl Core {
         let chat_folder = self.is_chat(source).then(|| self.new_chat_folder_for(source)).transpose()?;
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let since = std::time::Instant::now();
-        let (repo, base) = self.prepare_thread(source, cwd, here).await?;
+        let (repo, base) = self.prepare_thread(source, cwd, here, false).await?;
         self.pulse.note_since("prepare_ms", since);
         let here = here || repo.is_folder();
         // A fork starts from the source's files as they are.
@@ -242,8 +242,15 @@ impl Core {
 
     /// Gets a thread's family ready in the clone at `cwd`: everything from
     /// the server, the base commit and a projection. Returns the clone and
-    /// the base commit.
-    async fn prepare_thread(&mut self, thread: ThreadId, cwd: &Path, here: bool) -> Result<(Repo, Option<GitOid>), CoreError> {
+    /// the base commit. `caught_up`: the agent's side has just caught the
+    /// family up, and what it took in was taken in here as this turn began.
+    async fn prepare_thread(
+        &mut self,
+        thread: ThreadId,
+        cwd: &Path,
+        here: bool,
+        caught_up: bool,
+    ) -> Result<(Repo, Option<GitOid>), CoreError> {
         let record = self.threads[&thread].clone();
         if record.repo.is_empty() && self.families.contains_key(&record.family) && self.genesis_commit(record.family)?.is_none() {
             return Err(CoreError::Invalid(format!(
@@ -277,9 +284,11 @@ impl Core {
             return Err(CoreError::Invalid("--here needs a clean working tree".into()));
         }
 
-        let since = std::time::Instant::now();
-        self.catch_up(record.family).await?;
-        self.pulse.note_since("catch_up_ms", since);
+        if !caught_up {
+            let since = std::time::Instant::now();
+            self.catch_up(record.family).await?;
+            self.pulse.note_since("catch_up_ms", since);
+        }
         let since = std::time::Instant::now();
         let base = self.genesis_commit(record.family)?;
         if let Some(base) = base {
@@ -363,7 +372,7 @@ impl Core {
     /// Materializes `thread` in a managed checkout of the clone at `cwd`,
     /// for an agent the web UI starts. Returns the checkout's id and path.
     pub(crate) async fn check_out_managed(&mut self, thread: ThreadId, cwd: &Path) -> Result<(CheckoutId, PathBuf), CoreError> {
-        let (repo, base) = self.prepare_thread(thread, cwd, false).await?;
+        let (repo, base) = self.prepare_thread(thread, cwd, false, false).await?;
         self.take_lease(thread).await?;
         let path = managed_checkout_path(&repo, thread, base)?;
         let checkout_id = self.attach_checkout(thread, &path, true).await?;
@@ -375,7 +384,7 @@ impl Core {
     /// an agent the web UI starts (ADR 0059).
     pub(crate) async fn check_out_chat(&mut self, thread: ThreadId) -> Result<(CheckoutId, PathBuf), CoreError> {
         let folder = self.chat_folder_here(thread).map_or_else(|| self.new_chat_folder_for(thread), Ok)?;
-        let (repo, _) = self.prepare_thread(thread, &folder, true).await?;
+        let (repo, _) = self.prepare_thread(thread, &folder, true, false).await?;
         self.bind_chat_folder(thread, repo.root()).await?;
         self.take_lease(thread).await?;
         let path = repo.root().to_owned();
@@ -388,7 +397,9 @@ impl Core {
     /// without its lease: every machine keeps the memory checked out at
     /// once, and none of them continues it in a fork.
     pub(crate) async fn check_out_memory(&mut self, thread: ThreadId, folder: &Path) -> Result<CheckoutId, CoreError> {
-        let (repo, _) = self.prepare_thread(thread, folder, true).await?;
+        let family = self.threads[&thread].family;
+        let caught_up = self.memory_threads.is_caught_up(family);
+        let (repo, _) = self.prepare_thread(thread, folder, true, caught_up).await?;
         let checkout_id = self.attach_checkout(thread, repo.root(), false).await?;
         self.materialize(checkout_id).await?;
         Ok(checkout_id)

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use silt_agents::memory;
-use silt_types::ThreadId;
+use silt_types::{FamilyId, ThreadId};
 use tracing::warn;
 
 use crate::core::{Core, CoreError, Defer, now_ms};
@@ -24,9 +24,18 @@ pub(crate) struct MemoryThreads {
     waiting: std::collections::HashSet<PathBuf>,
     /// Where in the stores the next tick starts.
     next: usize,
+    /// The families the agent's side has just caught up for a memory
+    /// thread to be adopted: its adoption doesn't ask again.
+    caught_up: std::collections::HashSet<FamilyId>,
 }
 
 impl MemoryThreads {
+    /// Whether the agent's side has just caught `family` up for its memory
+    /// thread's adoption.
+    pub(crate) fn is_caught_up(&self, family: FamilyId) -> bool {
+        self.caught_up.contains(&family)
+    }
+
     /// Looks at the stores again at the next tick.
     pub(crate) fn wake(&mut self) {
         self.last = None;
@@ -143,6 +152,41 @@ impl Core {
         defer: Defer,
     ) -> Result<bool, CoreError> {
         let family = self.threads.get(&thread).map(|record| record.family);
+        // The family is caught up with its server first, on the agent's side,
+        // with this side free meanwhile: that took up to 8 s right after a
+        // start, which whatever a person asked of this side waited behind
+        // (#766). The adoption then comes as a turn of its own.
+        let catching_up = family.filter(|family| !self.memory_threads.caught_up.contains(family)).zip(self.other.clone());
+        if let (Some((family, agents)), Some(crate::log_hub::Side::Files)) = (catching_up, self.side) {
+            if !self.memory_threads.waiting.insert(folder.to_owned()) {
+                return Ok(false);
+            }
+            self.pulse.note("memory_threads_catching_up", 1);
+            let (project, folder, background) = (project.map(str::to_owned), folder.to_owned(), self.background.sender.clone());
+            tokio::spawn(async move {
+                let caught_up = agents
+                    .call("memory thread: catch up", move |core| Box::pin(async move { core.catch_up(family).await }))
+                    .await
+                    .is_ok_and(|caught_up| caught_up.is_ok());
+                let job: crate::sides::Job = Box::new(move |core| {
+                    Box::pin(async move {
+                        core.memory_threads.waiting.remove(&folder);
+                        // A later tick tries again, as when the adoption itself failed.
+                        if !caught_up {
+                            warn!(folder = %folder.display(), "couldn't catch up this memory's thread to adopt it");
+                            return;
+                        }
+                        core.memory_threads.caught_up.insert(family);
+                        if let Err(error) = core.keep_memory_thread(project.as_deref(), &folder, Defer::No).await {
+                            warn!(%error, folder = %folder.display(), "couldn't keep this memory in a thread");
+                        }
+                        core.memory_threads.caught_up.remove(&family);
+                    })
+                });
+                let _ = background.send(crate::core::Event::JobFor { family, name: "memory thread: adopt once caught up", job });
+            });
+            return Ok(true);
+        }
         if let Some(family) = family.filter(|family| defer == Defer::UntilLoaded && self.unheld(*family)) {
             if !self.memory_threads.waiting.insert(folder.to_owned()) {
                 return Ok(false);
@@ -157,7 +201,10 @@ impl Core {
                     }
                 })
             });
-            let _ = self.events.send(crate::core::Event::JobFor { family, name: "memory thread: adopt once loaded", job });
+            // On the background lane: what a person asks for, as a resume
+            // just after the daemon starts, goes first (#766).
+            let _ =
+                self.background.sender.send(crate::core::Event::JobFor { family, name: "memory thread: adopt once loaded", job });
             return Ok(true);
         }
         self.pulse.note("memory_threads_adopted", 1);
