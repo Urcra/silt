@@ -1,0 +1,1 @@
+- A thread opens faster: a finished turn's work stays folded while the thread's turns are still being read, rather than being drawn in full and folded a moment later. A typical thread is drawn in about half the time, and a thread whose last turns fit the window no longer stops short of its end.
