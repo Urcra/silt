@@ -1187,13 +1187,33 @@ fn names_len(change: &FileChange) -> u64 {
 /// before for the same bases. What's known is looked up, and what's new
 /// kept, under one lock each: threads counting a diff's shares between
 /// them otherwise wait on each other for every file.
-pub(crate) fn counted_stats(changes: Vec<ChangeToRead>, bases: &mut dyn BaseText) -> Vec<DiffStat> {
+///
+/// Those not in memory are looked up in `kept`, the store's, and what's
+/// counted is kept there too, so a diff counted again after a restart, or
+/// another diff holding the same changes, reads only what's new (ADR 0206).
+pub(crate) fn counted_stats(
+    changes: Vec<ChangeToRead>,
+    bases: &mut dyn BaseText,
+    kept: Option<&silt_store::DiffCounts>,
+) -> Vec<DiffStat> {
     let keys: Vec<Option<Sides>> = changes.iter().map(ChangeToRead::bases).collect();
-    let known: Vec<Option<Counts>> = {
+    let mut known: Vec<Option<Counts>> = {
         let counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         keys.iter().map(|key| key.and_then(|key| counted.get(&key).copied())).collect()
     };
     let mut fresh = Vec::new();
+    if let Some(kept) = kept {
+        let missing: Vec<(usize, Sides)> =
+            keys.iter().zip(&known).enumerate().filter_map(|(at, (key, known))| Some((at, (*key)?)).filter(|_| known.is_none())).collect();
+        let read = kept.read_many(&missing.iter().map(|(_, sides)| sides_key(sides)).collect::<Vec<_>>());
+        for ((at, sides), read) in missing.into_iter().zip(read) {
+            if let Some(read) = read {
+                let counts = Counts { added: read.added, removed: read.removed, hunks: read.hunks };
+                known[at] = Some(counts);
+                fresh.push((sides, counts, false));
+            }
+        }
+    }
     let stats = changes
         .into_iter()
         .zip(keys)
@@ -1209,20 +1229,45 @@ pub(crate) fn counted_stats(changes: Vec<ChangeToRead>, bases: &mut dyn BaseText
             }
             (Some(key), None) => {
                 let (stat, counts) = count_one(change.read(bases));
-                fresh.push((key, counts));
+                fresh.push((key, counts, true));
                 stat
             }
             (None, _) => diff_stat(&change.read(bases)),
         })
         .collect();
+    if let Some(kept) = kept {
+        let counted: Vec<([u8; 32], silt_store::KeptCount)> = fresh
+            .iter()
+            .filter(|(.., counted)| *counted)
+            .map(|(sides, counts, _)| {
+                (sides_key(sides), silt_store::KeptCount { added: counts.added, removed: counts.removed, hunks: counts.hunks })
+            })
+            .collect();
+        if let Err(error) = kept.keep(&counted) {
+            tracing::warn!(%error, "could not keep a diff's counts");
+        }
+    }
     if !fresh.is_empty() {
         let mut counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if counted.len() + fresh.len() > COUNTED_AT_MOST {
             counted.clear();
         }
-        counted.extend(fresh);
+        counted.extend(fresh.into_iter().map(|(sides, counts, _)| (sides, counts)));
     }
     stats
+}
+
+/// The key a pair of texts' counts are kept under in the store.
+fn sides_key((old, new): &Sides) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for side in [old, new] {
+        match side {
+            None => hasher.update(&[0]),
+            Some(Base::Git(oid)) => hasher.update(&[1]).update(&oid.0),
+            Some(Base::Blob(hash)) => hasher.update(&[2]).update(&hash.0),
+        };
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// A change's stat, and what it counts paths aside.
@@ -1666,11 +1711,11 @@ mod tests {
         };
         // Added, removed, changed, and moved unchanged.
         for (old, new) in [(None, Some(3)), (Some(1), None), (Some(1), Some(2)), (Some(2), Some(2))] {
-            let first = counted_stats(vec![change(old, new, ("src/a.rs", "src/a.rs"))], &mut texts).remove(0);
+            let first = counted_stats(vec![change(old, new, ("src/a.rs", "src/a.rs"))], &mut texts, None).remove(0);
             assert_eq!(first, diff_stat(&change(old, new, ("src/a.rs", "src/a.rs")).read(&mut texts)));
             // The same bases under other paths: their header differs, nothing else.
             let paths = ("lib/old/name.rs", "lib/new.rs");
-            let again = counted_stats(vec![change(old, new, paths)], &mut Unreadable).remove(0);
+            let again = counted_stats(vec![change(old, new, paths)], &mut Unreadable, None).remove(0);
             assert_eq!(again, diff_stat(&change(old, new, paths).read(&mut texts)), "{old:?} to {new:?}");
         }
     }

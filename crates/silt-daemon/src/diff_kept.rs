@@ -17,7 +17,7 @@ use crate::core::{Core, CoreError, RepoBases, to_response};
 use crate::off_core::Done;
 use crate::protocol::Response;
 use crate::views::{ChangeToRead, LaterChanges, ToCount, TurnRange, counted_stats, git_base};
-use silt_store::BlobStore;
+use silt_store::{BlobStore, DiffCounts};
 
 /// How many diffs' stats are kept: the few a page shows at once.
 const KEPT: usize = 16;
@@ -131,15 +131,15 @@ fn changes_no_diff(delta: &Delta) -> bool {
 }
 
 /// Each file's texts read and counted.
-fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>) -> Counted {
-    Counted::new(counted_stats(changes, bases))
+fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>, kept: &DiffCounts) -> Counted {
+    Counted::new(counted_stats(changes, bases, Some(kept)))
 }
 
 /// [`count`] on as many threads as the machine has cores but one, each
 /// reading its share of the files with a repository of its own: reading
 /// 200,000 files' texts on one thread took 40 s. A thread that panics
 /// panics the count.
-fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStore) -> Counted {
+fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStore, kept: &DiffCounts) -> Counted {
     let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, 8);
     let share = changes.len().div_ceil(threads).max(1);
     let mut shares = Vec::new();
@@ -157,9 +157,9 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
             .map(|some| {
                 scope.spawn(move || {
                     let repo = root.and_then(|root| silt_git::Repo::discover(root).ok());
-                    let blobs = blobs.reading_apart();
+                    let (blobs, kept) = (blobs.reading_apart(), kept.reading_apart());
                     let mut bases = RepoBases::maybe(repo.as_ref(), &blobs);
-                    counted_stats(some, &mut bases)
+                    counted_stats(some, &mut bases, Some(&kept))
                 })
             })
             .collect();
@@ -327,7 +327,7 @@ impl Core {
         let repo = self.family_repo(family_id).ok();
         let (files, listed, changes) = match to_count {
             ToCount::Ready(changes) if changes.len() <= COUNTED_IN_TURN => {
-                let counted = count(changes, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
+                let counted = count(changes, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()), self.store.diff_counts());
                 if let Some(reply) = reply {
                     let _ = reply.send(self.counted_answer(&counted, &page));
                 }
@@ -347,7 +347,7 @@ impl Core {
         // now and answered while the rest are, saying they're being counted.
         // The page asks again, and waits for them (ADR 0193).
         let waiting = if let Some(reply) = reply.take_if(|_| page.is_first() && files > StatsPage::FIRST) {
-            let first = count(listed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
+            let first = count(listed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()), self.store.diff_counts());
             let mut answer = page.of(&first.0.0, DiffTotals { files: files as u64, ..DiffTotals::default() });
             (answer.matched, answer.counting) = (files as u64, true);
             let _ = reply.send(to_response(Ok(answer)));
@@ -356,7 +356,7 @@ impl Core {
             reply.map(|reply| (page, reply)).into_iter().collect()
         };
         self.kept_stats.waiting.insert(asked, waiting);
-        let blobs = self.store.blobs().clone();
+        let (blobs, kept) = (self.store.blobs().clone(), self.store.diff_counts().clone());
         // A repository is opened on the thread that reads it.
         let root = repo.map(|repo| repo.root().to_path_buf());
         self.off_core(
@@ -365,7 +365,7 @@ impl Core {
                     Changes::Read(changes) => changes,
                     Changes::Later(later) => later.read(),
                 };
-                count_apart(changes, root.as_deref(), &blobs)
+                count_apart(changes, root.as_deref(), &blobs, &kept)
             },
             move |stats| Done::Counted(Box::new((counting, stats))),
         );
