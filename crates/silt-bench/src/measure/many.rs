@@ -3,6 +3,8 @@
 //! one and as `silt track` records a session that already ran in it. The
 //! files' side answers the Changes tab and the large-scan notices, so the
 //! longest a notice waits meanwhile is how long the app looks frozen.
+//! `SILT_BENCH_CHANGES_OPEN=1` also asks for the thread's stats all along,
+//! as a page with the Changes tab open does.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -70,6 +72,8 @@ fn added(silt: &Path, root: &Path, folder: &Path, files: usize, existing: bool) 
     };
     let start = begun.elapsed();
     let thread = started["thread"].as_str().ok_or_else(|| fail("StartSession named no thread"))?.to_owned();
+    // As a page with the Changes tab open asks again while files come in.
+    let tab = std::env::var_os("SILT_BENCH_CHANGES_OPEN").map(|_| ChangesOpen::ask(home.socket(), thread.clone()));
 
     // What the page shows meanwhile: how many files are left to record,
     // which the agent's side answers from what the files' side last said.
@@ -111,6 +115,9 @@ fn added(silt: &Path, root: &Path, folder: &Path, files: usize, existing: bool) 
         std::thread::sleep(ASKED_EVERY);
     };
     let files_wait = notices.stop();
+    if let Some(tab) = tab {
+        eprintln!("silt-bench: the Changes tab asked {} times meanwhile", tab.stop());
+    }
     daemon.stop()?;
     let how = if existing { "tracked" } else { "new" };
     let shown: Vec<_> = shown.iter().map(|(at, left)| format!("{left} at {}", Measured::Time(*at))).collect();
@@ -127,6 +134,45 @@ fn added(silt: &Path, root: &Path, folder: &Path, files: usize, existing: bool) 
 
 fn progress(stats: &Value) -> (bool, u64) {
     (stats["counting"].as_bool().unwrap_or(false), stats["totals"]["files"].as_u64().unwrap_or(0))
+}
+
+/// Asks for the thread's stats again and again, as an open Changes tab
+/// does as deltas arrive, counting the asks.
+struct ChangesOpen {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<usize>,
+}
+
+impl ChangesOpen {
+    fn ask(socket: PathBuf, thread: String) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut asked = 0;
+            while !stopping.load(Ordering::Relaxed) {
+                let request = Request::DiffStats {
+                    thread: thread.clone(),
+                    turn: None,
+                    to_turn: None,
+                    base: None,
+                    hide_git: false,
+                    hide_others: false,
+                    page: silt_proto::view::StatsPage::default(),
+                };
+                if client::send(&socket, &request, Some(TIMEOUT)).is_ok() {
+                    asked += 1;
+                }
+                std::thread::sleep(ASKED_EVERY);
+            }
+            asked
+        });
+        Self { stop, thread }
+    }
+
+    fn stop(self) -> usize {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.join().unwrap_or_default()
+    }
 }
 
 /// Asks for the large-scan notices, as the page does, all through the
