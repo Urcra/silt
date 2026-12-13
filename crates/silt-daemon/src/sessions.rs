@@ -350,6 +350,11 @@ impl Core {
     /// its checkout.
     pub(crate) async fn place_session(&mut self, cwd: &Path, isolated: bool, already_ran: bool) -> Result<Placed, CoreError> {
         let created = self.create_thread(cwd, isolated, already_ran, None).await?;
+        // Its bundle is recorded once the agent's side has the session; git
+        // makes it meanwhile, rather than in that later turn (#736).
+        if let Some(commit) = created.head {
+            self.bundles_making.insert(created.family, crate::core::start_bundling(&created.repo, commit, &[]));
+        }
         Ok(Placed {
             mount: isolated.then(|| self.mount(&created.repo)),
             clone: created.repo.root().to_owned(),
@@ -407,7 +412,11 @@ impl Core {
             return Ok(());
         };
         let repo = Repo::discover(&placed.clone)?;
-        self.record_bundle(placed.family, placed.thread, &repo, commit, &[]).await
+        let Some(making) = self.bundles_making.remove(&placed.family) else {
+            return self.record_bundle(placed.family, placed.thread, &repo, commit, &[]).await;
+        };
+        let bundled = making.await?;
+        self.record_bundled(placed.family, placed.thread, &repo, commit, bundled).await
     }
 
     /// Records that the session runs in the cloud, once per thread.

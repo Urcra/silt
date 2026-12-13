@@ -403,6 +403,9 @@ pub struct Core {
     /// Checkouts whose commit is checked once their family is loaded: the
     /// files' side doesn't wait for a load in its tick.
     pub(crate) commits_waiting: HashSet<CheckoutId>,
+    /// Bundles of new sessions' clones being made off the files' side's
+    /// turns, from when the session is placed until it's recorded (#736).
+    pub(crate) bundles_making: HashMap<FamilyId, Bundling>,
     pub(crate) kept: crate::memory::Kept,
     /// When eviction last ran and what it freed, since the daemon started.
     pub(crate) blob_check: crate::memory::BlobCheck,
@@ -1078,6 +1081,7 @@ impl Core {
             heads: HashMap::new(),
             head_stamps: HashMap::new(),
             commits_waiting: HashSet::new(),
+            bundles_making: HashMap::new(),
             kept: crate::memory::Kept::default(),
             blob_check: Default::default(),
             digests: HashMap::new(),
@@ -4031,9 +4035,19 @@ impl Core {
         commit: GitOid,
         known: &[GitOid],
     ) -> Result<(), CoreError> {
-        // Bundling a long history takes git a while; off the event loop.
-        let (root, known_commits) = (repo.root().to_owned(), known.to_vec());
-        let bundled = tokio::task::spawn_blocking(move || Repo::discover(&root)?.bundle(commit, &known_commits)).await?;
+        let bundled = bundling(repo, commit, known).await?;
+        self.record_bundled(family_id, thread, repo, commit, bundled).await
+    }
+
+    /// Records a bundle [`bundling`] made of `commit`, if it held anything.
+    pub(crate) async fn record_bundled(
+        &mut self,
+        family_id: FamilyId,
+        thread: ThreadId,
+        repo: &Repo,
+        commit: GitOid,
+        bundled: Result<Option<Vec<u8>>, CoreError>,
+    ) -> Result<(), CoreError> {
         let Some(bytes) = bundled? else {
             return Ok(());
         };
@@ -5018,6 +5032,21 @@ impl Core {
             Err(error) => warn!(%error, exe = %exe.display(), "could not restart the daemon; `silt daemon restart` does"),
         }
     }
+}
+
+/// A bundle of a commit being made by git on a blocking thread.
+pub(crate) type Bundling = tokio::task::JoinHandle<Result<Option<Vec<u8>>, CoreError>>;
+
+/// Starts making a bundle of `commit` on a blocking thread: bundling a long
+/// history takes git a while.
+pub(crate) fn start_bundling(repo: &Repo, commit: GitOid, known: &[GitOid]) -> Bundling {
+    let (root, known) = (repo.root().to_owned(), known.to_vec());
+    tokio::task::spawn_blocking(move || Ok(Repo::discover(&root)?.bundle(commit, &known)?))
+}
+
+/// The bundle of `commit`, made off the event loop.
+async fn bundling(repo: &Repo, commit: GitOid, known: &[GitOid]) -> Result<Result<Option<Vec<u8>>, CoreError>, CoreError> {
+    Ok(start_bundling(repo, commit, known).await?)
 }
 
 impl CoreError {
