@@ -414,7 +414,7 @@ impl<'a> Places<'a> {
         let paths = family.thread_view(thread).paths();
         let head = family.graph().version_vector(&family.thread_head(thread));
         let before = base.filter(|base| git_base(base).is_none()).and_then(|base| diff_base(family, thread, Some(base)).ok());
-        let base_paths = before.as_ref().map(|version| family.tree().at(|id| version.contains(id)).paths());
+        let base_paths = before.as_ref().map(|version| family.tree().paths_at(version));
         let hidden = family.hidden(hide).filter(|hidden| !hidden.is_empty());
         Self { family, hidden, paths, head, before, base_paths }
     }

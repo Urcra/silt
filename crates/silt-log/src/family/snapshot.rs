@@ -14,8 +14,12 @@ use crate::delta::{Delta, SessionRef};
 /// The encoding of [`Family::snapshot`]: the tree, an index of the files'
 /// states, stored apart, and the rest (ADR 0116), with content held by
 /// reference to a blob or not recorded (ADR 0146), and the threads' marks
-/// after the rest (#654).
-pub const SNAPSHOT_FORMAT: i64 = 8;
+/// after the rest (#654), and the comments' deltas after them (#802).
+pub const SNAPSHOT_FORMAT: i64 = 9;
+
+/// [`SNAPSHOT_FORMAT`] before the comments' deltas, which are found in the
+/// log when one in it is read, until it's taken again.
+const BEFORE_COMMENTS: i64 = 8;
 
 /// [`SNAPSHOT_FORMAT`] before the marks, which are found again from the log
 /// when one in it is read.
@@ -35,7 +39,7 @@ const FILES_WITHIN: i64 = 5;
 
 /// Whether a snapshot in `format` can be read; one that can't is replayed.
 pub fn is_readable_format(format: i64) -> bool {
-    format == SNAPSHOT_FORMAT || format == BEFORE_MARKS || format == BEFORE_BLOB_TEXT || format == FILES_WITHIN
+    matches!(format, SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT | FILES_WITHIN)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,7 +69,7 @@ pub struct TakenSnapshot {
 /// they're all there before reading it.
 pub fn snapshot_files(snapshot: &[u8], format: i64) -> Result<Vec<BlobHash>, SnapshotError> {
     match format {
-        SNAPSHOT_FORMAT | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
+        SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
             let (_, after) = framed(snapshot)?;
             let (index, _) = framed(after)?;
             let index: Vec<(InodeId, BlobHash)> = postcard::from_bytes(index)?;
@@ -86,10 +90,11 @@ struct Written<'a> {
     session_cwds: &'a HashMap<SessionRef, String>,
     log: &'a [Logged],
     marks: &'a Marks,
+    comments: &'a [Delta],
 }
 
-/// [`Written`] but its marks, read back: postcard keeps fields in order, so
-/// the marks follow these in [`SNAPSHOT_FORMAT`].
+/// [`Written`] but its marks and comments, read back: postcard keeps fields
+/// in order, so they follow these in [`SNAPSHOT_FORMAT`].
 #[derive(Deserialize)]
 struct Rest {
     graph: CausalGraph,
@@ -115,12 +120,14 @@ impl Read {
         let (tree, after) = framed(snapshot)?;
         let (files, rest) = framed(after)?;
         let files = match (format, read) {
-            (SNAPSHOT_FORMAT | BEFORE_MARKS | BEFORE_BLOB_TEXT, Some(read)) => Part::Index(files, read),
-            (SNAPSHOT_FORMAT | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => return Err(SnapshotError::Format(format)),
+            (SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, Some(read)) => Part::Index(files, read),
+            (SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => {
+                return Err(SnapshotError::Format(format));
+            }
             (FILES_WITHIN, read) => Part::Within(files, read),
             (other, _) => return Err(SnapshotError::Format(other)),
         };
-        let (tree, files, rest) = decode_apart(tree, files, rest, format == SNAPSHOT_FORMAT);
+        let (tree, files, rest) = decode_apart(tree, files, rest, format);
         let (rest, marks) = rest?;
         Ok(Self { tree: tree?, files: files?, rest, marks })
     }
@@ -164,31 +171,41 @@ fn framed(bytes: &[u8]) -> Result<(&[u8], &[u8]), postcard::Error> {
 
 type DecodedRest = Decoded<(Rest, Option<Marks>)>;
 
-/// The rest, and the marks after it when `marked`.
-fn decode_rest(rest: &[u8], marked: bool) -> DecodedRest {
-    if !marked {
-        return Ok((postcard::from_bytes(rest)?, None));
-    }
-    let (rest, marks) = postcard::take_from_bytes(rest)?;
-    let mut marks: Marks = postcard::from_bytes(marks)?;
+/// The rest, and the marks after it in a `format` that has them, with the
+/// comments' deltas after those in one that has them too.
+fn decode_rest(rest: &[u8], format: i64) -> DecodedRest {
+    let (rest, marks, comments) = match format {
+        SNAPSHOT_FORMAT => {
+            let (rest, after) = postcard::take_from_bytes(rest)?;
+            let (marks, after) = postcard::take_from_bytes::<Marks>(after)?;
+            (rest, marks, Some(postcard::from_bytes(after)?))
+        }
+        BEFORE_COMMENTS => {
+            let (rest, marks) = postcard::take_from_bytes(rest)?;
+            (rest, postcard::from_bytes(marks)?, None)
+        }
+        _ => return Ok((postcard::from_bytes(rest)?, None)),
+    };
+    let mut marks: Marks = marks;
+    marks.set_comments(comments);
     marks.shrink_to_fit();
     Ok((rest, Some(marks)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8], marked: bool) -> (Decoded<FileTree>, Decoded<Files>, DecodedRest) {
+fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8], format: i64) -> (Decoded<FileTree>, Decoded<Files>, DecodedRest) {
     std::thread::scope(|scope| {
         let tree = scope.spawn(|| FileTree::decode(tree));
         let files = scope.spawn(|| files.decode());
-        let rest = decode_rest(rest, marked);
+        let rest = decode_rest(rest, format);
         (tree.join().expect("decoding doesn't panic"), files.join().expect("decoding doesn't panic"), rest)
     })
 }
 
 /// A browser's replica has no threads to decode on.
 #[cfg(target_arch = "wasm32")]
-fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8], marked: bool) -> (Decoded<FileTree>, Decoded<Files>, DecodedRest) {
-    (FileTree::decode(tree), files.decode(), decode_rest(rest, marked))
+fn decode_apart(tree: &[u8], files: Part<'_>, rest: &[u8], format: i64) -> (Decoded<FileTree>, Decoded<Files>, DecodedRest) {
+    (FileTree::decode(tree), files.decode(), decode_rest(rest, format))
 }
 
 /// A delta of the log, told apart from a different one stored under the
@@ -220,13 +237,16 @@ impl Family {
     /// then told to [`Self::snapshot_stored`].
     pub fn snapshot(&mut self) -> Result<TakenSnapshot, postcard::Error> {
         self.note_logged()?;
+        let marks = self.marks.get(|covered| self.log.since(covered).unwrap_or(&[]));
+        let comments = marks.comments(|| self.log.peek());
         let rest = Written {
             graph: &self.graph,
             threads: &self.threads,
             turns: &self.turns,
             session_cwds: &self.session_cwds,
             log: &self.logged,
-            marks: self.marks.get(|covered| self.log.since(covered).unwrap_or(&[])),
+            marks,
+            comments,
         };
         let files = self.files.unstored()?;
         self.tree.seal();
@@ -344,6 +364,7 @@ impl Family {
             .filter_map(|(index, delta)| held.next_if_eq(&index).map(|_| delta))
             .collect();
         let marks = read.marks.take().unwrap_or_else(|| Marks::of(&log));
+        marks.comments(|| std::borrow::Cow::Borrowed(&log));
         Ok(Self::restored(read, LazyMarks::known(marks), Log::from(log)))
     }
 
@@ -535,7 +556,8 @@ mod tests {
         assert_eq!(unread.thread_marks(THREAD), Some(&marks));
         assert!(!unread.log_decoded(), "the marks are read without the log");
 
-        let without = postcard::to_allocvec(family.marks()).expect("encodes").len();
+        let comments = postcard::to_allocvec(&Vec::<Delta>::new()).expect("encodes").len();
+        let without = postcard::to_allocvec(family.marks()).expect("encodes").len() + comments;
         let before = &snapshot[..snapshot.len() - without];
         let covered = stored.clone();
         let refused =
@@ -561,6 +583,53 @@ mod tests {
         let mut rest = stored;
         let replayed = Family::from_snapshot(before, BEFORE_MARKS, &mut rest, Some(files.reader())).expect("matches");
         assert_eq!(replayed.thread_marks(THREAD), Some(&marks));
+    }
+
+    #[test]
+    fn comments_are_read_with_the_snapshot_and_found_in_the_log_in_the_format_before() {
+        let files = MemoryFiles::default();
+        let mut family = Family::new();
+        let said = say(&mut family, "one");
+        let target = Box::new(crate::CommentTarget::Message { delta: said.span.first() });
+        let added = write(&mut family, Op::Comment(crate::CommentOp::Added { target, text: "why?".into(), by: "ann".into() }));
+        let replied =
+            Op::Comment(crate::CommentOp::Replied { parent: added.span.first(), text: "because".into(), by: "bo".into() });
+        write(&mut family, replied);
+        say(&mut family, "two");
+        let stored = family.log().to_vec();
+        let snapshot = take(&mut family, &files);
+        let comments = family.comments(THREAD);
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].replies.len(), 1);
+
+        let last = stored[3].span.first();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unread = |snapshot: &[u8], format| {
+            let (covered, counted) = (stored.clone(), std::sync::Arc::clone(&reads));
+            let read: ReadCovered = Box::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                covered.clone()
+            });
+            Family::from_snapshot_unread(snapshot, format, 4, last, read, Some(files.reader())).expect("the snapshot covers them")
+        };
+        let read_count = || reads.load(std::sync::atomic::Ordering::SeqCst);
+        let read = unread(&snapshot, SNAPSHOT_FORMAT);
+        assert_eq!(read.comments(THREAD), comments);
+        assert_eq!(read_count(), 0, "the comments are read without the log");
+
+        let kept: Vec<Delta> = stored.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect();
+        let without = postcard::to_allocvec(&kept).expect("encodes").len();
+        let before = &snapshot[..snapshot.len() - without];
+        let mut older = unread(before, BEFORE_COMMENTS);
+        assert_eq!(older.comments(THREAD), comments);
+        assert_eq!(older.comments(THREAD), comments);
+        assert_eq!(read_count(), 1, "found in the log once");
+        assert!(!older.log_decoded(), "which isn't kept");
+        let again = take(&mut older, &files);
+        assert_eq!(read_count(), 1, "nor read again to take the snapshot again");
+        let read = unread(&again, SNAPSHOT_FORMAT);
+        assert_eq!(read.comments(THREAD), comments, "taken again with them");
+        assert_eq!(read_count(), 1);
     }
 
     #[test]

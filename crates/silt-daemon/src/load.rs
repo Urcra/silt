@@ -521,14 +521,15 @@ mod tests {
         store.append_deltas(family_id, &stored).await.expect("stores");
         let (mut family, _) = replay(None, stored.clone(), &mut HashMap::new(), None);
         save_snapshot(&store, family_id, &mut family).await.expect("saves");
-        // As format 7 wrote it: the same, without the marks after the rest.
+        // As format 7 wrote it: the same, without the marks and comments after the rest.
         let mut marks = silt_log::Marks::default();
         for delta in &stored {
             marks.record(delta);
         }
         let saved = store.snapshot(family_id).await.expect("reads").expect("saved");
-        let unmarked = saved.data.len() - postcard::to_allocvec(&marks).expect("encodes").len();
-        let before = Snapshot { format: SNAPSHOT_FORMAT - 1, covers: saved.covers, data: saved.data[..unmarked].to_vec() };
+        let comments = postcard::to_allocvec(&Vec::<Delta>::new()).expect("encodes").len();
+        let unmarked = saved.data.len() - postcard::to_allocvec(&marks).expect("encodes").len() - comments;
+        let before = Snapshot { format: 7, covers: saved.covers, data: saved.data[..unmarked].to_vec() };
         store.put_snapshot_with_states(family_id, &before, &[]).await.expect("stores");
 
         let load = || async {
