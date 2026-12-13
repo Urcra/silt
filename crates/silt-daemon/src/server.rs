@@ -467,6 +467,7 @@ pub(crate) async fn turn(
         Event::Pulled { family, epoch, generation, outcome, error } => {
             core.pulled(family, epoch, generation, outcome, error).await
         }
+        Event::News { server, token, moved } => core.news_answered(&server, token, moved),
         Event::BlobFetched { hash, result } => core.blob_fetched(hash, result).await,
         Event::Done(done) => core.done(*done).await,
         Event::Listed { server, listing, requested } => core.listed(&server, listing, requested).await,
@@ -546,6 +547,7 @@ fn label(event: &Event) -> String {
         Event::LargeChange { .. } => "LargeChange",
         Event::Pushed { .. } => "Pushed",
         Event::Pulled { .. } => "Pulled",
+        Event::News { .. } => "News",
         Event::BlobFetched { .. } => "BlobFetched",
         Event::Done(_) => "Done",
         Event::Listed { .. } => "Listed",

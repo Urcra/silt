@@ -1391,7 +1391,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: IDLE_SIGNED_IN,
-        measures: "CPU of machine A's daemon, signed in and caught up, left alone for 30 s once it settled (#780)",
+        measures: "CPU of machine A's daemon, signed in and caught up, left alone for 30 s once it settled (ADR 0201)",
         dev: Limit::CoreShare(0.002),
         cloud: Limit::CoreShare(0.004),
         ci: Limit::CoreShare(0.004),
@@ -1399,7 +1399,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: IDLE_SIGNED_IN_WAKEUPS,
-        measures: "the times a second its threads were woken over the same 30 s (#780)",
+        measures: "the times a second its threads were woken over the same 30 s (ADR 0201)",
         dev: Limit::Rate(2.0),
         cloud: Limit::Rate(4.0),
         ci: Limit::Rate(4.0),
