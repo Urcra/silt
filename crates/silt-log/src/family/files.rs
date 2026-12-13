@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use silt_crdt::InodeId;
-use silt_types::BlobHash;
+use silt_types::{BlobHash, DeltaId};
 
-use super::FileState;
+use super::{FileState, FileView};
 use super::snapshot::TakenSnapshot;
 
 /// Reads files' states, kept apart from their family's snapshot, by their
@@ -64,6 +64,63 @@ impl MemoryFiles {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Files' states taken from their family, to read and view on another
+/// thread.
+pub struct FilesApart {
+    read: Option<ReadFile>,
+    files: Vec<Option<Taken>>,
+}
+
+enum Taken {
+    Stored(BlobHash),
+    Copied(Box<FileState>),
+}
+
+/// One file's state, read apart from its family.
+pub struct FileApart(Box<FileState>);
+
+impl FilesApart {
+    /// The states in the order they were taken, those stored read in the
+    /// order of their hashes, the store's. `None` for one not read.
+    pub fn read(self) -> Vec<Option<FileApart>> {
+        let mut read: Vec<Option<FileApart>> = Vec::with_capacity(self.files.len());
+        let mut stored: Vec<(BlobHash, usize)> = Vec::new();
+        for (index, taken) in self.files.into_iter().enumerate() {
+            read.push(match taken {
+                Some(Taken::Copied(state)) => Some(FileApart(state)),
+                Some(Taken::Stored(hash)) => {
+                    stored.push((hash, index));
+                    None
+                }
+                None => None,
+            });
+        }
+        let Some(reader) = self.read else {
+            return read;
+        };
+        stored.sort_unstable();
+        for some in stored.chunks(READ_AHEAD_AT_ONCE) {
+            let hashes: Vec<BlobHash> = some.iter().map(|(hash, _)| *hash).collect();
+            for ((_, index), bytes) in some.iter().zip(reader(&hashes)) {
+                read[*index] = bytes.and_then(|bytes| postcard::from_bytes::<FileState>(&bytes).ok()).map(|state| FileApart(Box::new(state)));
+            }
+        }
+        read
+    }
+}
+
+impl FileApart {
+    /// As [`super::Family::file_where`].
+    pub fn view_where(&self, contains: impl Fn(DeltaId) -> bool) -> Option<FileView> {
+        self.0.view_where(contains)
+    }
+
+    /// As [`super::Family::content_source_where`].
+    pub fn source_where(&self, contains: impl Fn(DeltaId) -> bool) -> Option<DeltaId> {
+        self.0.content_at(contains).map(|(source, _)| source)
     }
 }
 
@@ -140,6 +197,22 @@ impl Files {
     fn read_state(&self, slot: &Slot) -> Option<FileState> {
         let bytes = (self.read.as_ref()?)(&[slot.stored?]).pop()??;
         postcard::from_bytes(&bytes).ok()
+    }
+
+    /// `inodes`' states as stored, or copied when they changed since.
+    pub(super) fn apart(&self, inodes: &[InodeId]) -> FilesApart {
+        let files = inodes
+            .iter()
+            .map(|inode| {
+                let slot = self.slots.get(inode)?;
+                match (slot.stored, slot.state.get()) {
+                    (Some(hash), _) => Some(Taken::Stored(hash)),
+                    (None, Some(state)) => Some(Taken::Copied(state.clone())),
+                    (None, None) => None,
+                }
+            })
+            .collect();
+        FilesApart { read: self.read.clone(), files }
     }
 
     /// Decodes those of `inodes`' states not decoded yet, read in the order

@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use crate::core::{Core, CoreError, RepoBases, to_response};
 use crate::off_core::Done;
 use crate::protocol::Response;
-use crate::views::{ChangeToRead, TurnRange, counted_stats, git_base};
+use crate::views::{ChangeToRead, LaterChanges, ToCount, TurnRange, counted_stats, git_base};
 use silt_store::BlobStore;
 
 /// How many diffs' stats are kept: the few a page shows at once.
@@ -39,7 +39,7 @@ fn fresh_for(age: Duration, page: &StatsPage) -> bool {
 /// A diff of more files than this is counted off the side's turn: each
 /// file's texts are read from git or the blobs, and 190,000 of them took
 /// 25 s, while the side answered nothing else.
-const COUNTED_IN_TURN: usize = 200;
+pub(crate) const COUNTED_IN_TURN: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Asked {
@@ -166,6 +166,12 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
         counting.into_iter().map(|share| share.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
     Counted::new(counted.concat())
+}
+
+/// A diff's changes counted off the turn: read already, or to read there.
+enum Changes {
+    Read(Vec<ChangeToRead>),
+    Later(LaterChanges),
 }
 
 /// Where counted stats are kept across restarts: a diff's counts are the
@@ -301,8 +307,9 @@ impl Core {
                 return;
             }
         }
-        let changes = match self.diff_changes_to_read(thread, turns, base, hide) {
-            Ok(Some((_, changes))) => changes,
+        let first = if page.is_first() { page.limit() } else { 0 };
+        let to_count = match self.diff_changes_to_count(thread, turns, base, hide, first) {
+            Ok(Some((_, to_count))) => to_count,
             Ok(None) => {
                 if let Some(reply) = reply {
                     let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
@@ -318,25 +325,31 @@ impl Core {
         };
         self.kept_stats.counted += 1;
         let repo = self.family_repo(family_id).ok();
-        if changes.len() <= COUNTED_IN_TURN {
-            let counted = count(changes, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
-            if let Some(reply) = reply {
-                let _ = reply.send(self.counted_answer(&counted, &page));
+        let (files, listed, changes) = match to_count {
+            ToCount::Ready(changes) if changes.len() <= COUNTED_IN_TURN => {
+                let counted = count(changes, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
+                if let Some(reply) = reply {
+                    let _ = reply.send(self.counted_answer(&counted, &page));
+                }
+                self.keep_on_disk(&asked, family_id, len, last, &counted, true);
+                self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted });
+                return;
             }
-            self.keep_on_disk(&asked, family_id, len, last, &counted, true);
-            self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted });
-            return;
-        }
-        self.pulse.note("files_counted_later", changes.len() as u64);
+            ToCount::Ready(changes) => {
+                let listed = changes.iter().take(first).cloned().collect();
+                (changes.len(), listed, Changes::Read(changes))
+            }
+            ToCount::Later { first, later } => (later.len(), first, Changes::Later(later)),
+        };
+        self.pulse.note("files_counted_later", files as u64);
         let counting = Counting { asked: asked.clone(), family: family_id, len, last, forgotten: self.kept_stats.forgotten };
         // More files than a diff read whole has: its first page is counted
         // now and answered while the rest are, saying they're being counted.
         // The page asks again, and waits for them (ADR 0193).
-        let waiting = if let Some(reply) = reply.take_if(|_| page.is_first() && changes.len() > StatsPage::FIRST) {
-            let listed = changes.iter().take(page.limit()).cloned().collect();
+        let waiting = if let Some(reply) = reply.take_if(|_| page.is_first() && files > StatsPage::FIRST) {
             let first = count(listed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
-            let mut answer = page.of(&first.0.0, DiffTotals { files: changes.len() as u64, ..DiffTotals::default() });
-            (answer.matched, answer.counting) = (changes.len() as u64, true);
+            let mut answer = page.of(&first.0.0, DiffTotals { files: files as u64, ..DiffTotals::default() });
+            (answer.matched, answer.counting) = (files as u64, true);
             let _ = reply.send(to_response(Ok(answer)));
             Vec::new()
         } else {
@@ -347,7 +360,13 @@ impl Core {
         // A repository is opened on the thread that reads it.
         let root = repo.map(|repo| repo.root().to_path_buf());
         self.off_core(
-            move || count_apart(changes, root.as_deref(), &blobs),
+            move || {
+                let changes = match changes {
+                    Changes::Read(changes) => changes,
+                    Changes::Later(later) => later.read(),
+                };
+                count_apart(changes, root.as_deref(), &blobs)
+            },
             move |stats| Done::Counted(Box::new((counting, stats))),
         );
     }
@@ -551,6 +570,37 @@ mod tests {
             assert_eq!((rest.offset, rest.stats.len()), (150, many - 150));
             assert_eq!(rest.stats[0].path, "f150.txt");
             assert_eq!(pair.files.kept_stats.counted(), 1, "then kept, and paged from what's kept");
+        });
+    }
+
+    #[test]
+    fn a_large_diffs_files_written_are_viewed_off_the_turn_and_those_kept_only_when_they_changed() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write them"}));
+            let _started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            let many = COUNTED_IN_TURN + 1;
+            for n in 0..many {
+                std::fs::write(pair.root.join(format!("f{n:03}.txt")), format!("written\n{n}\n")).expect("writes");
+            }
+            std::fs::write(pair.root.join("README.md"), "hello\nagain\n").expect("writes");
+            let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            pair.settle().await;
+
+            let all = StatsPage { offset: 0, limit: Some(1000), filter: None };
+            let page = page_of(pair.ask(asked(&pair, all.clone())).await);
+            assert_eq!((page.totals.files, page.totals.added, page.totals.removed), (many as u64 + 1, 2 * many as u64 + 1, 0));
+            assert_eq!((page.stats[0].path.as_str(), page.stats[0].added), ("README.md", 1), "in the paths' order");
+            assert!(page.stats[1..].iter().all(|stat| stat.added == 2 && stat.removed == 0), "{:?}", page.stats);
+            assert!(page.stats.windows(2).all(|pair| pair[0].path < pair[1].path), "{:?}", page.stats);
+
+            let _started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t3"}));
+            std::fs::write(pair.root.join("README.md"), "hello\n").expect("writes back");
+            let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t3"}));
+            pair.settle().await;
+            let page = page_of(pair.ask(asked(&pair, all)).await);
+            assert_eq!(page.totals.files, many as u64, "README.md was touched, and is as it was");
+            assert!(page.stats.iter().all(|stat| stat.path.starts_with('f')), "{:?}", page.stats);
         });
     }
 
