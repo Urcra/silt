@@ -95,6 +95,11 @@ pub(crate) struct KeptStats {
     counted: u64,
     forgotten: u64,
     waiting: HashMap<Asked, Vec<(StatsPage, oneshot::Sender<Response>)>>,
+    /// The first page of each diff counted ahead, counted first, and how
+    /// many files the diff has: the first page asking while the rest are
+    /// counted is answered with it, as one starting the count would be,
+    /// and asks again to wait for the rest (ADR 0193).
+    listed: HashMap<Asked, (Counted, usize)>,
 }
 
 impl KeptStats {
@@ -166,6 +171,13 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
         counting.into_iter().map(|share| share.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
     Counted::new(counted.concat())
+}
+
+/// A diff's first page, counted, while the rest of its files are.
+fn first_page(page: &StatsPage, first: &Counted, files: usize) -> Response {
+    let mut answer = page.of(&first.0.0, DiffTotals { files: files as u64, ..DiffTotals::default() });
+    (answer.matched, answer.counting) = (files as u64, true);
+    to_response(Ok(answer))
 }
 
 /// A diff's changes counted off the turn: read already, or to read there.
@@ -296,7 +308,20 @@ impl Core {
             }
         }
         if let Some(waiting) = self.kept_stats.waiting.get_mut(&asked) {
-            waiting.extend(reply.map(|reply| (page, reply)));
+            let Some(reply) = reply else {
+                return;
+            };
+            let listed = self.kept_stats.listed.remove_entry(&asked);
+            match listed {
+                Some((_, (first, files))) if page.is_first() && page.limit() <= first.0.0.len() => {
+                    let _ = reply.send(first_page(&page, &first, files));
+                }
+                Some((asked, listed)) => {
+                    self.kept_stats.listed.insert(asked, listed);
+                    waiting.push((page, reply));
+                }
+                None => waiting.push((page, reply)),
+            }
             return;
         }
         // Counted before the daemon started, of the log as it is: answered now.
@@ -354,15 +379,20 @@ impl Core {
         // More files than a diff read whole has: its first page is counted
         // now and answered while the rest are, saying they're being counted.
         // The page asks again, and waits for them (ADR 0193).
-        let waiting = if let Some(reply) = reply.take_if(|_| page.is_first() && files > StatsPage::FIRST) {
+        // Counted ahead, with no one asking, it's counted all the same for
+        // whoever asks while the rest are.
+        if page.is_first() && files > StatsPage::FIRST {
             let first = count(listed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()), self.store.diff_counts());
-            let mut answer = page.of(&first.0.0, DiffTotals { files: files as u64, ..DiffTotals::default() });
-            (answer.matched, answer.counting) = (files as u64, true);
-            let _ = reply.send(to_response(Ok(answer)));
-            Vec::new()
-        } else {
-            reply.map(|reply| (page, reply)).into_iter().collect()
-        };
+            match reply.take() {
+                Some(reply) => {
+                    let _ = reply.send(first_page(&page, &first, files));
+                }
+                None => {
+                    self.kept_stats.listed.insert(asked.clone(), (first, files));
+                }
+            }
+        }
+        let waiting = reply.map(|reply| (page, reply)).into_iter().collect();
         self.kept_stats.waiting.insert(asked, waiting);
         let (blobs, kept) = (self.store.blobs().clone(), self.store.diff_counts().clone());
         // A repository is opened on the thread that reads it.
@@ -404,6 +434,7 @@ impl Core {
     /// unless what's kept was forgotten meanwhile.
     pub(crate) fn counted(&mut self, counting: Counting, counted: Option<Counted>) {
         let waiting = self.kept_stats.waiting.remove(&counting.asked).unwrap_or_default();
+        self.kept_stats.listed.remove(&counting.asked);
         let Some(counted) = counted else {
             for (_, reply) in waiting {
                 let _ = reply.send(Response::error("the diff's files couldn't be counted"));

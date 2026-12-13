@@ -1247,8 +1247,18 @@ pub(crate) fn counted_stats(
                 (sides_key(sides), silt_store::KeptCount { added: counts.added, removed: counts.removed, hunks: counts.hunks })
             })
             .collect();
-        if let Err(error) = kept.keep(&counted) {
-            tracing::warn!(%error, "could not keep a diff's counts");
+        // A large diff's counts are written behind its answer: 190,000 of
+        // them took a second.
+        let keep = |kept: &silt_store::DiffCounts, counted: &[([u8; 32], silt_store::KeptCount)]| {
+            if let Err(error) = kept.keep(counted) {
+                tracing::warn!(%error, "could not keep a diff's counts");
+            }
+        };
+        if counted.len() > KEPT_IN_LINE {
+            let kept = kept.clone();
+            std::thread::spawn(move || keep(&kept, &counted));
+        } else {
+            keep(kept, &counted);
         }
     }
     if !fresh.is_empty() {
@@ -1260,6 +1270,10 @@ pub(crate) fn counted_stats(
     }
     stats
 }
+
+/// How many new counts are written to the store before a count answers;
+/// more are written on a thread of their own.
+const KEPT_IN_LINE: usize = 1000;
 
 /// The key a pair of texts' counts are kept under in the store.
 fn sides_key((old, new): &Sides) -> [u8; 32] {
