@@ -3153,6 +3153,9 @@ impl Core {
             }
         });
         let mut scans = on_blocking_threads(looking.collect::<Vec<_>>());
+        // The bridge patches its listing of the paths as it records each
+        // file, which copies the whole listing while this still shares it.
+        drop(listed);
         let (mut batch, mut again) = (Captured::default(), Vec::new());
         loop {
             let next = match scans.next().now_or_never() {

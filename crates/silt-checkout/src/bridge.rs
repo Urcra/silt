@@ -204,6 +204,12 @@ impl Bridge {
         if family.tree_changes() != changes_before + tree_ops {
             return;
         }
+        // Copied only to change: the family's view shares the listing, and
+        // most files a large change records only had their text edited.
+        if listed.is_empty() {
+            self.paths = Some((family.view_key(self.thread), paths));
+            return;
+        }
         let map = Arc::make_mut(&mut paths);
         for change in listed {
             match change {
