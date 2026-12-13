@@ -40,6 +40,9 @@ pub(crate) enum Work {
     /// A tool of `session` ended: whether git rewrote the worktree during
     /// it, now that what it changed is recorded.
     ToolGit(ToolEnded),
+    /// `thread`'s agent ended its turn: count its Changes ahead of a page,
+    /// now what the turn changed is recorded (ADR 0206).
+    CountAhead { thread: ThreadId },
     /// Everything asked before this is done: tell whoever waits on it.
     Reached(Waited),
 }
@@ -228,6 +231,10 @@ impl Core {
                 read
             }
             Work::ToolGit(ended) => self.tool_ended_git(checkout, ended).await,
+            Work::CountAhead { thread } => {
+                self.count_ahead(thread);
+                Ok(())
+            }
             // Whoever waits is on the agent's side.
             Work::Reached(waited) => {
                 self.send_agent("files queue: reached", move |agents| Box::pin(agents.reached(waited))).await;

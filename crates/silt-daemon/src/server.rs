@@ -235,6 +235,7 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         core.end_agents().await;
         core.tick().await;
         core.snapshot_projected().await;
+        core.take_idle_snapshots(true).await;
         core.keep_digests().await;
         if let Err(error) = core.store.checkpoint().await {
             warn!(%error, "could not copy the WAL into the database");
