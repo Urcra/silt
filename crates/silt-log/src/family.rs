@@ -645,7 +645,7 @@ impl Family {
     /// The comments on `thread`, oldest first by causal order, so every
     /// replica lists them alike whatever order the deltas arrived in.
     pub fn comments(&self, thread: ThreadId) -> Vec<Comment> {
-        comments_in(self.log.all(), thread)
+        comments_in(self.marks().comments(|| self.log.peek()), thread)
     }
 
     /// The file's text document, turning a git-lazy file into one first, as
