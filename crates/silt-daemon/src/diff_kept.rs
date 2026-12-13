@@ -386,7 +386,9 @@ impl Core {
                 let (stats, totals) = &*kept.answer.0;
                 let mut answer = page.of(stats, *totals);
                 answer.counting = true;
-                let _ = reply.send(to_response(Ok(answer)));
+                if let Some(reply) = reply {
+                    let _ = reply.send(to_response(Ok(answer)));
+                }
                 return;
             }
         }

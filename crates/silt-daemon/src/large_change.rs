@@ -309,7 +309,7 @@ mod tests {
     async fn changes(fixture: &mut Fixture) -> silt_proto::view::DiffStatsPage {
         let (reply, mut answer) = tokio::sync::oneshot::channel();
         let (range, hide) = (crate::views::TurnRange { turn: None, to_turn: None }, silt_log::Hide::default());
-        fixture.core.diff_stats_asked(&fixture.thread.to_string(), range, None, hide, Default::default(), reply);
+        fixture.core.diff_stats_asked(&fixture.thread.to_string(), range, None, hide, Default::default(), Some(reply));
         let answer = loop {
             if let Ok(answer) = answer.try_recv() {
                 break answer;
