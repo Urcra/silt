@@ -274,19 +274,24 @@ impl Core {
 
     /// Pulls the family. What's pulled of one behind its server is taken in
     /// once nothing else is queued (#745); news of one caught up at once.
+    /// A family not known to be behind, as none is until the server lists
+    /// what it holds after a restart, can still bring a day's work: that's
+    /// catching up too, and waits for what a person asked for (#766).
     fn start_pull(&mut self, family: FamilyId, remote: Remote, behind: Behind) {
         let epoch = self.sync_epoch(family);
         let Some(pull) = self.syncs.entry(family).or_default().next_pull() else {
             return;
         };
-        let events = match behind {
-            Behind::Yes => self.background.sender.clone(),
-            Behind::No => self.events.clone(),
-        };
+        let (background, events) = (self.background.sender.clone(), self.events.clone());
         tokio::spawn(async move {
             let (generation, outcome, error) = remote.pull(family, pull.after, pull.last, PULL_WAIT).await;
-            let _ =
-                events.send(Event::Pulled { family, epoch, generation, outcome, error: error.map(|error| error.to_string()) });
+            let news = match (&outcome, behind) {
+                (_, Behind::Yes) => false,
+                (Outcome::Pulled(page), Behind::No) => page.len() <= NEWS,
+                (_, Behind::No) => true,
+            };
+            let to = if news { events } else { background };
+            let _ = to.send(Event::Pulled { family, epoch, generation, outcome, error: error.map(|error| error.to_string()) });
         });
     }
 
@@ -1420,6 +1425,10 @@ enum Behind {
     Yes,
     No,
 }
+
+/// Most deltas a pull brings that are news, taken in at once; more is a
+/// family catching up, taken in once nothing else is queued.
+const NEWS: usize = 64;
 
 /// Most pulls under way at once of families the server holds more of than
 /// this machine: on a new machine, every family (#665).

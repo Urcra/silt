@@ -236,9 +236,30 @@ impl Core {
         name: &'static str,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
+        self.on_agent_ahead_holding(name, None, job).await
+    }
+
+    /// [`Self::on_agent_ahead`] for what reads `family` there, once the
+    /// agent's side holds it: going ahead, it may come before what would
+    /// have loaded it.
+    pub(crate) async fn on_agent_ahead_reading<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        family: FamilyId,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        self.on_agent_ahead_holding(name, Some(family), job).await
+    }
+
+    async fn on_agent_ahead_holding<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        family: Option<FamilyId>,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
+    ) -> Result<T, CoreError> {
         match (self.side, &self.other_ahead) {
             (Some(Side::Files), Some(agent)) => {
-                let done = agent.call(name, job).await?;
+                let done = agent.call_holding(name, family, job).await?;
                 Box::pin(self.catch_up_with_store()).await?;
                 Ok(done)
             }

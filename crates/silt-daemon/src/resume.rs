@@ -587,8 +587,9 @@ impl Core {
         }
         // The daemon's other side holds the family as deltas too, and is
         // about to be asked for what needs it projected: it projects its
-        // copy meanwhile, rather than after this one.
-        if let Some(other) = &self.other {
+        // copy meanwhile, rather than after this one. Ahead, as those asks
+        // are, so it comes before them.
+        if let Some(other) = &self.other_ahead {
             let root = repo.root().to_owned();
             other.send("resume: project family", move |core| {
                 Box::pin(async move {
@@ -622,8 +623,11 @@ impl Core {
 
     pub(crate) async fn take_lease(&mut self, thread: ThreadId) -> Result<(), CoreError> {
         if self.side == Some(crate::log_hub::Side::Files) {
+            let family = self.threads[&thread].family;
             return self
-                .on_agent_ahead("resume: take lease", move |agents| Box::pin(async move { agents.take_lease(thread).await }))
+                .on_agent_ahead_reading("resume: take lease", family, move |agents| {
+                    Box::pin(async move { agents.take_lease(thread).await })
+                })
                 .await?;
         }
         let Some(remote) = self.remote_for(thread).cloned() else {
@@ -703,7 +707,7 @@ impl Core {
         if self.side == Some(crate::log_hub::Side::Files) {
             let checkout = checkout.to_owned();
             return self
-                .on_agent_ahead("resume: restore session", move |agents| {
+                .on_agent_ahead_reading("resume: restore session", family_id, move |agents| {
                     Box::pin(
                         async move { agents.restore_session(thread, family_id, (checkout_id, &checkout), as_fork, target).await },
                     )
