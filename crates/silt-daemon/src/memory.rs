@@ -1579,6 +1579,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_reads_no_family_is_answered_while_its_family_is_unheld_and_what_does_waits() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        assert!(!core.families.is_loaded(&FAMILY));
+        let thread = THREAD.to_string();
+        let none_read = [
+            Request::Live { thread: thread.clone() },
+            Request::Queue { thread: thread.clone() },
+            Request::FilesBehind { thread: thread.clone() },
+            Request::Approvals { thread: Some(thread.clone()), all: false },
+            Request::ThreadDesignSystem { thread: thread.clone() },
+        ];
+        for request in none_read {
+            let name = format!("{request:?}");
+            let (reply, answer) = oneshot::channel();
+            let Some(Event::Request(request, reply)) = core.unless_loading(Event::Request(request, reply)) else {
+                panic!("{name} waits for the family");
+            };
+            core.request(request, reply).await;
+            assert!(matches!(answer.await, Ok(crate::protocol::Response::Ok { .. })), "{name} is answered");
+            assert!(!core.families.is_loaded(&FAMILY), "{name} loads nothing");
+        }
+        let (reply, _answer) = oneshot::channel();
+        let comments =
+            Request::Comments { thread, base: None, hide_git: false, hide_others: false, cwd: std::path::PathBuf::new() };
+        assert!(core.unless_loading(Event::Request(comments, reply)).is_none(), "comments wait for it");
+    }
+
+    #[tokio::test]
     async fn a_history_whose_family_isnt_held_is_read_by_the_loader_with_it() {
         let (data, _repo, store) = store_with_thread().await;
         let (mut core, mut inbox) = loaded_core(store, data.path()).await;
@@ -1598,6 +1628,14 @@ mod tests {
     /// A store with one thread whose family's snapshot covers a message and
     /// a commit, and `after` stored after it.
     async fn store_snapshotted(after: impl FnOnce(&dyn Fn(&str) -> Op) -> Op) -> (tempfile::TempDir, tempfile::TempDir, Store) {
+        store_snapshotted_with(Vec::new(), after).await
+    }
+
+    /// [`store_snapshotted`] with `before` written ahead of the snapshot.
+    async fn store_snapshotted_with(
+        before: Vec<Op>,
+        after: impl FnOnce(&dyn Fn(&str) -> Op) -> Op,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Store) {
         let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
         assert!(Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().expect("git").success());
         let store = Store::open(data.path()).await.expect("opens");
@@ -1623,9 +1661,131 @@ mod tests {
         };
         write(&mut family, said("one")).await;
         write(&mut family, Op::Git(GitOp::Committed { commit: COMMIT, branch: None })).await;
+        for op in before {
+            write(&mut family, op).await;
+        }
         crate::load::save_snapshot(&store, FAMILY, &mut family).await.expect("saves");
         write(&mut family, after(&said)).await;
         (data, repo, store)
+    }
+
+    /// A comment on the thread's first message, or on `target`.
+    fn commented(target: Option<silt_log::CommentTarget>, text: &str) -> Op {
+        let first = silt_log::CommentTarget::Message { delta: silt_types::DeltaId::new(ActorId(2), silt_types::Lamport(0)) };
+        let target = Box::new(target.unwrap_or(first));
+        Op::Comment(silt_log::CommentOp::Added { target, text: text.into(), by: "ann".into() })
+    }
+
+    fn comments_asked() -> Request {
+        Request::Comments {
+            thread: THREAD.to_string(),
+            base: None,
+            hide_git: false,
+            hide_others: false,
+            cwd: std::path::PathBuf::from("/"),
+        }
+    }
+
+    async fn answered(core: &mut Core, request: Request) -> serde_json::Value {
+        let (reply, answer) = oneshot::channel();
+        core.request(request, reply).await;
+        match answer.await.expect("answers") {
+            crate::protocol::Response::Ok { data } => data,
+            crate::protocol::Response::Error { message } => panic!("{message}"),
+        }
+    }
+
+    fn texts(comments: &serde_json::Value) -> Vec<String> {
+        comments.as_array().expect("a list").iter().map(|comment| comment["text"].as_str().expect("text").to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn comments_on_messages_are_answered_from_the_snapshot_while_the_family_loads() {
+        let (data, _repo, store) = store_snapshotted_with(vec![commented(None, "why?")], |said| said("two")).await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none());
+        let (reply, comments) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(comments_asked(), reply)).is_none(), "nothing is read of it yet");
+        let Some(Event::EarlyHistories { family, histories }) = inbox.recv().await else {
+            panic!("the history comes first");
+        };
+        core.early_histories(family, histories);
+        let Some(Event::EarlyComments { family, comments: early, version }) = inbox.recv().await else {
+            panic!("then the comments");
+        };
+        core.early_comments_read(family, early, version);
+        let mut went_on = Vec::new();
+        while let Ok(event) = core.views.receiver.try_recv() {
+            went_on.push(event);
+        }
+        let Some(Event::Request(asked, reply)) =
+            went_on.into_iter().find(|event| matches!(event, Event::Request(Request::Comments { .. }, _)))
+        else {
+            panic!("the comments go on");
+        };
+        core.request(asked, reply).await;
+        let early = match comments.await.expect("answers") {
+            crate::protocol::Response::Ok { data } => data,
+            crate::protocol::Response::Error { message } => panic!("{message}"),
+        };
+        assert_eq!(texts(&early), ["why?"]);
+        assert_eq!(early[0]["location"]["at"], "entry", "placed on its message: {early}");
+        assert!(!core.families.is_loaded(&FAMILY), "before the family is held");
+
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
+            panic!("the loader answers");
+        };
+        core.loaded(family, *result, histories);
+        assert!(core.early_comments.is_empty(), "let go of once it's held");
+        assert_eq!(answered(&mut core, comments_asked()).await, early, "as the family says them");
+    }
+
+    #[tokio::test]
+    async fn a_comment_on_code_waits_for_its_family_and_one_added_while_it_loads_is_listed_once_held() {
+        let file = Op::Create {
+            kind: silt_crdt::InodeKind::File,
+            parent: silt_crdt::Parent::Root,
+            name: "main.rs".into(),
+            content: silt_log::Content::Empty,
+            executable: false,
+        };
+        let code = silt_log::CommentTarget::Code {
+            inode: silt_crdt::InodeId(silt_types::DeltaId::new(ActorId(2), silt_types::Lamport(2))),
+            start: silt_crdt::Anchor { char_id: None, bias: silt_crdt::Bias::Left },
+            end: silt_crdt::Anchor { char_id: None, bias: silt_crdt::Bias::Right },
+        };
+        let (data, _repo, store) = store_snapshotted_with(vec![file, commented(Some(code), "here")], |said| said("two")).await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none());
+        let Some(Event::EarlyHistories { family, histories }) = inbox.recv().await else {
+            panic!("the history comes first");
+        };
+        core.early_histories(family, histories);
+        let Some(Event::EarlyComments { family, comments, version }) = inbox.recv().await else {
+            panic!("then the comments");
+        };
+        core.early_comments_read(family, comments, version);
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(comments_asked(), reply)).is_none(), "one on code waits for the tree");
+        let add = Request::Comment {
+            thread: THREAD.to_string(),
+            on: silt_proto::view::CommentOn::Entry { index: 0 },
+            text: "and this".into(),
+            cwd: std::path::PathBuf::from("/"),
+        };
+        let (reply, _added) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(add.clone(), reply)).is_none(), "adding one waits for the family");
+
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
+            panic!("the loader answers");
+        };
+        core.loaded(family, *result, histories);
+        answered(&mut core, add).await;
+        assert_eq!(texts(&answered(&mut core, comments_asked()).await), ["here", "and this"], "none missed");
     }
 
     #[tokio::test]
@@ -1648,6 +1808,7 @@ mod tests {
         assert!(matches!(next, Ok(Event::Request(Request::HistoryRead { .. }, _))), "the page goes on");
         let early = core.history_entries(THREAD);
         assert_eq!(early.len(), 2);
+        assert!(matches!(inbox.recv().await, Some(Event::EarlyComments { .. })), "then its comments");
 
         let Some(Event::Loaded { family: loaded, result, histories }) = inbox.recv().await else {
             panic!("the loader answers");
@@ -1666,7 +1827,13 @@ mod tests {
         while inbox.try_recv().is_ok() {}
         let (reply, _answer) = oneshot::channel();
         assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the load");
-        let Some(Event::Loaded { histories, .. }) = inbox.recv().await else {
+        let loaded = loop {
+            match inbox.recv().await {
+                Some(Event::EarlyComments { .. }) => {}
+                other => break other,
+            }
+        };
+        let Some(Event::Loaded { histories, .. }) = loaded else {
             panic!("nothing is read early");
         };
         assert_eq!(histories.len(), 1, "it's read in the family loaded");
