@@ -24,7 +24,13 @@ const FORKS: usize = 10;
 const IMPORTED_ID: &str = "5e1f0000-0000-4000-8000-0000000000aa";
 const STARTS: usize = 3;
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// A window the daemon must stay under [`QUIET_SHARE`] for, twice running,
+/// to count as settled: longer than its idle tick, so work it does at every
+/// tick, as adopting a store of memory a tick after its data dir moved,
+/// counts as busy.
+const QUIET_WINDOW: Duration = Duration::from_secs(3);
+const QUIET_SHARE: f64 = 0.01;
 const IDLE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Measures the budgets `wanted` asks for, and those set up on the way.
@@ -226,12 +232,14 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Exn<BenchEr
     serde_json::from_value(value).or_raise(|| BenchError("the daemon answered something unexpected".into()))
 }
 
-/// The share of a core the daemon uses once it has settled after starting.
+/// The share of a core the daemon uses once it has settled after starting:
+/// once it did what starting left it to do, which a tick at a time can
+/// take a while.
 pub(super) fn idle(daemon: &Daemon) -> Result<f64, Exn<BenchError>> {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     let mut quiet = 0;
     while quiet < 2 && Instant::now() < deadline {
-        quiet = if cpu_share(daemon.pid(), Duration::from_secs(1))? < 0.05 { quiet + 1 } else { 0 };
+        quiet = if cpu_share(daemon.pid(), QUIET_WINDOW)? < QUIET_SHARE { quiet + 1 } else { 0 };
     }
     cpu_share(daemon.pid(), IDLE_WINDOW)
 }

@@ -486,11 +486,11 @@ impl Shared {
 }
 
 impl Loader {
-    /// The loader's two lanes, each a thread with its own store connection:
-    /// the small lane takes what someone waits for, loads it if its family
-    /// is small, and else passes it to the large lane, which loads those
-    /// first and then what no one waits for.
-    pub(crate) fn start(data_dir: &Path, loads: Arc<Loads>) -> std::io::Result<Self> {
+    /// The loader's two lanes, each a thread: the small lane takes what
+    /// someone waits for, loads it if its family is small, and else passes
+    /// it to the large lane, which loads those first and then what no one
+    /// waits for, through connections of its own.
+    pub(crate) fn start(store: &Store, loads: Arc<Loads>) -> std::io::Result<Self> {
         let (urgent, mut urgent_queue) = mpsc::unbounded_channel::<Queued>();
         let (later, mut later_queue) = mpsc::unbounded_channel::<Queued>();
         let (passed, mut passed_queue) = mpsc::unbounded_channel::<Queued>();
@@ -505,11 +505,16 @@ impl Loader {
         };
         let (small_on, large_on): (OnLane, OnLane) = (Arc::default(), Arc::default());
 
-        let (dir, on, large, lane_shared) = (data_dir.to_owned(), Arc::clone(&small_on), Arc::clone(&large_on), shared.clone());
+        // The small lane's loads are short, and go through the side's own
+        // connections, already made: a store opened for each lane as the
+        // daemon started was in front of its first requests, and a lane's
+        // own connections, made as its first load needed them, slowed that
+        // load (#766).
+        let (side_store, on, large, lane_shared) = (store.clone(), Arc::clone(&small_on), Arc::clone(&large_on), shared.clone());
         std::thread::Builder::new().name("silt-loader-small".into()).spawn(move || {
             let Some(runtime) = runtime() else { return };
             runtime.block_on(async move {
-                let store = Store::open(&dir).await;
+                let store: Result<Store, silt_store::StoreError> = Ok(side_store);
                 while let Some(queued) = urgent_queue.recv().await {
                     if let Ok(store) = &store
                         && lane_of(store, queued.job.family).await == Lane::Large
@@ -525,11 +530,14 @@ impl Loader {
             });
         })?;
 
-        let (dir, on) = (data_dir.to_owned(), Arc::clone(&large_on));
+        // The large lane rarely has work as the daemon starts: it connects
+        // as it first needs to, rather than opening the store again beside
+        // the first requests.
+        let (apart, on) = (store.apart(), Arc::clone(&large_on));
         std::thread::Builder::new().name("silt-loader-large".into()).spawn(move || {
             let Some(runtime) = runtime() else { return };
             runtime.block_on(async move {
-                let store = Store::open(&dir).await;
+                let store: Result<Store, silt_store::StoreError> = Ok(apart);
                 loop {
                     let queued = if shared.urgent.load(Ordering::SeqCst) == 0 {
                         tokio::select! {

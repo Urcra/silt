@@ -12,7 +12,10 @@ import { keys } from './query'
 import { apiUrl, hosted } from './served'
 
 const RECONNECT_MS = 1000
-const HOSTED_REFRESH_MS = 3000
+/** How often a hosted page reads everything again while its server's event socket is down. */
+export const HOSTED_REFRESH_MS = 3000
+/** How long a hosted page waits to try a socket again when it has never opened, as on a server without one. */
+export const HOSTED_RETRY_MS = 30_000
 /** How long an open socket may say nothing before it counts as dead; the daemon beats every 10 s. */
 export const QUIET_MS = 25_000
 /** How often the socket's quiet is checked. */
@@ -43,8 +46,11 @@ export class Bus {
   private lostAt: number | null = null
   private hiddenAt: number | null = null
   private checking: ReturnType<typeof setInterval> | null = null
+  /** A hosted page's reading everything again, while its server's socket is down (ADR 0203). */
+  private polling: ReturnType<typeof setInterval> | null = null
 
-  /** Whether the page hears the daemon, or hasn't yet found it doesn't; hosted pages, which poll, count as connected. */
+  /** Whether the page hears the daemon, or hasn't yet found it doesn't; hosted pages, which poll without one, count as
+   * connected. */
   connected = (): boolean => !this.lost || hosted()
 
   /** Hears the socket open and close, until the returned function is called. */
@@ -145,30 +151,42 @@ export class Bus {
     if (this.openedOnce) this.lostAt ??= Date.now()
     this.socket = null
     this.setOpen(false)
-    this.retry = setTimeout(() => {
-      this.retry = null
-      this.connect()
-    }, RECONNECT_MS)
+    this.poll(true)
+    this.retry = setTimeout(
+      () => {
+        this.retry = null
+        this.connect()
+      },
+      hosted() && !this.openedOnce ? HOSTED_RETRY_MS : RECONNECT_MS,
+    )
+  }
+
+  /** On a hosted page, reads everything shown again every few seconds while no socket says what changed. */
+  private poll(on: boolean) {
+    if (!on || !hosted()) {
+      if (this.polling) clearInterval(this.polling)
+      this.polling = null
+      return
+    }
+    this.polling ??= setInterval(() => {
+      for (const listener of this.listeners) listener({ event: 'lagged' })
+    }, HOSTED_REFRESH_MS)
   }
 
   private connect() {
     // A retry may fire after the page went, as when a test's DOM is torn down.
     if (typeof window === 'undefined') return
     this.watchPage()
-    if (hosted()) {
-      // The server has no event socket yet, so everything shown is fetched
-      // again every few seconds instead.
-      this.retry ??= setInterval(() => {
-        for (const listener of this.listeners) listener({ event: 'lagged' })
-      }, HOSTED_REFRESH_MS)
-      return
-    }
+    // A hosted page's server tells it what changed as a daemon does (ADR 0203); until its socket opens, or when it
+    // can't, everything shown is read again every few seconds instead.
+    if (!this.socket) this.poll(true)
     if (this.socket || this.retry || typeof WebSocket === 'undefined') return
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
     const socket = new WebSocket(`${scheme}://${window.location.host}${apiUrl('/api/events')}?token=${token()}`)
     this.socket = socket
     socket.onopen = () => {
       this.heardAt = Date.now()
+      this.poll(false)
       this.setOpen(true)
       this.send({ subscribe: [...this.topics.keys()] })
       // Whatever happened while no socket was open went unheard.

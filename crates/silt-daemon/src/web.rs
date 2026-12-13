@@ -3206,7 +3206,10 @@ struct SeenBody {
 }
 
 async fn mr_seen(State(web): State<Web>, Path(mr): Path<String>, Json(body): Json<SeenBody>) -> HttpResponse {
-    ask(&web, Request::MrSeen { mr, path: body.path, seen: body.seen }).await
+    let answer = ask(&web, Request::MrSeen { mr: mr.clone(), path: body.path, seen: body.seen }).await;
+    // Its stats pages carry each file's mark: the next is made from the request shown again.
+    web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(kept, _, _), _| *kept != mr);
+    answer
 }
 
 #[derive(Deserialize, Default)]
