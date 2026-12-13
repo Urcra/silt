@@ -1283,12 +1283,16 @@ async fn heads(db: &SqlitePool, families: impl Iterator<Item = FamilyId>) -> Res
     let families: Vec<Vec<u8>> = families.map(|family| id_bytes(family.0)).collect();
     let mut heads = Vec::with_capacity(families.len());
     for chunk in families.chunks(HEADS_PER_QUERY) {
-        let mut query = QueryBuilder::<Sqlite>::new("SELECT family_id, MAX(seq) FROM deltas WHERE family_id IN (");
+        // Each family's last seq read on its own, which seeks the end of its
+        // rows in the key: a grouped MAX reads every row of each.
+        let mut query = QueryBuilder::<Sqlite>::new("WITH named(id) AS (VALUES ");
         let mut ids = query.separated(", ");
         for family in chunk {
-            ids.push_bind(family.as_slice());
+            ids.push("(").push_bind_unseparated(family.as_slice()).push_unseparated(")");
         }
-        query.push(") GROUP BY family_id");
+        query.push(
+            ") SELECT id, (SELECT MAX(seq) FROM deltas WHERE family_id = named.id) AS head FROM named WHERE head IS NOT NULL",
+        );
         for row in query.build().fetch_all(db).await? {
             let (family, head): (Vec<u8>, i64) = (row.try_get(0)?, row.try_get(1)?);
             heads.push((FamilyId(id_from(&family)), u64::try_from(head).unwrap_or_default()));

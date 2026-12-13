@@ -221,7 +221,10 @@ impl Core {
         self.pulls.news.retain(|server, _| by_server.contains_key(server));
         for (server, (remote, mut named)) in by_server {
             named.sort_unstable();
-            if self.pulls.news.get(&server).is_some_and(|wait| wait.named == named) {
+            // A family left out since, its pull under way, needn't ask again:
+            // news of it while it's pulled changes nothing.
+            if self.pulls.news.get(&server).is_some_and(|wait| named.iter().all(|named| wait.named.binary_search(named).is_ok()))
+            {
                 continue;
             }
             self.pulls.next_token += 1;
