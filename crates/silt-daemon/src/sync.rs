@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use silt_crdt::InodeId;
 use silt_log::{Applied, Base, ConvOp, Delta, FileView, LogError, Op};
-use silt_proto::{Listing, ThreadInfo};
+use silt_proto::{FamilyPull, FamilyPulled, Listing, ThreadInfo};
 use silt_redact::Redactor;
 use silt_store::{CheckoutId, SearchRow, Store, SyncState, ThreadRecord};
 use silt_sync::{ClientSync, Effect, Outcome};
@@ -198,89 +198,100 @@ impl Core {
         behind.truncate(PULLS_CATCHING_UP.saturating_sub(catching_up));
         for family in behind {
             if let Some(remote) = remotes.remove(&family) {
-                self.start_pull(family, remote, Behind::Yes, PULL_WAIT);
+                self.start_pull(family, remote);
             }
         }
-        self.wait_for_news(waits, &remotes);
+        self.pull_caught_up(waits, &remotes);
     }
 
-    /// Waits for news of `families`, caught up and with no pull under way,
-    /// with one request to each server (ADR 0201). A server's wait is asked
-    /// again only when what it would name has changed.
-    fn wait_for_news(&mut self, families: Vec<FamilyId>, remotes: &HashMap<FamilyId, Remote>) {
-        let mut by_server: HashMap<String, (Remote, Vec<(FamilyId, u64)>)> = HashMap::new();
+    /// Pulls `families`, caught up and with no pull under way, with one
+    /// long poll to each server (ADR 0201): each family's pull is in flight
+    /// until the server answers for any of them.
+    fn pull_caught_up(&mut self, families: Vec<FamilyId>, remotes: &HashMap<FamilyId, Remote>) {
+        let mut by_server: HashMap<String, Batch> = HashMap::new();
         for family in families {
             let Some(remote) = remotes.get(&family) else {
                 continue;
             };
-            let pulled = self.syncs.get(&family).map_or(0, ClientSync::pulled);
-            let seen = self.pulls.quiet_at.get(&family).map_or(pulled, |quiet| pulled.max(*quiet));
-            by_server.entry(remote.config.url.clone()).or_insert_with(|| (remote.clone(), Vec::new())).1.push((family, seen));
-        }
-        // A server none is waited on for any more isn't asked.
-        self.pulls.news.retain(|server, _| by_server.contains_key(server));
-        for (server, (remote, mut named)) in by_server {
-            named.sort_unstable();
-            // A family left out since, its pull under way, needn't ask again:
-            // news of it while it's pulled changes nothing.
-            if self.pulls.news.get(&server).is_some_and(|wait| named.iter().all(|named| wait.named.binary_search(named).is_ok()))
-            {
+            let epoch = self.sync_epoch(family);
+            let Some(pull) = self.syncs.entry(family).or_default().next_pull() else {
                 continue;
-            }
-            self.pulls.next_token += 1;
-            let token = self.pulls.next_token;
+            };
+            let Batch(_, epochs, pulls) =
+                by_server.entry(remote.config.url.clone()).or_insert_with(|| Batch(remote.clone(), Vec::new(), Vec::new()));
+            epochs.push((family, epoch));
+            pulls.push(FamilyPull { family, after: pull.after, last: pull.last });
+        }
+        for Batch(remote, epochs, pulls) in by_server.into_values() {
             let events = self.events.clone();
-            let asked = named.clone();
-            let task = tokio::spawn(async move {
-                let moved = remote.news(asked, PULL_WAIT).await.map_err(|error| error.to_string());
-                let _ = events.send(Event::News { server: remote.config.url.clone(), token, moved });
+            tokio::spawn(async move {
+                let (generation, pulled) = remote.pulls(pulls, PULL_WAIT).await;
+                // A server that can't be reached is asked again after a
+                // pause, not at once.
+                if pulled.is_err() {
+                    tokio::time::sleep(PULL_RETRY).await;
+                }
+                let pulled = pulled.map_err(|error| error.to_string());
+                let _ = events.send(Event::PulledMany { server: remote.config.url.clone(), epochs, generation, pulled });
             });
-            // The wait it replaces is let go of: its answer would be stale.
-            self.pulls.news.insert(server, NewsWait { token, named, task: task.abort_handle() });
         }
     }
 
-    /// A server answered a wait for news: the families it named are pulled
-    /// now, and the rest waited on again. A failed wait pulls each family
-    /// it named once, as their own long polls did, so a server that
-    /// restarted is heard from in each (ADR 0201).
-    pub(crate) fn news_answered(&mut self, server: &str, token: u64, moved: Result<Vec<(FamilyId, u64)>, String>) {
-        if self.pulls.news.get(server).is_none_or(|wait| wait.token != token) {
-            return;
-        }
-        let Some(mut wait) = self.pulls.news.remove(server) else {
-            return;
-        };
-        let moved = match moved {
-            Ok(moved) => moved,
+    /// A server answered pulls of many families at once: those it had
+    /// something for are taken in as any pull's answer is, the rest found
+    /// nothing, and they're all pulled again.
+    pub(crate) async fn pulled_many(
+        &mut self,
+        server: &str,
+        epochs: Vec<(FamilyId, u64)>,
+        generation: Option<u64>,
+        pulled: Result<Vec<(FamilyId, FamilyPulled)>, String>,
+    ) {
+        let failed = pulled.is_err();
+        let mut pulled: HashMap<FamilyId, FamilyPulled> = match pulled {
+            Ok(pulled) => {
+                self.note_sync_error(server, None);
+                pulled.into_iter().collect()
+            }
             Err(error) => {
                 self.note_sync_error(server, Some(error));
-                std::mem::take(&mut wait.named)
+                HashMap::new()
             }
         };
-        let mut remotes = self.remotes_of(moved.iter().map(|(family, _)| *family));
-        for (family, head) in moved {
-            self.pulls.named.insert(family, head);
-            if let Some(remote) = remotes.remove(&family) {
-                self.start_pull(family, remote, Behind::No, Duration::ZERO);
+        self.pulse.count(if failed { "pull_failures" } else { "pulls" }, 1);
+        for (family, epoch) in epochs {
+            if epoch != self.sync_epoch(family) {
+                continue;
+            }
+            let outcome = match pulled.remove(&family) {
+                _ if failed => Outcome::Failed,
+                Some(FamilyPulled::Deltas(deltas)) => Outcome::Pulled(deltas),
+                Some(FamilyPulled::UnknownCursor) => Outcome::UnknownCursor,
+                None => Outcome::Pulled(Vec::new()),
+            };
+            self.pulls.answered(family, &outcome);
+            // One that found nothing changes nothing to keep.
+            let changes = !matches!(&outcome, Outcome::Pulled(deltas) if deltas.is_empty()) && !failed;
+            let effects = self.syncs.entry(family).or_default().on_pull(generation, outcome);
+            if changes {
+                self.handle_effects(family, effects).await;
+                self.save_sync(family).await;
             }
         }
         self.drive_pulls();
+        self.ask_to_push();
     }
 
-    /// Pulls the family. What's pulled of one behind its server is taken in
-    /// once nothing else is queued (#745); news of one caught up at once.
-    fn start_pull(&mut self, family: FamilyId, remote: Remote, behind: Behind, wait: Duration) {
+    /// Pulls the family, behind its server: what's pulled is taken in once
+    /// nothing else is queued (#745).
+    fn start_pull(&mut self, family: FamilyId, remote: Remote) {
         let epoch = self.sync_epoch(family);
         let Some(pull) = self.syncs.entry(family).or_default().next_pull() else {
             return;
         };
-        let events = match behind {
-            Behind::Yes => self.background.sender.clone(),
-            Behind::No => self.events.clone(),
-        };
+        let events = self.background.sender.clone();
         tokio::spawn(async move {
-            let (generation, outcome, error) = remote.pull(family, pull.after, pull.last, wait).await;
+            let (generation, outcome, error) = remote.pull(family, pull.after, pull.last, PULL_WAIT).await;
             let _ =
                 events.send(Event::Pulled { family, epoch, generation, outcome, error: error.map(|error| error.to_string()) });
         });
@@ -1423,16 +1434,13 @@ pub(crate) struct Pushes {
 /// Most threads registered with their servers at once.
 const REGISTERING: usize = 8;
 
-/// Whether a family is behind what its server holds.
-#[derive(Debug, Clone, Copy)]
-enum Behind {
-    Yes,
-    No,
-}
-
 /// Most pulls under way at once of families the server holds more of than
 /// this machine: on a new machine, every family (#665).
 const PULLS_CATCHING_UP: usize = 4;
+
+/// One server's pulls of caught-up families: each family with the sync
+/// epoch it's asked under, and its cursor.
+struct Batch(Remote, Vec<(FamilyId, u64)>, Vec<FamilyPull>);
 
 #[derive(Debug, Default)]
 pub(crate) struct Pulls {
@@ -1442,30 +1450,6 @@ pub(crate) struct Pulls {
     /// found nothing more: what a person may not see of a family is held
     /// on the server, and listed, all the same.
     emptied: HashMap<FamilyId, u64>,
-    /// How far a wait for news said each family it named goes, until its
-    /// pull is answered.
-    named: HashMap<FamilyId, u64>,
-    /// How far a family went when a wait named it and its pull found
-    /// nothing it may see: it's waited on past that.
-    quiet_at: HashMap<FamilyId, u64>,
-    /// Each server's wait for news under way.
-    news: HashMap<String, NewsWait>,
-    next_token: u64,
-}
-
-/// A wait for news under way: the families it names with how far each
-/// was seen, and the task asking, aborted when a newer wait replaces it.
-#[derive(Debug)]
-struct NewsWait {
-    token: u64,
-    named: Vec<(FamilyId, u64)>,
-    task: tokio::task::AbortHandle,
-}
-
-impl Drop for NewsWait {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 impl Pulls {
@@ -1478,13 +1462,8 @@ impl Pulls {
     }
 
     fn answered(&mut self, family: FamilyId, outcome: &Outcome) {
-        let named = self.named.remove(&family);
         if matches!(outcome, Outcome::Pulled(deltas) if deltas.is_empty()) {
             self.emptied.insert(family, self.server_seq.get(&family).copied().unwrap_or_default());
-            // What it may not see moved its head: it's waited on past it.
-            if let Some(head) = named {
-                self.quiet_at.insert(family, head);
-            }
         }
     }
 }

@@ -42,8 +42,8 @@ pub mod view;
 /// `silt:memory` and `silt:memory/<project>`, kept private and out of every
 /// org (ADR 0137). 28: the sizes of the large files a machine holds back
 /// until Hand off, told the server after the push naming them (ADR 0146).
-/// 32: one wait for news of a machine's families a server, `POST
-/// /v1/news`, instead of a long poll each (ADR 0201).
+/// 32: a machine's pulls of its caught-up families from a server as one
+/// long poll, `POST /v1/pulls`, instead of one each (ADR 0201).
 pub const PROTOCOL: u32 = 32;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
@@ -553,19 +553,37 @@ pub struct PullReply {
     pub deltas: Vec<(u64, Delta)>,
 }
 
-/// A caught-up machine's one wait for news of its families (ADR 0201):
-/// each with how far it has seen it, and how long to wait, in seconds.
+/// One family's pull in a batch: from the server's `seq` `after`, whose
+/// delta was `last` (ADR 0201).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewsRequest {
-    pub families: Vec<(FamilyId, u64)>,
+pub struct FamilyPull {
+    pub family: FamilyId,
+    pub after: u64,
+    pub last: Option<DeltaId>,
+}
+
+/// A caught-up machine's pulls of every family it has from a server, as one
+/// long poll: answered as soon as any has something, or after `wait`
+/// seconds with nothing (ADR 0201).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullsRequest {
+    pub families: Vec<FamilyPull>,
     pub wait: u64,
 }
 
-/// The families named that the server holds more of, with how far each
-/// goes now; none when the wait ran out.
+/// What a family named in a batch has after its cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewsReply {
-    pub moved: Vec<(FamilyId, u64)>,
+pub enum FamilyPulled {
+    Deltas(Vec<(u64, Delta)>),
+    /// The server doesn't have the history the cursor names.
+    UnknownCursor,
+}
+
+/// The families of a batch that had something; any other came back with
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullsReply {
+    pub pulled: Vec<(FamilyId, FamilyPulled)>,
 }
 
 /// A blob larger than this goes to the server in chunks of this size, and

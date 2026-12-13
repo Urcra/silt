@@ -18,10 +18,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use silt_log::Delta;
 use silt_proto::{
-    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, FamilyInfo, GENERATION_HEADER,
-    InFlightQuery, InFlightReply, InFlightThread, Lease, Listing, LoginReply, LoginRequest, NewsReply, NewsRequest, PROTOCOL,
-    PROTOCOL_HEADER, PasswordLoginRequest, PullReply, PushReply, PushRequest, RegisterThread, SearchHit, SearchQuery,
-    SearchReply, ThreadInfo, ThreadStatus, VisibilityRequest,
+    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, FamilyInfo, FamilyPulled,
+    GENERATION_HEADER, InFlightQuery, InFlightReply, InFlightThread, Lease, Listing, LoginReply, LoginRequest, PROTOCOL,
+    PROTOCOL_HEADER, PasswordLoginRequest, PullReply, PullsReply, PullsRequest, PushReply, PushRequest, RegisterThread,
+    SearchHit, SearchQuery, SearchReply, ThreadInfo, ThreadStatus, VisibilityRequest,
 };
 use silt_store::BlobStore;
 use silt_sync::{PullError, PushError, Room};
@@ -76,9 +76,9 @@ const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Most deltas one pull answers with, and most bytes of them past the first.
 const PULL_LIMIT: usize = 5000;
 const PULL_BYTES: usize = 16 << 20;
-/// Most families one wait for news names, and the largest body naming them.
-const NEWS_FAMILIES: usize = 100_000;
-const NEWS_BODY: usize = 16 << 20;
+/// Most families one batch of pulls names, and the largest body naming them.
+const PULLS_FAMILIES: usize = 100_000;
+const PULLS_BODY: usize = 16 << 20;
 /// Family ids a query reads heads of at once, under SQLite's bound on
 /// variables.
 const HEADS_PER_QUERY: usize = 500;
@@ -559,7 +559,7 @@ impl Server {
             .route("/v1/threads", post(register_thread))
             .route("/v1/threads/{id}/lease", post(take_lease))
             .route("/v1/families/{id}/deltas", post(push).get(pull).layer(DefaultBodyLimit::max(DELTAS_BODY)))
-            .route("/v1/news", post(news).layer(DefaultBodyLimit::max(NEWS_BODY)))
+            .route("/v1/pulls", post(pulls).layer(DefaultBodyLimit::max(PULLS_BODY)))
             .route("/v1/blobs/{hash}", put(put_blob).get(get_blob).layer(DefaultBodyLimit::max(LARGE_BODY)))
             .route("/v1/blobs/{hash}/chunks", put(put_blob_chunk).layer(DefaultBodyLimit::max(CHUNK_BODY)))
             .route("/v1/blobs/{hash}/state", get(blob_state))
@@ -1204,30 +1204,9 @@ async fn pull(
         let waiting = notified.notified();
         tokio::pin!(waiting);
         waiting.as_mut().enable();
-        let deltas = {
-            match server.room(family).await {
-                Some(slot) => {
-                    let room = &slot.room;
-                    let readable = viewer.readable(family.0, room);
-                    room.after(query.after, last)
-                        .map_err(|error| match error {
-                            PullError::UnknownCursor { .. } => ApiError(StatusCode::CONFLICT, ErrorReply::UnknownCursor),
-                        })?
-                        .filter(|(seq, _)| {
-                            usize::try_from(*seq - 1).is_ok_and(|index| readable.get(index).copied().unwrap_or(false))
-                        })
-                        .take(PULL_LIMIT)
-                        .scan(0, |bytes, (seq, delta)| {
-                            let first = *bytes == 0;
-                            *bytes += silt_log::stored_len(delta);
-                            (first || *bytes <= PULL_BYTES).then_some((seq, delta))
-                        })
-                        .map(|(seq, delta)| (seq, delta.clone()))
-                        .collect()
-                }
-                None if query.after == 0 => Vec::new(),
-                None => return Err(ApiError(StatusCode::CONFLICT, ErrorReply::UnknownCursor)),
-            }
+        let deltas = match read_pull(&server, &viewer, family, query.after, last).await {
+            Ok(deltas) => deltas,
+            Err(PullError::UnknownCursor { .. }) => return Err(ApiError(StatusCode::CONFLICT, ErrorReply::UnknownCursor)),
         };
         if !deltas.is_empty() || tokio::time::Instant::now() >= deadline {
             return Ok(Json(PullReply { deltas }));
@@ -1236,21 +1215,59 @@ async fn pull(
     }
 }
 
-/// A machine's one wait for news of its families (ADR 0201): answered as
-/// soon as the server holds more of any than the machine has seen, naming
-/// those with how far each goes, or with none once the wait runs out. Its
-/// heads are read from the store, so no family's room is loaded for it.
-async fn news(
+/// What `viewer` may read of `family` after the server's `seq` `after`,
+/// whose delta was `last`, at most a pull's worth.
+async fn read_pull(
+    server: &Server,
+    viewer: &Viewer,
+    family: FamilyId,
+    after: u64,
+    last: Option<DeltaId>,
+) -> Result<Vec<(u64, Delta)>, PullError> {
+    match server.room(family).await {
+        Some(slot) => {
+            let room = &slot.room;
+            let readable = viewer.readable(family.0, room);
+            Ok(room
+                .after(after, last)?
+                .filter(|(seq, _)| usize::try_from(*seq - 1).is_ok_and(|index| readable.get(index).copied().unwrap_or(false)))
+                .take(PULL_LIMIT)
+                .scan(0, |bytes, (seq, delta)| {
+                    let first = *bytes == 0;
+                    *bytes += silt_log::stored_len(delta);
+                    (first || *bytes <= PULL_BYTES).then_some((seq, delta))
+                })
+                .map(|(seq, delta)| (seq, delta.clone()))
+                .collect())
+        }
+        None if after == 0 => Ok(Vec::new()),
+        None => Err(PullError::UnknownCursor { cursor: after }),
+    }
+}
+
+/// A machine's pulls of its caught-up families as one long poll (ADR
+/// 0201): answered as soon as any of them has something the caller may
+/// read past its cursor, with what each has, or with nothing once the wait
+/// runs out. Which families moved is read from their heads in the store,
+/// so only those have their rooms loaded. A family the caller may not read
+/// is waited on and never answered.
+async fn pulls(
     State(server): State<Server>,
     Extension(caller): Extension<Caller>,
-    Json(body): Json<NewsRequest>,
-) -> Result<Json<NewsReply>, ApiError> {
-    if body.families.len() > NEWS_FAMILIES {
-        return Err(bad_request("too many families for one wait"));
+    Json(body): Json<PullsRequest>,
+) -> Result<Json<PullsReply>, ApiError> {
+    if body.families.len() > PULLS_FAMILIES {
+        return Err(bad_request("too many families for one pull"));
     }
-    let mut seen: HashMap<FamilyId, u64> = body.families.into_iter().collect();
+    let viewer = server.viewer(caller.user).await?;
+    let cursors: HashMap<FamilyId, (u64, Option<DeltaId>)> =
+        body.families.into_iter().map(|pull| (pull.family, (pull.after, pull.last))).collect();
+    // How far each family is known to hold nothing more for the caller.
+    let mut seen: HashMap<FamilyId, u64> = cursors.iter().map(|(family, (after, _))| (*family, *after)).collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(body.wait).min(MAX_WAIT);
-    let waiters: Vec<Waiter<'_>> = seen.keys().map(|family| server.waiter(*family)).collect();
+    let waiters: Vec<Waiter<'_>> = cursors.keys().map(|family| server.waiter(*family)).collect();
+    // Families whose cursor was looked at already, as they stand.
+    let mut checked = HashSet::new();
     loop {
         // Listened for before the heads are read, so a push between the
         // two still wakes this wait.
@@ -1258,21 +1275,34 @@ async fn news(
         for notified in &mut waiting {
             notified.as_mut().enable();
         }
-        let mut moved = Vec::new();
-        for (family, head) in heads(server.db(), seen.keys().copied()).await? {
-            if seen.get(&family).is_some_and(|seen| head > *seen) {
-                // Not told of a family the caller may not read, nor asked
-                // again of it.
-                if let FamilyAccess::Hidden = family_access(&server, family, caller.user).await? {
-                    seen.remove(&family);
-                    continue;
+        let mut pulled = Vec::new();
+        let heads: HashMap<FamilyId, u64> = heads(server.db(), seen.keys().copied()).await?.into_iter().collect();
+        let named: Vec<(FamilyId, u64)> = seen.iter().map(|(family, seen)| (*family, *seen)).collect();
+        for (family, seen_to) in named {
+            let head = heads.get(&family).copied().unwrap_or_default();
+            // Past what was seen, or short of the cursor: a history the
+            // server no longer holds, which its pull tells.
+            if head <= seen_to && (head >= cursors[&family].0 || checked.contains(&family)) {
+                continue;
+            }
+            checked.insert(family);
+            if let FamilyAccess::Hidden = family_access(&server, family, caller.user).await? {
+                seen.remove(&family);
+                continue;
+            }
+            let (after, last) = cursors[&family];
+            match read_pull(&server, &viewer, family, after, last).await {
+                Ok(deltas) if deltas.is_empty() => {
+                    // What moved its head is the caller's to see no part of.
+                    seen.insert(family, head);
                 }
-                moved.push((family, head));
+                Ok(deltas) => pulled.push((family, FamilyPulled::Deltas(deltas))),
+                Err(PullError::UnknownCursor { .. }) => pulled.push((family, FamilyPulled::UnknownCursor)),
             }
         }
-        if !moved.is_empty() || tokio::time::Instant::now() >= deadline {
-            moved.sort_unstable();
-            return Ok(Json(NewsReply { moved }));
+        if !pulled.is_empty() || tokio::time::Instant::now() >= deadline {
+            pulled.sort_unstable_by_key(|(family, _)| *family);
+            return Ok(Json(PullsReply { pulled }));
         }
         let _ = tokio::time::timeout_at(deadline, futures_util::future::select_all(waiting)).await;
     }

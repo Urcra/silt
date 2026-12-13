@@ -6,8 +6,8 @@ use reqwest::StatusCode;
 use silt_crdt::{InodeKind, Parent};
 use silt_log::{Author, Content, Delta, Family, Op};
 use silt_proto::{
-    ErrorReply, GENERATION_HEADER, Lease, Listing, LoginReply, LoginRequest, NewsReply, NewsRequest, PROTOCOL, PROTOCOL_HEADER,
-    PullReply, PushReply, PushRequest, ThreadInfo, Visibility, VisibilityRequest,
+    ErrorReply, FamilyPull, FamilyPulled, GENERATION_HEADER, Lease, Listing, LoginReply, LoginRequest, PROTOCOL, PROTOCOL_HEADER,
+    PullReply, PullsReply, PullsRequest, PushReply, PushRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_server::{Server, create_pairing_code};
 use silt_store::BlobStore;
@@ -172,41 +172,49 @@ async fn pushes_dedupe_and_pulls_follow_and_wait() {
 }
 
 #[tokio::test]
-async fn one_wait_hears_of_any_family_named_moving() {
+async fn one_pull_of_many_families_answers_with_any_that_moves() {
     let data = tempfile::tempdir().expect("temp dir");
     let base = start(data.path()).await;
     let (client, _) = Client::login(data.path(), &base).await;
     let all = deltas(3);
-    let reply: PushReply = client.push(all[..2].to_vec()).await.json().await.expect("push reply");
+    client.push(all[..2].to_vec()).await;
     let other = FamilyId(77);
-    let news = |families: Vec<(FamilyId, u64)>, wait: u64| {
+    let pulls = |families: Vec<FamilyPull>, wait: u64| {
         let client = Client { http: client.http.clone(), base: client.base.clone(), token: client.token.clone() };
         async move {
             let started = Instant::now();
-            let reply: NewsReply = client
-                .request(reqwest::Method::POST, "/v1/news")
-                .json(&NewsRequest { families, wait })
+            let reply: PullsReply = client
+                .request(reqwest::Method::POST, "/v1/pulls")
+                .json(&PullsRequest { families, wait })
                 .send()
                 .await
                 .expect("sends")
                 .json()
                 .await
-                .expect("news reply");
-            (started.elapsed(), reply.moved)
+                .expect("pulls reply");
+            (started.elapsed(), reply.pulled)
         }
     };
+    let at = |family, after, last| FamilyPull { family, after, last };
 
-    let (_, moved) = news(vec![(FAMILY, 0), (other, 0)], 10).await;
-    assert_eq!(moved, vec![(FAMILY, reply.seq)], "held past what was seen, at once, as far as a pull goes");
-    let (elapsed, moved) = news(vec![(FAMILY, reply.seq), (other, 0)], 1).await;
-    assert!(moved.is_empty(), "nothing more");
+    let (_, pulled) = pulls(vec![at(FAMILY, 0, None), at(other, 0, None)], 10).await;
+    let [(family, FamilyPulled::Deltas(deltas))] = pulled.as_slice() else { panic!("one family's deltas: {pulled:?}") };
+    assert_eq!((*family, deltas.len()), (FAMILY, 2), "what's past the cursor, at once");
+    let last = Some(deltas[1].1.span.first());
+
+    let (elapsed, pulled) = pulls(vec![at(FAMILY, 2, last), at(other, 0, None)], 1).await;
+    assert!(pulled.is_empty(), "nothing more");
     assert!(elapsed >= Duration::from_millis(900), "it waited");
 
-    let waiting = tokio::spawn(news(vec![(other, 0), (FAMILY, reply.seq)], 10));
+    let (_, pulled) = pulls(vec![at(FAMILY, 5, last)], 1).await;
+    assert_eq!(pulled, vec![(FAMILY, FamilyPulled::UnknownCursor)], "a history the server doesn't hold is told");
+
+    let waiting = tokio::spawn(pulls(vec![at(other, 0, None), at(FAMILY, 2, last)], 10));
     tokio::time::sleep(Duration::from_millis(200)).await;
     client.push(all.clone()).await;
-    let (elapsed, moved) = waiting.await.expect("joins");
-    assert_eq!(moved, vec![(FAMILY, 3)]);
+    let (elapsed, pulled) = waiting.await.expect("joins");
+    let [(family, FamilyPulled::Deltas(deltas))] = pulled.as_slice() else { panic!("one family's deltas: {pulled:?}") };
+    assert_eq!((*family, deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>()), (FAMILY, vec![3]));
     assert!(elapsed < Duration::from_secs(5), "the wait woke up on the push");
 }
 

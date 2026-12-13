@@ -108,11 +108,13 @@ pub enum Event {
         outcome: Outcome,
         error: Option<String>,
     },
-    /// A server's answer to a wait for news of its families (ADR 0201).
-    News {
+    /// A server's answer to pulls of many families at once, each with the
+    /// sync epoch it was asked under (ADR 0201).
+    PulledMany {
         server: String,
-        token: u64,
-        moved: Result<Vec<(FamilyId, u64)>, String>,
+        epochs: Vec<(FamilyId, u64)>,
+        generation: Option<u64>,
+        pulled: Result<Vec<(FamilyId, silt_proto::FamilyPulled)>, String>,
     },
     /// A listing, and when it was asked for.
     /// A server's listing, asked for at `requested`.

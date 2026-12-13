@@ -6,10 +6,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use silt_log::Delta;
 use silt_proto::{
-    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, GENERATION_HEADER, InFlightQuery,
-    InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, NewsReply, NewsRequest, OrgChange, OrgInfo,
-    PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, PushRequest, RegisterThread,
-    SearchQuery, SearchReply, ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
+    DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, FamilyPull, FamilyPulled,
+    GENERATION_HEADER, InFlightQuery, InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, OrgChange,
+    OrgInfo, PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, PullsReply, PullsRequest,
+    PushRequest, RegisterThread, SearchQuery, SearchReply, ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_sync::Outcome;
 use silt_types::{BlobHash, DeltaId, DeviceId, FamilyId, ThreadId};
@@ -242,17 +242,30 @@ impl Remote {
         )
     }
 
-    /// Waits up to `wait` for the server to hold more of any of `families`
-    /// than the seq each is named with: those it does, with how far each
-    /// goes (ADR 0201).
-    pub async fn news(&self, families: Vec<(FamilyId, u64)>, wait: Duration) -> Result<Vec<(FamilyId, u64)>, RemoteError> {
+    /// Pulls `families` as one long poll: waits up to `wait` for any to
+    /// have something, and answers with what each that has does, and the
+    /// server's generation (ADR 0201).
+    pub async fn pulls(
+        &self,
+        families: Vec<FamilyPull>,
+        wait: Duration,
+    ) -> (Option<u64>, Result<Vec<(FamilyId, FamilyPulled)>, RemoteError>) {
         let response = self
-            .request(reqwest::Method::POST, "/v1/news")
-            .json(&NewsRequest { families, wait: wait.as_secs() })
+            .request(reqwest::Method::POST, "/v1/pulls")
+            .json(&PullsRequest { families, wait: wait.as_secs() })
             .timeout(wait + Duration::from_secs(15))
             .send()
-            .await?;
-        Ok(checked(response).await?.json::<NewsReply>().await?.moved)
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return (None, Err(error.into())),
+        };
+        let generation = generation(&response);
+        let pulled = match checked(response).await {
+            Ok(response) => response.json::<PullsReply>().await.map(|reply| reply.pulled).map_err(RemoteError::from),
+            Err(error) => Err(error),
+        };
+        (generation, pulled)
     }
 
     pub async fn listing(&self) -> Result<Listing, RemoteError> {
