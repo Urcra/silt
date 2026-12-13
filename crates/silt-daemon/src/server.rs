@@ -454,8 +454,9 @@ pub(crate) async fn turn(
         Event::Drain { session_id } => core.drain(&session_id).await,
         Event::Compact => {
             core.finish_erasures().await;
-            core.compact_if_worth_it().await;
+            core.compact_if_worth_it();
         }
+        Event::CompactNow => core.compact_now().await,
         Event::Acp { thread, run, event } => core.acp_event(thread, run, event).await,
         Event::AgentProbed { agent, offered } => core.agent_probed(agent, offered),
         Event::Judged(judged) => core.judged(*judged).await,
@@ -564,6 +565,7 @@ fn label(event: &Event) -> String {
         Event::Snapshotted { .. } => "Snapshotted",
         Event::Drain { .. } => "Drain",
         Event::Compact => "Compact",
+        Event::CompactNow => "CompactNow",
         Event::Acp { .. } => "Acp",
         Event::AgentProbed { .. } => "AgentProbed",
         Event::Judged(_) => "Judged",

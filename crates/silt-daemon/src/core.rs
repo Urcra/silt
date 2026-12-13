@@ -175,6 +175,8 @@ pub enum Event {
     },
     /// Compact the store if it's worth it, once after starting.
     Compact,
+    /// Compact the store, which was found worth it.
+    CompactNow,
     Acp {
         thread: ThreadId,
         run: u64,
@@ -4078,16 +4080,26 @@ impl Core {
     }
 
     /// Compacts the store when that gives back enough to be worth holding it
-    /// for: a store from before ADR 0035, once.
-    pub(crate) async fn compact_if_worth_it(&self) {
-        match self.store.reclaimable().await {
-            Ok(reclaimable) if reclaimable.is_worth_it() => {
-                if let Err(error) = self.compact().await {
-                    warn!(%error, "could not compact the store");
+    /// for: a store from before ADR 0035, once. Whether it is is told off the
+    /// side's turn: counting a large store's chunks held it for half a
+    /// second at every start (#766).
+    pub(crate) fn compact_if_worth_it(&self) {
+        let (store, events) = (self.store.clone(), self.events.clone());
+        tokio::spawn(async move {
+            match store.reclaimable().await {
+                Ok(reclaimable) if reclaimable.is_worth_it() => {
+                    let _ = events.send(Event::CompactNow);
                 }
+                Ok(_) => {}
+                Err(error) => warn!(%error, "could not tell whether the store needs compacting"),
             }
-            Ok(_) => {}
-            Err(error) => warn!(%error, "could not tell whether the store needs compacting"),
+        });
+    }
+
+    /// Compacts the store, holding it meanwhile, once it was found worth it.
+    pub(crate) async fn compact_now(&self) {
+        if let Err(error) = self.compact().await {
+            warn!(%error, "could not compact the store");
         }
     }
 
