@@ -75,14 +75,16 @@ async function picture(page: Page, name: string): Promise<void> {
 async function unfold(page: Page) {
   // Once the turn has ended, its folds are drawn for good.
   await expect(page.getByTestId('agent-state').first()).toHaveText(/is ready/, { timeout: JUDGED })
-  for (const folded of [
-    'details[data-testid="worked"]:not([open]) > summary',
-    'details[data-testid="tools"]:not([open]) > summary',
-  ]) {
-    // Each opened one leaves the match, so the first left is opened until none is.
-    const left = page.locator(folded)
-    for (let opened = 0; opened < 20 && (await left.count()) > 0; opened++) await left.first().click()
-  }
+  // The runs of calls inside the work are drawn as it opens, a moment after the click: opened until a look, a moment
+  // after the last, finds none left folded.
+  const folded = page.locator(
+    'details[data-testid="worked"]:not([open]) > summary, details[data-testid="tools"]:not([open]) > summary',
+  )
+  await expect(async () => {
+    for (let opened = 0; opened < 20 && (await folded.count()) > 0; opened++) await folded.first().click()
+    await page.waitForTimeout(100)
+    expect(await folded.count()).toBe(0)
+  }).toPass({ timeout: 10_000 })
 }
 
 /** The most `hearLate` holds the events, should the page never fetch a history with both: well within `unfold`'s wait. */

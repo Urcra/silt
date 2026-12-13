@@ -3,6 +3,7 @@
 // arrives once in the URL fragment from `silt open`, or is traded for the
 // one-time code a browser opened by `silt open` carries, and is kept for the tab.
 
+import { takeEarly } from './firstReads'
 import { fromOpened, hold, holding } from './opened'
 import { apiUrl, hosted } from './served'
 import { askedServer } from './workspace'
@@ -201,6 +202,12 @@ function either(signals: (AbortSignal | undefined)[]): AbortSignal {
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  // Read as the page was parsed (`early.ts`); a refusal is asked again, for the error a page shows.
+  const early = method === 'GET' ? takeEarly(path) : undefined
+  if (early) {
+    const answer = await early
+    if (answer.ok) return answer.data as T
+  }
   const response = await fetch(apiUrl(path), {
     method,
     // A change isn't given up with the reads: it may have been made, and sending it again could make it twice.
