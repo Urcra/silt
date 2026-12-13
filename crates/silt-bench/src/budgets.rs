@@ -1021,10 +1021,10 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: CHURN_SETTLE,
-        measures: "from that `git checkout`, or the Bash call's after it, ending until the daemon is quiet, the longer of the two",
+        measures: "from that `git checkout`, or the Bash call's after it, ending until the daemon is quiet, the longer of the two, with the agent's session live as a wrapper leaves it",
         dev: millis(3000),
-        cloud: millis(12_750),
-        ci: millis(7800),
+        cloud: millis(9600),
+        ci: millis(5900),
         status: Status::Pending(CHURN_QUADRATIC),
     },
     Budget {
