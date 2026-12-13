@@ -886,6 +886,42 @@ async fn a_family_let_go_of_loads_again_as_it_was() {
 }
 
 #[tokio::test]
+async fn a_pull_from_a_let_go_family_s_end_finds_nothing_and_waits_for_more() {
+    let data = tempfile::tempdir().expect("temp dir");
+    std::fs::write(data.path().join("server.toml"), "room_budget_mib = 0\n").expect("writes the config");
+    let base = start(data.path()).await;
+    let (client, _) = Client::login(data.path(), &base).await;
+    let all = deltas(5);
+    let reply: PushReply = client.push(all[..4].to_vec()).await.json().await.expect("push reply");
+    assert_eq!(reply.seq, 4);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let at_end = format!("after=4&last={}", all[3].span.first());
+    let pulled: PullReply = client.pull(&at_end).await.json().await.expect("pull reply");
+    assert!(pulled.deltas.is_empty());
+    let elsewhere = format!("after=4&last={}", all[2].span.first());
+    assert_eq!(
+        client.pull(&elsewhere).await.status(),
+        StatusCode::CONFLICT,
+        "a cursor that isn't this family's is still refused"
+    );
+    let before_end = format!("after=3&last={}", all[2].span.first());
+    let pulled: PullReply = client.pull(&before_end).await.json().await.expect("pull reply");
+    assert_eq!(pulled.deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), vec![4]);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let waiting = {
+        let client = Client { http: client.http.clone(), base: client.base.clone(), token: client.token.clone() };
+        tokio::spawn(
+            async move { client.pull(&format!("{at_end}&wait=10")).await.json::<PullReply>().await.expect("pull reply") },
+        )
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.push(all.clone()).await;
+    let pulled = waiting.await.expect("joins");
+    assert_eq!(pulled.deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), vec![5], "a push wakes it");
+}
+
+#[tokio::test]
 async fn a_family_loads_from_its_snapshot_and_what_was_stored_since() {
     let data = tempfile::tempdir().expect("temp dir");
     std::fs::write(data.path().join("server.toml"), "room_budget_mib = 0\n").expect("writes the config");

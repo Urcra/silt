@@ -1254,6 +1254,18 @@ async fn pull(
         let waiting = notified.notified();
         tokio::pin!(waiting);
         waiting.as_mut().enable();
+        // Nothing past a cursor at the family's end is told from the store,
+        // rather than by loading a room let go of, as a large one may be
+        // (#766).
+        if pulled_to_the_end(&server, family, query.after, last).await? {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(
+                    ([(axum::http::header::CONTENT_TYPE, "application/json")], br#"{"deltas":[]}"#.to_vec()).into_response()
+                );
+            }
+            let _ = tokio::time::timeout_at(deadline, waiting).await;
+            continue;
+        }
         let reply = match server.room(family).await {
             Some(slot) => {
                 let room = &slot.room;
@@ -1295,6 +1307,33 @@ async fn pull(
         }
         let _ = tokio::time::timeout_at(deadline, waiting).await;
     }
+}
+
+/// Whether `after`, at the delta `last`, is the family's last stored delta
+/// while its room isn't held, so a pull from it finds nothing. A room's
+/// `seq` is its delta's place among the family's stored deltas.
+async fn pulled_to_the_end(server: &Server, family: FamilyId, after: u64, last: Option<DeltaId>) -> Result<bool, ServerError> {
+    let Some(last) = last.filter(|_| after > 0) else {
+        return Ok(false);
+    };
+    if server.holds_room(family).await {
+        return Ok(false);
+    }
+    let family_id = id_bytes(family.0);
+    let end = sqlx::query!(
+        r#"SELECT (SELECT COUNT(*) FROM deltas WHERE family_id = ?1) AS "count!: i64", format, data
+           FROM deltas WHERE family_id = ?1 ORDER BY seq DESC LIMIT 1"#,
+        family_id
+    )
+    .fetch_optional(&server.shared.db)
+    .await?;
+    let Some(end) = end else {
+        return Ok(false);
+    };
+    if u64::try_from(end.count).ok() != Some(after) {
+        return Ok(false);
+    }
+    Ok(silt_log::decode_stored(end.format, &end.data).is_ok_and(|delta| delta.span.first() == last))
 }
 
 /// A [`silt_proto::PullReply`] as written, borrowing the room's deltas.
@@ -1642,6 +1681,11 @@ impl Server {
 }
 
 impl Server {
+    /// Whether the family's room is held, loaded or being loaded.
+    async fn holds_room(&self, family: FamilyId) -> bool {
+        self.shared.rooms.read().await.contains_key(&family)
+    }
+
     /// The family's room, locked, loaded if it isn't held; `None` for a
     /// family the server doesn't have, or that a purge dropped.
     pub(crate) async fn room(&self, family: FamilyId) -> Option<OwnedMutexGuard<RoomSlot>> {
