@@ -90,6 +90,25 @@ test('a history not shown is read on as its thread changes, when asked for where
   stop()
 })
 
+test('asked to read again only what was read before a time, what was read since is left', async () => {
+  const queries = new QueryClient()
+  const oldFn = vi.fn(() => Promise.resolve('old'))
+  const newFn = vi.fn(() => Promise.resolve('new'))
+  const old = new QueryObserver(queries, { queryKey: ['old'], queryFn: oldFn })
+  const fresh = new QueryObserver(queries, { queryKey: ['fresh'], queryFn: newFn })
+  const stops = [old.subscribe(() => {}), fresh.subscribe(() => {})]
+  await vi.waitFor(() => expect(fresh.getCurrentResult().data).toBe('new'))
+  const cut = queries.getQueryState(['fresh'])!.dataUpdatedAt
+  queries.getQueryCache().find({ queryKey: ['old'] })!.state.dataUpdatedAt = cut - 5000
+  const refetcher = new Refetcher(queries)
+
+  refetcher.refetch(undefined, 'active', cut - 1000)
+  await vi.waitFor(() => expect(oldFn).toHaveBeenCalledTimes(2))
+  expect(newFn).toHaveBeenCalledTimes(1)
+
+  for (const stop of stops) stop()
+})
+
 test('threads left lately are kept current, and one let go of is dropped rather than shown as it was', async () => {
   vi.useFakeTimers()
   const queries = new QueryClient()

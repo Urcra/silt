@@ -333,19 +333,21 @@ export class Refetcher {
     })
   }
 
-  /** Fetches `queryKey` again where shown, or, with `all`, where kept but not shown too. */
-  refetch(queryKey?: readonly unknown[], refetchType: 'active' | 'all' = 'active') {
-    for (const query of this.queries.getQueryCache().findAll({ queryKey })) {
+  /** Fetches `queryKey` again where shown, or, with `all`, where kept but not shown too; with `before`, only what was
+   * last read before then. */
+  refetch(queryKey?: readonly unknown[], refetchType: 'active' | 'all' = 'active', before?: number) {
+    const older = (query: { state: { dataUpdatedAt: number } }) => before === undefined || query.state.dataUpdatedAt < before
+    for (const query of this.queries.getQueryCache().findAll({ queryKey, predicate: older })) {
       if (query.state.fetchStatus === 'fetching' && this.again.get(query.queryHash) !== 'all') {
         this.again.set(query.queryHash, refetchType)
       }
     }
-    void this.queries.invalidateQueries({ queryKey, refetchType }, { cancelRefetch: false })
+    void this.queries.invalidateQueries({ queryKey, refetchType, predicate: older }, { cancelRefetch: false })
   }
 
   /** Reads on the histories of the threads kept warm. */
-  refetchWarm() {
-    for (const thread of warm.threads()) this.refetch(historyKey(thread), 'all')
+  refetchWarm(before?: number) {
+    for (const thread of warm.threads()) this.refetch(historyKey(thread), 'all', before)
   }
 }
 
@@ -438,12 +440,16 @@ export function useBusInvalidation() {
       case 'lan':
         refetch(keys.lan)
         break
-      case 'lagged':
+      case 'lagged': {
         if (Date.now() - laggedAt.current < LAGGED_MS) break
         laggedAt.current = Date.now()
-        refetch()
-        refetcher.refetchWarm()
+        // A hosted page's poll leaves what was read within half a tick: a thread just opened read all it shows, and its
+        // reads again at the next tick were most of its opening's requests and kept it from settling.
+        const before = hosted() ? Date.now() - HOSTED_REFRESH_MS / 2 : undefined
+        refetcher.refetch(undefined, 'active', before)
+        refetcher.refetchWarm(before)
         break
+      }
       default:
         break
     }
