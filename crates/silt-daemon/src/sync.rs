@@ -234,6 +234,15 @@ impl Core {
         self.drive_pushes_after(None).await;
     }
 
+    /// Asks for the pushes due when a log grew since this was last asked:
+    /// what was just recorded goes now, not at the next tick, which is
+    /// seconds away at rest (ADR 0201).
+    pub(crate) async fn push_what_grew(&mut self) {
+        if self.log.grew().await && !self.remotes.is_empty() {
+            self.ask_to_push();
+        }
+    }
+
     /// Has the agent's side start the pushes that are due in a turn of its
     /// own, unless that's asked already: whatever drives sync drives them
     /// too, not only the next tick, which comes seconds apart when idle.

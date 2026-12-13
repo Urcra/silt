@@ -495,6 +495,7 @@ pub(crate) async fn turn(
     steps.then("tell");
     if core.is_agents() {
         core.tell_front();
+        core.push_what_grew().await;
     }
     match core.side {
         Some(Side::Agent) => core.tell_files(),

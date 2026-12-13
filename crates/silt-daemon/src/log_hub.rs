@@ -105,6 +105,9 @@ struct State {
     /// New families being written outside the log's order, which no one
     /// takes in from the store meanwhile.
     new: HashSet<FamilyId>,
+    /// Whether any family's log grew since [`LogHub::grew`] was last asked:
+    /// what syncs it has something to push (ADR 0201).
+    grew: bool,
 }
 
 impl State {
@@ -151,6 +154,12 @@ impl LogHub {
         self.0.state.lock().await.wakes.insert(side, (events, false));
     }
 
+    /// Whether any family's log grew, by a commit here or another process's
+    /// write taken in, since this was last asked.
+    pub(crate) async fn grew(&self) -> bool {
+        std::mem::take(&mut self.0.state.lock().await.grew)
+    }
+
     /// The position of the family's last stored delta taken in here.
     pub(crate) async fn position(&self, family: FamilyId) -> Option<i64> {
         self.0.state.lock().await.positions.get(&family).copied()
@@ -187,6 +196,7 @@ impl LogHub {
         if deltas.is_empty() {
             return Ok(());
         }
+        state.grew = true;
         for (side, waiting) in &mut state.waiting {
             if *side != by {
                 waiting.push(Grown { family, deltas: deltas.to_vec(), first, projected, after: None, elsewhere: false });
@@ -219,6 +229,7 @@ impl LogHub {
         if deltas.is_empty() {
             return Ok(());
         }
+        state.grew = true;
         for (side, waiting) in &mut state.waiting {
             if *side != by.side {
                 let grown =
@@ -278,6 +289,7 @@ impl LogHub {
                 }
                 let deltas = self.0.store.deltas_after(family, known.unwrap_or(-1)).await?;
                 state.positions.insert(family, position);
+                state.grew = true;
                 let grown = Grown { family, deltas, first: known.is_none(), projected: false, after: known, elsewhere: true };
                 state.waiting.values_mut().for_each(|waiting| waiting.push(grown.clone()));
             }
@@ -403,6 +415,28 @@ mod tests {
         assert!(files[0].first && files[0].projected && !files[0].elsewhere);
         assert_eq!(files[0].deltas, [said]);
         assert!(taken(&hub, Side::Agent).await.is_empty(), "who wrote it holds it");
+    }
+
+    #[tokio::test]
+    async fn a_log_growing_is_told_once_whoever_wrote_it() {
+        let (_data, store) = store().await;
+        let hub = LogHub::new(store.clone());
+        hub.start().await.expect("starts");
+        hub.join(Side::Agent).await;
+        assert!(!hub.grew().await, "nothing written yet");
+        let said = next(&[], 1, "said");
+        let by = By { side: Some(Side::Files), projected: true };
+        hub.commit(by, FAMILY, std::slice::from_ref(&said), store.append_deltas(FAMILY, std::slice::from_ref(&said)))
+            .await
+            .expect("commits");
+        assert!(hub.grew().await, "a side's commit");
+        assert!(!hub.grew().await, "told once");
+
+        // Another process's write, taken in at a turn.
+        let found = next(std::slice::from_ref(&said), 2, "found");
+        store.append_deltas(FAMILY, std::slice::from_ref(&found)).await.expect("appends");
+        hub.take(Some(Side::Agent), |_| true).await.expect("takes");
+        assert!(hub.grew().await, "another process's write");
     }
 
     #[tokio::test]
