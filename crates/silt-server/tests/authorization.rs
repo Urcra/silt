@@ -2189,9 +2189,8 @@ async fn the_hosted_app_shows_a_merge_requests_changes_a_writers_device_handed_o
         files,
     };
     let quiet = || vec![("quiet.rs".to_owned(), "a hash".to_owned())];
-    let keep_files = |client: &Client, diff: &str, files| {
-        client.request(Method::PUT, &format!("/v1/mrs/{mr}/view")).json(&view(diff, files))
-    };
+    let keep_files =
+        |client: &Client, diff: &str, files| client.request(Method::PUT, &format!("/v1/mrs/{mr}/view")).json(&view(diff, files));
     let keep = |client: &Client, diff: &str| keep_files(client, diff, quiet());
     assert_eq!(carols.send(keep(carols, "made up")).await, StatusCode::NOT_FOUND, "someone who only reads it");
     assert_eq!(bobs.send(keep(bobs, "+quiet\n")).await, StatusCode::NO_CONTENT, "the fork's owner");
