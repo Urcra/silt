@@ -247,6 +247,7 @@ pub const MULTI_NEW_RESUME_SMALL: &str = "multi.new.resume.small";
 pub const MULTI_NEW_RESUME_TYPICAL: &str = "multi.new.resume.typical";
 pub const MULTI_NEW_RESUME_HEAVIEST: &str = "multi.new.resume.heaviest";
 pub const MULTI_NEW_SYNCED: &str = "multi.new.synced";
+pub const MULTI_NEW_OPEN_SYNCED: &str = "multi.new.open.synced";
 pub const MULTI_NEW_MEMORY: &str = "multi.new.memory";
 pub const MULTI_LIVE: &str = "multi.live";
 pub const MULTI_RESUME_CURRENT_SMALL: &str = "multi.resume.current.small";
@@ -1297,6 +1298,14 @@ pub const BUDGETS: &[Budget] = &[
         dev: millis(10_000),
         cloud: millis(43_000),
         ci: millis(26_000),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_OPEN_SYNCED,
+        measures: "on that machine, the typical thread's first page, asked for the moment it holds every delta: what the work catching up leaves behind holds it up (#799)",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
         status: Status::Pending(MULTI_MEASURED),
     },
     Budget {

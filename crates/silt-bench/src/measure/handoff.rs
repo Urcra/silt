@@ -20,7 +20,7 @@ use super::real_shape::{Picks, copy};
 use super::sync::{Server, quiet_agent};
 use crate::budgets::{
     APP_REAL_MR, IDLE_SIGNED_IN, IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_REACH,
-    MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL,
+    MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_OPEN_SYNCED, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL,
     MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED,
     MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
     MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
@@ -95,6 +95,9 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     }
     machine_holds(&b, &want).await?;
     out.push((MULTI_NEW_SYNCED, Measured::Time(start.elapsed())));
+    let opened = Instant::now();
+    b.page(&picks.typical.id).await?;
+    out.push((MULTI_NEW_OPEN_SYNCED, Measured::Time(opened.elapsed())));
     out.push((MULTI_NEW_MEMORY, Measured::Bytes(b.memory()?)));
 
     let mut lags = Vec::new();
