@@ -86,6 +86,7 @@ impl Core {
         self.remotes.retain(|remote| remote.config.url != server);
         self.org_syncs.remove(server);
         self.last_listings.remove(server);
+        self.listed_versions.remove(server);
         // The daemon's other side reads the workspaces and sign-ins again.
         self.store.records_changed();
         self.share_workspace_homes();

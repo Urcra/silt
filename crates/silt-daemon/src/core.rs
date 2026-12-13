@@ -114,6 +114,13 @@ pub enum Event {
         server: String,
         listing: Result<Listing, String>,
         requested: Instant,
+        /// The server's version of its threads, if it keeps one.
+        version: Option<u64>,
+    },
+    /// A wait for a server's threads to move ended, with their version.
+    ThreadsMoved {
+        server: String,
+        version: Option<u64>,
     },
     /// A server heard, or not, that this machine's person left its org.
     LeaveSent {
@@ -387,6 +394,10 @@ pub struct Core {
     pub(crate) known_secrets: HashSet<String>,
     /// When each server's listing was last asked for, by URL.
     pub(crate) last_listings: HashMap<String, Instant>,
+    /// Each server's version of its threads as last listed, and the servers
+    /// waited on for it to move: a thread made elsewhere is heard of at once.
+    pub(crate) listed_versions: HashMap<String, u64>,
+    pub(crate) waiting_listings: HashSet<String>,
     pub(crate) notes_settings: crate::notes::NotesSettings,
     /// The local models here and their downloads (ADR 0092).
     pub(crate) models: std::sync::Arc<crate::models::LocalModelsHere>,
@@ -1072,6 +1083,8 @@ impl Core {
             redactor: redactor(data_dir),
             known_secrets: HashSet::new(),
             last_listings: HashMap::new(),
+            listed_versions: HashMap::new(),
+            waiting_listings: HashSet::new(),
             notes_settings: crate::notes::NotesSettings::default(),
             models,
             usage: std::sync::Arc::new(crate::usage::Usage::new()),
