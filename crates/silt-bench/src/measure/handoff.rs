@@ -19,12 +19,12 @@ use super::multi::{Live, Machine, clone_project, cpu, grow, machine_holds, proje
 use super::real_shape::{Picks, copy};
 use super::sync::{Server, quiet_agent};
 use crate::budgets::{
-    APP_REAL_MR, IDLE_SIGNED_IN, IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_REACH,
-    MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL,
-    MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED,
-    MULTI_NEW_THREAD, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
-    MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
-    MULTI_SWITCH, Measured, median,
+    APP_REAL_MR, IDLE_SIGNED_IN, IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_OPEN,
+    MULTI_MR_OPEN_SMALL, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST,
+    MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL,
+    MULTI_NEW_SYNCED, MULTI_NEW_THREAD, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST,
+    MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL,
+    MULTI_RESUME_CURRENT_TYPICAL, MULTI_SWITCH, Measured, median,
 };
 use crate::generate::{self, GeneratedThread, Scale};
 use crate::shape::Profile;
@@ -163,8 +163,11 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     out.push((IDLE_SIGNED_IN, Measured::CoreShare(share)));
     out.push((IDLE_SIGNED_IN_WAKEUPS, Measured::Rate(wakeups)));
 
-    let (fork, mr) = merge_request(&c, &picks.heaviest, &c_clones).await?;
+    let (_, _, opened_small) = merge_request(&c, &picks.small, &c_clones).await?;
+    out.push((MULTI_MR_OPEN_SMALL, Measured::Time(opened_small)));
+    let (fork, mr, opened) = merge_request(&c, &picks.heaviest, &c_clones).await?;
     out.push((MULTI_FORK, Measured::Time(fork)));
+    out.push((MULTI_MR_OPEN, Measured::Time(opened)));
     let reached = until("A listing the merge request", Duration::from_secs(300), || async {
         Ok(a.api()?.get("/api/mrs").await?.0.to_string().contains(&mr))
     })
@@ -314,12 +317,13 @@ async fn at_rest(machine: &Machine) -> Result<(f64, f64), Exn<BenchError>> {
 }
 
 /// Forks `thread` on `machine`, changes a file in the fork and offers it
-/// back: how long the fork took, and the merge request's id.
+/// back: how long the fork took, the merge request's id, and how long
+/// opening it took.
 async fn merge_request(
     machine: &Machine,
     thread: &GeneratedThread,
     clones: &HashMap<String, PathBuf>,
-) -> Result<(Duration, String), Exn<BenchError>> {
+) -> Result<(Duration, String, Duration), Exn<BenchError>> {
     let clone = clones.get(&thread.id).ok_or_else(|| fail(format!("no clone for thread {}", thread.id)))?;
     let request =
         Request::Fork { thread: thread.id.clone(), cwd: clone.clone(), here: false, agent: None, private: false, turn: None };
@@ -342,14 +346,18 @@ async fn merge_request(
         Ok(diff.as_str().is_some_and(|diff| diff.contains(file)))
     })
     .await?;
+    // Opened as a person would, a moment after the change, not while its
+    // watcher may still be hearing of it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let opened = Request::MrCreate {
         thread: Some(forked.thread.clone()),
         cwd: forked.checkout.clone(),
         title: Some("A change from the fork".into()),
         summary: Some("Adds bench-fork.rs".into()),
     };
+    let start = Instant::now();
     let mr: MrSummary = decode(machine.home.request(&opened)?)?;
-    Ok((fork, mr.id))
+    Ok((fork, mr.id, start.elapsed()))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Exn<BenchError>> {
