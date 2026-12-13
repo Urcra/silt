@@ -23,7 +23,7 @@ use log::Log;
 pub use log::ReadCovered;
 use marks::LazyMarks;
 pub use marks::{CommitMark, Marks, MrMarks, ReadMarks, ThreadMarks, thread_digest};
-pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_files};
+pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_cuts, snapshot_files};
 use turns::Turns;
 
 /// What a file's text starts from before its first edit: git's object, or
