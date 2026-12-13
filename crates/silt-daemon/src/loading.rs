@@ -230,11 +230,10 @@ impl Core {
     /// leaves the family as it would be between events.
     pub(crate) async fn answer_views(&mut self) {
         while let Ok(event) = self.views.receiver.try_recv() {
-            let Some(event) = self.unless_loading(event) else {
-                continue;
-            };
-            if let Event::Request(request, reply) = event {
-                Box::pin(self.request(request, reply)).await;
+            match self.unless_loading(event) {
+                Some(Event::Request(request, reply)) => Box::pin(self.request(request, reply)).await,
+                Some(other) => self.ahead_later.push_back(other),
+                None => {}
             }
         }
     }
