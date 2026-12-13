@@ -15,9 +15,10 @@ use super::multi::{Live, Machine, cpu, server_counts, server_holds, until};
 use super::real_shape::{Picks, copy, resident};
 use super::sync::{Browser, Server};
 use crate::budgets::{
-    APP_REAL_INBOX, APP_REAL_MRS, APP_REAL_OPEN_HEAVIEST, APP_REAL_OPEN_SMALL, APP_REAL_OPEN_TYPICAL, APP_REAL_PROJECTS,
-    APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, Measured, SERVER_FANOUT, SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY,
-    SERVER_LIVE_FANOUT, SERVER_MEMORY_READ, SERVER_MEMORY_REAL, SERVER_START_REAL, median,
+    APP_REAL_INBOX, APP_REAL_MRS, APP_REAL_OPEN_HEAVIEST, APP_REAL_OPEN_HEAVIEST_LET_GO, APP_REAL_OPEN_SMALL,
+    APP_REAL_OPEN_TYPICAL, APP_REAL_PROJECTS, APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, Measured, SERVER_FANOUT,
+    SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ, SERVER_MEMORY_REAL, SERVER_START_REAL,
+    median,
 };
 use crate::generate::{self, Scale};
 use crate::shape::Profile;
@@ -125,6 +126,15 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
         client.stop()?;
     }
     a.stop()?;
+
+    // Nothing holds the heaviest family's room, as once the server has let
+    // it go unused (ADR 0183), and the owner opens its thread again: its
+    // first page doesn't need the room, what the page asks next does.
+    server.restart()?;
+    let owner = server.browser("owner").await?;
+    let id = app_id(&threads, &picks.heaviest.id)?;
+    let (_, opened) = timed(&owner, &format!("/app/api/threads/{id}/opened")).await?;
+    out.push((APP_REAL_OPEN_HEAVIEST_LET_GO, Measured::Time(opened)));
     Ok(out)
 }
 

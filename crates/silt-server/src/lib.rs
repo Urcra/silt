@@ -1816,6 +1816,7 @@ impl Server {
             snapshotted,
             snapshot_due: since >= SNAPSHOT_EVERY,
         };
+        loaded.room.reserve(stored.len());
         for ((seq, size, delta), kept) in stored.into_iter().zip(kept) {
             if !kept {
                 continue;

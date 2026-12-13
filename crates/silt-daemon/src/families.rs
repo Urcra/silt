@@ -360,7 +360,7 @@ struct Job {
     threads: Vec<ThreadId>,
     /// Where those histories go as soon as they're read, before the family
     /// is decoded whole, when someone waits for them (#815).
-    early: Option<oneshot::Sender<Vec<WholeRead>>>,
+    early: Option<tokio::sync::mpsc::UnboundedSender<crate::history::EarlyRead>>,
     reply: Reply,
     urgent: bool,
     /// When it was asked for, as [`Loader::asked`] counts.
@@ -616,7 +616,7 @@ impl Loader {
         root: Option<PathBuf>,
         threads: Vec<ThreadId>,
         waits: Waits,
-        early: Option<oneshot::Sender<Vec<WholeRead>>>,
+        early: Option<tokio::sync::mpsc::UnboundedSender<crate::history::EarlyRead>>,
     ) -> oneshot::Receiver<Fetched> {
         let (reply, answer) = oneshot::channel();
         let urgent = waits == Waits::Someone;
