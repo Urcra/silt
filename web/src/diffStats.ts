@@ -2,6 +2,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { type DiffSpec, type DiffStatsPage, type Hidden, api } from './api'
 import { MANY_FILES } from './diffParse'
 import { keys } from './query'
+import { hosted } from './served'
 
 /** Files in a page of a diff's stats: the daemon's first page, which holds every file of a diff read whole (ADR 0193). */
 export const STATS_PAGE = 300
@@ -50,7 +51,13 @@ export function statsQuery(ask: StatsAsk) {
   }
 }
 
+/** Whether a page can ask for `ask`'s stats: a server holds a merge request's diff, but no thread's yet, and each
+ * ask of one failed, again at every poll of a hosted page (#782). */
+export function statsServed(ask: Pick<StatsAsk, 'mr'>): boolean {
+  return ask.mr !== undefined || !hosted()
+}
+
 /** A diff's totals and first page of files, which is every file of a diff read whole. */
 export function useDiffStats(ask: StatsAsk, enabled = true) {
-  return useQuery({ ...statsQuery(ask), enabled })
+  return useQuery({ ...statsQuery(ask), enabled: enabled && statsServed(ask) })
 }
