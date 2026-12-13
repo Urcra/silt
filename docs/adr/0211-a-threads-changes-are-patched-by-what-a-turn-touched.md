@@ -16,6 +16,6 @@ The counts kept for a diff also didn't last. Whenever the agent's side wrote a t
 - **Reading the records again forgets only what's kept of threads that moved to another family or are gone,** and everything only when the clones diffs read texts from changed.
 
 ## Consequences
-- RESULTS
+- On the heaviest thread, cold, in runs interleaved with ADR 0206's alone: opened right as a turn that wrote 3 files ended, its Changes showed their totals with their first page, in 0.48 to 0.77 s, against a first page in 1.9 to 2.7 s and totals in 4.2 to 5.1 s. After a turn that wrote 2,000 files: 0.63 to 0.64 s, against 4.3 to 4.4 s. The `Stop` hook answered as before, and a first-ever count took as long, 21.3 to 23.4 s against 21.5 to 24.0 s.
 - A patched diff is the diff counted whole: a test patches one through an edit, a removal, a rename, a file written back and a file in a new folder, and compares each with a count from scratch.
 - A turn that touches thousands of files patches all of them on the files' side's turn, up to 5,000; more are counted whole off the turn as before.
