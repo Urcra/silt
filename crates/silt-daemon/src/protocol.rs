@@ -2398,6 +2398,10 @@ pub struct StorageKept {
     /// Blobs adopted from working files, which aren't counted.
     pub adopted_files: usize,
     pub adopted_bytes: u64,
+    /// Families' snapshots' parts, kept as files to load them quickly
+    /// (ADR 0210), which aren't counted either: a family replays without.
+    pub snapshot_files: usize,
+    pub snapshot_bytes: u64,
 }
 
 /// A page of a diff's files: `limit` of them from the `offset`th.

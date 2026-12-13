@@ -163,6 +163,7 @@ impl Core {
         let worklist = self.plan_first(checkout_id, listed).await?;
         if worklist.is_empty() {
             self.as_listed.remove(&checkout_id);
+            self.found_by.remove(&checkout_id);
             return Ok(());
         }
         self.first_captures.insert(checkout_id, worklist.into());
@@ -181,6 +182,7 @@ impl Core {
         let read =
             self.ingest_planned(checkout_id, Planned { worklist, ignores_changed: false, unsettled: HashSet::new() }).await;
         self.as_listed.remove(&checkout_id);
+        self.found_by.remove(&checkout_id);
         read
     }
 
@@ -216,6 +218,7 @@ impl Core {
         } else {
             self.first_captures.remove(&checkout_id);
             self.as_listed.remove(&checkout_id);
+            self.found_by.remove(&checkout_id);
             if let Ok(checkout) = self.checkout(checkout_id) {
                 let family = checkout.family;
                 self.snapshot_if_due(family).await;
@@ -591,6 +594,63 @@ mod deferred {
         let new = of(&did, "new.txt");
         assert!(matches!(new[..], [("Import", what)] if what.starts_with("create TextBlob(")), "{new:?}");
         assert!(of(&did, "same.txt").is_empty(), "git's, recorded unread at the listing");
+    }
+
+    /// What tracking a session that already ran in a changed checkout
+    /// records, with its files read in a daemon's later turns or at once.
+    async fn tracked(resident: bool) -> Vec<Did> {
+        let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        for (path, text) in [("same.txt", "same\n"), ("edited.txt", "before\n"), ("gone.txt", "gone\n")] {
+            std::fs::write(root.join(path), text).expect("writes");
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("edited.txt"), "edited by the session\n").expect("writes");
+        std::fs::remove_file(root.join("gone.txt")).expect("removes");
+        std::fs::write(root.join("new.txt"), "new\n").expect("writes");
+
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        core.resident = resident;
+        let created = core.create_thread(root, false, true, None).await.expect("lists");
+        let checkout = created.checkout_id;
+        assert_eq!(core.first_captures.contains_key(&checkout), resident, "a daemon answers before reading");
+        while let Ok(event) = inbox.try_recv() {
+            if let Event::FirstCapture { checkout } = event {
+                core.capture_first(checkout).await;
+            }
+        }
+        assert!(core.first_captures.is_empty() && core.as_listed.is_empty() && core.found_by.is_empty());
+        // What isn't the import of `HEAD`, which both make alike.
+        let family = core.families.get(&created.family).expect("held");
+        let names: HashMap<silt_crdt::InodeId, String> =
+            family.thread_view(created.thread).paths().iter().map(|(path, inode)| (*inode, path.clone())).collect();
+        let mut did: Vec<Did> = family
+            .log()
+            .iter()
+            .filter(|delta| delta.author != Author::Import)
+            .map(|delta| {
+                let (path, what) = match &delta.op {
+                    silt_log::Op::Create { name, content, .. } => (name.clone(), format!("create {content:?}")),
+                    silt_log::Op::SetContent { inode, content } => (names[inode].clone(), format!("set {content:?}")),
+                    silt_log::Op::Text { inode, .. } => (names[inode].clone(), "text".to_owned()),
+                    op => (String::new(), format!("{op:?}")),
+                };
+                (path, format!("{:?}", delta.author), what)
+            })
+            .collect();
+        did.sort();
+        did
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tracked_sessions_files_are_read_in_later_turns_as_a_rescan_would_read_them() {
+        let later = tracked(true).await;
+        assert!(!later.is_empty() && later.iter().all(|(_, author, _)| author == "User"), "{later:?}");
+        assert_eq!(later, tracked(false).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

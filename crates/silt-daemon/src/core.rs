@@ -53,6 +53,12 @@ pub enum Event {
         result: Box<Result<crate::load::Loaded, CoreError>>,
         histories: Vec<crate::history::WholeRead>,
     },
+    /// Histories the loader read from a family's snapshot before decoding
+    /// it whole, for requests waiting for it (#815).
+    EarlyHistories {
+        family: FamilyId,
+        histories: Vec<crate::history::WholeRead>,
+    },
     /// A thread's history read whole off the core, or nothing if that
     /// failed (ADR 0127); `copy` if read in a copy of its family the loader
     /// loaded.
@@ -574,6 +580,10 @@ pub struct Core {
     /// race rule: read as listed, it's the thread's base; changed since,
     /// it's an edit.
     pub(crate) as_listed: HashMap<CheckoutId, HashMap<String, Option<silt_os::FileStat>>>,
+    /// Who made what a session that already ran left in its checkout, as
+    /// its first scan found it: those files are changes, not the thread's
+    /// base, and its session, recorded meanwhile, mustn't be credited.
+    pub(crate) found_by: HashMap<CheckoutId, Author>,
     /// Changes still to record a chunk at a time (#579).
     pub(crate) large_changes: HashMap<CheckoutId, crate::large_change::LargeChange>,
     /// What each checkout's current scan took in (#221).
@@ -1171,6 +1181,7 @@ impl Core {
             listed_unchanged: None,
             first_captures: HashMap::new(),
             as_listed: HashMap::new(),
+            found_by: HashMap::new(),
             large_changes: HashMap::new(),
             large_scans: HashMap::new(),
             large_scan_dismissed: None,
@@ -3173,7 +3184,11 @@ impl Core {
                 (path, entry, scan)
             }
         });
-        let mut scans = on_blocking_threads(looking.collect::<Vec<_>>());
+        let looking = looking.collect::<Vec<_>>();
+        // Held while staging, the paths would be copied whole as the first
+        // file staged patches them: once a chunk of a first scan (#820).
+        drop(listed);
+        let mut scans = on_blocking_threads(looking);
         let (mut batch, mut again) = (Captured::default(), Vec::new());
         loop {
             let next = match scans.next().now_or_never() {
@@ -3284,13 +3299,13 @@ impl Core {
             stat = Some(*kept);
         }
         let race = self.race(checkout_id, path, stat);
-        let author = match race {
-            Race::AsListed => Author::Import,
-            Race::Not | Race::Changed(_) => self.author_for(checkout_id),
-        };
-        let at_listing = match race {
-            Race::Changed(listed) => Some(self.found_unrecorded(checkout_id, path, listed)?),
-            Race::Not | Race::AsListed => None,
+        let (author, at_listing) = match (race, self.found_by.get(&checkout_id)) {
+            (Race::AsListed | Race::Changed(_), Some(found_by)) => (found_by.clone(), None),
+            (Race::AsListed, None) => (Author::Import, None),
+            (Race::Changed(listed), None) => {
+                (self.author_for(checkout_id), Some(self.found_unrecorded(checkout_id, path, listed)?))
+            }
+            (Race::Not, _) => (self.author_for(checkout_id), None),
         };
         let checkout = self.checkouts.get_mut(&checkout_id).expect("checked above");
         let family = self.families.get_mut(&family_id).ok_or(CoreError::NotProjected(family_id))?;
@@ -5247,7 +5262,7 @@ mod tests {
         workspaces.workspaces[0].defaults.record_limit_mib = Some(2048);
         crate::workspaces::save(data.path(), &workspaces).expect("saves");
         let store = Store::open(data.path()).await.expect("opens");
-        let (events, _inbox) = mpsc::unbounded_channel();
+        let (events, mut inbox) = mpsc::unbounded_channel();
         let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
 
         // A page asks for the thread listing every 10 ms meanwhile.
@@ -5267,6 +5282,12 @@ mod tests {
         reset_peak();
         let started = Instant::now();
         let created = core.create_thread(repo.path(), false, true, None).await.expect("captures");
+        // A daemon reads them in the turns that follow.
+        while let Ok(event) = inbox.try_recv() {
+            if let Event::FirstCapture { checkout } = event {
+                core.capture_first(checkout).await;
+            }
+        }
         let (ended, took) = (Instant::now(), started.elapsed());
         let peak = peak_memory();
 
