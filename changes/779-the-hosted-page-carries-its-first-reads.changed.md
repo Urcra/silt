@@ -1,0 +1,1 @@
+- The hosted app opens a round trip sooner: the server writes the first screen's threads, projects and inbox, and an opened thread's first page of history, into the page. ([ADR 0202](docs/adr/0202-the-hosted-page-carries-its-first-screens-reads.md))

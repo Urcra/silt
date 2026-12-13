@@ -41,6 +41,16 @@ declare const THREAD_PAGE: string[]
 /** How long an answer not asked for is kept: past the first screen, an answer this old is out of date. */
 const KEPT_MS = 10_000
 
+/** The answers the page carries, by the path each answers: `{}` when it carries none, or they don't read. */
+function carried(): Record<string, unknown> {
+  try {
+    const json = document.getElementById('silt-first')?.textContent
+    return json ? (JSON.parse(json) as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
 /** On a thread's page, loads its scripts beside the app's, rather than once the app's have run and asked for them. */
 function preloadThreadPage(base: string) {
   if (!window.location.pathname.startsWith(`${base}t/`)) return
@@ -68,7 +78,13 @@ function start() {
     ? [`/api/threads/${thread}/history?tail=50`, `/api/threads/${thread}/opened`, `/api/threads/${thread}/opened/files`]
     : []
   const reads = new Map<string, EarlyRead>()
+  // The hosted server writes the answers it read for the person into the page (ADR 0202): no round trip for those.
+  for (const [path, data] of Object.entries(carried())) {
+    const answer = { ok: true, data }
+    reads.set(path, { answer: Promise.resolve(answer), settled: answer })
+  }
   for (const path of [...opening, ...paths]) {
+    if (reads.has(path)) continue
     const read: EarlyRead = {
       answer: fetch(base + path.slice(1), { headers: { Authorization: `Bearer ${token}`, 'X-Silt-Request': '1' } })
         .then(async (response) => ({ ok: response.ok, data: await response.json().catch(() => ({})) }))
