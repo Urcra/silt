@@ -15,7 +15,9 @@ use exn::{Exn, ResultExt};
 use serde_json::Value;
 use silt_daemon::protocol::{MrSummary, Request, Resumed};
 
-use super::multi::{Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, until};
+use super::multi::{
+    Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, server_holds_within, until,
+};
 use super::real_shape::{Picks, copy};
 use super::sync::{Server, quiet_agent};
 use crate::budgets::{
@@ -38,6 +40,8 @@ const TURN_LINES: usize = 40;
 const DAY_LINES: usize = 2_000;
 const DAY_OTHER_LINES: usize = 200;
 const DAY_OTHERS: usize = 20;
+/// The longest a day's push may take before the scenario fails, at any scale.
+const DAY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LIVE_PROBES: usize = 10;
 const NEW_THREADS: usize = 6;
 const SWITCHES: usize = 3;
@@ -147,7 +151,9 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     let held = a.counts()?;
     let start = Instant::now();
     a.start()?;
-    server_holds(&server, &held).await?;
+    // A day's push takes seconds; one that stalls fails with what's missing
+    // rather than waiting as long as a whole store may take (#824).
+    server_holds_within(&server, &held, DAY_TIMEOUT).await?;
     out.push((MULTI_PUSH_DAY, Measured::Time(start.elapsed())));
     let want = server_counts(&server)?;
     let start = Instant::now();

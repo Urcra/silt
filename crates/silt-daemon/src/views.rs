@@ -843,7 +843,7 @@ impl Core {
 
     /// Those of `compared` that changed, their states read now, in their
     /// paths' order and paged.
-    fn changes_compared(
+    pub(crate) fn changes_compared(
         &self,
         family: &Family,
         before: &VersionVector,
@@ -889,9 +889,16 @@ const VIEWED_IN_TURN: usize = 2000;
 /// A file in both or either of a diff's versions, by its path in each.
 #[derive(Clone)]
 pub(crate) struct Compared {
-    inode: InodeId,
-    old_path: Option<String>,
-    new_path: Option<String>,
+    pub(crate) inode: InodeId,
+    pub(crate) old_path: Option<String>,
+    pub(crate) new_path: Option<String>,
+}
+
+/// A counted file: which it is, and its path where the diff starts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Listed {
+    pub(crate) inode: InodeId,
+    pub(crate) old_path: Option<String>,
 }
 
 impl Compared {
@@ -1132,6 +1139,12 @@ pub(crate) struct ChangeToRead {
 }
 
 impl ChangeToRead {
+    /// Which file it is, and where the diff starts it, for patching what's
+    /// counted by what a turn touched; `None` for a file Silt doesn't hold.
+    pub(crate) fn listed(&self) -> Option<Listed> {
+        Some(Listed { inode: self.change.inode?, old_path: self.change.old_path.clone() })
+    }
+
     pub(crate) fn path(&self) -> &str {
         self.change.path()
     }
@@ -1261,19 +1274,7 @@ pub(crate) fn counted_stats(
                 (sides_key(sides), silt_store::KeptCount { added: counts.added, removed: counts.removed, hunks: counts.hunks })
             })
             .collect();
-        // A large diff's counts are written behind its answer: 190,000 of
-        // them took a second.
-        let keep = |kept: &silt_store::DiffCounts, counted: &[([u8; 32], silt_store::KeptCount)]| {
-            if let Err(error) = kept.keep(counted) {
-                tracing::warn!(%error, "could not keep a diff's counts");
-            }
-        };
-        if counted.len() > KEPT_IN_LINE {
-            let kept = kept.clone();
-            std::thread::spawn(move || keep(&kept, &counted));
-        } else {
-            keep(kept, &counted);
-        }
+        keep_behind(kept, counted);
     }
     if !fresh.is_empty() {
         let mut counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1285,9 +1286,54 @@ pub(crate) fn counted_stats(
     stats
 }
 
-/// How many new counts are written to the store before a count answers;
-/// more are written on a thread of their own.
-const KEPT_IN_LINE: usize = 1000;
+/// What the writer of diffs' counts is asked.
+enum Keep {
+    Counts(silt_store::DiffCounts, Vec<([u8; 32], silt_store::KeptCount)>),
+    #[cfg(test)]
+    Written(std::sync::mpsc::Sender<()>),
+}
+
+/// Writes diffs' counts to the store on a thread of its own, in the order
+/// they were counted. A count is made on a side's own thread too, and that
+/// thread waiting on SQLite's write lock waited out the busy timeout
+/// whenever a write of the side's own loop held it, and every writer with
+/// it: a hook held 10 s (#839).
+static KEEPER: std::sync::LazyLock<std::sync::mpsc::Sender<Keep>> = std::sync::LazyLock::new(|| {
+    let (sender, asked) = std::sync::mpsc::channel::<Keep>();
+    std::thread::Builder::new()
+        .name("silt-diff-counts".into())
+        .spawn(move || {
+            for keep in asked {
+                match keep {
+                    Keep::Counts(kept, counted) => {
+                        if let Err(error) = kept.keep(&counted) {
+                            tracing::warn!(%error, "could not keep a diff's counts");
+                        }
+                    }
+                    #[cfg(test)]
+                    Keep::Written(written) => {
+                        let _ = written.send(());
+                    }
+                }
+            }
+        })
+        .expect("a thread to keep diffs' counts");
+    sender
+});
+
+fn keep_behind(kept: &silt_store::DiffCounts, counted: Vec<([u8; 32], silt_store::KeptCount)>) {
+    if !counted.is_empty() {
+        let _ = KEEPER.send(Keep::Counts(kept.clone(), counted));
+    }
+}
+
+/// Waits for every count kept so far to be written.
+#[cfg(test)]
+pub(crate) fn counts_written() {
+    let (written, wait) = std::sync::mpsc::channel();
+    let _ = KEEPER.send(Keep::Written(written));
+    let _ = wait.recv();
+}
 
 /// The key a pair of texts' counts are kept under in the store.
 fn sides_key((old, new): &Sides) -> [u8; 32] {
@@ -1743,11 +1789,52 @@ mod tests {
             new: Some(FileView::GitText(GitOid([new; 20]))),
         };
         let counted = counted_stats(vec![change(1, 2)], &mut texts, Some(store.diff_counts()));
+        counts_written();
         // A restart: nothing held in memory.
         COUNTED.lock().expect("not poisoned").clear();
         let again = counted_stats(vec![change(1, 2)], &mut Unreadable, Some(store.diff_counts()));
         assert_eq!(again, counted);
         assert_eq!((again[0].added, again[0].removed), (2, 1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_count_never_waits_on_a_write_the_counting_thread_holds_open() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = silt_store::Store::open(dir.path()).await.expect("opens");
+        let mut texts: HashMap<Base, String> = HashMap::new();
+        texts.insert(Base::Git(GitOid([1; 20])), "one\n".into());
+        texts.insert(Base::Git(GitOid([2; 20])), "one\ntwo\n".into());
+        let change = ChangeToRead {
+            change: FileChange {
+                inode: None,
+                old_path: Some("a.rs".to_owned()),
+                new_path: Some("a.rs".to_owned()),
+                old_text: String::new(),
+                new_text: String::new(),
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            },
+            old: Some(FileView::GitText(GitOid([1; 20]))),
+            new: Some(FileView::GitText(GitOid([2; 20]))),
+        };
+        let sides = change.bases().expect("both are bases");
+        // Held until this thread lets go of it, as a write of a side's own
+        // loop is.
+        let held = rusqlite::Connection::open(dir.path().join("silt.sqlite")).expect("opens");
+        held.execute_batch("BEGIN IMMEDIATE").expect("takes the write lock");
+        let started = std::time::Instant::now();
+        let counted = counted_stats(vec![change], &mut texts, Some(store.diff_counts()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "waited {:?} for the write lock", started.elapsed());
+        assert_eq!((counted[0].added, counted[0].removed), (1, 0));
+        held.execute_batch("COMMIT").expect("lets go");
+        counts_written();
+        let kept = store.diff_counts().read_many(&[sides_key(&sides)]);
+        assert_eq!(kept, [Some(silt_store::KeptCount { added: 1, removed: 0, hunks: kept[0].and_then(|kept| kept.hunks) })]);
+        assert!(kept[0].is_some_and(|kept| kept.hunks.is_some()), "written once the lock was let go of");
     }
 
     #[test]

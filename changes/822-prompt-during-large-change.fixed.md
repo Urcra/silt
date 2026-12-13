@@ -1,0 +1,1 @@
+- An agent's prompt no longer waits on a snapshot while a large change, such as a branch switch, is being recorded: it answered in about 0.85 s, and now in about 50 ms. A thread's history is snapshotted once its recording has gone idle, or when the daemon stops.
