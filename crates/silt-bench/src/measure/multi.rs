@@ -250,6 +250,36 @@ pub(super) struct Live {
     probes: usize,
 }
 
+/// A thread started on `from` with `silt track`, in a clone of the live
+/// thread's origin of its own: how long until `to`, running and caught up,
+/// lists it.
+pub(super) async fn new_thread(from: &Machine, to: &Machine, root: &Path, probe: usize) -> Result<Duration, Exn<BenchError>> {
+    let session = format!("11fe0000-0000-4000-8000-{:012x}", 0x200 + probe);
+    let repo = clone(&root.join("live-origin"), &from.root.join(format!("new-{probe}")))?;
+    let transcript = session_transcript(&from.home, &repo, &session);
+    small_transcript(&transcript, &repo, 3).or_raise(|| BenchError("cannot write the new thread's transcript".into()))?;
+    let start = Instant::now();
+    let tracked = from.home.silt(&repo, &["track"])?;
+    let thread = tracked.split_whitespace().last().ok_or_else(|| fail(format!("no thread in {tracked:?}")))?.to_owned();
+    let tracked_in = start.elapsed();
+    while start.elapsed() < Duration::from_secs(120) {
+        let (threads, _) = to.api()?.get("/api/threads").await?;
+        let listed = threads
+            .as_array()
+            .is_some_and(|threads| threads.iter().any(|listed| listed["id"].as_str().is_some_and(|id| id.ends_with(&thread))));
+        if listed {
+            let shown = start.elapsed();
+            eprintln!(
+                "silt-bench: a new thread on {}: tracked in {tracked_in:.1?}, listed on {} after {shown:.1?}",
+                from.name, to.name
+            );
+            return Ok(shown);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err(fail(format!("{} never listed the thread {thread} started on {}", to.name, from.name)))
+}
+
 impl Live {
     pub(super) async fn start(machine: &Machine, root: &Path) -> Result<Self, Exn<BenchError>> {
         const SESSION: &str = "11fe0000-0000-4000-8000-000000000176";

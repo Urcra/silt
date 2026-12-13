@@ -1,0 +1,1 @@
+- Continuing a long thread on a machine that has it but never worked on it is about 0.6 s quicker: the machine's first snapshot of the thread's history is saved once it's idle or the daemon stops, not while the resume waits.

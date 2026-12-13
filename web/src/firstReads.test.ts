@@ -1,12 +1,13 @@
 import { QueryClient } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { FIRST_PAGE } from './historyLoad'
 import { keys } from './query'
 
 const THREAD = '0123456789abcdef0123456789abcdef'
 
 /** Runs early.ts as index.html does, on a page served by `servedBy` at `path`, and gives the URLs it read. */
-async function runEarly(servedBy: string, path = '/', hash = '#token=abc123') {
-  document.head.innerHTML = `<base href="${servedBy === 'server' ? '/app/' : '/'}" /><meta name="silt-served-by" content="${servedBy}" />`
+async function runEarly(servedBy: string, path = '/', hash = '#token=abc123', carried = '') {
+  document.head.innerHTML = `<base href="${servedBy === 'server' ? '/app/' : '/'}" /><meta name="silt-served-by" content="${servedBy}" />${carried}`
   window.history.replaceState(null, '', `${path}${hash}`)
   const asked: string[] = []
   vi.stubGlobal(
@@ -94,6 +95,27 @@ test('a request takes the early answer without fetching, and fetches again after
   expect(fetched.mock.calls.length).toBe(before)
   await expect(api.inbox(false)).rejects.toThrow('request failed (500)')
   expect(fetched.mock.calls.length).toBe(before + 1)
+})
+
+test("the hosted page's carried answers are taken without reading them, and the rest are read", async () => {
+  const carried = `<script type="application/json" id="silt-first">${JSON.stringify({
+    '/api/threads': [{ id: 'carried' }],
+    [`/api/threads/${THREAD}/history?tail=${FIRST_PAGE}`]: { entries: [] },
+  })}</script>`
+  const asked = await runEarly('server', `/app/t/${THREAD}`, '', carried)
+  expect(asked.some((line) => line.startsWith('/app/api/threads '))).toBe(false)
+  expect(asked.some((line) => line.includes('/history'))).toBe(false)
+  expect(asked.some((line) => line.startsWith('/app/api/projects '))).toBe(true)
+  const { earlyAnswers, seedEarly } = await import('./firstReads')
+  await earlyAnswers()
+  const queries = new QueryClient()
+  seedEarly(queries)
+  expect(queries.getQueryData(keys.threads)).toEqual([{ id: 'carried' }])
+})
+
+test('a page whose carried answers do not read reads them all', async () => {
+  const asked = await runEarly('server', '/app/', '', '<script type="application/json" id="silt-first">{not json</script>')
+  expect(asked.some((line) => line.startsWith('/app/api/threads '))).toBe(true)
 })
 
 test('once the socket listens, what early answers filled is read again, and those not taken are dropped', async () => {
