@@ -1678,7 +1678,7 @@ impl Store {
                 if !data.is_empty() {
                     cuts.push(data.len());
                 }
-                data.extend_from_slice(&stored.read(family, file)?);
+                stored.read_onto(family, file, &mut data)?;
             }
             Ok::<_, std::io::Error>((data, cuts))
         })

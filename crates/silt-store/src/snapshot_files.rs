@@ -65,11 +65,24 @@ impl SnapshotFiles {
 
     /// The part, if it's there as long as its row says.
     pub(crate) fn read(&self, family: FamilyId, file: PartFile) -> io::Result<Vec<u8>> {
-        let bytes = std::fs::read(self.path(family, file.hash))?;
-        if bytes.len() as u64 != file.len {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "a snapshot part is cut short"));
-        }
+        let mut bytes = Vec::new();
+        self.read_onto(family, file, &mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Appends the part to `bytes`, if it's there as long as its row says:
+    /// the parts of a snapshot read whole go straight where they're joined,
+    /// not copied there, 100 MB for a long family.
+    pub(crate) fn read_onto(&self, family: FamilyId, file: PartFile, bytes: &mut Vec<u8>) -> io::Result<()> {
+        use std::io::Read;
+        let from = bytes.len();
+        let mut opened = std::fs::File::open(self.path(family, file.hash))?;
+        bytes.reserve(usize::try_from(file.len).unwrap_or(usize::MAX));
+        opened.read_to_end(bytes)?;
+        if (bytes.len() - from) as u64 != file.len {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "a snapshot part isn't as long as its row says"));
+        }
+        Ok(())
     }
 
     /// Removes the family's parts `hashes`; one still open, as Windows
