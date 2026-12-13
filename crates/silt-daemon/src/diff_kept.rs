@@ -411,8 +411,9 @@ impl Core {
 
     /// Counts `thread`'s Changes as a page first asks for them, the whole
     /// thread's and its last turn's, with no one waiting: an agent's turn
-    /// just ended, so the page opens with them counted (ADR 0206). Counted
-    /// off the turn as any large diff is, from the counts kept by pair.
+    /// just ended, so the page opens with them counted (ADR 0206). Each is
+    /// a job of the background's, behind every request: a page opened as
+    /// the turn ends goes first, and counts what it asks for itself.
     pub(crate) fn count_ahead(&mut self, thread: ThreadId) {
         let Some(family_id) = self.thread_records().get(&thread).map(|record| record.family) else {
             return;
@@ -421,12 +422,19 @@ impl Core {
             return;
         };
         let last = crate::views::prompt_marks(family, thread).len();
-        let page = StatsPage { offset: 0, limit: Some(StatsPage::FIRST), filter: None };
-        let id = thread.to_string();
-        self.pulse.count("counted_ahead", 1);
-        self.diff_stats_asked(&id, TurnRange::default(), None, Hide::default(), page.clone(), None);
-        if last > 0 {
-            self.diff_stats_asked(&id, TurnRange { turn: Some(last), to_turn: None }, None, Hide::default(), page, None);
+        let whole = TurnRange::default();
+        let turns = std::iter::once(whole).chain((last > 0).then_some(TurnRange { turn: Some(last), to_turn: None }));
+        for turns in turns {
+            let _ = self.background.sender.send(crate::core::Event::Job {
+                name: "diff stats: count ahead",
+                job: Box::new(move |core| {
+                    Box::pin(async move {
+                        let page = StatsPage { offset: 0, limit: Some(StatsPage::FIRST), filter: None };
+                        core.pulse.count("counted_ahead", 1);
+                        core.diff_stats_asked(&thread.to_string(), turns, None, Hide::default(), page, None);
+                    })
+                }),
+            });
         }
     }
 
