@@ -353,9 +353,14 @@ pub struct MrDetails {
     /// The fork's conversation since it forked.
     pub conversation: Vec<ShowLine>,
     /// The files it changes, and whether this person has looked at each as
-    /// it is now (ADR 0024).
+    /// it is now (ADR 0024). Empty when the diff is too large to read whole:
+    /// each file's mark is then on its row of the stats pages (ADR 0193).
     #[serde(default)]
     pub files: Vec<MrFile>,
+    /// How many of its files this person has looked at as they are now.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub seen_files: u64,
     /// A walk-through for reviewers, and who wrote it (ADR 0025).
     #[serde(default)]
     pub guide: Option<MrGuide>,
@@ -1288,6 +1293,10 @@ pub struct DiffStat {
     /// The version no one has, on either side (ADR 0146); `binary` too then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<NotKeptFile>,
+    /// Whether this person has looked at it as it is now, on a merge
+    /// request's page (ADR 0024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<bool>,
 }
 
 /// What a diff's files add up to.
@@ -1388,6 +1397,9 @@ pub struct SplitDiff {
     stats: Vec<DiffStat>,
     parts: Vec<std::ops::Range<usize>>,
     totals: DiffTotals,
+    /// The files a merge request's reader has looked at, when its details
+    /// said.
+    seen: Option<std::collections::HashSet<String>>,
 }
 
 impl SplitDiff {
@@ -1412,6 +1424,7 @@ impl SplitDiff {
                     size: 0,
                     unrecorded: None,
                     not_kept: None,
+                    seen: None,
                 });
                 parts.push(start..at);
                 in_hunk = false;
@@ -1437,7 +1450,7 @@ impl SplitDiff {
             stat.size = part.len() as u64;
         }
         let totals = DiffTotals::of(&stats);
-        Self { diff, stats, parts, totals }
+        Self { diff, stats, parts, totals, seen: None }
     }
 
     pub fn totals(&self) -> DiffTotals {
@@ -1445,7 +1458,13 @@ impl SplitDiff {
     }
 
     pub fn page(&self, page: &StatsPage) -> DiffStatsPage {
-        page.of(&self.stats, self.totals)
+        let mut answer = page.of(&self.stats, self.totals);
+        if let Some(seen) = &self.seen {
+            for stat in &mut answer.stats {
+                stat.seen = Some(seen.contains(&stat.path));
+            }
+        }
+        answer
     }
 
     /// One file's part of the diff.
@@ -1455,18 +1474,31 @@ impl SplitDiff {
     }
 }
 
-/// Leaves a merge request's diff out of its details when it's too large to
-/// read whole, saying what it adds up to instead: its files are then asked
-/// for a page at a time. Answers the diff cut into its files.
+/// Leaves a merge request's diff and its list of files out of its details
+/// when it's too large to read whole, saying what it adds up to and how
+/// many files were seen instead: its files, each with its mark, are then
+/// asked for a page at a time (#765). Answers the diff cut into its files.
 pub fn split_mr(details: &mut serde_json::Value) -> SplitDiff {
     let diff = details.get_mut("diff").and_then(|diff| diff.as_str().map(str::to_owned)).unwrap_or_default();
-    let split = SplitDiff::new(diff);
-    if !split.totals.read_whole()
-        && let Some(fields) = details.as_object_mut()
-    {
+    let mut split = SplitDiff::new(diff);
+    let seen: std::collections::HashSet<String> = details
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| file["seen"].as_bool() == Some(true))
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
+    let Some(fields) = details.as_object_mut() else {
+        return split;
+    };
+    fields.insert("seen_files".into(), serde_json::Value::from(seen.len() as u64));
+    if !split.totals.read_whole() {
         fields.insert("diff".into(), serde_json::Value::String(String::new()));
+        fields.insert("files".into(), serde_json::Value::Array(Vec::new()));
         fields.insert("totals".into(), serde_json::to_value(split.totals).unwrap_or_default());
     }
+    split.seen = Some(seen);
     split
 }
 
@@ -2395,7 +2427,8 @@ diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
         let small = serde_json::json!({ "diff": DIFF });
         let mut shown = small.clone();
         let _split = split_mr(&mut shown);
-        assert_eq!(shown, small, "a diff read whole stays");
+        assert_eq!(shown["diff"], small["diff"], "a diff read whole stays");
+        assert!(shown.get("totals").is_none());
 
         let many: String = (0..=DiffTotals::WHOLE_FILES)
             .map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n"))
@@ -2406,5 +2439,28 @@ diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
         assert_eq!(large["totals"]["files"], DiffTotals::WHOLE_FILES + 1);
         assert_eq!(split.totals().added, DiffTotals::WHOLE_FILES + 1);
         assert_eq!(split.file("f7"), Some("diff --git a/f7 b/f7\n--- /dev/null\n+++ b/f7\n@@ -0,0 +1 @@\n+7\n"));
+    }
+
+    #[test]
+    fn a_large_merge_requests_seen_marks_are_on_its_stats_rows_and_counted() {
+        let many: String = (0..=DiffTotals::WHOLE_FILES)
+            .map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n"))
+            .collect();
+        let files: Vec<MrFile> =
+            (0..=DiffTotals::WHOLE_FILES).map(|n| MrFile { path: format!("f{n}"), seen: n % 3 == 0 }).collect();
+        let mut large = serde_json::json!({ "diff": many, "files": files });
+        let split = split_mr(&mut large);
+        assert_eq!(large["files"], serde_json::json!([]), "a large request doesn't list its files");
+        assert_eq!(large["seen_files"], 101);
+        let page = split.page(&StatsPage { offset: 0, limit: Some(4), filter: None });
+        let marks: Vec<_> = page.stats.iter().map(|stat| (stat.path.as_str(), stat.seen)).collect();
+        assert_eq!(marks, [("f0", Some(true)), ("f1", Some(false)), ("f2", Some(false)), ("f3", Some(true))]);
+
+        let mut small = serde_json::json!({ "diff": DIFF, "files": [{ "path": "src/a.rs", "seen": true }] });
+        let split = split_mr(&mut small);
+        assert_eq!(small["files"][0]["path"], "src/a.rs", "a diff read whole keeps its list");
+        assert_eq!(small["seen_files"], 1);
+        assert_eq!(split.page(&StatsPage::default()).stats[0].seen, Some(true));
+        assert_eq!(SplitDiff::new(DIFF.to_owned()).page(&StatsPage::default()).stats[0].seen, None, "a thread's diff has none");
     }
 }

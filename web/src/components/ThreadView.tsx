@@ -991,6 +991,19 @@ function WaitingForContent({ thread }: { thread: string }) {
   )
 }
 
+/** Whether `element` has come into view; once it has, for good. */
+function useSeen(element: RefObject<HTMLElement | null>): boolean {
+  const [seen, setSeen] = useState(typeof IntersectionObserver === 'undefined')
+  useEffect(() => {
+    const at = element.current
+    if (seen || !at) return undefined
+    const watch = new IntersectionObserver(([entry]) => entry?.isIntersecting && setSeen(true))
+    watch.observe(at)
+    return () => watch.disconnect()
+  }, [element, seen])
+  return seen
+}
+
 /** Under a turn: what it did, in numbers, and what can be done from it (ADR 0029, 0031). */
 function TurnBar({
   thread,
@@ -1013,8 +1026,11 @@ function TurnBar({
   const [hideGit] = useHideGit()
   const [hideOthers] = useHideOthers()
   const of = { turn: turn.number, hideGit, hideOthers }
-  // Counted from the files' stats; the lines are read only once asked for, and file by file when too many.
-  const stats = useDiffStats({ thread, spec: of, settled })
+  // Counted from the files' stats; the lines are read only once asked for, and file by file when too many. Only once
+  // in view: the rows drawn above the screen asked for theirs too, and a turn of thousands of files takes the daemon a
+  // third of a second to count.
+  const bar = useRef<HTMLDivElement>(null)
+  const stats = useDiffStats({ thread, spec: of, settled }, useSeen(bar))
   const files = stats.data?.totals ?? null
   const whole = files !== null && readWhole(files)
   const diff = useQuery({
@@ -1050,7 +1066,7 @@ function TurnBar({
     )
   const ghost = cx(buttonClass('ghost', 'sm'), 'font-normal')
   return (
-    <div className="flex flex-col gap-2">
+    <div ref={bar} className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-2">
         <span className="font-mono text-2xs">
           {facts.join(' · ')}

@@ -875,7 +875,12 @@ unrecorded?: UnrecordedSizes | null,
 /**
  * The version no one has, on either side (ADR 0146); `binary` too then.
  */
-not_kept?: NotKeptFile | null, };
+not_kept?: NotKeptFile | null, 
+/**
+ * Whether this person has looked at it as it is now, on a merge
+ * request's page (ADR 0024).
+ */
+seen?: boolean | null, };
 
 export type DiffTotals = { files: number, added: number, removed: number, 
 /**
@@ -2128,9 +2133,14 @@ conflicts: Array<string>,
 conversation: Array<ShowLine>, 
 /**
  * The files it changes, and whether this person has looked at each as
- * it is now (ADR 0024).
+ * it is now (ADR 0024). Empty when the diff is too large to read whole:
+ * each file's mark is then on its row of the stats pages (ADR 0193).
  */
 files: Array<MrFile>, 
+/**
+ * How many of its files this person has looked at as they are now.
+ */
+seen_files: number, 
 /**
  * A walk-through for reviewers, and who wrote it (ADR 0025).
  */

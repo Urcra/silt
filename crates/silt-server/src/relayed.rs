@@ -478,6 +478,9 @@ async fn mr_seen(
         views.remove(&MrView { user: browser.user, mr: request.id.to_string(), hide_git, hide_others });
     }
     drop(views);
+    // Its stats pages carry each file's mark: the next is made from the request shown again.
+    let full = request.id.to_string();
+    server.shared.mr_diffs.lock().await.retain(|view, _| view.user != browser.user || (view.mr != id && view.mr != full));
     Ok(Json(answer))
 }
 
@@ -737,7 +740,7 @@ async fn relay_from(
 
 /// How the thread's agent stands as its device last reported, shaped as a
 /// daemon's live state.
-async fn live(
+pub(crate) async fn live(
     State(server): State<Server>,
     Extension(browser): Extension<Browser>,
     Path(id): Path<String>,

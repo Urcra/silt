@@ -20,8 +20,8 @@ use silt_log::Delta;
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, FamilyInfo, GENERATION_HEADER,
     InFlightQuery, InFlightReply, InFlightThread, Lease, Listing, LoginReply, LoginRequest, PROTOCOL, PROTOCOL_HEADER,
-    PasswordLoginRequest, PullReply, PushReply, PushRequest, RegisterThread, SearchHit, SearchQuery, SearchReply, ThreadInfo,
-    ThreadStatus, VisibilityRequest,
+    PasswordLoginRequest, PushReply, PushRequest, RegisterThread, SearchHit, SearchQuery, SearchReply, ThreadInfo, ThreadStatus,
+    VisibilityRequest,
 };
 use silt_store::BlobStore;
 use silt_sync::{PullError, PushError, Room};
@@ -1188,7 +1188,7 @@ async fn pull(
     Extension(caller): Extension<Caller>,
     UrlPath(family): UrlPath<String>,
     Query(query): Query<PullQuery>,
-) -> Result<Json<PullReply>, ApiError> {
+) -> Result<Response, ApiError> {
     let family = FamilyId::from_str(&family).map_err(|_| bad_request("invalid family id"))?;
     if let FamilyAccess::Hidden = family_access(&server, family, caller.user).await? {
         return Err(not_found());
@@ -1205,36 +1205,53 @@ async fn pull(
         let waiting = notified.notified();
         tokio::pin!(waiting);
         waiting.as_mut().enable();
-        let deltas = {
-            match server.room(family).await {
-                Some(slot) => {
-                    let room = &slot.room;
-                    let readable = viewer.readable(family.0, room);
-                    room.after(query.after, last)
-                        .map_err(|error| match error {
-                            PullError::UnknownCursor { .. } => ApiError(StatusCode::CONFLICT, ErrorReply::UnknownCursor),
-                        })?
-                        .filter(|(seq, _)| {
+        let reply = match server.room(family).await {
+            Some(slot) => {
+                let room = &slot.room;
+                // Whoever reads every thread of the family reads all of it:
+                // working out which deltas they may read reads every one, at
+                // each page (#743). The digest is the room's, as pushes
+                // change both under the room's lock.
+                let whole =
+                    server.shared.index.lock().await.digest(family).is_some_and(|digest| digest.whole_for(family, &viewer));
+                let readable = (!whole).then(|| viewer.readable(family.0, room));
+                let deltas: Vec<(u64, &Delta)> = room
+                    .after(query.after, last)
+                    .map_err(|error| match error {
+                        PullError::UnknownCursor { .. } => ApiError(StatusCode::CONFLICT, ErrorReply::UnknownCursor),
+                    })?
+                    .filter(|(seq, _)| {
+                        readable.as_ref().is_none_or(|readable| {
                             usize::try_from(*seq - 1).is_ok_and(|index| readable.get(index).copied().unwrap_or(false))
                         })
-                        .take(PULL_LIMIT)
-                        .scan(0, |bytes, (seq, delta)| {
-                            let first = *bytes == 0;
-                            *bytes += silt_log::stored_len(delta);
-                            (first || *bytes <= PULL_BYTES).then_some((seq, delta))
-                        })
-                        .map(|(seq, delta)| (seq, delta.clone()))
-                        .collect()
-                }
-                None if query.after == 0 => Vec::new(),
-                None => return Err(ApiError(StatusCode::CONFLICT, ErrorReply::UnknownCursor)),
+                    })
+                    .take(PULL_LIMIT)
+                    .scan(0, |bytes, (seq, delta)| {
+                        let first = *bytes == 0;
+                        *bytes += silt_log::stored_len(delta);
+                        (first || *bytes <= PULL_BYTES).then_some((seq, delta))
+                    })
+                    .collect();
+                // Written from the room's deltas rather than copies of them.
+                (!deltas.is_empty() || tokio::time::Instant::now() >= deadline)
+                    .then(|| serde_json::to_vec(&Pulled { deltas: &deltas }))
+                    .transpose()
+                    .map_err(ServerError::from)?
             }
+            None if query.after == 0 => (tokio::time::Instant::now() >= deadline).then(|| br#"{"deltas":[]}"#.to_vec()),
+            None => return Err(ApiError(StatusCode::CONFLICT, ErrorReply::UnknownCursor)),
         };
-        if !deltas.is_empty() || tokio::time::Instant::now() >= deadline {
-            return Ok(Json(PullReply { deltas }));
+        if let Some(reply) = reply {
+            return Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], reply).into_response());
         }
         let _ = tokio::time::timeout_at(deadline, waiting).await;
     }
+}
+
+/// A [`silt_proto::PullReply`] as written, borrowing the room's deltas.
+#[derive(serde::Serialize)]
+struct Pulled<'a> {
+    deltas: &'a [(u64, &'a Delta)],
 }
 
 async fn set_visibility(
@@ -2123,6 +2140,19 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_written_from_the_rooms_deltas_reads_as_a_pull_reply() {
+        let family = silt_log::Family::new();
+        let op = silt_log::Op::Fork { from: ThreadId(1) };
+        let delta =
+            family.delta(silt_types::ActorId(1), ThreadId(2), silt_log::Author::User, 3, silt_types::Frontier::default(), op);
+        let written = serde_json::to_vec(&Pulled { deltas: &[(7, &delta)] }).expect("written");
+        let read: silt_proto::PullReply = serde_json::from_slice(&written).expect("read as a pull reply");
+        assert_eq!(read.deltas, vec![(7, delta.clone())]);
+        let reply = serde_json::to_vec(&silt_proto::PullReply { deltas: vec![(7, delta)] }).expect("a reply");
+        assert_eq!(written, reply, "the same bytes as before");
+    }
 
     #[test]
     fn families_are_forgotten_once_nobody_waits() {
