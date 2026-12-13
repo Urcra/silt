@@ -190,6 +190,22 @@ pub struct Marks {
     mrs: BTreeMap<DeltaId, MrMarks>,
     /// Which file each delta that changed one changed, in the log's order.
     touches: Touches,
+    /// The deltas of every thread's comments, in the log's order: a
+    /// thread's page lists them as it opens, which read the whole log back
+    /// from the store for them. A snapshot keeps them after the marks.
+    #[serde(skip)]
+    comments: Comments,
+}
+
+/// The comments' deltas, or none from a snapshot taken before they were
+/// kept: those are found in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Comments(Option<Vec<Delta>>);
+
+impl Default for Comments {
+    fn default() -> Self {
+        Self(Some(Vec::new()))
+    }
 }
 
 impl Marks {
@@ -207,6 +223,9 @@ impl Marks {
     pub(super) fn shrink_to_fit(&mut self) {
         self.touches.shrink_to_fit();
         self.commits.shrink_to_fit();
+        if let Some(comments) = &mut self.comments.0 {
+            comments.shrink_to_fit();
+        }
         for thread in self.threads.values_mut() {
             thread.prompts.shrink_to_fit();
         }
@@ -253,8 +272,25 @@ impl Marks {
                     marks.approved = Some(delta.span.first());
                 }
             }
+            Op::Comment(_) => {
+                if let Some(comments) = &mut self.comments.0 {
+                    comments.push(delta.clone());
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The deltas of the family's comments, unless these marks were read
+    /// from a snapshot taken before they were kept.
+    pub(super) fn comments(&self) -> Option<&[Delta]> {
+        self.comments.0.as_deref()
+    }
+
+    /// Sets the comments' deltas, as a snapshot keeps them apart from the
+    /// rest of the marks.
+    pub(super) fn set_comments(&mut self, comments: Option<Vec<Delta>>) {
+        self.comments = Comments(comments);
     }
 
     pub(super) fn thread(&self, thread: ThreadId) -> Option<&ThreadMarks> {
