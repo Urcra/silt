@@ -3249,7 +3249,7 @@ async fn fork(State(web): State<Web>, Path(thread): Path<String>, body: Option<J
 
 async fn resume(State(web): State<Web>, Path(thread): Path<String>, body: Option<Json<Continue>>) -> HttpResponse {
     let agent = body.and_then(|Json(body)| body.agent);
-    ask_in_clone(&web, &thread, |cwd| Request::Resume { thread: thread.clone(), cwd, here: false, agent }).await
+    ask_in_clone(&web, &thread, |cwd| Request::Resume { thread: thread.clone(), cwd, here: false, agent, pulled: false }).await
 }
 
 async fn pull(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {

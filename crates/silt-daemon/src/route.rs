@@ -161,8 +161,12 @@ impl Doors {
             Routed::PulledFirst => {
                 let (agent, files) = (self.agent.ahead(), files.clone());
                 tokio::spawn(async move {
-                    if let Some(thread) = request.continued() {
-                        crate::resume::pull_first(&agent, thread).await;
+                    let mut request = request;
+                    if let Some(thread) = request.continued()
+                        && crate::resume::pull_first(&agent, thread).await
+                        && let Request::Resume { pulled, .. } = &mut request
+                    {
+                        *pulled = true;
                     }
                     files.send(request, reply);
                 });
@@ -350,7 +354,7 @@ mod tests {
         assert_eq!(hook.routed(), Routed::Agent, "a hook's mark is the conversation's; what it asks of files is sent on");
         let wrapped = Request::OnServer { server: "https://silt.example".into(), asking: Box::new(Request::LargeScans) };
         assert_eq!(wrapped.routed(), Routed::Files);
-        let resume = Request::Resume { thread: "t".into(), cwd: "/clone".into(), here: false, agent: None };
+        let resume = Request::Resume { thread: "t".into(), cwd: "/clone".into(), here: false, agent: None, pulled: false };
         assert_eq!(resume.routed(), Routed::PulledFirst, "its thread is pulled before the files' side's turn");
         assert_eq!(resume.continued().as_deref(), Some("t"));
     }

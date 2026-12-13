@@ -298,6 +298,10 @@ pub enum Request {
         here: bool,
         #[serde(default)]
         agent: Option<String>,
+        /// Whether the daemon pulled the thread to its server's end as the
+        /// request came in. Never sent, so no client can claim it.
+        #[serde(skip)]
+        pulled: bool,
     },
     /// Starts a fork of a thread on this machine (ADR 0010).
     Fork {

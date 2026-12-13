@@ -927,4 +927,56 @@ pub(crate) mod tests {
             assert!(changes.worklist.contains(&"made.txt".to_owned()), "{:?}", changes.worklist);
         });
     }
+
+    #[test]
+    fn a_resume_pulled_ahead_takes_in_what_the_pull_took_in_without_asking_again() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            pair.settle().await;
+            // What a pull ahead of the resume takes in from the server.
+            let family = pair.agent.families.get(&pair.family).expect("held");
+            let named = Op::Conv(ConvOp::Title("named on another machine".into()));
+            let pulled = family.delta(ActorId(9), pair.thread, silt_log::Author::User, 1, family.thread_head(pair.thread), named);
+            let span = pulled.span;
+            assert_eq!(pair.agent.apply_pulled(pair.family, vec![pulled]).await.expect("applies"), None);
+
+            // Sent to the files' side as the route sends it once that pull
+            // reached the server's end.
+            let (reply, mut answer) = oneshot::channel();
+            let resume = Request::Resume {
+                thread: pair.thread.to_string(),
+                cwd: pair.root.clone(),
+                here: false,
+                agent: None,
+                pulled: true,
+            };
+            pair.files.events.send(Event::Request(resume, reply)).expect("queued");
+            // Its turn asks the agent's side for the lease, so both go on at once.
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let Pair { agent, files, agent_inbox, files_inbox, lock, .. } = &mut pair;
+            let agents = async {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if Pair::turns(agent, agent_inbox, lock).await == 0 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            };
+            let files = async {
+                let response = loop {
+                    if let Ok(response) = answer.try_recv() {
+                        break response;
+                    }
+                    if Pair::turns(files, files_inbox, lock).await == 0 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                };
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                response
+            };
+            let ((), resumed) =
+                tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(agents, files) }).await.expect("answered");
+            assert!(matches!(resumed, Response::Ok { .. }), "{resumed:?}");
+            assert!(Pair::spans(&pair.files, pair.family).contains(&span), "the files' side resumed from what was pulled");
+        });
+    }
 }

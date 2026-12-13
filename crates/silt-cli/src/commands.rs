@@ -831,6 +831,7 @@ pub fn resume(thread: &str, here: bool, agent: Option<&str>, args: &[String]) ->
         cwd: current_dir()?,
         here,
         agent: agent.map(|name| find_agent(name).map(|agent| agent.id().to_owned())).transpose()?,
+        pulled: false,
     })?;
     eprintln!("silt: thread {} is now here, in {}", short(&resumed.thread), resumed.checkout.display());
     continue_session(resumed, args)

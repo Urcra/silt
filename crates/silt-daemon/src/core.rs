@@ -1950,7 +1950,9 @@ impl Core {
                 Response::ok("reloaded")
             }
             Request::Status => Response::ok(self.status_view()),
-            Request::Resume { thread, cwd, here, agent } => to_response(self.resume(&thread, &cwd, here, agent.as_deref()).await),
+            Request::Resume { thread, cwd, here, agent, pulled } => {
+                to_response(self.resume(&thread, &cwd, here, agent.as_deref(), pulled).await)
+            }
             Request::Fork { thread, cwd, here, agent, private, turn } => {
                 to_response(self.fork(&thread, &cwd, here, agent.as_deref(), private, turn).await)
             }

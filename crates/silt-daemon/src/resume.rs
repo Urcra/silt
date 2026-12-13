@@ -27,6 +27,7 @@ impl Core {
         cwd: &Path,
         here: bool,
         agent: Option<&str>,
+        pulled: bool,
     ) -> Result<Resumed, CoreError> {
         let target = agent.map(resolve_agent).transpose()?;
         let thread = self.find_thread(selector)?;
@@ -38,7 +39,7 @@ impl Core {
         };
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let began = std::time::Instant::now();
-        let (repo, base) = self.prepare_thread(thread, cwd, here).await?;
+        let (repo, base) = self.prepare_thread(thread, cwd, here, pulled).await?;
         self.pulse.note_since("prepare_ms", began);
         if chat_folder.is_some() {
             self.bind_chat_folder(thread, repo.root()).await?;
@@ -87,7 +88,7 @@ impl Core {
         let chat_folder = self.is_chat(source).then(|| self.new_chat_folder_for(source)).transpose()?;
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let since = std::time::Instant::now();
-        let (repo, base) = self.prepare_thread(source, cwd, here).await?;
+        let (repo, base) = self.prepare_thread(source, cwd, here, false).await?;
         self.pulse.note_since("prepare_ms", since);
         let here = here || repo.is_folder();
         // A fork starts from the source's files as they are.
@@ -242,8 +243,16 @@ impl Core {
 
     /// Gets a thread's family ready in the clone at `cwd`: everything from
     /// the server, the base commit and a projection. Returns the clone and
-    /// the base commit.
-    async fn prepare_thread(&mut self, thread: ThreadId, cwd: &Path, here: bool) -> Result<(Repo, Option<GitOid>), CoreError> {
+    /// the base commit. `pulled`: the request's thread was just pulled to
+    /// the server's end ahead of it, and what that took in was taken in
+    /// here as this turn began.
+    async fn prepare_thread(
+        &mut self,
+        thread: ThreadId,
+        cwd: &Path,
+        here: bool,
+        pulled: bool,
+    ) -> Result<(Repo, Option<GitOid>), CoreError> {
         let record = self.threads[&thread].clone();
         if record.repo.is_empty() && self.families.contains_key(&record.family) && self.genesis_commit(record.family)?.is_none() {
             return Err(CoreError::Invalid(format!(
@@ -277,9 +286,15 @@ impl Core {
             return Err(CoreError::Invalid("--here needs a clean working tree".into()));
         }
 
-        let since = std::time::Instant::now();
-        self.catch_up(record.family).await?;
-        self.pulse.note_since("catch_up_ms", since);
+        // Pulled ahead, asking the agent's side again would only wait behind
+        // its background pulls to find nothing new (#766); what reached the
+        // server since is the background sync's, as it would be a moment
+        // after this catch-up.
+        if !pulled {
+            let since = std::time::Instant::now();
+            self.catch_up(record.family).await?;
+            self.pulse.note_since("catch_up_ms", since);
+        }
         let since = std::time::Instant::now();
         let base = self.genesis_commit(record.family)?;
         if let Some(base) = base {
@@ -363,7 +378,7 @@ impl Core {
     /// Materializes `thread` in a managed checkout of the clone at `cwd`,
     /// for an agent the web UI starts. Returns the checkout's id and path.
     pub(crate) async fn check_out_managed(&mut self, thread: ThreadId, cwd: &Path) -> Result<(CheckoutId, PathBuf), CoreError> {
-        let (repo, base) = self.prepare_thread(thread, cwd, false).await?;
+        let (repo, base) = self.prepare_thread(thread, cwd, false, false).await?;
         self.take_lease(thread).await?;
         let path = managed_checkout_path(&repo, thread, base)?;
         let checkout_id = self.attach_checkout(thread, &path, true).await?;
@@ -375,7 +390,7 @@ impl Core {
     /// an agent the web UI starts (ADR 0059).
     pub(crate) async fn check_out_chat(&mut self, thread: ThreadId) -> Result<(CheckoutId, PathBuf), CoreError> {
         let folder = self.chat_folder_here(thread).map_or_else(|| self.new_chat_folder_for(thread), Ok)?;
-        let (repo, _) = self.prepare_thread(thread, &folder, true).await?;
+        let (repo, _) = self.prepare_thread(thread, &folder, true, false).await?;
         self.bind_chat_folder(thread, repo.root()).await?;
         self.take_lease(thread).await?;
         let path = repo.root().to_owned();
@@ -388,7 +403,7 @@ impl Core {
     /// without its lease: every machine keeps the memory checked out at
     /// once, and none of them continues it in a fork.
     pub(crate) async fn check_out_memory(&mut self, thread: ThreadId, folder: &Path) -> Result<CheckoutId, CoreError> {
-        let (repo, _) = self.prepare_thread(thread, folder, true).await?;
+        let (repo, _) = self.prepare_thread(thread, folder, true, false).await?;
         let checkout_id = self.attach_checkout(thread, repo.root(), false).await?;
         self.materialize(checkout_id).await?;
         Ok(checkout_id)
@@ -940,8 +955,9 @@ struct PullFrom {
 /// agent's side of its own, through `agents`, its queue ahead of the
 /// rest. The background sync of every other family then doesn't hold up
 /// the thread asked for. What fails is left to the request, which pulls
-/// whatever is still missing as it would have.
-pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
+/// whatever is still missing as it would have. Whether it took in
+/// everything the server had: then the request needn't ask again.
+pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) -> bool {
     let from = agents
         .call("resume: pull from", move |core| {
             Box::pin(
@@ -950,13 +966,13 @@ pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
         })
         .await;
     let Ok(Some(PullFrom { family, remote, after, last })) = from else {
-        return;
+        return false;
     };
     let began = std::time::Instant::now();
     let Ok(mut page) = first_page(&remote, family, after, last).await else {
-        return;
+        return false;
     };
-    let (mut pages, mut deltas) = (0, 0);
+    let (mut pages, mut deltas, mut whole) = (0, 0, true);
     while let Some((after, delta)) = page.last() {
         (pages, deltas) = (pages + 1, deltas + page.len());
         let (fetching, after, last) = (remote.clone(), *after, Some(delta.span.first()));
@@ -965,17 +981,22 @@ pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
             agents.call("resume: take page", move |core| Box::pin(async move { core.take_page(family, page).await })).await;
         if !matches!(taken, Ok(Ok(false))) {
             next.abort();
+            whole = false;
             break;
         }
         page = match next.await {
             Ok(Ok(page)) => page,
-            _ => break,
+            _ => {
+                whole = false;
+                break;
+            }
         };
     }
-    let _ = agents.call("resume: save sync", move |core| Box::pin(async move { core.save_sync(family).await })).await;
+    let saved = agents.call("resume: save sync", move |core| Box::pin(async move { core.save_sync(family).await })).await;
     if began.elapsed() >= SLOW_PULL_FIRST {
         info!(%family, pages, deltas, ms = began.elapsed().as_millis(), "a thread asked for was pulled ahead of the rest");
     }
+    whole && saved.is_ok()
 }
 
 /// A thread pulled ahead of the rest that took this long is logged: what
