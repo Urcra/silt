@@ -678,8 +678,12 @@ impl Core {
         for path in stale {
             disk::remove(&root, &path)?;
         }
-        let again = self.perform_with(checkout_id, actions, true).await?;
-        self.ingest_changed_meanwhile(checkout_id, again).await?;
+        // What it reads and hashes of a checkout git just wrote needn't be
+        // read again once it has settled (#700).
+        self.trusting = Some(checkout_id);
+        let again = self.perform_with(checkout_id, actions, true).await;
+        self.trusting = None;
+        self.ingest_changed_meanwhile(checkout_id, again?).await?;
         Ok(())
     }
 
