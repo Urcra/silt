@@ -36,6 +36,10 @@ impl Lazy {
         Self { database, writes: true, connection: Arc::default() }
     }
 
+    pub(crate) fn database(&self) -> &Path {
+        &self.database
+    }
+
     pub(crate) fn with<T>(&self, use_it: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>) -> io::Result<T> {
         let mut held = self.connection.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if held.is_none() {

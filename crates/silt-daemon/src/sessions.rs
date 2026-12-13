@@ -1771,7 +1771,13 @@ impl Core {
         }
         self.tool_git(session_id, &mark).await?;
         let author = agent_author(&reference);
+        let ended = matches!(mark, TurnMark::Stopped);
         self.append_conv(family, thread, author, ConvOp::Turn { session: reference, mark }).await?;
+        // Only the daemon counts ahead: a hook's own process would wait on it.
+        if ended && self.resident {
+            let checkout = self.session(session_id).map(|session| session.record.checkout_id);
+            self.counts_ahead.extend(checkout.map(|checkout| (checkout, thread)));
+        }
         Ok(())
     }
 
