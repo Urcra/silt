@@ -97,7 +97,8 @@ pub async fn measure(
     };
     let tab_asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let tab = std::env::var_os("SILT_BENCH_CHANGES_OPEN").map(|_| {
-        let (events, url, thread) = (api.events(), url.as_str().unwrap_or_default().to_owned(), started_session.thread.to_string());
+        let (events, url, thread) =
+            (api.events(), url.as_str().unwrap_or_default().to_owned(), started_session.thread.to_string());
         tokio::spawn(changes_open(events, url, thread, tab_asked.clone()))
     });
     let checkout = Instant::now();
@@ -157,7 +158,10 @@ pub async fn measure(
         if let Ok(Err(error)) = tab.await {
             return Err(error);
         }
-        eprintln!("silt-bench: the open Changes tab asked for its stats {} times", tab_asked.load(std::sync::atomic::Ordering::Relaxed));
+        eprintln!(
+            "silt-bench: the open Changes tab asked for its stats {} times",
+            tab_asked.load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
     let longest_events = home.request(&Request::LongestEvents { reset: false })?;
     let longest_events: Vec<LongestEvent> =
