@@ -1,0 +1,1 @@
+- The web UI stays responsive while a large change or an import is recorded. It used to fetch the whole thread list again for each of the many changes announced each second; now it fetches it at once after a quiet spell, then at most once a second while the changes go on. The daemon also sends that announcement at most four times a second.
