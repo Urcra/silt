@@ -719,7 +719,7 @@ impl Core {
             return Vec::new();
         };
         let hidden = hidden.filter(|hidden| !hidden.is_empty());
-        let compared = self.files_compared(family, before, after, only, hidden);
+        let compared = self.files_compared(family_id, family, before, after, only, hidden);
         self.changes_compared(family, before, after, only.files, hidden, compared)
     }
 
@@ -740,7 +740,7 @@ impl Core {
             return ToCount::Ready(Vec::new());
         };
         let hidden = hidden.filter(|hidden| !hidden.is_empty());
-        let mut compared = self.files_compared(family, before, after, Only::default(), hidden);
+        let mut compared = self.files_compared(family_id, family, before, after, Only::default(), hidden);
         let kept_paths = compared.iter().filter(|compared| compared.old_path == compared.new_path).count();
         if compared.len() <= crate::diff_kept::COUNTED_IN_TURN || kept_paths > VIEWED_IN_TURN {
             return ToCount::Ready(self.changes_compared(family, before, after, None, hidden, compared));
@@ -788,57 +788,49 @@ impl Core {
     }
 
     /// The files whose paths or content may differ between `before` and
-    /// `after`, as their trees and the deltas between them tell.
+    /// `after`, as their trees and the deltas between them tell. A turn's,
+    /// with nothing hidden, come from those compared off the turn (#850).
     fn files_compared(
         &self,
+        family_id: FamilyId,
         family: &Family,
         before: &VersionVector,
         after: &VersionVector,
         only: Only<'_>,
         hidden: Option<&Hidden>,
     ) -> Vec<Compared> {
-        let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.is_some_and(|hidden| hidden.contains(id));
-        let now = family.graph().version_vector(family.graph().frontier());
-        let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
-            let files = |tree: &silt_crdt::FileTree| -> BTreeMap<InodeId, String> {
-                tree.paths()
-                    .into_iter()
-                    .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
-                    .map(|(path, inode)| (inode, path))
-                    .collect()
-            };
-            // The family as it is now needs no copy of its tree: a diff of a
-            // large thread's head would hold two.
-            match hidden {
-                None if *vv == now => files(family.tree()),
-                // Its paths, without copying a long family's tree (#700).
-                None => family
-                    .tree()
-                    .paths_at(vv)
-                    .into_iter()
-                    .filter(|(_, inode)| family.tree().kind(*inode) == Some(InodeKind::File))
-                    .map(|(path, inode)| (inode, path))
-                    .collect(),
-                Some(_) => files(&family.tree().at(|id| seen(vv, id))),
+        let only_these = |compared: &Compared| {
+            compared.old_path.as_deref().is_some_and(|path| only.has(path))
+                || compared.new_path.as_deref().is_some_and(|path| only.has(path))
+        };
+        if hidden.is_none()
+            && let Some(kept) = self.turn_compared.kept(family_id, before, after)
+        {
+            return kept.iter().filter(|compared| only_these(compared)).cloned().collect();
+        }
+        let started = std::time::Instant::now();
+        let compared = match hidden {
+            None => {
+                let now = family.graph().version_vector(family.graph().frontier());
+                compare_trees(family.tree(), &now, before, after, &family.touched_between(before, after))
+            }
+            Some(hidden) => {
+                let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.contains(id);
+                let files = |tree: &silt_crdt::FileTree| -> BTreeMap<InodeId, String> {
+                    tree.paths()
+                        .into_iter()
+                        .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+                        .map(|(path, inode)| (inode, path))
+                        .collect()
+                };
+                let before_files = files(&family.tree().at(|id| seen(before, id)));
+                let after_files = files(&family.tree().at(|id| seen(after, id)));
+                compared_of(before_files, after_files, &family.touched_between(before, after))
             }
         };
-        let started = std::time::Instant::now();
-        let (mut before_files, mut after_files) = (files_at(before), files_at(after));
         self.pulse.note_since("trees_ms", started);
-        // A file's content is what its own deltas seen make it: one no delta
-        // between the two versions touched is the same on both sides.
-        let touched = family.touched_between(before, after);
-        let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
-        self.pulse.note("files_compared", inodes.len() as u64);
-        inodes
-            .into_iter()
-            .map(|inode| Compared { inode, old_path: before_files.remove(&inode), new_path: after_files.remove(&inode) })
-            .filter(|compared| compared.old_path != compared.new_path || touched.contains(&compared.inode))
-            .filter(|compared| {
-                compared.old_path.as_deref().is_some_and(|path| only.has(path))
-                    || compared.new_path.as_deref().is_some_and(|path| only.has(path))
-            })
-            .collect()
+        self.pulse.note("files_compared", compared.len() as u64);
+        compared.into_iter().filter(only_these).collect()
     }
 
     /// Those of `compared` that changed, their states read now, in their
@@ -899,6 +891,42 @@ pub(crate) struct Compared {
 pub(crate) struct Listed {
     pub(crate) inode: InodeId,
     pub(crate) old_path: Option<String>,
+}
+
+/// The files whose paths or content may differ between `before` and
+/// `after` in `tree`, `now` being its own version: one no delta between
+/// the two touched is the same on both sides. Needs nothing of the core,
+/// so a large family's is worked out off its turn (#850).
+pub(crate) fn compare_trees(
+    tree: &silt_crdt::FileTree,
+    now: &VersionVector,
+    before: &VersionVector,
+    after: &VersionVector,
+    touched: &HashSet<InodeId>,
+) -> Vec<Compared> {
+    let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
+        // The tree as it is now needs no rewinding.
+        let paths = if vv == now { tree.paths() } else { tree.paths_at(vv) };
+        paths
+            .into_iter()
+            .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+            .map(|(path, inode)| (inode, path))
+            .collect()
+    };
+    compared_of(files_at(before), files_at(after), touched)
+}
+
+fn compared_of(
+    mut before_files: BTreeMap<InodeId, String>,
+    mut after_files: BTreeMap<InodeId, String>,
+    touched: &HashSet<InodeId>,
+) -> Vec<Compared> {
+    let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
+    inodes
+        .into_iter()
+        .map(|inode| Compared { inode, old_path: before_files.remove(&inode), new_path: after_files.remove(&inode) })
+        .filter(|compared| compared.old_path != compared.new_path || touched.contains(&compared.inode))
+        .collect()
 }
 
 impl Compared {
