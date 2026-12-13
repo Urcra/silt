@@ -168,6 +168,65 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
     Counted::new(counted.concat())
 }
 
+/// Where counted stats are kept across restarts: a diff's counts are the
+/// same while its family's log is, and a start counting the heaviest
+/// thread's again kept its Changes counting for seconds after it opened.
+const KEPT_ON_DISK: &str = "kept-stats";
+
+/// How many diffs' stats are kept on disk at most, the oldest let go of.
+const ON_DISK_AT_MOST: usize = 256;
+
+/// A diff's counted stats as kept on disk, with the log they're of.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OnDisk {
+    family: String,
+    len: usize,
+    last: Option<DeltaSpan>,
+    /// When they were counted, in milliseconds since the epoch.
+    counted_ms: i64,
+    stats: Vec<DiffStat>,
+}
+
+fn on_disk_path(data_dir: &Path, asked: &Asked) -> std::path::PathBuf {
+    let key = blake3::hash(format!("{asked:?}").as_bytes()).to_hex();
+    data_dir.join(KEPT_ON_DISK).join(format!("{}.json.zst", &key[..32]))
+}
+
+/// The stats kept on disk for `asked`, if they're of the log as it is,
+/// and how long ago they were counted.
+fn read_on_disk(path: &Path, family: FamilyId, len: usize, last: Option<DeltaSpan>) -> Option<(Vec<DiffStat>, Duration)> {
+    let file = std::fs::File::open(path).ok()?;
+    let kept: OnDisk = serde_json::from_reader(zstd::Decoder::new(file).ok()?).ok()?;
+    if kept.family != family.to_string() || kept.len != len || kept.last != last {
+        return None;
+    }
+    let age = u64::try_from(crate::core::now_ms().saturating_sub(kept.counted_ms)).unwrap_or(0);
+    Some((kept.stats, Duration::from_millis(age)))
+}
+
+/// Keeps counted stats on disk, written aside and moved into place, and
+/// lets go of the oldest past [`ON_DISK_AT_MOST`].
+fn write_on_disk(path: &Path, kept: &OnDisk) -> std::io::Result<()> {
+    let dir = path.parent().expect("in the kept stats' folder");
+    std::fs::create_dir_all(dir)?;
+    let aside = path.with_extension("tmp");
+    let mut encoder = zstd::Encoder::new(std::fs::File::create(&aside)?, 3)?;
+    serde_json::to_writer(&mut encoder, kept)?;
+    encoder.finish()?.sync_all()?;
+    std::fs::rename(&aside, path)?;
+    let mut kept: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    if kept.len() > ON_DISK_AT_MOST {
+        kept.sort();
+        for (_, old) in &kept[..kept.len() - ON_DISK_AT_MOST] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(())
+}
+
 impl Core {
     /// Answers a thread's `DiffStats`, counted once for each state of its
     /// files, and off the turn when they're many.
@@ -226,14 +285,34 @@ impl Core {
             waiting.push((page, reply));
             return;
         }
+        // Counted before the daemon started, of the log as it is: answered now.
+        // Counted a while ago, they're counted again behind the answer, for
+        // what a diff reads outside the log, as whether a blob was kept.
+        let mut reply = Some(reply);
+        let on_disk = on_disk_path(&self.data_dir, &asked);
+        if let Some((stats, age)) = read_on_disk(&on_disk, family_id, len, last) {
+            self.pulse.note("stats_kept_on_disk", stats.len() as u64);
+            let counted = Counted::new(stats);
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(self.counted_answer(&counted, &page));
+            }
+            self.kept_stats.keep(asked.clone(), Kept { family: family_id, len, last, at: Instant::now(), answer: counted });
+            if age < KEPT_FOR {
+                return;
+            }
+        }
         let changes = match self.diff_changes_to_read(thread, turns, base, hide) {
             Ok(Some((_, changes))) => changes,
             Ok(None) => {
-                let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+                if let Some(reply) = reply {
+                    let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+                }
                 return;
             }
             Err(error) => {
-                let _ = reply.send(to_response::<()>(Err(error)));
+                if let Some(reply) = reply {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
                 return;
             }
         };
@@ -241,7 +320,10 @@ impl Core {
         let repo = self.family_repo(family_id).ok();
         if changes.len() <= COUNTED_IN_TURN {
             let counted = count(changes, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
-            let _ = reply.send(self.counted_answer(&counted, &page));
+            if let Some(reply) = reply {
+                let _ = reply.send(self.counted_answer(&counted, &page));
+            }
+            self.keep_on_disk(&asked, family_id, len, last, &counted);
             self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted });
             return;
         }
@@ -250,7 +332,7 @@ impl Core {
         // More files than a diff read whole has: its first page is counted
         // now and answered while the rest are, saying they're being counted.
         // The page asks again, and waits for them (ADR 0193).
-        let waiting = if page.is_first() && changes.len() > StatsPage::FIRST {
+        let waiting = if let Some(reply) = reply.take_if(|_| page.is_first() && changes.len() > StatsPage::FIRST) {
             let listed = changes.iter().take(page.limit()).cloned().collect();
             let first = count(listed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
             let mut answer = page.of(&first.0.0, DiffTotals { files: changes.len() as u64, ..DiffTotals::default() });
@@ -258,7 +340,7 @@ impl Core {
             let _ = reply.send(to_response(Ok(answer)));
             Vec::new()
         } else {
-            vec![(page, reply)]
+            reply.map(|reply| (page, reply)).into_iter().collect()
         };
         self.kept_stats.waiting.insert(asked, waiting);
         let blobs = self.store.blobs().clone();
@@ -285,8 +367,22 @@ impl Core {
         }
         if counting.forgotten == self.kept_stats.forgotten {
             let (family, len, last) = (counting.family, counting.len, counting.last);
+            self.keep_on_disk(&counting.asked, family, len, last, &counted);
             self.kept_stats.keep(counting.asked, Kept { family, len, last, at: Instant::now(), answer: counted });
         }
+    }
+
+    /// Keeps counted stats on disk for the next start, off the turn.
+    fn keep_on_disk(&self, asked: &Asked, family: FamilyId, len: usize, last: Option<DeltaSpan>, counted: &Counted) {
+        let path = on_disk_path(&self.data_dir, asked);
+        let counted = counted.clone();
+        tokio::task::spawn_blocking(move || {
+            let kept =
+                OnDisk { family: family.to_string(), len, last, counted_ms: crate::core::now_ms(), stats: counted.0.0.clone() };
+            if let Err(error) = write_on_disk(&path, &kept) {
+                tracing::debug!(%error, "couldn't keep a diff's counted stats on disk");
+            }
+        });
     }
 
     fn counted_answer(&self, counted: &Counted, page: &StatsPage) -> Response {
@@ -451,6 +547,37 @@ mod tests {
             assert_eq!((rest.offset, rest.stats.len()), (150, many - 150));
             assert_eq!(rest.stats[0].path, "f150.txt");
             assert_eq!(pair.files.kept_stats.counted(), 1, "then kept, and paged from what's kept");
+        });
+    }
+
+    #[test]
+    fn stats_counted_before_a_restart_answer_without_counting_while_the_log_is_the_same() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write them"}));
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            assert_eq!(stats(&mut pair).await, ["one.txt"]);
+            assert_eq!(pair.files.kept_stats.counted(), 1);
+            let asked = Asked { thread: pair.thread, turn: None, to_turn: None, base: None, hide: (false, false) };
+            let on_disk = on_disk_path(&pair.files.data_dir, &asked);
+            for _ in 0..500 {
+                if on_disk.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(on_disk.exists(), "kept on disk");
+
+            // As a daemon started again finds them: nothing kept in memory.
+            pair.files.kept_stats = KeptStats::default();
+            assert_eq!(stats(&mut pair).await, ["one.txt"]);
+            assert_eq!(pair.files.kept_stats.counted(), 0, "answered from what was kept on disk");
+
+            // Its files changed since: counted again.
+            pair.files.kept_stats = KeptStats::default();
+            tool_writes(&mut pair, "t2", "two.txt").await;
+            assert_eq!(stats(&mut pair).await, ["one.txt", "two.txt"]);
+            assert_eq!(pair.files.kept_stats.counted(), 1);
         });
     }
 }
