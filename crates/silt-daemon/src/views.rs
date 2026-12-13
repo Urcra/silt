@@ -1702,15 +1702,17 @@ fn imported_version(family: &Family, thread: ThreadId) -> Frontier {
 /// with the agent's edits recorded just after it, as transcripts trail them.
 /// What the person did in the clone between turns isn't the turn's (ADR
 /// 0047). None when the agent didn't stop before `next`.
+/// Read from the thread's marks, which keep its stops and its agents'
+/// deltas in the log's order: reading the log decoded a long family's
+/// every delta (#852).
 fn turn_end(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier) -> Option<Frontier> {
     let graph = family.graph();
     let (from, to) = (graph.version_vector(start), graph.version_vector(next));
-    let within = |delta: &&Delta| delta.thread == thread && !from.contains(delta.span.first()) && to.contains(delta.span.first());
-    let in_turn: Vec<&Delta> = family.log().iter().filter(within).collect();
-    let stop = in_turn.iter().position(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. })))?;
-    let late =
-        in_turn[stop + 1..].iter().copied().filter(|delta| matches!(delta.author, Author::Agent { .. } | Author::Agents { .. }));
-    Some(graph.minimize(std::iter::once(in_turn[stop]).chain(late).map(|delta| delta.span.last())))
+    let mut in_turn =
+        family.thread_marks(thread)?.ends().iter().filter(|end| !from.contains(end.first) && to.contains(end.first));
+    let stop = in_turn.by_ref().find(|end| end.stop)?;
+    let late = in_turn.filter(|end| end.agent);
+    Some(graph.minimize(std::iter::once(stop).chain(late).map(silt_log::EndMark::last)))
 }
 
 /// The version at the start of each prompt: its mark, and with it what the
@@ -1761,6 +1763,56 @@ mod tests {
         fn text(&mut self, base: Base) -> Option<String> {
             panic!("{base} was read again")
         }
+    }
+
+    /// Where a turn ended as it was found before the marks kept it, from the log.
+    fn turn_end_in_log(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier) -> Option<Frontier> {
+        let graph = family.graph();
+        let (from, to) = (graph.version_vector(start), graph.version_vector(next));
+        let within =
+            |delta: &&Delta| delta.thread == thread && !from.contains(delta.span.first()) && to.contains(delta.span.first());
+        let in_turn: Vec<&Delta> = family.log().iter().filter(within).collect();
+        let stop =
+            in_turn.iter().position(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. })))?;
+        let late = in_turn[stop + 1..]
+            .iter()
+            .copied()
+            .filter(|delta| matches!(delta.author, Author::Agent { .. } | Author::Agents { .. }));
+        Some(graph.minimize(std::iter::once(in_turn[stop]).chain(late).map(|delta| delta.span.last())))
+    }
+
+    #[test]
+    fn a_turns_end_read_from_the_marks_is_where_the_log_says_it_ended_with_a_delta_concurrent_with_the_next_prompt() {
+        use silt_log::SessionRef;
+        use silt_types::ActorId;
+        let (mine, theirs, thread) = (ActorId(1), ActorId(2), ThreadId(1));
+        let session = SessionRef { agent: "claude".into(), id: "s".into() };
+        let agent = Author::Agent { agent: "claude".into(), session: "s".into(), tool_use_id: None };
+        let mut family = Family::new();
+        let mut add = |actor: ActorId, author: Author, parents: Frontier, op: Op| {
+            let delta = family.delta(actor, thread, author, 0, parents, op);
+            family.apply(delta.clone(), &mut Unreadable).expect("applies");
+            Frontier::single(delta.span.last())
+        };
+        let mark = |mark: TurnMark| Op::Conv(ConvOp::Turn { session: session.clone(), mark });
+        let said = |text: &str| Op::Conv(ConvOp::Title(text.into()));
+        let prompt = add(mine, Author::User, Frontier::root(), mark(TurnMark::PromptSubmitted));
+        let worked = add(mine, agent.clone(), prompt.clone(), said("working"));
+        let stopped = add(mine, Author::User, worked, mark(TurnMark::Stopped));
+        let late = add(mine, agent.clone(), stopped.clone(), said("late"));
+        // Another device's agent, after the stop and concurrent with the next prompt.
+        let concurrent = add(theirs, agent.clone(), stopped.clone(), said("elsewhere"));
+        let again = add(mine, Author::User, late.clone(), mark(TurnMark::PromptSubmitted));
+        let stopped_again = add(mine, Author::User, again.clone(), mark(TurnMark::Stopped));
+        let mut both = stopped_again.clone();
+        both.insert(concurrent.ids()[0]);
+        let after_both = add(mine, agent.clone(), both, said("after"));
+        let head = family.thread_head(thread);
+        for (start, next) in [(&prompt, &again), (&again, &head), (&prompt, &head), (&stopped, &after_both)] {
+            assert_eq!(turn_end(&family, thread, start, next), turn_end_in_log(&family, thread, start, next));
+        }
+        assert_eq!(turn_end(&family, thread, &prompt, &again), Some(late), "the concurrent delta is no part of it");
+        assert!(!family.thread_marks(thread).expect("marked").ends().is_empty());
     }
 
     #[tokio::test]

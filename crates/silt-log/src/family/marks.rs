@@ -27,6 +27,27 @@ pub struct ThreadMarks {
     prompts: Vec<DeltaId>,
     /// [`thread_digest`] of its deltas.
     digest: u64,
+    /// Its stop marks and its agents' deltas, in the log's order: where
+    /// each turn ended, found without the log (#852).
+    ends: Vec<EndMark>,
+}
+
+/// A delta of a thread that may end one of its turns: a stop mark, or an
+/// agent's delta, which a turn's end takes in when it comes after the turn's
+/// stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndMark {
+    pub first: DeltaId,
+    pub last: Lamport,
+    pub stop: bool,
+    /// Whether an agent made it.
+    pub agent: bool,
+}
+
+impl EndMark {
+    pub fn last(&self) -> DeltaId {
+        DeltaId::new(self.first.actor, self.last)
+    }
 }
 
 impl ThreadMarks {
@@ -48,6 +69,11 @@ impl ThreadMarks {
     /// The thread's deltas told in a number, whatever order they came in.
     pub fn digest(&self) -> u64 {
         self.digest
+    }
+
+    /// Its stop marks and its agents' deltas, in the log's order.
+    pub fn ends(&self) -> &[EndMark] {
+        &self.ends
     }
 }
 
@@ -228,6 +254,7 @@ impl Marks {
         }
         for thread in self.threads.values_mut() {
             thread.prompts.shrink_to_fit();
+            thread.ends.shrink_to_fit();
         }
     }
 
@@ -245,6 +272,12 @@ impl Marks {
             } else {
                 thread.scanned = true;
             }
+        }
+        let stop = matches!(delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. }));
+        let agent = matches!(delta.author, Author::Agent { .. } | Author::Agents { .. });
+        if stop || agent {
+            let end = EndMark { first: delta.span.first(), last: delta.span.last().lamport, stop, agent };
+            self.threads.entry(delta.thread).or_default().ends.push(end);
         }
         if let Some(inode) = delta.op.touched_inode(delta.span.first()) {
             self.touches.push(Touch { first: delta.span.first(), last: delta.span.last().lamport, inode });
