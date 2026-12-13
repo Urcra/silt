@@ -163,8 +163,13 @@ function useFollow(scroll: RefObject<HTMLElement | null>, watched: RefObject<HTM
   useEffect(() => {
     const element = scroll.current
     if (!element || typeof ResizeObserver === 'undefined') return
+    // Only scrolling up leaves the bottom: rows growing as they're measured move the page down too (the browser's
+    // scroll anchoring), and that scroll arrives before the growth is seen here.
+    let top = element.scrollTop
     const onScroll = () => {
-      if (landed.current) atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 120
+      const near = element.scrollHeight - element.scrollTop - element.clientHeight < 120
+      if (landed.current) atBottom.current = element.scrollTop < top ? near : atBottom.current || near
+      top = element.scrollTop
     }
     element.addEventListener('scroll', onScroll, { passive: true })
     const grown = new ResizeObserver(() => {
