@@ -1831,7 +1831,7 @@ mod tests {
         log.start().await.expect("starts");
         log.join(Side::Agent).await;
         log.join(Side::Files).await;
-        let (_, files_role) = crate::sides::Role::pair(&log, &agent_events, &files_events);
+        let (_, files_role) = crate::sides::Role::pair(&log, (&agent_events, &agent_events), (&files_events, &files_events));
         Core::load_behind(front, store, ActorId(1), data, files_events, Some(files_role)).await.expect("loads")
     }
 

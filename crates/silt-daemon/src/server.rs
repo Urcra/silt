@@ -154,8 +154,8 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
     // Without a turn, so hooks capturing meanwhile don't wait on a long
     // load; what they store is taken in at the first turn.
     let (role, files_role) = match &files {
-        Some(((files_events, _), _)) => {
-            let (agents, files) = Role::pair(&log, &events, files_events);
+        Some(((files_events, _), files_views)) => {
+            let (agents, files) = Role::pair(&log, (&events, &views.sender), (files_events, &files_views.sender));
             (Some(agents), Some(files))
         }
         None => (None, None),
