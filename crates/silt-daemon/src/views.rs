@@ -1311,6 +1311,11 @@ impl Only<'_> {
 
 /// A file's counts and size, as its part of the diff has them.
 pub(crate) fn diff_stat(change: &FileChange) -> DiffStat {
+    one_sided_stat(change).unwrap_or_else(|| rendered_stat(change))
+}
+
+/// [`diff_stat`] counted from the change's rendered diff.
+fn rendered_stat(change: &FileChange) -> DiffStat {
     let rendered = render_diff(std::slice::from_ref(change));
     let (mut added, mut removed) = (0, 0);
     // Past the headers, a line's first character says what it is.
@@ -1337,6 +1342,60 @@ pub(crate) fn diff_stat(change: &FileChange) -> DiffStat {
     }
 }
 
+/// What [`similar`] writes after a last line without one's end.
+const NO_NEWLINE: &str = "\n\\ No newline at end of file\n";
+
+/// [`diff_stat`] of a file added or removed whole, counted as its diff
+/// would render without rendering it: every line of one side, signed. A
+/// diff of 190,000 files written rendered 1.3 GB to count them.
+fn one_sided_stat(change: &FileChange) -> Option<DiffStat> {
+    if change.binary || change.unrecorded().is_some() || change.not_kept.is_some() {
+        return None;
+    }
+    let (text, added) = match (change.old_text.is_empty(), change.new_text.is_empty()) {
+        (true, false) => (&change.new_text, true),
+        (false, true) => (&change.old_text, false),
+        _ => return None,
+    };
+    let mut header = String::new();
+    let (old_name, new_name) = render_header(change, &mut header);
+    let (mut lines, mut counted, mut at_start, mut body) = (0_usize, 0_u32, true, 0_usize);
+    // Lines end at `\n`, `\r` or `\r\n`, as `similar` splits them; a stat
+    // counts those of the rendered diff that start with a sign, so a line
+    // after one ending at a lone `\r` doesn't count.
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = match memchr::memchr2(b'\n', b'\r', &bytes[start..]) {
+            Some(at) if bytes[start + at] == b'\r' && bytes.get(start + at + 1) == Some(&b'\n') => start + at + 2,
+            Some(at) => start + at + 1,
+            None => bytes.len(),
+        };
+        lines += 1;
+        counted += u32::from(at_start);
+        at_start = bytes[end - 1] == b'\n';
+        body += 1 + end - start;
+        if !matches!(bytes[end - 1], b'\n' | b'\r') {
+            body += NO_NEWLINE.len();
+        }
+        start = end;
+    }
+    let range = if lines == 1 { "1".to_owned() } else { format!("1,{lines}") };
+    let hunk = if added { format!("@@ -0,0 +{range} @@\n") } else { format!("@@ -{range} +0,0 @@\n") };
+    let files = format!("--- {old_name}\n+++ {new_name}\n");
+    Some(DiffStat {
+        path: change.path().to_owned(),
+        old_path: change.new_path.as_ref().and(change.old_path.clone()).filter(|old| Some(old) != change.new_path.as_ref()),
+        added: if added { counted } else { 0 },
+        removed: if added { 0 } else { counted },
+        binary: false,
+        size: (header.len() + files.len() + hunk.len() + body) as u64,
+        unrecorded: None,
+        not_kept: None,
+        seen: None,
+    })
+}
+
 /// The page of `items` that `files` asks for, or all of them.
 fn page_of<T>(items: Vec<T>, files: Option<FilePage>) -> Vec<T> {
     match files {
@@ -1349,16 +1408,7 @@ fn page_of<T>(items: Vec<T>, files: Option<FilePage>) -> Vec<T> {
 pub(crate) fn render_diff(changes: &[FileChange]) -> String {
     let mut out = String::new();
     for change in changes {
-        let shown = change.path();
-        let (old, new) = (change.old_path.as_deref().unwrap_or(shown), change.new_path.as_deref().unwrap_or(shown));
-        out.push_str(&format!("diff --git a/{old} b/{new}\n"));
-        if let (Some(old), Some(new)) = (&change.old_path, &change.new_path)
-            && old != new
-        {
-            out.push_str(&format!("rename from {old}\nrename to {new}\n"));
-        }
-        let old_name = change.old_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("a/{path}"));
-        let new_name = change.new_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("b/{path}"));
+        let (old_name, new_name) = render_header(change, &mut out);
         let named = if change.new_path.is_some() { &new_name } else { &old_name };
         if let Some(sizes) = change.unrecorded() {
             out.push_str(&format!("Unrecorded file {named}: {}\n", sizes.shown()));
@@ -1372,6 +1422,22 @@ pub(crate) fn render_diff(changes: &[FileChange]) -> String {
         }
     }
     out
+}
+
+/// Writes a change's `diff --git` line, and its rename's, and returns the
+/// names its two sides are shown by.
+fn render_header(change: &FileChange, out: &mut String) -> (String, String) {
+    let shown = change.path();
+    let (old, new) = (change.old_path.as_deref().unwrap_or(shown), change.new_path.as_deref().unwrap_or(shown));
+    out.push_str(&format!("diff --git a/{old} b/{new}\n"));
+    if let (Some(old), Some(new)) = (&change.old_path, &change.new_path)
+        && old != new
+    {
+        out.push_str(&format!("rename from {old}\nrename to {new}\n"));
+    }
+    let old_name = change.old_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("a/{path}"));
+    let new_name = change.new_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("b/{path}"));
+    (old_name, new_name)
 }
 
 /// A diff base that is a commit in the clone rather than a version of the
@@ -1606,6 +1672,45 @@ mod tests {
             let paths = ("lib/old/name.rs", "lib/new.rs");
             let again = counted_stats(vec![change(old, new, paths)], &mut Unreadable).remove(0);
             assert_eq!(again, diff_stat(&change(old, new, paths).read(&mut texts)), "{old:?} to {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_added_or_removed_whole_counts_as_its_rendered_diff_does() {
+        let pieces = ["a", "bc", "\n", "\r", "\r\n", "é", " ", "+", "@@ x"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..5000 {
+            let len = next() % 14;
+            let text: String = (0..len).map(|_| pieces[(next() % pieces.len() as u64) as usize]).collect();
+            if text.is_empty() {
+                continue;
+            }
+            let (old_path, new_path) = match case % 3 {
+                0 => (None, Some("src/new.rs".to_owned())),
+                1 => (Some("src/old.rs".to_owned()), None),
+                _ => (Some("src/old.rs".to_owned()), Some("lib/moved.rs".to_owned())),
+            };
+            let removed = case % 3 == 1 || (case % 3 == 2 && case % 2 == 0);
+            let change = FileChange {
+                inode: None,
+                old_path,
+                new_path,
+                old_text: if removed { text.clone() } else { String::new() },
+                new_text: if removed { String::new() } else { text.clone() },
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            };
+            assert_eq!(one_sided_stat(&change), Some(rendered_stat(&change)), "{text:?}, removed: {removed}");
         }
     }
 
