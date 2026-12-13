@@ -1,0 +1,1 @@
+- A daemon left alone gives memory back: a thread's family is let go of once nobody has viewed it for five minutes, unless an agent is working in it or it has changes still to push or record. Switching between threads viewed recently is as quick as before; coming back to one after longer loads it again ([ADR 0205](docs/adr/0205-a-family-nobody-views-is-let-go-of.md)).
