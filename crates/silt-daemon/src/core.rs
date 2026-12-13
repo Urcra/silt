@@ -4969,8 +4969,12 @@ fn settled(mtime_ns: i64, now_ms: i64) -> bool {
 /// read long enough after to tell a write since by its modification time:
 /// later than the file system's time stamps tell apart, as a stamp of whole
 /// seconds says they're coarse, and with room for the clock's own steps.
+/// Fine stamps still come from a clock that only ticks, and lags the one
+/// `reading_ns` is read from by up to a tick: a jiffy on Linux (10 ms at
+/// most), the timer's 15.6 ms on Windows. A write in the same tick as the
+/// one hashed would keep its stamp, so the margin is well past both.
 fn hashed_long_after(mtime_ns: i64, reading_ns: i64) -> bool {
-    const FINE_NS: i64 = 20_000_000;
+    const FINE_NS: i64 = 50_000_000;
     const COARSE_NS: i64 = 2_000_000_000;
     let apart = if mtime_ns % 1_000_000_000 == 0 { COARSE_NS } else { FINE_NS };
     mtime_ns != 0 && reading_ns.saturating_sub(mtime_ns) > apart
@@ -5569,12 +5573,12 @@ mod tests {
     }
 
     /// A thread over a repository holding `a.txt`, whose checkout's file
-    /// was written `ago`, as by git for a fork, then checked by a
+    /// is stamped `written`, as by git for a fork, then checked by a
     /// materialize: what it hashed is trusted only on a watch that hears of
     /// a change since, and a change since is still recorded (#700).
     async fn hashed_by_materialize(
         watchers: Option<Arc<crate::watch::Watchers>>,
-        ago: Duration,
+        written: std::time::SystemTime,
     ) -> (Core, CheckoutId, PathBuf, tempfile::TempDir, tempfile::TempDir) {
         let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
         git(repo.path(), &["init", "-q", "-b", "main"]);
@@ -5588,7 +5592,6 @@ mod tests {
         let id = created.checkout_id;
         let root = core.checkout(id).expect("held").record.path.clone();
         let file = root.join("a.txt");
-        let written = std::time::SystemTime::now() - ago;
         std::fs::File::options().write(true).open(&file).expect("opens").set_modified(written).expect("touches");
         let family = &core.families[&created.family];
         let view = family.thread_view(created.thread);
@@ -5616,8 +5619,10 @@ mod tests {
     #[test]
     fn a_file_is_trusted_as_hashed_only_when_read_later_than_its_time_stamps_tell_apart() {
         let reading = 1_800_000_000_123_456_789_i64;
-        assert!(!hashed_long_after(reading - 10_000_000, reading), "within fine time stamps' step");
-        assert!(hashed_long_after(reading - 30_000_000, reading));
+        assert!(!hashed_long_after(reading - 16_000_000, reading), "within a Windows timer tick");
+        assert!(!hashed_long_after(reading - 40_000_000, reading), "within the margin");
+        assert!(hashed_long_after(reading - 60_000_000, reading));
+        assert!(!hashed_long_after(reading + 1_000_000_000, reading), "stamped ahead of the clock");
         let whole = 1_800_000_000_000_000_000_i64;
         assert!(!hashed_long_after(whole, whole + 1_500_000_000), "time stamps of whole seconds");
         assert!(hashed_long_after(whole, whole + 3_000_000_000));
@@ -5626,7 +5631,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_a_materialize_hashed_is_trusted_on_a_watch_and_a_change_since_is_still_recorded() {
-        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), LONG_AGO).await;
+        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), long_ago()).await;
         assert!(core.hashed_ours.get(&id).is_some_and(|ours| ours.contains_key("a.txt")), "hashed long after it was written");
         core.changed(id, vec![root.clone()], Instant::now(), true).await;
         assert!(!core.settling.contains(&id), "nothing left to read again once settled");
@@ -5641,7 +5646,7 @@ mod tests {
     async fn what_a_materialize_hashed_waits_to_settle_on_a_polled_checkout_or_one_not_watched() {
         for watchers in [Some(crate::watch::Watchers::polling()), None] {
             let polled = watchers.is_some();
-            let (mut core, id, root, _data, _repo) = hashed_by_materialize(watchers, LONG_AGO).await;
+            let (mut core, id, root, _data, _repo) = hashed_by_materialize(watchers, long_ago()).await;
             core.changed(id, vec![root.clone()], Instant::now(), true).await;
             assert!(core.settling.contains(&id), "read again once settled, polled: {polled}");
             let named = core.list_changes(id, vec![root.join("a.txt")]).await.expect("lists");
@@ -5650,11 +5655,13 @@ mod tests {
     }
 
     /// Long before a materialize hashes it, as git writes a fork's files.
-    const LONG_AGO: Duration = Duration::from_secs(1);
+    fn long_ago() -> std::time::SystemTime {
+        std::time::SystemTime::now() - Duration::from_secs(1)
+    }
 
     #[tokio::test]
     async fn a_file_named_as_a_materialize_hashed_it_is_not_read_again_and_a_change_since_is() {
-        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), LONG_AGO).await;
+        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), long_ago()).await;
         let file = root.join("a.txt");
         let named = core.list_changes(id, vec![file.clone()]).await.expect("lists");
         assert!(named.worklist.is_empty(), "as hashed: {:?}", named.worklist);
@@ -5667,7 +5674,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_named_as_hashed_right_after_it_was_written_is_still_read() {
-        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), Duration::ZERO).await;
+        // Stamped ahead of the clock, so the hash can't be long after the
+        // stamp however slowly the machine gets to it (#858): stamped now,
+        // a slow runner hashed it past the margin and rightly trusted it.
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(60);
+        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), ahead).await;
         assert!(core.hashed_ours.get(&id).is_none_or(|ours| ours.is_empty()), "too soon to tell a write since apart");
         let named = core.list_changes(id, vec![root.join("a.txt")]).await.expect("lists");
         assert_eq!(named.worklist, ["a.txt"]);
