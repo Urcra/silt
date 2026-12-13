@@ -869,7 +869,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: REAL_IDLE,
-        measures: "CPU of the daemon with nothing more to do once a search read every family, over 10 s",
+        measures: "CPU of the daemon over 10 s once it settled after the search: what starting left it to do done, as adopting the stores of memory a data dir moved with",
         dev: Limit::CoreShare(0.006),
         cloud: Limit::CoreShare(0.012),
         ci: Limit::CoreShare(0.012),
