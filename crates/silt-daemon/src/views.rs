@@ -743,11 +743,11 @@ impl Core {
         let mut compared = self.files_compared(family_id, family, before, after, Only::default(), hidden);
         // A turn's files whose paths stayed were read off the turn with its
         // comparison (#852).
-        let read_apart = hidden.is_none().then(|| self.turn_compared.changes(family_id, before, after)).flatten();
+        let read_apart = hidden.is_none().then(|| self.turn_compared.take_changes(family_id, before, after)).flatten();
         let mut changed = match read_apart {
             Some(changes) => {
                 compared.retain(|compared| compared.old_path != compared.new_path);
-                let mut changed = changes.to_vec();
+                let mut changed = changes;
                 if compared.len() + changed.len() <= crate::diff_kept::COUNTED_IN_TURN {
                     changed.extend(self.changes_compared(family, before, after, None, hidden, compared));
                     changed.sort_by(|a, b| a.path().cmp(b.path()));

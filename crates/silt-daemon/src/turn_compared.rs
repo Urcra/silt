@@ -52,7 +52,10 @@ pub(crate) struct Apart {
 struct Kept {
     key: Key,
     compared: Arc<Vec<Compared>>,
-    changes: Arc<Vec<ChangeToRead>>,
+    /// Taken by the count they're for: they hold the files' texts, which
+    /// after a checkout rewriting 20,000 files was most of the daemon's
+    /// memory while kept.
+    changes: std::sync::Mutex<Option<Vec<ChangeToRead>>>,
 }
 
 #[derive(Default)]
@@ -71,8 +74,16 @@ impl TurnCompared {
     }
 
     /// Those of them whose paths stayed and content changed, read.
-    pub(crate) fn changes(&self, family: FamilyId, from: &VersionVector, to: &VersionVector) -> Option<&Arc<Vec<ChangeToRead>>> {
-        self.find(family, from, to).map(|kept| &kept.changes)
+    /// Those of them whose paths stayed and content changed, read, taken
+    /// by the count they were read for.
+    pub(crate) fn take_changes(&self, family: FamilyId, from: &VersionVector, to: &VersionVector) -> Option<Vec<ChangeToRead>> {
+        self.find(family, from, to)?.changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Whether they're kept with those changes still to count.
+    fn kept_to_count(&self, family: FamilyId, from: &VersionVector, to: &VersionVector) -> bool {
+        self.find(family, from, to)
+            .is_some_and(|kept| kept.changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some())
     }
 
     fn find(&self, family: FamilyId, from: &VersionVector, to: &VersionVector) -> Option<&Kept> {
@@ -84,7 +95,7 @@ impl TurnCompared {
         if self.kept.len() >= KEPT {
             self.kept.remove(0);
         }
-        self.kept.push(Kept { key, compared: Arc::new(compared), changes: Arc::new(changes) });
+        self.kept.push(Kept { key, compared: Arc::new(compared), changes: std::sync::Mutex::new(Some(changes)) });
     }
 
     /// Forgets what's kept of `family`, let go of.
@@ -107,7 +118,15 @@ impl Core {
     /// A whole thread's diff from where it started is compared the same way:
     /// counting the heaviest's again took two seconds of the files' side
     /// each time its Changes opened (#766).
-    fn to_compare(&self, thread: &str, turns: TurnRange, base: Option<&str>, hide: Hide) -> Option<(Key, ThreadId)> {
+    /// For stats, compared again once the changes read with them were counted.
+    fn to_compare(
+        &self,
+        thread: &str,
+        turns: TurnRange,
+        base: Option<&str>,
+        hide: Hide,
+        for_stats: bool,
+    ) -> Option<(Key, ThreadId)> {
         if (turns.turn.is_none() && turns.to_turn.is_some()) || base.is_some() || hide.any() {
             return None;
         }
@@ -120,7 +139,11 @@ impl Core {
         let DiffRange::Versions { from, to } = diff_range(family, thread, turns, None).ok()? else {
             return None;
         };
-        if self.turn_compared.kept(family_id, &from, &to).is_some() {
+        let kept = match for_stats {
+            true => self.turn_compared.kept_to_count(family_id, &from, &to),
+            false => self.turn_compared.kept(family_id, &from, &to).is_some(),
+        };
+        if kept {
             return None;
         }
         Some((Key { family: family_id, from, to }, thread))
@@ -138,7 +161,7 @@ impl Core {
             | Request::DiffTurns { thread, turn, to_turn, base, hide_git, hide_others, .. }
             | Request::ThreadSeen { thread, turn, to_turn, base, hide_git, hide_others } => {
                 let hide = Hide { git: *hide_git, others: *hide_others };
-                self.to_compare(thread, TurnRange { turn: *turn, to_turn: *to_turn }, base.as_deref(), hide)
+                self.to_compare(thread, TurnRange { turn: *turn, to_turn: *to_turn }, base.as_deref(), hide, false)
             }
             _ => None,
         };
@@ -164,7 +187,7 @@ impl Core {
         page: &StatsPage,
         reply: &mut Option<oneshot::Sender<Response>>,
     ) -> bool {
-        let Some((key, _)) = self.to_compare(thread, turns, base, hide) else {
+        let Some((key, _)) = self.to_compare(thread, turns, base, hide, true) else {
             return false;
         };
         let parked = match reply.take() {
