@@ -1213,7 +1213,7 @@ impl Core {
         }
         if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others, page } = request {
             let hide = Hide { git: hide_git, others: hide_others };
-            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, reply);
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, Some(reply));
         }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();

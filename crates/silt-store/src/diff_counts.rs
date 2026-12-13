@@ -61,9 +61,10 @@ impl DiffCounts {
                 let places = vec!["?"; batch.len()].join(",");
                 let mut statement = connection
                     .prepare_cached(&format!("SELECT sides, added, removed, hunks FROM diff_counts WHERE sides IN ({places})"))?;
-                let rows = statement.query_map(rusqlite::params_from_iter(batch.iter().map(|&index| keys[index].as_slice())), |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, counted(row.get(1)?, row.get(2)?, row.get(3)?)))
-                })?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(batch.iter().map(|&index| keys[index].as_slice())), |row| {
+                        Ok((row.get::<_, Vec<u8>>(0)?, counted(row.get(1)?, row.get(2)?, row.get(3)?)))
+                    })?;
                 rows.collect::<rusqlite::Result<std::collections::HashMap<Vec<u8>, Option<KeptCount>>>>()
             });
             let found = found.unwrap_or_default();
@@ -141,8 +142,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = crate::Store::open(dir.path()).await.expect("opens");
         let counts = store.diff_counts();
-        let kept: Vec<([u8; 32], KeptCount)> =
-            (0..2500).map(|n| (key(n), KeptCount { added: n, removed: n / 2, hunks: (n % 3 != 0).then_some(u64::from(n) * 10) })).collect();
+        let kept: Vec<([u8; 32], KeptCount)> = (0..2500)
+            .map(|n| (key(n), KeptCount { added: n, removed: n / 2, hunks: (n % 3 != 0).then_some(u64::from(n) * 10) }))
+            .collect();
         counts.keep(&kept).expect("keeps");
         let mut asked: Vec<[u8; 32]> = kept.iter().map(|(key, _)| *key).collect();
         asked.extend([key(9999), key(7)]);

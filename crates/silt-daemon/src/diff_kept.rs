@@ -243,18 +243,22 @@ impl Core {
         base: Option<&str>,
         hide: Hide,
         page: StatsPage,
-        reply: oneshot::Sender<Response>,
+        reply: Option<oneshot::Sender<Response>>,
     ) {
         let thread = match self.find_thread(thread) {
             Ok(thread) => thread,
             Err(error) => {
-                let _ = reply.send(to_response::<()>(Err(error)));
+                if let Some(reply) = reply {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
                 return;
             }
         };
         // Against a branch, the diff is of git's state, which no delta tells of.
         if base.and_then(git_base).is_some() {
-            let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            if let Some(reply) = reply {
+                let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            }
             return;
         }
         let asked = Asked {
@@ -266,7 +270,9 @@ impl Core {
         };
         let family_id = self.thread_records()[&thread].family;
         let Some(family) = self.families.get(&family_id) else {
-            let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            if let Some(reply) = reply {
+                let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            }
             return;
         };
         // What's known of the log without reading it whole, which for a long
@@ -283,18 +289,20 @@ impl Core {
             if grown_only && fresh_for(kept.at.elapsed(), &page) && added_no_diff {
                 (kept.len, kept.last) = (len, last);
                 let counted = kept.answer.clone();
-                let _ = reply.send(self.counted_answer(&counted, &page));
+                if let Some(reply) = reply {
+                    let _ = reply.send(self.counted_answer(&counted, &page));
+                }
                 return;
             }
         }
         if let Some(waiting) = self.kept_stats.waiting.get_mut(&asked) {
-            waiting.push((page, reply));
+            waiting.extend(reply.map(|reply| (page, reply)));
             return;
         }
         // Counted before the daemon started, of the log as it is: answered now.
         // Counted a while ago, they're counted again behind the answer, for
         // what a diff reads outside the log, as whether a blob was kept.
-        let mut reply = Some(reply);
+        let mut reply = reply;
         let on_disk = on_disk_path(&self.data_dir, &asked);
         if let Some((stats, age)) = read_on_disk(&on_disk, family_id, len, last) {
             self.pulse.note("stats_kept_on_disk", stats.len() as u64);
@@ -369,6 +377,27 @@ impl Core {
             },
             move |stats| Done::Counted(Box::new((counting, stats))),
         );
+    }
+
+    /// Counts `thread`'s Changes as a page first asks for them, the whole
+    /// thread's and its last turn's, with no one waiting: an agent's turn
+    /// just ended, so the page opens with them counted (ADR 0206). Counted
+    /// off the turn as any large diff is, from the counts kept by pair.
+    pub(crate) fn count_ahead(&mut self, thread: ThreadId) {
+        let Some(family_id) = self.thread_records().get(&thread).map(|record| record.family) else {
+            return;
+        };
+        let Some(family) = self.families.get(&family_id) else {
+            return;
+        };
+        let last = crate::views::prompt_marks(family, thread).len();
+        let page = StatsPage { offset: 0, limit: Some(StatsPage::FIRST), filter: None };
+        let id = thread.to_string();
+        self.pulse.count("counted_ahead", 1);
+        self.diff_stats_asked(&id, TurnRange::default(), None, Hide::default(), page.clone(), None);
+        if last > 0 {
+            self.diff_stats_asked(&id, TurnRange { turn: Some(last), to_turn: None }, None, Hide::default(), page, None);
+        }
     }
 
     /// Answers those waiting for stats counted off the turn, and keeps them
@@ -601,6 +630,36 @@ mod tests {
             let page = page_of(pair.ask(asked(&pair, all)).await);
             assert_eq!(page.totals.files, many as u64, "README.md was touched, and is as it was");
             assert!(page.stats.iter().all(|stat| stat.path.starts_with('f')), "{:?}", page.stats);
+        });
+    }
+
+    #[test]
+    fn an_agents_turn_end_counts_its_threads_changes_before_a_page_asks() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            assert_eq!(pair.files.kept_stats.counted(), 0, "nothing's counted while the turn goes on");
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            assert_eq!(pair.files.kept_stats.counted(), 2, "the thread's Changes and its turn's");
+
+            let page = page_of(pair.ask(asked(&pair, StatsPage::default())).await);
+            assert_eq!(page.stats.iter().map(|stat| stat.path.as_str()).collect::<Vec<_>>(), ["one.txt"]);
+            let thread = pair.thread.to_string();
+            let turn = Request::DiffStats {
+                thread,
+                turn: Some(1),
+                to_turn: None,
+                base: None,
+                hide_git: false,
+                hide_others: false,
+                page: StatsPage::default(),
+            };
+            let turned = page_of(pair.ask(turn).await);
+            assert_eq!(turned.stats.iter().map(|stat| stat.path.as_str()).collect::<Vec<_>>(), ["one.txt"]);
+            assert_eq!(pair.files.kept_stats.counted(), 2, "both answered from what was counted ahead");
         });
     }
 

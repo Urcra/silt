@@ -1203,8 +1203,12 @@ pub(crate) fn counted_stats(
     };
     let mut fresh = Vec::new();
     if let Some(kept) = kept {
-        let missing: Vec<(usize, Sides)> =
-            keys.iter().zip(&known).enumerate().filter_map(|(at, (key, known))| Some((at, (*key)?)).filter(|_| known.is_none())).collect();
+        let missing: Vec<(usize, Sides)> = keys
+            .iter()
+            .zip(&known)
+            .enumerate()
+            .filter_map(|(at, (key, known))| if known.is_none() { Some((at, (*key)?)) } else { None })
+            .collect();
         let read = kept.read_many(&missing.iter().map(|(_, sides)| sides_key(sides)).collect::<Vec<_>>());
         for ((at, sides), read) in missing.into_iter().zip(read) {
             if let Some(read) = read {
@@ -1683,6 +1687,39 @@ mod tests {
         fn text(&mut self, base: Base) -> Option<String> {
             panic!("{base} was read again")
         }
+    }
+
+    #[tokio::test]
+    async fn counts_kept_in_the_store_are_read_rather_than_the_texts_after_a_restart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = silt_store::Store::open(dir.path()).await.expect("opens");
+        let base = |byte: u8| Base::Git(GitOid([byte; 20]));
+        let mut texts: HashMap<Base, String> = HashMap::new();
+        texts.insert(base(1), "one\ntwo\nthree\n".into());
+        texts.insert(base(2), "one\n2\nthree\nfour".into());
+        let change = |old: u8, new: u8| ChangeToRead {
+            change: FileChange {
+                inode: None,
+                old_path: Some("src/a.rs".to_owned()),
+                new_path: Some("src/a.rs".to_owned()),
+                old_text: String::new(),
+                new_text: String::new(),
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            },
+            old: Some(FileView::GitText(GitOid([old; 20]))),
+            new: Some(FileView::GitText(GitOid([new; 20]))),
+        };
+        let counted = counted_stats(vec![change(1, 2)], &mut texts, Some(store.diff_counts()));
+        // A restart: nothing held in memory.
+        COUNTED.lock().expect("not poisoned").clear();
+        let again = counted_stats(vec![change(1, 2)], &mut Unreadable, Some(store.diff_counts()));
+        assert_eq!(again, counted);
+        assert_eq!((again[0].added, again[0].removed), (2, 1));
     }
 
     #[test]
