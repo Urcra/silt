@@ -193,8 +193,18 @@ impl Core {
             .into_iter()
             .filter(|family| remotes.contains_key(family))
             .partition(|family| self.pulls.behind(*family, self.syncs.get(family).map_or(0, ClientSync::pulled)));
-        // Read once each: how long since a family was used moves while sorting.
-        behind.sort_by_cached_key(|family| self.families.unused_for(family));
+        // The families used a moment ago first, then those with the most
+        // left to pull: the longest to fetch when someone asks for one, and
+        // most often a person's main work, while a short one comes in at
+        // once when asked (#766). Read once each: they move while sorting.
+        behind.sort_by_cached_key(|family| {
+            let left = self
+                .pulls
+                .server_seq
+                .get(family)
+                .map_or(0, |seq| seq.saturating_sub(self.syncs.get(family).map_or(0, ClientSync::pulled)));
+            (self.families.unused_for(family) >= USED_LATELY, std::cmp::Reverse(left))
+        });
         behind.truncate(PULLS_CATCHING_UP.saturating_sub(catching_up));
         for family in behind {
             if let Some(remote) = remotes.remove(&family) {
@@ -1343,6 +1353,9 @@ enum Behind {
     Yes,
     No,
 }
+
+/// A family used this recently is pulled ahead of the rest of a first sync.
+const USED_LATELY: Duration = Duration::from_secs(5);
 
 /// Most pulls under way at once of families the server holds more of than
 /// this machine: on a new machine, every family (#665).
