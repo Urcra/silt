@@ -1250,7 +1250,10 @@ impl Core {
             // A sandboxed run's hooks capture as anyone's do, once its token
             // shows it's a run Silt started (ADR 0093).
             if let Request::Hook { event, input } = *asking {
-                let answer = match self.run_thread(&token).await {
+                let since = std::time::Instant::now();
+                let run = self.run_thread(&token).await;
+                self.pulse.note_since("hook_token_ms", since);
+                let answer = match run {
                     // Only for its own thread's sessions: another's would hand
                     // it that thread's messages, and mark the session for others.
                     Ok(thread) if self.hook_session_elsewhere(&input, &thread) => {

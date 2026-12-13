@@ -484,6 +484,7 @@ impl Core {
         if isolated && head.is_none() {
             return Err(CoreError::Invalid("an isolated checkout needs at least one commit".into()));
         }
+        let since = std::time::Instant::now();
         let files: Vec<ImportFile> = match head {
             Some(commit) => repo
                 .files_at(commit)?
@@ -493,6 +494,8 @@ impl Core {
                 .collect(),
             None => Vec::new(),
         };
+        self.pulse.note_since("place_files_ms", since);
+        let since = std::time::Instant::now();
         let thread = ThreadId(uuid::Uuid::now_v7().as_u128());
         let family_id = FamilyId(uuid::Uuid::now_v7().as_u128());
         let project = repo.project()?;
@@ -513,14 +516,20 @@ impl Core {
         self.register_thread(&record);
         self.threads.insert(thread, record);
 
+        self.pulse.note_since("place_records_ms", since);
+        let since = std::time::Instant::now();
         let mut family = Family::new();
         let deltas =
             import(&mut family, self.thread_actor(thread), thread, head.map(|commit| (commit, branch)), &files, now_ms())?;
+        self.pulse.note_since("place_import_ms", since);
+        let since = std::time::Instant::now();
         // Held projected here from its first delta on.
         let by = crate::log_hub::By { side: self.side, projected: true };
         self.log.commit(by, family_id, &deltas, self.store.append_deltas(family_id, &deltas)).await?;
         self.families.insert(family_id, family);
         self.announce_family(family_id, &deltas);
+        self.pulse.note_since("place_store_ms", since);
+        let since = std::time::Instant::now();
 
         let checkout_path = match head {
             Some(commit) if isolated => {
@@ -534,7 +543,11 @@ impl Core {
         let checkout = self.bind_checkout(thread, &checkout_path, isolated).await?;
         let checkout_id = checkout.id;
         self.start_checkout(checkout, BTreeMap::new())?;
+        self.pulse.note_since("place_checkout_ms", since);
+        let since = std::time::Instant::now();
         let listed = self.list_first(checkout_id, &files).await?;
+        self.pulse.note_since("place_list_ms", since);
+        let since = std::time::Instant::now();
         self.importing = !already_ran;
         // A daemon starts the agent once it knows what to read; a process
         // recording on its own has no later turn to read it in.
@@ -544,6 +557,7 @@ impl Core {
             (false, false) => self.capture_first_here(checkout_id, &listed).await,
         };
         self.importing = false;
+        self.pulse.note_since("place_capture_ms", since);
         scanned?;
 
         // `join("")` would add a trailing slash, which changes Claude's slug.
