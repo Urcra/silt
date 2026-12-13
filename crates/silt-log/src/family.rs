@@ -1312,7 +1312,7 @@ impl Family {
             return None;
         }
         let vv = self.graph.version_vector(at);
-        let inode = *self.tree().at(|id| vv.contains(id)).paths().get(path)?;
+        let inode = *self.tree().paths_at(&vv).get(path)?;
         self.file_at(inode, &vv)
     }
 
@@ -1320,7 +1320,7 @@ impl Family {
     /// its latest inserted character: `None` for a line wholly from git.
     /// `None` when no file was there, or one Silt never edited as text.
     pub fn lines_at(&self, path: &str, vv: &VersionVector, bases: &mut dyn BaseText) -> Option<Vec<(String, Option<DeltaId>)>> {
-        let inode = *self.tree().at(|id| vv.contains(id)).paths().get(path)?;
+        let inode = *self.tree().paths_at(vv).get(path)?;
         self.files
             .with(&inode, |state| {
                 let (source, content) = state.content_at(|id| vv.contains(id))?;
