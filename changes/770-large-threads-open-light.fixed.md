@@ -1,0 +1,1 @@
+- A very large thread opens lighter: a diff longer than a few screens, such as the one beside the conversation, draws only the files near the view, and a turn's line counts are asked for only once its line is in view.

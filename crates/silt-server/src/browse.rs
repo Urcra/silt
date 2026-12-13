@@ -618,8 +618,8 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
     let count = |value: i64| usize::try_from(value).unwrap_or(0);
     let at = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
     let kept = sqlx::query!(
-        r#"SELECT COALESCE(MAX(idx) + 1, 0) AS "total!: i64", COALESCE(MAX(changed), 0) AS "version!: i64"
-         FROM history_entries WHERE thread_id = ?"#,
+        r#"SELECT (SELECT COALESCE(MAX(idx) + 1, 0) FROM history_entries WHERE thread_id = ?1) AS "total!: i64",
+            (SELECT COALESCE(MAX(changed), 0) FROM history_entries WHERE thread_id = ?1) AS "version!: i64""#,
         id
     )
     .fetch_one(server.db())
@@ -677,7 +677,8 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
         entries.push(HistoryEntry { index: count(row.idx), rewound: row.rewound != 0, ..entry });
     }
     let tasks = sqlx::query_scalar!(
-        "SELECT entry FROM history_entries WHERE thread_id = ? AND idx < ? AND task = 1 ORDER BY idx",
+        "SELECT entry FROM history_entries INDEXED BY history_entries_tasks
+         WHERE thread_id = ? AND task = 1 AND idx < ? ORDER BY idx",
         id,
         from
     )
