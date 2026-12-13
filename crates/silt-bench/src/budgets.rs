@@ -171,6 +171,12 @@ pub const FOLDER_MEMORY: &str = "tree.folder.memory";
 pub const FOLDER_DISK: &str = "tree.folder.disk";
 pub const FOLDER_VIEW: &str = "tree.folder.view_wait";
 pub const FOLDER_RESTART: &str = "tree.folder.restart";
+pub const MANY_START: &str = "tree.many.start";
+pub const MANY_RECORDED: &str = "tree.many.recorded";
+pub const MANY_FILES_WAIT: &str = "tree.many.files_wait";
+pub const MANY_TRACKED_START: &str = "tree.many.tracked.start";
+pub const MANY_TRACKED_COUNTED: &str = "tree.many.tracked.counted";
+pub const MANY_TRACKED_FILES_WAIT: &str = "tree.many.tracked.files_wait";
 pub const REAL_START_AGENT: &str = "real.start.agent";
 pub const REAL_START_FILES: &str = "real.start.files";
 pub const REAL_OPEN_SMALL: &str = "real.open.small";
@@ -290,6 +296,8 @@ const TREES_FIXED: &str = "until the stage 1 fixes of #324 land";
 /// What turns the two sides' budgets enforced (ADR 0169).
 const SIDES_FIXED: &str = "until the end of a large change is recorded a bounded number of files a turn (#599)";
 /// What turns the real-shaped store's budgets enforced (ADR 0175).
+/// What turns the folder of many files' budgets enforced.
+const MANY_FIXED: &str = "until a folder's first scan is written in fewer statements and never holds the files' side (#820)";
 const REAL_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0175)";
 /// What turns the busy machine's and the CLI's budgets enforced (ADR 0178).
 const BUSY_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0178)";
@@ -704,6 +712,54 @@ pub const BUDGETS: &[Budget] = &[
         cloud: Limit::Time(Duration::from_secs(2)),
         ci: Limit::Time(Duration::from_millis(1_300)),
         status: Status::Enforced,
+    },
+    Budget {
+        name: MANY_START,
+        measures: "a new thread's `StartSession` answered, in a folder of 20,000 small files in a repository with no commits",
+        dev: Limit::Time(Duration::from_millis(500)),
+        cloud: Limit::Time(Duration::from_secs(2)),
+        ci: Limit::Time(Duration::from_millis(1_300)),
+        status: Status::Pending(MANY_FIXED),
+    },
+    Budget {
+        name: MANY_RECORDED,
+        measures: "from asking for that thread until none of its files are left to record, and its Changes tab counts none, as they're its base",
+        dev: Limit::Time(Duration::from_secs(2)),
+        cloud: Limit::Time(Duration::from_secs(6)),
+        ci: Limit::Time(Duration::from_secs(5)),
+        status: Status::Pending(MANY_FIXED),
+    },
+    Budget {
+        name: MANY_FILES_WAIT,
+        measures: "meanwhile, the longest the large-scan notices waited, which the files' side answers as it does the Changes tab",
+        dev: Limit::Time(Duration::from_millis(100)),
+        cloud: Limit::Time(Duration::from_millis(300)),
+        ci: Limit::Time(Duration::from_millis(300)),
+        status: Status::Pending(MANY_FIXED),
+    },
+    Budget {
+        name: MANY_TRACKED_START,
+        measures: "`silt track`'s `StartSession` for a session that already ran in that folder, answered",
+        dev: Limit::Time(Duration::from_millis(500)),
+        cloud: Limit::Time(Duration::from_secs(2)),
+        ci: Limit::Time(Duration::from_millis(1_300)),
+        status: Status::Pending(MANY_FIXED),
+    },
+    Budget {
+        name: MANY_TRACKED_COUNTED,
+        measures: "from asking for that session's thread until none of its files are left to record, and its Changes tab counts every one",
+        dev: Limit::Time(Duration::from_secs(2)),
+        cloud: Limit::Time(Duration::from_secs(6)),
+        ci: Limit::Time(Duration::from_secs(5)),
+        status: Status::Pending(MANY_FIXED),
+    },
+    Budget {
+        name: MANY_TRACKED_FILES_WAIT,
+        measures: "meanwhile, the longest the large-scan notices waited",
+        dev: Limit::Time(Duration::from_millis(100)),
+        cloud: Limit::Time(Duration::from_millis(300)),
+        ci: Limit::Time(Duration::from_millis(300)),
+        status: Status::Pending(MANY_FIXED),
     },
     Budget {
         name: REAL_START_AGENT,
