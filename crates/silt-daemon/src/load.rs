@@ -98,57 +98,104 @@ fn is_outdated(snapshot: Option<&Snapshot>) -> bool {
 /// store again when needed, rather than held meanwhile, which held a long
 /// family's whole store in memory (#650).
 pub(crate) async fn family_unread(store: &Store, family_id: FamilyId, repo: Option<&Repo>) -> Result<Loaded, CoreError> {
-    family_unread_after(store, family_id, repo, None).await
+    family_unread_after(store, family_id, repo, None, &mut Vec::new()).await
 }
 
 /// Where a snapshot's rest is among the parts a store keeps of it.
 const REST: i64 = 2;
 
 /// Reads `early`'s threads' histories from the snapshot's `rest` and sends
-/// them, noting which.
-async fn send_early(store: &Store, family_id: FamilyId, rest: RestOf<'_>, early: Option<Early<'_>>) {
-    let Some(early) = early else {
-        return;
-    };
-    let read = crate::history::read_early(store, family_id, rest, early.threads).await;
-    early.sent.extend(read.iter().map(|whole| whole.thread));
+/// them, saying which.
+async fn send_early(store: &Store, family_id: FamilyId, rest: RestOf<'_>, early: Early) -> Vec<ThreadId> {
+    let read = crate::history::read_early(store, family_id, rest, &early.threads).await;
+    let sent = read.iter().map(|whole| whole.thread).collect();
     let _ = early.send.send(read);
+    sent
 }
 
 /// The threads whose histories someone waits for, read before the family
-/// they're in is decoded whole; where they go; and those sent.
-pub(crate) struct Early<'a> {
-    pub(crate) threads: &'a [ThreadId],
+/// they're in is decoded whole, and where they go.
+pub(crate) struct Early {
+    pub(crate) threads: Vec<ThreadId>,
     pub(crate) send: tokio::sync::oneshot::Sender<Vec<crate::history::WholeRead>>,
-    pub(crate) sent: &'a mut Vec<ThreadId>,
+}
+
+/// Reads `early`'s histories from the family's snapshot's rest, if it's
+/// stored apart, on a thread of its own, so the family's load goes on
+/// beside it rather than after it. Its answer: the threads sent, or
+/// `early` back when there's no rest stored apart to read.
+fn read_early_apart(
+    store: &Store,
+    family_id: FamilyId,
+    early: Early,
+) -> Option<std::thread::JoinHandle<Result<Vec<ThreadId>, Early>>> {
+    let store = store.clone();
+    let read = move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return Err(early);
+        };
+        runtime.block_on(async {
+            match store.snapshot_part(family_id, REST).await {
+                Ok(Some(rest)) => {
+                    let rest = RestOf { format: rest.format, covers: rest.covers, data: &rest.data };
+                    Ok(send_early(&store, family_id, rest, early).await)
+                }
+                _ => Err(early),
+            }
+        })
+    };
+    std::thread::Builder::new().name("silt-early-history".into()).spawn(read).ok()
 }
 
 /// [`family_unread`], sending `early`'s threads' histories as soon as
-/// they're read from the snapshot's threads and graph alone (#815).
+/// they're read from the snapshot's threads and graph alone (#815), and
+/// noting in `sent` which were.
 pub(crate) async fn family_unread_after(
     store: &Store,
     family_id: FamilyId,
     repo: Option<&Repo>,
-    early: Option<Early<'_>>,
+    early: Option<Early>,
+    sent: &mut Vec<ThreadId>,
 ) -> Result<Loaded, CoreError> {
     let Some(repo) = repo else {
         return family(store, family_id, None).await;
     };
-    let mut early = early;
-    // Stored in parts, its rest is read alone, before the rest of it.
-    if early.is_some()
-        && let Ok(Some(rest)) = store.snapshot_part(family_id, REST).await
-    {
-        let rest = RestOf { format: rest.format, covers: rest.covers, data: &rest.data };
-        send_early(store, family_id, rest, early.take()).await;
-    }
+    let reading = early.and_then(|early| read_early_apart(store, family_id, early));
     let snapshot = usable(store, store.snapshot(family_id).await?);
+    let stored_apart = snapshot.as_ref().is_some_and(|snapshot| !snapshot.parts.is_empty());
+    // Stored whole, it's read from the whole, now that's read.
+    let (reading, mut early) = match reading {
+        Some(reading) if !stored_apart => match reading.join() {
+            Ok(Err(early)) => (None, Some(early)),
+            Ok(Ok(read)) => {
+                sent.extend(read);
+                (None, None)
+            }
+            Err(_) => (None, None),
+        },
+        reading => (reading, None),
+    };
     if let (Some(snapshot), Some(_)) = (snapshot.as_ref(), early.as_ref())
         && let Some(cut) = silt_log::snapshot_cuts(&snapshot.data).last().copied()
+        && let Some(early) = early.take()
     {
         let rest = RestOf { format: snapshot.format, covers: snapshot.covers, data: &snapshot.data[cut..] };
-        send_early(store, family_id, rest, early.take()).await;
+        sent.extend(send_early(store, family_id, rest, early).await);
     }
+    let loaded = family_unread_from(store, family_id, repo, snapshot).await;
+    if let Some(Ok(Ok(read))) = reading.map(std::thread::JoinHandle::join) {
+        sent.extend(read);
+    }
+    loaded
+}
+
+/// The family as its `snapshot`, if any, and the deltas stored say.
+async fn family_unread_from(
+    store: &Store,
+    family_id: FamilyId,
+    repo: &Repo,
+    snapshot: Option<Snapshot>,
+) -> Result<Loaded, CoreError> {
     if let Some(snapshot) = snapshot.as_ref()
         && let Some(loaded) = unread(store, family_id, snapshot, repo).await?
     {

@@ -654,8 +654,8 @@ async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queu
     let loaded = match store {
         Ok(store) => {
             let repo = job.root.as_deref().and_then(|root| Repo::discover(root).ok());
-            let early = job.early.take().map(|send| load::Early { threads: &job.threads, send, sent: &mut sent });
-            load::family_unread_after(store, job.family, repo.as_ref(), early).await
+            let early = job.early.take().map(|send| load::Early { threads: job.threads.clone(), send });
+            load::family_unread_after(store, job.family, repo.as_ref(), early, &mut sent).await
         }
         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
     };
