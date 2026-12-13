@@ -401,9 +401,9 @@ pub(crate) mod tests {
             tokio::task::yield_now().await;
             // In the daemon's order: pages' requests, then the inbox, then
             // the background.
-            while let Ok(event) =
-                core.views.receiver.try_recv().or_else(|_| inbox.try_recv()).or_else(|_| core.background.receiver.try_recv())
-            {
+            while let Some(event) = core.ahead_later.pop_front().or_else(|| {
+                core.views.receiver.try_recv().or_else(|_| inbox.try_recv()).or_else(|_| core.background.receiver.try_recv()).ok()
+            }) {
                 let mut steps = core.pulse.begin("test", "lock");
                 assert!(turn(core, event, lock, &mut steps).await.expect("takes its turn").is_none(), "nothing asks it to stop");
                 taken += 1;

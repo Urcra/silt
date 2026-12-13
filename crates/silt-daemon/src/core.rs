@@ -350,6 +350,10 @@ pub struct Core {
     pub(crate) events: mpsc::UnboundedSender<Event>,
     /// The web UI's requests that only read what a page shows.
     pub(crate) views: Views,
+    /// What the other side sent ahead, as a resume's steps, that came while
+    /// a turn answered views: it can't run inside that turn, so it's this
+    /// side's next.
+    pub(crate) ahead_later: std::collections::VecDeque<Event>,
     /// Sync's work no one waits on, such as taking in a page of a first
     /// sync: taken only when nothing else is queued (#745).
     pub(crate) background: Views,
@@ -1181,6 +1185,7 @@ impl Core {
             draining: HashSet::new(),
             history_cache: Mutex::default(),
             views,
+            ahead_later: std::collections::VecDeque::new(),
             background: Views::default(),
             prelisted: None,
             listed_unchanged: None,
@@ -3122,11 +3127,11 @@ impl Core {
             tokio::select! {
                 biased;
                 done = &mut work => return done,
-                Some(event) = self.views.receiver.recv() => {
-                    if let Some(Event::Request(request, reply)) = self.unless_loading(event) {
-                        Box::pin(self.request(request, reply)).await;
-                    }
-                }
+                Some(event) = self.views.receiver.recv() => match self.unless_loading(event) {
+                    Some(Event::Request(request, reply)) => Box::pin(self.request(request, reply)).await,
+                    Some(other) => self.ahead_later.push_back(other),
+                    None => {}
+                },
             }
         }
     }
@@ -5247,6 +5252,29 @@ mod tests {
 
     fn reset_peak() {
         let _ = std::fs::write("/proc/self/clear_refs", "5");
+    }
+
+    #[tokio::test]
+    async fn a_job_sent_ahead_while_views_are_answered_is_the_next_turn() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let (reply, answer) = oneshot::channel();
+        let job: crate::sides::Job = Box::new(move |_| {
+            Box::pin(async move {
+                let _ = reply.send(());
+            })
+        });
+        // As the other side sends a step a person waits on, while this side
+        // waits on work of its own and answers views meanwhile.
+        core.views.sender.send(Event::Job { name: "ahead", job }).expect("sent");
+        core.answering_views_for(tokio::time::sleep(Duration::from_millis(20))).await;
+        let Some(Event::Job { job, .. }) = core.ahead_later.pop_front() else {
+            panic!("kept for the next turn");
+        };
+        job(&mut core).await;
+        answer.await.expect("run, not dropped");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -351,18 +351,22 @@ async fn turns(
     loop {
         // What a page shows comes first: a thread switched to waits for no
         // capture queued before it.
-        let event = tokio::select! {
-            biased;
-            Some(event) = core.views.receiver.recv() => event,
-            event = inbox.recv() => match event {
-                Some(event) => event,
-                None => return Ok(None),
-            },
-            // Sync's background work last: a command, a hook or the other
-            // side waits for none of it (#745).
-            Some(event) = core.background.receiver.recv() => event,
+        let event = if let Some(event) = core.ahead_later.pop_front() {
+            event
+        } else {
+            tokio::select! {
+                biased;
+                Some(event) = core.views.receiver.recv() => event,
+                event = inbox.recv() => match event {
+                    Some(event) => event,
+                    None => return Ok(None),
+                },
+                // Sync's background work last: a command, a hook or the other
+                // side waits for none of it (#745).
+                Some(event) = core.background.receiver.recv() => event,
+            }
         };
-        let queued = inbox.len() + core.views.receiver.len() + core.background.receiver.len();
+        let queued = core.ahead_later.len() + inbox.len() + core.views.receiver.len() + core.background.receiver.len();
         let what = label(&event);
         if let Some(idle) = idle {
             idle.store(core.idle(), Ordering::Relaxed);
