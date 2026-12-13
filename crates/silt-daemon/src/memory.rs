@@ -351,6 +351,11 @@ impl Core {
         if removed > 0 {
             debug!(removed, "removed files' states no snapshot names");
         }
+        match self.store.sweep_snapshot_files(SWEEP_GRACE).await {
+            Ok(0) => {}
+            Ok(removed) => debug!(removed, "removed snapshot parts' files no snapshot names"),
+            Err(error) => warn!(%error, "could not sweep snapshot parts' files"),
+        }
     }
 }
 
@@ -539,7 +544,15 @@ impl Core {
             let blobs = store.blobs().clone();
             let (adopted_files, adopted_bytes) =
                 tokio::task::spawn_blocking(move || blobs.adopted_totals()).await.map_err(std::io::Error::other)??;
-            Ok(crate::protocol::StorageKept { parts: kept.parts, held, adopted_files, adopted_bytes })
+            let (snapshot_files, snapshot_bytes) = store.snapshot_files_kept().await?;
+            Ok(crate::protocol::StorageKept {
+                parts: kept.parts,
+                held,
+                adopted_files,
+                adopted_bytes,
+                snapshot_files,
+                snapshot_bytes,
+            })
         }
     }
 

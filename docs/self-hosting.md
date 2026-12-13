@@ -264,6 +264,8 @@ silt server restore /var/backups/silt/2026-10-20 --data /var/lib/silt --replace
 
 Devices that synced after the backup push back what the server lost. Any machine whose own data was restored from an older backup moves its newer work into a recovery fork.
 
+On a machine, `silt.sqlite` and `blobs/` in its data dir hold everything; back up those. `snapshots/` holds each family's projection as of its last snapshot, so a large thread opens without replaying its family. It needn't be backed up: a family whose snapshot is missing or damaged is replayed from its deltas the first time it's opened, which takes longer, and its snapshot is taken again ([ADR 0210](adr/0210-a-threads-first-page-is-read-before-its-family-loads.md)).
+
 A backup includes `vapid.key`, the key the server signs browser pushes with. Browsers subscribed against it, so keep it: a server with a new key reaches none of them until each allows notifications again.
 
 ## Notifications on phones and browsers

@@ -118,7 +118,7 @@ impl FileStates {
 
 use crate::rows::millis;
 
-fn hash_of(bytes: &[u8]) -> Result<BlobHash, StoreError> {
+pub(crate) fn hash_of(bytes: &[u8]) -> Result<BlobHash, StoreError> {
     Ok(BlobHash(bytes.try_into().map_err(|_| StoreError::Corrupt { what: "file state hash" })?))
 }
 
@@ -154,12 +154,14 @@ impl Store {
         snapshot: &crate::Snapshot,
         states: &[&[u8]],
     ) -> Result<(), StoreError> {
+        let files = self.write_snapshot_files(family, snapshot).await?;
         let now = millis(SystemTime::now());
         let rows: Vec<(BlobHash, &[u8], i64)> = states.iter().map(|data| (BlobStore::hash(data), *data, now)).collect();
         let mut tx = self.write_transaction().await?;
         insert(&mut tx, &rows, false).await?;
-        crate::put_snapshot_in(&mut tx, family, snapshot).await?;
+        let replaced = crate::put_snapshot_in(&mut tx, family, snapshot, &files).await?;
         tx.commit().await?;
+        self.remove_replaced(family, replaced, &files);
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT snapshots.format, snapshots.covers, parts.data FROM family_snapshots AS snapshots\n             JOIN family_snapshot_parts AS parts ON parts.family_id = snapshots.family_id\n             WHERE snapshots.family_id = ? AND parts.part = ?",
+  "query": "SELECT format, covers FROM family_snapshots WHERE family_id = ?",
   "describe": {
     "columns": [
       {
@@ -24,27 +24,15 @@
             "name": "covers"
           }
         }
-      },
-      {
-        "name": "data",
-        "ordinal": 2,
-        "type_info": "Blob",
-        "origin": {
-          "Table": {
-            "table": "family_snapshot_parts",
-            "name": "data"
-          }
-        }
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 1
     },
     "nullable": [
-      false,
       false,
       false
     ]
   },
-  "hash": "bf495b5cc785263b8e2da692ce2b7f5bbc42cf138bb139f51227acec1917d203"
+  "hash": "f46543a45ae200e659e5a25ba6a1bb0e13439029d48036ba3f4b8104325c57de"
 }

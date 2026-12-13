@@ -19,13 +19,20 @@ A history needs only the family's threads and its causal graph, which are all in
 
 Only a thread with no fork nor merges is read early, and only when the deltas stored after the snapshot just add to its conversation: anything else, such as a revert, is read with the family as before.
 
-**A snapshot's parts are kept as rows of their own** (`family_snapshot_parts`): its tree, its files' index and its rest, as its encoding has them, cut where silt-log says (`snapshot_cuts`). So the loader reads the rest alone, ~28 ms for the heaviest. Read whole, the parts are joined, so every other reader of a snapshot is unchanged. The encoding and its format don't change.
+**A snapshot's parts are files written in one go**, one for each: its tree, its files' index and its rest, as its encoding has them, cut where silt-log says (`snapshot_cuts`). They're kept in `snapshots/<family>/`, named by their BLAKE3, and `family_snapshot_parts` names them by hash and length. So the loader reads the rest alone, and reads it in order even when the page cache holds none of it. Read whole, the parts are joined, so every other reader of a snapshot is unchanged. The encoding and its format don't change.
+
+Rows, as #815 first kept them, were slow to read cold. SQLite gives a rewritten blob's overflow pages from its free list, which isn't in file order, so the heaviest family's rest part, 32 MB, lay on pages spread over a 7.7 GB store. Read with the page cache dropped, it took 351–550 ms, against 13–26 ms as a file (#825). A long-lived store rewrites every large snapshot this way, whole or in parts. Only `VACUUM` or `auto_vacuum` keeps SQLite's pages in order, and turning `auto_vacuum` on takes a `VACUUM` of the whole store.
+
+**A part is written before the row that names it.** Each is written to a file of its writer's own, synced, renamed into place, and its directory synced, before the transaction that names it commits with the files' states the snapshot names. Once that has committed, the writer removes the parts of the snapshot it replaced that the new one doesn't name. A part that's there already is the same part, as it's named by its content, so it's not written again, and a file being read is never replaced. A part left by a process that stopped before committing, or that couldn't be removed, as Windows doesn't remove an open file, is removed by the six-hourly sweep once no row names it and it was written over an hour ago. A family's deltas purged or replaced take its parts with them.
+
+**A snapshot is a cache, so `silt.sqlite` and `blobs/` remain a complete backup.** A part missing, cut short or not decoding means the family is replayed from its deltas when it's first opened, which takes longer, and its snapshot is taken again. Nothing else is lost.
 
 A snapshot stored whole, as every one was before, is read as before, and taken again in parts like one in an older format, within seconds of its family loading.
 
 ## Consequences
 Measured in #815's pull request.
 - The first screen of a long thread no longer waits for its family's tree and files; the page's other answers still do.
-- A family's snapshot is read twice when a history is read early: its rest, then the whole. The rest is read twice over, 32 MB for the heaviest, ~30 ms off the page's path.
+- A family's snapshot is read twice when a history is read early: its rest, then the whole. The rest is read twice over, 32 MB for the heaviest, off the page's path.
 - Families already stored are rewritten once, in parts, as they're loaded, as a format change does.
+- Settings › Storage counts the snapshots' files apart from the blobs it budgets, as it does blobs adopted in place: they're made again when needed.
 - An older Silt reading a store a newer one wrote finds snapshots with no data and replays those families, as it does a snapshot it can't read.

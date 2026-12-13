@@ -483,10 +483,18 @@ async fn a_thread_s_agent_run_is_kept_and_replaced() {
 }
 
 #[tokio::test]
-async fn a_snapshot_in_parts_reads_whole_and_a_part_at_a_time() {
-    let (_dir, store) = store_with_thread().await;
+async fn a_snapshot_in_parts_is_kept_as_files_and_reads_whole_and_a_part_at_a_time() {
+    let (dir, store) = store_with_thread().await;
+    let files = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path().join("snapshots").join(format!("{:032x}", FAMILY.0)))
+            .map(|entries| entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
     let parted = Snapshot { format: 1, covers: 2, data: b"treeindexrest".to_vec(), parts: vec![4, 9] };
     store.put_snapshot(FAMILY, &parted).await.expect("saves");
+    assert_eq!(files().len(), 3, "a file each");
     assert_eq!(store.snapshot(FAMILY).await.expect("reads"), Some(parted.clone()), "joined again");
     let store = &store;
     let part = async |at| store.snapshot_part(FAMILY, at).await.expect("reads").map(|part| part.data);
@@ -494,18 +502,43 @@ async fn a_snapshot_in_parts_reads_whole_and_a_part_at_a_time() {
     assert_eq!(part(2).await.as_deref(), Some(&b"rest"[..]));
     assert_eq!(store.snapshot_part(FAMILY, 2).await.expect("reads").map(|part| (part.format, part.covers)), Some((1, 2)));
     assert_eq!(store.family_size(FAMILY).await.expect("sizes"), 13, "its parts counted");
+    assert_eq!(store.snapshot_files_kept().await.expect("counts"), (3, 13));
 
+    let newer = Snapshot { format: 1, covers: 3, data: b"treeindexmore".to_vec(), parts: vec![4, 9] };
+    store.put_snapshot(FAMILY, &newer).await.expect("replaces");
+    assert_eq!(files().len(), 3, "the parts it shares kept, the one it doesn't removed");
     let whole = Snapshot { format: 1, covers: 3, data: b"whole".to_vec(), parts: Vec::new() };
     store.put_snapshot(FAMILY, &whole).await.expect("replaces");
     assert_eq!(store.snapshot(FAMILY).await.expect("reads"), Some(whole));
+    assert!(files().is_empty(), "stored whole, its parts' files are gone");
     assert_eq!(store.snapshot_part(FAMILY, 2).await.expect("reads"), None, "a snapshot stored whole has none");
+
     store.put_snapshot(FAMILY, &parted).await.expect("replaces");
+    std::fs::remove_file(dir.path().join("snapshots").join(format!("{:032x}", FAMILY.0)).join(&files()[0])).expect("removes");
+    let read = store.snapshot(FAMILY).await.expect("reads").expect("saved");
+    assert!(read.data.is_empty(), "a part missing leaves nothing to read, so the family is replayed");
     store.replace_deltas(FAMILY, &[]).await.expect("replaces");
     assert_eq!(store.snapshot(FAMILY).await.expect("reads"), None);
-    assert_eq!(store.snapshot_part(FAMILY, 2).await.expect("reads"), None, "nor its parts");
+    assert!(files().is_empty(), "purged with the family's deltas");
 
     let wrong = Snapshot { format: 1, covers: 2, data: b"abc".to_vec(), parts: vec![2, 1] };
     assert!(store.put_snapshot(FAMILY, &wrong).await.is_err(), "parts out of order aren't stored");
+}
+
+#[tokio::test]
+async fn the_sweep_removes_snapshot_files_no_row_names_once_theyre_old_enough() {
+    let (dir, store) = store_with_thread().await;
+    let parted = Snapshot { format: 1, covers: 2, data: b"treeindexrest".to_vec(), parts: vec![4, 9] };
+    store.put_snapshot(FAMILY, &parted).await.expect("saves");
+    let family = dir.path().join("snapshots").join(format!("{:032x}", FAMILY.0));
+    std::fs::write(family.join(BlobHash([7; 32]).to_string()), b"left by a process that stopped").expect("writes");
+    assert_eq!(
+        store.sweep_snapshot_files(std::time::Duration::from_secs(3600)).await.expect("sweeps"),
+        0,
+        "it may be about to be named"
+    );
+    assert_eq!(store.sweep_snapshot_files(std::time::Duration::ZERO).await.expect("sweeps"), 1);
+    assert_eq!(store.snapshot(FAMILY).await.expect("reads"), Some(parted), "what's named is kept");
 }
 
 #[tokio::test]

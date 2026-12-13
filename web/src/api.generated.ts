@@ -2524,7 +2524,12 @@ parts: Array<KeptPart>, held: Array<HeldThread>,
 /**
  * Blobs adopted from working files, which aren't counted.
  */
-adopted_files: number, adopted_bytes: number, };
+adopted_files: number, adopted_bytes: number, 
+/**
+ * Families' snapshots' parts, kept as files to load them quickly
+ * (ADR 0210), which aren't counted either: a family replays without.
+ */
+snapshot_files: number, snapshot_bytes: number, };
 
 export type Eviction = { blobs: number, bytes: number, used: number, budget: number, };
 

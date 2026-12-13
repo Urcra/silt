@@ -15,13 +15,18 @@ mod plugin_calls;
 mod queue;
 mod read_budget;
 mod rows;
+mod snapshot_files;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use silt_log::Delta;
+
+use crate::file_states::hash_of;
+use crate::snapshot_files::{PartFile, SnapshotFiles};
 use silt_types::{ActorId, BlobHash, DeltaId, FamilyId, Frontier, Lamport, ThreadId};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
@@ -867,6 +872,7 @@ impl Store {
         let mut tx = self.write_transaction().await?;
         clear_deltas_in(&mut tx, family).await?;
         tx.commit().await?;
+        self.snapshot_files().remove_family(family);
         Ok(())
     }
 
@@ -878,6 +884,8 @@ impl Store {
         clear_deltas_in(&mut tx, family).await?;
         append_deltas_in(&mut tx, family, deltas).await?;
         tx.commit().await?;
+        // Purged, nothing of it is left behind.
+        self.snapshot_files().remove_family(family);
         Ok(())
     }
 
@@ -1647,55 +1655,124 @@ impl Store {
     }
 
     /// The family's projection snapshot, if one was saved since its deltas
-    /// were last replaced.
+    /// were last replaced. One stored in parts whose files aren't all there
+    /// as their rows say has no data, which no family reads.
     pub async fn snapshot(&self, family: FamilyId) -> Result<Option<Snapshot>, StoreError> {
-        let family = id_bytes(family.0);
-        let row = sqlx::query!("SELECT format, covers, data FROM family_snapshots WHERE family_id = ?", family)
+        let id = id_bytes(family.0);
+        let row = sqlx::query!("SELECT format, covers, data FROM family_snapshots WHERE family_id = ?", id)
             .fetch_optional(&self.pool)
             .await?;
         let Some(row) = row else {
             return Ok(None);
         };
         let covers = u64::try_from(row.covers).unwrap_or_default();
-        let parts = sqlx::query_scalar!("SELECT data FROM family_snapshot_parts WHERE family_id = ? ORDER BY part", family)
-            .fetch_all(&self.pool)
-            .await?;
-        if parts.is_empty() {
+        let files = self.part_files(family, None).await?;
+        if files.is_empty() {
             return Ok(Some(Snapshot { format: row.format, covers, data: row.data, parts: Vec::new() }));
         }
-        let mut data = Vec::with_capacity(parts.iter().map(Vec::len).sum());
-        let mut cuts = Vec::with_capacity(parts.len() - 1);
-        for part in &parts {
-            if !data.is_empty() {
-                cuts.push(data.len());
+        let stored = self.snapshot_files();
+        let read = tokio::task::spawn_blocking(move || {
+            let mut data = Vec::with_capacity(files.iter().map(|file| file.len as usize).sum());
+            let mut cuts = Vec::with_capacity(files.len() - 1);
+            for file in files {
+                if !data.is_empty() {
+                    cuts.push(data.len());
+                }
+                data.extend_from_slice(&stored.read(family, file)?);
             }
-            data.extend_from_slice(part);
-        }
-        Ok(Some(Snapshot { format: row.format, covers, data, parts: cuts }))
+            Ok::<_, std::io::Error>((data, cuts))
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        // A part not there as its row says leaves nothing to read: the
+        // family is replayed, and its snapshot taken again.
+        let (data, parts) = read.unwrap_or_default();
+        Ok(Some(Snapshot { format: row.format, covers, data, parts }))
     }
 
-    /// The `part`th part of the family's snapshot, if it's stored in parts.
+    /// The `part`th part of the family's snapshot, if it's stored in parts
+    /// and its file is there as its row says.
     pub async fn snapshot_part(&self, family: FamilyId, part: i64) -> Result<Option<SnapshotPart>, StoreError> {
-        let family = id_bytes(family.0);
-        let row = sqlx::query!(
-            "SELECT snapshots.format, snapshots.covers, parts.data FROM family_snapshots AS snapshots
-             JOIN family_snapshot_parts AS parts ON parts.family_id = snapshots.family_id
-             WHERE snapshots.family_id = ? AND parts.part = ?",
-            family,
+        let id = id_bytes(family.0);
+        let row = sqlx::query!("SELECT format, covers FROM family_snapshots WHERE family_id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let (Some(row), Some(file)) = (row, self.part_files(family, Some(part)).await?.pop()) else {
+            return Ok(None);
+        };
+        let stored = self.snapshot_files();
+        let data = tokio::task::spawn_blocking(move || stored.read(family, file)).await.map_err(std::io::Error::other)?;
+        Ok(data.ok().map(|data| SnapshotPart { format: row.format, covers: u64::try_from(row.covers).unwrap_or_default(), data }))
+    }
+
+    /// The files of the family's snapshot parts, in order, or the `part`th.
+    async fn part_files(&self, family: FamilyId, part: Option<i64>) -> Result<Vec<PartFile>, StoreError> {
+        let id = id_bytes(family.0);
+        let rows = sqlx::query!(
+            r#"SELECT hash, len AS "len!: i64" FROM family_snapshot_parts WHERE family_id = ?1 AND (?2 IS NULL OR part = ?2) ORDER BY part"#,
+            id,
             part
         )
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(row.map(|row| SnapshotPart {
-            format: row.format,
-            covers: u64::try_from(row.covers).unwrap_or_default(),
-            data: row.data,
-        }))
+        rows.into_iter()
+            .map(|row| Ok(PartFile { hash: hash_of(&row.hash)?, len: u64::try_from(row.len).unwrap_or_default() }))
+            .collect()
+    }
+
+    fn snapshot_files(&self) -> SnapshotFiles {
+        SnapshotFiles::new(self.dir.join("snapshots"))
+    }
+
+    /// Writes the files of a snapshot to be stored in parts, before the rows
+    /// naming them are written.
+    pub(crate) async fn write_snapshot_files(&self, family: FamilyId, snapshot: &Snapshot) -> Result<Vec<PartFile>, StoreError> {
+        let parts: Vec<Vec<u8>> = snapshot_parts(&snapshot.data, &snapshot.parts)?.into_iter().map(<[u8]>::to_vec).collect();
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stored = self.snapshot_files();
+        let written =
+            tokio::task::spawn_blocking(move || stored.write(family, &parts.iter().map(Vec::as_slice).collect::<Vec<_>>()))
+                .await
+                .map_err(std::io::Error::other)??;
+        Ok(written)
+    }
+
+    /// Removes the files of the snapshot `put_snapshot_in` replaced, those
+    /// the one now stored doesn't name.
+    pub(crate) fn remove_replaced(&self, family: FamilyId, replaced: Vec<PartFile>, kept: &[PartFile]) {
+        let gone = replaced.into_iter().filter(|old| !kept.contains(old)).map(|old| old.hash);
+        self.snapshot_files().remove(family, gone);
     }
 
     pub async fn put_snapshot(&self, family: FamilyId, snapshot: &Snapshot) -> Result<(), StoreError> {
-        let mut connection = self.pool.acquire().await?;
-        put_snapshot_in(&mut connection, family, snapshot).await
+        let files = self.write_snapshot_files(family, snapshot).await?;
+        let mut tx = self.write_transaction().await?;
+        let replaced = put_snapshot_in(&mut tx, family, snapshot, &files).await?;
+        tx.commit().await?;
+        self.remove_replaced(family, replaced, &files);
+        Ok(())
+    }
+
+    /// Removes the snapshot parts' files no row names, written over
+    /// `grace` ago: a process stopped between writing them and naming
+    /// them, or couldn't remove them, as Windows does an open file.
+    pub async fn sweep_snapshot_files(&self, grace: std::time::Duration) -> Result<usize, StoreError> {
+        let rows = sqlx::query!("SELECT family_id, hash FROM family_snapshot_parts").fetch_all(&self.pool).await?;
+        let named: HashSet<(FamilyId, BlobHash)> = rows
+            .into_iter()
+            .map(|row| Ok((FamilyId(id_from(&row.family_id)?), hash_of(&row.hash)?)))
+            .collect::<Result<_, StoreError>>()?;
+        let before = SystemTime::now().checked_sub(grace).unwrap_or(UNIX_EPOCH);
+        let stored = self.snapshot_files();
+        Ok(tokio::task::spawn_blocking(move || stored.sweep(&named, before)).await.map_err(std::io::Error::other)?)
+    }
+
+    /// How many snapshot parts' files there are, and their bytes.
+    pub async fn snapshot_files_kept(&self) -> Result<(usize, u64), StoreError> {
+        let stored = self.snapshot_files();
+        Ok(tokio::task::spawn_blocking(move || stored.kept()).await.map_err(std::io::Error::other)?)
     }
 
     /// About how many bytes the store holds of the family: its deltas as
@@ -1706,7 +1783,7 @@ impl Store {
             r#"SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM deltas WHERE family_id = ?1)
                     + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM delta_chunks WHERE family_id = ?1)
                     + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM family_snapshots WHERE family_id = ?1)
-                    + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM family_snapshot_parts WHERE family_id = ?1) AS "size!: i64""#,
+                    + (SELECT COALESCE(SUM(len), 0) FROM family_snapshot_parts WHERE family_id = ?1) AS "size!: i64""#,
             family
         )
         .fetch_one(&self.pool)
@@ -2558,16 +2635,24 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Stores a family's snapshot on `connection`, in a transaction or not.
+/// Stores a family's snapshot on `connection`, in a transaction, its parts
+/// in `files` when it's stored in parts, already written. Says the parts'
+/// files of the one it replaces, to remove once it's committed.
 pub(crate) async fn put_snapshot_in(
     connection: &mut sqlx::SqliteConnection,
     family: FamilyId,
     snapshot: &Snapshot,
-) -> Result<(), StoreError> {
+    files: &[PartFile],
+) -> Result<Vec<PartFile>, StoreError> {
     let family = id_bytes(family.0);
     let covers = i64::try_from(snapshot.covers).unwrap_or(i64::MAX);
-    let parts = snapshot_parts(&snapshot.data, &snapshot.parts)?;
-    let whole: &[u8] = if parts.is_empty() { &snapshot.data } else { &[] };
+    let whole: &[u8] = if files.is_empty() { &snapshot.data } else { &[] };
+    let replaced = sqlx::query!(r#"SELECT hash, len AS "len!: i64" FROM family_snapshot_parts WHERE family_id = ?"#, family)
+        .fetch_all(&mut *connection)
+        .await?
+        .into_iter()
+        .map(|row| Ok(PartFile { hash: hash_of(&row.hash)?, len: u64::try_from(row.len).unwrap_or_default() }))
+        .collect::<Result<Vec<_>, StoreError>>()?;
     sqlx::query!(
         "INSERT INTO family_snapshots (family_id, format, covers, data) VALUES (?, ?, ?, ?)
              ON CONFLICT (family_id) DO UPDATE SET format = excluded.format, covers = excluded.covers, data = excluded.data",
@@ -2579,12 +2664,13 @@ pub(crate) async fn put_snapshot_in(
     .execute(&mut *connection)
     .await?;
     sqlx::query!("DELETE FROM family_snapshot_parts WHERE family_id = ?", family).execute(&mut *connection).await?;
-    for (at, part) in (0_i64..).zip(parts) {
-        sqlx::query!("INSERT INTO family_snapshot_parts (family_id, part, data) VALUES (?, ?, ?)", family, at, part)
+    for (at, file) in (0_i64..).zip(files) {
+        let (hash, len) = (file.hash.0.as_slice(), i64::try_from(file.len).unwrap_or(i64::MAX));
+        sqlx::query!("INSERT INTO family_snapshot_parts (family_id, part, hash, len) VALUES (?, ?, ?, ?)", family, at, hash, len)
             .execute(&mut *connection)
             .await?;
     }
-    Ok(())
+    Ok(replaced)
 }
 
 /// `data` cut at `cuts`, or nothing when there are none.
