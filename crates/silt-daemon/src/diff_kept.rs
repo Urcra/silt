@@ -64,6 +64,26 @@ struct Kept {
     /// Where a whole thread's diff started when counted: patched by what a
     /// turn touched only while it starts there still (ADR 0211).
     from: Option<VersionVector>,
+    /// The versions a turn's diff runs between: its stats are the same
+    /// while they are, whatever else the log gained.
+    range: Option<TurnVersions>,
+}
+
+/// Where a turn's diff starts and ends.
+pub(crate) type TurnVersions = (VersionVector, VersionVector);
+
+/// The versions `asked` runs between, for a diff of turns with nothing
+/// hidden and no base: an ended turn's never change, so its stats are kept
+/// for good, while its family records a large change too.
+fn turn_versions(family: &silt_log::Family, thread: ThreadId, asked: &Asked) -> Option<TurnVersions> {
+    if asked.turn.is_none() || asked.base.is_some() || asked.hide != (false, false) {
+        return None;
+    }
+    let turns = TurnRange { turn: asked.turn, to_turn: asked.to_turn };
+    match diff_range(family, thread, turns, None) {
+        Ok(DiffRange::Versions { from, to }) => Some((from, to)),
+        _ => None,
+    }
 }
 
 /// Every file's stats, and their totals, counted once: each ask is
@@ -98,6 +118,7 @@ pub(crate) struct Counting {
     /// if it was again since, what's counted may be stale, and isn't kept.
     forgotten: u64,
     from: Option<VersionVector>,
+    range: Option<TurnVersions>,
 }
 
 #[derive(Default)]
@@ -273,6 +294,8 @@ struct OnDisk {
     listed: Option<Vec<Listed>>,
     #[serde(default)]
     from: Option<VersionVector>,
+    #[serde(default)]
+    range: Option<TurnVersions>,
 }
 
 fn on_disk_path(data_dir: &Path, asked: &Asked) -> std::path::PathBuf {
@@ -280,16 +303,27 @@ fn on_disk_path(data_dir: &Path, asked: &Asked) -> std::path::PathBuf {
     data_dir.join(KEPT_ON_DISK).join(format!("{}.json.zst", &key[..32]))
 }
 
-/// The stats kept on disk for `asked`, if they're of the log as it is,
-/// and how long ago they were counted.
-fn read_on_disk(path: &Path, family: FamilyId, len: usize, last: Option<DeltaSpan>) -> Option<(OnDisk, Duration)> {
+/// The stats kept on disk for `asked`, if they're of the log as it is or
+/// of the same turn's versions, and how long ago they were counted: a
+/// turn's are as new as when counted, unless counted as of long ago.
+fn read_on_disk(
+    path: &Path,
+    family: FamilyId,
+    len: usize,
+    last: Option<DeltaSpan>,
+    range: Option<&TurnVersions>,
+) -> Option<(OnDisk, Duration)> {
     let file = std::fs::File::open(path).ok()?;
     let kept: OnDisk = serde_json::from_reader(zstd::Decoder::new(file).ok()?).ok()?;
-    if kept.family != family.to_string() || kept.len != len || kept.last != last {
+    let same_turn = range.is_some() && kept.range.as_ref() == range;
+    if kept.family != family.to_string() || !(same_turn || (kept.len == len && kept.last == last)) {
         return None;
     }
-    let age = u64::try_from(crate::core::now_ms().saturating_sub(kept.counted_ms)).unwrap_or(0);
-    Some((kept, Duration::from_millis(age)))
+    let age = match kept.counted_ms {
+        counted_ms if counted_ms > 0 && same_turn => Duration::ZERO,
+        counted_ms => Duration::from_millis(u64::try_from(crate::core::now_ms().saturating_sub(counted_ms)).unwrap_or(0)),
+    };
+    Some((kept, age))
 }
 
 /// Keeps counted stats on disk, written aside and moved into place, and
@@ -369,7 +403,8 @@ impl Core {
             };
             let grown_only = kept.len <= len && same_last;
             let added_no_diff = family.log_since(kept.len).is_some_and(|added| added.iter().all(changes_no_diff));
-            if grown_only && fresh_for(kept.at.elapsed(), &page) && added_no_diff {
+            let kept_fresh = grown_only && fresh_for(kept.at.elapsed(), &page) && added_no_diff;
+            if kept_fresh || (kept.range.is_some() && kept.range == turn_versions(family, thread, &asked)) {
                 (kept.len, kept.last) = (len, last);
                 let counted = kept.answer.clone();
                 if let Some(reply) = reply {
@@ -405,8 +440,9 @@ impl Core {
             if let Some(reply) = reply {
                 let _ = reply.send(self.counted_answer(&counted, &page));
             }
-            self.keep_on_disk(&asked, family_id, len, last, &counted, from.clone(), true);
-            self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from });
+            self.keep_on_disk(&asked, family_id, len, last, &counted, from.clone(), None, true);
+            let kept = Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from, range: None };
+            self.kept_stats.keep(asked, kept);
             return;
         }
         if let Some(waiting) = self.kept_stats.waiting.get_mut(&asked) {
@@ -431,7 +467,8 @@ impl Core {
         // what a diff reads outside the log, as whether a blob was kept.
         let mut reply = reply;
         let on_disk = on_disk_path(&self.data_dir, &asked);
-        if let Some((kept, age)) = read_on_disk(&on_disk, family_id, len, last) {
+        let range = turn_versions(&self.families[&family_id], thread, &asked);
+        if let Some((kept, age)) = read_on_disk(&on_disk, family_id, len, last, range.as_ref()) {
             self.pulse.note("stats_kept_on_disk", kept.stats.len() as u64);
             let listed = kept.listed.filter(|listed| listed.len() == kept.stats.len());
             let counted = Counted::with(kept.stats, listed);
@@ -439,7 +476,8 @@ impl Core {
                 let _ = reply.send(self.counted_answer(&counted, &page));
             }
             let from = kept.from;
-            self.kept_stats.keep(asked.clone(), Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from });
+            let kept = Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from, range: range.clone() };
+            self.kept_stats.keep(asked.clone(), kept);
             if age < KEPT_FOR {
                 return;
             }
@@ -469,8 +507,9 @@ impl Core {
                 if let Some(reply) = reply {
                     let _ = reply.send(self.counted_answer(&counted, &page));
                 }
-                self.keep_on_disk(&asked, family_id, len, last, &counted, from.clone(), true);
-                self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from });
+                self.keep_on_disk(&asked, family_id, len, last, &counted, from.clone(), range.clone(), true);
+                let kept = Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from, range };
+                self.kept_stats.keep(asked, kept);
                 return;
             }
             ToCount::Ready(changes) => {
@@ -487,6 +526,7 @@ impl Core {
             last,
             forgotten: self.kept_stats.forgotten,
             from: from.clone(),
+            range,
         };
         // More files than a diff read whole has: its first page is counted
         // now and answered while the rest are, saying they're being counted.
@@ -680,10 +720,10 @@ impl Core {
         // still those of the log, so they're kept on disk, as counted long
         // ago, and counted again behind the answer they give after a start.
         let fresh = counting.forgotten == self.kept_stats.forgotten;
-        self.keep_on_disk(&counting.asked, family, len, last, &counted, counting.from.clone(), fresh);
+        let Counting { asked, from, range, .. } = counting;
+        self.keep_on_disk(&asked, family, len, last, &counted, from.clone(), range.clone(), fresh);
         if fresh {
-            self.kept_stats
-                .keep(counting.asked, Kept { family, len, last, at: Instant::now(), answer: counted, from: counting.from });
+            self.kept_stats.keep(asked, Kept { family, len, last, at: Instant::now(), answer: counted, from, range });
         }
     }
 
@@ -697,6 +737,7 @@ impl Core {
         last: Option<DeltaSpan>,
         counted: &Counted,
         from: Option<VersionVector>,
+        range: Option<TurnVersions>,
         fresh: bool,
     ) {
         let path = on_disk_path(&self.data_dir, asked);
@@ -704,7 +745,8 @@ impl Core {
         let counted_ms = if fresh { crate::core::now_ms() } else { 0 };
         tokio::task::spawn_blocking(move || {
             let listed = counted.1.as_deref().cloned();
-            let kept = OnDisk { family: family.to_string(), len, last, counted_ms, stats: counted.0.0.clone(), listed, from };
+            let kept =
+                OnDisk { family: family.to_string(), len, last, counted_ms, stats: counted.0.0.clone(), listed, from, range };
             if let Err(error) = write_on_disk(&path, &kept) {
                 tracing::debug!(%error, "couldn't keep a diff's counted stats on disk");
             }
@@ -1027,6 +1069,54 @@ mod tests {
             pair.files.count_ahead_now(pair.thread, ended);
             pair.settle().await;
             assert_eq!(pair.files.kept_stats.counted(), 2, "counted once it stopped and stayed quiet");
+        });
+    }
+
+    #[test]
+    fn an_ended_turns_stats_are_kept_while_the_log_grows_and_the_running_turns_counted_again() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write one"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write two"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t2", "two.txt").await;
+            let thread = pair.thread.to_string();
+            let turn = |turn| Request::DiffStats {
+                thread: thread.clone(),
+                turn: Some(turn),
+                to_turn: None,
+                base: None,
+                hide_git: false,
+                hide_others: false,
+                page: StatsPage::default(),
+            };
+            let paths = |answer| page_of(answer).stats.into_iter().map(|stat| stat.path).collect::<Vec<_>>();
+            assert_eq!(paths(pair.ask(turn(1)).await), ["one.txt"]);
+            assert_eq!(paths(pair.ask(turn(2)).await), ["two.txt"]);
+            assert_eq!(pair.agent.kept_stats.counted(), 2, "a turn's diff is the agent's side's");
+            let asked = Asked { thread: pair.thread, turn: Some(1), to_turn: None, base: None, hide: (false, false) };
+            let on_disk = on_disk_path(&pair.agent.data_dir, &asked);
+            for _ in 0..500 {
+                if on_disk.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(on_disk.exists(), "kept on disk");
+
+            tool_writes(&mut pair, "t3", "three.txt").await;
+            assert_eq!(paths(pair.ask(turn(1)).await), ["one.txt"]);
+            assert_eq!(pair.agent.kept_stats.counted(), 2, "the ended turn's kept, though the log grew");
+            // As a daemon started again finds them, the log longer than when counted.
+            pair.agent.kept_stats = KeptStats::default();
+            assert_eq!(paths(pair.ask(turn(1)).await), ["one.txt"]);
+            assert_eq!(pair.agent.kept_stats.counted(), 0, "answered from what was kept on disk");
+            assert_eq!(paths(pair.ask(turn(2)).await), ["three.txt", "two.txt"]);
+            assert_eq!(pair.agent.kept_stats.counted(), 1, "the running turn ends further on: counted again");
         });
     }
 
