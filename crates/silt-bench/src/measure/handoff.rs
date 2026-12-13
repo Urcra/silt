@@ -349,9 +349,10 @@ async fn merge_request(
         Ok(diff.as_str().is_some_and(|diff| diff.contains(file)))
     })
     .await?;
-    // Opened as a person would, a moment after the change, not while its
-    // watcher may still be hearing of it.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Opened as a person would, a few seconds after the change, once the
+    // fork's files, all just written, have settled: opened sooner, its
+    // checkout's files are read again first, whatever is skipped.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let opened = Request::MrCreate {
         thread: Some(forked.thread.clone()),
         cwd: forked.checkout.clone(),

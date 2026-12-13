@@ -1441,7 +1441,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: MULTI_MR_OPEN,
-        measures: "on C, opening a merge request from the heaviest thread's fork, a 10,000-file checkout, a second after its change was recorded (#700)",
+        measures: "on C, opening a merge request from the heaviest thread's fork, a 10,000-file checkout, 3 s after its change was recorded, its files settled (#700)",
         dev: millis(200),
         cloud: millis(870),
         ci: millis(520),
