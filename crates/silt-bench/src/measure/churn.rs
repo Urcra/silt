@@ -11,6 +11,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use exn::{Exn, ResultExt};
+use serde_json::Value;
 use silt_daemon::protocol::{LongestEvent, Request};
 use silt_daemon::{NewRun, Recorder};
 
@@ -92,6 +93,8 @@ pub async fn measure(
         asked: 0,
         opened: 0,
         turn: None,
+        behind: format!("/api/threads/{}/behind", started_session.thread),
+        changes: format!("/api/threads/{}/diff/stats", started_session.thread),
     };
     let checkout = Instant::now();
     let git = Command::new("git")
@@ -99,10 +102,10 @@ pub async fn measure(
         .current_dir(&repo)
         .spawn()
         .or_raise(|| BenchError("cannot run git checkout".into()))?;
-    let person = ui.until_quiet(daemon.pid(), Running::Git(git)).await?;
+    let (person, quiet) = ui.until_quiet(daemon.pid(), Running::Git(git)).await?;
     eprintln!(
-        "silt-bench: git checkout of {REWRITTEN} files took {:.1?}; the daemon was quiet {person:.1?} after; the UI's longest wait was {:.1?} over {} rounds",
-        checkout.elapsed().saturating_sub(person),
+        "silt-bench: git checkout of {REWRITTEN} files took {:.1?}; its Changes were current {person:.1?} after, the daemon quiet {quiet:.1?} after; the UI's longest wait was {:.1?} over {} rounds",
+        checkout.elapsed().saturating_sub(quiet),
         ui.longest,
         ui.asked
     );
@@ -136,10 +139,10 @@ pub async fn measure(
     });
     let started = Instant::now();
     ui.longest = Duration::ZERO;
-    let agent_settled = ui.until_quiet(daemon.pid(), Running::Turn(Some(turn))).await?;
+    let (agent_settled, quiet) = ui.until_quiet(daemon.pid(), Running::Turn(Some(turn))).await?;
     eprintln!(
-        "silt-bench: the agent's turn with its own checkout ended {:.1?} in; the daemon was quiet {agent_settled:.1?} after; the UI's longest wait was {:.1?}",
-        started.elapsed().saturating_sub(agent_settled),
+        "silt-bench: the agent's turn with its own checkout ended {:.1?} in; its Changes were current {agent_settled:.1?} after, the daemon quiet {quiet:.1?} after; the UI's longest wait was {:.1?}",
+        started.elapsed().saturating_sub(quiet),
         ui.longest
     );
     let (prompt, tool) = ui.turn.take().ok_or_else(|| fail("the agent's turn gave nothing"))??;
@@ -208,13 +211,21 @@ struct Ui<'a> {
     asked: usize,
     opened: usize,
     turn: Option<TurnTimes>,
+    /// The session's thread's `behind` and Changes, which say when what the
+    /// person sees is current.
+    behind: String,
+    changes: String,
 }
 
 impl Ui<'_> {
-    /// Asks until `running` ended and the daemon was quiet for [`QUIET`], returning how long it was busy after `running` ended.
-    async fn until_quiet(&mut self, pid: u32, mut running: Running) -> Result<Duration, Exn<BenchError>> {
+    /// Asks until `running` ended and the daemon was quiet for [`QUIET`].
+    /// Returns how long after `running` ended the session's Changes were
+    /// last seen changing or behind, and how long the daemon was busy.
+    async fn until_quiet(&mut self, pid: u32, mut running: Running) -> Result<(Duration, Duration), Exn<BenchError>> {
         let started = Instant::now();
         let mut ended: Option<Instant> = None;
+        let mut changes: Option<Value> = None;
+        let mut current = Instant::now();
         let mut quiet_since: Option<Instant> = None;
         let mut window = (Instant::now(), super::cpu_ns(pid)?);
         loop {
@@ -244,6 +255,14 @@ impl Ui<'_> {
                 self.longest = self.longest.max(self.api.time(&format!("/api/threads/{thread}/{FIRST_PAGE}")).await?);
             }
             self.longest = self.longest.max(self.api.time(&self.stats).await?);
+            let (behind, _) = self.api.get(&self.behind).await?;
+            let (now, _) = self.api.get(&self.changes).await?;
+            let caught_up = behind.get("files").and_then(Value::as_u64) == Some(0)
+                && behind.get("looking").and_then(Value::as_bool) != Some(true);
+            if !caught_up || changes.as_ref() != Some(&now) {
+                current = Instant::now();
+            }
+            changes = Some(now);
             self.asked += 1;
             tokio::time::sleep(CLICK).await;
             if window.0.elapsed() >= Duration::from_secs(1) {
@@ -259,7 +278,7 @@ impl Ui<'_> {
             if let (Some(ended), Some(quiet)) = (ended, quiet_since)
                 && quiet.max(ended).elapsed() >= QUIET
             {
-                return Ok(quiet.saturating_duration_since(ended));
+                return Ok((current.saturating_duration_since(ended), quiet.saturating_duration_since(ended)));
             }
             if started.elapsed() > SETTLE_TIMEOUT {
                 return Err(fail("the daemon was still busy after 20 minutes"));
