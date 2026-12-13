@@ -358,6 +358,9 @@ struct Job {
     /// Threads whose histories to read whole in the family loaded, so the
     /// core needn't (ADR 0127).
     threads: Vec<ThreadId>,
+    /// Where those histories go as soon as they're read, before the family
+    /// is decoded whole, when someone waits for them (#815).
+    early: Option<oneshot::Sender<Vec<WholeRead>>>,
     reply: Reply,
     urgent: bool,
     /// When it was asked for, as [`Loader::asked`] counts.
@@ -587,6 +590,7 @@ impl Loader {
             family,
             root,
             threads: Vec::new(),
+            early: None,
             reply: Reply::Waiting(reply),
             urgent: true,
             asked: self.ask(),
@@ -604,18 +608,22 @@ impl Loader {
 
     /// Loads the family and reads the `threads`' histories in it, answering
     /// when done; ahead of what no one waits for when `waits` says someone
-    /// does.
+    /// does, and then sending to `early` those it could read before the
+    /// family was decoded whole.
     pub(crate) fn load_later(
         &self,
         family: FamilyId,
         root: Option<PathBuf>,
         threads: Vec<ThreadId>,
         waits: Waits,
+        early: Option<oneshot::Sender<Vec<WholeRead>>>,
     ) -> oneshot::Receiver<Fetched> {
         let (reply, answer) = oneshot::channel();
         let urgent = waits == Waits::Someone;
         let (queue, on) = if urgent { (&self.urgent, &self.small_on) } else { (&self.later, &self.large_on) };
-        let job = Job { family, root, threads, reply: Reply::Later(reply), urgent, asked: self.ask(), queued: Instant::now() };
+        let early = early.filter(|_| urgent && !threads.is_empty());
+        let job =
+            Job { family, root, threads, early, reply: Reply::Later(reply), urgent, asked: self.ask(), queued: Instant::now() };
         let behind = on_lane(on).family;
         if urgent {
             self.urgent_pending.fetch_add(1, Ordering::SeqCst);
@@ -628,7 +636,7 @@ impl Loader {
 /// Loads a job's family in `lane`, reads the histories it asks for, and
 /// answers it, noting how long it waited in the lane's queue.
 async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queued: Queued, on: &OnLane, shared: &Shared) {
-    let Queued { job, behind } = queued;
+    let Queued { mut job, behind } = queued;
     // Someone asked for it meanwhile, and its urgent load already answered
     // whoever waited for this one too.
     let last_urgent = shared.loaded_urgently.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&job.family).copied();
@@ -642,17 +650,22 @@ async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queu
     on_lane(on).family = Some(job.family);
     shared.counted.loading(job.family);
     let began = Instant::now();
+    let mut sent = Vec::new();
     let loaded = match store {
         Ok(store) => {
             let repo = job.root.as_deref().and_then(|root| Repo::discover(root).ok());
-            load::family_unread(store, job.family, repo.as_ref()).await
+            let early = job.early.take().map(|send| load::Early { threads: &job.threads, send, sent: &mut sent });
+            load::family_unread_after(store, job.family, repo.as_ref(), early).await
         }
         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
     };
     // The threads asked for, then those of whoever joined the load, until
     // none is left to join: the lane is let go of with none left.
     let mut histories = Vec::new();
+    // Those read early are the core's already, or read by it if they no
+    // longer match the family.
     let mut threads = job.threads.clone();
+    threads.retain(|thread| !sent.contains(thread));
     loop {
         if let (Ok(store), Ok(Loaded::Projected { family, .. })) = (store, &loaded)
             && !threads.is_empty()
@@ -707,6 +720,7 @@ mod tests {
             family: FamilyId(1),
             root: None,
             threads: Vec::new(),
+            early: None,
             reply: Reply::Later(reply),
             urgent,
             asked,

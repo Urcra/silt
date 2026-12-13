@@ -434,6 +434,7 @@ pub(crate) async fn turn(
             core.loaded(family, *result, histories);
             core.take_in_unapplied(family).await;
         }
+        Event::EarlyHistories { family, histories } => core.early_histories(family, histories),
         Event::HistoryRead { thread, whole, copy } => core.history_read(thread, whole.map(|whole| *whole), copy),
         Event::HistoryNotKept { thread } => core.history_not_kept(thread),
         Event::Digests => core.take_stale_digest().await,
@@ -543,6 +544,7 @@ fn label(event: &Event) -> String {
         Event::Request(request, _) => return request_name(request),
         Event::Digests => "Digests",
         Event::Loaded { .. } => "Loaded",
+        Event::EarlyHistories { .. } => "EarlyHistories",
         Event::HistoryRead { .. } => "HistoryRead (whole)",
         Event::HistoryNotKept { .. } => "HistoryNotKept",
         Event::Changed { paths, .. } => return format!("Changed ({} paths)", paths.len()),

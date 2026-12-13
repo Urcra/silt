@@ -398,6 +398,32 @@ impl Family {
         Ok(Self::restored(snapshot, marks, Log::unread(covered, read)))
     }
 
+    /// What reading the histories of the family `snapshot` was taken of
+    /// needs, its threads and causal graph, decoded without its tree, files
+    /// or marks: a page opening a long thread draws its history from it
+    /// while the rest of the family decodes (#815). Its first `stored`
+    /// deltas, the last of them `last`, are the ones `read` reads. Only for
+    /// reading histories: it has no files, and applies nothing.
+    pub fn history_reader(
+        snapshot: &[u8],
+        format: i64,
+        stored: usize,
+        last: DeltaId,
+        read: ReadCovered,
+    ) -> Result<Self, SnapshotError> {
+        if format != SNAPSHOT_FORMAT {
+            return Err(SnapshotError::Format(format));
+        }
+        let (_, after) = framed(snapshot)?;
+        let (_, rest) = framed(after)?;
+        let (rest, _) = postcard::take_from_bytes::<Rest>(rest)?;
+        if rest.log.len() != stored || rest.log.last().map(|logged| logged.id) != Some(last) {
+            return Err(SnapshotError::Mismatch);
+        }
+        let decoded = Read { tree: FileTree::default(), files: Files::default(), rest, marks: None };
+        Ok(Self::restored(decoded, LazyMarks::default(), Log::unread(stored, read)))
+    }
+
     fn restored(read: Read, marks: LazyMarks, log: Log) -> Self {
         let Read { tree, files, mut rest, .. } = read;
         // Decoded a part at a time, which grew it to up to twice its length.

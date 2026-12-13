@@ -6,7 +6,7 @@ use std::sync::Arc;
 use silt_git::Repo;
 use silt_log::{BaseText, Delta, Family, ReadCovered, ReadFile, SNAPSHOT_FORMAT, is_readable_format, snapshot_files};
 use silt_store::{DeltaReader, Snapshot, Store};
-use silt_types::{BlobHash, DeltaId, FamilyId};
+use silt_types::{BlobHash, DeltaId, FamilyId, ThreadId};
 use tracing::warn;
 
 use crate::core::{CoreError, RepoBases};
@@ -95,10 +95,34 @@ fn is_outdated(snapshot: Option<&Snapshot>) -> bool {
 /// store again when needed, rather than held meanwhile, which held a long
 /// family's whole store in memory (#650).
 pub(crate) async fn family_unread(store: &Store, family_id: FamilyId, repo: Option<&Repo>) -> Result<Loaded, CoreError> {
+    family_unread_after(store, family_id, repo, None).await
+}
+
+/// The threads whose histories someone waits for, read before the family
+/// they're in is decoded whole; where they go; and those sent.
+pub(crate) struct Early<'a> {
+    pub(crate) threads: &'a [ThreadId],
+    pub(crate) send: tokio::sync::oneshot::Sender<Vec<crate::history::WholeRead>>,
+    pub(crate) sent: &'a mut Vec<ThreadId>,
+}
+
+/// [`family_unread`], sending `early`'s threads' histories as soon as
+/// they're read from the snapshot's threads and graph alone (#815).
+pub(crate) async fn family_unread_after(
+    store: &Store,
+    family_id: FamilyId,
+    repo: Option<&Repo>,
+    early: Option<Early<'_>>,
+) -> Result<Loaded, CoreError> {
     let Some(repo) = repo else {
         return family(store, family_id, None).await;
     };
     let snapshot = usable(store, store.snapshot(family_id).await?);
+    if let (Some(snapshot), Some(early)) = (snapshot.as_ref(), early) {
+        let read = crate::history::read_early(store, family_id, snapshot, early.threads).await;
+        early.sent.extend(read.iter().map(|whole| whole.thread));
+        let _ = early.send.send(read);
+    }
     if let Some(snapshot) = snapshot.as_ref()
         && let Some(loaded) = unread(store, family_id, snapshot, repo).await?
     {

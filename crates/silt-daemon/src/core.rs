@@ -53,6 +53,12 @@ pub enum Event {
         result: Box<Result<crate::load::Loaded, CoreError>>,
         histories: Vec<crate::history::WholeRead>,
     },
+    /// Histories the loader read from a family's snapshot before decoding
+    /// it whole, for requests waiting for it (#815).
+    EarlyHistories {
+        family: FamilyId,
+        histories: Vec<crate::history::WholeRead>,
+    },
     /// A thread's history read whole off the core, or nothing if that
     /// failed (ADR 0127); `copy` if read in a copy of its family the loader
     /// loaded.
