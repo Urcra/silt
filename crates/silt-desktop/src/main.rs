@@ -359,8 +359,10 @@ impl State {
 }
 
 fn main() {
+    // Made once: on macOS each `generate_context!` embeds the app's Info.plist, which may be only once.
+    let context = tauri::generate_context!();
     if env::var_os("SILT_DESKTOP_SMOKE_PAGES").is_some() {
-        smoke_pages();
+        smoke_pages(context);
     }
     timeline::begin();
     logging::init(&logging::data_dir(|name| env::var_os(name), cfg!(windows)));
@@ -440,7 +442,7 @@ fn main() {
             timeline::mark("the window is built");
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("the desktop app could not start")
         .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {
@@ -1602,7 +1604,7 @@ fn explain(error: &Exn<DesktopError>) -> String {
 /// hidden for the second as a switch does, a path sent to the second as to a
 /// kept page, and both loaded. Exits 0 if all went, else 1 saying what
 /// didn't; the platform runs call it with `SILT_DESKTOP_SMOKE_PAGES=1`.
-fn smoke_pages() -> ! {
+fn smoke_pages(context: tauri::Context) -> ! {
     use std::sync::atomic::AtomicUsize;
     const WAIT: Duration = Duration::from_secs(60);
     let counted = Arc::new(AtomicUsize::new(0));
@@ -1635,7 +1637,7 @@ fn smoke_pages() -> ! {
             });
             Ok(())
         })
-        .build(tauri::generate_context!());
+        .build(context);
     match result {
         Ok(app) => app.run(|_, _| {}),
         Err(error) => {
