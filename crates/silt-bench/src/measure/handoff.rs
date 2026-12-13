@@ -283,7 +283,7 @@ async fn polled(machine: &Machine) -> Result<f64, Exn<BenchError>> {
         api.get("/api/threads").await?;
         tokio::time::sleep(POLL_EVERY).await;
     }
-    Ok((cpu(pid)? - before).as_secs_f64() / start.elapsed().as_secs_f64())
+    Ok(cpu(pid)?.saturating_sub(before).as_secs_f64() / start.elapsed().as_secs_f64())
 }
 
 /// The share of a core `machine`'s daemon uses, signed in and caught up,
@@ -295,14 +295,15 @@ async fn at_rest(machine: &Machine) -> Result<(f64, f64), Exn<BenchError>> {
     while quiet < 2 && Instant::now() < deadline {
         let before = cpu(pid)?;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        quiet = if (cpu(pid)? - before).as_secs_f64() < SETTLED_SHARE { quiet + 1 } else { 0 };
+        quiet = if cpu(pid)?.saturating_sub(before).as_secs_f64() < SETTLED_SHARE { quiet + 1 } else { 0 };
     }
     let before = super::scheduled(pid)?;
     tokio::time::sleep(REST_FOR).await;
     let after = super::scheduled(pid)?;
     let seconds = REST_FOR.as_secs_f64();
     #[expect(clippy::cast_precision_loss, reason = "counts over half a minute")]
-    let (ran, woken) = ((after.ran_ns - before.ran_ns) as f64 / 1e9, (after.slices - before.slices) as f64);
+    let (ran, woken) =
+        (after.ran_ns.saturating_sub(before.ran_ns) as f64 / 1e9, after.slices.saturating_sub(before.slices) as f64);
     Ok((ran / seconds, woken / seconds))
 }
 
