@@ -669,6 +669,7 @@ impl Core {
             thread: new.thread,
             checkout_id: new.checkout_id,
         };
+        let since = std::time::Instant::now();
         self.store.add_session(&record, now_ms()).await?;
         self.store.session_revived(&record.agent, &record.session_id, now_ms()).await?;
         let mut readers: HashMap<String, Box<dyn Reader>> = HashMap::new();
@@ -700,6 +701,7 @@ impl Core {
                 offsets.insert(key, offset);
             }
         }
+        self.pulse.note_since("session_store_ms", since);
         let recorded = new.restored.iter().filter_map(|line| new.agent.record_key(line)).collect();
         self.sessions.retain(|existing| existing.record.session_id != new.id);
         let reference = SessionRef { agent: record.agent.clone(), id: new.id.clone() };
@@ -722,9 +724,13 @@ impl Core {
             last_snapshot: None,
             log_unread: false,
         });
+        let since = std::time::Instant::now();
         self.append_session_started(new.family, new.thread, reference, &new.agent_cwd, &new.checkout_root).await?;
+        self.pulse.note_since("session_started_ms", since);
         if new.restored.is_empty() {
+            let since = std::time::Instant::now();
             self.tail_session(&new.id).await?;
+            self.pulse.note_since("session_transcript_ms", since);
         }
         Ok(())
     }
