@@ -727,7 +727,9 @@ impl Writer<'_> {
         if due {
             self.snapshot_at = None;
             let taken = self.family.snapshot().or_raise(failed)?;
-            let snapshot = Snapshot { format: SNAPSHOT_FORMAT, covers: self.family.log_len() as u64, data: taken.data.clone() };
+            let parts = silt_log::snapshot_cuts(&taken.data);
+            let snapshot =
+                Snapshot { format: SNAPSHOT_FORMAT, covers: self.family.log_len() as u64, data: taken.data.clone(), parts };
             let states: Vec<&[u8]> = taken.files.iter().map(|file| file.data.as_slice()).collect();
             self.store.put_snapshot_with_states(self.id, &snapshot, &states).await.or_raise(failed)?;
             let reader = self.store.file_states().clone();

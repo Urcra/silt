@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use silt_crdt::{InodeId, InodeKind, VersionVector};
 use silt_log::{ConvOp, Delta, Hide, Op};
 use silt_proto::view::{DiffStat, DiffTotals, StatsPage};
 use silt_types::{DeltaSpan, FamilyId, ThreadId};
@@ -16,7 +17,9 @@ use tokio::sync::oneshot;
 use crate::core::{Core, CoreError, RepoBases, to_response};
 use crate::off_core::Done;
 use crate::protocol::Response;
-use crate::views::{ChangeToRead, LaterChanges, ToCount, TurnRange, counted_stats, git_base};
+use crate::views::{
+    ChangeToRead, Compared, DiffRange, LaterChanges, Listed, ToCount, TurnRange, counted_stats, diff_range, git_base,
+};
 use silt_store::{BlobStore, DiffCounts};
 
 /// How many diffs' stats are kept: the few a page shows at once.
@@ -58,17 +61,25 @@ struct Kept {
     last: Option<DeltaSpan>,
     at: Instant,
     answer: Counted,
+    /// Where a whole thread's diff started when counted: patched by what a
+    /// turn touched only while it starts there still (ADR 0211).
+    from: Option<VersionVector>,
 }
 
 /// Every file's stats, and their totals, counted once: each ask is
 /// answered with the page of them it names (ADR 0193).
 #[derive(Clone)]
-pub(crate) struct Counted(Arc<(Vec<DiffStat>, DiffTotals)>);
+pub(crate) struct Counted(Arc<(Vec<DiffStat>, DiffTotals)>, Option<Arc<Vec<Listed>>>);
 
 impl Counted {
     fn new(stats: Vec<DiffStat>) -> Self {
+        Self::with(stats, None)
+    }
+
+    /// With which file each of `stats` is, in their order, when known.
+    fn with(stats: Vec<DiffStat>, listed: Option<Vec<Listed>>) -> Self {
         let totals = DiffTotals::of(&stats);
-        Self(Arc::new((stats, totals)))
+        Self(Arc::new((stats, totals)), listed.map(Arc::new))
     }
 
     fn page(&self, page: &StatsPage) -> Response {
@@ -86,6 +97,7 @@ pub(crate) struct Counting {
     /// What was kept was forgotten this many times when counting started:
     /// if it was again since, what's counted may be stale, and isn't kept.
     forgotten: u64,
+    from: Option<VersionVector>,
 }
 
 #[derive(Default)]
@@ -93,6 +105,8 @@ pub(crate) struct KeptStats {
     kept: HashMap<Asked, Kept>,
     /// How many times stats were counted rather than found kept.
     counted: u64,
+    /// How many times kept stats were patched by what a turn touched.
+    patched: u64,
     forgotten: u64,
     waiting: HashMap<Asked, Vec<(StatsPage, oneshot::Sender<Response>)>>,
     /// The first page of each diff counted ahead, counted first, and how
@@ -110,6 +124,15 @@ impl KeptStats {
         self.forgotten += 1;
     }
 
+    /// Forgets what's kept of `threads`, moved to another family or gone.
+    pub(crate) fn forget_threads(&mut self, threads: &std::collections::HashSet<ThreadId>) {
+        if threads.is_empty() {
+            return;
+        }
+        self.kept.retain(|asked, _| !threads.contains(&asked.thread));
+        self.forgotten += 1;
+    }
+
     /// Forgets everything: something a diff reads outside the log changed.
     pub(crate) fn clear(&mut self) {
         self.kept.clear();
@@ -121,6 +144,11 @@ impl KeptStats {
             self.kept.clear();
         }
         self.kept.insert(asked, kept);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn patched(&self) -> u64 {
+        self.patched
     }
 
     #[cfg(test)]
@@ -137,7 +165,13 @@ fn changes_no_diff(delta: &Delta) -> bool {
 
 /// Each file's texts read and counted.
 fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>, kept: &DiffCounts) -> Counted {
-    Counted::new(counted_stats(changes, bases, Some(kept)))
+    let listed = listed_of(&changes);
+    Counted::with(counted_stats(changes, bases, Some(kept)), listed)
+}
+
+/// Which file each change is, if Silt holds every one.
+fn listed_of(changes: &[ChangeToRead]) -> Option<Vec<Listed>> {
+    changes.iter().map(ChangeToRead::listed).collect()
 }
 
 /// [`count`] on as many threads as the machine has cores but one, each
@@ -145,6 +179,7 @@ fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>, kept: &DiffCount
 /// 200,000 files' texts on one thread took 40 s. A thread that panics
 /// panics the count.
 fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStore, kept: &DiffCounts) -> Counted {
+    let listed = listed_of(&changes);
     let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, 8);
     let share = changes.len().div_ceil(threads).max(1);
     let mut shares = Vec::new();
@@ -170,7 +205,32 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
             .collect();
         counting.into_iter().map(|share| share.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
-    Counted::new(counted.concat())
+    Counted::with(counted.concat(), listed)
+}
+
+/// How many files a turn may touch for a diff to be patched by them rather
+/// than counted whole.
+const PATCHED_AT_MOST: usize = 5000;
+
+/// How a file was touched since its diff was counted.
+#[derive(Default)]
+struct Touch {
+    created: bool,
+    /// Moved or deleted.
+    moved: bool,
+}
+
+/// Where a whole thread's diff starts, for one that can be patched by what
+/// a turn touched: shown whole from where the thread started, nothing
+/// hidden.
+fn whole_from(family: &silt_log::Family, thread: ThreadId, asked: &Asked) -> Option<VersionVector> {
+    if asked.turn.is_some() || asked.to_turn.is_some() || asked.base.is_some() || asked.hide != (false, false) {
+        return None;
+    }
+    match diff_range(family, thread, TurnRange::default(), None) {
+        Ok(DiffRange::Versions { from, .. }) => Some(from),
+        _ => None,
+    }
 }
 
 /// How long an agent stays quiet after its turn ends before its thread's
@@ -207,6 +267,12 @@ struct OnDisk {
     /// When they were counted, in milliseconds since the epoch.
     counted_ms: i64,
     stats: Vec<DiffStat>,
+    /// Which file each is, and where the diff started, so the first turn
+    /// after a start patches them too (ADR 0211).
+    #[serde(default)]
+    listed: Option<Vec<Listed>>,
+    #[serde(default)]
+    from: Option<VersionVector>,
 }
 
 fn on_disk_path(data_dir: &Path, asked: &Asked) -> std::path::PathBuf {
@@ -216,14 +282,14 @@ fn on_disk_path(data_dir: &Path, asked: &Asked) -> std::path::PathBuf {
 
 /// The stats kept on disk for `asked`, if they're of the log as it is,
 /// and how long ago they were counted.
-fn read_on_disk(path: &Path, family: FamilyId, len: usize, last: Option<DeltaSpan>) -> Option<(Vec<DiffStat>, Duration)> {
+fn read_on_disk(path: &Path, family: FamilyId, len: usize, last: Option<DeltaSpan>) -> Option<(OnDisk, Duration)> {
     let file = std::fs::File::open(path).ok()?;
     let kept: OnDisk = serde_json::from_reader(zstd::Decoder::new(file).ok()?).ok()?;
     if kept.family != family.to_string() || kept.len != len || kept.last != last {
         return None;
     }
     let age = u64::try_from(crate::core::now_ms().saturating_sub(kept.counted_ms)).unwrap_or(0);
-    Some((kept.stats, Duration::from_millis(age)))
+    Some((kept, Duration::from_millis(age)))
 }
 
 /// Keeps counted stats on disk, written aside and moved into place, and
@@ -311,6 +377,23 @@ impl Core {
                 return;
             }
         }
+        // A whole thread's diff after a turn: what it touched is counted
+        // again, the rest kept (ADR 0211).
+        // Where it starts is looked for only when there's something to patch.
+        let patchable = self.kept_stats.kept.get(&asked).is_some_and(|kept| kept.answer.1.is_some() && kept.from.is_some());
+        let from = if patchable { whole_from(family, thread, &asked) } else { None };
+        let started = Instant::now();
+        if let Some((counted, touched)) = self.patched(&asked, thread, family_id, from.as_ref()) {
+            self.kept_stats.patched += 1;
+            self.pulse.note("stats_patched", touched as u64);
+            self.pulse.note_since("patched_ms", started);
+            if let Some(reply) = reply {
+                let _ = reply.send(self.counted_answer(&counted, &page));
+            }
+            self.keep_on_disk(&asked, family_id, len, last, &counted, from.clone(), true);
+            self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from });
+            return;
+        }
         if let Some(waiting) = self.kept_stats.waiting.get_mut(&asked) {
             let Some(reply) = reply else {
                 return;
@@ -333,17 +416,20 @@ impl Core {
         // what a diff reads outside the log, as whether a blob was kept.
         let mut reply = reply;
         let on_disk = on_disk_path(&self.data_dir, &asked);
-        if let Some((stats, age)) = read_on_disk(&on_disk, family_id, len, last) {
-            self.pulse.note("stats_kept_on_disk", stats.len() as u64);
-            let counted = Counted::new(stats);
+        if let Some((kept, age)) = read_on_disk(&on_disk, family_id, len, last) {
+            self.pulse.note("stats_kept_on_disk", kept.stats.len() as u64);
+            let listed = kept.listed.filter(|listed| listed.len() == kept.stats.len());
+            let counted = Counted::with(kept.stats, listed);
             if let Some(reply) = reply.take() {
                 let _ = reply.send(self.counted_answer(&counted, &page));
             }
-            self.kept_stats.keep(asked.clone(), Kept { family: family_id, len, last, at: Instant::now(), answer: counted });
+            let from = kept.from;
+            self.kept_stats.keep(asked.clone(), Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from });
             if age < KEPT_FOR {
                 return;
             }
         }
+        let from = from.or_else(|| whole_from(self.families.get(&family_id)?, thread, &asked));
         let first = if page.is_first() { page.limit() } else { 0 };
         let to_count = match self.diff_changes_to_count(thread, turns, base, hide, first) {
             Ok(Some((_, to_count))) => to_count,
@@ -368,8 +454,8 @@ impl Core {
                 if let Some(reply) = reply {
                     let _ = reply.send(self.counted_answer(&counted, &page));
                 }
-                self.keep_on_disk(&asked, family_id, len, last, &counted, true);
-                self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted });
+                self.keep_on_disk(&asked, family_id, len, last, &counted, from.clone(), true);
+                self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from });
                 return;
             }
             ToCount::Ready(changes) => {
@@ -379,7 +465,14 @@ impl Core {
             ToCount::Later { first, later } => (later.len(), first, Changes::Later(later)),
         };
         self.pulse.note("files_counted_later", files as u64);
-        let counting = Counting { asked: asked.clone(), family: family_id, len, last, forgotten: self.kept_stats.forgotten };
+        let counting = Counting {
+            asked: asked.clone(),
+            family: family_id,
+            len,
+            last,
+            forgotten: self.kept_stats.forgotten,
+            from: from.clone(),
+        };
         // More files than a diff read whole has: its first page is counted
         // now and answered while the rest are, saying they're being counted.
         // The page asks again, and waits for them (ADR 0193).
@@ -411,6 +504,87 @@ impl Core {
             },
             move |stats| Done::Counted(Box::new((counting, stats))),
         );
+    }
+
+    /// `asked`'s kept stats patched by what was added to the log since they
+    /// were counted, and how many files that touched: those files counted
+    /// again, every other as kept. `None` when that can't be told from the
+    /// files touched alone, as a directory moved or the diff's start did,
+    /// and it's counted whole instead.
+    fn patched(
+        &self,
+        asked: &Asked,
+        thread: ThreadId,
+        family_id: FamilyId,
+        from: Option<&VersionVector>,
+    ) -> Option<(Counted, usize)> {
+        let kept = self.kept_stats.kept.get(asked)?;
+        let listed = kept.answer.1.as_ref()?;
+        if kept.family != family_id || kept.from.as_ref() != Some(from?) {
+            return None;
+        }
+        let family = self.families.get(&family_id)?;
+        let same_last = match kept.len.checked_sub(1) {
+            None => true,
+            Some(at) => family.log_since(at)?.first().map(|delta| delta.span) == kept.last,
+        };
+        if !same_last || family.log_len() < kept.len {
+            return None;
+        }
+        let to = family.graph().version_vector(&family.thread_head(thread));
+        // The tree at the thread's head, as its view keeps it.
+        let view = family.thread_view(thread);
+        let tree = view.tree();
+        let mut touched: HashMap<InodeId, Touch> = HashMap::new();
+        // Other threads' deltas are no part of this one's diff.
+        for delta in family.log_since(kept.len)?.iter().filter(|delta| to.contains(delta.span.first())) {
+            match &delta.op {
+                Op::Conv(_) | Op::Lease { .. } | Op::Mr(_) | Op::Comment(_) | Op::Page(_) => {}
+                Op::Text { inode, .. } | Op::SetContent { inode, .. } | Op::SetExecutable { inode, .. } => {
+                    touched.entry(*inode).or_default();
+                }
+                Op::Create { kind: InodeKind::File, .. } => {
+                    touched.entry(InodeId(delta.span.first())).or_default().created = true
+                }
+                Op::Create { kind: InodeKind::Dir, .. } => {}
+                Op::Move { inode, .. } | Op::Delete { inode } if tree.kind(*inode) == Some(InodeKind::File) => {
+                    touched.entry(*inode).or_default().moved = true;
+                }
+                _ => return None,
+            }
+            if touched.len() > PATCHED_AT_MOST {
+                return None;
+            }
+        }
+        let at: HashMap<InodeId, usize> = listed.iter().enumerate().map(|(at, listed)| (listed.inode, at)).collect();
+        let mut compared = Vec::with_capacity(touched.len());
+        for (inode, touch) in &touched {
+            let old_path = match at.get(inode) {
+                Some(&at) => listed[at].old_path.clone(),
+                None if touch.created => None,
+                // Unchanged until now, it's where it was when the diff started.
+                None if !touch.moved => tree.placed_path(*inode),
+                None => return None,
+            };
+            let new_path = (tree.kind(*inode) == Some(InodeKind::File)).then(|| tree.placed_path(*inode)).flatten();
+            compared.push(Compared { inode: *inode, old_path, new_path });
+        }
+        let changed = self.changes_compared(family, from?, &to, None, None, compared);
+        let fresh_listed = listed_of(&changed)?;
+        let repo = self.family_repo(family_id).ok();
+        let fresh =
+            counted_stats(changed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()), Some(self.store.diff_counts()));
+        let (stats, _) = &*kept.answer.0;
+        let mut rows: Vec<(DiffStat, Listed)> = stats
+            .iter()
+            .zip(listed.iter())
+            .filter(|(_, listed)| !touched.contains_key(&listed.inode))
+            .map(|(stat, listed)| (stat.clone(), listed.clone()))
+            .chain(fresh.into_iter().zip(fresh_listed))
+            .collect();
+        rows.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+        let (stats, listed): (Vec<DiffStat>, Vec<Listed>) = rows.into_iter().unzip();
+        Some((Counted::with(stats, Some(listed)), touched.len()))
     }
 
     /// Counts `thread`'s Changes as a page first asks for them, the whole
@@ -491,19 +665,31 @@ impl Core {
         // still those of the log, so they're kept on disk, as counted long
         // ago, and counted again behind the answer they give after a start.
         let fresh = counting.forgotten == self.kept_stats.forgotten;
-        self.keep_on_disk(&counting.asked, family, len, last, &counted, fresh);
+        self.keep_on_disk(&counting.asked, family, len, last, &counted, counting.from.clone(), fresh);
         if fresh {
-            self.kept_stats.keep(counting.asked, Kept { family, len, last, at: Instant::now(), answer: counted });
+            self.kept_stats
+                .keep(counting.asked, Kept { family, len, last, at: Instant::now(), answer: counted, from: counting.from });
         }
     }
 
     /// Keeps counted stats on disk for the next start, off the turn.
-    fn keep_on_disk(&self, asked: &Asked, family: FamilyId, len: usize, last: Option<DeltaSpan>, counted: &Counted, fresh: bool) {
+    #[expect(clippy::too_many_arguments, reason = "what's kept on disk, each said once")]
+    fn keep_on_disk(
+        &self,
+        asked: &Asked,
+        family: FamilyId,
+        len: usize,
+        last: Option<DeltaSpan>,
+        counted: &Counted,
+        from: Option<VersionVector>,
+        fresh: bool,
+    ) {
         let path = on_disk_path(&self.data_dir, asked);
         let counted = counted.clone();
         let counted_ms = if fresh { crate::core::now_ms() } else { 0 };
         tokio::task::spawn_blocking(move || {
-            let kept = OnDisk { family: family.to_string(), len, last, counted_ms, stats: counted.0.0.clone() };
+            let listed = counted.1.as_deref().cloned();
+            let kept = OnDisk { family: family.to_string(), len, last, counted_ms, stats: counted.0.0.clone(), listed, from };
             if let Err(error) = write_on_disk(&path, &kept) {
                 tracing::debug!(%error, "couldn't keep a diff's counted stats on disk");
             }
@@ -625,7 +811,63 @@ mod tests {
 
             tool_writes(&mut pair, "t2", "two.txt").await;
             assert_eq!(stats(&mut pair).await, ["one.txt", "two.txt"]);
-            assert_eq!(pair.files.kept_stats.counted(), 2);
+            assert_eq!(
+                (pair.files.kept_stats.counted(), pair.files.kept_stats.patched()),
+                (1, 1),
+                "only the file written is counted, the rest kept (ADR 0211)"
+            );
+        });
+    }
+
+    #[test]
+    fn a_diff_patched_by_what_each_turn_touched_is_the_diff_counted_whole() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write them"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            std::fs::create_dir(pair.root.join("dir")).expect("makes a folder");
+            tool_writes(&mut pair, "t2", "dir/two.txt").await;
+            let all = StatsPage { offset: 0, limit: Some(1000), filter: None };
+            page_of(pair.ask(asked(&pair, all.clone())).await);
+            let root = pair.root.clone();
+            type Change<'a> = Box<dyn Fn() + 'a>;
+            let turns: [(&str, Change<'_>); 5] = [
+                (
+                    "a file from the start edited",
+                    Box::new(|| std::fs::write(root.join("README.md"), "hello\nagain\n").expect("writes")),
+                ),
+                ("a file written, removed", Box::new(|| std::fs::remove_file(root.join("one.txt")).expect("removes"))),
+                (
+                    "a file written, renamed",
+                    Box::new(|| std::fs::rename(root.join("dir/two.txt"), root.join("dir/three.txt")).expect("renames")),
+                ),
+                (
+                    "a file from the start, as it was",
+                    Box::new(|| std::fs::write(root.join("README.md"), "hello\n").expect("writes")),
+                ),
+                (
+                    "a file in a new folder",
+                    Box::new(|| {
+                        std::fs::create_dir(root.join("new")).expect("makes a folder");
+                        std::fs::write(root.join("new/four.txt"), "four\nlines\n").expect("writes");
+                    }),
+                ),
+            ];
+            for (n, (what, change)) in turns.iter().enumerate() {
+                let tool = format!("u{n}");
+                let _started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": tool}));
+                pair.settle().await;
+                change();
+                let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": tool}));
+                pair.settle().await;
+                let patched_before = pair.files.kept_stats.patched();
+                let patched = page_of(pair.ask(asked(&pair, all.clone())).await);
+                assert_eq!(pair.files.kept_stats.patched(), patched_before + 1, "{what}: patched");
+                // Counted whole, kept stats aside.
+                let whole = pair.files.diff_stats(pair.thread, TurnRange::default(), None, Hide::default()).expect("counts");
+                assert_eq!((patched.stats.clone(), patched.totals), (whole.clone(), DiffTotals::of(&whole)), "{what}");
+            }
         });
     }
 

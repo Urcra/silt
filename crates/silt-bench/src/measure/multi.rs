@@ -148,13 +148,36 @@ where
 
 /// Polls the server's deltas until they cover `want`.
 pub(super) async fn server_holds(server: &Server, want: &Counts) -> Result<Duration, Exn<BenchError>> {
-    until("the server holding the store", SYNC_TIMEOUT, || async { Ok(covers(&server_counts(server)?, want)) }).await
+    server_holds_within(server, want, SYNC_TIMEOUT).await
+}
+
+/// [`server_holds`], failing after `timeout` with the families it lacks.
+pub(super) async fn server_holds_within(server: &Server, want: &Counts, timeout: Duration) -> Result<Duration, Exn<BenchError>> {
+    let held = until("the server holding the store", timeout, || async { Ok(covers(&server_counts(server)?, want)) }).await;
+    held.map_err(|error| fail(format!("{error}; it lacks {}", short_of(&server_counts(server).unwrap_or_default(), want))))
 }
 
 /// Polls `machine`'s store until it covers what the server holds.
 pub(super) async fn machine_holds(machine: &Machine, want: &Counts) -> Result<Duration, Exn<BenchError>> {
     let what = format!("{} holding the server's deltas", machine.name);
-    until(&what, SYNC_TIMEOUT, || async { Ok(covers(&machine.counts()?, want)) }).await
+    let held = until(&what, SYNC_TIMEOUT, || async { Ok(covers(&machine.counts()?, want)) }).await;
+    held.map_err(|error| fail(format!("{error}; it lacks {}", short_of(&machine.counts().unwrap_or_default(), want))))
+}
+
+/// The families `have` holds fewer deltas of than `want`, as `id held/wanted`.
+fn short_of(have: &Counts, want: &Counts) -> String {
+    let short: Vec<String> = want
+        .iter()
+        .filter_map(|(family, count)| {
+            let held = have.get(family).copied().unwrap_or(0);
+            (held < *count).then(|| format!("{} {held}/{count}", hex(family)))
+        })
+        .collect();
+    format!("{} families: {}", short.len(), short.join(", "))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A clone of the generated project `project` (`p<N>`) for another machine,

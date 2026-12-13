@@ -538,8 +538,14 @@ impl Core {
         self.importing = !already_ran;
         // A daemon starts the agent once it knows what to read; a process
         // recording on its own has no later turn to read it in.
+        // What a session that already ran left is read a chunk at a time
+        // too, credited as a rescan now would credit it (#820).
         let scanned = match (already_ran, self.resident) {
-            (true, _) => self.rescan(checkout_id).await,
+            (true, true) => {
+                self.found_by.insert(checkout_id, self.author_for(checkout_id));
+                self.defer_first_capture(checkout_id, &listed).await
+            }
+            (true, false) => self.rescan(checkout_id).await,
             (false, true) => self.defer_first_capture(checkout_id, &listed).await,
             (false, false) => self.capture_first_here(checkout_id, &listed).await,
         };
