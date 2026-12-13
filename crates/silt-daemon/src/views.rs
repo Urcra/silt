@@ -907,7 +907,11 @@ pub(crate) fn compare_trees(
     let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
         // The tree as it is now needs no rewinding.
         let paths = if vv == now { tree.paths() } else { tree.paths_at(vv) };
-        paths.into_iter().filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File)).map(|(path, inode)| (inode, path)).collect()
+        paths
+            .into_iter()
+            .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+            .map(|(path, inode)| (inode, path))
+            .collect()
     };
     compared_of(files_at(before), files_at(after), touched)
 }

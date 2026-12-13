@@ -34,7 +34,11 @@ pub(crate) struct Key {
 pub(crate) enum Parked {
     Asked(Request, oneshot::Sender<Response>),
     /// Stats counted ahead, which no one waits for.
-    Ahead { thread: String, turns: TurnRange, page: StatsPage },
+    Ahead {
+        thread: String,
+        turns: TurnRange,
+        page: StatsPage,
+    },
 }
 
 #[derive(Default)]
