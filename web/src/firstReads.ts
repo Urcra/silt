@@ -36,8 +36,13 @@ export function earlyUnheard(queries: QueryClient) {
   window.siltEarly = undefined
   if (!used) return
   used = false
-  for (const [, key] of SEEDED) void queries.invalidateQueries({ queryKey: key, exact: true })
-  void queries.invalidateQueries({ queryKey: keys.themes, exact: true })
+  // Once the page is idle: what changed in so short a window can wait out the first screen's drawing.
+  const again = () => {
+    for (const [, key] of SEEDED) void queries.invalidateQueries({ queryKey: key, exact: true })
+    void queries.invalidateQueries({ queryKey: keys.themes, exact: true })
+  }
+  if ('requestIdleCallback' in window) requestIdleCallback(again, { timeout: 1000 })
+  else setTimeout(again, 100)
 }
 
 /** How long the first render waits for early answers: drawing the list in one render saves more than this. */
