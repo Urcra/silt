@@ -253,16 +253,12 @@ impl Core {
     fn load_later(&mut self, family: FamilyId, threads: Vec<ThreadId>, waits: Waits) {
         let asked_already = self.waiting.0.contains_key(&family);
         let urgent_already = self.waiting.3.contains(&family);
+        if asked_already && (waits == Waits::NoOne || urgent_already) {
+            return;
+        }
         let Some(loader) = self.families.loader() else {
             return;
         };
-        if asked_already && (waits == Waits::NoOne || urgent_already) {
-            // The load under way reads these threads' histories too.
-            if !threads.is_empty() {
-                loader.join(family, &threads);
-            }
-            return;
-        }
         // A load no one waited for that's under way answers this too, with
         // the histories asked for read in it, and sooner than another would:
         // the longest family's took seconds twice over (#713).
