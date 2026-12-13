@@ -747,6 +747,49 @@ async fn a_private_fork_stays_hidden_until_offered_back() {
 }
 
 #[tokio::test]
+async fn a_fork_in_a_family_read_whole_leaves_its_view_as_it_was() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (alice, _) = Client::login_as(data.path(), &base, "alice").await;
+    alice.register("github.com/u/r").await;
+    let mut family = Family::new();
+    let mut write = |thread: ThreadId, parents: silt_types::Frontier, op: Op| {
+        let delta = family.delta(ActorId(1), thread, Author::User, 0, parents, op);
+        family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+        delta
+    };
+    let file = Op::Create {
+        kind: InodeKind::File,
+        parent: Parent::Root,
+        name: "a.rs".into(),
+        content: Content::Empty,
+        executable: false,
+    };
+    let source = write(THREAD, silt_types::Frontier::root(), file);
+    assert_eq!(alice.push(vec![source.clone()]).await.status(), StatusCode::OK);
+    let before = alice.listing().await.families[0].view;
+
+    // Made on another machine of hers that found the thread taken.
+    const FORK: ThreadId = ThreadId(78);
+    let forked = write(FORK, silt_types::Frontier::single(source.span.last()), Op::Fork { from: THREAD });
+    let fork_info = ThreadInfo {
+        id: FORK,
+        family: FAMILY,
+        repo: "github.com/u/r".into(),
+        created_ms: 2,
+        lease: None,
+        owner: String::new(),
+        collaborators: Vec::new(),
+    };
+    let status = alice.request(reqwest::Method::POST, "/v1/threads").json(&fork_info).send().await.expect("sends").status();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(alice.push(vec![forked]).await.status(), StatusCode::OK);
+    let listing = alice.listing().await;
+    assert_eq!(listing.families[0].seq, 2);
+    assert_eq!(listing.families[0].view, before, "she skipped nothing, so there's nothing to read again");
+}
+
+#[tokio::test]
 async fn merge_requests_notify_only_about_threads_the_asker_sees() {
     use silt_log::MrOp;
     let data = tempfile::tempdir().expect("temp dir");
