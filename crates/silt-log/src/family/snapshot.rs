@@ -447,27 +447,28 @@ impl Family {
         stored: usize,
         last: DeltaId,
         read: ReadCovered,
-    ) -> Result<Self, SnapshotError> {
+    ) -> Result<(Self, usize), SnapshotError> {
         if format != SNAPSHOT_FORMAT {
             return Err(SnapshotError::Format(format));
         }
-        let (rest, _) = postcard::take_from_bytes::<Rest>(rest)?;
-        if rest.log.len() != stored || rest.log.last().map(|logged| logged.id) != Some(last) {
+        let (decoded, after) = postcard::take_from_bytes::<Rest>(rest)?;
+        if decoded.log.len() != stored || decoded.log.last().map(|logged| logged.id) != Some(last) {
             return Err(SnapshotError::Mismatch);
         }
-        let decoded = Read { tree: FileTree::default(), files: Files::default(), rest, marks: None };
-        Ok(Self::restored(decoded, LazyMarks::default(), Log::unread(stored, read)))
+        let read_to = rest.len() - after.len();
+        let decoded = Read { tree: FileTree::default(), files: Files::default(), rest: decoded, marks: None };
+        Ok((Self::restored(decoded, LazyMarks::default(), Log::unread(stored, read)), read_to))
     }
 
     /// The deltas of every comment in the family a snapshot was taken of,
-    /// from `rest`, the last of its parts, as [`Self::history_reader`]
-    /// reads it: none in a format that doesn't keep them (#843).
-    pub fn snapshot_comments(rest: &[u8], format: i64) -> Result<Option<Vec<Delta>>, SnapshotError> {
+    /// from what follows its rest's threads and graph in its last part,
+    /// where [`Self::history_reader`] stopped reading: none in a format
+    /// that doesn't keep them (#843).
+    pub fn snapshot_comments(marked: &[u8], format: i64) -> Result<Option<Vec<Delta>>, SnapshotError> {
         if format != SNAPSHOT_FORMAT {
             return Ok(None);
         }
-        let (_, after) = postcard::take_from_bytes::<Rest>(rest)?;
-        let (_, after) = postcard::take_from_bytes::<Marks>(after)?;
+        let (_, after) = postcard::take_from_bytes::<Marks>(marked)?;
         Ok(Some(postcard::from_bytes(after)?))
     }
 
@@ -643,7 +644,8 @@ mod tests {
         assert_eq!(read.comments(THREAD), comments);
         assert_eq!(read_count(), 0, "the comments are read without the log");
         let rest = &snapshot[*snapshot_cuts(&snapshot).last().expect("cut")..];
-        let early = Family::snapshot_comments(rest, SNAPSHOT_FORMAT).expect("decodes").expect("kept");
+        let (_, read_to) = Family::history_reader(rest, SNAPSHOT_FORMAT, 4, last, Box::new(Vec::new)).expect("reads");
+        let early = Family::snapshot_comments(&rest[read_to..], SNAPSHOT_FORMAT).expect("decodes").expect("kept");
         assert_eq!(crate::comments_in(&early, THREAD), comments, "and from the rest alone");
 
         let kept: Vec<Delta> = stored.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect();
