@@ -10,6 +10,7 @@ mod handoff;
 mod hook;
 mod hosted;
 mod idle;
+mod many;
 mod multi;
 mod pages;
 mod real_shape;
@@ -35,7 +36,8 @@ use crate::budgets::{
 use crate::budgets::{
     AGENT_EVENT, APP_HISTORY, APP_THREADS, BLOB_RANGE, BLOB_READ, BLOB_SIZE, BLOB_STORE, CAPTURE_VIEW_WAIT, CHECKOUT_RESCAN,
     DAEMON_IDLE, DAEMON_READY, DAEMON_STARTUP, DOC_REPLAY, FILES_EVENT, FOLDER_DISK, FOLDER_MEMORY, FOLDER_RESTART, FOLDER_START,
-    FOLDER_VIEW, IMPORT_SESSION, Measured, PAGE_FOLD, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE,
+    FOLDER_VIEW, IMPORT_SESSION, MANY_FILES_WAIT, MANY_RECORDED, MANY_START, MANY_TRACKED_COUNTED, MANY_TRACKED_FILES_WAIT,
+    MANY_TRACKED_START, Measured, PAGE_FOLD, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE,
     REAL_INBOX, REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED, REAL_MEMORY_UPGRADED,
     REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL,
     REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT,
@@ -84,6 +86,8 @@ pub enum Scenario {
     LargeRepo,
     /// A new thread in a folder of large files with no commits.
     LargeFolder,
+    /// A folder of many small files with no commits, until it's counted.
+    ManyFiles,
     Blobs,
     /// A store shaped like one person's real use (ADR 0175).
     RealShape,
@@ -106,7 +110,7 @@ pub enum Scenario {
 }
 
 impl Scenario {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Hook,
         Self::Rescan,
         Self::Daemon,
@@ -116,6 +120,7 @@ impl Scenario {
         Self::Sides,
         Self::LargeRepo,
         Self::LargeFolder,
+        Self::ManyFiles,
         Self::Blobs,
         Self::RealShape,
         Self::Busy,
@@ -139,6 +144,9 @@ impl Scenario {
             Self::Sides => &[AGENT_EVENT, FILES_EVENT],
             Self::LargeRepo => &[REPO_START, REPO_MEMORY, REPO_DISK, REPO_VIEW, REPO_RESTART],
             Self::LargeFolder => &[FOLDER_START, FOLDER_MEMORY, FOLDER_DISK, FOLDER_VIEW, FOLDER_RESTART],
+            Self::ManyFiles => {
+                &[MANY_START, MANY_RECORDED, MANY_FILES_WAIT, MANY_TRACKED_START, MANY_TRACKED_COUNTED, MANY_TRACKED_FILES_WAIT]
+            }
             Self::Blobs => &[BLOB_SIZE, BLOB_STORE, BLOB_READ, BLOB_RANGE],
             Self::RealShape => &[
                 REAL_START_AGENT,
@@ -280,6 +288,7 @@ impl Scenario {
             Self::Sides => sides::measure(silt, root.path()).await,
             Self::LargeRepo => tree::repo(silt, root.path(), fixtures, trees),
             Self::LargeFolder => tree::folder(silt, root.path(), trees),
+            Self::ManyFiles => many::measure(silt, root.path(), trees),
             Self::Blobs => {
                 let transcript = fixtures.transcript().or_raise(|| BenchError("cannot write the transcript".into()))?;
                 blobs::measure(root.path(), &transcript)

@@ -110,6 +110,8 @@ pub struct TreeShape {
     /// Sparse files in that folder, and the size of each.
     pub sparse_files: usize,
     pub sparse_bytes: u64,
+    /// Small text files in the folder of many files with no commits (#820).
+    pub many_files: usize,
 }
 
 const TRACKED_BINARY_BYTES: usize = 256 * 1024;
@@ -132,6 +134,7 @@ impl TreeSize {
                 folder_files: 1_000,
                 sparse_files: 4,
                 sparse_bytes: 256 << 20,
+                many_files: 20_000,
             },
             Self::Large => TreeShape {
                 files: 1_000_000,
@@ -143,6 +146,7 @@ impl TreeSize {
                 folder_files: 100_000,
                 sparse_files: 16,
                 sparse_bytes: 4 << 30,
+                many_files: 200_000,
             },
         }
     }
@@ -222,6 +226,20 @@ pub fn sparse_folder(folder: &Path, shape: &TreeShape) -> io::Result<()> {
         file.set_len(shape.sparse_bytes)?;
         std::io::Seek::seek(&mut file, io::SeekFrom::End(-8))?;
         file.write_all(b"\0END\xff\xfe\xfd\xfc")?;
+    }
+    git(folder, &["init", "-q", "-b", "main"])
+}
+
+/// A folder of [`TreeShape::many_files`] small files, a hundred a
+/// directory, in a repository with no commits, as a project's dependencies
+/// or build output added before any commit look (#820).
+pub fn many_files(folder: &Path, shape: &TreeShape) -> io::Result<()> {
+    for index in 0..shape.many_files {
+        let dir = folder.join(format!("src/m{}/d{}", index / 1000, (index / 100) % 10));
+        if index % 100 == 0 {
+            fs::create_dir_all(&dir)?;
+        }
+        fs::write(dir.join(format!("f{index}.ts")), format!("export const f{index} = {index};\n"))?;
     }
     git(folder, &["init", "-q", "-b", "main"])
 }
