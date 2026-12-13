@@ -414,6 +414,10 @@ pub struct Core {
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
     /// Families whose marks are being found off the turn (#710).
     pub(crate) marking: HashSet<FamilyId>,
+    /// Families a resume projected from their deltas, with no snapshot here
+    /// yet, and how long their logs were then: their first is taken once
+    /// they're idle, not in the resume's own writes.
+    pub(crate) projected_unsnapshotted: HashMap<FamilyId, usize>,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
     /// Where deltas are appended, and what others appended is noticed
@@ -1085,6 +1089,7 @@ impl Core {
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
             marking: HashSet::new(),
+            projected_unsnapshotted: HashMap::new(),
             stale_digests: Vec::new(),
             side,
             other,
@@ -3978,11 +3983,36 @@ impl Core {
         if !outdated && family.log_len() < covered + load::SNAPSHOT_EVERY {
             return;
         }
+        // A family a resume just projected has no snapshot here, so the
+        // resume's first write, its lease, made the whole family due, half a
+        // second of the longest's handoff. It's taken once the family is let
+        // go of, at shutdown, or once it has grown, when no one waits on it.
+        if load::first_snapshot_later(covered, self.projected_unsnapshotted.get(&family_id).copied(), family.log_len()) {
+            return;
+        }
         match load::save_snapshot(&self.store, family_id, family).await {
             Ok(covers) => {
                 self.families.set_snapshotted(&family_id, covers);
             }
             Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+        }
+    }
+
+    /// Takes the first snapshots left for later of the families resumes
+    /// projected here, as the daemon stops: else its next start replays them.
+    pub(crate) async fn snapshot_projected(&mut self) {
+        let projected: Vec<FamilyId> = self.projected_unsnapshotted.drain().map(|(family, _)| family).collect();
+        for family_id in projected {
+            if self.families.snapshotted(&family_id).is_none_or(|(covered, _)| covered > 0) {
+                continue;
+            }
+            let Some(family) = self.families.loaded_mut(&family_id) else {
+                continue;
+            };
+            match load::save_snapshot(&self.store, family_id, family).await {
+                Ok(covers) => self.families.set_snapshotted(&family_id, covers),
+                Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+            }
         }
     }
 

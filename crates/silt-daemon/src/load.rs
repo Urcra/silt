@@ -14,6 +14,14 @@ use crate::core::{CoreError, RepoBases};
 /// Deltas recorded since a family's last snapshot before it gets a new one.
 pub(crate) const SNAPSHOT_EVERY: usize = 1000;
 
+/// Whether a family of `len` deltas, which a resume projected from its
+/// deltas when it was `projected` long and has no snapshot here (`covered`
+/// 0), leaves its first for later: until it's let go of, the daemon stops,
+/// or it has grown as much as a snapshot waits for.
+pub(crate) fn first_snapshot_later(covered: usize, projected: Option<usize>, len: usize) -> bool {
+    covered == 0 && projected.is_some_and(|projected| len < projected + SNAPSHOT_EVERY)
+}
+
 /// A family as the store holds it.
 #[derive(Debug)]
 pub(crate) enum Loaded {
@@ -236,6 +244,14 @@ mod tests {
     use silt_log::MemoryFiles;
 
     use super::*;
+
+    #[test]
+    fn a_resumed_familys_first_snapshot_waits_until_it_has_grown() {
+        assert!(first_snapshot_later(0, Some(104_000), 104_001), "the lease's one delta");
+        assert!(!first_snapshot_later(0, Some(104_000), 105_000));
+        assert!(!first_snapshot_later(0, None, 104_001), "a family not projected by a resume");
+        assert!(!first_snapshot_later(104_000, Some(104_000), 104_001), "one with a snapshot here");
+    }
 
     #[test]
     fn a_long_familys_states_are_looked_up_a_few_spread_over_it() {
