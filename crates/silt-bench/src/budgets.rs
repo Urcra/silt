@@ -1022,7 +1022,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: CHURN_SETTLE,
-        measures: "from that `git checkout`, or the Bash call's after it, ending until the session's Changes are current, nothing behind and no longer changing, the longer of the two, with the agent's session live as a wrapper leaves it",
+        measures: "from that `git checkout`, or the Bash call's after it, ending until the session's Changes are current, its files' side no longer behind, the longer of the two, with the agent's session live as a wrapper leaves it",
         dev: millis(3000),
         cloud: millis(9600),
         ci: millis(5900),

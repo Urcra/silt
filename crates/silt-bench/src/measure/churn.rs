@@ -94,7 +94,6 @@ pub async fn measure(
         opened: 0,
         turn: None,
         behind: format!("/api/threads/{}/behind", started_session.thread),
-        changes: format!("/api/threads/{}/diff/stats", started_session.thread),
     };
     let checkout = Instant::now();
     let git = Command::new("git")
@@ -211,20 +210,19 @@ struct Ui<'a> {
     asked: usize,
     opened: usize,
     turn: Option<TurnTimes>,
-    /// The session's thread's `behind` and Changes, which say when what the
-    /// person sees is current.
+    /// The session's thread's `behind`: while it counts files, its Changes
+    /// aren't current. Its own Changes aren't asked for each round, as
+    /// working them out over 20,000 files would slow what's measured.
     behind: String,
-    changes: String,
 }
 
 impl Ui<'_> {
     /// Asks until `running` ended and the daemon was quiet for [`QUIET`].
-    /// Returns how long after `running` ended the session's Changes were
-    /// last seen changing or behind, and how long the daemon was busy.
+    /// Returns how long after `running` ended the session's thread was last
+    /// seen behind, and how long the daemon was busy.
     async fn until_quiet(&mut self, pid: u32, mut running: Running) -> Result<(Duration, Duration), Exn<BenchError>> {
         let started = Instant::now();
         let mut ended: Option<Instant> = None;
-        let mut changes: Option<Value> = None;
         let mut current = Instant::now();
         let mut quiet_since: Option<Instant> = None;
         let mut window = (Instant::now(), super::cpu_ns(pid)?);
@@ -256,13 +254,11 @@ impl Ui<'_> {
             }
             self.longest = self.longest.max(self.api.time(&self.stats).await?);
             let (behind, _) = self.api.get(&self.behind).await?;
-            let (now, _) = self.api.get(&self.changes).await?;
             let caught_up = behind.get("files").and_then(Value::as_u64) == Some(0)
                 && behind.get("looking").and_then(Value::as_bool) != Some(true);
-            if !caught_up || changes.as_ref() != Some(&now) {
+            if !caught_up {
                 current = Instant::now();
             }
-            changes = Some(now);
             self.asked += 1;
             tokio::time::sleep(CLICK).await;
             if window.0.elapsed() >= Duration::from_secs(1) {
