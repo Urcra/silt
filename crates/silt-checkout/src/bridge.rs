@@ -622,12 +622,15 @@ impl<'a> Writer<'a> {
     }
 
     fn update(&mut self, actor: ActorId, inode: InodeId, disk: &DiskFile, version: Frontier) -> Result<(), BridgeError> {
+        // A base is read once, for both whether it's edited and its text.
+        let mut base_text = None;
         let editable = match self.family.file(inode) {
             Some(FileView::Text(_)) => true,
             // A git blob that isn't text (it was binary until now), or is
             // too long to hold as text, isn't edited; the new text replaces it.
             Some(view @ (FileView::GitText(_) | FileView::TextBlob(_))) => {
-                view.base().and_then(|base| self.bases.text(base)).is_some_and(|base| base.len() <= TEXT_LIMIT)
+                base_text = view.base().and_then(|base| self.bases.text(base)).filter(|base| base.len() <= TEXT_LIMIT);
+                base_text.is_some()
             }
             Some(FileView::Blob(_) | FileView::Unrecorded { .. }) | None => false,
         };
@@ -638,13 +641,19 @@ impl<'a> Writer<'a> {
             // the head one more concurrent id wide, which every later delta
             // would carry and be checked against (#670).
             DiskContent::Text(text) if editable && self.family.content_unchanged_since(inode, &version) => {
-                let base = self.text_at(inode, None)?;
+                let base = match base_text {
+                    Some(base) => base,
+                    None => self.text_at(inode, None)?,
+                };
                 let head = self.family.thread_head(self.thread);
                 self.edit_text(actor, inode, &base, text, head)?;
             }
             DiskContent::Text(text) if editable => {
                 self.check_none_of_ours_unseen(actor, inode, &version)?;
-                let base = self.text_at(inode, Some(&version))?;
+                let base = match base_text {
+                    Some(base) => base,
+                    None => self.text_at(inode, Some(&version))?,
+                };
                 self.edit_text(file_actor(actor, inode), inode, &base, text, version)?;
             }
             DiskContent::Text(text) => {
