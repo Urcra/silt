@@ -107,17 +107,14 @@ const REST: i64 = 2;
 /// Reads `early`'s threads' histories from the snapshot's `rest` and sends
 /// them, saying which.
 async fn send_early(store: &Store, family_id: FamilyId, rest: RestOf<'_>, early: Early) -> Vec<ThreadId> {
-    let read = crate::history::read_early(store, family_id, rest, &early.threads).await;
-    let sent = read.iter().map(|whole| whole.thread).collect();
-    let _ = early.send.send(read);
-    sent
+    crate::history::read_early(store, family_id, rest, &early.threads, &early.send).await
 }
 
 /// The threads whose histories someone waits for, read before the family
 /// they're in is decoded whole, and where they go.
 pub(crate) struct Early {
     pub(crate) threads: Vec<ThreadId>,
-    pub(crate) send: tokio::sync::oneshot::Sender<Vec<crate::history::WholeRead>>,
+    pub(crate) send: tokio::sync::mpsc::UnboundedSender<crate::history::EarlyRead>,
 }
 
 /// Reads `early`'s histories from the family's snapshot's rest, if it's

@@ -459,6 +459,18 @@ impl Family {
         Ok(Self::restored(decoded, LazyMarks::default(), Log::unread(stored, read)))
     }
 
+    /// The deltas of every comment in the family a snapshot was taken of,
+    /// from `rest`, the last of its parts, as [`Self::history_reader`]
+    /// reads it: none in a format that doesn't keep them (#843).
+    pub fn snapshot_comments(rest: &[u8], format: i64) -> Result<Option<Vec<Delta>>, SnapshotError> {
+        if format != SNAPSHOT_FORMAT {
+            return Ok(None);
+        }
+        let (_, after) = postcard::take_from_bytes::<Rest>(rest)?;
+        let (_, after) = postcard::take_from_bytes::<Marks>(after)?;
+        Ok(Some(postcard::from_bytes(after)?))
+    }
+
     fn restored(read: Read, marks: LazyMarks, log: Log) -> Self {
         let Read { tree, files, mut rest, .. } = read;
         // Decoded a part at a time, which grew it to up to twice its length.
@@ -630,10 +642,15 @@ mod tests {
         let read = unread(&snapshot, SNAPSHOT_FORMAT);
         assert_eq!(read.comments(THREAD), comments);
         assert_eq!(read_count(), 0, "the comments are read without the log");
+        let rest = &snapshot[*snapshot_cuts(&snapshot).last().expect("cut")..];
+        let early = Family::snapshot_comments(rest, SNAPSHOT_FORMAT).expect("decodes").expect("kept");
+        assert_eq!(crate::comments_in(&early, THREAD), comments, "and from the rest alone");
 
         let kept: Vec<Delta> = stored.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect();
         let without = postcard::to_allocvec(&kept).expect("encodes").len();
         let before = &snapshot[..snapshot.len() - without];
+        let older_rest = &before[*snapshot_cuts(before).last().expect("cut")..];
+        assert_eq!(Family::snapshot_comments(older_rest, BEFORE_COMMENTS).expect("decodes"), None, "not kept then");
         let mut older = unread(before, BEFORE_COMMENTS);
         assert_eq!(older.comments(THREAD), comments);
         assert_eq!(older.comments(THREAD), comments);

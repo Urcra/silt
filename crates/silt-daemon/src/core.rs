@@ -59,6 +59,13 @@ pub enum Event {
         family: FamilyId,
         histories: Vec<crate::history::WholeRead>,
     },
+    /// The comments of a family being loaded, read from its snapshot with
+    /// its histories, at the log's length `version` (#843).
+    EarlyComments {
+        family: FamilyId,
+        comments: Vec<silt_log::Delta>,
+        version: usize,
+    },
     /// A thread's history read whole off the core, or nothing if that
     /// failed (ADR 0127); `copy` if read in a copy of its family the loader
     /// loaded.
@@ -562,6 +569,10 @@ pub struct Core {
     /// Threads' history entries, as of the length of the family's log they
     /// were read at, and where they changed between the readings before.
     pub(crate) history_cache: Mutex<HashMap<ThreadId, crate::history::Kept>>,
+    /// The comments of each family being loaded, read with its histories
+    /// from its snapshot before it's decoded (#843); let go of once it's
+    /// held.
+    pub(crate) early_comments: HashMap<FamilyId, Vec<silt_log::Delta>>,
     watchers: Arc<Watchers>,
     /// A listing of a checkout's whole worktree taken while the hook that
     /// will compare it loads, for that comparison to take.
@@ -1166,6 +1177,7 @@ impl Core {
             settling: HashSet::new(),
             draining: HashSet::new(),
             history_cache: Mutex::default(),
+            early_comments: HashMap::new(),
             views,
             background: Views::default(),
             prelisted: None,

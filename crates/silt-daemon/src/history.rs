@@ -536,7 +536,8 @@ pub(crate) async fn read_early(
     id: FamilyId,
     snapshot: RestOf<'_>,
     threads: &[ThreadId],
-) -> Vec<WholeRead> {
+    send: &tokio::sync::mpsc::UnboundedSender<EarlyRead>,
+) -> Vec<ThreadId> {
     let Some(read) = early_reader(store, id, snapshot).await else {
         return Vec::new();
     };
@@ -561,7 +562,24 @@ pub(crate) async fn read_early(
             wholes.push(whole);
         }
     }
-    wholes
+    let sent = wholes.iter().map(|whole| whole.thread).collect();
+    let _ = send.send(EarlyRead::Histories(wholes));
+    // Then the comments, which a page opening the thread lists beside it.
+    if let Ok(Some(mut comments)) = Family::snapshot_comments(snapshot.data, snapshot.format) {
+        comments.extend(after.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned());
+        let _ = send.send(EarlyRead::Comments { comments, version });
+    }
+    sent
+}
+
+/// What the loader reads of a family before decoding it whole (#815, #843).
+pub(crate) enum EarlyRead {
+    Histories(Vec<WholeRead>),
+    /// Every comment's delta, at the log's length `version`.
+    Comments {
+        comments: Vec<Delta>,
+        version: usize,
+    },
 }
 
 /// The last part of a family's snapshot, its rest ([`silt_log::snapshot_cuts`]),
