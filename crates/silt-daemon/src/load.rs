@@ -85,8 +85,10 @@ fn usable(store: &Store, snapshot: Option<Snapshot>) -> Option<Snapshot> {
     }
 }
 
+/// Whether the snapshot is to be taken again: in an older format, or
+/// stored whole, which a history read early reads all of (#815).
 fn is_outdated(snapshot: Option<&Snapshot>) -> bool {
-    snapshot.is_some_and(|snapshot| snapshot.format != SNAPSHOT_FORMAT)
+    snapshot.is_some_and(|snapshot| snapshot.format != SNAPSHOT_FORMAT || snapshot.parts.is_empty())
 }
 
 /// [`family`] that leaves the deltas its snapshot covers unread until
@@ -293,6 +295,15 @@ mod tests {
     use silt_log::MemoryFiles;
 
     use super::*;
+
+    #[test]
+    fn a_snapshot_stored_whole_or_in_an_older_format_is_taken_again() {
+        let snapshot = |format, parts: Vec<usize>| Snapshot { format, covers: 1, data: b"tree-rest".to_vec(), parts };
+        assert!(!is_outdated(Some(&snapshot(SNAPSHOT_FORMAT, vec![4]))));
+        assert!(is_outdated(Some(&snapshot(SNAPSHOT_FORMAT, Vec::new()))), "in parts, so its rest is read alone");
+        assert!(is_outdated(Some(&snapshot(SNAPSHOT_FORMAT - 1, vec![4]))));
+        assert!(!is_outdated(None));
+    }
 
     #[test]
     fn a_resumed_familys_first_snapshot_waits_until_it_has_grown() {
