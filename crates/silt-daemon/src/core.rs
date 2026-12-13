@@ -162,8 +162,6 @@ pub enum Event {
     },
     /// Compact the store if it's worth it, once after starting.
     Compact,
-    /// Write a batch of the search rows still pending for pulled deltas.
-    IndexPending,
     Acp {
         thread: ThreadId,
         run: u64,
@@ -297,7 +295,6 @@ pub struct Core {
     pub(crate) sessions: Vec<Session>,
     pub(crate) pending: Vec<PendingSession>,
     /// Readers for indexing what other machines record.
-    pub(crate) index_transcripts: silt_agents::Transcripts,
     pub(crate) next_token: u64,
     /// Plugin calls waiting for, or answered by, the person (ADR 0093).
     pub(crate) approvals: crate::plugins::Approvals,
@@ -322,10 +319,8 @@ pub struct Core {
     /// The sessions being imported off the core, as `(agent, id)`, which
     /// aren't imported twice meanwhile.
     pub(crate) sessions_importing: HashSet<(String, String)>,
-    /// Whether an [`Event::IndexPending`] waits in the queue. One at a time,
-    /// so a request queued behind a pull waits for one batch of rows, not
-    /// one per page pulled.
-    pub(crate) index_queued: bool,
+    /// Writes the search rows of pulled deltas, off the core (#799).
+    pub(crate) indexer: crate::search_index::SearchIndexer,
     /// Threads in the trash, hidden until restored or purged.
     pub(crate) deleted: HashSet<ThreadId>,
     /// When this machine last moved each thread into or out of the trash;
@@ -461,11 +456,18 @@ pub struct Core {
     /// Whether what's asked of a checkout waits until after the event that
     /// asked, as in a daemon, rather than being done as it's asked.
     pub(crate) defers_files: bool,
+    /// How long an agent stays quiet after a turn before its thread's
+    /// Changes are counted ahead (ADR 0206).
+    pub(crate) count_ahead_after: Duration,
     /// Hooks whose marks and answers wait for what they asked of their
     /// checkouts.
     pub(crate) parked: HashMap<crate::files_queue::Waited, crate::capture::Parked>,
     /// Whether the mark just recorded asked what git did during its tool.
     pub(crate) git_asked: bool,
+    /// Threads whose agent's turn ended in this turn, to count ahead once
+    /// the turn ends, behind whatever it asked of their checkouts, as a
+    /// hook's wait (ADR 0206).
+    pub(crate) counts_ahead: Vec<(CheckoutId, ThreadId)>,
     /// What recovery forks this daemon made, for `silt auth status`.
     pub(crate) recoveries: Vec<String>,
     /// The families a recovery was last asked for, and when.
@@ -581,9 +583,6 @@ pub struct Core {
 /// What sets the files' side's actors apart from the threads'
 /// ([`Core::files_actor`]).
 const FILES_ACTOR: u128 = 0x66696c_65735f73_6964655f_6163746f;
-
-/// Pulled deltas whose search rows are written in one turn of the daemon.
-const INDEX_BATCH: i64 = 5000;
 
 /// A worktree's listing, being taken on a thread of its own.
 type Prelisting = std::thread::JoinHandle<Result<Vec<ListedFile>, silt_git::GitError>>;
@@ -1047,7 +1046,6 @@ impl Core {
             checkouts: BTreeMap::new(),
             sessions: Vec::new(),
             pending: Vec::new(),
-            index_transcripts: silt_agents::Transcripts::default(),
             next_token: 0,
             approvals: crate::plugins::Approvals::default(),
             #[cfg(unix)]
@@ -1058,7 +1056,7 @@ impl Core {
             marks_awaited: HashMap::new(),
             importing: false,
             sessions_importing: HashSet::new(),
-            index_queued: false,
+            indexer: Default::default(),
             deleted: HashSet::new(),
             trash_changed: HashMap::new(),
             collaborators,
@@ -1118,8 +1116,10 @@ impl Core {
             front,
             files,
             defers_files: false,
+            count_ahead_after: crate::diff_kept::COUNT_AHEAD_AFTER,
             parked: HashMap::new(),
             git_asked: false,
+            counts_ahead: Vec::new(),
             recoveries: Vec::new(),
             recovering: HashMap::new(),
             recovered: Vec::new(),
@@ -1233,7 +1233,7 @@ impl Core {
         }
         if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others, page } = request {
             let hide = Hide { git: hide_git, others: hide_others };
-            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, reply);
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, Some(reply));
         }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();
@@ -3896,7 +3896,7 @@ impl Core {
     }
 
     /// [`Self::persist_with`] for deltas pulled from a server, whose search
-    /// rows are written afterwards, by [`Event::IndexPending`].
+    /// rows are written afterwards, off the core.
     pub(crate) async fn persist_unindexed(&mut self, family_id: FamilyId, deltas: &[Delta]) -> Result<(), CoreError> {
         let write = self.store.append_deltas_unindexed(family_id, deltas);
         let written = self.log.commit(self.committing(family_id), family_id, deltas, write).await;
@@ -3906,9 +3906,7 @@ impl Core {
     }
 
     pub(crate) fn queue_index_pending(&mut self) {
-        if !self.index_queued {
-            self.index_queued = self.background.sender.send(Event::IndexPending).is_ok();
-        }
+        self.indexer.kick(&self.store);
     }
 
     /// Who commits to the family here, for the log service.
@@ -3952,21 +3950,6 @@ impl Core {
         let ids: Vec<silt_types::DeltaId> = deltas.iter().map(|delta| delta.span.first()).collect();
         let stored = self.store.deltas_by_id(family_id, &ids).await.unwrap_or_default();
         stored.iter().any(|stored| deltas.iter().any(|delta| delta.span.first() == stored.span.first() && delta != stored))
-    }
-
-    /// Writes a batch of the search rows still pending for deltas pulled
-    /// from a server, and queues the next batch while any is left.
-    pub(crate) async fn index_pending(&mut self) -> Result<(), CoreError> {
-        self.index_queued = false;
-        let Some((family, from)) = self.store.pending_search().await?.into_iter().next() else {
-            return Ok(());
-        };
-        let to = from + INDEX_BATCH;
-        let deltas = self.store.deltas_in(family, from..to).await?;
-        let rows = self.search_rows(&deltas);
-        self.store.write_pending_search(family, &rows, to - 1).await?;
-        self.queue_index_pending();
-        Ok(())
     }
 
     pub(crate) async fn reload_family(&mut self, family_id: FamilyId) -> Result<(), CoreError> {

@@ -165,7 +165,7 @@ impl Core {
             .filter(|delta| touched_inode(delta).is_some())
             .cloned()
             .collect();
-        self.update_checkouts(family_id, &changed).await
+        self.update_checkouts(family_id, &changed, &HashMap::new()).await
     }
 
     /// Merges the source's newer code and conversation into a fork.
