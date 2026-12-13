@@ -396,6 +396,9 @@ struct Shared {
     waiters: Waiters,
     /// What changed, for the hosted app's pages listening (ADR 0203).
     changes: tokio::sync::broadcast::Sender<events::Changed>,
+    /// Its threads' version: moved whenever a listing's threads would
+    /// differ, for listings waiting on it.
+    listed: tokio::sync::watch::Sender<u64>,
     index: Mutex<Index>,
     /// Where pushes and loads queue their index's rows, written after
     /// they're answered, several at once; whoever reads or purges the index
@@ -483,6 +486,7 @@ impl Server {
                 held: Arc::default(),
                 waiters: Waiters::default(),
                 changes: tokio::sync::broadcast::channel(events::CAPACITY).0,
+                listed: tokio::sync::watch::Sender::new(0),
                 index: Mutex::new(index),
                 indexer,
                 viewers: Mutex::new(HashMap::new()),
@@ -938,7 +942,28 @@ async fn logout_device(State(server): State<Server>, Extension(caller): Extensio
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn listing(State(server): State<Server>, Extension(caller): Extension<Caller>) -> Result<Json<Listing>, ApiError> {
+#[derive(Deserialize)]
+struct ListingQuery {
+    after: Option<u64>,
+    wait: Option<u64>,
+}
+
+/// Longest a listing waits for a thread to change.
+const LISTING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn listing(
+    State(server): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<ListingQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    // A machine waits here to hear of a thread made elsewhere at once,
+    // rather than at its next listing, seconds later.
+    if let Some(after) = query.after {
+        let mut listed = server.shared.listed.subscribe();
+        let wait = std::time::Duration::from_secs(query.wait.unwrap_or(0)).min(LISTING_WAIT_MAX);
+        let _ = tokio::time::timeout(wait, listed.wait_for(|version| *version > after)).await;
+    }
+    let version = *server.shared.listed.borrow();
     let viewer = server.viewer(caller.user).await?;
     let mut families = Vec::new();
     // A family's digest answers for whoever may read all of it; anyone
@@ -1001,7 +1026,8 @@ async fn listing(State(server): State<Server>, Extension(caller): Extension<Call
     let running = control::running_elsewhere(&server, caller).await?;
     let devices =
         accounts::devices_of(server.db(), caller.user).await?.into_iter().map(|device| (device.id, device.name)).collect();
-    Ok(Json(Listing { families, threads, deleted, purged, visibility, running, devices, made_on }))
+    let listed = [(silt_proto::LISTED_HEADER, version.to_string())];
+    Ok((listed, Json(Listing { families, threads, deleted, purged, visibility, running, devices, made_on })))
 }
 
 async fn register_thread(
@@ -1029,7 +1055,7 @@ async fn register_thread(
     let visibility = if silt_types::is_memory(&thread.repo) { Some(silt_proto::Visibility::Private) } else { visibility };
     let visibility =
         visibility.or_else(|| chat.then_some(silt_proto::Visibility::Private)).map(|visibility| visibility.to_string());
-    sqlx::query!(
+    let inserted = sqlx::query!(
         "INSERT OR IGNORE INTO threads (id, family_id, repo, created_ms, owner_id, visibility, made_on)
          VALUES (?, ?, ?, ?, ?, ?, ?)",
         thread_id,
@@ -1042,6 +1068,9 @@ async fn register_thread(
     )
     .execute(db)
     .await?;
+    if inserted.rows_affected() > 0 {
+        server.threads_changed();
+    }
     if !chat {
         orgs::note_project(db, &thread.repo).await?;
     }
@@ -1275,6 +1304,7 @@ async fn set_visibility(
             }
             orgs::note_project(db, &repo).await?;
             sqlx::query!("UPDATE projects SET visibility = ? WHERE repo = ?", visibility, repo).execute(db).await?;
+            server.threads_changed();
         }
         (None, Some(thread)) => {
             if !server.viewer(caller.user).await?.sees_thread(thread) {
@@ -1294,6 +1324,7 @@ async fn set_visibility(
             if updated == 0 {
                 return Err(forbidden("only the thread's owner can change its visibility"));
             }
+            server.threads_changed();
             if body.visibility == silt_proto::Visibility::Private {
                 let now = now_ms();
                 sqlx::query!("UPDATE thread_links SET revoked_ms = ? WHERE thread_id = ? AND revoked_ms IS NULL", now, thread)

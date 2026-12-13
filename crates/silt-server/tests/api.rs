@@ -489,6 +489,44 @@ impl Client {
 }
 
 #[tokio::test]
+async fn a_listing_waiting_on_the_threads_is_answered_when_one_is_registered() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (alice, _) = Client::login_as(data.path(), &base, "alice").await;
+    let (bob, _) = Client::login_as(data.path(), &base, "bob").await;
+    let version = |response: &reqwest::Response| -> u64 {
+        response.headers()[silt_proto::LISTED_HEADER].to_str().expect("text").parse().expect("a number")
+    };
+    let listed = bob.request(reqwest::Method::GET, "/v1/listing").send().await.expect("sends");
+    let before = version(&listed);
+
+    // Nothing moves: the wait runs out.
+    let started = std::time::Instant::now();
+    let unmoved = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=1")).send().await.expect("sends");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    assert_eq!(version(&unmoved), before);
+
+    let waiting = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=20")).send();
+    let started = std::time::Instant::now();
+    let (answered, registered) = tokio::join!(waiting, async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        alice.register("github.com/u/r").await
+    });
+    assert_eq!(registered, StatusCode::NO_CONTENT);
+    let answered = answered.expect("sends");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "answered as the thread was registered");
+    assert!(version(&answered) > before);
+    let listing: Listing = answered.json().await.expect("listing");
+    assert_eq!(listing.threads.len(), 1);
+
+    // Registered again, it's the same thread: nothing moves.
+    let now = version(&bob.request(reqwest::Method::GET, "/v1/listing").send().await.expect("sends"));
+    assert_eq!(alice.register("github.com/u/r").await, StatusCode::NO_CONTENT);
+    let again = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={now}&wait=1")).send().await.expect("sends");
+    assert_eq!(version(&again), now);
+}
+
+#[tokio::test]
 async fn only_the_owner_moves_a_lease_and_private_families_stay_hidden() {
     let data = tempfile::tempdir().expect("temp dir");
     let base = start(data.path()).await;

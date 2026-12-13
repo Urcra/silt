@@ -102,6 +102,7 @@ pub(crate) async fn move_chat(
     if let Some(origin_url) = body.origin_url {
         note_origin(db, repo, &silt_proto::shareable_url(&origin_url)).await?;
     }
+    server.threads_changed();
     Ok(StatusCode::NO_CONTENT)
 }
 

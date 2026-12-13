@@ -59,6 +59,11 @@ impl Server {
             let _ = self.shared.changes.send(change);
         }
     }
+
+    /// Moves the threads' version on, answering the listings waiting on it.
+    pub(crate) fn threads_changed(&self) {
+        self.shared.listed.send_modify(|version| *version += 1);
+    }
 }
 
 async fn serve(mut socket: WebSocket, server: Server, user: UserId, mut changes: broadcast::Receiver<Changed>) {

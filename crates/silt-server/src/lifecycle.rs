@@ -54,6 +54,7 @@ pub(crate) async fn delete(
         .execute(server.db())
         .await?;
     sqlx::query!("DELETE FROM leases WHERE thread_id = ?", thread).execute(server.db()).await?;
+    server.threads_changed();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -68,6 +69,7 @@ pub(crate) async fn restore(
     let repo = sqlx::query_scalar!("SELECT repo FROM threads WHERE id = ?", thread).fetch_one(server.db()).await?;
     crate::orgs::require_thread(server.db(), &repo).await?;
     sqlx::query!("UPDATE threads SET deleted_ms = NULL, sync_trashed = 0 WHERE id = ?", thread).execute(server.db()).await?;
+    server.threads_changed();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -81,6 +83,7 @@ pub(crate) async fn purge(
         return Err(bad_request("delete the thread first; purging works on the trash"));
     }
     server.purge(&[(thread, family)]).await?;
+    server.threads_changed();
     Ok(StatusCode::NO_CONTENT)
 }
 

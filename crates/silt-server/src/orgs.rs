@@ -348,5 +348,7 @@ pub(crate) async fn change(
             crate::projects::change_settings(db, &repo, change).await?;
         }
     }
+    // The org's sync level may have put threads in the trash, or out.
+    server.threads_changed();
     Ok(StatusCode::NO_CONTENT)
 }
