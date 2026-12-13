@@ -80,6 +80,50 @@ impl LogEntry {
     }
 }
 
+/// A [`Placement`] as encoded, its name borrowed: what checking an encoding
+/// needs, without allocating a name for each.
+#[derive(Deserialize)]
+struct PlacementRef<'a> {
+    _parent: Parent,
+    #[serde(borrow)]
+    _name: &'a str,
+    _placed_by: Stamp,
+}
+
+/// A [`LogEntry`] as encoded, decoded without allocating, to check one and
+/// find where the next starts.
+#[derive(Deserialize)]
+struct LogEntryRef<'a> {
+    stamp: Stamp,
+    _inode: InodeId,
+    #[serde(borrow)]
+    _target: PlacementRef<'a>,
+    #[serde(borrow)]
+    _previous: Option<PlacementRef<'a>>,
+}
+
+/// A map's encoding gone past without keeping it, to find what follows.
+struct Passed<K, V>(std::marker::PhantomData<(K, V)>);
+
+impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> Deserialize<'de> for Passed<K, V> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit<K, V>(std::marker::PhantomData<(K, V)>);
+        impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> serde::de::Visitor<'de> for Visit<K, V> {
+            type Value = Passed<K, V>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<K, V>()?.is_some() {}
+                Ok(Passed(std::marker::PhantomData))
+            }
+        }
+        deserializer.deserialize_map(Visit(std::marker::PhantomData))
+    }
+}
+
 /// The replicated directory structure of a worktree.
 ///
 /// Uses the move operation of Kleppmann et al., "A highly-available move
@@ -238,10 +282,16 @@ impl FileTree {
     /// The tree as [`Self::encode`] encodes it, its move log left encoded
     /// (ADR 0188).
     pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        let (kinds, rest) = postcard::take_from_bytes::<HashMap<InodeId, InodeKind>>(bytes)?;
-        let (placements, rest) = postcard::take_from_bytes::<HashMap<InodeId, Placement>>(rest)?;
-        let (len, rest) = postcard::take_from_bytes::<usize>(rest)?;
-        Ok(Self { kinds, placements, log: MoveLog::from_sealed(rest, len)? })
+        let (_, placed) = postcard::take_from_bytes::<Passed<InodeId, InodeKind>>(bytes)?;
+        let kinds = || postcard::take_from_bytes::<Kinds>(bytes).map(|(kinds, _)| kinds);
+        let placements = || postcard::take_from_bytes::<Placements>(placed).map(|(placements, _)| placements);
+        let log = || {
+            let (_, logged) = postcard::take_from_bytes::<Passed<InodeId, PlacementRef<'_>>>(placed)?;
+            let (len, sealed) = postcard::take_from_bytes::<usize>(logged)?;
+            MoveLog::from_sealed(sealed, len)
+        };
+        let (kinds, placements, log) = decode_apart(kinds, placements, log);
+        Ok(Self { kinds: kinds?, placements: placements?, log: log? })
     }
 
     /// The tree encoded with postcard, as its `Serialize` does, without
@@ -426,6 +476,36 @@ impl FileTree {
 
 /// The things claiming one name, earliest first: each file on its own, and
 /// all directories together as one.
+type Decoded<T> = Result<T, postcard::Error>;
+type Kinds = HashMap<InodeId, InodeKind>;
+type Placements = HashMap<InodeId, Placement>;
+
+/// The tree's three parts decoded at once: each takes about a third of a
+/// long family's tree, the longest part of loading it.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_apart(
+    kinds: impl FnOnce() -> Decoded<Kinds> + Send,
+    placements: impl FnOnce() -> Decoded<Placements> + Send,
+    log: impl FnOnce() -> Decoded<MoveLog>,
+) -> (Decoded<Kinds>, Decoded<Placements>, Decoded<MoveLog>) {
+    std::thread::scope(|scope| {
+        let kinds = scope.spawn(kinds);
+        let placements = scope.spawn(placements);
+        let log = log();
+        (kinds.join().expect("decoding doesn't panic"), placements.join().expect("decoding doesn't panic"), log)
+    })
+}
+
+/// A browser's replica has no threads to decode on.
+#[cfg(target_arch = "wasm32")]
+fn decode_apart(
+    kinds: impl FnOnce() -> Decoded<Kinds>,
+    placements: impl FnOnce() -> Decoded<Placements>,
+    log: impl FnOnce() -> Decoded<MoveLog>,
+) -> (Decoded<Kinds>, Decoded<Placements>, Decoded<MoveLog>) {
+    (kinds(), placements(), log())
+}
+
 fn entries(mut claimants: Vec<(Stamp, InodeId)>, kinds: &HashMap<InodeId, InodeKind>) -> Vec<Vec<InodeId>> {
     claimants.sort();
     let mut entries: Vec<Vec<InodeId>> = Vec::new();
@@ -528,6 +608,35 @@ mod tests {
         assert_eq!(decoded.paths(), tree.paths());
         let from_serde: FileTree = postcard::from_bytes(&serde).expect("decodes");
         assert_eq!(from_serde.paths(), tree.paths());
+    }
+
+    #[test]
+    fn a_tree_decodes_its_parts_apart_as_they_were_encoded_and_refuses_them_damaged() {
+        let mut tree = moved_about();
+        tree.seal();
+        let encoded = tree.encode().expect("encodes");
+        let decoded = FileTree::decode(&encoded).expect("decodes");
+        assert_eq!((&decoded.kinds, &decoded.placements), (&tree.kinds, &tree.placements));
+        let entries = |tree: &FileTree| {
+            let mut entries = Vec::new();
+            tree.log.for_each(|entry| entries.push(postcard::to_allocvec(entry).expect("encodes")));
+            entries
+        };
+        assert_eq!(entries(&decoded), entries(&tree));
+        for cut in 0..encoded.len() {
+            assert!(FileTree::decode(&encoded[..cut]).is_err(), "cut at {cut}");
+        }
+        // A name in the placements' part and in the log's.
+        let names = |name: &[u8]| {
+            encoded.windows(name.len()).enumerate().filter(|(_, at)| *at == name).map(|(at, _)| at).collect::<Vec<_>>()
+        };
+        let at = names(b"c.rs");
+        assert!(at.len() >= 2, "placed and logged");
+        for start in names(b"src").into_iter().chain(at) {
+            let mut damaged = encoded.clone();
+            damaged[start] = 0xff;
+            assert!(FileTree::decode(&damaged).is_err(), "a name that isn't UTF-8 at {start}");
+        }
     }
 
     #[test]

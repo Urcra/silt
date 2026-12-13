@@ -7,7 +7,7 @@ use serde::de::{SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{LogEntry, Stamp};
+use super::{LogEntry, LogEntryRef, Stamp};
 
 #[derive(Clone, Default)]
 pub(super) struct MoveLog {
@@ -25,13 +25,13 @@ pub(super) struct MoveLog {
 
 impl MoveLog {
     /// A log of `len` entries encoded back to back in `sealed`, checked to
-    /// decode and to be in stamp order.
+    /// decode and to be in stamp order, without allocating their names.
     pub(super) fn from_sealed(sealed: &[u8], len: usize) -> Result<Self, postcard::Error> {
         let mut rest = sealed;
         let mut last = None;
         let mut index = Vec::with_capacity(len / INDEXED_EVERY + 1);
         for at in 0..len {
-            let (entry, after) = postcard::take_from_bytes::<LogEntry>(rest)?;
+            let (entry, after) = postcard::take_from_bytes::<LogEntryRef<'_>>(rest)?;
             if last.is_some_and(|last| entry.stamp <= last) {
                 return Err(postcard::Error::DeserializeBadEncoding);
             }
