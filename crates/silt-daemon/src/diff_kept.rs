@@ -745,7 +745,8 @@ impl Core {
         let counted_ms = if fresh { crate::core::now_ms() } else { 0 };
         tokio::task::spawn_blocking(move || {
             let listed = counted.1.as_deref().cloned();
-            let kept = OnDisk { family: family.to_string(), len, last, counted_ms, stats: counted.0.0.clone(), listed, from, range };
+            let kept =
+                OnDisk { family: family.to_string(), len, last, counted_ms, stats: counted.0.0.clone(), listed, from, range };
             if let Err(error) = write_on_disk(&path, &kept) {
                 tracing::debug!(%error, "couldn't keep a diff's counted stats on disk");
             }
