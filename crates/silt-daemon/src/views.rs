@@ -716,21 +716,27 @@ impl Core {
             // large thread's head would hold two.
             if hidden.is_none() && *vv == now { files(family.tree()) } else { files(&family.tree().at(|id| seen(vv, id))) }
         };
+        let started = std::time::Instant::now();
         let (before_files, after_files) = (files_at(before), files_at(after));
+        self.pulse.note_since("trees_ms", started);
+        let started = std::time::Instant::now();
         // A file's content is what its own deltas seen make it: one no delta
         // between the two versions touched is the same on both sides.
         let touched = family.touched_between(before, after);
         let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
         self.pulse.note("files_compared", inodes.len() as u64);
+        let to_compare: Vec<(InodeId, Option<&String>, Option<&String>)> = inodes
+            .into_iter()
+            .map(|inode| (inode, before_files.get(&inode), after_files.get(&inode)))
+            .filter(|(inode, old_path, new_path)| old_path != new_path || touched.contains(inode))
+            .filter(|(_, old_path, new_path)| {
+                old_path.is_some_and(|path| only.has(path)) || new_path.is_some_and(|path| only.has(path))
+            })
+            .collect();
+        family.read_files_ahead(to_compare.iter().map(|(inode, ..)| *inode));
+        self.pulse.note_since("read_ahead_ms", started);
         let mut changed = Vec::new();
-        for inode in inodes {
-            let (old_path, new_path) = (before_files.get(&inode), after_files.get(&inode));
-            if old_path == new_path && !touched.contains(&inode) {
-                continue;
-            }
-            if !(old_path.is_some_and(|path| only.has(path)) || new_path.is_some_and(|path| only.has(path))) {
-                continue;
-            }
+        for (inode, old_path, new_path) in to_compare {
             let old = old_path.and_then(|_| file_at(inode, before));
             let new = new_path.and_then(|_| file_at(inode, after));
             // Two versions never read are told apart by the deltas that set them (ADR 0146).
@@ -741,6 +747,7 @@ impl Core {
             }
             changed.push((inode, old_path.cloned(), new_path.cloned(), old, new));
         }
+        self.pulse.note_since("compared_ms", started);
         changed.sort_by(|(_, old_a, new_a, ..), (_, old_b, new_b, ..)| {
             new_a.as_ref().or(old_a.as_ref()).cmp(&new_b.as_ref().or(old_b.as_ref()))
         });

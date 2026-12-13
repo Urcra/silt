@@ -13,8 +13,15 @@ use silt_types::BlobHash;
 use super::FileState;
 use super::snapshot::TakenSnapshot;
 
-/// Reads a file's state, kept apart from its family's snapshot, by its hash.
-pub type ReadFile = Arc<dyn Fn(BlobHash) -> Option<Vec<u8>> + Send + Sync>;
+/// Reads files' states, kept apart from their family's snapshot, by their
+/// hashes: an answer for each, `None` for one not found. Many are read in
+/// one call, as a large diff's are, since each read alone was a lookup in
+/// the store of its own.
+pub type ReadFile = Arc<dyn Fn(&[BlobHash]) -> Vec<Option<Vec<u8>>> + Send + Sync>;
+
+/// How many states [`Files::read_ahead`] asks for at a time, so that what's
+/// read but not decoded yet stays small.
+const READ_AHEAD_AT_ONCE: usize = 4096;
 
 /// A file's state not stored yet, to store before the snapshot naming it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +52,10 @@ impl MemoryFiles {
 
     pub fn reader(&self) -> ReadFile {
         let held = Arc::clone(&self.0);
-        Arc::new(move |hash| held.lock().unwrap_or_else(PoisonError::into_inner).get(&hash).cloned())
+        Arc::new(move |hashes| {
+            let held = held.lock().unwrap_or_else(PoisonError::into_inner);
+            hashes.iter().map(|hash| held.get(hash).cloned()).collect()
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -128,8 +138,32 @@ impl Files {
     }
 
     fn read_state(&self, slot: &Slot) -> Option<FileState> {
-        let bytes = (self.read.as_ref()?)(slot.stored?)?;
+        let bytes = (self.read.as_ref()?)(&[slot.stored?]).pop()??;
         postcard::from_bytes(&bytes).ok()
+    }
+
+    /// Decodes those of `inodes`' states not decoded yet, read in the order
+    /// of their hashes, the store's. One not read is left to [`Self::get`].
+    pub(super) fn read_ahead(&self, inodes: impl IntoIterator<Item = InodeId>) {
+        let Some(read) = self.read.as_ref() else {
+            return;
+        };
+        let mut wanted: Vec<(BlobHash, &Slot)> = inodes
+            .into_iter()
+            .filter_map(|inode| self.slots.get(&inode))
+            .filter(|slot| slot.state.get().is_none())
+            .filter_map(|slot| Some((slot.stored?, slot)))
+            .collect();
+        wanted.sort_unstable_by_key(|(hash, _)| *hash);
+        for some in wanted.chunks(READ_AHEAD_AT_ONCE) {
+            let hashes: Vec<BlobHash> = some.iter().map(|(hash, _)| *hash).collect();
+            for ((_, slot), bytes) in some.iter().zip(read(&hashes)) {
+                if let Some(state) = bytes.and_then(|bytes| postcard::from_bytes::<FileState>(&bytes).ok()) {
+                    slot.used.store(self.generation, Ordering::Relaxed);
+                    let _ = slot.state.set(Box::new(state));
+                }
+            }
+        }
     }
 
     /// Whether a stored state couldn't be read: the family's snapshot is

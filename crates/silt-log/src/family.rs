@@ -1261,6 +1261,13 @@ impl Family {
         })
     }
 
+    /// Reads `inodes`' files' states ahead of a reader asking for most of
+    /// them, as a diff of a large thread does: together rather than each as
+    /// it's first asked for.
+    pub fn read_files_ahead(&self, inodes: impl IntoIterator<Item = InodeId>) {
+        self.files.read_ahead(inodes);
+    }
+
     /// The file's content as of the version containing exactly the ids in
     /// `vv`, whether or not the tree there holds it.
     pub fn file_at(&self, inode: InodeId, vv: &VersionVector) -> Option<FileView> {

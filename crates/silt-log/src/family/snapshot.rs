@@ -661,6 +661,37 @@ mod tests {
     }
 
     #[test]
+    fn files_read_ahead_are_read_together_and_decoded_once() {
+        let files = MemoryFiles::default();
+        let mut family = Family::new();
+        let (a, mut stored) = file(&mut family, "a", "alpha\n");
+        let (b, more) = file(&mut family, "b", "beta\n");
+        stored.extend(more);
+        let (c, more) = file(&mut family, "c", "gamma\n");
+        stored.extend(more);
+        let snapshot = take(&mut family, &files);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = std::sync::Arc::clone(&calls);
+        let inner = files.reader();
+        let read: ReadFile = std::sync::Arc::new(move |hashes| {
+            asked.lock().expect("not poisoned").push(hashes.len());
+            inner(hashes)
+        });
+        let restored = Family::from_snapshot(&snapshot, SNAPSHOT_FORMAT, &mut stored, Some(read)).expect("matches");
+
+        restored.read_files_ahead([a, c]);
+        assert_eq!(*calls.lock().expect("not poisoned"), [2], "both in one read");
+        assert_eq!(restored.decoded_files(), 2);
+        assert_eq!(text(&restored, a), Some(FileView::Text("alpha\n".into())));
+        assert_eq!(text(&restored, c), Some(FileView::Text("gamma\n".into())));
+        restored.read_files_ahead([a, b, c]);
+        assert_eq!(*calls.lock().expect("not poisoned"), [2, 1], "only b was still to read");
+        assert_eq!(text(&restored, b), Some(FileView::Text("beta\n".into())));
+        assert_eq!(calls.lock().expect("not poisoned").len(), 2, "nothing read again");
+        assert!(!restored.files_unreadable());
+    }
+
+    #[test]
     fn a_snapshot_of_a_family_whose_log_was_let_go_of_reads_only_what_came_since() {
         let files = MemoryFiles::default();
         let mut family = Family::new();
