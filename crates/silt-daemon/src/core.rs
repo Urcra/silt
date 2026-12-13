@@ -451,6 +451,10 @@ pub struct Core {
     pub(crate) parked: HashMap<crate::files_queue::Waited, crate::capture::Parked>,
     /// Whether the mark just recorded asked what git did during its tool.
     pub(crate) git_asked: bool,
+    /// Threads whose agent's turn ended in this turn, to count ahead once
+    /// the turn ends, behind whatever it asked of their checkouts, as a
+    /// hook's wait (ADR 0206).
+    pub(crate) counts_ahead: Vec<(CheckoutId, ThreadId)>,
     /// What recovery forks this daemon made, for `silt auth status`.
     pub(crate) recoveries: Vec<String>,
     /// The families a recovery was last asked for, and when.
@@ -1100,6 +1104,7 @@ impl Core {
             defers_files: false,
             parked: HashMap::new(),
             git_asked: false,
+            counts_ahead: Vec::new(),
             recoveries: Vec::new(),
             recovering: HashMap::new(),
             recovered: Vec::new(),

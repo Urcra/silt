@@ -1776,9 +1776,7 @@ impl Core {
         // Only the daemon counts ahead: a hook's own process would wait on it.
         if ended && self.resident {
             let checkout = self.session(session_id).map(|session| session.record.checkout_id);
-            if let Some(checkout) = checkout {
-                self.ask_files(checkout, crate::files_queue::Work::CountAhead { thread }).await?;
-            }
+            self.counts_ahead.extend(checkout.map(|checkout| (checkout, thread)));
         }
         Ok(())
     }
