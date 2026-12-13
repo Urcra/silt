@@ -1,0 +1,1 @@
+- Opening a merge request, comparing a fork's changes and merging read the thread's files as of earlier versions without copying the family's whole tree, which in a long thread holds every file it ever made. Opening a merge request of the heaviest thread on a large store went from about 200 ms to about 25 ms, and a fork's diff from about 100 ms to under 10 ms.
