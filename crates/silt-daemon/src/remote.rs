@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use silt_log::Delta;
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, GENERATION_HEADER, InFlightQuery,
-    InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, OrgChange, OrgInfo, PROTOCOL,
-    PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, PushRequest, RegisterThread, SearchQuery,
-    SearchReply, ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
+    InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, NewsReply, NewsRequest, OrgChange, OrgInfo,
+    PROTOCOL, PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, PushRequest, RegisterThread,
+    SearchQuery, SearchReply, ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_sync::Outcome;
 use silt_types::{BlobHash, DeltaId, DeviceId, FamilyId, ThreadId};
@@ -240,6 +240,19 @@ impl Remote {
             format!("{}/git/{family}.git", self.config.url),
             vec![format!("Authorization: Bearer {}", self.config.token), format!("{PROTOCOL_HEADER}: {PROTOCOL}")],
         )
+    }
+
+    /// Waits up to `wait` for the server to hold more of any of `families`
+    /// than the seq each is named with: those it does, with how far each
+    /// goes (ADR 0201).
+    pub async fn news(&self, families: Vec<(FamilyId, u64)>, wait: Duration) -> Result<Vec<(FamilyId, u64)>, RemoteError> {
+        let response = self
+            .request(reqwest::Method::POST, "/v1/news")
+            .json(&NewsRequest { families, wait: wait.as_secs() })
+            .timeout(wait + Duration::from_secs(15))
+            .send()
+            .await?;
+        Ok(checked(response).await?.json::<NewsReply>().await?.moved)
     }
 
     pub async fn listing(&self) -> Result<Listing, RemoteError> {

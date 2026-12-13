@@ -42,7 +42,9 @@ pub mod view;
 /// `silt:memory` and `silt:memory/<project>`, kept private and out of every
 /// org (ADR 0137). 28: the sizes of the large files a machine holds back
 /// until Hand off, told the server after the push naming them (ADR 0146).
-pub const PROTOCOL: u32 = 31;
+/// 32: one wait for news of a machine's families a server, `POST
+/// /v1/news`, instead of a long poll each (ADR 0201).
+pub const PROTOCOL: u32 = 32;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 
@@ -549,6 +551,21 @@ pub struct PushReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullReply {
     pub deltas: Vec<(u64, Delta)>,
+}
+
+/// A caught-up machine's one wait for news of its families (ADR 0201):
+/// each with how far it has seen it, and how long to wait, in seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsRequest {
+    pub families: Vec<(FamilyId, u64)>,
+    pub wait: u64,
+}
+
+/// The families named that the server holds more of, with how far each
+/// goes now; none when the wait ran out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsReply {
+    pub moved: Vec<(FamilyId, u64)>,
 }
 
 /// A blob larger than this goes to the server in chunks of this size, and

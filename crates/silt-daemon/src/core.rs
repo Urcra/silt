@@ -108,6 +108,12 @@ pub enum Event {
         outcome: Outcome,
         error: Option<String>,
     },
+    /// A server's answer to a wait for news of its families (ADR 0201).
+    News {
+        server: String,
+        token: u64,
+        moved: Result<Vec<(FamilyId, u64)>, String>,
+    },
     /// A listing, and when it was asked for.
     /// A server's listing, asked for at `requested`.
     Listed {
@@ -2369,12 +2375,13 @@ impl Core {
         }
     }
 
-    /// Whether nothing needs the tick soon: no agent running or awaited and
-    /// no backlog draining. Being signed in isn't reason enough: pulls and
-    /// pushes go on from their answers, and a push starts when a log grows
-    /// (ADR 0201).
+    /// Whether nothing needs the tick soon: no agent running or awaited, no
+    /// backlog draining and no sync under way. Being signed in isn't reason
+    /// enough: a caught-up daemon's pulls wait for news, and a push starts
+    /// when a log grows (ADR 0201).
     pub(crate) fn idle(&self) -> bool {
-        self.pending.is_empty()
+        !self.syncing()
+            && self.pending.is_empty()
             && self.acp.is_empty()
             && self.draining.is_empty()
             && !self.sessions.iter().any(|session| session.live)

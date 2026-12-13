@@ -6,8 +6,8 @@ use reqwest::StatusCode;
 use silt_crdt::{InodeKind, Parent};
 use silt_log::{Author, Content, Delta, Family, Op};
 use silt_proto::{
-    ErrorReply, GENERATION_HEADER, Lease, Listing, LoginReply, LoginRequest, PROTOCOL, PROTOCOL_HEADER, PullReply, PushReply,
-    PushRequest, ThreadInfo, Visibility, VisibilityRequest,
+    ErrorReply, GENERATION_HEADER, Lease, Listing, LoginReply, LoginRequest, NewsReply, NewsRequest, PROTOCOL, PROTOCOL_HEADER,
+    PullReply, PushReply, PushRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
 use silt_server::{Server, create_pairing_code};
 use silt_store::BlobStore;
@@ -169,6 +169,45 @@ async fn pushes_dedupe_and_pulls_follow_and_wait() {
     let (elapsed, count) = waiting.await.expect("joins");
     assert_eq!(count, 1);
     assert!(elapsed < Duration::from_secs(5), "the long poll woke up on the push");
+}
+
+#[tokio::test]
+async fn one_wait_hears_of_any_family_named_moving() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (client, _) = Client::login(data.path(), &base).await;
+    let all = deltas(3);
+    let reply: PushReply = client.push(all[..2].to_vec()).await.json().await.expect("push reply");
+    let other = FamilyId(77);
+    let news = |families: Vec<(FamilyId, u64)>, wait: u64| {
+        let client = Client { http: client.http.clone(), base: client.base.clone(), token: client.token.clone() };
+        async move {
+            let started = Instant::now();
+            let reply: NewsReply = client
+                .request(reqwest::Method::POST, "/v1/news")
+                .json(&NewsRequest { families, wait })
+                .send()
+                .await
+                .expect("sends")
+                .json()
+                .await
+                .expect("news reply");
+            (started.elapsed(), reply.moved)
+        }
+    };
+
+    let (_, moved) = news(vec![(FAMILY, 0), (other, 0)], 10).await;
+    assert_eq!(moved, vec![(FAMILY, reply.seq)], "held past what was seen, at once, as far as a pull goes");
+    let (elapsed, moved) = news(vec![(FAMILY, reply.seq), (other, 0)], 1).await;
+    assert!(moved.is_empty(), "nothing more");
+    assert!(elapsed >= Duration::from_millis(900), "it waited");
+
+    let waiting = tokio::spawn(news(vec![(other, 0), (FAMILY, reply.seq)], 10));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.push(all.clone()).await;
+    let (elapsed, moved) = waiting.await.expect("joins");
+    assert_eq!(moved, vec![(FAMILY, 3)]);
+    assert!(elapsed < Duration::from_secs(5), "the wait woke up on the push");
 }
 
 #[tokio::test]

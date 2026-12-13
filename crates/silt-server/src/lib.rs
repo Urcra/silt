@@ -19,9 +19,9 @@ use serde::Deserialize;
 use silt_log::Delta;
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, FamilyInfo, GENERATION_HEADER,
-    InFlightQuery, InFlightReply, InFlightThread, Lease, Listing, LoginReply, LoginRequest, PROTOCOL, PROTOCOL_HEADER,
-    PasswordLoginRequest, PullReply, PushReply, PushRequest, RegisterThread, SearchHit, SearchQuery, SearchReply, ThreadInfo,
-    ThreadStatus, VisibilityRequest,
+    InFlightQuery, InFlightReply, InFlightThread, Lease, Listing, LoginReply, LoginRequest, NewsReply, NewsRequest, PROTOCOL,
+    PROTOCOL_HEADER, PasswordLoginRequest, PullReply, PushReply, PushRequest, RegisterThread, SearchHit, SearchQuery,
+    SearchReply, ThreadInfo, ThreadStatus, VisibilityRequest,
 };
 use silt_store::BlobStore;
 use silt_sync::{PullError, PushError, Room};
@@ -76,6 +76,12 @@ const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Most deltas one pull answers with, and most bytes of them past the first.
 const PULL_LIMIT: usize = 5000;
 const PULL_BYTES: usize = 16 << 20;
+/// Most families one wait for news names, and the largest body naming them.
+const NEWS_FAMILIES: usize = 100_000;
+const NEWS_BODY: usize = 16 << 20;
+/// Family ids a query reads heads of at once, under SQLite's bound on
+/// variables.
+const HEADS_PER_QUERY: usize = 500;
 const PAIRING_TTL_MS: i64 = 15 * 60 * 1000;
 use silt_proto::ACTIVE_MS;
 const SEARCH_LIMIT: u32 = 50;
@@ -547,6 +553,7 @@ impl Server {
             .route("/v1/threads", post(register_thread))
             .route("/v1/threads/{id}/lease", post(take_lease))
             .route("/v1/families/{id}/deltas", post(push).get(pull).layer(DefaultBodyLimit::max(DELTAS_BODY)))
+            .route("/v1/news", post(news).layer(DefaultBodyLimit::max(NEWS_BODY)))
             .route("/v1/blobs/{hash}", put(put_blob).get(get_blob).layer(DefaultBodyLimit::max(LARGE_BODY)))
             .route("/v1/blobs/{hash}/chunks", put(put_blob_chunk).layer(DefaultBodyLimit::max(CHUNK_BODY)))
             .route("/v1/blobs/{hash}/state", get(blob_state))
@@ -1221,6 +1228,67 @@ async fn pull(
         }
         let _ = tokio::time::timeout_at(deadline, waiting).await;
     }
+}
+
+/// A machine's one wait for news of its families (ADR 0201): answered as
+/// soon as the server holds more of any than the machine has seen, naming
+/// those with how far each goes, or with none once the wait runs out. Its
+/// heads are read from the store, so no family's room is loaded for it.
+async fn news(
+    State(server): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Json(body): Json<NewsRequest>,
+) -> Result<Json<NewsReply>, ApiError> {
+    if body.families.len() > NEWS_FAMILIES {
+        return Err(bad_request("too many families for one wait"));
+    }
+    let mut seen: HashMap<FamilyId, u64> = body.families.into_iter().collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(body.wait).min(MAX_WAIT);
+    let waiters: Vec<Waiter<'_>> = seen.keys().map(|family| server.waiter(*family)).collect();
+    loop {
+        // Listened for before the heads are read, so a push between the
+        // two still wakes this wait.
+        let mut waiting: Vec<_> = waiters.iter().map(|waiter| Box::pin(waiter.notified())).collect();
+        for notified in &mut waiting {
+            notified.as_mut().enable();
+        }
+        let mut moved = Vec::new();
+        for (family, head) in heads(server.db(), seen.keys().copied()).await? {
+            if seen.get(&family).is_some_and(|seen| head > *seen) {
+                // Not told of a family the caller may not read, nor asked
+                // again of it.
+                if let FamilyAccess::Hidden = family_access(&server, family, caller.user).await? {
+                    seen.remove(&family);
+                    continue;
+                }
+                moved.push((family, head));
+            }
+        }
+        if !moved.is_empty() || tokio::time::Instant::now() >= deadline {
+            moved.sort_unstable();
+            return Ok(Json(NewsReply { moved }));
+        }
+        let _ = tokio::time::timeout_at(deadline, futures_util::future::select_all(waiting)).await;
+    }
+}
+
+/// The seq of the last delta stored of each of `families` the server holds.
+async fn heads(db: &SqlitePool, families: impl Iterator<Item = FamilyId>) -> Result<Vec<(FamilyId, u64)>, sqlx::Error> {
+    let families: Vec<Vec<u8>> = families.map(|family| id_bytes(family.0)).collect();
+    let mut heads = Vec::with_capacity(families.len());
+    for chunk in families.chunks(HEADS_PER_QUERY) {
+        let mut query = QueryBuilder::<Sqlite>::new("SELECT family_id, MAX(seq) FROM deltas WHERE family_id IN (");
+        let mut ids = query.separated(", ");
+        for family in chunk {
+            ids.push_bind(family.as_slice());
+        }
+        query.push(") GROUP BY family_id");
+        for row in query.build().fetch_all(db).await? {
+            let (family, head): (Vec<u8>, i64) = (row.try_get(0)?, row.try_get(1)?);
+            heads.push((FamilyId(id_from(&family)), u64::try_from(head).unwrap_or_default()));
+        }
+    }
+    Ok(heads)
 }
 
 async fn set_visibility(
