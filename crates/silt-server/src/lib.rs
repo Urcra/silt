@@ -41,6 +41,7 @@ mod collab;
 pub mod config;
 mod control;
 mod devices;
+mod events;
 pub use silt_forge as forge;
 mod git;
 mod inbox;
@@ -393,6 +394,8 @@ struct Shared {
     /// What the rooms held weigh.
     held: Arc<AtomicU64>,
     waiters: Waiters,
+    /// What changed, for the hosted app's pages listening (ADR 0203).
+    changes: tokio::sync::broadcast::Sender<events::Changed>,
     index: Mutex<Index>,
     /// Where pushes and loads queue their index's rows, written after
     /// they're answered, several at once; whoever reads or purges the index
@@ -479,6 +482,7 @@ impl Server {
                 room_budget: config.room_budget_mib.saturating_mul(1 << 20),
                 held: Arc::default(),
                 waiters: Waiters::default(),
+                changes: tokio::sync::broadcast::channel(events::CAPACITY).0,
                 index: Mutex::new(index),
                 indexer,
                 viewers: Mutex::new(HashMap::new()),
@@ -1155,6 +1159,10 @@ async fn push(
     }
     if !stored.is_empty() {
         server.wake_pulls(family);
+        let mut threads: Vec<silt_types::ThreadId> = stored.iter().map(|delta| delta.thread).collect();
+        threads.sort_unstable_by_key(|thread| thread.0);
+        threads.dedup();
+        server.changed(events::Changed::Deltas(threads));
         if let Some(bridge) = server.shared.bridge.as_ref().filter(|_| bridge::touches(&stored)) {
             let _ = bridge.send(family);
         }

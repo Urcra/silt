@@ -432,6 +432,9 @@ pub(crate) async fn report(
     let now = agents.clone();
     let before =
         server.shared.control.board.lock().await.hear(caller.device, caller.user, Some(AgentsReport { agents, startable }));
+    for thread in reported_changes(before.as_deref().unwrap_or_default(), &now) {
+        server.changed(crate::events::Changed::Agent(thread));
+    }
     if let Some(before) = before {
         let device = device_name(&server, caller.device).await?;
         for change in changes(&before, &now) {
@@ -440,6 +443,20 @@ pub(crate) async fn report(
         }
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The threads whose agent a device's report says something new of, or
+/// no longer runs, for the pages showing them (ADR 0203).
+fn reported_changes(before: &[AgentReport], now: &[AgentReport]) -> Vec<ThreadId> {
+    let mut changed: Vec<ThreadId> = now
+        .iter()
+        .filter(|agent| !before.contains(agent))
+        .chain(before.iter().filter(|agent| !now.iter().any(|still| still.thread == agent.thread)))
+        .map(|agent| agent.thread)
+        .collect();
+    changed.sort_unstable_by_key(|thread| thread.0);
+    changed.dedup();
+    changed
 }
 
 pub(crate) async fn device_name(server: &Server, device: DeviceId) -> Result<String, sqlx::Error> {
@@ -541,6 +558,10 @@ pub(crate) async fn note_offline(server: &Server) -> Result<(), sqlx::Error> {
             .iter_mut()
             .filter(|(_, heard)| heard.reported && !heard.offline_noted && heard.at.elapsed() >= OFFLINE_AFTER)
             .filter_map(|(device, heard)| {
+                // Its agents no longer run anywhere a page can reach.
+                for agent in &heard.agents {
+                    server.changed(crate::events::Changed::Agent(agent.thread));
+                }
                 let busy: Vec<AgentReport> = heard
                     .agents
                     .iter()
@@ -893,6 +914,17 @@ mod tests {
             Some((device, false, agent(ThreadId(7)))),
             "but its thread is still known to run there, for a prompt to wait for it"
         );
+    }
+
+    #[test]
+    fn a_report_names_the_threads_whose_agent_changed_or_went() {
+        let working = report(AgentState::Working, None, 0);
+        let other = AgentReport { thread: ThreadId(8), ..report(AgentState::Idle, None, 0) };
+        assert_eq!(reported_changes(&[], &[working.clone()]), vec![ThreadId(7)], "newly running");
+        assert_eq!(reported_changes(&[working.clone(), other.clone()], &[working.clone(), other.clone()]), vec![], "unchanged");
+        let asking = report(AgentState::AwaitingPermission, Some(1), 0);
+        assert_eq!(reported_changes(&[working.clone(), other.clone()], &[asking, other]), vec![ThreadId(7)], "asks now");
+        assert_eq!(reported_changes(&[working], &[]), vec![ThreadId(7)], "no longer runs");
     }
 
     fn report(state: AgentState, asked: Option<u64>, queued: u32) -> AgentReport {

@@ -2201,6 +2201,53 @@ pub struct ThreadOpened {
     pub handoff: Option<HandoffView>,
 }
 
+/// What changed, as the server tells a hosted page over `/app/api/events`
+/// (ADR 0203): the events of a daemon's bus a server can say, in the same
+/// JSON, so the page reads one format in both serving modes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum HostedEvent {
+    /// The thread listing may have changed.
+    Threads,
+    /// The thread has new deltas; a server doesn't count them.
+    Thread { thread: String, deltas: usize },
+    /// The thread's agent, as `/live` answers it; `None` once none runs.
+    Agent { thread: String, status: Option<Box<serde_json::Value>> },
+    /// The person's inbox may have changed.
+    Inbox,
+    /// Merge requests may have changed.
+    Mrs,
+    /// The socket fell behind and missed events: read everything again.
+    Lagged,
+    /// Sent every beat whatever changed, so a page tells a quiet socket
+    /// from a dead one.
+    Beat,
+}
+
+impl HostedEvent {
+    /// The topic a page subscribes to for it, as a daemon's bus names it;
+    /// none for what every socket hears.
+    pub fn topic(&self) -> Option<String> {
+        match self {
+            Self::Threads => Some("threads".to_owned()),
+            Self::Thread { thread, .. } | Self::Agent { thread, .. } => Some(format!("thread:{thread}")),
+            Self::Inbox => Some("inbox".to_owned()),
+            Self::Mrs => Some("mrs".to_owned()),
+            Self::Lagged | Self::Beat => None,
+        }
+    }
+}
+
+/// What a page tells its event socket it now wants to hear, or no longer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BusSubscription {
+    #[serde(default)]
+    pub subscribe: Vec<String>,
+    #[serde(default)]
+    pub unsubscribe: Vec<String>,
+}
+
 /// The thread's Handoff section: what's only on which machine, and this
 /// machine's Hand off. Both serving modes answer with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
