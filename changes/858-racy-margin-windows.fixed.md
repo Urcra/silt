@@ -1,0 +1,1 @@
+- A file changed within moments of a fork's checkout being written is read again on Windows too. Silt now trusts a file it checked itself only when it checked it at least 50 ms after the file's time stamp, past Windows' 15.6 ms timer tick, rather than 20 ms.
