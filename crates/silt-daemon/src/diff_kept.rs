@@ -124,6 +124,15 @@ impl KeptStats {
         self.forgotten += 1;
     }
 
+    /// Forgets what's kept of `threads`, moved to another family or gone.
+    pub(crate) fn forget_threads(&mut self, threads: &std::collections::HashSet<ThreadId>) {
+        if threads.is_empty() {
+            return;
+        }
+        self.kept.retain(|asked, _| !threads.contains(&asked.thread));
+        self.forgotten += 1;
+    }
+
     /// Forgets everything: something a diff reads outside the log changed.
     pub(crate) fn clear(&mut self) {
         self.kept.clear();

@@ -126,7 +126,13 @@ impl Core {
         if self.records_seen == written {
             return Ok(());
         }
-        self.kept_stats.clear();
+        // What's counted of a diff stands unless its thread's family or the
+        // clones its texts are read from changed: the other side writes a
+        // thread's row at every turn, and a count of 190,000 files thrown
+        // away for it was counted again in full.
+        let families_before: HashMap<ThreadId, FamilyId> =
+            self.threads.iter().map(|(thread, record)| (*thread, record.family)).collect();
+        let clones_before = std::mem::take(&mut self.clones);
         self.clones = self
             .store
             .clones()
@@ -159,6 +165,16 @@ impl Core {
                 }
             }
             self.threads.insert(thread, record);
+        }
+        if self.clones != clones_before {
+            self.kept_stats.clear();
+        } else {
+            let moved: HashSet<ThreadId> = families_before
+                .into_iter()
+                .filter(|(thread, family)| self.threads.get(thread).map(|record| record.family) != Some(*family))
+                .map(|(thread, _)| thread)
+                .collect();
+            self.kept_stats.forget_threads(&moved);
         }
         // A thread purged on the agent's side takes its checkouts with it.
         if self.side == Some(Side::Files) {
