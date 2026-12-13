@@ -1,1 +1,0 @@
-- Opening a large thread, the page's first answer from the daemon's agent's side no longer waits for its files' paths to be listed when it has no code comment to place: ~200 ms sooner on the heaviest thread at `full` scale.
