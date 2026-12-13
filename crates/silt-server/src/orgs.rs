@@ -349,6 +349,6 @@ pub(crate) async fn change(
         }
     }
     // The org's sync level may have put threads in the trash, or out.
-    server.threads_changed();
+    server.threads_changed(crate::events::Moved::Everyone);
     Ok(StatusCode::NO_CONTENT)
 }

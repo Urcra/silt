@@ -14,6 +14,7 @@ use silt_sync::Room;
 use silt_types::{BlobHash, FamilyId, ThreadId};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::events::Moved;
 use crate::index;
 use crate::visibility::Viewer;
 use crate::{
@@ -49,12 +50,13 @@ pub(crate) async fn delete(
     UrlPath(thread): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let (thread, _, _) = owned(&server, &thread, caller).await?;
+    let moved = Moved::Thread { thread, owner: caller.user };
     let (thread, now) = (id_bytes(thread.0), now_ms());
     sqlx::query!("UPDATE threads SET deleted_ms = ? WHERE id = ? AND deleted_ms IS NULL", now, thread)
         .execute(server.db())
         .await?;
     sqlx::query!("DELETE FROM leases WHERE thread_id = ?", thread).execute(server.db()).await?;
-    server.threads_changed();
+    server.threads_changed(moved);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -64,12 +66,13 @@ pub(crate) async fn restore(
     UrlPath(thread): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let (thread, _, _) = owned(&server, &thread, caller).await?;
+    let moved = Moved::Thread { thread, owner: caller.user };
     let thread = id_bytes(thread.0);
     // What the org's sync level put in the trash comes back only with it.
     let repo = sqlx::query_scalar!("SELECT repo FROM threads WHERE id = ?", thread).fetch_one(server.db()).await?;
     crate::orgs::require_thread(server.db(), &repo).await?;
     sqlx::query!("UPDATE threads SET deleted_ms = NULL, sync_trashed = 0 WHERE id = ?", thread).execute(server.db()).await?;
-    server.threads_changed();
+    server.threads_changed(moved);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -83,7 +86,7 @@ pub(crate) async fn purge(
         return Err(bad_request("delete the thread first; purging works on the trash"));
     }
     server.purge(&[(thread, family)]).await?;
-    server.threads_changed();
+    server.threads_changed(Moved::Thread { thread, owner: caller.user });
     Ok(StatusCode::NO_CONTENT)
 }
 

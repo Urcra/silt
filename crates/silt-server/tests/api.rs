@@ -506,6 +506,29 @@ async fn a_listing_waiting_on_the_threads_is_answered_when_one_is_registered() {
     assert!(started.elapsed() >= std::time::Duration::from_secs(1));
     assert_eq!(version(&unmoved), before);
 
+    // Alice's own chat is hers alone: bob's wait hears nothing of it, not
+    // even that something changed.
+    let chat = ThreadInfo {
+        id: ThreadId(0x7777),
+        family: FamilyId(0x7778),
+        repo: silt_types::CHATS.into(),
+        created_ms: 1,
+        lease: None,
+        owner: String::new(),
+        collaborators: Vec::new(),
+    };
+    let waiting = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=2")).send();
+    let started = std::time::Instant::now();
+    let (unseen, made) = tokio::join!(waiting, async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        alice.request(reqwest::Method::POST, "/v1/threads").json(&chat).send().await.expect("sends").status()
+    });
+    assert_eq!(made, StatusCode::NO_CONTENT);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(2), "a thread bob can't see doesn't answer him");
+    assert_eq!(version(&unseen.expect("sends")), before);
+    let mine = alice.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=20")).send().await;
+    assert!(version(&mine.expect("sends")) > before, "its owner hears of it");
+
     let waiting = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=20")).send();
     let started = std::time::Instant::now();
     let (answered, registered) = tokio::join!(waiting, async {

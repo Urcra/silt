@@ -23,6 +23,27 @@ const BEAT: Duration = Duration::from_secs(10);
 /// Changes a socket may fall behind by before it's told it lagged.
 pub(crate) const CAPACITY: usize = 1024;
 
+/// A change of the server's threads, as a waiting listing hears of it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Moved {
+    /// One thread's: heard by its owner and whoever may see it.
+    Thread { thread: ThreadId, owner: UserId },
+    /// What changes everyone's listing, as the org's settings.
+    Everyone,
+}
+
+/// What a waiting listing finds since its version (`Server::moved_for`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Since {
+    Seen(u64),
+    Unseen(u64),
+    Lost,
+}
+
+/// How many changes of the threads are kept for listings waiting on them:
+/// one further behind than that is answered at once.
+const MOVES_KEPT: usize = 1024;
+
 /// What the server learned changed, for every page's socket to filter.
 #[derive(Debug, Clone)]
 pub(crate) enum Changed {
@@ -60,9 +81,38 @@ impl Server {
         }
     }
 
-    /// Moves the threads' version on, answering the listings waiting on it.
-    pub(crate) fn threads_changed(&self) {
-        self.shared.listed.send_modify(|version| *version += 1);
+    /// Moves the threads' version on for what changed, waking the listings
+    /// waiting on it; each answers only for what its caller may see.
+    pub(crate) fn threads_changed(&self, moved: Moved) {
+        let mut log = self.shared.moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let version = *self.shared.listed.borrow() + 1;
+        log.push_back((version, moved));
+        if log.len() > MOVES_KEPT {
+            log.pop_front();
+        }
+        self.shared.listed.send_replace(version);
+    }
+
+    /// The last change since `after` that `user` may see, through `viewer`:
+    /// `Seen(version)` for it, `Unseen(version)` when none of those up to
+    /// `version` is theirs, `Lost` when the log no longer reaches `after`.
+    pub(crate) fn moved_for(&self, user: UserId, viewer: &crate::visibility::Viewer, after: u64) -> Since {
+        let log = self.shared.moves.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if log.front().is_some_and(|(first, _)| *first > after + 1) {
+            return Since::Lost;
+        }
+        let (mut seen, mut last) = (None, after);
+        for (version, moved) in log.iter().filter(|(version, _)| *version > after) {
+            last = *version;
+            let sees = match moved {
+                Moved::Everyone => true,
+                Moved::Thread { thread, owner } => *owner == user || viewer.sees_thread(*thread),
+            };
+            if sees {
+                seen = Some(*version);
+            }
+        }
+        seen.map_or(Since::Unseen(last), Since::Seen)
     }
 }
 
