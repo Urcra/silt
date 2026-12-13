@@ -102,6 +102,34 @@ fn agents_read_and_add_to_the_memory_they_share() {
 }
 
 /// Claude Code's memory folder of a machine's clone, which agents share.
+/// A temporary root reached through a symbolic link on Unix, as macOS's
+/// `/var` is `/private/var`: the machines' data dirs are then named
+/// otherwise than the file system names them, where a store of memory's
+/// checkout went unrecognized and was adopted again every tick.
+struct LinkedRoot {
+    path: std::path::PathBuf,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+impl LinkedRoot {
+    fn new() -> Self {
+        let (real, links) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        #[cfg(unix)]
+        let path = {
+            let path = links.path().join("linked");
+            std::os::unix::fs::symlink(real.path(), &path).expect("links");
+            path
+        };
+        #[cfg(not(unix))]
+        let path = real.path().to_owned();
+        Self { path, _dirs: (real, links) }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
 fn shared_folder(machine: &Machine) -> std::path::PathBuf {
     let slug: String =
         machine.repo.to_string_lossy().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
@@ -110,7 +138,7 @@ fn shared_folder(machine: &Machine) -> std::path::PathBuf {
 
 #[test]
 fn a_projects_memory_follows_its_person_to_their_other_machines() {
-    let root = tempfile::tempdir().expect("temp dir");
+    let root = LinkedRoot::new();
     let origin = origin(root.path());
     let server = Server::start(&root.path().join("server"));
     let laptop = Machine::new(root.path(), "laptop", &origin, &server);
@@ -160,7 +188,7 @@ fn a_projects_memory_follows_its_person_to_their_other_machines() {
 /// thread before hearing of the other's; they still end up sharing one.
 #[test]
 fn two_machines_starting_at_once_end_up_sharing_one_memory() {
-    let root = tempfile::tempdir().expect("temp dir");
+    let root = LinkedRoot::new();
     let origin = origin(root.path());
     let server = Server::start(&root.path().join("server"));
     let laptop = Machine::new(root.path(), "laptop", &origin, &server);

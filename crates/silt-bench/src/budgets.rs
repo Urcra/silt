@@ -297,6 +297,8 @@ const MULTI_MEASURED: &str = "until measured on the development machine, then as
 const WEB_REAL: &str = "web/e2e/real.spec.ts on the perf build, reported only until each is met (ADR 0179)";
 /// Where the hosted app's budgets on the real-shaped store are measured (ADR 0179).
 const WEB_HOSTED: &str = "web/e2e/hosted.spec.ts on the perf build, reported only until each is met (ADR 0179)";
+/// Where switching machines in the UI is measured (ADR 0179).
+const WEB_MACHINES: &str = "web/e2e/machines.spec.ts on the perf build, reported only until each is met (ADR 0179)";
 const MIB: u64 = 1 << 20;
 
 const fn millis(ms: u64) -> Limit {
@@ -488,6 +490,14 @@ pub const BUDGETS: &[Budget] = &[
         cloud: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
         ci: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
         status: Status::Elsewhere(WEB_HOSTED),
+    },
+    Budget {
+        name: "web.machines",
+        measures: "switching machines as the desktop app does, from a laptop to a desktop holding the store and back: the menu, a thread there, its daemon down",
+        dev: Limit::Described("menu < 100 ms, a switch < 500 ms, its daemon down < 1.5 s, its UI found < 100 ms"),
+        cloud: Limit::Described("menu < 210 ms, a switch < 1.05 s, its daemon down < 3.2 s, its UI found < 210 ms"),
+        ci: Limit::Described("menu < 210 ms, a switch < 1.05 s, its daemon down < 3.2 s, its UI found < 210 ms"),
+        status: Status::Elsewhere(WEB_MACHINES),
     },
     Budget {
         name: "web.real.search",
@@ -869,7 +879,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: REAL_IDLE,
-        measures: "CPU of the daemon with nothing more to do once a search read every family, over 10 s",
+        measures: "CPU of the daemon over 10 s once it settled after the search: what starting left it to do done, as adopting the stores of memory a data dir moved with",
         dev: Limit::CoreShare(0.006),
         cloud: Limit::CoreShare(0.012),
         ci: Limit::CoreShare(0.012),
