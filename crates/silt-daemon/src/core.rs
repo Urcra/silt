@@ -1208,6 +1208,9 @@ impl Core {
         if !request.is_view() {
             self.listing.changed();
         }
+        if let Some(thread) = request.viewed_thread() {
+            self.viewed(thread);
+        }
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
         }

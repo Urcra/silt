@@ -51,6 +51,38 @@ impl Request {
     }
 }
 
+impl Request {
+    /// The thread a page's request reads, which counts as viewing its
+    /// family (ADR 0205).
+    pub(crate) fn viewed_thread(&self) -> Option<&str> {
+        match self {
+            Request::HistoryRead { thread, .. }
+            | Request::Turns { thread }
+            | Request::Commits { thread }
+            | Request::Unwritten { thread }
+            | Request::Waiting { thread }
+            | Request::FilesBehind { thread }
+            | Request::Handoff { thread }
+            | Request::Comments { thread, .. }
+            | Request::Queue { thread }
+            | Request::Diff { thread, .. }
+            | Request::DiffStats { thread, .. }
+            | Request::DiffTurns { thread, .. }
+            | Request::ThreadSeen { thread, .. }
+            | Request::FileAt { thread, .. }
+            | Request::FileHistory { thread, .. }
+            | Request::Recording { thread, .. }
+            | Request::StopRecording { thread, .. }
+            | Request::Show { thread }
+            | Request::ThreadDesignSystem { thread } => Some(thread),
+            Request::Unrestorable { thread, .. } | Request::Approvals { thread, .. } | Request::MrList { thread } => {
+                thread.as_deref()
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One request per line on the daemon socket, answered by one response line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]

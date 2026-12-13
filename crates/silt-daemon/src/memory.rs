@@ -17,6 +17,16 @@ pub(crate) const UNUSED: Duration = Duration::from_secs(5 * 60);
 /// switching back to its thread would wait for (ADR 0117).
 const FAMILY_UNUSED: Duration = Duration::from_secs(30 * 60);
 
+/// How long a family nobody has viewed is held (ADR 0205): by then its files
+/// and log were let go of already (`UNUSED`), so switching back after it
+/// costs one load. `SILT_FAMILY_IDLE_S` sets it otherwise.
+const FAMILY_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// How long a family something else used, such as a sync, a digest or a
+/// rescan, is held past its idle time, so work on it isn't cut short and it
+/// isn't loaded again and again.
+const IDLE_GRACE: Duration = Duration::from_secs(60);
+
 /// How much the families held may take in memory, as each estimates it,
 /// before the least recently used are let go of sooner
 /// (`SILT_FAMILY_BUDGET_MB`). Weighed by what the store holds of them, it
@@ -54,6 +64,8 @@ pub(crate) struct Kept {
     digests_at: Instant,
     sweep_at: Instant,
     pub(crate) budget: u64,
+    pub(crate) idle: Duration,
+    pub(crate) idle_grace: Duration,
 }
 
 impl Default for Kept {
@@ -68,6 +80,8 @@ impl Default for Kept {
             digests_at: now + KEEP_DIGESTS_EVERY,
             sweep_at: now + SWEEP_GRACE,
             budget: budget(),
+            idle: idle(),
+            idle_grace: IDLE_GRACE.min(idle()),
         }
     }
 }
@@ -205,7 +219,10 @@ impl Core {
         let budget = self.kept.budget;
         let mut going = Vec::new();
         for (family, unused) in free {
-            if unused >= FAMILY_UNUSED || total > budget {
+            let idle = self.families.unviewed_for(&family) >= self.kept.idle
+                && unused >= self.kept.idle_grace
+                && !self.catching_up(family);
+            if unused >= FAMILY_UNUSED || total > budget || idle {
                 total = total.saturating_sub(size(&family));
                 going.push(family);
             }
@@ -300,6 +317,24 @@ impl Core {
             || self.pending.iter().any(|pending| pending.family == family)
             || self.acp.keys().any(in_family)
             || self.unpushed(family)
+    }
+
+    /// Notes that a page read `thread`, so its family is held a while yet.
+    pub(crate) fn viewed(&self, thread: &str) {
+        if let Ok(thread) = self.find_thread(thread)
+            && let Some(record) = self.threads.get(&thread)
+        {
+            self.families.viewed(&record.family);
+        }
+    }
+
+    /// Whether the files' side still has files of one of the family's
+    /// checkouts to record, as a large change or a first scan leaves them.
+    fn catching_up(&self, family: FamilyId) -> bool {
+        self.checkouts
+            .iter()
+            .filter(|(_, checkout)| checkout.family == family)
+            .any(|(id, _)| self.behind.of(*id).files > 0 || self.files.pending(*id))
     }
 
     fn unpushed(&self, family: FamilyId) -> bool {
@@ -829,6 +864,10 @@ pub(crate) async fn sweep_blobs(
         }
     }
     Ok(removed)
+}
+
+fn idle() -> Duration {
+    std::env::var("SILT_FAMILY_IDLE_S").ok().and_then(|seconds| seconds.parse().ok()).map_or(FAMILY_IDLE, Duration::from_secs)
 }
 
 fn budget() -> u64 {
@@ -1679,6 +1718,41 @@ mod tests {
         assert!(!core.families.is_loaded(&FAMILY), "over budget, a family not in use is let go of");
         let position = store.positions().await.expect("reads")[&FAMILY];
         assert_eq!(store.digests().await.expect("reads")[&FAMILY].position, position);
+    }
+
+    #[tokio::test]
+    async fn a_family_nobody_has_viewed_for_a_while_is_let_go_of() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, _inbox) = loaded_core(store, data.path()).await;
+        core.families.get(&FAMILY);
+        core.kept.idle = Duration::from_secs(3600);
+        core.kept.idle_grace = Duration::ZERO;
+        core.unload_unused().await;
+        assert!(core.families.is_loaded(&FAMILY), "viewed as it loaded, within the idle time");
+        core.kept.idle = Duration::ZERO;
+        core.kept.idle_grace = Duration::from_secs(3600);
+        core.unload_unused().await;
+        assert!(core.families.is_loaded(&FAMILY), "used just now, within the grace");
+        core.kept.idle_grace = Duration::ZERO;
+        core.importing = true;
+        core.unload_unused().await;
+        assert!(core.families.is_loaded(&FAMILY), "pinned");
+        core.importing = false;
+        core.unload_unused().await;
+        assert!(!core.families.is_loaded(&FAMILY), "past its idle time, unused and not pinned");
+    }
+
+    #[tokio::test]
+    async fn a_page_reading_a_thread_views_its_family() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (core, _inbox) = loaded_core(store, data.path()).await;
+        core.families.get(&FAMILY);
+        std::thread::sleep(Duration::from_millis(20));
+        let before = core.families.unviewed_for(&FAMILY);
+        core.viewed(&THREAD.to_string());
+        assert!(core.families.unviewed_for(&FAMILY) < before);
+        assert_eq!(Request::Show { thread: THREAD.to_string() }.viewed_thread(), Some(THREAD.to_string().as_str()));
+        assert_eq!(Request::Threads.viewed_thread(), None, "a listing views no family");
     }
 
     #[tokio::test]

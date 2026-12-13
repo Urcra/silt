@@ -190,6 +190,10 @@ pub const REAL_MEMORY: &str = "real.memory";
 pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
 pub const REAL_MEMORY_PEAK: &str = "real.memory.peak";
 pub const REAL_MEMORY_SETTLED: &str = "real.memory.settled";
+pub const REAL_MEMORY_RESTED: &str = "real.memory.rested";
+pub const REAL_OPEN_HEAVIEST_REOPENED: &str = "real.open.heaviest.reopened";
+pub const REAL_CHANGES_HEAVIEST_REOPENED: &str = "real.changes.heaviest.reopened";
+pub const REAL_SWITCH_RECENT: &str = "real.switch.recent";
 pub const REAL_IDLE: &str = "real.idle";
 // A busy machine, the CLI and the UI's paths around it (ADR 0178).
 pub const BUSY_HOOK: &str = "busy.hook";
@@ -859,6 +863,39 @@ pub const BUDGETS: &[Budget] = &[
         dev: Limit::Bytes(512 * MIB),
         cloud: Limit::Bytes(512 * MIB),
         ci: Limit::Bytes(512 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    // A family nobody has viewed for a while is let go of (ADR 0205).
+    Budget {
+        name: REAL_MEMORY_RESTED,
+        measures: "its resident memory once the families nobody viewed were let go of, the scenario's idle time after the search",
+        dev: Limit::Bytes(384 * MIB),
+        cloud: Limit::Bytes(384 * MIB),
+        ci: Limit::Bytes(384 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_HEAVIEST_REOPENED,
+        measures: "the heaviest thread's first page again, once its family was let go of for nobody viewing it",
+        dev: millis(250),
+        cloud: millis(1_100),
+        ci: millis(670),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_CHANGES_HEAVIEST_REOPENED,
+        measures: "the heaviest thread's Changes tab again, once its family was let go of",
+        dev: millis(1_200),
+        cloud: millis(5_000),
+        ci: millis(3_100),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SWITCH_RECENT,
+        measures: "switching back and forth between the two threads viewed last: each one's first page, the median of four",
+        dev: millis(20),
+        cloud: millis(85),
+        ci: millis(52),
         status: Status::Pending(REAL_MEASURED),
     },
     Budget {

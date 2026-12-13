@@ -19,7 +19,8 @@ use silt_daemon::protocol::Request;
 use super::daemon::idle;
 use crate::budgets::{
     self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
-    REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED, REAL_MEMORY_UPGRADED, REAL_OPEN_HEAVIEST,
+    REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_RESTED, REAL_MEMORY_SETTLED, REAL_MEMORY_UPGRADED, REAL_OPEN_HEAVIEST,
+    REAL_OPEN_HEAVIEST_REOPENED, REAL_CHANGES_HEAVIEST_REOPENED, REAL_SWITCH_RECENT,
     REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM,
     REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS,
     Verdict,
@@ -44,6 +45,18 @@ const PLACED: &str = "search hits placed in families whose digests predated it";
 /// How long the daemon is left after the search before its resident
 /// memory is read, about as long as `idle` takes on the last start.
 const SETTLE: Duration = Duration::from_secs(12);
+
+/// How long the scenario's daemon holds a family nobody views (ADR 0205):
+/// shorter than a person's five minutes so a start can wait it out, longer
+/// than the steps before `real.memory.settled`, which it leaves as they were.
+const IDLE: Duration = Duration::from_secs(45);
+
+/// How long past the idle time memory is read: a tick lets go of the
+/// families, and freed memory goes back within seconds (ADR 0187).
+const RESTED_AFTER: Duration = Duration::from_secs(8);
+
+/// Switches between the two threads viewed last, timed.
+const SWITCHES: usize = 4;
 /// The most lines of the daemon's log printed for a budget over its limit.
 const LOG_LINES: usize = 40;
 
@@ -75,7 +88,8 @@ pub async fn measure(
     let mut runs: Vec<Run> = Vec::new();
     for start in 0..STARTS {
         let run_root = root.join(format!("start{start}"));
-        let home = Home::new(silt, &run_root);
+        let mut home = Home::new(silt, &run_root);
+        home.env.push(("SILT_FAMILY_IDLE_S", IDLE.as_secs().to_string()));
         copy(&data, &home.data)?;
         let last = start + 1 == STARTS;
         runs.push(one_start(&home, &picks, last, daemon_memory).await?);
@@ -96,7 +110,7 @@ pub async fn measure(
             measured.push((name, Measured::Time(median)));
         }
     }
-    for name in [REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED] {
+    for name in [REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED, REAL_MEMORY_RESTED] {
         let mut bytes: Vec<u64> = runs.iter().filter_map(|run| run.bytes.get(name).copied()).collect();
         bytes.sort_unstable();
         if let Some(median) = bytes.get(bytes.len() / 2) {
@@ -312,6 +326,24 @@ async fn ask(
         tokio::time::sleep(SETTLE).await;
     }
     run.bytes.insert(REAL_MEMORY_SETTLED, resident(daemon.pid())?);
+    *step = "resting";
+    tokio::time::sleep(IDLE + RESTED_AFTER).await;
+    run.bytes.insert(REAL_MEMORY_RESTED, resident(daemon.pid())?);
+    *step = "reopening";
+    run.times.insert(REAL_OPEN_HEAVIEST_REOPENED, api.time(&format!("/api/threads/{}/{FIRST_PAGE}", api_id(&picks.heaviest))).await?);
+    run.times.insert(REAL_CHANGES_HEAVIEST_REOPENED, changes(&api, &picks.heaviest).await?);
+    *step = "switching";
+    let pages = [&picks.small, &picks.typical].map(|pick| format!("/api/threads/{}/{FIRST_PAGE}", api_id(pick)));
+    for page in &pages {
+        api.time(page).await?;
+    }
+    let mut switches = Vec::with_capacity(SWITCHES);
+    for switch in 0..SWITCHES {
+        switches.push(api.time(&pages[switch % 2]).await?);
+    }
+    if let Some(median) = budgets::median(switches) {
+        run.times.insert(REAL_SWITCH_RECENT, median);
+    }
     Ok(())
 }
 

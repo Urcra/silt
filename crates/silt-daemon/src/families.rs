@@ -55,6 +55,9 @@ struct Slot {
     root: Option<PathBuf>,
     /// When something last used it, in milliseconds since `started`.
     used: AtomicU64,
+    /// When a page last read one of its threads, or it was loaded, likewise
+    /// (ADR 0205).
+    viewed: AtomicU64,
 }
 
 pub(crate) struct Families {
@@ -88,6 +91,7 @@ impl Families {
         }
         slot.held = OnceLock::from(held);
         *slot.used.get_mut() = used;
+        *slot.viewed.get_mut() = used;
     }
 
     /// Holds a family projected here, its snapshot covering none of it.
@@ -244,6 +248,19 @@ impl Families {
         Duration::from_millis(self.now().saturating_sub(used))
     }
 
+    /// Notes that a page read one of the family's threads.
+    pub(crate) fn viewed(&self, family: &FamilyId) {
+        if let Some(slot) = self.slots.get(family) {
+            slot.viewed.store(self.now(), Ordering::Relaxed);
+        }
+    }
+
+    /// How long since a page last read one of its threads, or it was loaded.
+    pub(crate) fn unviewed_for(&self, family: &FamilyId) -> Duration {
+        let viewed = self.slots.get(family).map_or(0, |slot| slot.viewed.load(Ordering::Relaxed));
+        Duration::from_millis(self.now().saturating_sub(viewed))
+    }
+
     /// About how many bytes the family takes held, as it estimates it; none
     /// when it isn't held.
     pub(crate) fn weight(&self, family: &FamilyId) -> u64 {
@@ -270,6 +287,7 @@ impl Families {
             return Some(held);
         }
         let Fetched { result, .. } = self.load_now(*family, slot.root.clone())?;
+        slot.viewed.store(self.now(), Ordering::Relaxed);
         Some(slot.held.get_or_init(|| result.into()))
     }
 
@@ -296,6 +314,7 @@ impl Families {
             projected: false,
             root: None,
             used: AtomicU64::new(used),
+            viewed: AtomicU64::new(used),
         })
     }
 

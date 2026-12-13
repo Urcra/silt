@@ -20,11 +20,13 @@ pub struct Home {
     pub silt: PathBuf,
     pub data: PathBuf,
     pub claude: PathBuf,
+    /// More of the environment the daemon starts with.
+    pub env: Vec<(&'static str, String)>,
 }
 
 impl Home {
     pub fn new(silt: &Path, root: &Path) -> Self {
-        Self { silt: silt.to_owned(), data: root.join("silt"), claude: root.join("claude") }
+        Self { silt: silt.to_owned(), data: root.join("silt"), claude: root.join("claude"), env: Vec::new() }
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -37,7 +39,8 @@ impl Home {
             .current_dir(cwd)
             .env("SILT_HOME", &self.data)
             .env("CLAUDE_CONFIG_DIR", &self.claude)
-            .env("SILT_UPDATE_CHECK", "never");
+            .env("SILT_UPDATE_CHECK", "never")
+            .envs(self.env.iter().map(|(name, value)| (*name, value)));
         command
     }
 
