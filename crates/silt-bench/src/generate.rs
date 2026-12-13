@@ -731,7 +731,7 @@ impl Writer<'_> {
             let states: Vec<&[u8]> = taken.files.iter().map(|file| file.data.as_slice()).collect();
             self.store.put_snapshot_with_states(self.id, &snapshot, &states).await.or_raise(failed)?;
             let reader = self.store.file_states().clone();
-            self.family.snapshot_stored(&taken, std::sync::Arc::new(move |hash| reader.read(hash).ok()));
+            self.family.snapshot_stored(&taken, std::sync::Arc::new(move |hashes| reader.read_many(hashes)));
         }
         Ok(())
     }
