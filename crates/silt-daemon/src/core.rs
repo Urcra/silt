@@ -561,6 +561,13 @@ pub struct Core {
     /// Checkouts whose files too recent to trust by their stat were left
     /// for a look once they settled, which reads those still recent.
     pub(crate) settling: HashSet<CheckoutId>,
+    /// Files of each checkout its materialize read and hashed itself, each
+    /// with the modification time it had then, older by more than the file
+    /// system's time stamps tell apart: as recorded, they're as on disk
+    /// however recent, while a watch hears of any change since.
+    pub(crate) hashed_ours: HashMap<CheckoutId, HashMap<String, i64>>,
+    /// The checkout whose materialize is writing it now.
+    pub(crate) trusting: Option<CheckoutId>,
     /// Sessions with a backlog whose next chunk is queued.
     pub(crate) draining: HashSet<String>,
     /// Threads' history entries, as of the length of the family's log they
@@ -1173,6 +1180,8 @@ impl Core {
             rename_waits: HashMap::new(),
             rename_wait: RENAME_WAIT,
             settling: HashSet::new(),
+            hashed_ours: HashMap::new(),
+            trusting: None,
             draining: HashSet::new(),
             history_cache: Mutex::default(),
             views,
@@ -2332,6 +2341,12 @@ impl Core {
     /// What the files' side does each tick: git's new commits, the blobs
     /// its writes wait for, and checkouts that can't be watched.
     async fn tick_files(&mut self) {
+        // Once settled, what a materialize hashed is trusted as anything is.
+        let now = now_ms();
+        self.hashed_ours.retain(|_, files| {
+            files.retain(|_, mtime_ns| !settled(*mtime_ns, now));
+            !files.is_empty()
+        });
         if self.resident {
             let since = Instant::now();
             self.drive_memory_threads().await;
@@ -2629,6 +2644,7 @@ impl Core {
             checkout.repo.attributes_changed();
         }
         let mut probes = Vec::new();
+        let now = now_ms();
         for path in paths {
             let Ok(relative) = path.strip_prefix(&root) else {
                 continue;
@@ -2646,7 +2662,7 @@ impl Core {
             probes.push(if path.is_dir() {
                 let files = self.files_under(checkout_id, &relative).await?;
                 if relative.is_empty() { Probe::Root(files) } else { Probe::Dir(files) }
-            } else if relative.is_empty() {
+            } else if relative.is_empty() || self.named_as_recorded(checkout_id, &relative, now) {
                 continue;
             } else if path.exists() {
                 Probe::File(relative)
@@ -2666,6 +2682,7 @@ impl Core {
             kind == Some(silt_crdt::InodeKind::Dir)
         };
         let (entries, now) = (checkout.bridge.entries(), now_ms());
+        let ours = self.hashed_ours_now(checkout_id);
         // Left unread under a limit raised since, so read now (ADR 0146).
         // Asking the family loads the file's state, and most unread entries
         // are files listed as matching their import, so only those that
@@ -2702,7 +2719,8 @@ impl Core {
                         && entry.mtime_ns == stat.mtime_ns
                         && (entry.executable == file.executable || !modes_count) =>
                 {
-                    let recent = !settled(stat.mtime_ns, now);
+                    let recent =
+                        !settled(stat.mtime_ns, now) && ours.is_none_or(|ours| ours.get(&file.path) != Some(&stat.mtime_ns));
                     if recent {
                         unsettled.insert(file.path.clone());
                     }
@@ -2729,6 +2747,36 @@ impl Core {
             self.checkout(checkout_id)?.repo.attributes_changed();
         }
         Ok(Changes { worklist, listed, ignores_changed, unsettled, new_sizes })
+    }
+
+    /// The files of the checkout its materialize hashed itself, while its
+    /// watch hears of every change since; none on a checkout polled, being
+    /// watched or rescanned whole.
+    /// Whether a file a watcher named is as its entry records, and settled
+    /// or hashed by us long after it was written, as one listed under a
+    /// directory is told unchanged. Right after a fork, the watcher names
+    /// each file git just wrote, and reading them all again held the agent's
+    /// first hooks up (#700).
+    fn named_as_recorded(&self, checkout_id: CheckoutId, relative: &str, now: i64) -> bool {
+        let Some(checkout) = self.checkouts.get(&checkout_id) else {
+            return false;
+        };
+        let Some(entry) = checkout.bridge.entries().get(relative).filter(|entry| entry.hash.is_some()) else {
+            return false;
+        };
+        let Ok(Some((size, mtime_ns, executable))) = disk::stat(&checkout.record.path, relative) else {
+            return false;
+        };
+        entry.size == size
+            && entry.mtime_ns == mtime_ns
+            && (entry.executable == executable || !checkout.repo.tracks_file_mode())
+            && (settled(mtime_ns, now)
+                || self.hashed_ours_now(checkout_id).is_some_and(|ours| ours.get(relative) == Some(&mtime_ns)))
+    }
+
+    fn hashed_ours_now(&self, checkout_id: CheckoutId) -> Option<&HashMap<String, i64>> {
+        let native = self.checkouts.get(&checkout_id)?._watched.as_ref().is_some_and(crate::watch::Watched::native);
+        native.then(|| self.hashed_ours.get(&checkout_id)).flatten()
     }
 
     /// Whether what's on disk at `paths` is as the checkout's entries record
@@ -2781,6 +2829,7 @@ impl Core {
                 return Ok(false);
             }
         }
+        let ours = self.hashed_ours_now(checkout_id);
         let checkout = self.checkout(checkout_id)?;
         let (entries, now) = (checkout.bridge.entries(), now_ms());
         let modes_count = checkout.repo.tracks_file_mode();
@@ -2790,7 +2839,7 @@ impl Core {
                 entry.size == stat.size
                     && entry.mtime_ns == stat.mtime_ns
                     && (entry.executable == file.executable || !modes_count)
-                    && settled(stat.mtime_ns, now)
+                    && (settled(stat.mtime_ns, now) || ours.is_some_and(|ours| ours.get(&file.path) == Some(&stat.mtime_ns)))
             }
             _ => false,
         };
@@ -3654,9 +3703,13 @@ impl Core {
                     modes_count: checkout.repo.tracks_file_mode(),
                     off_core: None,
                 };
+                let reading_ns = now_ns();
                 let Some(hashed) = write_checked(&source, self.store.blobs(), &root, &path, &checked)? else {
                     return Ok(Some(path));
                 };
+                if self.trusting == Some(checkout_id) && hashed_long_after(hashed.mtime_ns, reading_ns) {
+                    self.hashed_ours.entry(checkout_id).or_default().insert(path.clone(), hashed.mtime_ns);
+                }
                 self.note_written(checkout_id, &path, inode, version, hashed)?;
                 written.push(path);
                 return match moved_from {
@@ -4891,6 +4944,23 @@ fn settled(mtime_ns: i64, now_ms: i64) -> bool {
     mtime_ns != 0 && mtime_ns < (now_ms - SETTLE_MS).saturating_mul(1_000_000)
 }
 
+/// Whether a file modified at `mtime_ns` and read from `reading_ns` on was
+/// read long enough after to tell a write since by its modification time:
+/// later than the file system's time stamps tell apart, as a stamp of whole
+/// seconds says they're coarse, and with room for the clock's own steps.
+fn hashed_long_after(mtime_ns: i64, reading_ns: i64) -> bool {
+    const FINE_NS: i64 = 20_000_000;
+    const COARSE_NS: i64 = 2_000_000_000;
+    let apart = if mtime_ns % 1_000_000_000 == 0 { COARSE_NS } else { FINE_NS };
+    mtime_ns != 0 && reading_ns.saturating_sub(mtime_ns) > apart
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_nanos()).unwrap_or(i64::MAX))
+}
+
 /// Whether a commit's check waits for its family to be loaded, in a turn
 /// of its own, rather than loading it in this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5475,6 +5545,111 @@ mod tests {
         core.changed(id, vec![root], Instant::now(), true).await;
         assert!(!as_head(&core), "that look reads what's still recent");
         assert!(!core.settling.contains(&id));
+    }
+
+    /// A thread over a repository holding `a.txt`, whose checkout's file
+    /// was written `ago`, as by git for a fork, then checked by a
+    /// materialize: what it hashed is trusted only on a watch that hears of
+    /// a change since, and a change since is still recorded (#700).
+    async fn hashed_by_materialize(
+        watchers: Option<Arc<crate::watch::Watchers>>,
+        ago: Duration,
+    ) -> (Core, CheckoutId, PathBuf, tempfile::TempDir, tempfile::TempDir) {
+        let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.path().join("a.txt"), "before").expect("writes");
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "a"]);
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let created = core.create_thread(repo.path(), true, true, None).await.expect("captures");
+        let id = created.checkout_id;
+        let root = core.checkout(id).expect("held").record.path.clone();
+        let file = root.join("a.txt");
+        let written = std::time::SystemTime::now() - ago;
+        std::fs::File::options().write(true).open(&file).expect("opens").set_modified(written).expect("touches");
+        let family = &core.families[&created.family];
+        let view = family.thread_view(created.thread);
+        let write = DiskAction::Write {
+            path: "a.txt".into(),
+            inode: view.paths()["a.txt"],
+            content: DiskContent::Text("before".into()),
+            executable: false,
+            version: view.version().clone(),
+            moved_from: None,
+        };
+        core.trusting = Some(id);
+        core.perform_with(id, vec![write], true).await.expect("checks the file");
+        core.trusting = None;
+        // Its own watch, or none, in place of the one the core started.
+        let watched = watchers.map(|watchers| {
+            let watched = watchers.watch(&root, |_| {});
+            watchers.settled_for_tests();
+            watched
+        });
+        core.checkouts.get_mut(&id).expect("held")._watched = watched;
+        (core, id, root, data, repo)
+    }
+
+    #[test]
+    fn a_file_is_trusted_as_hashed_only_when_read_later_than_its_time_stamps_tell_apart() {
+        let reading = 1_800_000_000_123_456_789_i64;
+        assert!(!hashed_long_after(reading - 10_000_000, reading), "within fine time stamps' step");
+        assert!(hashed_long_after(reading - 30_000_000, reading));
+        let whole = 1_800_000_000_000_000_000_i64;
+        assert!(!hashed_long_after(whole, whole + 1_500_000_000), "time stamps of whole seconds");
+        assert!(hashed_long_after(whole, whole + 3_000_000_000));
+        assert!(!hashed_long_after(0, reading), "no time stamp");
+    }
+
+    #[tokio::test]
+    async fn what_a_materialize_hashed_is_trusted_on_a_watch_and_a_change_since_is_still_recorded() {
+        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), LONG_AGO).await;
+        assert!(core.hashed_ours.get(&id).is_some_and(|ours| ours.contains_key("a.txt")), "hashed long after it was written");
+        core.changed(id, vec![root.clone()], Instant::now(), true).await;
+        assert!(!core.settling.contains(&id), "nothing left to read again once settled");
+
+        std::fs::write(root.join("a.txt"), "after").expect("edits");
+        core.changed(id, vec![root.join("a.txt")], Instant::now(), false).await;
+        let entry = &core.checkout(id).expect("held").bridge.entries()["a.txt"];
+        assert_eq!(entry.size, 5, "the change since is recorded");
+    }
+
+    #[tokio::test]
+    async fn what_a_materialize_hashed_waits_to_settle_on_a_polled_checkout_or_one_not_watched() {
+        for watchers in [Some(crate::watch::Watchers::polling()), None] {
+            let polled = watchers.is_some();
+            let (mut core, id, root, _data, _repo) = hashed_by_materialize(watchers, LONG_AGO).await;
+            core.changed(id, vec![root.clone()], Instant::now(), true).await;
+            assert!(core.settling.contains(&id), "read again once settled, polled: {polled}");
+            let named = core.list_changes(id, vec![root.join("a.txt")]).await.expect("lists");
+            assert_eq!(named.worklist, ["a.txt"], "named, it's read, polled: {polled}");
+        }
+    }
+
+    /// Long before a materialize hashes it, as git writes a fork's files.
+    const LONG_AGO: Duration = Duration::from_secs(1);
+
+    #[tokio::test]
+    async fn a_file_named_as_a_materialize_hashed_it_is_not_read_again_and_a_change_since_is() {
+        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), LONG_AGO).await;
+        let file = root.join("a.txt");
+        let named = core.list_changes(id, vec![file.clone()]).await.expect("lists");
+        assert!(named.worklist.is_empty(), "as hashed: {:?}", named.worklist);
+
+        // The same size, so only its time stamp tells.
+        std::fs::write(&file, "BEFORE").expect("edits");
+        let named = core.list_changes(id, vec![file]).await.expect("lists");
+        assert_eq!(named.worklist, ["a.txt"], "changed since");
+    }
+
+    #[tokio::test]
+    async fn a_file_named_as_hashed_right_after_it_was_written_is_still_read() {
+        let (mut core, id, root, _data, _repo) = hashed_by_materialize(Some(crate::watch::Watchers::new()), Duration::ZERO).await;
+        assert!(core.hashed_ours.get(&id).is_none_or(|ours| ours.is_empty()), "too soon to tell a write since apart");
+        let named = core.list_changes(id, vec![root.join("a.txt")]).await.expect("lists");
+        assert_eq!(named.worklist, ["a.txt"]);
     }
 
     /// A thread over a repository holding `src/main.rs`, and its checkout's
