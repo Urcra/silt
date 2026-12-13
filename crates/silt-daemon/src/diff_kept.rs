@@ -173,6 +173,10 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
     Counted::new(counted.concat())
 }
 
+/// How long an agent stays quiet after its turn ends before its thread's
+/// Changes are counted ahead.
+pub(crate) const COUNT_AHEAD_AFTER: Duration = Duration::from_secs(1);
+
 /// A diff's first page, counted, while the rest of its files are.
 fn first_page(page: &StatsPage, first: &Counted, files: usize) -> Response {
     let mut answer = page.of(&first.0.0, DiffTotals { files: files as u64, ..DiffTotals::default() });
@@ -411,27 +415,57 @@ impl Core {
 
     /// Counts `thread`'s Changes as a page first asks for them, the whole
     /// thread's and its last turn's, with no one waiting: an agent's turn
-    /// just ended, so the page opens with them counted (ADR 0206). Each is
+    /// just ended, so the page opens with them counted (ADR 0206). Only
+    /// once the agent stayed quiet for [`COUNT_AHEAD_AFTER`]: one going on
+    /// with another turn by then has its count at that turn's end, so an
+    /// agent's turns in a row each hold the files' side for none. Each is
     /// a job of the background's, behind every request: a page opened as
     /// the turn ends goes first, and counts what it asks for itself.
     pub(crate) fn count_ahead(&mut self, thread: ThreadId) {
-        let Some(family_id) = self.thread_records().get(&thread).map(|record| record.family) else {
+        let Some(turns) = self.turns_of(thread) else {
             return;
         };
-        let Some(family) = self.families.get(&family_id) else {
-            return;
+        let background = self.background.sender.clone();
+        let after = self.count_ahead_after;
+        let count = move || {
+            let _ = background.send(crate::core::Event::Job {
+                name: "diff stats: count ahead",
+                job: Box::new(move |core| Box::pin(async move { core.count_ahead_now(thread, turns) })),
+            });
         };
-        let last = crate::views::prompt_marks(family, thread).len();
-        let whole = TurnRange::default();
-        let turns = std::iter::once(whole).chain((last > 0).then_some(TurnRange { turn: Some(last), to_turn: None }));
-        for turns in turns {
+        if after.is_zero() {
+            count();
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                count();
+            });
+        }
+    }
+
+    /// How many turns `thread` has, if its family is held.
+    fn turns_of(&self, thread: ThreadId) -> Option<usize> {
+        let family_id = self.thread_records().get(&thread)?.family;
+        Some(crate::views::prompt_marks(self.families.get(&family_id)?, thread).len())
+    }
+
+    /// [`Self::count_ahead`] of `thread` as it was at its `turns`th turn's
+    /// end, unless it's had another since.
+    fn count_ahead_now(&mut self, thread: ThreadId, turns: usize) {
+        if self.turns_of(thread) != Some(turns) {
+            return;
+        }
+        self.pulse.count("counted_ahead", 1);
+        let page = StatsPage { offset: 0, limit: Some(StatsPage::FIRST), filter: None };
+        let id = thread.to_string();
+        self.diff_stats_asked(&id, TurnRange::default(), None, Hide::default(), page.clone(), None);
+        if turns > 0 {
             let _ = self.background.sender.send(crate::core::Event::Job {
                 name: "diff stats: count ahead",
                 job: Box::new(move |core| {
                     Box::pin(async move {
-                        let page = StatsPage { offset: 0, limit: Some(StatsPage::FIRST), filter: None };
-                        core.pulse.count("counted_ahead", 1);
-                        core.diff_stats_asked(&thread.to_string(), turns, None, Hide::default(), page, None);
+                        let last = TurnRange { turn: Some(turns), to_turn: None };
+                        core.diff_stats_asked(&thread.to_string(), last, None, Hide::default(), page, None);
                     })
                 }),
             });
@@ -676,6 +710,7 @@ mod tests {
     fn an_agents_turn_end_counts_its_threads_changes_before_a_page_asks() {
         on_a_deep_stack(|| async {
             let mut pair = Pair::start().await;
+            pair.files.count_ahead_after = Duration::ZERO;
             let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
             pair.settle().await;
             tool_writes(&mut pair, "t1", "one.txt").await;
@@ -699,6 +734,30 @@ mod tests {
             let turned = page_of(pair.ask(turn).await);
             assert_eq!(turned.stats.iter().map(|stat| stat.path.as_str()).collect::<Vec<_>>(), ["one.txt"]);
             assert_eq!(pair.files.kept_stats.counted(), 2, "both answered from what was counted ahead");
+        });
+    }
+
+    #[test]
+    fn an_agent_going_on_with_another_turn_at_once_has_nothing_counted_ahead_until_it_stops() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            pair.files.count_ahead_after = Duration::from_millis(50);
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            let _again = pair.hook("UserPromptSubmit", json!({"prompt": "go on"}));
+            pair.settle().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pair.settle().await;
+            assert_eq!(pair.files.kept_stats.counted(), 0, "its next turn began before it was quiet a while");
+
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pair.settle().await;
+            assert_eq!(pair.files.kept_stats.counted(), 2, "counted once it stopped and stayed quiet");
         });
     }
 

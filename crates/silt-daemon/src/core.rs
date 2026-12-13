@@ -461,6 +461,9 @@ pub struct Core {
     /// Whether what's asked of a checkout waits until after the event that
     /// asked, as in a daemon, rather than being done as it's asked.
     pub(crate) defers_files: bool,
+    /// How long an agent stays quiet after a turn before its thread's
+    /// Changes are counted ahead (ADR 0206).
+    pub(crate) count_ahead_after: Duration,
     /// Hooks whose marks and answers wait for what they asked of their
     /// checkouts.
     pub(crate) parked: HashMap<crate::files_queue::Waited, crate::capture::Parked>,
@@ -1122,6 +1125,7 @@ impl Core {
             front,
             files,
             defers_files: false,
+            count_ahead_after: crate::diff_kept::COUNT_AHEAD_AFTER,
             parked: HashMap::new(),
             git_asked: false,
             counts_ahead: Vec::new(),
