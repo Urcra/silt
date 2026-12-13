@@ -514,9 +514,12 @@ impl Core {
             .filter(|file| file.mode != silt_git::FileMode::Symlink)
             .map(|file| (file.path, file.oid))
             .collect();
-        let tree = family.tree().at(|id| head.contains(id));
-        let ours: BTreeMap<String, InodeId> =
-            tree.paths().into_iter().filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File)).collect();
+        let ours: BTreeMap<String, InodeId> = family
+            .tree()
+            .paths_at(head)
+            .into_iter()
+            .filter(|(_, inode)| family.tree().kind(*inode) == Some(InodeKind::File))
+            .collect();
         let text = |base: Base| repos.iter().find_map(|repo| RepoBases::new(repo, self.store.blobs()).text(base));
         let paths: BTreeSet<&String> = in_git.keys().chain(ours.keys()).filter(|path| only.has(path)).collect();
         let mut changes = Vec::new();
@@ -659,7 +662,7 @@ impl Core {
         let has_checkout = self.checkouts.values().any(|checkout| checkout.record.thread == thread);
         let (then, now) = (family.graph().version_vector(at), family.graph().version_vector(&family.thread_head(thread)));
         let source = |vv: &VersionVector| {
-            let inode = *family.tree().at(|id| vv.contains(id)).paths().get(path)?;
+            let inode = *family.tree().paths_at(vv).get(path)?;
             Some((inode, family.content_source_where(inode, |id| vv.contains(id))?))
         };
         has_checkout && source(&then).is_some_and(|then| Some(then) == source(&now))
@@ -806,7 +809,18 @@ impl Core {
             };
             // The family as it is now needs no copy of its tree: a diff of a
             // large thread's head would hold two.
-            if hidden.is_none() && *vv == now { files(family.tree()) } else { files(&family.tree().at(|id| seen(vv, id))) }
+            match hidden {
+                None if *vv == now => files(family.tree()),
+                // Its paths, without copying a long family's tree (#700).
+                None => family
+                    .tree()
+                    .paths_at(vv)
+                    .into_iter()
+                    .filter(|(_, inode)| family.tree().kind(*inode) == Some(InodeKind::File))
+                    .map(|(path, inode)| (inode, path))
+                    .collect(),
+                Some(_) => files(&family.tree().at(|id| seen(vv, id))),
+            }
         };
         let started = std::time::Instant::now();
         let (mut before_files, mut after_files) = (files_at(before), files_at(after));

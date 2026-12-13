@@ -994,7 +994,7 @@ async fn listing(
             continue;
         }
         match digest.whole_for(id, &viewer) {
-            true => families.push(FamilyInfo { id, seq: digest.seq, view: viewer.whole_view(digest.threads.keys().copied()) }),
+            true => families.push(FamilyInfo { id, seq: digest.seq, view: viewer.whole_view() }),
             false => partly.push(id),
         }
     }

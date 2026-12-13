@@ -50,12 +50,17 @@ pub async fn measure(
     let repo = silt_os::canonicalize(&repo).or_raise(|| BenchError("cannot resolve the repository".into()))?;
     let session = uuid::Uuid::new_v4().to_string();
     let run = NewRun { cwd: &repo, agent: "claude", session_id: Some(&session), isolated: false };
-    drop(Recorder::start(&home.data, run).await.or_raise(|| BenchError("cannot start a session".into()))?);
+    let (recorder, started_session) =
+        Recorder::start(&home.data, run).await.or_raise(|| BenchError("cannot start a session".into()))?;
+    drop(recorder);
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     eprintln!("silt-bench: {FILES} files on two branches set up in {:.1?}", started.elapsed());
 
     let mut daemon = home.spawn()?;
     daemon.ready()?;
+    // The session is live, as a `silt claude` wrapper leaves it: what the
+    // watcher hears while a tool runs is recorded then, as the tool's.
+    home.request(&Request::Adopt { thread: started_session.thread.clone() })?;
     let url = home.request(&Request::OpenWeb { cwd: None, once: false })?;
     let api = Api::new(url.as_str().ok_or_else(|| fail(format!("the daemon gave no web address: {url}")))?)?;
     let hook = |event: &str, tool: usize, command: &str| {

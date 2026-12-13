@@ -264,7 +264,7 @@ impl Core {
         }
         if self.side == Some(Side::Files) {
             self.lease_changes(&fresh, &heads_before).await?;
-            self.update_checkouts(family_id, &fresh).await?;
+            self.update_checkouts(family_id, &fresh, &heads_before).await?;
         } else {
             self.announce_family(family_id, &fresh);
         }
