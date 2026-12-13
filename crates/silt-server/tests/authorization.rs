@@ -2180,15 +2180,19 @@ async fn the_hosted_app_shows_a_merge_requests_changes_a_writers_device_handed_o
     let mr = opened_id(family).to_string();
     let digest = family.thread_marks(THREAD).expect("the target's marks").digest();
 
-    let view = |diff: &str| silt_proto::KeptMrView {
+    let view = |diff: &str, files: Vec<(String, String)>| silt_proto::KeptMrView {
         target_digest: digest,
         open: true,
         diff: diff.into(),
         conflicts: Vec::new(),
         binary_conflicts: Vec::new(),
-        files: vec![("quiet.rs".into(), "a hash".into())],
+        files,
     };
-    let keep = |client: &Client, diff: &str| client.request(Method::PUT, &format!("/v1/mrs/{mr}/view")).json(&view(diff));
+    let quiet = || vec![("quiet.rs".to_owned(), "a hash".to_owned())];
+    let keep_files = |client: &Client, diff: &str, files| {
+        client.request(Method::PUT, &format!("/v1/mrs/{mr}/view")).json(&view(diff, files))
+    };
+    let keep = |client: &Client, diff: &str| keep_files(client, diff, quiet());
     assert_eq!(carols.send(keep(carols, "made up")).await, StatusCode::NOT_FOUND, "someone who only reads it");
     assert_eq!(bobs.send(keep(bobs, "+quiet\n")).await, StatusCode::NO_CONTENT, "the fork's owner");
 
@@ -2204,14 +2208,26 @@ async fn the_hosted_app_shows_a_merge_requests_changes_a_writers_device_handed_o
     // files are asked for a page at a time (ADR 0193).
     let many: String =
         (0..301).map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n")).collect();
-    assert_eq!(bobs.send(keep(bobs, &many)).await, StatusCode::NO_CONTENT);
+    let hashed = (0..301).map(|n| (format!("f{n}"), format!("h{n}"))).collect();
+    assert_eq!(bobs.send(keep_files(bobs, &many, hashed)).await, StatusCode::NO_CONTENT);
+    let mark = silt_proto::SeenMark { path: "f1".into(), hash: "h1".into(), seen: true, at_ms: 1, version: None };
+    let marked = world.alice.send(world.alice.request(Method::PUT, &format!("/v1/me/seen/{mr}")).json(&mark)).await;
+    assert_eq!(marked, StatusCode::NO_CONTENT);
     let (status, shown) = alice.get(&format!("/mrs/{mr}")).await;
     assert_eq!(status, StatusCode::OK, "{shown}");
     assert_eq!((shown["diff"].as_str(), shown["totals"]["files"].as_u64()), (Some(""), Some(301)), "{shown}");
+    // Its files aren't listed with their marks (#765): the count says how
+    // many are seen, and each page's rows say which.
+    assert_eq!((shown["files"].as_array().map(Vec::len), shown["seen_files"].as_u64()), (Some(0), Some(1)), "{shown}");
     let (status, page) = alice.get(&format!("/mrs/{mr}/diff/stats?offset=1&limit=2")).await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    let paths: Vec<&str> = page["stats"].as_array().expect("its files").iter().filter_map(|stat| stat["path"].as_str()).collect();
-    assert_eq!((paths, page["totals"]["added"].as_u64()), (vec!["f1", "f2"], Some(301)));
+    let rows: Vec<(&str, Option<bool>)> = page["stats"]
+        .as_array()
+        .expect("its files")
+        .iter()
+        .filter_map(|stat| Some((stat["path"].as_str()?, stat["seen"].as_bool())))
+        .collect();
+    assert_eq!((rows, page["totals"]["added"].as_u64()), (vec![("f1", Some(true)), ("f2", Some(false))], Some(301)));
     let (status, one) = alice.get(&format!("/mrs/{mr}/diff?path=f7")).await;
     assert_eq!(status, StatusCode::OK, "{one}");
     assert_eq!(one.as_str(), Some("diff --git a/f7 b/f7\n--- /dev/null\n+++ b/f7\n@@ -0,0 +1 @@\n+7\n"));
