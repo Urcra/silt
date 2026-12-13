@@ -109,6 +109,11 @@ impl Door {
         Reach::new(self.events.clone())
     }
 
+    /// Sends `request` through the queue that goes first, whatever it is.
+    fn send_ahead(&self, request: Request, reply: oneshot::Sender<Response>) -> bool {
+        self.views.send(Event::Request(request, reply)).is_ok()
+    }
+
     /// The side reached through the queue that goes first.
     fn ahead(&self) -> Reach {
         Reach::new(self.views.clone())
@@ -164,7 +169,9 @@ impl Doors {
                     if let Some(thread) = request.continued() {
                         crate::resume::pull_first(&agent, thread).await;
                     }
-                    files.send(request, reply);
+                    // Its family is in; the files' side takes it before the other families' news the pull
+                    // queued meanwhile, which a resume waited behind for a fifth of a second.
+                    files.send_ahead(request, reply);
                 });
                 true
             }
