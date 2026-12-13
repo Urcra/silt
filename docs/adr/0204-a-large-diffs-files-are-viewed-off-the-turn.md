@@ -16,6 +16,6 @@ A diff's stats need each file's two versions only to count it, and that already 
 - **A diff with more files keeping their path is viewed on the turn as before,** its states read together. Telling which of them changed takes their content, so listing them can't wait.
 
 ## Consequences
-- The heaviest thread's first page went from 7.0 s cold to 2.4 to 2.5 s with its repository packed, and from 9.8 to 10.4 s to 2.4 to 2.7 s with its objects loose, as `silt-bench` makes it. The files' side's turn went from 6.1 to 9.1 s to 1.2 to 1.3 s. Its totals came about 1 to 2 s sooner, 10.3 to 11.3 s against 12.3 s packed: the count's reads from git are most of what's left, and loose objects add about 12 s of them.
+- The heaviest thread's first page went from 7.0 s cold to 2.4 to 2.5 s with its repository packed, and from 9.8 to 10.4 s to 2.4 to 2.7 s with its objects loose, as `silt-bench` makes it. The files' side's turn went from 6.1 to 9.1 s to 1.2 to 2 s. Its totals came about 1 to 2 s sooner, 10.3 to 11.3 s against 12.3 s packed: the count's reads from git are most of what's left, and loose objects add about 12 s of them.
 - A state that can't be read off the turn counts its file as missing there. It isn't noted as unreadable, which replays the family, until something on the turn reads it.
 - The off-turn thread holds every listed file's state while it views them, as the turn did.
