@@ -73,11 +73,8 @@ interface Switched {
   navigated: number
 }
 
-/**
- * A page shown as the desktop app shows it, with both machines, listing all their threads. Each `silt://open` link it
- * asks for is done as the app does it, and noted in `switches`.
- */
-async function desktopPage(page: Page, listings: { a: unknown[]; b: unknown[] }): Promise<Switched[]> {
+/** Gives a page what the desktop app's window gives it: both machines, the one it shows, the other's threads. */
+async function dressAsDesktop(page: Page, listings: { a: unknown[]; b: unknown[] }) {
   const a = ui(world.a.url)
   await page.addInitScript(INSTRUMENT)
   await page.addInitScript(
@@ -90,12 +87,22 @@ async function desktopPage(page: Page, listings: { a: unknown[]; b: unknown[] })
         { id: desktop, label: 'desktop', kind: 'ssh', destination: 'desktop', state: 'connected', colour: 'plum' },
       ]
       w.__siltBackend = onLaptop ? laptop : desktop
+      window.addEventListener('silt-open', () => ((w as { openHeard?: number }).openHeard = performance.now()), { capture: true })
       w.__siltThreads = onLaptop
         ? [{ id: desktop, state: 'ready', threads: listings.b }]
         : [{ id: laptop, state: 'ready', threads: listings.a }]
     },
     { aOrigin: a.origin, listings, laptop: LAPTOP, desktop: DESKTOP },
   )
+}
+
+/**
+ * A page shown as the desktop app shows it, with both machines, listing all their threads. Each `silt://open` link it
+ * asks for is done as the app does it, and noted in `switches`.
+ */
+async function desktopPage(page: Page, listings: { a: unknown[]; b: unknown[] }): Promise<Switched[]> {
+  const a = ui(world.a.url)
+  await dressAsDesktop(page, listings)
   const switches: Switched[] = []
   page.on('request', (request: Request) => {
     const link = request.url()
@@ -251,4 +258,128 @@ test('switching machines: the menu, a thread on the other machine, its daemon do
     1500,
     `a desktop thread opened with its daemon down; starting it and finding its UI took ${at.reached} ms; ${await breakdown(page, clicked)}`,
   )
+})
+
+/**
+ * Both machines' pages kept loaded, as the desktop app keeps a webview for each machine shown lately (ADR 0198): a
+ * `silt://open` link brings the other machine's page to the front and sends it the thread's path, with no load.
+ */
+async function warmPages(
+  pages: { laptop: Page; desktop: Page },
+  listings: { a: unknown[]; b: unknown[] },
+  at: { laptop: string; desktop: string },
+): Promise<{ origin: string; asked: number }[]> {
+  const [a, b] = [ui(world.a.url), ui(world.b.url)]
+  const switches: { origin: string; asked: number }[] = []
+  for (const [page, origin, path] of [
+    [pages.laptop, a, at.laptop],
+    [pages.desktop, b, at.desktop],
+  ] as const) {
+    await dressAsDesktop(page, listings)
+    page.on('request', (request: Request) => {
+      const link = request.url()
+      if (!link.startsWith('silt://open/')) return
+      const query = new URL(link).searchParams
+      const toLaptop = query.get('backend') === LAPTOP
+      const target = toLaptop ? pages.laptop : pages.desktop
+      const thread = query.get('thread')
+      switches.push({ origin: (toLaptop ? a : b).origin, asked: Date.now() })
+      void target
+        .bringToFront()
+        .then(() =>
+          target.evaluate(
+            (path) => window.dispatchEvent(new CustomEvent('silt-open', { detail: path })),
+            thread ? `/t/${thread}` : '/',
+          ),
+        )
+    })
+    // Each where it was last shown: at a thread.
+    await page.goto(`${origin.origin}${path}${origin.hash}`)
+  }
+  return switches
+}
+
+test('switching machines to a page kept warm: a thread there, and back', async ({ browser }) => {
+  test.setTimeout(10 * 60_000)
+  // The test before stops the desktop's daemon; started again, its UI may be on another port.
+  world.a.url = openUi(world.a.siltHome).url
+  world.b.url = openUi(world.b.siltHome).url
+  const listings = { a: await threadsOf(world.a.url), b: await threadsOf(world.b.url) }
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const pages = { laptop: await context.newPage(), desktop: await context.newPage() }
+  const laptopThread = listings.a[0]!.id
+  const desktopShown = listings.b.find((thread) => !Object.values(world.held.picks).some((pick) => pick.id === thread.id))!.id
+  await warmPages(pages, listings, { laptop: `/t/${laptopThread}`, desktop: `/t/${desktopShown}` })
+  for (const page of [pages.desktop, pages.laptop]) {
+    await expect(page.getByRole('navigation', { name: 'projects' }).locator('a[href*="/t/"]').first()).toBeVisible({
+      timeout: 120_000,
+    })
+    await settled(page)
+  }
+  await pages.laptop.bringToFront()
+  const drawnIn = async (page: Page, id: string) => {
+    const handle = await page.waitForFunction(
+      (id) =>
+        location.pathname.includes(`/t/${id}`) && document.querySelector('[data-testid="history"] [data-index]') !== null
+          ? performance.timeOrigin + performance.now()
+          : false,
+      id,
+      { timeout: 120_000, polling: 'raf' },
+    )
+    return (await handle.jsonValue()) as number
+  }
+  for (const which of ['typical', 'heaviest'] as const) {
+    const id = world.held.picks[which].id
+    for (const round of ['first', 'again'] as const) {
+      const link = await sidebarLink(pages.laptop, id)
+      const clicked = Date.now()
+      await link.click()
+      const drawn = await drawnIn(pages.desktop, id)
+      const since = (await pages.desktop.evaluate((at) => at - performance.timeOrigin, clicked)) as number
+      const held = await blocked(pages.desktop, since)
+      const heardAt = (await pages.desktop.evaluate(() => (window as unknown as { openHeard?: number }).openHeard ?? 0)) as number
+      const inPage = drawn - (await pages.desktop.evaluate(() => performance.timeOrigin)) - heardAt
+      const split = await pages.desktop.evaluate(
+        ({ since, id }) => {
+          const heard = (window as unknown as { openHeard?: number }).openHeard
+          const page = performance
+            .getEntriesByType('resource')
+            .find(
+              (entry) =>
+                entry.startTime >= since && entry.name.includes(`/threads/${id}`) && entry.name.includes('history?tail='),
+            )
+          const tasks = (window as unknown as { perf: { longTasks: { start: number; duration: number }[] } }).perf.longTasks
+            .filter((task) => task.start >= since)
+            .map((task) => `${(task.start - since).toFixed(0)}+${task.duration.toFixed(0)}`)
+          const at = (ms: number | undefined) => (ms === undefined ? '?' : (ms - since).toFixed(0))
+          return `silt-open heard at ${at(heard)} ms, first page asked at ${at(page?.startTime)}, answered at ${at((page as PerformanceResourceTiming | undefined)?.responseEnd)}; long tasks ${tasks.join(' ') || 'none'}`
+        },
+        { since, id },
+      )
+      report(
+        `web.machines.warm.${which}${round === 'again' ? '.again' : ''}.page`,
+        inPage,
+        'ms',
+        100,
+        "from the desktop's page hearing the thread's path to its rows drawn: what the window's switch adds no harness to",
+      )
+      report(
+        `web.machines.warm.${which}${round === 'again' ? '.again' : ''}`,
+        drawn - clicked,
+        'ms',
+        200,
+        `a ${which} desktop thread clicked on the laptop, to its rows drawn in the desktop's page kept loaded${round === 'again' ? ', a second time' : ''}; ${held.total.toFixed(0)} ms blocked there; ${split}`,
+      )
+      // Back to the laptop's page, at its other thread.
+      const backTo = listings.a[1]!.id
+      const back = await sidebarLink(pages.desktop, backTo)
+      const left = Date.now()
+      await back.click()
+      const shown = await drawnIn(pages.laptop, backTo)
+      if (which === 'typical' && round === 'first')
+        report('web.machines.warm.back', shown - left, 'ms', 200, "to a laptop thread, the laptop's page kept loaded")
+      await settled(pages.laptop, 500)
+    }
+  }
+  await context.close()
 })
