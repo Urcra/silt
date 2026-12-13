@@ -323,7 +323,7 @@ impl Core {
             if let Some(reply) = reply {
                 let _ = reply.send(self.counted_answer(&counted, &page));
             }
-            self.keep_on_disk(&asked, family_id, len, last, &counted);
+            self.keep_on_disk(&asked, family_id, len, last, &counted, true);
             self.kept_stats.keep(asked, Kept { family: family_id, len, last, at: Instant::now(), answer: counted });
             return;
         }
@@ -365,20 +365,24 @@ impl Core {
         for (page, reply) in waiting {
             let _ = reply.send(self.counted_answer(&counted, &page));
         }
-        if counting.forgotten == self.kept_stats.forgotten {
-            let (family, len, last) = (counting.family, counting.len, counting.last);
-            self.keep_on_disk(&counting.asked, family, len, last, &counted);
+        let (family, len, last) = (counting.family, counting.len, counting.last);
+        // What a diff reads outside the log changed meanwhile: the counts are
+        // still those of the log, so they're kept on disk, as counted long
+        // ago, and counted again behind the answer they give after a start.
+        let fresh = counting.forgotten == self.kept_stats.forgotten;
+        self.keep_on_disk(&counting.asked, family, len, last, &counted, fresh);
+        if fresh {
             self.kept_stats.keep(counting.asked, Kept { family, len, last, at: Instant::now(), answer: counted });
         }
     }
 
     /// Keeps counted stats on disk for the next start, off the turn.
-    fn keep_on_disk(&self, asked: &Asked, family: FamilyId, len: usize, last: Option<DeltaSpan>, counted: &Counted) {
+    fn keep_on_disk(&self, asked: &Asked, family: FamilyId, len: usize, last: Option<DeltaSpan>, counted: &Counted, fresh: bool) {
         let path = on_disk_path(&self.data_dir, asked);
         let counted = counted.clone();
+        let counted_ms = if fresh { crate::core::now_ms() } else { 0 };
         tokio::task::spawn_blocking(move || {
-            let kept =
-                OnDisk { family: family.to_string(), len, last, counted_ms: crate::core::now_ms(), stats: counted.0.0.clone() };
+            let kept = OnDisk { family: family.to_string(), len, last, counted_ms, stats: counted.0.0.clone() };
             if let Err(error) = write_on_disk(&path, &kept) {
                 tracing::debug!(%error, "couldn't keep a diff's counted stats on disk");
             }
