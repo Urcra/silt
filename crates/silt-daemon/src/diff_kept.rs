@@ -62,7 +62,7 @@ struct Kept {
     at: Instant,
     answer: Counted,
     /// Where a whole thread's diff started when counted: patched by what a
-    /// turn touched only while it starts there still (ADR 0208).
+    /// turn touched only while it starts there still (ADR 0211).
     from: Option<VersionVector>,
 }
 
@@ -268,7 +268,7 @@ struct OnDisk {
     counted_ms: i64,
     stats: Vec<DiffStat>,
     /// Which file each is, and where the diff started, so the first turn
-    /// after a start patches them too (ADR 0208).
+    /// after a start patches them too (ADR 0211).
     #[serde(default)]
     listed: Option<Vec<Listed>>,
     #[serde(default)]
@@ -378,7 +378,7 @@ impl Core {
             }
         }
         // A whole thread's diff after a turn: what it touched is counted
-        // again, the rest kept (ADR 0208).
+        // again, the rest kept (ADR 0211).
         let from = whole_from(family, thread, &asked);
         let started = Instant::now();
         if let Some((counted, touched)) = self.patched(&asked, thread, family_id, from.as_ref()) {
@@ -811,7 +811,7 @@ mod tests {
             assert_eq!(
                 (pair.files.kept_stats.counted(), pair.files.kept_stats.patched()),
                 (1, 1),
-                "only the file written is counted, the rest kept (ADR 0208)"
+                "only the file written is counted, the rest kept (ADR 0211)"
             );
         });
     }
