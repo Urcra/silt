@@ -3,6 +3,7 @@ import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-route
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { useBusConnected } from '../bus'
+import { useOpenAsked } from '../desktop'
 import { useDragWidth } from '../dragWidth'
 import { useNotifier } from '../notifier'
 import { keys } from '../query'
@@ -152,6 +153,7 @@ export function Layout() {
   useGlobalActions()
   useThemeActions()
   useNotifier()
+  useOpenAsked()
   const unpaired = useLanUnpaired()
   const aside = useRef<HTMLElement>(null)
   const sidebar = useDragWidth('silt-sidebar-width', SIDEBAR, 'right', '--sidebar', aside)
