@@ -787,6 +787,22 @@ mod tests {
         assert!(bridge.paths.as_ref().is_some_and(|(key, _)| *key == family.view_key(THREAD)), "kept through all of it");
     }
 
+    /// A text edit lists no path, so recording one leaves the listing the
+    /// family's view shares as it is rather than copying all of it.
+    #[test]
+    fn a_text_edit_leaves_the_shared_listing_uncopied() {
+        let mut family = Family::new();
+        let mut bridge = Bridge::new(ActorId(1), THREAD, BTreeMap::new());
+        for at in 0..50 {
+            ingest(&mut bridge, &mut family, &format!("src/file{at}.rs"), Some(text("a")));
+        }
+        // Shared, as the files' side's scan and the family's view share it.
+        let shared = Arc::clone(&bridge.paths.as_ref().expect("kept").1);
+        ingest(&mut bridge, &mut family, "src/file7.rs", Some(text("b")));
+        let (_, kept) = bridge.paths.as_ref().expect("kept");
+        assert!(Arc::ptr_eq(kept, &shared), "the listing was copied for an edit that listed nothing");
+    }
+
     #[test]
     fn a_name_another_file_shares_is_listed_again_once_one_goes() {
         let mut family = Family::new();
