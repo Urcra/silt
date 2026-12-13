@@ -145,6 +145,15 @@ impl FileTree {
         Self::default()
     }
 
+    /// How many inodes were ever created, live or trashed.
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
     pub fn kind(&self, inode: InodeId) -> Option<InodeKind> {
         self.kinds.get(&inode).copied()
     }
