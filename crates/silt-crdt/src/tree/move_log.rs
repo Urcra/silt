@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use silt_types::{ActorId, Lamport};
 
-use super::{LogEntry, Parent, Stamp};
+use super::{InodeId, LogEntry, LogEntryRef, Parent, Stamp};
 
 #[derive(Clone, Default)]
 pub(super) struct MoveLog {
@@ -41,34 +41,38 @@ struct Bounds {
 
 impl Bounds {
     fn note(&mut self, entry: &LogEntry) {
-        let Stamp(lamport, actor) = entry.stamp;
+        self.note_parts(entry.stamp, entry.inode, entry.target.parent);
+    }
+
+    fn note_parts(&mut self, stamp: Stamp, inode: InodeId, parent: Parent) {
+        let Stamp(lamport, actor) = stamp;
         let (first, last) = self.actors.entry(actor).or_insert((lamport, lamport));
         *first = (*first).min(lamport);
         *last = (*last).max(lamport);
-        let parent = match entry.target.parent {
+        let parent = match parent {
             Parent::Dir(parent) => Some(Stamp::from(parent.0)),
             Parent::Root | Parent::Trash => None,
         };
-        if Stamp::from(entry.inode.0) > entry.stamp || parent.is_some_and(|parent| parent > entry.stamp) {
-            self.ahead = Some(self.ahead.map_or(entry.stamp, |ahead| ahead.min(entry.stamp)));
+        if Stamp::from(inode.0) > stamp || parent.is_some_and(|parent| parent > stamp) {
+            self.ahead = Some(self.ahead.map_or(stamp, |ahead| ahead.min(stamp)));
         }
     }
 }
 
 impl MoveLog {
     /// A log of `len` entries encoded back to back in `sealed`, checked to
-    /// decode and to be in stamp order.
+    /// decode and to be in stamp order, without allocating their names.
     pub(super) fn from_sealed(sealed: &[u8], len: usize) -> Result<Self, postcard::Error> {
         let mut rest = sealed;
         let mut last = None;
         let mut index = Vec::with_capacity(len / INDEXED_EVERY + 1);
         let mut bounds = Bounds::default();
         for at in 0..len {
-            let (entry, after) = postcard::take_from_bytes::<LogEntry>(rest)?;
+            let (entry, after) = postcard::take_from_bytes::<LogEntryRef<'_>>(rest)?;
             if last.is_some_and(|last| entry.stamp <= last) {
                 return Err(postcard::Error::DeserializeBadEncoding);
             }
-            bounds.note(&entry);
+            bounds.note_parts(entry.stamp, entry.inode, entry.target.parent);
             if at % INDEXED_EVERY == 0 {
                 index.push((entry.stamp, sealed.len() - rest.len()));
             }

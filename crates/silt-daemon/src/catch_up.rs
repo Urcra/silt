@@ -248,7 +248,7 @@ impl Core {
         }
         if self.side == Some(Side::Files) {
             self.lease_changes(&fresh, &heads_before).await?;
-            self.update_checkouts(family_id, &fresh).await?;
+            self.update_checkouts(family_id, &fresh, &heads_before).await?;
         } else {
             self.announce_family(family_id, &fresh);
         }
@@ -278,6 +278,9 @@ impl Core {
     /// Remembers what the store holds at the end of this daemon's turn, so
     /// what it wrote itself isn't taken in again.
     pub(crate) async fn end_turn(&mut self) -> Result<(), CoreError> {
+        for (checkout, thread) in std::mem::take(&mut self.counts_ahead) {
+            self.ask_files(checkout, crate::files_queue::Work::CountAhead { thread }).await?;
+        }
         // With two sides the store changes all the time; each is handed
         // what the other committed instead.
         if self.side.is_none() {

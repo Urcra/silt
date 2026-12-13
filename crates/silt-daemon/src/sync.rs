@@ -8,7 +8,7 @@ use silt_proto::{Listing, ThreadInfo};
 use silt_redact::Redactor;
 use silt_store::{CheckoutId, Store, SyncState, ThreadRecord};
 use silt_sync::{ClientSync, Effect, Outcome};
-use silt_types::{BlobHash, DeltaId, FamilyId, ThreadId};
+use silt_types::{BlobHash, DeltaId, FamilyId, Frontier, ThreadId};
 use tracing::warn;
 
 use crate::core::{Core, CoreError, Event, RepoBases, touched_inode};
@@ -628,7 +628,7 @@ impl Core {
             // deltas in.
             if self.is_files() {
                 self.lease_changes(&fresh, &heads_before).await?;
-                self.update_checkouts(family_id, &fresh).await?;
+                self.update_checkouts(family_id, &fresh, &heads_before).await?;
             }
             self.announce_requests(family_id, &fresh).await;
         }
@@ -665,7 +665,15 @@ impl Core {
     }
 
     /// Writes deltas made elsewhere into this family's checkouts.
-    pub(crate) async fn update_checkouts(&mut self, family_id: FamilyId, deltas: &[Delta]) -> Result<(), CoreError> {
+    /// `heads_before` holds, of the checkouts' threads it names, each one's
+    /// head before `deltas`: a merge into one then reconciles only the files
+    /// changed between that and its head now.
+    pub(crate) async fn update_checkouts(
+        &mut self,
+        family_id: FamilyId,
+        deltas: &[Delta],
+        heads_before: &HashMap<ThreadId, Frontier>,
+    ) -> Result<(), CoreError> {
         self.files_side()?;
         let ids: Vec<CheckoutId> =
             self.checkouts.iter().filter(|(_, checkout)| checkout.family == family_id).map(|(id, _)| *id).collect();
@@ -677,7 +685,7 @@ impl Core {
                 delta.thread == checkout.record.thread && matches!(delta.op, Op::Merge { .. }) && !checkout.bridge.is_own(delta)
             });
             let inodes: Vec<InodeId> = if merged {
-                self.families[&family_id].tree().inodes()
+                merged_inodes(&self.families[&family_id], checkout.record.thread, heads_before.get(&checkout.record.thread))
             } else {
                 // Most of what the agent's side takes in is the conversation,
                 // and edits one file many times over.
@@ -1441,6 +1449,24 @@ impl Pulls {
             self.emptied.insert(family, self.server_seq.get(&family).copied().unwrap_or_default());
         }
     }
+}
+
+/// The files a merge into `thread` may have changed in its checkouts: those
+/// any delta touched between its head before, `before`, and its head now.
+/// A directory touched moves the files under it, which no delta touched,
+/// and with no head before nothing narrows it: every inode then.
+fn merged_inodes(family: &silt_log::Family, thread: ThreadId, before: Option<&Frontier>) -> Vec<InodeId> {
+    let Some(before) = before else {
+        return family.tree().inodes();
+    };
+    let graph = family.graph();
+    let touched = family.touched_between(&graph.version_vector(before), &graph.version_vector(&family.thread_head(thread)));
+    if touched.iter().any(|inode| family.tree().kind(*inode) == Some(silt_crdt::InodeKind::Dir)) {
+        return family.tree().inodes();
+    }
+    let mut inodes: Vec<InodeId> = touched.into_iter().collect();
+    inodes.sort_unstable();
+    inodes
 }
 
 /// A push to make: the family's stored deltas `from..to`, at most, to read,

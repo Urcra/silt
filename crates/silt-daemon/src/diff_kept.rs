@@ -17,7 +17,7 @@ use crate::core::{Core, CoreError, RepoBases, to_response};
 use crate::off_core::Done;
 use crate::protocol::Response;
 use crate::views::{ChangeToRead, LaterChanges, ToCount, TurnRange, counted_stats, git_base};
-use silt_store::BlobStore;
+use silt_store::{BlobStore, DiffCounts};
 
 /// How many diffs' stats are kept: the few a page shows at once.
 const KEPT: usize = 16;
@@ -95,6 +95,11 @@ pub(crate) struct KeptStats {
     counted: u64,
     forgotten: u64,
     waiting: HashMap<Asked, Vec<(StatsPage, oneshot::Sender<Response>)>>,
+    /// The first page of each diff counted ahead, counted first, and how
+    /// many files the diff has: the first page asking while the rest are
+    /// counted is answered with it, as one starting the count would be,
+    /// and asks again to wait for the rest (ADR 0193).
+    listed: HashMap<Asked, (Counted, usize)>,
 }
 
 impl KeptStats {
@@ -131,15 +136,15 @@ fn changes_no_diff(delta: &Delta) -> bool {
 }
 
 /// Each file's texts read and counted.
-fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>) -> Counted {
-    Counted::new(counted_stats(changes, bases))
+fn count(changes: Vec<ChangeToRead>, bases: &mut RepoBases<'_>, kept: &DiffCounts) -> Counted {
+    Counted::new(counted_stats(changes, bases, Some(kept)))
 }
 
 /// [`count`] on as many threads as the machine has cores but one, each
 /// reading its share of the files with a repository of its own: reading
 /// 200,000 files' texts on one thread took 40 s. A thread that panics
 /// panics the count.
-fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStore) -> Counted {
+fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStore, kept: &DiffCounts) -> Counted {
     let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, 8);
     let share = changes.len().div_ceil(threads).max(1);
     let mut shares = Vec::new();
@@ -157,15 +162,26 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
             .map(|some| {
                 scope.spawn(move || {
                     let repo = root.and_then(|root| silt_git::Repo::discover(root).ok());
-                    let blobs = blobs.reading_apart();
+                    let (blobs, kept) = (blobs.reading_apart(), kept.reading_apart());
                     let mut bases = RepoBases::maybe(repo.as_ref(), &blobs);
-                    counted_stats(some, &mut bases)
+                    counted_stats(some, &mut bases, Some(&kept))
                 })
             })
             .collect();
         counting.into_iter().map(|share| share.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
     Counted::new(counted.concat())
+}
+
+/// How long an agent stays quiet after its turn ends before its thread's
+/// Changes are counted ahead.
+pub(crate) const COUNT_AHEAD_AFTER: Duration = Duration::from_secs(1);
+
+/// A diff's first page, counted, while the rest of its files are.
+fn first_page(page: &StatsPage, first: &Counted, files: usize) -> Response {
+    let mut answer = page.of(&first.0.0, DiffTotals { files: files as u64, ..DiffTotals::default() });
+    (answer.matched, answer.counting) = (files as u64, true);
+    to_response(Ok(answer))
 }
 
 /// A diff's changes counted off the turn: read already, or to read there.
@@ -243,18 +259,22 @@ impl Core {
         base: Option<&str>,
         hide: Hide,
         page: StatsPage,
-        reply: oneshot::Sender<Response>,
+        reply: Option<oneshot::Sender<Response>>,
     ) {
         let thread = match self.find_thread(thread) {
             Ok(thread) => thread,
             Err(error) => {
-                let _ = reply.send(to_response::<()>(Err(error)));
+                if let Some(reply) = reply {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
                 return;
             }
         };
         // Against a branch, the diff is of git's state, which no delta tells of.
         if base.and_then(git_base).is_some() {
-            let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            if let Some(reply) = reply {
+                let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            }
             return;
         }
         let asked = Asked {
@@ -266,7 +286,9 @@ impl Core {
         };
         let family_id = self.thread_records()[&thread].family;
         let Some(family) = self.families.get(&family_id) else {
-            let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            if let Some(reply) = reply {
+                let _ = reply.send(self.stats_answer(self.diff_stats(thread, turns, base, hide), &page));
+            }
             return;
         };
         // What's known of the log without reading it whole, which for a long
@@ -283,18 +305,33 @@ impl Core {
             if grown_only && fresh_for(kept.at.elapsed(), &page) && added_no_diff {
                 (kept.len, kept.last) = (len, last);
                 let counted = kept.answer.clone();
-                let _ = reply.send(self.counted_answer(&counted, &page));
+                if let Some(reply) = reply {
+                    let _ = reply.send(self.counted_answer(&counted, &page));
+                }
                 return;
             }
         }
         if let Some(waiting) = self.kept_stats.waiting.get_mut(&asked) {
-            waiting.push((page, reply));
+            let Some(reply) = reply else {
+                return;
+            };
+            let listed = self.kept_stats.listed.remove_entry(&asked);
+            match listed {
+                Some((_, (first, files))) if page.is_first() && page.limit() <= first.0.0.len() => {
+                    let _ = reply.send(first_page(&page, &first, files));
+                }
+                Some((asked, listed)) => {
+                    self.kept_stats.listed.insert(asked, listed);
+                    waiting.push((page, reply));
+                }
+                None => waiting.push((page, reply)),
+            }
             return;
         }
         // Counted before the daemon started, of the log as it is: answered now.
         // Counted a while ago, they're counted again behind the answer, for
         // what a diff reads outside the log, as whether a blob was kept.
-        let mut reply = Some(reply);
+        let mut reply = reply;
         let on_disk = on_disk_path(&self.data_dir, &asked);
         if let Some((stats, age)) = read_on_disk(&on_disk, family_id, len, last) {
             self.pulse.note("stats_kept_on_disk", stats.len() as u64);
@@ -327,7 +364,7 @@ impl Core {
         let repo = self.family_repo(family_id).ok();
         let (files, listed, changes) = match to_count {
             ToCount::Ready(changes) if changes.len() <= COUNTED_IN_TURN => {
-                let counted = count(changes, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
+                let counted = count(changes, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()), self.store.diff_counts());
                 if let Some(reply) = reply {
                     let _ = reply.send(self.counted_answer(&counted, &page));
                 }
@@ -346,17 +383,22 @@ impl Core {
         // More files than a diff read whole has: its first page is counted
         // now and answered while the rest are, saying they're being counted.
         // The page asks again, and waits for them (ADR 0193).
-        let waiting = if let Some(reply) = reply.take_if(|_| page.is_first() && files > StatsPage::FIRST) {
-            let first = count(listed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()));
-            let mut answer = page.of(&first.0.0, DiffTotals { files: files as u64, ..DiffTotals::default() });
-            (answer.matched, answer.counting) = (files as u64, true);
-            let _ = reply.send(to_response(Ok(answer)));
-            Vec::new()
-        } else {
-            reply.map(|reply| (page, reply)).into_iter().collect()
-        };
+        // Counted ahead, with no one asking, it's counted all the same for
+        // whoever asks while the rest are.
+        if page.is_first() && files > StatsPage::FIRST {
+            let first = count(listed, &mut RepoBases::maybe(repo.as_ref(), self.store.blobs()), self.store.diff_counts());
+            match reply.take() {
+                Some(reply) => {
+                    let _ = reply.send(first_page(&page, &first, files));
+                }
+                None => {
+                    self.kept_stats.listed.insert(asked.clone(), (first, files));
+                }
+            }
+        }
+        let waiting = reply.map(|reply| (page, reply)).into_iter().collect();
         self.kept_stats.waiting.insert(asked, waiting);
-        let blobs = self.store.blobs().clone();
+        let (blobs, kept) = (self.store.blobs().clone(), self.store.diff_counts().clone());
         // A repository is opened on the thread that reads it.
         let root = repo.map(|repo| repo.root().to_path_buf());
         self.off_core(
@@ -365,16 +407,76 @@ impl Core {
                     Changes::Read(changes) => changes,
                     Changes::Later(later) => later.read(),
                 };
-                count_apart(changes, root.as_deref(), &blobs)
+                count_apart(changes, root.as_deref(), &blobs, &kept)
             },
             move |stats| Done::Counted(Box::new((counting, stats))),
         );
+    }
+
+    /// Counts `thread`'s Changes as a page first asks for them, the whole
+    /// thread's and its last turn's, with no one waiting: an agent's turn
+    /// just ended, so the page opens with them counted (ADR 0206). Only
+    /// once the agent stayed quiet for [`COUNT_AHEAD_AFTER`]: one going on
+    /// with another turn by then has its count at that turn's end, so an
+    /// agent's turns in a row each hold the files' side for none. Each is
+    /// a job of the background's, behind every request: a page opened as
+    /// the turn ends goes first, and counts what it asks for itself.
+    pub(crate) fn count_ahead(&mut self, thread: ThreadId) {
+        let Some(turns) = self.turns_of(thread) else {
+            return;
+        };
+        let background = self.background.sender.clone();
+        let after = self.count_ahead_after;
+        let count = move || {
+            let _ = background.send(crate::core::Event::Job {
+                name: "diff stats: count ahead",
+                job: Box::new(move |core| Box::pin(async move { core.count_ahead_now(thread, turns) })),
+            });
+        };
+        if after.is_zero() {
+            count();
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                count();
+            });
+        }
+    }
+
+    /// How many turns `thread` has, if its family is held.
+    fn turns_of(&self, thread: ThreadId) -> Option<usize> {
+        let family_id = self.thread_records().get(&thread)?.family;
+        Some(crate::views::prompt_marks(self.families.get(&family_id)?, thread).len())
+    }
+
+    /// [`Self::count_ahead`] of `thread` as it was at its `turns`th turn's
+    /// end, unless it's had another since.
+    fn count_ahead_now(&mut self, thread: ThreadId, turns: usize) {
+        if self.turns_of(thread) != Some(turns) {
+            return;
+        }
+        self.pulse.count("counted_ahead", 1);
+        let page = StatsPage { offset: 0, limit: Some(StatsPage::FIRST), filter: None };
+        let id = thread.to_string();
+        self.diff_stats_asked(&id, TurnRange::default(), None, Hide::default(), page.clone(), None);
+        if turns > 0 {
+            let _ = self.background.sender.send(crate::core::Event::Job {
+                name: "diff stats: count ahead",
+                job: Box::new(move |core| {
+                    Box::pin(async move {
+                        let last = TurnRange { turn: Some(turns), to_turn: None };
+                        core.diff_stats_asked(&thread.to_string(), last, None, Hide::default(), page, None);
+                    })
+                }),
+            });
+        }
     }
 
     /// Answers those waiting for stats counted off the turn, and keeps them
     /// unless what's kept was forgotten meanwhile.
     pub(crate) fn counted(&mut self, counting: Counting, counted: Option<Counted>) {
         let waiting = self.kept_stats.waiting.remove(&counting.asked).unwrap_or_default();
+        self.kept_stats.listed.remove(&counting.asked);
         let Some(counted) = counted else {
             for (_, reply) in waiting {
                 let _ = reply.send(Response::error("the diff's files couldn't be counted"));
@@ -601,6 +703,64 @@ mod tests {
             let page = page_of(pair.ask(asked(&pair, all)).await);
             assert_eq!(page.totals.files, many as u64, "README.md was touched, and is as it was");
             assert!(page.stats.iter().all(|stat| stat.path.starts_with('f')), "{:?}", page.stats);
+        });
+    }
+
+    #[test]
+    fn an_agents_turn_end_counts_its_threads_changes_before_a_page_asks() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            pair.files.count_ahead_after = Duration::ZERO;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            assert_eq!(pair.files.kept_stats.counted(), 0, "nothing's counted while the turn goes on");
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            assert_eq!(pair.files.kept_stats.counted(), 2, "the thread's Changes and its turn's");
+
+            let page = page_of(pair.ask(asked(&pair, StatsPage::default())).await);
+            assert_eq!(page.stats.iter().map(|stat| stat.path.as_str()).collect::<Vec<_>>(), ["one.txt"]);
+            let thread = pair.thread.to_string();
+            let turn = Request::DiffStats {
+                thread,
+                turn: Some(1),
+                to_turn: None,
+                base: None,
+                hide_git: false,
+                hide_others: false,
+                page: StatsPage::default(),
+            };
+            let turned = page_of(pair.ask(turn).await);
+            assert_eq!(turned.stats.iter().map(|stat| stat.path.as_str()).collect::<Vec<_>>(), ["one.txt"]);
+            assert_eq!(pair.files.kept_stats.counted(), 2, "both answered from what was counted ahead");
+        });
+    }
+
+    #[test]
+    fn an_agent_going_on_with_another_turn_at_once_has_nothing_counted_ahead_until_it_stops() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            // Its wait runs out only when this test says.
+            pair.files.count_ahead_after = Duration::from_secs(3600);
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            let ended = pair.files.turns_of(pair.thread).expect("held");
+            let _again = pair.hook("UserPromptSubmit", json!({"prompt": "go on"}));
+            pair.settle().await;
+            pair.files.count_ahead_now(pair.thread, ended);
+            pair.settle().await;
+            assert_eq!(pair.files.kept_stats.counted(), 0, "its next turn began before the wait ran out");
+
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            let ended = pair.files.turns_of(pair.thread).expect("held");
+            pair.files.count_ahead_now(pair.thread, ended);
+            pair.settle().await;
+            assert_eq!(pair.files.kept_stats.counted(), 2, "counted once it stopped and stayed quiet");
         });
     }
 
