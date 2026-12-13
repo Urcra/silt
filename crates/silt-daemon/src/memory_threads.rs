@@ -157,7 +157,10 @@ impl Core {
                     }
                 })
             });
-            let _ = self.events.send(crate::core::Event::JobFor { family, name: "memory thread: adopt once loaded", job });
+            // On the background lane: what a person asks for, as a resume
+            // just after the daemon starts, goes first (#766).
+            let _ =
+                self.background.sender.send(crate::core::Event::JobFor { family, name: "memory thread: adopt once loaded", job });
             return Ok(true);
         }
         self.pulse.note("memory_threads_adopted", 1);
