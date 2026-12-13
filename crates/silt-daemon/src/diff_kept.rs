@@ -482,6 +482,12 @@ impl Core {
                 return;
             }
         }
+        // A turn's files compared off the turn first: the side answers
+        // everyone else meanwhile (#850).
+        let thread_id = thread.to_string();
+        if self.park_stats_for_compare(&thread_id, turns, base, hide, &page, &mut reply) {
+            return;
+        }
         let from = from.or_else(|| whole_from(self.families.get(&family_id)?, thread, &asked));
         let first = if page.is_first() { page.limit() } else { 0 };
         let to_count = match self.diff_changes_to_count(thread, turns, base, hide, first) {
