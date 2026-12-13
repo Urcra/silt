@@ -2377,6 +2377,7 @@ pub(crate) async fn merge_request(
         conflicts: Vec::new(),
         conversation,
         files: Vec::new(),
+        seen_files: 0,
         guide: request.guide.clone().map(|(text, by)| MrGuide { text, by }),
         binary_conflicts: Vec::new(),
         totals: None,
