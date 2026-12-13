@@ -19,11 +19,12 @@ use super::multi::{Live, Machine, clone_project, cpu, grow, machine_holds, proje
 use super::real_shape::{Picks, copy};
 use super::sync::{Server, quiet_agent};
 use crate::budgets::{
-    APP_REAL_MR, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED,
-    MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST,
-    MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST,
-    MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST,
-    MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_SWITCH, Measured, median,
+    APP_REAL_MR, IDLE_SIGNED_IN, IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_REACH,
+    MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL,
+    MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED,
+    MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
+    MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
+    MULTI_SWITCH, Measured, median,
 };
 use crate::generate::{self, GeneratedThread, Scale};
 use crate::shape::Profile;
@@ -43,6 +44,12 @@ const SWITCHES: usize = 3;
 /// its threads (ADR 0136), and for how long it's measured.
 const POLL_EVERY: Duration = Duration::from_secs(3);
 const POLL_FOR: Duration = Duration::from_secs(15);
+/// Longer than a pull's wait at the server, so each family's is answered
+/// and asked again in it.
+const REST_FOR: Duration = Duration::from_secs(30);
+/// A daemon has settled once a second of it stays under this share.
+const SETTLED_SHARE: f64 = 0.02;
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Out = Vec<(&'static str, Measured)>;
 
@@ -146,6 +153,9 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
 
     out.push((MULTI_SWITCH, Measured::Time(switch(&c, &picks.heaviest).await?)));
     out.push((MULTI_POLL, Measured::CoreShare(polled(&a).await?)));
+    let (share, wakeups) = at_rest(&a).await?;
+    out.push((IDLE_SIGNED_IN, Measured::CoreShare(share)));
+    out.push((IDLE_SIGNED_IN_WAKEUPS, Measured::Rate(wakeups)));
 
     let (fork, mr) = merge_request(&c, &picks.heaviest, &c_clones).await?;
     out.push((MULTI_FORK, Measured::Time(fork)));
@@ -274,6 +284,26 @@ async fn polled(machine: &Machine) -> Result<f64, Exn<BenchError>> {
         tokio::time::sleep(POLL_EVERY).await;
     }
     Ok((cpu(pid)? - before).as_secs_f64() / start.elapsed().as_secs_f64())
+}
+
+/// The share of a core `machine`'s daemon uses, signed in and caught up,
+/// once it has settled, and the times a second its threads are woken.
+async fn at_rest(machine: &Machine) -> Result<(f64, f64), Exn<BenchError>> {
+    let pid = machine.pid()?;
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    let mut quiet = 0;
+    while quiet < 2 && Instant::now() < deadline {
+        let before = cpu(pid)?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        quiet = if (cpu(pid)? - before).as_secs_f64() < SETTLED_SHARE { quiet + 1 } else { 0 };
+    }
+    let before = super::scheduled(pid)?;
+    tokio::time::sleep(REST_FOR).await;
+    let after = super::scheduled(pid)?;
+    let seconds = REST_FOR.as_secs_f64();
+    #[expect(clippy::cast_precision_loss, reason = "counts over half a minute")]
+    let (ran, woken) = ((after.ran_ns - before.ran_ns) as f64 / 1e9, (after.slices - before.slices) as f64);
+    Ok((ran / seconds, woken / seconds))
 }
 
 /// Forks `thread` on `machine`, changes a file in the fork and offers it
