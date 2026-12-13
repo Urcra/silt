@@ -9,7 +9,7 @@
 //! person.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use silt_agents::Capture;
 use silt_agents::claude::HookInput;
@@ -324,7 +324,9 @@ impl Core {
     /// which a daemon does after this event (ADR 0169).
     pub(crate) async fn capture_begin(&mut self, event: &str, input: &HookInput) -> Result<Begun, CoreError> {
         let session_id = input.session_id.as_str();
+        let since = Instant::now();
         self.read_log_of(session_id);
+        self.pulse.note_since("hook_session_ms", since);
         let Some(session) = self.session(session_id) else {
             return Ok(Begun::Done(HookReply::default()));
         };
@@ -336,6 +338,7 @@ impl Core {
             session.record.agent.clone(),
         );
         // Whether the agent is still around, as its peers are told (ADR 0090).
+        let since = Instant::now();
         match event {
             "SessionEnd" => {
                 // `/clear` starts the same agent over.
@@ -363,9 +366,12 @@ impl Core {
             }
             _ => {}
         }
+        self.pulse.note_since("hook_store_ms", since);
         let source = input.source.as_deref();
         if event == "SessionStart" && hooked && matches!(source, Some("startup" | "resume" | "clear")) {
+            let since = Instant::now();
             let greeting = self.greet(thread, source != Some("clear")).await?;
+            self.pulse.note_since("hook_greet_ms", since);
             return Ok(Begun::Done(HookReply { additional_context: greeting }));
         }
         // Agents without hooks mark their turns in their transcripts.
@@ -374,7 +380,9 @@ impl Core {
         if hooked && mark.is_none() && !compacted {
             return Ok(Begun::Done(HookReply::default()));
         }
+        let since = Instant::now();
         self.tail_session(session_id).await?;
+        self.pulse.note_since("hook_transcript_ms", since);
         if compacted && hooked {
             let mut context = format!("{} This session's thread is {thread}.", silt_mcp::INSTRUCTIONS);
             if let Some(peers) = self.greet(thread, false).await? {
@@ -385,6 +393,7 @@ impl Core {
         let Some(mark) = mark else {
             return Ok(Begun::Done(HookReply { additional_context: self.heard_with(event, thread).await? }));
         };
+        let since = Instant::now();
         let mut asked = false;
         if let Some(path) = edited_by(event, input) {
             asked = self.read_ahead(checkout, &absolute(&cwd, vec![path])).await?;
@@ -400,6 +409,7 @@ impl Core {
                 asked = true;
             }
         }
+        self.pulse.note_since("hook_asked_ms", since);
         Ok(Begun::Scanning(Marked { event: event.to_owned(), session_id: session_id.to_owned(), thread, checkout, mark, asked }))
     }
 
@@ -407,7 +417,9 @@ impl Core {
     /// done: its mark, and what the agent should hear.
     pub(crate) async fn capture_finish(&mut self, marked: Marked) -> Result<HookReply, CoreError> {
         let Marked { event, session_id, thread, mark, .. } = marked;
+        let since = Instant::now();
         self.record_turn(&session_id, mark).await?;
+        self.pulse.note_since("hook_mark_ms", since);
         Ok(HookReply { additional_context: self.heard_with(&event, thread).await? })
     }
 
