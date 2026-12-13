@@ -52,6 +52,7 @@ silt-types = { path = "../silt-types" }
 silt-update = { path = "../silt-update" }
 silt-workspace = { path = "../silt-workspace" }
 similar = "3.2.0"
+memchr = "2.8.3"
 # Phones on the local network (ADR 0112): the machine's own CA, TLS, mDNS and pushes.
 rcgen = { version = "0.14.10", features = ["x509-parser"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

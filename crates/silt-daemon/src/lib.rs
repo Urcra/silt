@@ -85,6 +85,7 @@ mod route;
 mod sample;
 pub mod sandbox;
 mod search;
+mod search_index;
 mod server;
 mod sessions;
 mod sides;

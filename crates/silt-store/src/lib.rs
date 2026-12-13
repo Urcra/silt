@@ -3,6 +3,7 @@ mod adopted;
 mod blobs;
 mod chunks;
 mod delta_reader;
+mod diff_counts;
 mod file_states;
 mod folder_dirs;
 mod folder_files;
@@ -28,6 +29,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 pub use adopted::{Adopted, NotKept, not_kept};
 pub use blobs::{Blob, BlobStore, ChunkError, Chunked, KeptFile, READ_TOUCH, hash_file};
 pub use delta_reader::{DeltaReader, Deltas, DeltasAt, Pages, RawDeltas, StoredPage};
+pub use diff_counts::{DiffCounts, KeptCount};
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
 pub use histories::StoredHistory;
@@ -431,6 +433,8 @@ pub struct Store {
     /// Families' files' states, kept apart from their snapshots (ADR 0116,
     /// ADR 0151).
     file_states: FileStates,
+    /// What diffs counted, by the pair of texts (ADR 0206).
+    diff_counts: DiffCounts,
     /// Reads stored deltas off the pool, as a log is read when first needed.
     delta_reader: DeltaReader,
     watch: Arc<tokio::sync::Mutex<Watch>>,
@@ -506,6 +510,7 @@ impl Store {
             pool,
             blobs: BlobStore::with_rows(dir.join("blobs"), dir.join("silt.sqlite")),
             file_states: FileStates::new(dir.join("silt.sqlite"), dir.join("files")),
+            diff_counts: DiffCounts::new(dir.join("silt.sqlite")),
             delta_reader: DeltaReader::new(dir.join("silt.sqlite")),
             watch: Arc::new(tokio::sync::Mutex::new(watch)),
             records: Arc::default(),
@@ -524,6 +529,7 @@ impl Store {
             pool: SqlitePoolOptions::new().max_connections(4).connect_lazy_with(self.options.clone()),
             blobs: BlobStore::with_rows(self.dir.join("blobs"), database.clone()),
             file_states: FileStates::new(database.clone(), self.dir.join("files")),
+            diff_counts: DiffCounts::new(database.clone()),
             delta_reader: DeltaReader::new(database),
             watch: Arc::clone(&self.watch),
             records: Arc::clone(&self.records),
