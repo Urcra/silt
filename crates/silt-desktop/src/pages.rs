@@ -1,13 +1,14 @@
 //! The pages the window keeps (ADR 0198): the one it shows, and the pages of
 //! machines it showed lately, still loaded behind it, so switching back to
 //! one shows it as it was rather than loading it again. A page costs about a
-//! browser tab, so only a few are kept, the least lately shown let go first.
+//! browser tab, so only one is kept, the least lately shown let go first.
 //! This decides which; the window does it.
 
-/// How many pages are kept besides the one shown: on a machine with 8 GB,
-/// beside the daemon, an agent and an editor, a tab or two more is what's
-/// left to spare.
-pub const KEPT: usize = 2;
+/// How many pages are kept besides the one shown. A page kept costs about
+/// 280 MB in WebKitGTK with a large store's UI in it; on a machine with 8 GB,
+/// beside the daemon, an agent and an editor, one is what's left to spare,
+/// and it's all going back and forth between two machines needs.
+pub const KEPT: usize = 1;
 
 /// A page the window made: which backend's UI it shows, and at which origin,
 /// to know a daemon that moved since.
@@ -120,6 +121,20 @@ impl Pages {
         self.kept.retain(|page| page.label != label);
     }
 
+    /// Keeps only the page `label`, now showing `backend` at `origin`, as the
+    /// window does when it can't keep pages; gives the others to close.
+    pub fn only(&mut self, label: &str, backend: &str, origin: &str) -> Vec<String> {
+        let others = self.shown.iter().chain(&self.kept).map(|page| page.label.clone()).filter(|other| other != label).collect();
+        self.kept.clear();
+        self.shown = Some(Page {
+            label: label.to_owned(),
+            backend: backend.to_owned(),
+            origin: origin.to_owned(),
+            shown_at: self.switches,
+        });
+        others
+    }
+
     /// Lets go of the page kept for `backend`, as a machine removed or
     /// disconnected; gives it to close. The page shown is left to the
     /// window, which goes to another backend.
@@ -168,22 +183,20 @@ mod tests {
     fn past_what_is_kept_the_page_least_lately_shown_goes() {
         let mut pages = started();
         pages.switch_to("ssh:a", "http://127.0.0.1:2");
-        pages.switch_to("ssh:b", "http://127.0.0.1:3");
-        // This computer's page, shown longest ago, is let go of for the third machine.
+        // This computer's page, kept behind `a`'s, is let go of for `b`'s.
         assert_eq!(
-            pages.switch_to("ssh:c", "http://127.0.0.1:4"),
-            Switch::New { label: "page-3".into(), hide: Some("page-2".into()), close: vec!["page-0".into()] }
+            pages.switch_to("ssh:b", "http://127.0.0.1:3"),
+            Switch::New { label: "page-2".into(), hide: Some("page-1".into()), close: vec!["page-0".into()] }
         );
         assert!(pages.page("page-0").is_none());
-        // Back to `a`, kept: shown, and now the latest shown.
+        // Back to `a`, kept: shown, and `b`'s kept behind it.
         assert_eq!(
             pages.switch_to("ssh:a", "http://127.0.0.1:2"),
-            Switch::Show { label: "page-1".into(), hide: Some("page-3".into()) }
+            Switch::Show { label: "page-1".into(), hide: Some("page-2".into()) }
         );
-        // Then `d` lets `b` go, shown longest ago now.
         assert_eq!(
-            pages.switch_to("ssh:d", "http://127.0.0.1:5"),
-            Switch::New { label: "page-4".into(), hide: Some("page-1".into()), close: vec!["page-2".into()] }
+            pages.switch_to("native", "http://127.0.0.1:1"),
+            Switch::New { label: "page-3".into(), hide: Some("page-1".into()), close: vec!["page-2".into()] }
         );
     }
 
@@ -195,6 +208,17 @@ mod tests {
         assert_eq!(pages.let_go("ssh:desk"), Some("page-1".into()));
         assert_eq!(pages.let_go("ssh:desk"), None);
         assert!(matches!(pages.switch_to("ssh:desk", "http://127.0.0.1:2"), Switch::New { .. }), "made again when shown again");
+    }
+
+    #[test]
+    fn falling_back_to_one_page_closes_the_others() {
+        let mut pages = started();
+        pages.switch_to("ssh:a", "http://127.0.0.1:2");
+        let mut closed = pages.only("page-1", "ssh:a", "http://127.0.0.1:2");
+        closed.sort();
+        assert_eq!(closed, vec!["page-0".to_owned()]);
+        assert_eq!(pages.shown().map(|page| (page.label.as_str(), page.backend.as_str())), Some(("page-1", "ssh:a")));
+        assert!(pages.page("page-0").is_none());
     }
 
     #[test]

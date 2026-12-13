@@ -123,6 +123,10 @@ struct State {
     keeping: AtomicBool,
     /// How far pages are zoomed, as text and layout last set it (ADR 0107).
     zoom: Mutex<Option<f64>>,
+    /// Pages couldn't be kept on this platform or this run: the window has
+    /// one page, and goes to another machine by loading it there, as it did
+    /// before ADR 0198.
+    one_page: AtomicBool,
 }
 
 /// What every page of the window is built with.
@@ -159,6 +163,8 @@ impl State {
             setup: OnceLock::new(),
             keeping: AtomicBool::new(false),
             zoom: Mutex::default(),
+            // Where kept pages misbehave without failing, `SILT_DESKTOP_ONE_PAGE=1` keeps one (ADR 0198).
+            one_page: AtomicBool::new(env::var_os("SILT_DESKTOP_ONE_PAGE").is_some_and(|value| value != "0")),
         }
     }
 
@@ -762,6 +768,23 @@ fn open_script(to: &Url) -> String {
 /// page shown before is kept behind, and one past what's kept is closed
 /// (ADR 0198).
 fn show_page(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> tauri::Result<()> {
+    if state.one_page.load(Ordering::SeqCst) {
+        return load_in_one_page(state, wanted, ui, moved);
+    }
+    match keep_pages(state, wanted, ui, moved) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Child webviews are Tauri's unstable side: where they fail, the
+            // window goes on as it did before, with one page it loads anew.
+            tracing::warn!(%error, "pages can't be kept here; the window loads each machine in one page");
+            state.one_page.store(true, Ordering::SeqCst);
+            load_in_one_page(state, wanted, ui, moved)
+        }
+    }
+}
+
+/// Shows `wanted`'s UI from the page kept for it, or a page made for it.
+fn keep_pages(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> tauri::Result<()> {
     let (Some(app), Some(window)) = (state.app.get(), state.window()) else {
         return Ok(());
     };
@@ -776,7 +799,7 @@ fn show_page(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> taur
             let Some(page) = app.get_webview(&label) else {
                 // Closed under it: made again.
                 state.pages.lock().expect("lock").forget(&label);
-                return show_page(state, wanted, ui, moved);
+                return keep_pages(state, wanted, ui, moved);
             };
             // The page shown goes first: on Linux, pages shown at once share the window's height.
             hide(was);
@@ -800,6 +823,30 @@ fn show_page(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> taur
         }
     }
     Ok(())
+}
+
+/// Goes to `moved` in one page, closing any others: the window as it was
+/// before it kept pages, which it falls back to where they fail.
+fn load_in_one_page(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> tauri::Result<()> {
+    let Some(app) = state.app.get() else {
+        return Ok(());
+    };
+    // The page made last, if it was made, else any page there is.
+    let shown = state.pages.lock().expect("lock").shown().map(|page| page.label.clone());
+    let page = shown
+        .and_then(|label| app.get_webview(&label))
+        .or_else(|| state.window().and_then(|window| window.webviews().into_iter().next()));
+    let Some(page) = page else {
+        return Ok(());
+    };
+    let closing = state.pages.lock().expect("lock").only(page.label(), &wanted.backend.id(), &ui.origin().ascii_serialization());
+    for label in closing {
+        if let Some(other) = app.get_webview(&label) {
+            let _ = other.close();
+        }
+    }
+    let _ = page.show();
+    page.navigate(moved.clone())
 }
 
 /// Answers the page's ask for the files pasted or dropped, but only just

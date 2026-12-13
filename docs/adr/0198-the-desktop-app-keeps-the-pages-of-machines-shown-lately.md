@@ -22,7 +22,9 @@ Two ways out were weighed:
 
 **Switching to a machine with a page kept shows that page.** The page shown before is hidden and kept. When a thread or a page was asked for, the window sends the kept page a `silt-open` event with its path. The page follows it in place, as a link in it would, and never loads it again (`useOpenAsked`, which takes only the app's own paths). A machine without a kept page gets a new page, as before.
 
-**What's kept is bounded.** Two pages are kept besides the one shown; past that, the one shown least lately is closed. A page costs about a browser tab, and on a machine with 8 GB, beside the daemon (`real.memory.heaviest` up to 2 GiB), an agent CLI and an editor, a tab or two more is what's left. A kept page whose machine's UI is at another origin now is closed and made again, as after its daemon started on another port. A machine removed or disconnected has its kept page closed. Which page is kept, shown or closed is decided in `pages.rs`, apart from the window, and tested there.
+**What's kept is bounded.** One page is kept besides the one shown; past that, the one shown least lately is closed. Kept in WebKitGTK, the page of a machine holding the store shaped like real use costs about 280 MB: the app and its WebKit processes held 480 MB with one page, 760 to 790 MB with that page kept beside it, and 820 to 870 MB once it held the heaviest thread. On a machine with 8 GB, beside the daemon (`real.memory.heaviest` up to 2 GiB), an agent CLI and an editor, one is what's left to spare, and going back and forth between two machines is what it's for. A kept page whose machine's UI is at another origin now is closed and made again, as after its daemon started on another port. A machine removed or disconnected has its kept page closed. Which page is kept, shown or closed is decided in `pages.rs`, apart from the window, and tested there.
+
+**Where pages can't be kept, the window goes on as it did.** Child webviews are Tauri's `unstable` side. If a page can't be made or shown, the window logs why, closes the other pages, and loads each machine in one page for the rest of the run, as before this record. `SILT_DESKTOP_ONE_PAGE=1` keeps one page from the start, for a platform where kept pages misbehave without failing.
 
 **On Linux, pages shown at once share the window's height,** as WebKitGTK's child webviews are laid out in a box. So the page shown is hidden before another is shown or made.
 
@@ -47,6 +49,8 @@ What's left of a switch to a kept page is the page's own: drawing a thread it ha
 
 ## Consequences
 - Switching back and forth between machines is a switch within a page, once each was shown once.
-- Up to two pages more stay loaded, each holding its event socket and its queries, and each daemon serves its page as long as it's kept. `web.real.memory.*` and `web.machines.*` hold the tab's memory to account; a kept page of a machine shown long ago isn't closed on a timer yet.
-- The desktop crate builds Tauri with its `unstable` feature, for `Window::add_child`. A Tauri release that changes that API shows in the desktop's own build in the gate.
+- One page more stays loaded, each holding its event socket and its queries, and each daemon serves its page as long as it's kept. `web.real.memory.*` and `web.machines.*` hold the tab's memory to account; a kept page of a machine shown long ago isn't closed on a timer yet.
+- The desktop crate builds Tauri with its `unstable` feature, for `Window::add_child`, and that has costs:
+  - **API churn:** the feature is outside Tauri's semver promise, so a minor release can change or drop it. That shows in the desktop's own build in the gate, and the window can go back to one page by dropping `keep_pages`.
+  - **Platforms:** child webviews are built differently on each. WebKitGTK lays them out in a box, which this record works around. WKWebView on macOS and WebView2 on Windows each take them as views of their own. WebView2 deadlocks when a webview is made from a synchronous handler, so pages are made on the window loop's own thread, never in a handler. The platform runs on this record's pull request check the build and tests on both, and a misbehaving platform falls back to one page.
 - A first switch to a machine still reloads, as before; shortening the app's first load shortens it, and the cold path.
