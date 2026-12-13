@@ -493,10 +493,16 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: "web.machines",
-        measures: "switching machines as the desktop app does, from a laptop to a desktop holding the store and back: the menu, a thread there, its daemon down",
-        dev: Limit::Described("menu < 100 ms, a switch < 500 ms, its daemon down < 1.5 s, its UI found < 100 ms"),
-        cloud: Limit::Described("menu < 210 ms, a switch < 1.05 s, its daemon down < 3.2 s, its UI found < 210 ms"),
-        ci: Limit::Described("menu < 210 ms, a switch < 1.05 s, its daemon down < 3.2 s, its UI found < 210 ms"),
+        measures: "switching machines as the desktop app does, from a laptop to a desktop holding the store and back: the menu, a thread there, its daemon down, and to a page kept (ADR 0198)",
+        dev: Limit::Described(
+            "menu < 100 ms, a switch < 500 ms, its daemon down < 1.5 s, its UI found < 100 ms, to a page kept < 100 ms in it",
+        ),
+        cloud: Limit::Described(
+            "menu < 210 ms, a switch < 1.05 s, its daemon down < 3.2 s, its UI found < 210 ms, to a page kept < 210 ms in it",
+        ),
+        ci: Limit::Described(
+            "menu < 210 ms, a switch < 1.05 s, its daemon down < 3.2 s, its UI found < 210 ms, to a page kept < 210 ms in it",
+        ),
         status: Status::Elsewhere(WEB_MACHINES),
     },
     Budget {
