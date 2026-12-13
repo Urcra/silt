@@ -1442,7 +1442,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: MULTI_FORK_TURN,
-        measures: "the slowest hook of an agent's first turn in the heaviest thread's fork, a 10,000-file checkout: a prompt, a file written and its tool's end every 300 ms for 3 s from the fork, and its end (#700)",
+        measures: "the slowest hook of an agent's first turn in the fork of a thread holding a whole 10,000-file project: a prompt, a file written and its tool's end every 300 ms for 3 s from the fork, and its end (#700)",
         dev: millis(200),
         cloud: millis(870),
         ci: millis(520),

@@ -15,6 +15,7 @@ use exn::{Exn, ResultExt};
 use serde_json::Value;
 use silt_daemon::protocol::{MrSummary, Request, Resumed};
 
+use super::daemon::{recorded, session_transcript};
 use super::multi::{Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, until};
 use super::real_shape::{Picks, copy};
 use super::sync::{Server, quiet_agent};
@@ -26,6 +27,7 @@ use crate::budgets::{
     MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST,
     MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_SWITCH, Measured, median,
 };
+use crate::fixtures::small_transcript;
 use crate::generate::{self, GeneratedThread, Scale};
 use crate::shape::Profile;
 use crate::{BenchError, fail};
@@ -168,10 +170,11 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
 
     let small = merge_request(&c, &picks.small, &c_clones).await?;
     out.push((MULTI_MR_OPEN_SMALL, Measured::Time(small.opened)));
-    let Opened { fork, turn, mr, opened } = merge_request(&c, &picks.heaviest, &c_clones).await?;
+    let Opened { fork, mr, opened } = merge_request(&c, &picks.heaviest, &c_clones).await?;
     out.push((MULTI_FORK, Measured::Time(fork)));
-    out.push((MULTI_FORK_TURN, Measured::Time(turn)));
     out.push((MULTI_MR_OPEN, Measured::Time(opened)));
+    let project = projects.get(&picks.heaviest.id).ok_or_else(|| fail("the heaviest thread is in no generated project"))?;
+    out.push((MULTI_FORK_TURN, Measured::Time(whole_tree_turn(&c, &generated_dir, project).await?)));
     let reached = until("A listing the merge request", Duration::from_secs(300), || async {
         Ok(a.api()?.get("/api/mrs").await?.0.to_string().contains(&mr))
     })
@@ -323,8 +326,6 @@ async fn at_rest(machine: &Machine) -> Result<(f64, f64), Exn<BenchError>> {
 /// A fork offered back, and how long its steps took.
 struct Opened {
     fork: Duration,
-    /// The slowest hook of an agent's first turn in the fork.
-    turn: Duration,
     mr: String,
     opened: Duration,
 }
@@ -334,8 +335,8 @@ struct Opened {
 const FIRST_TURN: Duration = Duration::from_secs(3);
 const FIRST_TURN_EVERY: Duration = Duration::from_millis(300);
 
-/// Forks `thread` on `machine`, has an agent take a turn in the fork as it
-/// starts, changes a file in the fork and offers it back.
+/// Forks `thread` on `machine`, changes a file in the fork and offers it
+/// back.
 async fn merge_request(
     machine: &Machine,
     thread: &GeneratedThread,
@@ -347,7 +348,6 @@ async fn merge_request(
     let start = Instant::now();
     let forked: Resumed = decode(machine.home.request(&request)?)?;
     let fork = start.elapsed();
-    let turn = first_turn(machine, &forked).await?;
     let file = "bench-fork.rs";
     fs::write(forked.checkout.join(file), "pub fn forked() {}\n").or_raise(|| BenchError("cannot change the fork".into()))?;
     until("the fork's change recorded", Duration::from_secs(120), || async {
@@ -375,7 +375,25 @@ async fn merge_request(
     };
     let start = Instant::now();
     let mr: MrSummary = decode(machine.home.request(&opening)?)?;
-    Ok(Opened { fork, turn, mr: mr.id, opened: start.elapsed() })
+    Ok(Opened { fork, mr: mr.id, opened: start.elapsed() })
+}
+
+/// A thread started on `machine` with `silt track` in a clone of `project`
+/// of its own, holding the whole tree as a thread started in a project
+/// does (the generated threads hold only what their agents made), then
+/// forked: the slowest hook of an agent's first turn in the fork.
+async fn whole_tree_turn(machine: &Machine, generated: &Path, project: &str) -> Result<Duration, Exn<BenchError>> {
+    const SESSION: &str = "11fe0000-0000-4000-8000-0000000f04c0";
+    let repo = clone_project(generated, project, &machine.root.join("whole-tree"))?;
+    let transcript = session_transcript(&machine.home, &repo, SESSION);
+    small_transcript(&transcript, &repo, 3).or_raise(|| BenchError("cannot write the whole tree's transcript".into()))?;
+    let length = fs::metadata(&transcript).or_raise(|| BenchError("cannot read the whole tree's transcript".into()))?.len();
+    let tracked = machine.home.silt(&repo, &["track"])?;
+    recorded(&machine.home, SESSION, length).await?;
+    let thread = tracked.split_whitespace().last().ok_or_else(|| fail(format!("no thread in {tracked:?}")))?.to_owned();
+    let request = Request::Fork { thread, cwd: repo, here: false, agent: None, private: false, turn: None };
+    let forked: Resumed = decode(machine.home.request(&request)?)?;
+    first_turn(machine, &forked).await
 }
 
 /// An agent's first turn in `forked`, as it starts: its prompt, a file
