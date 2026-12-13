@@ -137,6 +137,15 @@ pub(crate) async fn not_private(db: &SqlitePool, forks: &HashMap<ThreadId, Threa
     Ok(facts.threads.keys().filter(|thread| facts.effective(**thread) != Visibility::Private).copied().collect())
 }
 
+/// The view of whoever may read every delta of a family. They skipped
+/// nothing, so a thread added to it, such as a fork made elsewhere, gives
+/// them nothing to read again (#766). Hashed apart from any partial view,
+/// so becoming able to read it all still changes theirs.
+fn whole_view() -> u64 {
+    let hash = blake3::Hasher::new_derive_key("silt view: reads the whole family").finalize();
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
 fn view_hash(threads: impl Iterator<Item = ThreadId>, shared: impl Iterator<Item = silt_types::DeltaId>) -> u64 {
     let mut hasher = blake3::Hasher::new();
     for thread in threads {
@@ -198,9 +207,9 @@ impl Viewer {
     }
 
     /// [`Self::view_of`] for a user who [reads the whole](Self::reads_whole)
-    /// family, from its threads, in order.
-    pub(crate) fn whole_view(&self, threads: impl Iterator<Item = ThreadId>) -> u64 {
-        view_hash(threads, std::iter::empty())
+    /// family.
+    pub(crate) fn whole_view(&self) -> u64 {
+        whole_view()
     }
 
     /// A fingerprint of what this user sees in a family: the visible threads
@@ -208,6 +217,9 @@ impl Viewer {
     /// becomes readable that a client may have skipped, so the client then
     /// reads the family again from the start.
     pub(crate) fn view_of(&self, family: u128, room: &Room) -> u64 {
+        if self.reads_whole(family, room.deltas().iter().map(|delta| delta.thread)) {
+            return whole_view();
+        }
         let readable = self.readable(family, room);
         let mut threads: Vec<ThreadId> = Vec::new();
         let mut shared = Vec::new();
