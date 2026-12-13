@@ -420,7 +420,7 @@ pub(crate) async fn read_from_store(
     let mut forked = Vec::new();
     for thread in threads {
         match family.plain_history(*thread) {
-            Some(own) => wholes.push(read_plain(store, id, family, *thread, own).await?),
+            Some(own) => wholes.push(read_plain(store, id, family, *thread, own, (len, &[])).await?),
             None => forked.push(*thread),
         }
     }
@@ -462,13 +462,16 @@ pub(crate) async fn read_from_store(
 }
 
 /// A thread's history of its own conversation alone, at `own`, ascending,
-/// in one pass; what a revert rewound is marked once they're all read.
+/// in one pass, then `after`'s deltas, its own stored after those `family`
+/// holds, making it the history at the log's length `version`; what a
+/// revert rewound is marked once they're all read.
 async fn read_plain(
     store: &silt_store::Store,
     id: FamilyId,
     family: &Family,
     thread: ThreadId,
     own: &[usize],
+    (version, after): (usize, &[&Delta]),
 ) -> Option<WholeRead> {
     let (mut read, mut reading) = (Read::default(), Reading::default());
     let mut spans = Vec::with_capacity(own.len());
@@ -506,6 +509,11 @@ async fn read_plain(
             }
         }
     }
+    for delta in after {
+        let from = read.entries.len();
+        read.push(&mut reading, delta, HistorySource::Own, false);
+        spans.push((from..read.entries.len(), delta.span));
+    }
     let rewinds = family.rewinds(&reverts);
     if !rewinds.is_empty() {
         for (entries, span) in spans {
@@ -514,7 +522,67 @@ async fn read_plain(
             }
         }
     }
-    Some(WholeRead { thread, version: family.log_len(), read, reading: Some(reading), keep: true })
+    Some(WholeRead { thread, version, read, reading: Some(reading), keep: true })
+}
+
+/// The `threads`' histories in the family `snapshot` was taken of, read
+/// from its threads and causal graph alone, before its tree and files are
+/// decoded, so a page opening a long thread needn't wait for those (#815).
+/// Only a thread with no fork nor merges, whose deltas stored after the
+/// snapshot only add to its conversation; the others are read once the
+/// family is loaded, as before.
+pub(crate) async fn read_early(
+    store: &silt_store::Store,
+    id: FamilyId,
+    snapshot: RestOf<'_>,
+    threads: &[ThreadId],
+) -> Vec<WholeRead> {
+    let Some(read) = early_reader(store, id, snapshot).await else {
+        return Vec::new();
+    };
+    let (family, after) = &read;
+    let version = family.log_len() + after.len();
+    let mut wholes = Vec::new();
+    for thread in threads {
+        let kept = store.history(*thread).await.ok().flatten().and_then(|stored| WholeRead::from_store(*thread, &stored));
+        if let Some(whole) = kept.filter(|whole| whole.version == version) {
+            wholes.push(whole);
+            continue;
+        }
+        let Some(own) = family.plain_history(*thread) else {
+            continue;
+        };
+        let its: Vec<&Delta> = after.iter().filter(|delta| delta.thread == *thread).collect();
+        if its.iter().any(|delta| matches!(delta.op, Op::Fork { .. } | Op::Merge { .. } | Op::Conv(ConvOp::Rewound { .. }))) {
+            continue;
+        }
+        let added: Vec<&Delta> = its.into_iter().filter(|delta| matches!(delta.op, Op::Conv(_))).collect();
+        if let Some(whole) = read_plain(store, id, family, *thread, own, (version, &added)).await {
+            wholes.push(whole);
+        }
+    }
+    wholes
+}
+
+/// The last part of a family's snapshot, its rest ([`silt_log::snapshot_cuts`]),
+/// and what the whole says of it.
+#[derive(Clone, Copy)]
+pub(crate) struct RestOf<'a> {
+    pub(crate) format: i64,
+    pub(crate) covers: u64,
+    pub(crate) data: &'a [u8],
+}
+
+/// What [`read_early`] reads histories from: the family's threads and
+/// graph as of its snapshot, and the deltas stored after those it covers.
+async fn early_reader(store: &silt_store::Store, id: FamilyId, snapshot: RestOf<'_>) -> Option<(Family, Vec<Delta>)> {
+    let covered = usize::try_from(snapshot.covers).ok()?;
+    let last_covered = i64::try_from(covered.checked_sub(1)?).ok()?;
+    let mut stored = store.deltas_in(id, last_covered..i64::MAX).await.ok()?.into_iter();
+    let last = stored.next()?.span.first();
+    let read = crate::load::read_covered(store.delta_reader().clone(), id, covered, last);
+    let family = Family::history_reader(snapshot.data, snapshot.format, covered, last, read).ok()?;
+    Some((family, stored.collect()))
 }
 
 /// Reads `whole`, kept at an earlier length of the family's log, on over

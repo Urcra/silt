@@ -155,7 +155,7 @@ impl Core {
                 let whole = match kept {
                     Some(whole) => Some(Box::new(whole)),
                     None => {
-                        let answer = loader.load_later(family, root, vec![thread], Waits::Someone);
+                        let answer = loader.load_later(family, root, vec![thread], Waits::Someone, None);
                         answer.await.ok().and_then(|mut fetched| fetched.histories.pop()).map(Box::new)
                     }
                 };
@@ -269,8 +269,17 @@ impl Core {
             self.waiting.3.insert(family);
         }
         let root = self.families.root(&family).map(ToOwned::to_owned);
-        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits);
+        let (early, read_early) = oneshot::channel();
+        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits, Some(early));
         let events = self.events.clone();
+        let early_events = self.events.clone();
+        tokio::spawn(async move {
+            if let Ok(histories) = read_early.await
+                && !histories.is_empty()
+            {
+                let _ = early_events.send(Event::EarlyHistories { family, histories });
+            }
+        });
         tokio::spawn(async move {
             let loaded = answer.await.unwrap_or_else(|_| Fetched {
                 result: Err(CoreError::Invalid("the loader stopped".into())),
@@ -278,6 +287,30 @@ impl Core {
             });
             let _ = events.send(Event::Loaded { family, result: Box::new(loaded.result), histories: loaded.histories });
         });
+    }
+
+    /// Keeps the histories read early in the family being loaded, those
+    /// read at the length its log has here, and lets the requests waiting
+    /// for the family only to read them go on (#815).
+    pub(crate) fn early_histories(&mut self, family: FamilyId, histories: Vec<WholeRead>) {
+        if self.families.is_loaded(&family) {
+            return;
+        }
+        let length = self.local_log_len(family);
+        for whole in histories.into_iter().filter(|whole| whole.version() == length) {
+            self.take_whole(whole);
+        }
+        let Some(waiting) = self.waiting.0.get_mut(&family) else {
+            return;
+        };
+        let events = std::mem::take(waiting);
+        let (ready, still): (Vec<Event>, Vec<Event>) = events
+            .into_iter()
+            .partition(|event| self.history_asked(event).is_some_and(|(thread, cut)| cut && self.history_kept_now(thread)));
+        self.waiting.0.insert(family, still);
+        for event in ready {
+            self.send_on(event);
+        }
     }
 
     /// Holds what the loader loaded of the family, unless something loaded

@@ -53,6 +53,12 @@ pub enum Event {
         result: Box<Result<crate::load::Loaded, CoreError>>,
         histories: Vec<crate::history::WholeRead>,
     },
+    /// Histories the loader read from a family's snapshot before decoding
+    /// it whole, for requests waiting for it (#815).
+    EarlyHistories {
+        family: FamilyId,
+        histories: Vec<crate::history::WholeRead>,
+    },
     /// A thread's history read whole off the core, or nothing if that
     /// failed (ADR 0127); `copy` if read in a copy of its family the loader
     /// loaded.
@@ -424,6 +430,10 @@ pub struct Core {
     /// yet, and how long their logs were then: their first is taken once
     /// they're idle, not in the resume's own writes.
     pub(crate) projected_unsnapshotted: HashMap<FamilyId, usize>,
+    /// Families whose snapshot is due, with how long their logs were when
+    /// last looked at and since when: it's taken once they're idle, not in
+    /// the turn of a write someone waits on (#766).
+    pub(crate) snapshots_due: HashMap<FamilyId, (usize, Instant)>,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
     /// Where deltas are appended, and what others appended is noticed
@@ -570,6 +580,10 @@ pub struct Core {
     /// race rule: read as listed, it's the thread's base; changed since,
     /// it's an edit.
     pub(crate) as_listed: HashMap<CheckoutId, HashMap<String, Option<silt_os::FileStat>>>,
+    /// Who made what a session that already ran left in its checkout, as
+    /// its first scan found it: those files are changes, not the thread's
+    /// base, and its session, recorded meanwhile, mustn't be credited.
+    pub(crate) found_by: HashMap<CheckoutId, Author>,
     /// Changes still to record a chunk at a time (#579).
     pub(crate) large_changes: HashMap<CheckoutId, crate::large_change::LargeChange>,
     /// What each checkout's current scan took in (#221).
@@ -1103,6 +1117,7 @@ impl Core {
             kept_stats: crate::diff_kept::KeptStats::default(),
             marking: HashSet::new(),
             projected_unsnapshotted: HashMap::new(),
+            snapshots_due: HashMap::new(),
             stale_digests: Vec::new(),
             side,
             other,
@@ -1166,6 +1181,7 @@ impl Core {
             listed_unchanged: None,
             first_captures: HashMap::new(),
             as_listed: HashMap::new(),
+            found_by: HashMap::new(),
             large_changes: HashMap::new(),
             large_scans: HashMap::new(),
             large_scan_dismissed: None,
@@ -2372,6 +2388,7 @@ impl Core {
             self.drive_control().await;
         }
         self.end_quiet_own_turns().await;
+        self.take_idle_snapshots(false).await;
         self.notice_ended_background().await;
         self.poll_sessions();
         let ids: Vec<String> = self
@@ -3167,7 +3184,11 @@ impl Core {
                 (path, entry, scan)
             }
         });
-        let mut scans = on_blocking_threads(looking.collect::<Vec<_>>());
+        let looking = looking.collect::<Vec<_>>();
+        // Held while staging, the paths would be copied whole as the first
+        // file staged patches them: once a chunk of a first scan (#820).
+        drop(listed);
+        let mut scans = on_blocking_threads(looking);
         let (mut batch, mut again) = (Captured::default(), Vec::new());
         loop {
             let next = match scans.next().now_or_never() {
@@ -3278,13 +3299,13 @@ impl Core {
             stat = Some(*kept);
         }
         let race = self.race(checkout_id, path, stat);
-        let author = match race {
-            Race::AsListed => Author::Import,
-            Race::Not | Race::Changed(_) => self.author_for(checkout_id),
-        };
-        let at_listing = match race {
-            Race::Changed(listed) => Some(self.found_unrecorded(checkout_id, path, listed)?),
-            Race::Not | Race::AsListed => None,
+        let (author, at_listing) = match (race, self.found_by.get(&checkout_id)) {
+            (Race::AsListed | Race::Changed(_), Some(found_by)) => (found_by.clone(), None),
+            (Race::AsListed, None) => (Author::Import, None),
+            (Race::Changed(listed), None) => {
+                (self.author_for(checkout_id), Some(self.found_unrecorded(checkout_id, path, listed)?))
+            }
+            (Race::Not, _) => (self.author_for(checkout_id), None),
         };
         let checkout = self.checkouts.get_mut(&checkout_id).expect("checked above");
         let family = self.families.get_mut(&family_id).ok_or(CoreError::NotProjected(family_id))?;
@@ -4032,11 +4053,46 @@ impl Core {
         if load::first_snapshot_later(covered, self.projected_unsnapshotted.get(&family_id).copied(), family.log_len()) {
             return;
         }
-        match load::save_snapshot(&self.store, family_id, family).await {
-            Ok(covers) => {
-                self.families.set_snapshotted(&family_id, covers);
+        // A snapshot of a long family takes most of a second, and the write
+        // that made it due is often a hook's mark, which the agent waits on
+        // (#766): it's taken once the family has stopped growing.
+        // A process recording on its own has no later turn to take it in.
+        if !self.resident {
+            match load::save_snapshot(&self.store, family_id, family).await {
+                Ok(covers) => self.families.set_snapshotted(&family_id, covers),
+                Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
             }
-            Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+            return;
+        }
+        let len = family.log_len();
+        self.snapshots_due.entry(family_id).or_insert((len, Instant::now()));
+    }
+
+    /// Takes the due snapshots of families that haven't grown for
+    /// [`load::SNAPSHOT_IDLE`], or all of them as the daemon stops.
+    pub(crate) async fn take_idle_snapshots(&mut self, all: bool) {
+        let mut idle = Vec::new();
+        for (family_id, (seen, since)) in &mut self.snapshots_due {
+            let Some(family) = self.families.loaded(family_id) else {
+                idle.push(*family_id);
+                continue;
+            };
+            if family.log_len() != *seen {
+                (*seen, *since) = (family.log_len(), Instant::now());
+            }
+            if all || since.elapsed() >= load::SNAPSHOT_IDLE {
+                idle.push(*family_id);
+            }
+        }
+        for family_id in idle {
+            self.snapshots_due.remove(&family_id);
+            let Some(family) = self.families.loaded_mut(&family_id) else {
+                continue;
+            };
+            match load::save_snapshot(&self.store, family_id, family).await {
+                Ok(covers) => self.families.set_snapshotted(&family_id, covers),
+                Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+            }
         }
     }
 
@@ -5206,7 +5262,7 @@ mod tests {
         workspaces.workspaces[0].defaults.record_limit_mib = Some(2048);
         crate::workspaces::save(data.path(), &workspaces).expect("saves");
         let store = Store::open(data.path()).await.expect("opens");
-        let (events, _inbox) = mpsc::unbounded_channel();
+        let (events, mut inbox) = mpsc::unbounded_channel();
         let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
 
         // A page asks for the thread listing every 10 ms meanwhile.
@@ -5226,6 +5282,12 @@ mod tests {
         reset_peak();
         let started = Instant::now();
         let created = core.create_thread(repo.path(), false, true, None).await.expect("captures");
+        // A daemon reads them in the turns that follow.
+        while let Ok(event) = inbox.try_recv() {
+            if let Event::FirstCapture { checkout } = event {
+                core.capture_first(checkout).await;
+            }
+        }
         let (ended, took) = (Instant::now(), started.elapsed());
         let peak = peak_memory();
 
@@ -5541,5 +5603,41 @@ mod tests {
         // Thread 3's newer lease is held here, so the one arriving late moves nothing.
         let holder = |thread: ThreadId| Some(if thread.0 == 1 { there } else { here });
         assert_eq!(moved_threads(&deltas, here, holder), [ThreadId(1)]);
+    }
+
+    /// A snapshot that falls due while a family grows, as a large change
+    /// grows it, isn't taken in the turn of the write that made it due,
+    /// often a hook's mark the agent waits on, but once the family is idle
+    /// (#766).
+    #[tokio::test]
+    async fn a_due_snapshot_waits_until_the_family_is_idle() {
+        let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        let status = std::process::Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().expect("git runs");
+        assert!(status.success());
+        std::fs::write(repo.path().join("README.md"), "hello\n").expect("writes");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let created = core.create_thread(repo.path(), false, false, None).await.expect("creates");
+        core.resident = true;
+        core.first_captures.clear();
+        for n in 0..=load::SNAPSHOT_EVERY {
+            core.append_conv(created.family, created.thread, Author::User, ConvOp::Title(format!("title {n}")))
+                .await
+                .expect("appends");
+        }
+        let stored = |core: &Core| core.families.snapshotted(&created.family).map(|(covered, _)| covered).unwrap_or_default();
+        assert_eq!(stored(&core), 0, "not taken in the write that made it due");
+        assert!(core.snapshots_due.contains_key(&created.family));
+
+        core.take_idle_snapshots(false).await;
+        assert_eq!(stored(&core), 0, "nor while the family has just grown");
+
+        // As when it hasn't grown for a while.
+        let len = core.families.loaded(&created.family).expect("held").log_len();
+        core.snapshots_due.insert(created.family, (len, Instant::now() - load::SNAPSHOT_IDLE));
+        core.take_idle_snapshots(false).await;
+        assert_eq!(stored(&core), len, "taken once it's idle");
+        assert!(core.snapshots_due.is_empty());
     }
 }

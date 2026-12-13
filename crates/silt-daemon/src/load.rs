@@ -6,13 +6,18 @@ use std::sync::Arc;
 use silt_git::Repo;
 use silt_log::{BaseText, Delta, Family, ReadCovered, ReadFile, SNAPSHOT_FORMAT, is_readable_format, snapshot_files};
 use silt_store::{DeltaReader, Snapshot, Store};
-use silt_types::{BlobHash, DeltaId, FamilyId};
+use silt_types::{BlobHash, DeltaId, FamilyId, ThreadId};
 use tracing::warn;
 
 use crate::core::{CoreError, RepoBases};
+use crate::history::RestOf;
 
 /// Deltas recorded since a family's last snapshot before it gets a new one.
 pub(crate) const SNAPSHOT_EVERY: usize = 1000;
+
+/// How long a family's log stays the same length before its due snapshot
+/// is taken: a large change grows it for seconds on end.
+pub(crate) const SNAPSHOT_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a family of `len` deltas, which a resume projected from its
 /// deltas when it was `projected` long and has no snapshot here (`covered`
@@ -84,8 +89,10 @@ fn usable(store: &Store, snapshot: Option<Snapshot>) -> Option<Snapshot> {
     }
 }
 
+/// Whether the snapshot is to be taken again: in an older format, or
+/// stored whole, which a history read early reads all of (#815).
 fn is_outdated(snapshot: Option<&Snapshot>) -> bool {
-    snapshot.is_some_and(|snapshot| snapshot.format != SNAPSHOT_FORMAT)
+    snapshot.is_some_and(|snapshot| snapshot.format != SNAPSHOT_FORMAT || snapshot.parts.is_empty())
 }
 
 /// [`family`] that leaves the deltas its snapshot covers unread until
@@ -95,10 +102,104 @@ fn is_outdated(snapshot: Option<&Snapshot>) -> bool {
 /// store again when needed, rather than held meanwhile, which held a long
 /// family's whole store in memory (#650).
 pub(crate) async fn family_unread(store: &Store, family_id: FamilyId, repo: Option<&Repo>) -> Result<Loaded, CoreError> {
+    family_unread_after(store, family_id, repo, None, &mut Vec::new()).await
+}
+
+/// Where a snapshot's rest is among the parts a store keeps of it.
+const REST: i64 = 2;
+
+/// Reads `early`'s threads' histories from the snapshot's `rest` and sends
+/// them, saying which.
+async fn send_early(store: &Store, family_id: FamilyId, rest: RestOf<'_>, early: Early) -> Vec<ThreadId> {
+    let read = crate::history::read_early(store, family_id, rest, &early.threads).await;
+    let sent = read.iter().map(|whole| whole.thread).collect();
+    let _ = early.send.send(read);
+    sent
+}
+
+/// The threads whose histories someone waits for, read before the family
+/// they're in is decoded whole, and where they go.
+pub(crate) struct Early {
+    pub(crate) threads: Vec<ThreadId>,
+    pub(crate) send: tokio::sync::oneshot::Sender<Vec<crate::history::WholeRead>>,
+}
+
+/// Reads `early`'s histories from the family's snapshot's rest, if it's
+/// stored apart, on a thread of its own, so the family's load goes on
+/// beside it rather than after it. Its answer: the threads sent, or
+/// `early` back when there's no rest stored apart to read.
+fn read_early_apart(
+    store: &Store,
+    family_id: FamilyId,
+    early: Early,
+) -> Option<std::thread::JoinHandle<Result<Vec<ThreadId>, Early>>> {
+    let store = store.clone();
+    let read = move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return Err(early);
+        };
+        runtime.block_on(async {
+            match store.snapshot_part(family_id, REST).await {
+                Ok(Some(rest)) => {
+                    let rest = RestOf { format: rest.format, covers: rest.covers, data: &rest.data };
+                    Ok(send_early(&store, family_id, rest, early).await)
+                }
+                _ => Err(early),
+            }
+        })
+    };
+    std::thread::Builder::new().name("silt-early-history".into()).spawn(read).ok()
+}
+
+/// [`family_unread`], sending `early`'s threads' histories as soon as
+/// they're read from the snapshot's threads and graph alone (#815), and
+/// noting in `sent` which were.
+pub(crate) async fn family_unread_after(
+    store: &Store,
+    family_id: FamilyId,
+    repo: Option<&Repo>,
+    early: Option<Early>,
+    sent: &mut Vec<ThreadId>,
+) -> Result<Loaded, CoreError> {
     let Some(repo) = repo else {
         return family(store, family_id, None).await;
     };
+    let reading = early.and_then(|early| read_early_apart(store, family_id, early));
     let snapshot = usable(store, store.snapshot(family_id).await?);
+    let stored_apart = snapshot.as_ref().is_some_and(|snapshot| !snapshot.parts.is_empty());
+    // Stored whole, it's read from the whole, now that's read.
+    let (reading, mut early) = match reading {
+        Some(reading) if !stored_apart => match reading.join() {
+            Ok(Err(early)) => (None, Some(early)),
+            Ok(Ok(read)) => {
+                sent.extend(read);
+                (None, None)
+            }
+            Err(_) => (None, None),
+        },
+        reading => (reading, None),
+    };
+    if let (Some(snapshot), Some(_)) = (snapshot.as_ref(), early.as_ref())
+        && let Some(cut) = silt_log::snapshot_cuts(&snapshot.data).last().copied()
+        && let Some(early) = early.take()
+    {
+        let rest = RestOf { format: snapshot.format, covers: snapshot.covers, data: &snapshot.data[cut..] };
+        sent.extend(send_early(store, family_id, rest, early).await);
+    }
+    let loaded = family_unread_from(store, family_id, repo, snapshot).await;
+    if let Some(Ok(Ok(read))) = reading.map(std::thread::JoinHandle::join) {
+        sent.extend(read);
+    }
+    loaded
+}
+
+/// The family as its `snapshot`, if any, and the deltas stored say.
+async fn family_unread_from(
+    store: &Store,
+    family_id: FamilyId,
+    repo: &Repo,
+    snapshot: Option<Snapshot>,
+) -> Result<Loaded, CoreError> {
     if let Some(snapshot) = snapshot.as_ref()
         && let Some(loaded) = unread(store, family_id, snapshot, repo).await?
     {
@@ -204,7 +305,8 @@ pub(crate) fn apply_stored(family: &mut Family, stored: Vec<Delta>, bases: &mut 
 pub(crate) async fn save_snapshot(store: &Store, family_id: FamilyId, family: &mut Family) -> Result<usize, CoreError> {
     let covers = family.log_len();
     let taken = family.snapshot().map_err(CoreError::Encode)?;
-    let snapshot = Snapshot { format: SNAPSHOT_FORMAT, covers: covers as u64, data: taken.data.clone() };
+    let parts = silt_log::snapshot_cuts(&taken.data);
+    let snapshot = Snapshot { format: SNAPSHOT_FORMAT, covers: covers as u64, data: taken.data.clone(), parts };
     let states: Vec<&[u8]> = taken.files.iter().map(|file| file.data.as_slice()).collect();
     store.put_snapshot_with_states(family_id, &snapshot, &states).await?;
     family.snapshot_stored(&taken, file_reader(store));
@@ -244,6 +346,15 @@ mod tests {
     use silt_log::MemoryFiles;
 
     use super::*;
+
+    #[test]
+    fn a_snapshot_stored_whole_or_in_an_older_format_is_taken_again() {
+        let snapshot = |format, parts: Vec<usize>| Snapshot { format, covers: 1, data: b"tree-rest".to_vec(), parts };
+        assert!(!is_outdated(Some(&snapshot(SNAPSHOT_FORMAT, vec![4]))));
+        assert!(is_outdated(Some(&snapshot(SNAPSHOT_FORMAT, Vec::new()))), "in parts, so its rest is read alone");
+        assert!(is_outdated(Some(&snapshot(SNAPSHOT_FORMAT - 1, vec![4]))));
+        assert!(!is_outdated(None));
+    }
 
     #[test]
     fn a_resumed_familys_first_snapshot_waits_until_it_has_grown() {
@@ -297,7 +408,7 @@ mod tests {
         let taken = family.snapshot().expect("encodes");
         files.store(&taken);
         family.snapshot_stored(&taken, files.reader());
-        Snapshot { format, covers, data: taken.data }
+        Snapshot { format, covers, data: taken.data, parts: Vec::new() }
     }
 
     #[test]
@@ -321,7 +432,7 @@ mod tests {
         let foreign = snapshot_of(&mut other, &files, SNAPSHOT_FORMAT, 6);
         let (mut partway, _) = replay(None, stored[..2].to_vec(), &mut HashMap::new(), None);
         let later_format = snapshot_of(&mut partway, &files, SNAPSHOT_FORMAT + 1, 2);
-        let garbage = Snapshot { format: SNAPSHOT_FORMAT, covers: 2, data: b"not a snapshot".to_vec() };
+        let garbage = Snapshot { format: SNAPSHOT_FORMAT, covers: 2, data: b"not a snapshot".to_vec(), parts: Vec::new() };
         for snapshot in [foreign, later_format, garbage] {
             let (family, covered) = replay(Some(&snapshot), stored.clone(), &mut HashMap::new(), Some(files.reader()));
             assert_eq!(covered, 0);
@@ -505,7 +616,7 @@ mod tests {
         let saved = store.snapshot(family_id).await.expect("reads").expect("saved");
         let comments = postcard::to_allocvec(&Vec::<Delta>::new()).expect("encodes").len();
         let unmarked = saved.data.len() - postcard::to_allocvec(&marks).expect("encodes").len() - comments;
-        let before = Snapshot { format: 7, covers: saved.covers, data: saved.data[..unmarked].to_vec() };
+        let before = Snapshot { format: 7, covers: saved.covers, data: saved.data[..unmarked].to_vec(), parts: Vec::new() };
         store.put_snapshot_with_states(family_id, &before, &[]).await.expect("stores");
 
         let load = || async {

@@ -1,11 +1,17 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT format, data FROM deltas WHERE family_id = ? AND seq > ? ORDER BY seq",
+  "query": "SELECT (SELECT COUNT(*) FROM deltas WHERE family_id = ?1) AS \"count!: i64\", format, data\n           FROM deltas WHERE family_id = ?1 ORDER BY seq DESC LIMIT 1",
   "describe": {
     "columns": [
       {
-        "name": "format",
+        "name": "count!: i64",
         "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "format",
+        "ordinal": 1,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -16,7 +22,7 @@
       },
       {
         "name": "data",
-        "ordinal": 1,
+        "ordinal": 2,
         "type_info": "Blob",
         "origin": {
           "Table": {
@@ -27,12 +33,13 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 1
     },
     "nullable": [
+      false,
       false,
       false
     ]
   },
-  "hash": "5a6c2a1523c994819bcdd4050c6e4d78bf0c91e7e858c6c18fb2ec66ef5480bb"
+  "hash": "55fd6158763a90abab0e53f8b3363a44bbeea4fde2ff4bd96fd334f06f65ec98"
 }
