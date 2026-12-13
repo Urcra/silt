@@ -210,7 +210,7 @@ fn started_name(path: &Path) -> String {
 /// Reads rollout lines, remembering which background session each
 /// `write_stdin` call wrote to, as its output doesn't say, and what it takes
 /// to tell a subagent set running again from a message to one still at work.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct CodexReader {
     stdin: HashMap<String, String>,
     /// Calls that may set a finished subagent running again: `followup_task`,
@@ -222,6 +222,14 @@ pub struct CodexReader {
 }
 
 impl Reader for CodexReader {
+    fn saved(&self) -> Option<serde_json::Value> {
+        crate::saved_as(self)
+    }
+
+    fn restore(&mut self, saved: serde_json::Value) -> bool {
+        crate::restore_as(self, saved)
+    }
+
     fn push(&mut self, line: &str) -> Read {
         let mut read = read_line(line);
         let mut news = Vec::new();

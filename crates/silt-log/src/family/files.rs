@@ -69,13 +69,15 @@ pub(super) struct Files {
 struct Slot {
     /// Where the state is stored, while it is as stored.
     stored: Option<BlobHash>,
-    state: OnceLock<FileState>,
+    /// Boxed, so a file not decoded costs a pointer rather than a state's
+    /// size: most of a long family's files aren't (ADR 0188).
+    state: OnceLock<Box<FileState>>,
     used: AtomicU64,
 }
 
 impl Slot {
     fn decoded(state: FileState, generation: u64) -> Self {
-        Self { stored: None, state: OnceLock::from(state), used: AtomicU64::new(generation) }
+        Self { stored: None, state: OnceLock::from(Box::new(state)), used: AtomicU64::new(generation) }
     }
 }
 
@@ -99,10 +101,10 @@ impl Files {
         let slot = self.slots.get(inode)?;
         slot.used.store(self.generation, Ordering::Relaxed);
         if let Some(state) = slot.state.get() {
-            return Some(state);
+            return Some(state.as_ref());
         }
         match self.read_state(slot) {
-            Some(state) => Some(slot.state.get_or_init(|| state)),
+            Some(state) => Some(slot.state.get_or_init(|| Box::new(state)).as_ref()),
             None => {
                 self.unreadable.store(true, Ordering::Relaxed);
                 None
@@ -114,7 +116,7 @@ impl Files {
         self.get(inode)?;
         let slot = self.slots.get_mut(inode).expect("read above");
         slot.stored = None;
-        slot.state.get_mut()
+        slot.state.get_mut().map(Box::as_mut)
     }
 
     pub(super) fn insert(&mut self, inode: InodeId, state: FileState) {

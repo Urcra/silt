@@ -78,14 +78,117 @@ async fn a_long_family_reads_the_same_once_packed_into_chunks() {
         assert_eq!(store.deltas_after(FAMILY, after).await.expect("loads"), appended[from..], "after {after}");
     }
 
-    let stored = store.stored_deltas(FAMILY).await.expect("reads");
-    assert_eq!(stored.len(), appended.len());
-    for range in [0..0, 0..1, 998..1_002, 999..1_000, 1_999..2_001, 2_400..2_500, 0..2_500] {
-        assert_eq!(stored.decode(range.clone()).expect("decodes"), appended[range.clone()], "{range:?}");
+    for seqs in [0..0, 0..1, 998..1_002, 999..1_000, 1_999..2_001, 2_400..2_500, 0..2_500, 1_999..i64::MAX, 2_499..i64::MAX] {
+        let from = usize::try_from(seqs.start).expect("a position");
+        let to = usize::try_from(seqs.end).unwrap_or(usize::MAX).min(appended.len());
+        assert_eq!(store.deltas_in(FAMILY, seqs.clone()).await.expect("reads"), appended[from..to], "{seqs:?}");
+        let pages: Vec<_> = store.delta_reader().pages(FAMILY, seqs.clone()).collect::<Result<_, _>>().expect("reads");
+        assert!(pages.iter().all(|page| page.len() <= 1_000), "{seqs:?}: a chunk at most at a time");
+        let mut at = seqs.start;
+        for page in &pages {
+            assert_eq!(page.seqs().start, at, "{seqs:?}: one page after another");
+            at = page.seqs().end;
+        }
+        let decoded: Vec<_> =
+            pages.into_iter().flat_map(silt_store::StoredPage::into_deltas).collect::<Result<_, _>>().expect("decodes");
+        assert_eq!(decoded, appended[from..to], "{seqs:?}");
     }
+
+    for positions in
+        [vec![], vec![0], vec![5, 6, 998, 999, 1_000, 1_001, 2_499], vec![1_500, 2_000, 2_001, 2_498], vec![2_499, 2_500, 9_000]]
+    {
+        let read: Vec<(i64, _)> = store.delta_reader().deltas_at(FAMILY, &positions).collect::<Result<_, _>>().expect("reads");
+        let stored: Vec<i64> = positions.iter().copied().filter(|position| *position < 2_500).collect();
+        let expected: Vec<(i64, _)> = stored.iter().map(|position| (*position, appended[*position as usize].clone())).collect();
+        assert_eq!(read, expected, "{positions:?}: those stored, each with its position");
+    }
+
+    let (sender, visited) = std::sync::mpsc::channel();
+    let visit = move |delta| sender.send(delta).expect("received");
+    drop(store.visit_deltas(FAMILY, 0..i64::MAX, visit).await.expect("visits"));
+    assert_eq!(visited.into_iter().collect::<Vec<_>>(), appended, "visited in order");
+
+    let stored = store.stored_size(FAMILY).await.expect("sizes");
+    assert!(stored > 0 && stored < store.family_size(FAMILY).await.expect("sizes") + 1, "what its chunks and last rows hold");
 
     store.replace_deltas(FAMILY, &appended[..10]).await.expect("replaces");
     assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended[..10], "chunks of the replaced deltas are gone");
+    assert_eq!(store.delta_reader().read(FAMILY, 0..i64::MAX).expect("reads"), appended[..10], "and read so off the pool too");
+}
+
+/// A tool's output as a test run repeats it, 200 KiB a line.
+fn long_lines(count: usize) -> Vec<silt_log::Delta> {
+    let mut family = Family::new();
+    (0..count)
+        .map(|index| {
+            let op = Op::Conv(silt_log::ConvOp::Title(format!("{index}: {}", "test a ... ok\n".repeat(15_000))));
+            let delta = family.delta(ActorId(1), THREAD, Author::User, 5, family.thread_head(THREAD), op);
+            family.apply(delta.clone(), &mut std::collections::HashMap::new()).expect("applies");
+            delta
+        })
+        .collect()
+}
+
+/// The bytes the store keeps in rows, then in chunks.
+async fn stored_bytes(dir: &std::path::Path) -> (i64, i64) {
+    let raw = sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.join("silt.sqlite").display())).await.expect("connects");
+    let sizes = sqlx::query_as(
+        "SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM deltas),
+                (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM delta_chunks)",
+    )
+    .fetch_one(&raw)
+    .await
+    .expect("sizes");
+    raw.close().await;
+    sizes
+}
+
+#[tokio::test]
+async fn a_recording_session_s_long_lines_go_into_chunks_as_it_records() {
+    let (dir, store) = store_with_thread().await;
+    let appended = long_lines(40);
+    for delta in &appended {
+        store.append_deltas(FAMILY, std::slice::from_ref(delta)).await.expect("appends");
+    }
+    let (rows, chunks) = stored_bytes(dir.path()).await;
+    assert!(rows < 1 << 20, "{rows} bytes left in rows");
+    assert!(chunks < 1 << 20, "{chunks} bytes of chunks");
+    assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended);
+    for after in [0, 1, 2, 20, 38] {
+        let from = usize::try_from(after + 1).expect("a position");
+        assert_eq!(store.deltas_after(FAMILY, after).await.expect("loads"), appended[from..], "after {after}");
+    }
+    let ids = [appended[0].span.first(), appended[17].span.first(), appended[39].span.first()];
+    let wanted = [&appended[0], &appended[17], &appended[39]].map(Clone::clone);
+    assert_eq!(store.deltas_by_id(FAMILY, &ids).await.expect("reads"), wanted);
+}
+
+#[tokio::test]
+async fn compacting_packs_the_long_rows_a_store_kept_before_chunks_closed_by_their_bytes() {
+    let (dir, store) = store_with_thread().await;
+    let appended = long_lines(40);
+    store.append_deltas(FAMILY, &appended).await.expect("appends");
+    // Every delta in its row, as a store recording before kept fewer than
+    // a thousand.
+    let raw =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("silt.sqlite").display())).await.expect("connects");
+    for (seq, delta) in appended.iter().enumerate() {
+        sqlx::query("UPDATE deltas SET data = ? WHERE seq = ?")
+            .bind(silt_log::encode_stored(delta).expect("encodes"))
+            .bind(i64::try_from(seq).expect("a position"))
+            .execute(&raw)
+            .await
+            .expect("unpacks");
+    }
+    sqlx::query("DELETE FROM delta_chunks").execute(&raw).await.expect("unpacks");
+    raw.close().await;
+    assert!(stored_bytes(dir.path()).await.0 > 4 << 20);
+
+    store.compact().await.expect("compacts");
+    let (rows, chunks) = stored_bytes(dir.path()).await;
+    assert!(rows < 1 << 20, "{rows} bytes left in rows");
+    assert!(chunks < 1 << 20, "{chunks} bytes of chunks");
+    assert_eq!(store.deltas(FAMILY).await.expect("loads"), appended);
 }
 
 #[tokio::test]
@@ -111,9 +214,9 @@ async fn a_family_large_enough_to_decode_on_several_threads_reads_the_same() {
         })
         .collect();
     store.append_deltas(FAMILY, &appended).await.expect("appends");
-    let stored = store.stored_deltas(FAMILY).await.expect("reads");
     for range in [0..6_300, 1..6_299, 999..5_001, 2_000..2_001] {
-        assert_eq!(stored.decode(range.clone()).expect("decodes"), appended[range.clone()], "{range:?}");
+        let seqs = i64::try_from(range.start).expect("a position")..i64::try_from(range.end).expect("a position");
+        assert_eq!(store.delta_reader().read(FAMILY, seqs).expect("decodes"), appended[range.clone()], "{range:?}");
     }
 }
 
@@ -128,6 +231,17 @@ async fn deltas_are_read_by_id_from_chunks_and_rows_alike() {
     assert_eq!(found, wanted.map(Clone::clone), "in a chunk and in rows after it");
     let unknown = DeltaId::new(ActorId(9), Lamport(3));
     assert!(store.deltas_by_id(FAMILY, &[unknown]).await.expect("reads").is_empty());
+}
+
+#[tokio::test]
+async fn which_deltas_are_stored_is_told_by_their_ids_in_chunks_and_rows_alike() {
+    let (_dir, store) = store_with_thread().await;
+    let appended = titles(1_200);
+    store.append_deltas(FAMILY, &appended[..1_100]).await.expect("appends");
+    let ids: Vec<DeltaId> = [5, 999, 1_000, 1_099, 1_100, 1_199].map(|at| appended[at].span.first()).to_vec();
+    let stored = store.stored_ids(FAMILY, &ids).await.expect("reads");
+    assert_eq!(stored, ids[..4].iter().copied().collect(), "in a chunk and in rows after it, and not what isn't stored");
+    assert!(store.stored_ids(FamilyId(7), &ids).await.expect("reads").is_empty(), "another family's");
 }
 
 #[tokio::test]
@@ -146,6 +260,7 @@ async fn search_rows_written_after_their_deltas_are_pending_until_written() {
         delta: delta.span.first(),
         kind: "user".into(),
         body: body.into(),
+        time_ms: delta.time_ms,
     };
     store.write_pending_search(FAMILY, &[row(&pulled[12], "halfway there")], 19).await.expect("writes");
     assert_eq!(store.pending_search().await.expect("pending"), vec![(FAMILY, 20)]);
@@ -218,7 +333,13 @@ async fn a_failed_append_stores_none_of_its_deltas_rows_or_progress() {
     batch.push(appended[0].clone());
     let rows: Vec<SearchRow> = batch
         .iter()
-        .map(|delta| SearchRow { thread: THREAD, delta: delta.span.first(), kind: "user".into(), body: "unindexed".into() })
+        .map(|delta| SearchRow {
+            thread: THREAD,
+            delta: delta.span.first(),
+            kind: "user".into(),
+            body: "unindexed".into(),
+            time_ms: delta.time_ms,
+        })
         .collect();
     let offset = SessionFileOffset { file: "main".into(), path: PathBuf::from("/t.jsonl"), offset: 99 };
     let read = SessionRead { agent: "claude-code", session_id: "abc", offset: &offset };
@@ -244,6 +365,7 @@ async fn search_rows_appended_in_bulk_are_found_and_go_with_their_family() {
             delta: delta.span.first(),
             kind: "user".into(),
             body: format!("marker{index} text"),
+            time_ms: delta.time_ms,
         })
         .collect();
     store.append_deltas_with(FAMILY, &appended, &rows, None).await.expect("appends");
@@ -251,6 +373,39 @@ async fn search_rows_appended_in_bulk_are_found_and_go_with_their_family() {
     assert_eq!(hits.iter().map(|hit| hit.delta).collect::<Vec<_>>(), [appended[1_199].span.first()]);
     store.replace_deltas(FAMILY, &[]).await.expect("replaces");
     assert!(store.search("marker0", 10).await.expect("search").is_empty());
+}
+
+#[tokio::test]
+async fn only_families_appended_to_since_are_read_and_a_cleared_one_never_hides_later_appends() {
+    let (_dir, store) = store_with_thread().await;
+    const OTHER: FamilyId = FamilyId(23);
+    store
+        .create_thread(&ThreadRecord {
+            id: ThreadId(12),
+            family: OTHER,
+            repo_root: PathBuf::from("/repo"),
+            repo: "github.com/u/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        })
+        .await
+        .expect("thread");
+    let deltas = titles(3);
+    store.append_deltas(FAMILY, &deltas[..2]).await.expect("appends");
+    store.append_deltas(OTHER, &deltas[..1]).await.expect("appends");
+    let (all, reached) = store.appended_after(0).await.expect("reads");
+    assert_eq!(all, std::collections::HashMap::from([(FAMILY, 1), (OTHER, 0)]));
+
+    store.append_deltas(FAMILY, &deltas[2..]).await.expect("appends");
+    let (since, reached) = store.appended_after(reached).await.expect("reads");
+    assert_eq!(since, std::collections::HashMap::from([(FAMILY, 2)]));
+    assert_eq!(store.appended_after(reached).await.expect("reads"), (std::collections::HashMap::new(), reached));
+
+    // The family appended to last goes, and with it the highest count.
+    store.replace_deltas(FAMILY, &[]).await.expect("clears");
+    store.append_deltas(OTHER, &deltas[1..2]).await.expect("appends");
+    let (since, _) = store.appended_after(reached).await.expect("reads");
+    assert_eq!(since, std::collections::HashMap::from([(OTHER, 1)]));
 }
 
 fn titles(count: usize) -> Vec<silt_log::Delta> {
@@ -517,7 +672,8 @@ async fn a_clone_has_a_checkout_for_each_thread_working_there() {
 async fn full_text_search_finds_prefixes_and_ignores_query_syntax() {
     let (_dir, store) = store_with_thread().await;
     let delta = DeltaId::new(ActorId(1), Lamport(4));
-    let row = |delta, kind: &str, body: &str| SearchRow { thread: THREAD, delta, kind: kind.into(), body: body.into() };
+    let row =
+        |delta, kind: &str, body: &str| SearchRow { thread: THREAD, delta, kind: kind.into(), body: body.into(), time_ms: 7 };
     let rows = [
         row(delta, "assistant", "Refactored the tokenizer to handle unicode escapes"),
         row(DeltaId::new(ActorId(1), Lamport(9)), "user", "fix the parser"),
@@ -526,8 +682,9 @@ async fn full_text_search_finds_prefixes_and_ignores_query_syntax() {
 
     let hits = store.search("tokeni unicode", 10).await.expect("search");
     assert_eq!(hits.len(), 1);
-    let SearchHit { thread, delta: found, kind, snippet } = &hits[0];
+    let SearchHit { thread, delta: found, kind, snippet, time_ms } = &hits[0];
     assert_eq!((*thread, *found, kind.as_str()), (THREAD, delta, "assistant"));
+    assert_eq!(*time_ms, Some(7), "a hit is timed by its row, its delta unread");
     assert!(snippet.contains("[tokenizer]"), "{snippet}");
 
     assert!(store.search("\"unbalanced AND (", 10).await.expect("search").is_empty());
@@ -738,4 +895,49 @@ async fn a_long_lived_store_empties_its_wal_once_writes_pause_and_readers_let_go
     reader.execute_batch("COMMIT").expect("ends the read");
     assert!(wal_below(dir.path(), LIMIT, 100).await, "the WAL stayed at {} bytes", wal_bytes(dir.path()));
     assert_eq!(store.stored_file_states().await.expect("reads").len(), states.len());
+}
+
+#[tokio::test]
+async fn search_rows_written_before_they_kept_times_are_timed_later() {
+    let (dir, store) = store_with_thread().await;
+    let delta = DeltaId::new(ActorId(1), Lamport(4));
+    let other = DeltaId::new(ActorId(1), Lamport(5));
+    let row = |delta, body: &str| SearchRow { thread: THREAD, delta, kind: "user".into(), body: body.into(), time_ms: 9 };
+    store.append_deltas_with(FAMILY, &[], &[row(delta, "farewell one"), row(other, "farewell two")], None).await.expect("index");
+    // As rows written before the migration that added them are.
+    let raw =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("silt.sqlite").display())).await.expect("connects");
+    sqlx::query("UPDATE search_threads SET time_ms = NULL, kind = NULL").execute(&raw).await.expect("forgets");
+    raw.close().await;
+    let untimed = store.search("farewell", 10).await.expect("search");
+    assert!(untimed.iter().all(|hit| hit.time_ms.is_none() && hit.kind == "user"), "ranked by the index's own kind: {untimed:?}");
+
+    let kept = store.keep_search_times(THREAD, &std::collections::HashMap::from([(delta, 42)])).await.expect("keeps");
+    assert_eq!(kept, 1, "only the rows whose deltas' times are known");
+    let hits = store.search("farewell", 10).await.expect("search");
+    let time = |id| hits.iter().find(|hit| hit.delta == id).and_then(|hit| hit.time_ms);
+    assert_eq!((time(delta), time(other)), (Some(42), None));
+    assert_eq!(
+        store.keep_search_times(THREAD, &std::collections::HashMap::from([(delta, 42)])).await.expect("keeps"),
+        0,
+        "kept once"
+    );
+}
+
+#[tokio::test]
+async fn a_threads_history_is_kept_until_its_familys_log_is_replaced_or_the_thread_removed() {
+    let (_dir, store) = store_with_thread().await;
+    assert_eq!(store.history(THREAD).await.expect("reads"), None);
+    let kept = silt_store::StoredHistory { version: 3, format: 1, data: b"entries".repeat(100) };
+    store.put_history(FAMILY, THREAD, &kept).await.expect("keeps");
+    assert_eq!(store.history(THREAD).await.expect("reads"), Some(kept.clone()));
+    let newer = silt_store::StoredHistory { version: 7, format: 1, data: b"more".to_vec() };
+    store.put_history(FAMILY, THREAD, &newer).await.expect("keeps");
+    assert_eq!(store.history(THREAD).await.expect("reads"), Some(newer), "in place of the one before");
+
+    store.replace_deltas(FAMILY, &titles(2)).await.expect("replaces");
+    assert_eq!(store.history(THREAD).await.expect("reads"), None, "forgotten with the log it was read from");
+    store.put_history(FAMILY, THREAD, &kept).await.expect("keeps");
+    store.remove_thread(THREAD).await.expect("removes");
+    assert_eq!(store.history(THREAD).await.expect("reads"), None, "and with its thread");
 }

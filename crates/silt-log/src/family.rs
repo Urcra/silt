@@ -13,6 +13,7 @@ use crate::delta::{Author, CommentOp, CommentTarget, Content, Delta, MrOp, Op, S
 
 mod files;
 mod log;
+mod marks;
 mod snapshot;
 mod turns;
 
@@ -20,6 +21,8 @@ use files::Files;
 pub use files::{MemoryFiles, NewFile, ReadFile, file_hash};
 use log::Log;
 pub use log::ReadCovered;
+use marks::LazyMarks;
+pub use marks::{CommitMark, Marks, MrMarks, ReadMarks, ThreadMarks, thread_digest};
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_files};
 use turns::Turns;
 
@@ -251,6 +254,11 @@ impl ThreadState {
     pub fn fork_point(&self) -> Option<&Frontier> {
         self.fork_point.as_ref()
     }
+
+    /// Whether it has any page data of its own (ADR 0072).
+    pub fn has_page_data(&self) -> bool {
+        !self.page.is_empty()
+    }
 }
 
 /// One step of a thread's history as [`Family::history`] tells it.
@@ -456,6 +464,8 @@ pub struct Family {
     /// every snapshot, which made recording a long session quadratic, and a
     /// snapshot needn't read the log whole (ADR 0117).
     logged: Vec<snapshot::Logged>,
+    /// Where threads were imported, prompted, committed and merged.
+    marks: LazyMarks,
     tree_changes: u64,
 }
 
@@ -530,6 +540,61 @@ impl Family {
     /// its own, with what each pull brought in from upstream just before it.
     pub fn history(&self, thread: ThreadId) -> Vec<HistoryItem<'_>> {
         self.history_within(thread, &mut Expansion::default()).0.to_vec()
+    }
+
+    /// [`Self::history`], handed to `read`, without keeping the log read
+    /// whole when it isn't already: a long family's history read whole
+    /// decoded every delta it holds, and the family held them all after
+    /// (#650).
+    pub fn read_history<R>(&self, thread: ThreadId, read: impl FnOnce(&[HistoryItem<'_>]) -> R) -> R {
+        let log = self.log.peek();
+        self.read_history_in(&log, thread, read)
+    }
+
+    /// [`Self::read_history`] with the family's log as read apart, every
+    /// delta of it in order, as a reader that read them already has them.
+    pub fn read_history_in<R>(&self, log: &[Delta], thread: ThreadId, read: impl FnOnce(&[HistoryItem<'_>]) -> R) -> R {
+        assert_eq!(log.len(), self.log.len(), "the family's whole log");
+        let source = FamilyThreadsIn { family: self, log };
+        read(&expand(&source, thread, false, &mut Expansion::default()).0)
+    }
+
+    /// The positions in the log of every thread's conversation and merges:
+    /// all a history reads (#688), which for a family of file edits is a
+    /// small part of its log.
+    pub fn history_positions(&self) -> Vec<usize> {
+        let mut positions: Vec<usize> =
+            self.threads.values().flat_map(|state| state.conversation.iter().chain(&state.merges).copied()).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// The positions of the thread's history when it reads its own
+    /// conversation alone, in log order: no fork and no merges (#688). Its
+    /// items are then those deltas, each its own, rewound where
+    /// [`Self::rewinds`] says.
+    pub fn plain_history(&self, thread: ThreadId) -> Option<&[usize]> {
+        let state = self.threads.get(&thread)?;
+        (state.forked_from.is_none() && state.merges.is_empty()).then_some(state.conversation.as_slice())
+    }
+
+    /// What the reverts among `deltas`, a history's, rewound.
+    pub fn rewinds<'a>(&self, deltas: impl IntoIterator<Item = &'a Delta>) -> Rewinds {
+        rewinds_in(deltas, &self.graph)
+    }
+
+    /// [`Self::read_history`] from the deltas at [`Self::history_positions`]
+    /// alone, by their positions, as a reader that decoded only those has
+    /// them.
+    pub fn read_history_at<R>(
+        &self,
+        deltas: &HashMap<usize, Delta>,
+        thread: ThreadId,
+        read: impl FnOnce(&[HistoryItem<'_>]) -> R,
+    ) -> R {
+        let source = FamilyThreadsAt { family: self, deltas };
+        read(&expand(&source, thread, false, &mut Expansion::default()).0)
     }
 
     fn history_within<'a>(&'a self, thread: ThreadId, expansion: &mut Expansion<'a>) -> (Rc<[HistoryItem<'a>]>, bool) {
@@ -622,6 +687,46 @@ impl<'a> Threads<'a> for FamilyThreads<'a> {
 
     fn graph(&self) -> &CausalGraph {
         &self.0.graph
+    }
+}
+
+/// A family's threads, with its log as read apart from it.
+struct FamilyThreadsIn<'a> {
+    family: &'a Family,
+    log: &'a [Delta],
+}
+
+impl<'a> Threads<'a> for FamilyThreadsIn<'a> {
+    fn lines(&self, thread: ThreadId, page: bool) -> Option<ThreadLines> {
+        FamilyThreads(self.family).lines(thread, page)
+    }
+
+    fn delta(&self, index: usize) -> &'a Delta {
+        &self.log[index]
+    }
+
+    fn graph(&self) -> &CausalGraph {
+        &self.family.graph
+    }
+}
+
+/// A family's threads, with the deltas of their lines as read apart from it.
+struct FamilyThreadsAt<'a> {
+    family: &'a Family,
+    deltas: &'a HashMap<usize, Delta>,
+}
+
+impl<'a> Threads<'a> for FamilyThreadsAt<'a> {
+    fn lines(&self, thread: ThreadId, page: bool) -> Option<ThreadLines> {
+        FamilyThreads(self.family).lines(thread, page)
+    }
+
+    fn delta(&self, index: usize) -> &'a Delta {
+        &self.deltas[&index]
+    }
+
+    fn graph(&self) -> &CausalGraph {
+        &self.family.graph
     }
 }
 
@@ -862,7 +967,7 @@ pub fn comments_in(log: &[Delta], thread: ThreadId) -> Vec<Comment> {
                 replies.sort_by_key(|reply| Stamp::from(reply.id));
                 Some(Comment {
                     id,
-                    target: target.clone(),
+                    target: (**target).clone(),
                     text: text.clone(),
                     by: by.clone(),
                     time_ms: delta.time_ms,
@@ -885,24 +990,44 @@ pub fn comments_in(log: &[Delta], thread: ThreadId) -> Vec<Comment> {
 /// such as a viewer's page write or a fork's own work, survives it on every
 /// replica, whatever order the deltas arrived in.
 fn mark_rewound(items: &mut [HistoryItem<'_>], graph: &CausalGraph) {
-    let reverts: Vec<(VersionVector, VersionVector)> = items
-        .iter()
-        .filter_map(|item| match item.delta.op {
-            Op::Conv(crate::delta::ConvOp::Rewound { to }) => {
-                Some((graph.version_vector(&item.delta.parents), graph.version_vector(&silt_types::Frontier::single(to))))
-            }
-            _ => None,
-        })
-        .collect();
+    let reverts = rewinds_in(items.iter().map(|item| item.delta), graph);
     if reverts.is_empty() {
         return;
     }
     for item in items.iter_mut() {
-        let (first, last) = (item.delta.span.first(), item.delta.span.last());
-        if reverts.iter().any(|(before, kept)| before.contains(last) && !kept.contains(first)) {
-            item.rewound = true;
-        }
+        item.rewound = reverts.rewound(&item.delta.span);
     }
+}
+
+/// The reverts among a history's deltas: for each, the version before it
+/// and the version it went back to.
+#[derive(Debug, Default)]
+pub struct Rewinds(Vec<(VersionVector, VersionVector)>);
+
+impl Rewinds {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a revert rewound the delta of `span`, one of the history's.
+    pub fn rewound(&self, span: &silt_types::DeltaSpan) -> bool {
+        let (first, last) = (span.first(), span.last());
+        self.0.iter().any(|(before, kept)| before.contains(last) && !kept.contains(first))
+    }
+}
+
+fn rewinds_in<'a>(deltas: impl IntoIterator<Item = &'a Delta>, graph: &CausalGraph) -> Rewinds {
+    Rewinds(
+        deltas
+            .into_iter()
+            .filter_map(|delta| match delta.op {
+                Op::Conv(crate::delta::ConvOp::Rewound { to }) => {
+                    Some((graph.version_vector(&delta.parents), graph.version_vector(&silt_types::Frontier::single(to))))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// The thread's own conversation deltas a revert rewound, from the log
@@ -923,14 +1048,7 @@ pub fn rewound_in(log: &[Delta], thread: ThreadId) -> HashSet<DeltaId> {
 
 /// Moves a thread's `head` past `delta`, one of the thread's own.
 fn advance_head(head: &mut Frontier, delta: &Delta, graph: &CausalGraph) {
-    let parents_are_head = delta.parents.ids().iter().all(|parent| head.contains(parent));
-    for parent in delta.parents.ids() {
-        head.remove(parent);
-    }
-    head.insert(delta.span.last());
-    if !parents_are_head && head.len() > 1 {
-        *head = graph.minimize(head.ids().iter().copied());
-    }
+    graph.advance(head, delta.span.last(), &delta.parents);
 }
 
 /// [`Family::thread_head`] over a family's deltas in the order they were
@@ -1062,6 +1180,54 @@ pub fn merge_requests_in(log: &[Delta]) -> Vec<MergeRequest> {
 }
 
 impl Family {
+    /// The marks, found the first time for a family read from a snapshot
+    /// taken before them.
+    fn marks(&self) -> &Marks {
+        self.marks.get(|covered| self.log.since(covered).unwrap_or(&[]))
+    }
+
+    /// Whether the marks are known, or still to find from the stored
+    /// deltas, which [`Self::marks_reader`] does.
+    pub fn marks_known(&self) -> bool {
+        self.marks.is_known()
+    }
+
+    /// How to find the marks of the deltas the snapshot covers, and how
+    /// many it covers, while they aren't known: on a thread of its own,
+    /// for [`Self::give_marks`].
+    pub fn marks_reader(&self) -> Option<(usize, ReadMarks)> {
+        self.marks.reader()
+    }
+
+    /// Takes the marks [`Self::marks_reader`] found for the first
+    /// `covered` deltas, unless they're known by now.
+    pub fn give_marks(&mut self, covered: usize, marks: Marks) {
+        let log = &self.log;
+        self.marks.give(covered, marks, |covered| log.since(covered).unwrap_or(&[]));
+    }
+
+    /// Where `thread` was imported and prompted, without reading the log.
+    pub fn thread_marks(&self, thread: ThreadId) -> Option<&ThreadMarks> {
+        self.marks().thread(thread)
+    }
+
+    /// The commits the family's threads were at, in the log's order,
+    /// without reading the log.
+    pub fn commit_marks(&self) -> &[CommitMark] {
+        self.marks().commits()
+    }
+
+    /// The files a delta in one version and not the other changed, without
+    /// reading the log: a file no such delta changed is the same in both.
+    pub fn touched_between(&self, before: &VersionVector, after: &VersionVector) -> HashSet<InodeId> {
+        self.marks().touched_between(before, after)
+    }
+
+    /// How the merge request `mr` was merged, without reading the log.
+    pub fn mr_marks(&self, mr: DeltaId) -> Option<&MrMarks> {
+        self.marks().mr(mr)
+    }
+
     pub fn conversation(&self, thread: ThreadId) -> impl DoubleEndedIterator<Item = &Delta> {
         self.threads.get(&thread).into_iter().flat_map(|state| state.conversation.iter().map(|index| &self.log.all()[*index]))
     }
@@ -1070,6 +1236,21 @@ impl Family {
     /// building its view: a text file's would be its whole text.
     pub fn is_unrecorded(&self, inode: InodeId) -> bool {
         self.files.get(&inode).is_some_and(|state| matches!(state.content, FileContent::Unrecorded { .. }))
+    }
+
+    /// Whether all of `inode`'s content is in `version`'s history: nothing
+    /// edited or replaced it since. Walks back from `version` only as far as
+    /// the file's latest change, so it is cheap for the version a checkout
+    /// last recorded the file at.
+    pub fn content_unchanged_since(&self, inode: InodeId, version: &Frontier) -> bool {
+        let Some(state) = self.files.get(&inode) else {
+            return false;
+        };
+        // Every text event descends from the content source.
+        match state.content.doc().map(TextDoc::heads).filter(|heads| !heads.is_empty()) {
+            Some(heads) => heads.iter().all(|head| self.graph.is_ancestor(*head, version)),
+            None => self.graph.is_ancestor(state.content_source, version),
+        }
     }
 
     pub fn file(&self, inode: InodeId) -> Option<FileView> {
@@ -1301,7 +1482,7 @@ impl Family {
                     return Err(LogError::NotAFile(*inode));
                 }
             }
-            Op::Comment(CommentOp::Added { target: CommentTarget::Code { inode, .. }, .. }) => {
+            Op::Comment(CommentOp::Added { target, .. }) if let CommentTarget::Code { inode, .. } = &**target => {
                 if self.tree.kind(*inode).is_none() {
                     return Err(LogError::NotAFile(*inode));
                 }
@@ -1416,6 +1597,7 @@ impl Family {
         if let Op::Conv(crate::delta::ConvOp::SessionStarted { session, cwd, .. }) = &delta.op {
             self.session_cwds.insert(session.clone(), cwd.clone());
         }
+        self.marks.record(&delta);
         self.log.push(delta);
     }
 }

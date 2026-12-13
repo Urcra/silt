@@ -112,6 +112,16 @@ impl Machine {
             None => Ok(Self::Dev),
         }
     }
+
+    /// [`Self::choose`] from this process's variables.
+    pub fn from_env() -> Result<Self, String> {
+        let (chosen, remote, actions) = (
+            std::env::var("SILT_BENCH_MACHINE").ok(),
+            std::env::var("CLAUDE_CODE_REMOTE").ok(),
+            std::env::var("GITHUB_ACTIONS").ok(),
+        );
+        Self::choose(Env { chosen: chosen.as_deref(), remote: remote.as_deref(), actions: actions.as_deref() })
+    }
 }
 
 impl fmt::Display for Machine {
@@ -157,12 +167,141 @@ pub const FOLDER_MEMORY: &str = "tree.folder.memory";
 pub const FOLDER_DISK: &str = "tree.folder.disk";
 pub const FOLDER_VIEW: &str = "tree.folder.view_wait";
 pub const FOLDER_RESTART: &str = "tree.folder.restart";
+pub const REAL_START_AGENT: &str = "real.start.agent";
+pub const REAL_START_FILES: &str = "real.start.files";
+pub const REAL_OPEN_SMALL: &str = "real.open.small";
+pub const REAL_OPEN_SMALL_WARM: &str = "real.open.small.warm";
+pub const REAL_OPEN_TYPICAL: &str = "real.open.typical";
+pub const REAL_OPEN_TYPICAL_WARM: &str = "real.open.typical.warm";
+pub const REAL_OPEN_HEAVIEST: &str = "real.open.heaviest";
+pub const REAL_OPEN_HEAVIEST_WARM: &str = "real.open.heaviest.warm";
+pub const REAL_OPEN_LONGEST: &str = "real.open.longest";
+pub const REAL_CHANGES_SMALL: &str = "real.changes.small";
+pub const REAL_CHANGES_TYPICAL: &str = "real.changes.typical";
+pub const REAL_CHANGES_HEAVIEST: &str = "real.changes.heaviest";
+pub const REAL_THREADS: &str = "real.threads";
+pub const REAL_PROJECTS: &str = "real.projects";
+pub const REAL_SEARCH: &str = "real.search";
+pub const REAL_SEARCH_THREADS: &str = "real.search.threads";
+pub const REAL_SEARCH_UPGRADED: &str = "real.search.upgraded";
+pub const REAL_MEMORY_UPGRADED: &str = "real.memory.upgraded";
+pub const REAL_INBOX: &str = "real.inbox";
+pub const REAL_MEMORY: &str = "real.memory";
+pub const REAL_MEMORY_HEAVIEST: &str = "real.memory.heaviest";
+pub const REAL_MEMORY_PEAK: &str = "real.memory.peak";
+pub const REAL_MEMORY_SETTLED: &str = "real.memory.settled";
+pub const REAL_IDLE: &str = "real.idle";
+// A busy machine, the CLI and the UI's paths around it (ADR 0178).
+pub const BUSY_HOOK: &str = "busy.hook";
+pub const BUSY_HOOK_MAX: &str = "busy.hook.max";
+pub const BUSY_THREADS: &str = "busy.threads";
+pub const BUSY_OPEN: &str = "busy.open";
+pub const BUSY_LIVE: &str = "busy.live";
+pub const BUSY_CHANGES: &str = "busy.changes";
+pub const BUSY_AGENT_EVENT: &str = "busy.agent_event";
+pub const BUSY_FILES_EVENT: &str = "busy.files_event";
+pub const BUSY_SETTLE: &str = "busy.settle";
+pub const BUSY_WAL: &str = "busy.wal";
+pub const BUSY_MEMORY: &str = "busy.memory";
+pub const BUSY_RETAINED: &str = "busy.retained";
+pub const BUSY_GROWTH: &str = "busy.growth";
+pub const BUSY_IDLE: &str = "busy.idle";
+pub const CHURN_WAIT: &str = "churn.wait";
+pub const CHURN_SETTLE: &str = "churn.settle";
+pub const CHURN_PROMPT: &str = "churn.prompt";
+pub const CHURN_TOOL: &str = "churn.tool";
+pub const CHURN_FILES_EVENT: &str = "churn.files_event";
+pub const CHURN_MEMORY: &str = "churn.memory";
+pub const START_COLD_ANSWER: &str = "start.cold.answer";
+pub const START_COLD_THREADS: &str = "start.cold.threads";
+pub const START_COLD_PAGE: &str = "start.cold.page";
+pub const START_COLD_FILES: &str = "start.cold.files";
+pub const OPEN_COLD: &str = "open.cold";
+pub const OPEN_WARM: &str = "open.warm";
+pub const CLI_LOG: &str = "cli.log";
+pub const CLI_SHOW: &str = "cli.show";
+pub const CLI_HISTORY: &str = "cli.history";
+pub const CLI_DIFF: &str = "cli.diff";
+pub const CLI_SEARCH: &str = "cli.search";
+pub const CLI_LOG_NODAEMON: &str = "cli.log.nodaemon";
+pub const CLI_CLAUDE: &str = "cli.claude";
+pub const CLI_CLAUDE_NODAEMON: &str = "cli.claude.nodaemon";
+pub const CLI_FORK: &str = "cli.fork";
+pub const CLI_RESUME: &str = "cli.resume";
+pub const CLI_IMPORT: &str = "cli.import";
+pub const ACP_START: &str = "acp.start";
+pub const ACP_PROMPT: &str = "acp.prompt";
+pub const IDLE_CPU: &str = "idle.cpu";
+pub const IDLE_GROWTH: &str = "idle.growth";
+// More than one machine, and the server, on the real-shaped store (ADR 0180).
+pub const MULTI_PUSH_FIRST: &str = "multi.push.first";
+pub const MULTI_NEW_LISTED: &str = "multi.new.listed";
+pub const MULTI_NEW_SHOW_SMALL: &str = "multi.new.show.small";
+pub const MULTI_NEW_SHOW_TYPICAL: &str = "multi.new.show.typical";
+pub const MULTI_NEW_SHOW_HEAVIEST: &str = "multi.new.show.heaviest";
+pub const MULTI_NEW_RESUME_SMALL: &str = "multi.new.resume.small";
+pub const MULTI_NEW_RESUME_TYPICAL: &str = "multi.new.resume.typical";
+pub const MULTI_NEW_RESUME_HEAVIEST: &str = "multi.new.resume.heaviest";
+pub const MULTI_NEW_SYNCED: &str = "multi.new.synced";
+pub const MULTI_NEW_MEMORY: &str = "multi.new.memory";
+pub const MULTI_LIVE: &str = "multi.live";
+pub const MULTI_RESUME_CURRENT_SMALL: &str = "multi.resume.current.small";
+pub const MULTI_RESUME_CURRENT_TYPICAL: &str = "multi.resume.current.typical";
+pub const MULTI_RESUME_CURRENT_HEAVIEST: &str = "multi.resume.current.heaviest";
+pub const MULTI_PUSH_DAY: &str = "multi.push.day";
+pub const MULTI_RESUME_BEHIND_SMALL: &str = "multi.resume.behind.small";
+pub const MULTI_RESUME_BEHIND_TYPICAL: &str = "multi.resume.behind.typical";
+pub const MULTI_RESUME_BEHIND_HEAVIEST: &str = "multi.resume.behind.heaviest";
+pub const MULTI_CATCHUP: &str = "multi.catchup";
+pub const MULTI_SWITCH: &str = "multi.switch";
+pub const MULTI_POLL: &str = "multi.poll";
+pub const MULTI_FORK: &str = "multi.fork";
+pub const MULTI_MR_REACH: &str = "multi.mr.reach";
+pub const MULTI_MR_VIEW: &str = "multi.mr.view";
+pub const APP_REAL_MR: &str = "app.real.mr";
+pub const MULTI_MR_MERGE: &str = "multi.mr.merge";
+pub const SERVER_START_REAL: &str = "server.start.real";
+pub const SERVER_MEMORY_REAL: &str = "server.memory.real";
+pub const APP_REAL_THREADS: &str = "app.real.threads";
+pub const APP_REAL_OPEN_SMALL: &str = "app.real.open.small";
+pub const APP_REAL_OPEN_TYPICAL: &str = "app.real.open.typical";
+pub const APP_REAL_OPEN_HEAVIEST: &str = "app.real.open.heaviest";
+pub const APP_REAL_SEARCH: &str = "app.real.search";
+pub const APP_REAL_INBOX: &str = "app.real.inbox";
+pub const APP_REAL_MRS: &str = "app.real.mrs";
+pub const APP_REAL_PROJECTS: &str = "app.real.projects";
+pub const APP_REAL_THREADS_OTHER: &str = "app.real.threads.other";
+pub const SERVER_MEMORY_READ: &str = "server.memory.read";
+pub const SERVER_FANOUT: &str = "server.fanout";
+pub const SERVER_FANOUT_CPU: &str = "server.fanout.cpu";
+pub const SERVER_FANOUT_MEMORY: &str = "server.fanout.memory";
+pub const SERVER_LIVE_FANOUT: &str = "server.live.fanout";
 
 /// What turns the large working trees' budgets enforced (ADR 0145).
 const TREES_FIXED: &str = "until the stage 1 fixes of #324 land";
 /// What turns the two sides' budgets enforced (ADR 0169).
 const SIDES_FIXED: &str = "until the end of a large change is recorded a bounded number of files a turn (#599)";
+/// What turns the real-shaped store's budgets enforced (ADR 0175).
+const REAL_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0175)";
+/// What turns the busy machine's and the CLI's budgets enforced (ADR 0178).
+const BUSY_MEASURED: &str = "until measured three times on a runner and a cloud session's machine (ADR 0178)";
+/// The busy machine's budgets that #658 found over, each until its fix.
+const BUSY_CATCH_UP: &str = "until a catch-up costs what changed, not the checkout (#671)";
+const CHURN_QUADRATIC: &str = "until a large change records in time linear in its files (#670)";
+const STORE_GROWTH: &str = "until a recording session's store stays near its transcript's size (#672)";
+const RETAINED: &str = "until recording leaves nothing held once it ends (#673)";
+const IMPORT_HELD: &str = "until an import holds no side for its length (#674)";
+/// What turns the budgets of more than one machine enforced (ADR 0180).
+const MULTI_MEASURED: &str = "until measured on the development machine, then as ADR 0175's (ADR 0180)";
+/// Where the browser's budgets on the real-shaped store are measured (ADR 0179).
+const WEB_REAL: &str = "web/e2e/real.spec.ts on the perf build, reported only until each is met (ADR 0179)";
+/// Where the hosted app's budgets on the real-shaped store are measured (ADR 0179).
+const WEB_HOSTED: &str = "web/e2e/hosted.spec.ts on the perf build, reported only until each is met (ADR 0179)";
 const MIB: u64 = 1 << 20;
+
+const fn millis(ms: u64) -> Limit {
+    Limit::Time(Duration::from_millis(ms))
+}
 
 pub const BUDGETS: &[Budget] = &[
     Budget {
@@ -170,7 +309,7 @@ pub const BUDGETS: &[Budget] = &[
         measures: "tracking a 100 MB transcript, the daemon already running",
         dev: Limit::Time(Duration::from_secs(1)),
         cloud: Limit::Time(Duration::from_secs(4)),
-        ci: Limit::Time(Duration::from_millis(2400)),
+        ci: Limit::Time(Duration::from_millis(2_400)),
         status: Status::Enforced,
     },
     Budget {
@@ -178,7 +317,7 @@ pub const BUDGETS: &[Budget] = &[
         measures: "`silt import` of a 100 MB transcript, the daemon already running",
         dev: Limit::Time(Duration::from_secs(1)),
         cloud: Limit::Time(Duration::from_secs(4)),
-        ci: Limit::Time(Duration::from_millis(2400)),
+        ci: Limit::Time(Duration::from_millis(2_400)),
         status: Status::Enforced,
     },
     Budget {
@@ -217,7 +356,7 @@ pub const BUDGETS: &[Budget] = &[
         name: DAEMON_READY,
         measures: "spawning the daemon to its first thread listing, holding every fixture (100 MB of transcript), at 100 MB/s",
         dev: Limit::Time(Duration::from_secs(1)),
-        cloud: Limit::Time(Duration::from_millis(1600)),
+        cloud: Limit::Time(Duration::from_millis(1_600)),
         ci: Limit::Time(Duration::from_secs(1)),
         status: Status::Enforced,
     },
@@ -285,11 +424,100 @@ pub const BUDGETS: &[Budget] = &[
         ci: Limit::Described("< 64 KB"),
         status: Status::Elsewhere("enforced by web/e2e/perf.spec.ts on any build"),
     },
+    // What a person sees in the browser on the real-shaped store (ADR 0179):
+    // reported by web/e2e/real.spec.ts, which prints each part against its
+    // limit. The cloud's and CI's times are the dev ones at 2.1×, as web.thread's.
+    Budget {
+        name: "web.real.load",
+        measures: "first load of All threads, 1,000+ threads: listed, settled, its DOM",
+        dev: Limit::Described("listed < 1 s, settled < 1.5 s, ≤ 20,000 nodes"),
+        cloud: Limit::Described("listed < 2.1 s, settled < 3.2 s, ≤ 20,000 nodes"),
+        ci: Limit::Described("listed < 2.1 s, settled < 3.2 s, ≤ 20,000 nodes"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.list",
+        measures: "scrolling All threads, 60 notches, and filtering it typed key by key; the sidebar's the same",
+        dev: Limit::Described("< 200 ms blocked, worst key to paint < 100 ms"),
+        cloud: Limit::Described("< 420 ms blocked, worst key to paint < 210 ms"),
+        ci: Limit::Described("< 420 ms blocked, worst key to paint < 210 ms"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.switch",
+        measures: "a click on another thread to its first rows drawn: cold, warm, rapid, and right after the heaviest (ADR 0127)",
+        dev: Limit::Described("cold < 200 ms, warm < 100 ms, worst rapid click to paint < 100 ms"),
+        cloud: Limit::Described("cold < 420 ms, warm < 210 ms, worst rapid click to paint < 210 ms"),
+        ci: Limit::Described("cold < 420 ms, warm < 210 ms, worst rapid click to paint < 210 ms"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.open",
+        measures: "the heaviest and the longest threads: drawn, settled, 100 notches up, heap, DOM, jumping to their ends",
+        dev: Limit::Described("drawn < 300 ms, settled < 1 s, < 500 ms blocked, heap < 150 MB, tab < 400 MB, top < 1 s"),
+        cloud: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 150 MB, tab < 400 MB, top < 2.1 s"),
+        ci: Limit::Described("drawn < 630 ms, settled < 2.1 s, < 1 s blocked, heap < 150 MB, tab < 400 MB, top < 2.1 s"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.changes",
+        measures: "the heaviest thread's Changes tab: its files listed and settled",
+        dev: Limit::Described("listed < 300 ms, settled < 1 s"),
+        cloud: Limit::Described("listed < 630 ms, settled < 2.1 s"),
+        ci: Limit::Described("listed < 630 ms, settled < 2.1 s"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.folder",
+        measures: "a thread in a folder of 191,000 files, 201,000 changed: its Changes counted, listed, paged, its DOM, and its expanded review",
+        dev: Limit::Described(
+            "counted < 1 s, listed < 300 ms, a page of files < 100 ms, ≤ 20,000 nodes; review settled < 1 s, tab < 400 MB",
+        ),
+        cloud: Limit::Described(
+            "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
+        ),
+        ci: Limit::Described(
+            "counted < 2.1 s, listed < 630 ms, a page of files < 210 ms, ≤ 20,000 nodes; review settled < 2.1 s, tab < 400 MB",
+        ),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.hosted",
+        measures: "the hosted app on a server holding the store, at 0, 50 and 100 ms a round trip: first load, switching, the heaviest and longest",
+        dev: Limit::Described("sidebar < 1 s, cold switch < 200 ms, warm < 100 ms, a long thread drawn < 300 ms"),
+        cloud: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
+        ci: Limit::Described("sidebar < 2.1 s, cold switch < 420 ms, warm < 210 ms, a long thread drawn < 630 ms"),
+        status: Status::Elsewhere(WEB_HOSTED),
+    },
+    Budget {
+        name: "web.real.search",
+        measures: "a word typed key by key in Search: the worst key to paint, and the last key to a result",
+        dev: Limit::Described("key < 100 ms, results < 500 ms"),
+        cloud: Limit::Described("key < 210 ms, results < 1.05 s"),
+        ci: Limit::Described("key < 210 ms, results < 1.05 s"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.live",
+        measures: "a turn streaming into a 2,000-message open thread, read and scrolled: frames, long tasks, switching away and back",
+        dev: Limit::Described("p95 frame < 33 ms, < 500 ms blocked, switch < 200 ms"),
+        cloud: Limit::Described("p95 frame < 70 ms, < 1 s blocked, switch < 420 ms"),
+        ci: Limit::Described("p95 frame < 70 ms, < 1 s blocked, switch < 420 ms"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
+    Budget {
+        name: "web.real.screens",
+        measures: "inbox, All threads, artifacts, merge requests and settings from the sidebar, and the heap over 65 switches",
+        dev: Limit::Described("each < 200 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        cloud: Limit::Described("each < 420 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        ci: Limit::Described("each < 420 ms, heap grows < 20 MB, tab < 400 MB, grows < 50 MB"),
+        status: Status::Elsewhere(WEB_REAL),
+    },
     Budget {
         name: SYNC_PUSH,
         measures: "`silt sync --once` pushing a family holding 100 MB of transcript to a server, at 100 MB/s",
         dev: Limit::Time(Duration::from_secs(1)),
-        cloud: Limit::Time(Duration::from_millis(2600)),
+        cloud: Limit::Time(Duration::from_millis(2_600)),
         ci: Limit::Time(Duration::from_secs(3)),
         status: Status::Enforced,
     },
@@ -298,7 +526,7 @@ pub const BUDGETS: &[Budget] = &[
         measures: "`silt resume` pulling that family onto another machine and restoring its session, at 100 MB/s",
         dev: Limit::Time(Duration::from_secs(1)),
         cloud: Limit::Time(Duration::from_secs(7)),
-        ci: Limit::Time(Duration::from_millis(2600)),
+        ci: Limit::Time(Duration::from_millis(2_600)),
         status: Status::Enforced,
     },
     Budget {
@@ -378,7 +606,7 @@ pub const BUDGETS: &[Budget] = &[
         measures: "a new thread's `StartSession` answered, in a 20,000-file repository with 5% modified and 2,000 untracked",
         dev: Limit::Time(Duration::from_millis(500)),
         cloud: Limit::Time(Duration::from_secs(2)),
-        ci: Limit::Time(Duration::from_millis(1300)),
+        ci: Limit::Time(Duration::from_millis(1_300)),
         status: Status::Enforced,
     },
     Budget {
@@ -410,7 +638,7 @@ pub const BUDGETS: &[Budget] = &[
         measures: "the daemon restarted on that repository, unchanged: from starting it to the agent's first Bash call after, which compares the checkout, the second time",
         dev: Limit::Time(Duration::from_millis(500)),
         cloud: Limit::Time(Duration::from_secs(2)),
-        ci: Limit::Time(Duration::from_millis(1300)),
+        ci: Limit::Time(Duration::from_millis(1_300)),
         status: Status::Enforced,
     },
     Budget {
@@ -418,7 +646,7 @@ pub const BUDGETS: &[Budget] = &[
         measures: "a new thread's `StartSession` answered, in a folder of 1 GiB of sparse files and 1,000 notes, in a repository with no commits",
         dev: Limit::Time(Duration::from_millis(500)),
         cloud: Limit::Time(Duration::from_secs(2)),
-        ci: Limit::Time(Duration::from_millis(1300)),
+        ci: Limit::Time(Duration::from_millis(1_300)),
         status: Status::Enforced,
     },
     Budget {
@@ -450,8 +678,868 @@ pub const BUDGETS: &[Budget] = &[
         measures: "the daemon restarted on that folder, unchanged: from starting it to the agent's first Bash call after, which compares the checkout, the second time",
         dev: Limit::Time(Duration::from_millis(500)),
         cloud: Limit::Time(Duration::from_secs(2)),
-        ci: Limit::Time(Duration::from_millis(1300)),
+        ci: Limit::Time(Duration::from_millis(1_300)),
         status: Status::Enforced,
+    },
+    Budget {
+        name: REAL_START_AGENT,
+        measures: "the daemon started on the real-shaped store (ADR 0175) to its thread list (`/api/threads`), median of 3 starts",
+        dev: millis(300),
+        cloud: millis(1_300),
+        ci: millis(800),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_START_FILES,
+        measures: "the same starts to a small thread's file changes (`diff/stats`), the files' side's first answer",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_SMALL,
+        measures: "a small thread's first page of messages (`history?tail=50`), the first time it's opened after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_SMALL_WARM,
+        measures: "that page the second time",
+        dev: millis(20),
+        cloud: millis(85),
+        ci: millis(52),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_TYPICAL,
+        measures: "a typical (median) thread's first page of messages, the first time it's opened after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_TYPICAL_WARM,
+        measures: "that page the second time",
+        dev: millis(20),
+        cloud: millis(85),
+        ci: millis(52),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_HEAVIEST,
+        measures: "the thread of the family with the most deltas: its first page of messages, the first time it's opened after a start",
+        dev: millis(250),
+        cloud: millis(1_100),
+        ci: millis(670),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_HEAVIEST_WARM,
+        measures: "that page the second time",
+        dev: millis(20),
+        cloud: millis(85),
+        ci: millis(52),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_OPEN_LONGEST,
+        measures: "the thread of the family with the most bytes stored: its first page of messages, the first time it's opened",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_CHANGES_SMALL,
+        measures: "a small thread's Changes tab: `diff/stats`, then its first file's diff, the first time after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_CHANGES_TYPICAL,
+        measures: "a typical thread's Changes tab, the first time after a start",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_CHANGES_HEAVIEST,
+        measures: "the heaviest thread's Changes tab, the first time after a start",
+        dev: millis(1_200),
+        cloud: millis(5_000),
+        ci: millis(3_100),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_THREADS,
+        measures: "the thread list (`/api/threads`) once threads were opened",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_PROJECTS,
+        measures: "the project list (`/api/projects`)",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SEARCH,
+        measures: "a search for a word in most threads (`/api/search`)",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(8_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SEARCH_THREADS,
+        measures: "the thread list asked while that search runs: a search holds no side (ADR 0176)",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_INBOX,
+        measures: "the inbox (`/api/inbox`)",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_MEMORY,
+        measures: "the daemon's resident memory once started and both sides answered",
+        dev: Limit::Bytes(400 * MIB),
+        cloud: Limit::Bytes(400 * MIB),
+        ci: Limit::Bytes(400 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_MEMORY_HEAVIEST,
+        measures: "its resident memory once the heaviest thread and its changes were opened",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    // A ceiling for an 8 GB machine, at any scale (ADR 0182).
+    Budget {
+        name: REAL_MEMORY_PEAK,
+        measures: "the most resident memory the daemon held at any point of a start, search included",
+        dev: Limit::Bytes(1024 * MIB),
+        cloud: Limit::Bytes(1024 * MIB),
+        ci: Limit::Bytes(1024 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    // Memory a request freed goes back within seconds (ADR 0187).
+    Budget {
+        name: REAL_MEMORY_SETTLED,
+        measures: "its resident memory 10 s after the search, with nothing more to do",
+        dev: Limit::Bytes(512 * MIB),
+        cloud: Limit::Bytes(512 * MIB),
+        ci: Limit::Bytes(512 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_SEARCH_UPGRADED,
+        measures: "the first search after updating, on the store as an older build left it: digests without placings, search rows without times (ADR 0191)",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(8_000),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_MEMORY_UPGRADED,
+        measures: "the daemon's highest resident memory on that store, until the families its digests didn't place were placed in the background",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    Budget {
+        name: REAL_IDLE,
+        measures: "CPU of the daemon with nothing more to do once a search read every family, over 10 s",
+        dev: Limit::CoreShare(0.006),
+        cloud: Limit::CoreShare(0.012),
+        ci: Limit::CoreShare(0.012),
+        status: Status::Pending(REAL_MEASURED),
+    },
+    // A busy machine, the CLI and the UI's paths around it (ADR 0178).
+    Budget {
+        name: BUSY_HOOK,
+        measures: "a hook as the agent sees it while 4 Claude Code sessions record at once on the real-shaped store, p95 of all events",
+        dev: millis(50),
+        cloud: millis(210),
+        ci: millis(130),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_HOOK_MAX,
+        measures: "the slowest hook of those 4 sessions",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_THREADS,
+        measures: "the thread list while those 4 sessions record, p95",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_OPEN,
+        measures: "a thread's first page, the first time it's opened, while those 4 sessions record, p95",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_LIVE,
+        measures: "a recording thread's first page while those 4 sessions record, p95",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_CHANGES,
+        measures: "a recording thread's Changes (`diff/stats`) while those 4 sessions record, p95",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_AGENT_EVENT,
+        measures: "the longest event of the agent's side while those 4 sessions record",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_FILES_EVENT,
+        measures: "the longest event of the files' side while those 4 sessions record",
+        dev: millis(250),
+        cloud: millis(1060),
+        ci: millis(650),
+        status: Status::Pending(BUSY_CATCH_UP),
+    },
+    Budget {
+        name: BUSY_SETTLE,
+        measures: "from the last of those sessions ending until the daemon is idle",
+        dev: millis(2000),
+        cloud: millis(8500),
+        ci: millis(5200),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_WAL,
+        measures: "the store's WAL at its largest while those 4 sessions record",
+        dev: Limit::Bytes(64 * MIB),
+        cloud: Limit::Bytes(64 * MIB),
+        ci: Limit::Bytes(64 * MIB),
+        status: Status::Pending(STORE_GROWTH),
+    },
+    Budget {
+        name: BUSY_MEMORY,
+        measures: "the most the daemon held resident (VmHWM) from its start through those 4 sessions",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: BUSY_RETAINED,
+        measures: "the daemon's resident memory once those sessions ended and it settled, over what it held before they began",
+        dev: Limit::Bytes(256 * MIB),
+        cloud: Limit::Bytes(256 * MIB),
+        ci: Limit::Bytes(256 * MIB),
+        status: Status::Pending(RETAINED),
+    },
+    Budget {
+        name: BUSY_GROWTH,
+        measures: "the data dir's growth over the transcript bytes those sessions wrote",
+        dev: Limit::Ratio(1.5),
+        cloud: Limit::Ratio(1.5),
+        ci: Limit::Ratio(1.5),
+        status: Status::Pending(STORE_GROWTH),
+    },
+    Budget {
+        name: BUSY_IDLE,
+        measures: "CPU of the daemon over 10 s once those sessions ended and it settled",
+        dev: Limit::CoreShare(0.006),
+        cloud: Limit::CoreShare(0.012),
+        ci: Limit::CoreShare(0.012),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CHURN_WAIT,
+        measures: "the longest the UI's requests wait while a person's `git checkout` rewrites 20,000 files of a watched 30,000-file checkout, a Bash call's rewrites them back, and the daemon takes both in",
+        dev: millis(100),
+        cloud: millis(420),
+        ci: millis(260),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_SETTLE,
+        measures: "from that `git checkout`, or the Bash call's after it, ending until the daemon is quiet, the longer of the two",
+        dev: millis(3000),
+        cloud: millis(12_750),
+        ci: millis(7800),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_PROMPT,
+        measures: "the agent's next prompt hook after that `git checkout`",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_TOOL,
+        measures: "a Bash call's `PostToolUse` hook when its `git checkout` rewrites those 20,000 files back",
+        dev: millis(500),
+        cloud: millis(2120),
+        ci: millis(1300),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_FILES_EVENT,
+        measures: "the longest event of the files' side through both checkouts",
+        dev: millis(250),
+        cloud: millis(1060),
+        ci: millis(650),
+        status: Status::Pending(CHURN_QUADRATIC),
+    },
+    Budget {
+        name: CHURN_MEMORY,
+        measures: "the most the daemon held resident (VmHWM) through both checkouts",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_ANSWER,
+        measures: "the daemon started on the real-shaped store with the page cache dropped, to its first answer",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_THREADS,
+        measures: "the same, to its thread list",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_PAGE,
+        measures: "the same, to a typical thread's first page",
+        dev: millis(1500),
+        cloud: millis(6380),
+        ci: millis(3900),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: START_COLD_FILES,
+        measures: "the same, to a small thread's `diff/stats`: the files' side's first answer",
+        dev: millis(3000),
+        cloud: millis(12_750),
+        ci: millis(7800),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: OPEN_COLD,
+        measures: "`silt open --no-browser` with no daemon and the page cache dropped, until the UI's page and its thread list are served",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: OPEN_WARM,
+        measures: "`silt open --no-browser` with the daemon running, until the UI's page and its thread list are served",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_LOG,
+        measures: "`silt log` on the real-shaped store, the daemon running",
+        dev: millis(200),
+        cloud: millis(850),
+        ci: millis(520),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_SHOW,
+        measures: "`silt show` of a typical thread, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_HISTORY,
+        measures: "`silt history --limit 50` of the heaviest thread, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_DIFF,
+        measures: "`silt diff` of a typical thread, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_SEARCH,
+        measures: "`silt search` for a word in most threads, the daemon running",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_LOG_NODAEMON,
+        measures: "`silt log` with no daemon running, which starts one",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_CLAUDE,
+        measures: "`silt claude` until Claude Code is started, the daemon running",
+        dev: millis(300),
+        cloud: millis(1280),
+        ci: millis(780),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_CLAUDE_NODAEMON,
+        measures: "`silt claude` until Claude Code is started, with no daemon running",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_FORK,
+        measures: "`silt fork` of a typical thread until Claude Code is started in its checkout",
+        dev: millis(1000),
+        cloud: millis(4250),
+        ci: millis(2600),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_RESUME,
+        measures: "`silt resume` of the heaviest thread until Claude Code is started in its checkout",
+        dev: millis(2000),
+        cloud: millis(8500),
+        ci: millis(5200),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: CLI_IMPORT,
+        measures: "`silt import` of a 100 MB transcript into the real-shaped store, the daemon running",
+        dev: millis(2000),
+        cloud: millis(8500),
+        ci: millis(5200),
+        status: Status::Pending(IMPORT_HELD),
+    },
+    Budget {
+        name: ACP_START,
+        measures: "a thread started from the web UI with an ACP agent whose turn takes 300 ms (`silt-fake-agent`), until its answer is on the thread's page, on the real-shaped store",
+        dev: millis(500),
+        cloud: millis(2_130),
+        ci: millis(1_300),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: ACP_PROMPT,
+        measures: "that thread's next prompt until its answer is on the page, the agent's 300 ms included",
+        dev: millis(400),
+        cloud: millis(1_700),
+        ci: millis(1_040),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: IDLE_CPU,
+        measures: "CPU of the daemon left alone for a minute on the real-shaped store, once the heaviest thread was opened",
+        dev: Limit::CoreShare(0.002),
+        cloud: Limit::CoreShare(0.004),
+        ci: Limit::CoreShare(0.004),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    Budget {
+        name: IDLE_GROWTH,
+        measures: "how much the daemon's resident memory grew over that minute",
+        dev: Limit::Bytes(8 * MIB),
+        cloud: Limit::Bytes(8 * MIB),
+        ci: Limit::Bytes(8 * MIB),
+        status: Status::Pending(BUSY_MEASURED),
+    },
+    // More than one machine, and the server (ADR 0180).
+    Budget {
+        name: MULTI_PUSH_FIRST,
+        measures: "machine A's daemon, just signed in, pushing the whole real-shaped store (ADR 0175) to a server, until the server holds every delta",
+        dev: millis(5_000),
+        cloud: millis(22_000),
+        ci: millis(13_000),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_LISTED,
+        measures: "a brand-new machine signed in to that server, from its daemon's start to listing every thread A has",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(7_800),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_SHOW_SMALL,
+        measures: "on that machine, from asking for a small thread to its first page as long as on A",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_SHOW_TYPICAL,
+        measures: "the same for a typical thread",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_SHOW_HEAVIEST,
+        measures: "the same for the heaviest thread",
+        dev: millis(2_000),
+        cloud: millis(8_700),
+        ci: millis(5_200),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_RESUME_SMALL,
+        measures: "on that machine, `silt resume` of the small thread from the same moment, until its agent starts",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_RESUME_TYPICAL,
+        measures: "the same for the typical thread",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_RESUME_HEAVIEST,
+        measures: "the same for the heaviest thread",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(7_800),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_SYNCED,
+        measures: "the brand-new machine's start to holding every delta the server has: the first sync of a whole store",
+        dev: millis(10_000),
+        cloud: millis(43_000),
+        ci: millis(26_000),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_MEMORY,
+        measures: "that machine's daemon's resident memory once it holds the whole store",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_LIVE,
+        measures: "a line A's agent writes, from its turn's end to another machine's open thread showing it, median of 10",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_RESUME_CURRENT_SMALL,
+        measures: "`silt resume` of the small thread on a machine up to date with A's last turn, A stopped",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_RESUME_CURRENT_TYPICAL,
+        measures: "the same for the typical thread",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_RESUME_CURRENT_HEAVIEST,
+        measures: "the same for the heaviest thread",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_PUSH_DAY,
+        measures: "A's daemon starting with a day's work unpushed (ADR 0180) until the server holds it",
+        dev: millis(2_000),
+        cloud: millis(8_700),
+        ci: millis(5_200),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_RESUME_BEHIND_SMALL,
+        measures: "`silt resume` of the small thread on a machine a day behind, as soon as its daemon answers",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_RESUME_BEHIND_TYPICAL,
+        measures: "the same for the typical thread",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_RESUME_BEHIND_HEAVIEST,
+        measures: "the same for the heaviest thread",
+        dev: millis(2_000),
+        cloud: millis(8_700),
+        ci: millis(5_200),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_CATCHUP,
+        measures: "that machine's start to holding the day's work",
+        dev: millis(3_000),
+        cloud: millis(13_000),
+        ci: millis(7_800),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_SWITCH,
+        measures: "the window switched to another running machine: its sidebar's requests and a thread's first page at once, until the last answers",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_POLL,
+        measures: "a daemon's CPU while All machines asks it for its threads every 3 s (ADR 0136)",
+        dev: Limit::CoreShare(0.01),
+        cloud: Limit::CoreShare(0.02),
+        ci: Limit::CoreShare(0.02),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_FORK,
+        measures: "forking the heaviest thread, on a machine that holds it",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_MR_REACH,
+        measures: "the fork's merge request, from its creation to the target's machine listing it",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_MR_VIEW,
+        measures: "the merge request's page with its diff (`/api/mrs/<id>`) on the target's machine",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_MR,
+        measures: "the same page in the hosted app, which asks a machine for it",
+        dev: millis(300),
+        cloud: millis(1_300),
+        ci: millis(780),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_MR_MERGE,
+        measures: "approving and merging that merge request on the target's machine",
+        dev: millis(1_000),
+        cloud: millis(4_300),
+        ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: SERVER_START_REAL,
+        measures: "the server restarted holding the real-shaped store, until it listens",
+        dev: millis(2_000),
+        cloud: millis(8_700),
+        ci: millis(5_200),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: SERVER_MEMORY_REAL,
+        measures: "the server's resident memory once it listens again",
+        dev: Limit::Bytes(1536 * MIB),
+        cloud: Limit::Bytes(1536 * MIB),
+        ci: Limit::Bytes(1536 * MIB),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_THREADS,
+        measures: "the hosted app's thread list for the store's owner, the first time",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_OPEN_SMALL,
+        measures: "the hosted app's first page of the small thread",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_OPEN_TYPICAL,
+        measures: "the same for the typical thread",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_OPEN_HEAVIEST,
+        measures: "the same for the heaviest thread",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_SEARCH,
+        measures: "the hosted app's search for a word in most threads",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_INBOX,
+        measures: "the hosted app's inbox",
+        dev: millis(50),
+        cloud: millis(220),
+        ci: millis(130),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_MRS,
+        measures: "the hosted app's merge requests",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_PROJECTS,
+        measures: "the hosted app's projects",
+        dev: millis(50),
+        cloud: millis(220),
+        ci: millis(130),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_THREADS_OTHER,
+        measures: "the thread list for each of two teammates, median",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: SERVER_MEMORY_READ,
+        measures: "the server's resident memory once the three people read",
+        dev: Limit::Bytes(2048 * MIB),
+        cloud: Limit::Bytes(2048 * MIB),
+        ci: Limit::Bytes(2048 * MIB),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: SERVER_FANOUT,
+        measures: "four brand-new machines pulling the whole store at once, until each holds it",
+        dev: millis(15_000),
+        cloud: millis(65_000),
+        ci: millis(39_000),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: SERVER_FANOUT_CPU,
+        measures: "the server's CPU over that pull",
+        dev: Limit::CoreShare(1.5),
+        cloud: Limit::CoreShare(3.0),
+        ci: Limit::CoreShare(3.0),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: SERVER_FANOUT_MEMORY,
+        measures: "the server's most resident memory over that pull",
+        dev: Limit::Bytes(2048 * MIB),
+        cloud: Limit::Bytes(2048 * MIB),
+        ci: Limit::Bytes(2048 * MIB),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: SERVER_LIVE_FANOUT,
+        measures: "a line on A until all four machines show it, median of 5",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
     },
 ];
 
@@ -697,7 +1785,7 @@ mod tests {
     #[test]
     fn the_summary_puts_the_dev_target_beside_another_machines_limit() {
         let shown = [budget(SYNC_PULL).expect("listed"), budget(SYNC_PUSH).expect("listed")];
-        let measured = HashMap::from([(SYNC_PULL, Measured::Time(Duration::from_millis(1300)))]);
+        let measured = HashMap::from([(SYNC_PULL, Measured::Time(Duration::from_millis(1_300)))]);
         let summary = summary(&shown, Machine::Ci, &measured, "4 cores, ext2/ext3");
         assert!(summary.contains("On 4 cores, ext2/ext3, with CI limits."), "{summary}");
         assert!(summary.contains("| `sync.pull` | 1.30 s | < 2.60 s | ✅ | < 1.00 s | ❌ |"), "{summary}");
@@ -709,7 +1797,7 @@ mod tests {
         let budget = budget(SYNC_PULL).expect("listed");
         assert_eq!(off_target(budget, Measured::Time(Duration::from_millis(900))), None);
         assert_eq!(
-            off_target(budget, Measured::Time(Duration::from_millis(1300))).as_deref(),
+            off_target(budget, Measured::Time(Duration::from_millis(1_300))).as_deref(),
             Some("off target: sync.pull measured 1.30 s, dev target < 1.00 s")
         );
     }
@@ -731,7 +1819,7 @@ mod tests {
     #[test]
     fn a_failure_names_the_budget_its_limit_and_the_measurement() {
         let budget = budget(RECORD_IMPORT).expect("listed");
-        let message = failure(budget, Machine::Dev, Measured::Time(Duration::from_millis(1500)), "32 cores, ext2/ext3");
+        let message = failure(budget, Machine::Dev, Measured::Time(Duration::from_millis(1_500)), "32 cores, ext2/ext3");
         assert_eq!(
             message,
             "over budget: record.import (tracking a 100 MB transcript, the daemon already running) \
@@ -742,8 +1830,8 @@ mod tests {
     #[test]
     fn a_limit_raised_by_half_lets_through_up_to_half_again() {
         let limit = Limit::Time(Duration::from_secs(1)).raised(50);
-        assert_eq!(verdict(limit, Measured::Time(Duration::from_millis(1490))), Verdict::Within);
-        assert_eq!(verdict(limit, Measured::Time(Duration::from_millis(1500))), Verdict::Over);
+        assert_eq!(verdict(limit, Measured::Time(Duration::from_millis(1_490))), Verdict::Within);
+        assert_eq!(verdict(limit, Measured::Time(Duration::from_millis(1_500))), Verdict::Over);
         assert_eq!(verdict(Limit::Ratio(1.5).raised(50), Measured::Ratio(2.25)), Verdict::Within);
         assert_eq!(Limit::CoreShare(0.001).raised(0), Limit::CoreShare(0.001));
     }

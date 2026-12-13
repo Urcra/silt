@@ -1,5 +1,13 @@
 import { useContext, useEffect, useMemo, useState } from 'react'
-import { api, type AutoView, type HistoryEntry, type QuestionAsked, type QuestionView, type StoredMedia } from '../api'
+import {
+  api,
+  historyImageUrl,
+  type AutoView,
+  type HistoryEntry,
+  type QuestionAsked,
+  type QuestionView,
+  type StoredMedia,
+} from '../api'
 import { ArtifactActions } from '../artifactActions'
 import { entryMedia, formatOf, sizeOf, thumbSrc } from '../mediaInfo'
 import { AudioPlayer } from './Audio'
@@ -12,27 +20,26 @@ import { useNow } from '../now'
 import { Button, Icon, Kbd, Spinner, Tag, type Tone, cx } from '../ui'
 import { changeOf } from '../edits'
 import { EditCard } from './EditCard'
+import { Fold } from './Fold'
 import { Markdown } from './Markdown'
 import { linesOf, useWhole } from '../wholeEntry'
 
 /** A picture or a video a prompt or a tool carried, small, opening in the viewer (ADR 0121); a sound plays in place. */
-export function ImageThumb({ entry: given, from }: { entry: HistoryEntry; from: string }) {
+export function ImageThumb({ entry, from }: { entry: HistoryEntry; from: string }) {
   const [open, setOpen] = useState<{ at?: number } | null>(null)
   const thread = useContext(ArtifactActions)?.thread
-  // A page of history leaves the picture out; it's read once its row is drawn.
-  const entry = useWhole(given, true)
   const image = entry.image
   if (!image) return null
-  if (!image.data && !image.stored && entry.cut)
-    return (
-      <span aria-busy="true" aria-label={`an image ${from}`} className="block h-24 w-40 animate-pulse rounded-md bg-surface-2" />
-    )
   if (image.stored?.kept_on)
     return <KeptElsewhere machine={image.stored.kept_on} facts={keptFacts(image.media_type, image.stored, from)} />
-  const media = entryMedia(thread, image, image.stored?.name ?? `An image ${from}`)
+  // A page of history leaves the picture out; the browser reads it by its URL once it's in view, outside the page's
+  // memory, rather than the page reading each entry whole as its row is drawn.
+  const cut =
+    !image.data && !image.stored && entry.cut && thread ? historyImageUrl(thread, entry.index, entry.time_ms) : undefined
+  const media = entryMedia(thread, image, image.stored?.name ?? `An image ${from}`, cut)
   if (!media) return <span className="text-2xs text-fg-2">An image too large to show here ({image.media_type})</span>
-  const size = image.stored ? image.stored.size : (image.data.length * 3) / 4
-  const facts = `${formatOf(image.media_type)} · ${image.stored ? sizeOf(size) : imageSize(image.data)} · ${from}`
+  const size = image.stored ? image.stored.size : cut ? entry.cut!.bytes : (image.data.length * 3) / 4
+  const facts = `${formatOf(image.media_type)} · ${image.stored || cut ? sizeOf(size) : imageSize(image.data)} · ${from}`
   if (media.kind === 'audio')
     return (
       <figure className="flex w-fit max-w-full flex-col gap-1" data-testid="prompt-audio">
@@ -63,6 +70,8 @@ export function ImageThumb({ entry: given, from }: { entry: HistoryEntry; from: 
           <img
             src={image.stored && thread ? thumbSrc(thread, image.stored.blob, image.stored.previews) : media.src}
             alt={media.title}
+            loading="lazy"
+            decoding="async"
             className="block max-h-44 max-w-[320px] object-contain"
           />
         )}
@@ -247,16 +256,20 @@ export function ProposedPlan({ step }: { step: ToolStep }) {
   const plan = proposedPlan(step.call!) ?? ''
   const heading = /^#+\s*(.+)$/m.exec(plan)?.[1]
   return (
-    <details className="group/plan rounded-md border border-line bg-elevated text-xs">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5">
-        <Icon name="chevronRight" className="h-3 w-3 shrink-0 text-fg-2 transition-transform group-open/plan:rotate-90" />
-        <span className="text-fg-2">Proposed a plan</span>
-        {heading && <span className="min-w-0 truncate text-fg-1">{heading}</span>}
-      </summary>
+    <Fold
+      className="group/plan rounded-md border border-line bg-elevated text-xs"
+      summary={
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5">
+          <Icon name="chevronRight" className="h-3 w-3 shrink-0 text-fg-2 transition-transform group-open/plan:rotate-90" />
+          <span className="text-fg-2">Proposed a plan</span>
+          {heading && <span className="min-w-0 truncate text-fg-1">{heading}</span>}
+        </summary>
+      }
+    >
       <div className="border-t border-line-subtle px-3.5 py-2.5 text-sm">
         <Markdown text={plan} />
       </div>
-    </details>
+    </Fold>
   )
 }
 

@@ -130,10 +130,11 @@ test('a WSL distribution says how it stands as it comes up, and why it couldn’
 
 test('machine dates in date-first locales do not get an ago suffix', () => {
   const date = Date.now() - 31 * 86_400_000
-  const original = Date.prototype.toLocaleDateString
-  const locale = vi.spyOn(Date.prototype, 'toLocaleDateString').mockImplementation(function (this: Date, _locales, options) {
-    return original.call(this, 'fr-FR', options)
-  })
+  // `format` is a getter giving a bound function: every formatter formats as a French one does.
+  const french = new Intl.DateTimeFormat('fr-FR', { month: 'short', day: 'numeric' }).format
+  const locale = vi
+    .spyOn(Intl.DateTimeFormat.prototype as unknown as Record<'format', object>, 'format', 'get')
+    .mockReturnValue(french)
 
   try {
     show([THIS, { ...VPS, state: 'failed', reason: 'Unavailable', since: date }], 'native')

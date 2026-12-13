@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE deltas SET data = x'' WHERE family_id = ? AND seq > ? AND seq <= ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "0c5db3654b7f2c36cc9ea12445a8043f66cae3af4704ecef6636db3b8e832fcd"
+}

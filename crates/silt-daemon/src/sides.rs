@@ -96,8 +96,13 @@ impl Reach {
     }
 
     /// Has that side do `job` in a turn of its own, without waiting for it.
-    pub(crate) fn send(&self, job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static) {
-        let _ = self.events.send(Event::Job(Box::new(job)));
+    /// `name` is what the daemon's log calls its turn.
+    pub(crate) fn send(
+        &self,
+        name: &'static str,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static,
+    ) {
+        let _ = self.events.send(Event::Job { name, job: Box::new(job) });
     }
 
     /// Has that side do `job` in a turn of its own, and waits for what it
@@ -105,14 +110,16 @@ impl Reach {
     /// side asking the agent's.
     pub(crate) async fn call<T: Send + 'static>(
         &self,
+        name: &'static str,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
-        self.call_holding(None, job).await
+        self.call_holding(name, None, job).await
     }
 
     /// [`Self::call`], once that side holds `family`, which the job reads.
     async fn call_holding<T: Send + 'static>(
         &self,
+        name: &'static str,
         family: Option<FamilyId>,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
@@ -126,8 +133,8 @@ impl Reach {
             })
         });
         let _ = self.events.send(match family {
-            Some(family) => Event::JobFor { family, job },
-            None => Event::Job(job),
+            Some(family) => Event::JobFor { family, name, job },
+            None => Event::Job { name, job },
         });
         answer.await.map_err(|_| CoreError::Invalid("the daemon is stopping".into()))
     }
@@ -171,17 +178,25 @@ impl Core {
 
     /// Has the files' side do `job`: in a turn of its own once it gets to
     /// it, or here and now in a process with one side. Never waited for.
-    pub(crate) async fn send_files(&mut self, job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static) {
+    pub(crate) async fn send_files(
+        &mut self,
+        name: &'static str,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static,
+    ) {
         match (self.side, &self.other) {
-            (Some(Side::Agent), Some(files)) => files.send(job),
+            (Some(Side::Agent), Some(files)) => files.send(name, job),
             _ => job(self).await,
         }
     }
 
     /// Has the agent's side do `job`, without waiting for it.
-    pub(crate) async fn send_agent(&mut self, job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static) {
+    pub(crate) async fn send_agent(
+        &mut self,
+        name: &'static str,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, ()> + Send + 'static,
+    ) {
         match (self.side, &self.other) {
-            (Some(Side::Files), Some(agent)) => agent.send(job),
+            (Some(Side::Files), Some(agent)) => agent.send(name, job),
             _ => job(self).await,
         }
     }
@@ -191,9 +206,10 @@ impl Core {
     /// deltas, in the middle of work on files.
     pub(crate) async fn on_agent<T: Send + 'static>(
         &mut self,
+        name: &'static str,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
-        self.on_agent_holding(None, job).await
+        self.on_agent_holding(name, None, job).await
     }
 
     /// [`Self::on_agent`] for what reads `family` there: the agent's side
@@ -201,20 +217,22 @@ impl Core {
     /// is what says where a turn ended.
     pub(crate) async fn on_agent_reading<T: Send + 'static>(
         &mut self,
+        name: &'static str,
         family: FamilyId,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
-        self.on_agent_holding(Some(family), job).await
+        self.on_agent_holding(name, Some(family), job).await
     }
 
     async fn on_agent_holding<T: Send + 'static>(
         &mut self,
+        name: &'static str,
         family: Option<FamilyId>,
         job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
     ) -> Result<T, CoreError> {
         match (self.side, &self.other) {
             (Some(Side::Files), Some(agent)) => {
-                let done = agent.call_holding(family, job).await?;
+                let done = agent.call_holding(name, family, job).await?;
                 // What it wrote is taken in before going on from it.
                 Box::pin(self.catch_up_with_store()).await?;
                 Ok(done)
@@ -227,20 +245,24 @@ impl Core {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    use silt_crdt::InodeKind;
 
     use serde_json::json;
-    use silt_log::{ConvOp, Delta, Op, TurnMark};
+    use silt_log::{ConvOp, Delta, GitOp, Op, TurnMark};
     use silt_store::Store;
     use silt_types::{ActorId, DeltaSpan, FamilyId, ThreadId};
 
     use super::*;
+    use crate::activity::Left;
     use crate::capture_lock::CaptureLock;
     use crate::core::Views;
     use crate::front::FrontDoor;
     use crate::protocol::{Request, Response};
     use crate::route::{Door, Doors};
     use crate::server::turn;
+    use std::collections::HashMap;
 
     pub(crate) const SESSION: &str = "s1";
 
@@ -400,6 +422,11 @@ pub(crate) mod tests {
             while quiet < 10 {
                 let busy = self.agent_turns().await + self.files_turns().await > 0
                     || !self.files.first_captures.is_empty()
+                    // What waits for a family, which loads off the loop for
+                    // however long a busy machine takes.
+                    || !self.files.commits_waiting.is_empty()
+                    || !self.files.waiting.is_empty()
+                    || !self.agent.waiting.is_empty()
                     || self.files.checkouts.keys().any(|checkout| self.files.files.pending(*checkout));
                 quiet = if busy { 0 } else { quiet + 1 };
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -518,15 +545,87 @@ pub(crate) mod tests {
             assert_eq!(pair.agent_turns().await, 1);
             assert!(!answered(&mut prompt), "it waits for what it asked of its checkout");
 
-            // As when it has waited as long as a prompt does.
+            // As when it has waited as long as a hook does.
             let waited = *pair.agent.parked.keys().next().expect("the hook waits");
-            pair.agent.waited_enough(waited).await;
+            pair.agent.waited_enough(waited, SESSION.to_owned()).await;
             assert!(answered(&mut prompt));
             assert_eq!(pair.since(before), ["prompt"]);
 
             pair.settle().await;
             assert_eq!(pair.since(before), ["prompt", "created meanwhile.txt"], "what's recorded late shows under the new turn");
             assert!(pair.agent.parked.is_empty());
+            pair.agree().await;
+        });
+    }
+
+    /// A tool's end waits no longer than a hook does for a large change
+    /// still being recorded (#717): what's recorded after its mark is still
+    /// the tool's.
+    #[test]
+    fn a_tools_end_goes_ahead_of_a_large_change_and_its_changes_stay_its() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let mut prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            assert!(answered(&mut prompt));
+            let mut started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            pair.settle().await;
+            assert!(answered(&mut started));
+
+            let before = pair.log().len();
+            std::fs::write(pair.root.join("made.txt"), "by the tool\n").expect("writes");
+            let mut ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            assert_eq!(pair.agent_turns().await, 1);
+            assert!(!answered(&mut ended), "it waits for what it asked of its checkout");
+
+            // As when the files' side says it's recording a large change.
+            let checkout = *pair.agent.checkouts.keys().next().expect("a checkout");
+            pair.agent.behind.say(HashMap::from([(checkout, Left { files: 20_000, first_scan: false })]));
+            let waited = *pair.agent.parked.keys().next().expect("the hook waits");
+            pair.agent.waited_enough(waited, SESSION.to_owned()).await;
+            assert!(answered(&mut ended));
+            assert_eq!(pair.since(before), ["finished t1"]);
+            pair.agent.behind.say(HashMap::new());
+
+            pair.settle().await;
+            assert_eq!(pair.since(before), ["finished t1", "created made.txt"]);
+            let made = pair.log()[before..].iter().find(|delta| matches!(delta.op, Op::Create { .. })).cloned().expect("made");
+            assert!(
+                matches!(&made.author, silt_log::Author::Agent { tool_use_id: Some(tool), .. } if tool == "t1"),
+                "the tool's, though recorded after its end: {:?}",
+                made.author
+            );
+            assert!(pair.agent.parked.is_empty());
+            pair.agree().await;
+        });
+    }
+
+    /// Without a large change, a tool's end waits for its scan however
+    /// long the files' side takes to get to it, so the agent's next tool
+    /// can't change the files before they're recorded as this one's.
+    #[test]
+    fn a_tools_end_waits_for_its_scan_when_no_large_change_is_being_recorded() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let mut prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            pair.settle().await;
+            assert!(answered(&mut prompt));
+            let mut started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            pair.settle().await;
+            assert!(answered(&mut started));
+
+            let before = pair.log().len();
+            std::fs::write(pair.root.join("made.txt"), "by the tool\n").expect("writes");
+            let mut ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            assert_eq!(pair.agent_turns().await, 1);
+            let waited = *pair.agent.parked.keys().next().expect("the hook waits");
+            pair.agent.waited_enough(waited, SESSION.to_owned()).await;
+            assert!(!answered(&mut ended), "it still waits for its scan");
+            assert!(pair.since(before).is_empty());
+
+            pair.settle().await;
+            assert!(answered(&mut ended));
+            assert_eq!(pair.since(before), ["created made.txt", "finished t1"], "the mark comes after what it marks");
             pair.agree().await;
         });
     }
@@ -660,6 +759,168 @@ pub(crate) mod tests {
             let family = pair.agent.families.get(&pair.family).expect("held");
             let paths = family.thread_view(pair.thread).paths().len();
             assert_eq!(paths, 1 + 2 * 6, "every file made is recorded once");
+        });
+    }
+
+    #[test]
+    fn a_commit_is_recorded_once_its_family_is_loaded_rather_than_in_the_tick() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            pair.settle().await;
+            pair.files.check_commits().await.expect("checks");
+            std::fs::write(pair.root.join("README.md"), "more\n").expect("writes");
+            git(&pair.root, &["add", "."]);
+            git(&pair.root, &["commit", "-q", "-m", "more"]);
+            // As a daemon that started since knows the family: by its clone.
+            pair.files.families.know(pair.family, Some(pair.root.clone()));
+            pair.files.let_go(pair.family);
+            assert!(!pair.files.families.is_loaded(&pair.family));
+
+            pair.files.check_commits().await.expect("checks");
+            assert!(!pair.files.families.is_loaded(&pair.family), "the tick doesn't wait for the family to load");
+            pair.settle().await;
+            let commits = pair.log().iter().filter(|delta| matches!(delta.op, Op::Git(GitOp::Committed { .. }))).count();
+            assert_eq!(commits, 1, "recorded in a turn of its own once the family was loaded");
+            assert!(pair.files.commits_waiting.is_empty());
+        });
+    }
+
+    /// Has the session's tool write `name`, and waits for it to be recorded.
+    async fn tool_writes(pair: &mut Pair, tool: &str, name: &str) {
+        let _started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": tool}));
+        std::fs::write(pair.root.join(name), format!("{name}\n")).expect("writes");
+        let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": tool}));
+        pair.settle().await;
+    }
+
+    /// Ages every file the checkout records an hour, on disk and in its
+    /// entries, so a rescan takes them as settled.
+    fn age(pair: &mut Pair) {
+        let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let checkout = pair.files.checkouts.values_mut().next().expect("a checkout");
+        let paths: Vec<String> = checkout.bridge.entries().keys().cloned().collect();
+        for path in paths {
+            let file = std::fs::File::options().write(true).open(pair.root.join(&path)).expect("opens");
+            file.set_modified(past).expect("ages");
+            let stat = silt_os::FileStat::of(&file.metadata().expect("stats"));
+            checkout.bridge.refresh(&path, stat.size, stat.mtime_ns);
+        }
+    }
+
+    /// Keeps the family's digest on the files' side, as a daemon that ran
+    /// before left it, and lets go of the family.
+    async fn leave_digested(pair: &mut Pair) {
+        // What a watcher heard of the files aged is taken while it's held.
+        pair.settle().await;
+        pair.files.families.know(pair.family, Some(pair.root.clone()));
+        let position = pair.files.log.position(pair.family).await.unwrap_or(-1);
+        pair.files.keep_digest(pair.family, position).await.expect("keeps its digest");
+        pair.files.let_go(pair.family);
+        assert!(!pair.files.families.is_loaded(&pair.family));
+    }
+
+    /// Rescans the whole checkout, as a start or a poll does, in a turn of
+    /// the files' side; what it leaves for later is left.
+    async fn rescan(pair: &mut Pair) {
+        let checkout = *pair.files.checkouts.keys().next().expect("a checkout");
+        pair.files.changed(checkout, vec![pair.root.clone()], Instant::now(), true).await;
+    }
+
+    fn files_of(pair: &Pair) -> Vec<String> {
+        let family = pair.agent.families.get(&pair.family).expect("held");
+        let view = family.thread_view(pair.thread);
+        let paths = view.paths();
+        paths
+            .iter()
+            .filter(|(_, inode)| view.tree().kind(**inode) == Some(InodeKind::File))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_rescan_that_finds_the_checkout_as_recorded_loads_no_family() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            tool_writes(&mut pair, "t1", "made.txt").await;
+            age(&mut pair);
+            leave_digested(&mut pair).await;
+            let before = pair.log().len();
+
+            rescan(&mut pair).await;
+            assert!(!pair.files.families.is_loaded(&pair.family), "nothing on disk differs from its entries");
+            assert_eq!(pair.log().len(), before);
+        });
+    }
+
+    #[test]
+    fn a_file_written_again_as_it_was_recorded_is_looked_at_with_the_family_and_records_nothing() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            tool_writes(&mut pair, "t1", "made.txt").await;
+            age(&mut pair);
+            leave_digested(&mut pair).await;
+            let before = pair.log().len();
+
+            std::fs::write(pair.root.join("made.txt"), "made.txt\n").expect("writes the same again");
+            rescan(&mut pair).await;
+            pair.settle().await;
+            assert!(pair.files.families.is_loaded(&pair.family), "its time differs from its entry: looked at with the family");
+            assert_eq!(pair.log().len(), before, "the same bytes: no change");
+        });
+    }
+
+    /// The thread's files after a rescan of a checkout whose `gone.txt`
+    /// went from disk and from its entries, the family held or not.
+    async fn rescan_without_an_entry(held: bool) -> (Vec<String>, bool) {
+        let mut pair = Pair::start().await;
+        let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write them"}));
+        tool_writes(&mut pair, "t1", "kept.txt").await;
+        tool_writes(&mut pair, "t2", "gone.txt").await;
+        age(&mut pair);
+        if held {
+            pair.settle().await;
+        } else {
+            leave_digested(&mut pair).await;
+        }
+        std::fs::remove_file(pair.root.join("gone.txt")).expect("removes");
+        pair.files.checkouts.values_mut().next().expect("a checkout").bridge.record_removed("gone.txt");
+        rescan(&mut pair).await;
+        pair.settle().await;
+        (files_of(&pair), pair.files.families.is_loaded(&pair.family))
+    }
+
+    #[test]
+    fn a_file_of_the_thread_its_entries_dont_list_is_looked_at_with_the_family() {
+        on_a_deep_stack(|| async {
+            let (unheld, loaded) = rescan_without_an_entry(false).await;
+            assert!(loaded, "the thread's files aren't its entries: looked at with the family");
+            assert_eq!(unheld, rescan_without_an_entry(true).await.0, "as a rescan with the family held finds it");
+        });
+    }
+
+    #[test]
+    fn a_core_without_a_daemon_looks_at_a_rescan_with_its_family_as_before() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
+            tool_writes(&mut pair, "t1", "made.txt").await;
+            age(&mut pair);
+            leave_digested(&mut pair).await;
+            std::fs::write(pair.root.join("made.txt"), "changed\n").expect("writes");
+
+            // A hook's core, as without a daemon: no loader, so no family is
+            // ever left unloaded and the rescan is as it always was.
+            let store = pair.files.store.clone();
+            let record = store.sessions().await.expect("reads").into_iter().next().expect("the session");
+            let ahead = crate::core::Ahead { compares: true, records: true };
+            let data = pair.files.data_dir.clone();
+            let mut hook = Core::for_session(store, ActorId(9), &data, record, ahead).await.expect("loads");
+            assert!(!hook.unheld(pair.family));
+            let checkout = *hook.checkouts.keys().next().expect("a checkout");
+            let changes = hook.list_changes(checkout, vec![pair.root.clone()]).await.expect("lists");
+            assert!(changes.worklist.contains(&"made.txt".to_owned()), "{:?}", changes.worklist);
         });
     }
 }

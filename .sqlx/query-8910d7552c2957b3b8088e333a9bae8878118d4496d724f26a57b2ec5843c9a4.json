@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT entry FROM history_entries WHERE thread_id = ? AND idx < ? AND task = 1 ORDER BY idx",
+  "describe": {
+    "columns": [
+      {
+        "name": "entry",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "history_entries",
+            "name": "entry"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8910d7552c2957b3b8088e333a9bae8878118d4496d724f26a57b2ec5843c9a4"
+}

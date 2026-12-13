@@ -7,6 +7,7 @@ import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Page, expect, test } from '@playwright/test'
 import { chip, pick, runFixture, teardown } from './fixture'
+import { settled, trackRequests } from './settled'
 
 const SILT = join(import.meta.dirname, '..', '..', 'target', 'debug', 'silt')
 
@@ -45,9 +46,10 @@ const VARIANTS = [
 async function open(page: Page, path: string) {
   const origin = new URL(world.alice).origin
   await page.clock.setFixedTime(started)
+  trackRequests(page)
   await page.goto(world.alice)
   await page.goto(`${origin}${path}`)
-  await page.waitForLoadState('networkidle')
+  await settled(page)
 }
 
 /**
@@ -73,6 +75,7 @@ async function shoot(page: Page, name: string, ready: (page: Page) => Promise<vo
     await page.setViewportSize({ width: variant.width, height: variant.height })
     await page.emulateMedia({ colorScheme: variant.colorScheme, reducedMotion: 'reduce' })
     await ready(page)
+    await settled(page)
     await expect(page).toHaveScreenshot(`${name}-${variant.name}.png`, {
       ...shotOptions(page),
       // The embedded type specimen rasterizes its own font slightly differently across machines.
@@ -196,7 +199,7 @@ test("a theme's file edited while the page is open restyles it (ADR 0098)", asyn
     await pickThemes(page, { ...NOUS, light: 'live-edit' })
     await expect.poll(bg).toBe('#fafafa')
     write('#eef4ff')
-    await expect.poll(bg, { timeout: 10_000 }).toBe('#eef4ff')
+    await expect.poll(bg).toBe('#eef4ff')
   } finally {
     await pickThemes(page, NOUS)
     rmSync(file, { force: true })
@@ -241,7 +244,7 @@ test('a theme that ships its own font loads it from its folder (ADR 0099)', asyn
   try {
     await pickThemes(page, { ...NOUS, light: 'shipped' })
     await page.reload()
-    await page.waitForLoadState('networkidle')
+    await settled(page)
     const loaded = await page.evaluate(async () => {
       await document.fonts.load('italic 100 16px "Shipped Mono"')
       return document.fonts.check('italic 100 16px "Shipped Mono"')
@@ -378,17 +381,19 @@ test("a thread's files waiting for content (ADR 0146)", async ({ page }) => {
   // What the daemon's Handoff section says of the same files: what's only on desktop, which is handing them off.
   const onDesktop = ['assets/audio/farewell.wav', 'assets/textures/credits_8k.exr', 'build/game.pak', 'locale/farewell.de.ftl']
   const files = waiting.filter((file) => onDesktop.includes(file.path)).map(({ path, size }) => ({ path, size }))
-  await page.route('**/api/threads/*/handoff', (route) =>
-    route.fulfill({
-      json: {
-        only_on: [
-          { device: 'alice', here: true, files: [], size: 0, handing_off: false },
-          { device: 'desktop', here: false, files, size: (2150 + 388) * MB, handing_off: true },
-        ],
-        run: null,
-      },
-    }),
-  )
+  const handoff = {
+    only_on: [
+      { device: 'alice', here: true, files: [], size: 0, handing_off: false },
+      { device: 'desktop', here: false, files, size: (2150 + 388) * MB, handing_off: true },
+    ],
+    run: null,
+  }
+  await page.route('**/api/threads/*/handoff', (route) => route.fulfill({ json: handoff }))
+  // A thread's opening reads them in the files' side's answer (ADR 0195).
+  await page.route('**/api/threads/*/opened/files', async (route) => {
+    const answered = await route.fetch()
+    route.fulfill({ json: { ...(await answered.json()), waiting, handoff } })
+  })
   await open(page, `/t/${world.thread}`)
   await page.setViewportSize({ width: 1440, height: 900 })
   const note = page.getByRole('note').filter({ hasText: 'wait for their content' })

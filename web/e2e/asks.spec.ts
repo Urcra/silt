@@ -67,7 +67,7 @@ test("an agent asks another, and the ask's card, the asked thread and its report
   // Once the turn ends, its card folds into what the agent did, as a subagent's does.
   await expect(page.getByText('Done: Ask agent other: Review src/main.rs')).toBeVisible({ timeout: 30_000 })
   const worked = page.locator('summary', { hasText: 'Worked' }).first()
-  await expect(worked).toBeVisible({ timeout: 15_000 })
+  await expect(worked).toBeVisible()
   const card = page.getByTestId('ask')
   if (!(await card.isVisible())) await worked.click()
   await expect(card).toBeVisible()
@@ -111,6 +111,10 @@ test('the person stops an ask that runs past its caller, from the strip above th
   await expect(strip).toBeVisible({ timeout: 30_000 })
   await expect(strip).toContainText('Fake other')
   // Its caller's turn is over, but a running ask stays in sight outside the turn's fold, as a running subagent does.
+  // The fold draws what it holds once it's opened.
+  const worked = page.getByTestId('worked').first()
+  await worked.locator(':scope > summary').click()
+  await expect(worked.locator(':scope > div')).toBeVisible()
   await expect(page.getByTestId('worked').getByTestId('ask')).toHaveCount(0)
   await page
     .getByTestId('ask')
@@ -121,7 +125,7 @@ test('the person stops an ask that runs past its caller, from the strip above th
   await strip.getByRole('button', { name: 'Stop Fake other' }).click()
   await expect(strip).toBeHidden()
   // Its caller is told, which wakes it; the ask's card is then in the earlier turn's fold.
-  await expect(page.getByText(/ended without a report: you stopped it/)).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText(/ended without a report: you stopped it/)).toBeVisible()
   const card = page.getByTestId('ask')
   for (const fold of await page.locator('summary', { hasText: 'Worked' }).all()) {
     if (await card.isVisible()) break
@@ -142,6 +146,6 @@ test("a workspace's rules say whether agents may ask other agents, and save", as
   await rules.getByText('Agents asking other agents').scrollIntoViewIfNeeded()
   await picture(page, '5-rules')
   await rules.getByRole('radio', { name: 'Never' }).click()
-  await expect(rules).toContainText('Never', { timeout: 10_000 })
+  await expect(rules).toContainText('Never')
   await expect(rules.getByRole('radio', { name: 'Never' })).toHaveAttribute('aria-checked', 'true')
 })

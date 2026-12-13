@@ -10,6 +10,7 @@ import {
   type SandboxChoice,
   type WorkspaceView,
 } from './api'
+import { readLive } from './agentStatus'
 import { keys } from './query'
 import { hosted } from './served'
 
@@ -148,7 +149,7 @@ export function useSandboxChoice(thread: string) {
   const queries = useQueryClient()
   const query = useQuery({
     queryKey: keys.sandboxChoice(thread),
-    queryFn: () => api.live(thread).then((live) => live.sandbox ?? null),
+    queryFn: () => readLive(thread).then((live) => live.sandbox ?? null),
     enabled: !hosted(),
   })
   const set = (choice: SandboxChoice | null) =>

@@ -40,6 +40,8 @@ When this machine is signed in to a server, search covers every thread you can s
 
 Hits are grouped by thread, with the turn they're from and whether they came before the agent compacted its context. The web UI's search shows the filters as chips.
 
+Search finds what was said, the agent's thinking, its tool calls and their output. A call or an output longer than 16 KiB is found by its distinct lines, and past that by its first 12 KiB and its last 4 KiB, where a command's errors and a test run's summary are; the thread still holds all of it ([ADR 0184](../adr/0184-a-recording-sessions-store-stays-under-its-transcript.md)).
+
 To see who else is working on something right now:
 
 ```sh

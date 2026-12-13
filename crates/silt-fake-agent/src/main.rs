@@ -14,7 +14,7 @@
 //! edit and a read, `Ponder long` for half a minute. A prompt saying `Later` makes it say more once the prompt was
 //! answered, as an agent going on by itself, without saying it works or
 //! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Detached` makes it leave a shell running and read
-//! it once the turn is over, as Copilot does; `Forgotten` leaves a real process,
+//! it once the turn is over, as Copilot does (once `FAKE_GO_ON_WHEN`'s file is there, when set); `Forgotten` leaves a real process,
 //! `silt-fake-agent keep-running <cwd>`, in one it never reads. With `FAKE_ACP_CRASH` set it dies on a prompt; with
 //! `FAKE_ACP_HANG` it never answers at all, as an agent stuck starting.
 //! `Screenshot` runs a tool whose output is a 1×1 PNG.
@@ -598,6 +598,14 @@ async fn agent() -> Result<()> {
                         notify(&worker, &session, SessionUpdate::AgentMessageChunk(text("Went on by itself.")))?;
                     }
                     if detached {
+                        // With `FAKE_GO_ON_WHEN`, not before that file is there: a test
+                        // that acts before the agent goes on says when, however long
+                        // it takes a busy machine to get there.
+                        if let Some(when) = std::env::var_os("FAKE_GO_ON_WHEN") {
+                            while !std::path::Path::new(&when).exists() {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
+                        }
                         // As Copilot does once the shell ends: it reads it first.
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         let read = ToolCall::new("read-1", "Reading shell output")

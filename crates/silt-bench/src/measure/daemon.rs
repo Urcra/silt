@@ -227,7 +227,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Exn<BenchEr
 }
 
 /// The share of a core the daemon uses once it has settled after starting.
-fn idle(daemon: &Daemon) -> Result<f64, Exn<BenchError>> {
+pub(super) fn idle(daemon: &Daemon) -> Result<f64, Exn<BenchError>> {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     let mut quiet = 0;
     while quiet < 2 && Instant::now() < deadline {
@@ -248,7 +248,7 @@ fn cpu_share(pid: u32, over: Duration) -> Result<f64, Exn<BenchError>> {
 /// CPU time the process's threads have run, in nanoseconds. Clock ticks of
 /// `/proc/<pid>/stat` are 10 ms, a tenth of the whole budget over its
 /// window, so each thread's `schedstat` is summed instead.
-pub(super) fn cpu_ns(pid: u32) -> Result<u64, Exn<BenchError>> {
+pub(crate) fn cpu_ns(pid: u32) -> Result<u64, Exn<BenchError>> {
     let failed = || BenchError("cannot read the daemon's CPU time".into());
     let mut total = 0;
     for task in fs::read_dir(format!("/proc/{pid}/task")).or_raise(failed)? {

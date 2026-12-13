@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use silt_crdt::CausalError;
 use silt_crdt::{InodeId, InodeKind, Parent};
 use silt_log::{Author, Base, BaseText, Content, Delta, Family, FileView, LogError, Op, ViewKey};
-use silt_types::{ActorId, BlobHash, Frontier, GitOid, ThreadId};
+use silt_types::{ActorId, BlobHash, DeltaId, Frontier, GitOid, ThreadId};
 
 use crate::diff::text_edits;
 use crate::policy::TEXT_LIMIT;
@@ -113,15 +114,20 @@ pub enum BridgeError {
 /// Keeps one checkout and its thread's family in step (ADR 0008).
 ///
 /// Disk changes become deltas based on the version the disk last matched,
-/// so they merge with concurrent changes instead of overwriting them. Each
-/// file's text edits come from an actor derived from the checkout and the
-/// file, which keeps every actor's deltas a causal chain even though files
-/// are based on different versions.
+/// so they merge with concurrent changes instead of overwriting them. A
+/// file nothing else changed since is edited from the thread's head, by the
+/// checkout's actor; one changed concurrently is edited from the version the
+/// disk last matched, by an actor derived from the checkout and the file,
+/// which keeps every actor's deltas a causal chain even though files are
+/// based on different versions.
 #[derive(Debug, Clone)]
 pub struct Bridge {
     actor: ActorId,
     thread: ThreadId,
     entries: BTreeMap<String, DiskEntry>,
+    /// The paths `entries` has each inode at, as reconciling looks files up
+    /// by inode: listing them for each batch cost the checkout's size.
+    on_disk: HashMap<InodeId, Vec<String>>,
     /// The thread's paths as last listed, and the view they were listed in.
     /// Listing them walks the whole tree, so recording a batch of new files
     /// listed them again for each: in a checkout of 50,000 files, 35 ms a
@@ -131,7 +137,47 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn new(actor: ActorId, thread: ThreadId, entries: BTreeMap<String, DiskEntry>) -> Self {
-        Self { actor, thread, entries, paths: None }
+        let mut on_disk: HashMap<InodeId, Vec<String>> = HashMap::with_capacity(entries.len());
+        for (path, entry) in &entries {
+            on_disk.entry(entry.inode).or_default().push(path.clone());
+        }
+        Self { actor, thread, entries, on_disk, paths: None }
+    }
+
+    fn insert_entry(&mut self, path: &str, entry: DiskEntry) {
+        let inode = entry.inode;
+        if let Some(old) = self.entries.insert(path.to_owned(), entry) {
+            if old.inode == inode {
+                return;
+            }
+            self.unlist(old.inode, path);
+        }
+        self.on_disk.entry(inode).or_default().push(path.to_owned());
+    }
+
+    fn remove_entry(&mut self, path: &str) {
+        if let Some(old) = self.entries.remove(path) {
+            self.unlist(old.inode, path);
+        }
+    }
+
+    fn unlist(&mut self, inode: InodeId, path: &str) {
+        if let Some(paths) = self.on_disk.get_mut(&inode) {
+            paths.retain(|listed| listed != path);
+            if paths.is_empty() {
+                self.on_disk.remove(&inode);
+            }
+        }
+    }
+
+    /// The thread's paths in `family` now, as listed for this bridge when
+    /// they still are: recording a file changes the tree, and listing it
+    /// again walks all of it.
+    pub fn listed_paths(&self, family: &Family) -> Arc<BTreeMap<String, InodeId>> {
+        match &self.paths {
+            Some((listed, paths)) if *listed == family.view_key(self.thread) => Arc::clone(paths),
+            _ => family.thread_view(self.thread).paths(),
+        }
     }
 
     /// The thread's paths in `family` now.
@@ -203,7 +249,7 @@ impl Bridge {
     /// Whether this checkout made `delta`, so its effect is already on disk.
     pub fn is_own(&self, delta: &Delta) -> bool {
         match &delta.op {
-            Op::Text { inode, .. } => delta.span.actor == file_actor(self.actor, *inode),
+            Op::Text { inode, .. } => delta.span.actor == self.actor || delta.span.actor == file_actor(self.actor, *inode),
             _ => delta.span.actor == self.actor,
         }
     }
@@ -239,7 +285,7 @@ impl Bridge {
                 writer.tree_op(self.actor, Op::Delete { inode })?;
                 writer.listed.push(Listed::Removed(path.to_owned()));
             }
-            self.entries.remove(path);
+            self.remove_entry(path);
             let Writer { deltas, tree_ops, listed, .. } = writer;
             drop(paths);
             self.patch_paths(family, changes_before, tree_ops, listed);
@@ -282,8 +328,8 @@ impl Bridge {
                 moved_from: None,
             });
         }
-        self.entries.insert(
-            path.to_owned(),
+        self.insert_entry(
+            path,
             DiskEntry { inode, hash: disk.hash, size: disk.size, mtime_ns: disk.mtime_ns, executable: disk.executable, version },
         );
         let bases = match (based, disk.content) {
@@ -301,16 +347,35 @@ impl Bridge {
         bases: &mut dyn BaseText,
         inodes: impl IntoIterator<Item = InodeId>,
     ) -> Vec<DiskAction> {
+        let mut seen = HashSet::new();
+        let inodes: Vec<InodeId> = inodes.into_iter().filter(|inode| seen.insert(*inode)).collect();
+        if inodes.is_empty() {
+            return Vec::new();
+        }
         let view = family.thread_view(self.thread);
         // Paths as listed, with conflict names, rather than built from each
-        // file's own name.
-        let listed: HashMap<InodeId, String> = view.paths().iter().map(|(path, inode)| (*inode, path.clone())).collect();
-        let by_inode: HashMap<InodeId, &String> = self.entries.iter().map(|(path, entry)| (entry.inode, path)).collect();
+        // file's own name. Built from it, the path is the listed one when the
+        // listing has this inode there, as it has for all but conflicts.
+        let listed = self.listed_paths(family);
+        let mut by_listing: Option<HashMap<InodeId, &String>> = None;
+        let mut listed_path = |inode: InodeId| {
+            let path = view.tree().placed_path(inode)?;
+            if listed.get(&path) == Some(&inode) {
+                return Some(path);
+            }
+            let by_listing = by_listing.get_or_insert_with(|| listed.iter().map(|(path, inode)| (*inode, path)).collect());
+            by_listing.get(&inode).map(|path| (*path).clone())
+        };
         let version = view.version().clone();
         let mut actions = Vec::new();
         for inode in inodes {
-            let live_path = listed.get(&inode).cloned();
-            let moved_from = by_inode.get(&inode).filter(|old| Some(**old) != live_path.as_ref()).map(|old| (*old).clone());
+            let live_path = listed_path(inode);
+            let moved_from = self
+                .on_disk
+                .get(&inode)
+                .and_then(|paths| paths.iter().max())
+                .filter(|old| Some(*old) != live_path.as_ref())
+                .cloned();
             let Some(path) = live_path else {
                 actions.extend(moved_from.map(|path| DiskAction::Remove { path }));
                 continue;
@@ -377,9 +442,8 @@ impl Bridge {
         let mut writer = Writer::new(family, bases, self.thread, author, time_ms);
         let (parent, name) = writer.parent_for(self.actor, &paths, to)?;
         writer.tree_op(self.actor, Op::Move { inode, parent, name })?;
-        self.entries.remove(from);
-        self.entries
-            .insert(to.to_owned(), DiskEntry { inode, hash: disk.hash, size: disk.size, mtime_ns: disk.mtime_ns, ..entry });
+        self.remove_entry(from);
+        self.insert_entry(to, DiskEntry { inode, hash: disk.hash, size: disk.size, mtime_ns: disk.mtime_ns, ..entry });
         Ok(Some(Ingested { deltas: writer.deltas, ..Ingested::default() }))
     }
 
@@ -407,18 +471,18 @@ impl Bridge {
         let mut forgotten = Vec::with_capacity(ours.len());
         for (path, inode) in ours {
             writer.tree_op(self.actor, Op::Delete { inode })?;
-            self.entries.remove(&path);
+            self.remove_entry(&path);
             forgotten.push(path);
         }
         Ok(Forgotten { deltas: writer.deltas, paths: forgotten })
     }
 
     pub fn record_written(&mut self, path: &str, entry: DiskEntry) {
-        self.entries.insert(path.to_owned(), entry);
+        self.insert_entry(path, entry);
     }
 
     pub fn record_removed(&mut self, path: &str) {
-        self.entries.remove(path);
+        self.remove_entry(path);
     }
 }
 
@@ -568,9 +632,20 @@ impl<'a> Writer<'a> {
             Some(FileView::Blob(_) | FileView::Unrecorded { .. }) | None => false,
         };
         match &disk.content {
+            // Nothing else changed the file since the disk last matched it,
+            // so the edit is based on the thread's head, as the checkout's
+            // own: based on `version` instead, each file edited would leave
+            // the head one more concurrent id wide, which every later delta
+            // would carry and be checked against (#670).
+            DiskContent::Text(text) if editable && self.family.content_unchanged_since(inode, &version) => {
+                let base = self.text_at(inode, None)?;
+                let head = self.family.thread_head(self.thread);
+                self.edit_text(actor, inode, &base, text, head)?;
+            }
             DiskContent::Text(text) if editable => {
-                let base = self.text_at(inode, &version)?;
-                self.edit_text(actor, inode, &base, text, version)?;
+                self.check_none_of_ours_unseen(actor, inode, &version)?;
+                let base = self.text_at(inode, Some(&version))?;
+                self.edit_text(file_actor(actor, inode), inode, &base, text, version)?;
             }
             DiskContent::Text(text) => {
                 let content = self.text_content(text);
@@ -596,22 +671,48 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn text_at(&mut self, inode: InodeId, version: &Frontier) -> Result<String, BridgeError> {
+    /// Refuses an edit of a file this checkout edited since `version`, the
+    /// one its disk last matched, as when Silt's data here was restored
+    /// from a backup and its later edits were pulled back: the disk holds
+    /// them, so edits based on `version` would make them again. Refused as
+    /// a broken chain of the checkout's own deltas, which recovers the
+    /// family into a fork (ADR 0009).
+    fn check_none_of_ours_unseen(&self, checkout: ActorId, inode: InodeId, version: &Frontier) -> Result<(), BridgeError> {
+        let Some(doc) = self.family.text_doc(inode) else {
+            return Ok(());
+        };
+        let graph = self.family.graph();
+        for actor in [checkout, file_actor(checkout, inode)] {
+            if let Some(ours) = doc.last_applied_by(actor)
+                && !graph.is_ancestor(ours, version)
+            {
+                let id = DeltaId::new(actor, graph.next_lamport());
+                return Err(LogError::from(CausalError::BrokenActorChain { id, previous: ours }).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The file's text at `version`, or with every edit when `None`.
+    fn text_at(&mut self, inode: InodeId, version: Option<&Frontier>) -> Result<String, BridgeError> {
         match self.family.file(inode).and_then(|view| view.base()) {
             Some(base) => Ok(self.bases.text(base).ok_or(LogError::MissingBase(base))?),
-            None => Ok(self.family.text_doc(inode).map(|doc| doc.text_at(self.family.graph(), version)).unwrap_or_default()),
+            None => Ok(self
+                .family
+                .text_doc(inode)
+                .map(|doc| version.map_or_else(|| doc.text(), |version| doc.text_at(self.family.graph(), version)))
+                .unwrap_or_default()),
         }
     }
 
     fn edit_text(
         &mut self,
-        checkout: ActorId,
+        actor: ActorId,
         inode: InodeId,
         base: &str,
         text: &str,
         mut parents: Frontier,
     ) -> Result<(), BridgeError> {
-        let actor = file_actor(checkout, inode);
         for op in text_edits(base, text) {
             parents = self.apply(actor, parents, Op::Text { inode, op })?;
         }

@@ -137,6 +137,18 @@ pub(crate) async fn not_private(db: &SqlitePool, forks: &HashMap<ThreadId, Threa
     Ok(facts.threads.keys().filter(|thread| facts.effective(**thread) != Visibility::Private).copied().collect())
 }
 
+fn view_hash(threads: impl Iterator<Item = ThreadId>, shared: impl Iterator<Item = silt_types::DeltaId>) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    for thread in threads {
+        hasher.update(&thread.0.to_be_bytes());
+    }
+    for id in shared {
+        hasher.update(&id.actor.0.to_be_bytes());
+        hasher.update(&id.lamport.0.to_be_bytes());
+    }
+    u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
 impl Viewer {
     /// `forks` maps each fork to its source.
     pub(crate) async fn load(
@@ -179,6 +191,18 @@ impl Viewer {
         self.sees_thread(thread) || (!self.known_threads.contains(&thread) && self.owned.contains(&family))
     }
 
+    /// Whether this user may read every delta of a family whose deltas are
+    /// of `threads`: they see each.
+    pub(crate) fn reads_whole(&self, family: u128, mut threads: impl Iterator<Item = ThreadId>) -> bool {
+        threads.all(|thread| self.sees_thread_in(family, thread))
+    }
+
+    /// [`Self::view_of`] for a user who [reads the whole](Self::reads_whole)
+    /// family, from its threads, in order.
+    pub(crate) fn whole_view(&self, threads: impl Iterator<Item = ThreadId>) -> u64 {
+        view_hash(threads, std::iter::empty())
+    }
+
     /// A fingerprint of what this user sees in a family: the visible threads
     /// and the hidden deltas shared with them. It changes when something
     /// becomes readable that a client may have skipped, so the client then
@@ -196,15 +220,7 @@ impl Viewer {
         }
         threads.sort();
         threads.dedup();
-        let mut hasher = blake3::Hasher::new();
-        for thread in threads {
-            hasher.update(&thread.0.to_be_bytes());
-        }
-        for id in shared {
-            hasher.update(&id.actor.0.to_be_bytes());
-            hasher.update(&id.lamport.0.to_be_bytes());
-        }
-        u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
+        view_hash(threads.into_iter(), shared.into_iter())
     }
 
     /// Every id of `room` this user may read: their threads' deltas and what

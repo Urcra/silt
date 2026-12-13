@@ -1,7 +1,9 @@
-import { QueryClient, QueryObserver } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
+import { renderHook } from '@testing-library/react'
+import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest'
 import type { BusEvent } from './api'
-import { ASLEEP_MS, Bus, QUIET_MS, readAgain, Refetcher, WARM, Warm } from './bus'
+import { ASLEEP_MS, Bus, HOSTED_KEPT, QUIET_MS, bus, readAgain, Refetcher, useTopic, WARM, Warm } from './bus'
 import { historyKey } from './historyLoad'
 import { SEND_EVERY_MS, forget } from './pageLog'
 
@@ -116,6 +118,35 @@ test('threads left lately are kept current, and one let go of is dropped rather 
   warm.left('t1', queries)
   expect(warm.threads().at(-1)).toBe('t1')
   vi.useRealTimers()
+})
+
+test('a hosted page keeps the last few histories it showed as they were, reading none of them on', () => {
+  const meta = document.createElement('meta')
+  meta.name = 'silt-served-by'
+  meta.content = 'server'
+  document.head.append(meta)
+  try {
+    const queries = new QueryClient()
+    const subscribe = vi.fn(() => () => {})
+    const warm = new Warm({ subscribe })
+    const threads = Array.from({ length: HOSTED_KEPT + 1 }, (_, at) => `t${at}`)
+    for (const thread of threads) {
+      queries.setQueryData(historyKey(thread), thread)
+      warm.left(thread, queries)
+    }
+    expect(queries.getQueryData(historyKey('t0'))).toBeUndefined()
+    for (const thread of threads.slice(1)) expect(queries.getQueryData(historyKey(thread))).toBe(thread)
+    expect(warm.threads()).toEqual([])
+    expect(subscribe).not.toHaveBeenCalled()
+    // Gone back to and left again, it's the latest: the next one let go of is the one left before it.
+    warm.left('t1', queries)
+    queries.setQueryData(historyKey('new'), 'new')
+    warm.left('new', queries)
+    expect(queries.getQueryData(historyKey('t1'))).toBe('t1')
+    expect(queries.getQueryData(historyKey('t2'))).toBeUndefined()
+  } finally {
+    meta.remove()
+  }
 })
 
 /** A stand-in for the browser's WebSocket: every one opened, each opening, speaking or closing when the test says. */
@@ -235,5 +266,49 @@ describe("the bus's socket", () => {
     vi.advanceTimersByTime(1000)
     FakeSocket.opened[1].open()
     expect(resumed).toBe(1)
+  })
+})
+
+describe('a view subscribing to its topic', () => {
+  const view = (queries: QueryClient, topic: string) => {
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queries}>{children}</QueryClientProvider>
+    )
+    return renderHook(() => useTopic(topic), { wrapper })
+  }
+
+  it('reads again what it read before, but not a topic held all along', async () => {
+    const queries = new QueryClient()
+    const queryFn = vi.fn(() => Promise.resolve('read'))
+    const observer = new QueryObserver(queries, { queryKey: ['thread', 'held', 'turns'], queryFn, staleTime: Infinity })
+    const unsubscribe = observer.subscribe(() => {})
+    await vi.waitFor(() => expect(queryFn).toHaveBeenCalledTimes(1))
+    const warm = bus.subscribe('thread:held')
+    const shown = view(queries, 'thread:held')
+    await new Promise((settle) => setTimeout(settle, 20))
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    shown.unmount()
+    warm()
+    const again = view(queries, 'thread:held')
+    await vi.waitFor(() => expect(queryFn).toHaveBeenCalledTimes(2))
+    again.unmount()
+    unsubscribe()
+  })
+
+  it('leaves a read under way to answer rather than starting it over', async () => {
+    const queries = new QueryClient()
+    const pending: (() => void)[] = []
+    const queryFn = vi.fn(() => new Promise<string>((resolve) => pending.push(() => resolve('read'))))
+    const observer = new QueryObserver(queries, { queryKey: ['thread', 'new', 'live'], queryFn })
+    const unsubscribe = observer.subscribe(() => {})
+    await vi.waitFor(() => expect(queryFn).toHaveBeenCalledTimes(1))
+    const shown = view(queries, 'thread:new')
+    await new Promise((settle) => setTimeout(settle, 20))
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    pending.shift()!()
+    await vi.waitFor(() => expect(observer.getCurrentResult().data).toBe('read'))
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    shown.unmount()
+    unsubscribe()
   })
 })

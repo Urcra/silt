@@ -1,44 +1,44 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT family_id, format, data FROM deltas ORDER BY family_id, seq",
+  "query": "SELECT idx, rewound, entry FROM history_entries WHERE thread_id = ? AND idx >= ? AND idx < ? ORDER BY idx",
   "describe": {
     "columns": [
       {
-        "name": "family_id",
+        "name": "idx",
         "ordinal": 0,
-        "type_info": "Blob",
+        "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "deltas",
-            "name": "family_id"
+            "table": "history_entries",
+            "name": "idx"
           }
         }
       },
       {
-        "name": "format",
+        "name": "rewound",
         "ordinal": 1,
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "deltas",
-            "name": "format"
+            "table": "history_entries",
+            "name": "rewound"
           }
         }
       },
       {
-        "name": "data",
+        "name": "entry",
         "ordinal": 2,
         "type_info": "Blob",
         "origin": {
           "Table": {
-            "table": "deltas",
-            "name": "data"
+            "table": "history_entries",
+            "name": "entry"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 3
     },
     "nullable": [
       false,
@@ -46,5 +46,5 @@
       false
     ]
   },
-  "hash": "b396df098d1339d4f849d257f1a7eb7da97e32c8487f8b78e9e29ee9804fd970"
+  "hash": "fee261314ee28782906e098d6361191965eb3c5dbe30f46fa6bbeb12140e7992"
 }

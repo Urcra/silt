@@ -32,12 +32,7 @@ impl Core {
     /// `line` of `session` with its computer screenshots kept here as blobs
     /// and stubs in their place, unless the family's workspace syncs them.
     pub(crate) fn keep_screenshots(&self, family: FamilyId, session: &SessionRef, line: String) -> Result<String, CoreError> {
-        let answered = screenshot::imaged_results(&session.agent, &line);
-        if answered.is_empty() {
-            return Ok(line);
-        }
-        let computer = self.computer_calls(family, session, &line, answered);
-        if computer.is_empty() {
+        if screenshot::imaged_results(&session.agent, &line).is_empty() {
             return Ok(line);
         }
         let rules = silt_workspace::ComputerRules::of(&self.effective_policy(&self.family_workspace(family)));
@@ -48,9 +43,38 @@ impl Core {
             .remote_of(family)
             .map(|remote| remote.config.name.clone())
             .filter(|name| !name.is_empty())
-            .or_else(silt_os::host_name)
-            .unwrap_or_else(|| "another machine".into());
-        let blobs = self.store.blobs();
+            .unwrap_or_else(this_machine);
+        let keeping = Keeping { blobs: self.store.blobs().clone(), machine };
+        keeping.keep(session, line, crate::sync::log_of(&self.families, family))
+    }
+}
+
+/// This machine as a screenshot kept on it names it, when no server gives
+/// it a name.
+pub(crate) fn this_machine() -> String {
+    silt_os::host_name().unwrap_or_else(|| "another machine".into())
+}
+
+/// Where the screenshots of a workspace that doesn't sync them are kept,
+/// and the name of the machine keeping them.
+pub(crate) struct Keeping {
+    pub(crate) blobs: silt_store::BlobStore,
+    pub(crate) machine: String,
+}
+
+impl Keeping {
+    /// `line` of `session` with its computer screenshots kept as blobs and
+    /// stubs in their place, its calls found in it or in `log`, the
+    /// family's log so far.
+    pub(crate) fn keep(&self, session: &SessionRef, line: String, log: &[silt_log::Delta]) -> Result<String, CoreError> {
+        let answered = screenshot::imaged_results(&session.agent, &line);
+        if answered.is_empty() {
+            return Ok(line);
+        }
+        let computer = computer_calls(log, session, &line, answered);
+        if computer.is_empty() {
+            return Ok(line);
+        }
         let mut failed = None;
         let stubbed = screenshot::stub(
             &session.agent,
@@ -58,7 +82,7 @@ impl Core {
             |id| computer.contains(id),
             |found| {
                 let bytes = BASE64.decode(found.data).ok()?;
-                let blob = blobs.put_blocking(&bytes).map_err(|error| failed = Some(error)).ok()?;
+                let blob = self.blobs.put_blocking(&bytes).map_err(|error| failed = Some(error)).ok()?;
                 let (width, height) = silt_media::dimensions_of(&bytes).unzip();
                 Some(Kept {
                     media_type: found.media_type.to_owned(),
@@ -66,7 +90,7 @@ impl Core {
                     size: bytes.len() as u64,
                     width,
                     height,
-                    machine: machine.clone(),
+                    machine: self.machine.clone(),
                 })
             },
         );
@@ -75,34 +99,36 @@ impl Core {
         }
         Ok(stubbed.unwrap_or(line))
     }
+}
 
-    /// Those of `answered`, the calls `line` answers with an image, that
-    /// drive a computer, found in `line` or in the session's lines before.
-    fn computer_calls(&self, family: FamilyId, session: &SessionRef, line: &str, answered: Vec<String>) -> HashSet<String> {
-        let mut left: HashSet<String> = answered.into_iter().collect();
-        let mut computer = HashSet::new();
-        let mut look = |line: &str, left: &mut HashSet<String>| {
-            for (id, name) in screenshot::calls(&session.agent, line) {
-                if left.remove(&id) && screenshot::is_computer_tool(&name) {
-                    computer.insert(id);
-                }
-            }
-        };
-        look(line, &mut left);
-        for delta in crate::sync::log_of(&self.families, family).iter().rev().take(LOOKBACK) {
-            if left.is_empty() {
-                break;
-            }
-            if let Op::Conv(ConvOp::Native { session: of, line, .. }) = &delta.op
-                && of == session
-                && left.iter().any(|id| line.contains(id.as_str()))
-            {
-                look(line, &mut left);
+/// Those of `answered`, the calls `line` answers with an image, that drive
+/// a computer, found in `line` or in the session's lines of `log` before.
+fn computer_calls(log: &[silt_log::Delta], session: &SessionRef, line: &str, answered: Vec<String>) -> HashSet<String> {
+    let mut left: HashSet<String> = answered.into_iter().collect();
+    let mut computer = HashSet::new();
+    let mut look = |line: &str, left: &mut HashSet<String>| {
+        for (id, name) in screenshot::calls(&session.agent, line) {
+            if left.remove(&id) && screenshot::is_computer_tool(&name) {
+                computer.insert(id);
             }
         }
-        computer
+    };
+    look(line, &mut left);
+    for delta in log.iter().rev().take(LOOKBACK) {
+        if left.is_empty() {
+            break;
+        }
+        if let Op::Conv(ConvOp::Native { session: of, line, .. }) = &delta.op
+            && of == session
+            && left.iter().any(|id| line.contains(id.as_str()))
+        {
+            look(line, &mut left);
+        }
     }
+    computer
+}
 
+impl Core {
     /// `entry` as this machine shows it: a screenshot kept here is shown,
     /// not said to be elsewhere.
     pub(crate) fn shown_here(&self, mut entry: HistoryEntry) -> HistoryEntry {
