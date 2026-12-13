@@ -6283,6 +6283,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "exn",
+ "futures-util",
  "reqwest",
  "rusqlite",
  "serde",
@@ -6300,6 +6301,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "uuid",
 ]
 
@@ -6401,6 +6403,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rmcp",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

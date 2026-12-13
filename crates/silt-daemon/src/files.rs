@@ -242,7 +242,7 @@ mod tests {
 
     /// What `sessions.rs` still does of the files' side: a thread's first
     /// listing as it's made, until threads are made on the files' side.
-    const STILL: [(&str, &str); 1] = [("sessions.rs", "(true, _) => self.rescan(checkout_id).await,")];
+    const STILL: [(&str, &str); 1] = [("sessions.rs", "(true, false) => self.rescan(checkout_id).await,")];
 
     #[test]
     fn the_agents_side_asks_of_a_checkout_only_through_the_doorway() {

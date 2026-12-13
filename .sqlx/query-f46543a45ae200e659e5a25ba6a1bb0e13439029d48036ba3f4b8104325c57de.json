@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT format, data FROM deltas WHERE family_id = ? AND seq > ? AND seq < ? ORDER BY seq",
+  "query": "SELECT format, covers FROM family_snapshots WHERE family_id = ?",
   "describe": {
     "columns": [
       {
@@ -9,30 +9,30 @@
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "deltas",
+            "table": "family_snapshots",
             "name": "format"
           }
         }
       },
       {
-        "name": "data",
+        "name": "covers",
         "ordinal": 1,
-        "type_info": "Blob",
+        "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "deltas",
-            "name": "data"
+            "table": "family_snapshots",
+            "name": "covers"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 1
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "1007df871416ddcfa80c77567c4b4fa06edb99eec04a7f3caa0ea4f1bbc385b9"
+  "hash": "f46543a45ae200e659e5a25ba6a1bb0e13439029d48036ba3f4b8104325c57de"
 }

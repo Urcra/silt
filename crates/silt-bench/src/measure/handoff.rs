@@ -15,17 +15,21 @@ use exn::{Exn, ResultExt};
 use serde_json::Value;
 use silt_daemon::protocol::{MrSummary, Request, Resumed};
 
-use super::multi::{Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, until};
+use super::daemon::{recorded, session_transcript};
+use super::multi::{
+    Live, Machine, clone_project, cpu, grow, machine_holds, projects_of, server_counts, server_holds, server_holds_within, until,
+};
 use super::real_shape::{Picks, copy};
 use super::sync::{Server, quiet_agent};
 use crate::budgets::{
-    APP_REAL_MR, IDLE_SIGNED_IN, IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_REACH,
-    MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_OPEN_SYNCED, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL,
-    MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED,
-    MULTI_NEW_THREAD, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
-    MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
-    MULTI_SWITCH, Measured, median,
+    APP_REAL_MR, IDLE_SIGNED_IN, IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_FORK_TURN, MULTI_LIVE, MULTI_MR_MERGE,
+    MULTI_MR_OPEN, MULTI_MR_OPEN_SMALL, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_OPEN_SYNCED,
+    MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL,
+    MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED, MULTI_NEW_THREAD, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST,
+    MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST,
+    MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_SWITCH, Measured, median,
 };
+use crate::fixtures::small_transcript;
 use crate::generate::{self, GeneratedThread, Scale};
 use crate::shape::Profile;
 use crate::{BenchError, fail};
@@ -38,6 +42,8 @@ const TURN_LINES: usize = 40;
 const DAY_LINES: usize = 2_000;
 const DAY_OTHER_LINES: usize = 200;
 const DAY_OTHERS: usize = 20;
+/// The longest a day's push may take before the scenario fails, at any scale.
+const DAY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LIVE_PROBES: usize = 10;
 const NEW_THREADS: usize = 6;
 const SWITCHES: usize = 3;
@@ -147,7 +153,9 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     let held = a.counts()?;
     let start = Instant::now();
     a.start()?;
-    server_holds(&server, &held).await?;
+    // A day's push takes seconds; one that stalls fails with what's missing
+    // rather than waiting as long as a whole store may take (#824).
+    server_holds_within(&server, &held, DAY_TIMEOUT).await?;
     out.push((MULTI_PUSH_DAY, Measured::Time(start.elapsed())));
     let want = server_counts(&server)?;
     let start = Instant::now();
@@ -166,8 +174,13 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     out.push((IDLE_SIGNED_IN, Measured::CoreShare(share)));
     out.push((IDLE_SIGNED_IN_WAKEUPS, Measured::Rate(wakeups)));
 
-    let (fork, mr) = merge_request(&c, &picks.heaviest, &c_clones).await?;
+    let small = merge_request(&c, &picks.small, &c_clones).await?;
+    out.push((MULTI_MR_OPEN_SMALL, Measured::Time(small.opened)));
+    let Opened { fork, mr, opened } = merge_request(&c, &picks.heaviest, &c_clones).await?;
     out.push((MULTI_FORK, Measured::Time(fork)));
+    out.push((MULTI_MR_OPEN, Measured::Time(opened)));
+    let project = projects.get(&picks.heaviest.id).ok_or_else(|| fail("the heaviest thread is in no generated project"))?;
+    out.push((MULTI_FORK_TURN, Measured::Time(whole_tree_turn(&c, &generated_dir, project).await?)));
     let reached = until("A listing the merge request", Duration::from_secs(300), || async {
         Ok(a.api()?.get("/api/mrs").await?.0.to_string().contains(&mr))
     })
@@ -316,13 +329,25 @@ async fn at_rest(machine: &Machine) -> Result<(f64, f64), Exn<BenchError>> {
     Ok((ran / seconds, woken / seconds))
 }
 
+/// A fork offered back, and how long its steps took.
+struct Opened {
+    fork: Duration,
+    mr: String,
+    opened: Duration,
+}
+
+/// How long an agent's first turn in a fork goes on, from the fork, and
+/// how often it writes a file.
+const FIRST_TURN: Duration = Duration::from_secs(3);
+const FIRST_TURN_EVERY: Duration = Duration::from_millis(300);
+
 /// Forks `thread` on `machine`, changes a file in the fork and offers it
-/// back: how long the fork took, and the merge request's id.
+/// back.
 async fn merge_request(
     machine: &Machine,
     thread: &GeneratedThread,
     clones: &HashMap<String, PathBuf>,
-) -> Result<(Duration, String), Exn<BenchError>> {
+) -> Result<Opened, Exn<BenchError>> {
     let clone = clones.get(&thread.id).ok_or_else(|| fail(format!("no clone for thread {}", thread.id)))?;
     let request =
         Request::Fork { thread: thread.id.clone(), cwd: clone.clone(), here: false, agent: None, private: false, turn: None };
@@ -345,14 +370,79 @@ async fn merge_request(
         Ok(diff.as_str().is_some_and(|diff| diff.contains(file)))
     })
     .await?;
-    let opened = Request::MrCreate {
+    // Opened as a person would, a moment after the change, not while its
+    // watcher may still be hearing of it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let opening = Request::MrCreate {
         thread: Some(forked.thread.clone()),
         cwd: forked.checkout.clone(),
         title: Some("A change from the fork".into()),
         summary: Some("Adds bench-fork.rs".into()),
     };
-    let mr: MrSummary = decode(machine.home.request(&opened)?)?;
-    Ok((fork, mr.id))
+    let start = Instant::now();
+    let mr: MrSummary = decode(machine.home.request(&opening)?)?;
+    Ok(Opened { fork, mr: mr.id, opened: start.elapsed() })
+}
+
+/// A thread started on `machine` with `silt track` in a clone of `project`
+/// of its own, holding the whole tree as a thread started in a project
+/// does (the generated threads hold only what their agents made), then
+/// forked: the slowest hook of an agent's first turn in the fork.
+async fn whole_tree_turn(machine: &Machine, generated: &Path, project: &str) -> Result<Duration, Exn<BenchError>> {
+    const SESSION: &str = "11fe0000-0000-4000-8000-0000000f04c0";
+    let repo = clone_project(generated, project, &machine.root.join("whole-tree"))?;
+    let transcript = session_transcript(&machine.home, &repo, SESSION);
+    small_transcript(&transcript, &repo, 3).or_raise(|| BenchError("cannot write the whole tree's transcript".into()))?;
+    let length = fs::metadata(&transcript).or_raise(|| BenchError("cannot read the whole tree's transcript".into()))?.len();
+    let tracked = machine.home.silt(&repo, &["track"])?;
+    recorded(&machine.home, SESSION, length).await?;
+    let thread = tracked.split_whitespace().last().ok_or_else(|| fail(format!("no thread in {tracked:?}")))?.to_owned();
+    let request = Request::Fork { thread, cwd: repo, here: false, agent: None, private: false, turn: None };
+    let forked: Resumed = decode(machine.home.request(&request)?)?;
+    first_turn(machine, &forked).await
+}
+
+/// An agent's first turn in `forked`, as it starts: its prompt, a file
+/// written and its tool's end every [`FIRST_TURN_EVERY`] for
+/// [`FIRST_TURN`] from the fork, and its end; the slowest hook's answer.
+async fn first_turn(machine: &Machine, forked: &Resumed) -> Result<Duration, Exn<BenchError>> {
+    let session = forked
+        .session_id
+        .clone()
+        .or_else(|| match &forked.start {
+            Some(silt_daemon::protocol::AgentStart::Resume { id }) => Some(id.clone()),
+            Some(silt_daemon::protocol::AgentStart::Primed { id, .. }) => id.clone(),
+            None => None,
+        })
+        .ok_or_else(|| fail("the fork has no agent session to take a turn in"))?;
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    let mut hook = |event: &str, tool: usize, file: Option<&Path>| -> Result<(), Exn<BenchError>> {
+        let input = serde_json::json!({
+            "session_id": session,
+            "hook_event_name": event,
+            "prompt": "go on in the fork",
+            "tool_name": "Write",
+            "tool_use_id": format!("toolu_fork_{tool}"),
+            "tool_input": { "file_path": file },
+        });
+        let asked = Instant::now();
+        machine.home.request(&Request::Hook { event: event.to_owned(), input })?;
+        slowest = slowest.max(asked.elapsed());
+        Ok(())
+    };
+    hook("UserPromptSubmit", 0, None)?;
+    let mut tool = 0;
+    while started.elapsed() < FIRST_TURN {
+        tool += 1;
+        let file = forked.checkout.join(format!("bench-turn-{tool}.rs"));
+        hook("PreToolUse", tool, Some(&file))?;
+        fs::write(&file, format!("pub fn turn{tool}() {{}}\n")).or_raise(|| BenchError("the agent can't write".into()))?;
+        hook("PostToolUse", tool, Some(&file))?;
+        tokio::time::sleep(FIRST_TURN_EVERY).await;
+    }
+    hook("Stop", tool, None)?;
+    Ok(slowest)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Exn<BenchError>> {

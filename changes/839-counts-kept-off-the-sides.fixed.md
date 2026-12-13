@@ -1,0 +1,1 @@
+- A hook no longer waits up to 10 s while the daemon keeps a diff's counts: they're written on a thread of their own, never on a side's.
