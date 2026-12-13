@@ -2428,8 +2428,12 @@ impl Core {
         if self.resident {
             self.drive_control().await;
         }
+        let since = Instant::now();
         self.end_quiet_own_turns().await;
+        self.pulse.note_since("quiet_turns_ms", since);
+        let since = Instant::now();
         self.take_idle_snapshots(false).await;
+        self.pulse.note_since("idle_snapshots_ms", since);
         self.notice_ended_background().await;
         self.poll_sessions();
         let ids: Vec<String> = self
@@ -2440,11 +2444,13 @@ impl Core {
             })
             .map(|session| session.record.session_id.clone())
             .collect();
+        let since = Instant::now();
         for id in ids {
             if let Err(error) = self.tail_session(&id).await {
                 warn!(%error, session = id, "could not read the session transcript");
             }
         }
+        self.pulse.note_since("tails_ms", since);
     }
 
     /// Whether nothing needs the tick soon: no agent running or awaited, no
