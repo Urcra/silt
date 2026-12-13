@@ -170,7 +170,9 @@ fn decode_rest(rest: &[u8], marked: bool) -> DecodedRest {
         return Ok((postcard::from_bytes(rest)?, None));
     }
     let (rest, marks) = postcard::take_from_bytes(rest)?;
-    Ok((rest, Some(postcard::from_bytes(marks)?)))
+    let mut marks: Marks = postcard::from_bytes(marks)?;
+    marks.shrink_to_fit();
+    Ok((rest, Some(marks)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -634,7 +636,7 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(restored.decoded_files(), 0, "nothing is decoded until read");
         assert_eq!(text(&restored, a), Some(FileView::Text("alpha\n".into())));
-        assert_eq!(restored.decoded_files(), 1);
+        assert_eq!(restored.decoded_files(), 0, "a read decodes it for the read alone");
 
         let typed = restored.delta(
             ActorId(2),
@@ -645,8 +647,9 @@ mod tests {
             Op::Text { inode: b, op: TextOp::Insert { pos: 0, content: "and ".into() } },
         );
         restored.apply(typed, &mut HashMap::new()).expect("applies");
-        assert_eq!(restored.release_files(), 0, "both were used since loading");
-        assert_eq!(restored.release_files(), 1, "a is as stored; b changed and isn't stored yet");
+        assert_eq!(restored.decoded_files(), 1, "an edit keeps b's state");
+        assert_eq!(restored.release_files(), 0);
+        assert_eq!(restored.release_files(), 0, "b changed and isn't stored yet");
         assert_eq!(restored.decoded_files(), 1);
         assert_eq!(text(&restored, a), Some(FileView::Text("alpha\n".into())), "a is read again");
         assert_eq!(text(&restored, b), Some(FileView::Text("and beta\n".into())));
@@ -661,13 +664,11 @@ mod tests {
     }
 
     #[test]
-    fn files_read_ahead_are_read_together_and_decoded_once() {
+    fn files_taken_apart_are_read_together_and_kept_by_nobody() {
         let files = MemoryFiles::default();
         let mut family = Family::new();
         let (a, mut stored) = file(&mut family, "a", "alpha\n");
         let (b, more) = file(&mut family, "b", "beta\n");
-        stored.extend(more);
-        let (c, more) = file(&mut family, "c", "gamma\n");
         stored.extend(more);
         let snapshot = take(&mut family, &files);
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -677,17 +678,27 @@ mod tests {
             asked.lock().expect("not poisoned").push(hashes.len());
             inner(hashes)
         });
-        let restored = Family::from_snapshot(&snapshot, SNAPSHOT_FORMAT, &mut stored, Some(read)).expect("matches");
+        let mut restored = Family::from_snapshot(&snapshot, SNAPSHOT_FORMAT, &mut stored, Some(read)).expect("matches");
+        let typed = restored.delta(
+            ActorId(2),
+            THREAD,
+            Author::User,
+            0,
+            restored.thread_head(THREAD),
+            Op::Text { inode: b, op: TextOp::Insert { pos: 0, content: "and ".into() } },
+        );
+        restored.apply(typed, &mut HashMap::new()).expect("applies");
+        calls.lock().expect("not poisoned").clear();
 
-        restored.read_files_ahead([a, c]);
-        assert_eq!(*calls.lock().expect("not poisoned"), [2], "both in one read");
-        assert_eq!(restored.decoded_files(), 2);
-        assert_eq!(text(&restored, a), Some(FileView::Text("alpha\n".into())));
-        assert_eq!(text(&restored, c), Some(FileView::Text("gamma\n".into())));
-        restored.read_files_ahead([a, b, c]);
-        assert_eq!(*calls.lock().expect("not poisoned"), [2, 1], "only b was still to read");
-        assert_eq!(text(&restored, b), Some(FileView::Text("beta\n".into())));
-        assert_eq!(calls.lock().expect("not poisoned").len(), 2, "nothing read again");
+        let missing = InodeId(silt_types::DeltaId::new(ActorId(9), silt_types::Lamport(9_999)));
+        let viewed = restored.files_apart(&[b, missing, a]).read_with(|state| state.and_then(|state| state.view_where(|_| true)));
+        assert_eq!(
+            viewed,
+            [Some(FileView::Text("and beta\n".into())), None, Some(FileView::Text("alpha\n".into()))],
+            "in the order taken: b as changed since it was stored, then a as stored"
+        );
+        assert_eq!(*calls.lock().expect("not poisoned"), [1], "only a was read");
+        assert_eq!(restored.decoded_files(), 1, "a isn't kept; b is, as changed");
         assert!(!restored.files_unreadable());
     }
 

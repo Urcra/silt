@@ -740,12 +740,25 @@ async fn relay_from(
 
 /// How the thread's agent stands as its device last reported, shaped as a
 /// daemon's live state.
-async fn live(
+pub(crate) async fn live(
     State(server): State<Server>,
     Extension(browser): Extension<Browser>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refused> {
     let thread = thread_for(&server, browser.user, &id).await?;
+    let (agent, preset) = agent_of(&server, thread).await;
+    Ok(Json(json!({
+        "deltas": 0,
+        "agent": agent,
+        "preset": preset.unwrap_or_else(|| "ask_before_commands".into()),
+        "sandbox": null,
+    })))
+}
+
+/// The thread's agent as a page reads it, from the report of the online
+/// device running it, and its preset: what `/live` answers, and what an
+/// `agent` event carries (ADR 0203).
+pub(crate) async fn agent_of(server: &Server, thread: ThreadId) -> (Option<Value>, Option<String>) {
     let report = server.shared.control.runs(thread).await.filter(|(_, online, _)| *online).map(|(_, _, report)| report);
     let preset = report.as_ref().map(|report| report.preset.clone()).filter(|preset| !preset.is_empty());
     let agent = report.map(|report| {
@@ -769,12 +782,7 @@ async fn live(
             "stoppable": [],
         })
     });
-    Ok(Json(json!({
-        "deltas": 0,
-        "agent": agent,
-        "preset": preset.unwrap_or_else(|| "ask_before_commands".into()),
-        "sandbox": null,
-    })))
+    (agent, preset)
 }
 
 #[derive(Deserialize)]

@@ -838,26 +838,19 @@ impl Core {
         hidden: Option<&Hidden>,
         compared: Vec<Compared>,
     ) -> Vec<ChangeToRead> {
-        let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.is_some_and(|hidden| hidden.contains(id));
-        let file_at = |inode: InodeId, vv: &VersionVector| match hidden {
-            Some(_) => family.file_where(inode, |id| seen(vv, id)),
-            None => family.file_at(inode, vv),
-        };
-        let source_at = |inode: InodeId, vv: &VersionVector| family.content_source_where(inode, |id| seen(vv, id));
         let started = std::time::Instant::now();
-        family.read_files_ahead(compared.iter().map(|compared| compared.inode));
-        self.pulse.note_since("read_ahead_ms", started);
+        let inodes: Vec<InodeId> = compared.iter().map(|compared| compared.inode).collect();
+        let viewed = family.files_apart(&inodes).read_with(|state| Viewed::of(state, before, after, hidden));
         let mut changed = Vec::new();
-        for Compared { inode, old_path, new_path } in compared {
-            let old = old_path.as_ref().and_then(|_| file_at(inode, before));
-            let new = new_path.as_ref().and_then(|_| file_at(inode, after));
+        for (Compared { inode, old_path, new_path }, viewed) in compared.into_iter().zip(viewed) {
+            let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
             // Two versions never read are told apart by the deltas that set them (ADR 0146).
-            let unread_changed =
-                matches!(old, Some(FileView::Unrecorded { .. })) && source_at(inode, before) != source_at(inode, after);
+            let unread_changed = matches!(old, Some(FileView::Unrecorded { .. })) && viewed.old_source != viewed.new_source;
             if old == new && old_path == new_path && !unread_changed {
                 continue;
             }
-            changed.push((inode, old_path, new_path, old, new));
+            let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
+            changed.push((inode, old_path, new_path, old, new, sources));
         }
         self.pulse.note_since("compared_ms", started);
         changed.sort_by(|(_, old_a, new_a, ..), (_, old_b, new_b, ..)| {
@@ -867,8 +860,7 @@ impl Core {
         // thousands of files shows them a page at a time.
         page_of(changed, files)
             .into_iter()
-            .map(|(inode, old_path, new_path, old, new)| {
-                let sources = (old.is_some().then(|| source_at(inode, before)).flatten(), source_at(inode, after));
+            .map(|(inode, old_path, new_path, old, new, sources)| {
                 change_to_read(self.store.blobs(), inode, old_path, new_path, old, new, sources)
             })
             .collect()
@@ -928,24 +920,43 @@ impl LaterChanges {
 
     pub(crate) fn read(self) -> Vec<ChangeToRead> {
         let Self { files, entries, before, after, hidden, blobs } = self;
-        let seen =
-            |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.as_ref().is_some_and(|hidden| hidden.contains(id));
-        let mut states = files.read().into_iter();
+        let mut viewed = files.read_with(|state| Viewed::of(state, &before, &after, hidden.as_ref())).into_iter();
         entries
             .into_iter()
             .map(|entry| match entry {
                 Later::Read(read) => *read,
                 Later::ToRead(Compared { inode, old_path, new_path }) => {
-                    let state = states.next().flatten();
-                    let at = |vv: &VersionVector| state.as_ref().and_then(|state| state.view_where(|id| seen(vv, id)));
-                    let source = |vv: &VersionVector| state.as_ref().and_then(|state| state.source_where(|id| seen(vv, id)));
-                    let old = old_path.as_ref().and_then(|_| at(&before));
-                    let new = new_path.as_ref().and_then(|_| at(&after));
-                    let sources = (old.is_some().then(|| source(&before)).flatten(), source(&after));
+                    let viewed = viewed.next().unwrap_or_default();
+                    let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
+                    let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
                     change_to_read(&blobs, inode, old_path, new_path, old, new, sources)
                 }
             })
             .collect()
+    }
+}
+
+/// A file as of a diff's two versions, and the deltas that set each.
+#[derive(Default)]
+struct Viewed {
+    old: Option<FileView>,
+    new: Option<FileView>,
+    old_source: Option<DeltaId>,
+    new_source: Option<DeltaId>,
+}
+
+impl Viewed {
+    fn of(state: Option<&silt_log::FileApart>, before: &VersionVector, after: &VersionVector, hidden: Option<&Hidden>) -> Self {
+        let Some(state) = state else {
+            return Self::default();
+        };
+        let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.is_some_and(|hidden| hidden.contains(id));
+        Self {
+            old: state.view_where(|id| seen(before, id)),
+            new: state.view_where(|id| seen(after, id)),
+            old_source: state.source_where(|id| seen(before, id)),
+            new_source: state.source_where(|id| seen(after, id)),
+        }
     }
 }
 

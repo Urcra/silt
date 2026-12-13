@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use silt_crdt::{InodeId, VersionVector};
-use silt_types::{DeltaId, Frontier, GitOid, Lamport, ThreadId};
+use silt_types::{ActorId, DeltaId, Frontier, GitOid, Lamport, ThreadId};
 
 use crate::delta::{Author, ConvOp, Delta, GitOp, MrOp, Op, TurnMark};
 
@@ -92,6 +92,94 @@ struct Touch {
     inode: InodeId,
 }
 
+/// The touches, each held in 32 bytes rather than a [`Touch`]'s 80: a
+/// family has few actors, so each is named by its place in `actors`. A long
+/// family has one for each delta that changed a file (ADR 0199). Encoded as
+/// the [`Touch`]es they stand for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Touches {
+    actors: Vec<ActorId>,
+    held: Vec<HeldTouch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldTouch {
+    first: Lamport,
+    last: Lamport,
+    inode: Lamport,
+    actor: u32,
+    inode_actor: u32,
+}
+
+impl Touches {
+    fn actor(&mut self, actor: ActorId) -> u32 {
+        let at = match self.actors.iter().rposition(|known| *known == actor) {
+            Some(at) => at,
+            None => {
+                self.actors.push(actor);
+                self.actors.len() - 1
+            }
+        };
+        u32::try_from(at).expect("fewer than 2^32 actors")
+    }
+
+    fn push(&mut self, touch: Touch) {
+        let actor = self.actor(touch.first.actor);
+        let inode_actor = self.actor(touch.inode.0.actor);
+        self.held.push(HeldTouch {
+            first: touch.first.lamport,
+            last: touch.last,
+            inode: touch.inode.0.lamport,
+            actor,
+            inode_actor,
+        });
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Touch> + '_ {
+        self.held.iter().map(|held| Touch {
+            first: DeltaId::new(self.actors[held.actor as usize], held.first),
+            last: held.last,
+            inode: InodeId(DeltaId::new(self.actors[held.inode_actor as usize], held.inode)),
+        })
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.held.shrink_to_fit();
+        self.actors.shrink_to_fit();
+    }
+}
+
+impl Serialize for Touches {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Touches {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Touches;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a family's touches")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Touches, A::Error> {
+                let mut touches = Touches::default();
+                if let Some(len) = seq.size_hint() {
+                    touches.held.reserve_exact(len.min(1 << 20));
+                }
+                while let Some(touch) = seq.next_element::<Touch>()? {
+                    touches.push(touch);
+                }
+                Ok(touches)
+            }
+        }
+        deserializer.deserialize_seq(Visit)
+    }
+}
+
 /// A family's marks, found from its deltas as they're applied, or a
 /// chunk at a time from a store's for a snapshot taken before they were
 /// kept ([`super::Family::from_snapshot_unread_marked`]).
@@ -101,7 +189,7 @@ pub struct Marks {
     commits: Vec<CommitMark>,
     mrs: BTreeMap<DeltaId, MrMarks>,
     /// Which file each delta that changed one changed, in the log's order.
-    touches: Vec<Touch>,
+    touches: Touches,
 }
 
 impl Marks {
@@ -112,6 +200,16 @@ impl Marks {
             marks.record(delta);
         }
         marks
+    }
+
+    /// Holds what it decoded at its length: decoding grew it to up to
+    /// twice that (ADR 0199).
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.touches.shrink_to_fit();
+        self.commits.shrink_to_fit();
+        for thread in self.threads.values_mut() {
+            thread.prompts.shrink_to_fit();
+        }
     }
 
     /// Takes in the next delta of the log.
@@ -258,5 +356,31 @@ impl LazyMarks {
         if let Some(marks) = self.known.get_mut() {
             marks.record(delta);
         }
+    }
+}
+
+#[cfg(test)]
+mod touches_tests {
+    use super::*;
+
+    #[test]
+    fn touches_are_held_small_and_encode_as_the_touches_they_stand_for() {
+        assert_eq!(std::mem::size_of::<HeldTouch>(), 32);
+        let id = |actor, lamport| DeltaId::new(ActorId(actor), Lamport(lamport));
+        let listed = vec![
+            Touch { first: id(1, 3), last: Lamport(3), inode: InodeId(id(1, 0)) },
+            Touch { first: id(7, 9), last: Lamport(12), inode: InodeId(id(1, 0)) },
+            Touch { first: id(1, 20), last: Lamport(20), inode: InodeId(id(7, 9)) },
+        ];
+        let mut touches = Touches::default();
+        for touch in &listed {
+            touches.push(*touch);
+        }
+        assert_eq!(touches.actors.len(), 2);
+        assert_eq!(touches.iter().collect::<Vec<_>>(), listed);
+        let encoded = postcard::to_allocvec(&touches).expect("encodes");
+        assert_eq!(encoded, postcard::to_allocvec(&listed).expect("encodes"));
+        let decoded: Touches = postcard::from_bytes(&encoded).expect("decodes");
+        assert_eq!(decoded, touches);
     }
 }

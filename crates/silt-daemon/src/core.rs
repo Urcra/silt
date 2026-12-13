@@ -1017,7 +1017,7 @@ impl Core {
         let models = std::sync::Arc::new(crate::models::LocalModelsHere::new(data_dir, store.clone()));
         let bus = front.bus().clone();
         let listing = std::sync::Arc::clone(front.listing());
-        let loader = if resident { Some(crate::families::Loader::start(data_dir, pulse.loads())?) } else { None };
+        let loader = if resident { Some(crate::families::Loader::start(&store, pulse.loads())?) } else { None };
         let mut core = Self {
             lan: crate::lan::Lan::new(data_dir, bus.clone()),
             log,
@@ -2370,9 +2370,11 @@ impl Core {
     }
 
     /// Whether nothing needs the tick soon: no agent running or awaited, no
-    /// backlog draining and no server whose long polls the tick keeps going.
+    /// backlog draining and no sync under way. Being signed in isn't reason
+    /// enough: a caught-up daemon's pulls wait for news, and a push starts
+    /// when a log grows (#780).
     pub(crate) fn idle(&self) -> bool {
-        self.remotes.is_empty()
+        !self.syncing()
             && self.pending.is_empty()
             && self.acp.is_empty()
             && self.draining.is_empty()
