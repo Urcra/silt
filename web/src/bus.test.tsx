@@ -3,7 +3,20 @@ import { renderHook } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest'
 import type { BusEvent } from './api'
-import { ASLEEP_MS, Bus, HOSTED_KEPT, QUIET_MS, bus, readAgain, Refetcher, useTopic, WARM, Warm } from './bus'
+import {
+  ASLEEP_MS,
+  Bus,
+  HOSTED_KEPT,
+  HOSTED_REFRESH_MS,
+  HOSTED_RETRY_MS,
+  QUIET_MS,
+  bus,
+  readAgain,
+  Refetcher,
+  useTopic,
+  WARM,
+  Warm,
+} from './bus'
 import { historyKey } from './historyLoad'
 import { SEND_EVERY_MS, forget } from './pageLog'
 
@@ -177,6 +190,52 @@ class FakeSocket {
     this.onmessage?.({ data: JSON.stringify(heard) })
   }
 }
+
+describe("a hosted page's socket (ADR 0203)", () => {
+  let meta: HTMLMetaElement
+  beforeEach(() => {
+    FakeSocket.opened = []
+    vi.useFakeTimers()
+    vi.stubGlobal('WebSocket', FakeSocket)
+    meta = document.createElement('meta')
+    meta.name = 'silt-served-by'
+    meta.content = 'server'
+    document.head.append(meta)
+  })
+  afterEach(() => {
+    meta.remove()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('reads everything again every few seconds only while its socket is down', () => {
+    const bus = new Bus()
+    const heard: BusEvent[] = []
+    bus.listen((event) => heard.push(event))
+    expect(FakeSocket.opened).toHaveLength(1)
+    vi.advanceTimersByTime(HOSTED_REFRESH_MS)
+    expect(heard.filter((event) => event.event === 'lagged')).toHaveLength(1)
+    FakeSocket.opened[0].open()
+    heard.length = 0
+    vi.advanceTimersByTime(HOSTED_REFRESH_MS * 3)
+    expect(heard).toEqual([])
+    FakeSocket.opened[0].hear({ event: 'thread', thread: 't', deltas: 0 })
+    expect(heard).toEqual([{ event: 'thread', thread: 't', deltas: 0 }])
+    FakeSocket.opened[0].onclose?.()
+    vi.advanceTimersByTime(HOSTED_REFRESH_MS)
+    expect(heard.some((event) => event.event === 'lagged')).toBe(true)
+  })
+
+  it('tries again only now and then on a server that never answers it, which it keeps reading meanwhile', () => {
+    const bus = new Bus()
+    bus.listen(() => {})
+    FakeSocket.opened[0].onclose?.()
+    vi.advanceTimersByTime(HOSTED_RETRY_MS - 1)
+    expect(FakeSocket.opened).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(FakeSocket.opened).toHaveLength(2)
+  })
+})
 
 describe("the bus's socket", () => {
   let heard: BusEvent[]

@@ -112,7 +112,7 @@ On a cloud session's machine, on a perf build of `m18-perf-2`, two runs:
 | the heaviest desktop thread | 527, 541 ms (settled after 2.2, 3.2 s) | < 1.05 s |
 | its daemon down | 646, 549 ms (started and found in 63–67 ms) | < 3.2 s |
 
-A switch to another machine takes three to five times one within a machine (113 ms on the same build). Finding the UI takes 10 ms; the page is reloaded on another origin: its navigation begins 76 to 150 ms after the click (part of that the harness's), its HTML takes 5 to 15 ms more, parsing the scripts 90 to 250 ms, and the app's start to its first rows 200 to 350 ms (#768).
+A switch to another machine takes three to five times one within a machine (113 ms on the same build). Finding the UI takes 10 ms; the page is reloaded on another origin: its navigation begins 76 to 150 ms after the click (part of that the harness's), its HTML takes 5 to 15 ms more, parsing the scripts 90 to 250 ms, and the app's start to its first rows 200 to 350 ms (#768). The desktop app now keeps the pages of machines shown lately (ADR 0198); `web.machines.warm.*` measures a switch to one of them.
 
 ## Consequences
 - What a person sees on a real-sized store is in every gate's output, with where the time goes: the daemon's answer or the page.

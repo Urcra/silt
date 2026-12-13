@@ -1102,12 +1102,75 @@ fn a_threads_opening_reads_come_in_one_answer_per_side_on_both() {
     let hosted = |path: &str| browser.call("GET", &format!("/threads/{full}/{path}"), None);
     assert!(eventually(|| hosted("turns").as_array().is_some_and(|turns| !turns.is_empty())), "the server has the thread");
     let agent = hosted("opened");
-    for part in ["turns", "comments", "behind"] {
+    for part in ["live", "turns", "comments", "behind"] {
         assert_eq!(agent[part], hosted(part), "the hosted app's {part}: {agent}");
     }
-    assert!(agent.get("live").is_none(), "a server has no agent: {agent}");
     let files = hosted("opened/files");
     for part in ["waiting", "handoff"] {
         assert_eq!(files[part], hosted(part), "the hosted app's {part}: {files}");
     }
+}
+
+/// The hosted app hears what changed over `/app/api/events` as a daemon's
+/// page does (ADR 0203): a change made through it reaches a page listening
+/// on the thread's topic, and a page of another site can't listen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hosted_page_hears_a_threads_change_on_its_event_socket() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let world = world();
+    let laptop = &world.laptop;
+    laptop.silt(&["claude"]);
+    let full = laptop.web("GET", "/api/threads", None)[0]["id"].as_str().expect("an id").to_owned();
+    let browser = HostedBrowser::sign_in(&world.server, "owner", world.root.path().join("cookies"));
+    assert!(
+        eventually(|| browser
+            .call("GET", &format!("/threads/{full}/turns"), None)
+            .as_array()
+            .is_some_and(|turns| !turns.is_empty())),
+        "the server has the thread"
+    );
+    // curl keeps a session cookie marked HttpOnly behind a `#HttpOnly_` prefix.
+    let jar = fs::read_to_string(&browser.jar).expect("the jar");
+    let cookie = jar
+        .lines()
+        .map(|line| line.strip_prefix("#HttpOnly_").unwrap_or(line))
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            (fields.len() >= 7).then(|| format!("{}={}", fields[5], fields[6]))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let socket_url = format!("{}/app/api/events", world.server.url.replacen("http", "ws", 1));
+    let ask = |origin: &str| {
+        let mut request = socket_url.as_str().into_client_request().expect("a request");
+        request.headers_mut().insert("cookie", cookie.parse().expect("a header"));
+        request.headers_mut().insert("origin", origin.parse().expect("a header"));
+        request
+    };
+    assert!(
+        tokio_tungstenite::connect_async(ask("https://elsewhere.example")).await.is_err(),
+        "another site's page can't listen"
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(ask(&world.server.url)).await.expect("connects");
+    let topics = serde_json::json!({"subscribe": ["threads", format!("thread:{full}")]});
+    socket.send(Message::Text(topics.to_string().into())).await.expect("subscribes");
+    // Subscribed before the change, as a page subscribes before it reads.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let comment = serde_json::json!({"on": {"on": "entry", "index": 0}, "text": "heard at once"});
+    let added = browser.call("POST", &format!("/threads/{full}/comments"), Some(comment));
+    assert!(added["text"] == "heard at once", "the comment is added: {added}");
+    let mut heard = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(heard.iter().any(|event: &serde_json::Value| event["event"] == "thread" && event["thread"] == full.as_str())
+        && heard.iter().any(|event| event["event"] == "threads"))
+    {
+        let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout_at(deadline, socket.next()).await else {
+            panic!("the change wasn't heard: {heard:?}");
+        };
+        heard.push(serde_json::from_str(&text).expect("an event"));
+    }
+    assert!(heard.iter().all(|event| event["event"] != "inbox"), "only the topics asked for: {heard:?}");
 }

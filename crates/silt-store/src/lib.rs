@@ -425,6 +425,9 @@ pub struct Store {
     /// How many times this process wrote a thread's or a checkout's row,
     /// through any handle to this store.
     records: Arc<std::sync::atomic::AtomicU64>,
+    /// Where it is and how it was opened, for [`Self::apart`].
+    dir: PathBuf,
+    options: SqliteConnectOptions,
 }
 
 /// A connection of its own for telling whether the database changed: what
@@ -494,7 +497,27 @@ impl Store {
             delta_reader: DeltaReader::new(dir.join("silt.sqlite")),
             watch: Arc::new(tokio::sync::Mutex::new(watch)),
             records: Arc::default(),
+            dir: dir.to_owned(),
+            options,
         })
+    }
+
+    /// The same store through connections of its own, for a thread that
+    /// reads a lot beside the others: opening it again ran the migrations
+    /// and connected at once, in front of a daemon's first requests. Each
+    /// connection is made as it's first needed.
+    pub fn apart(&self) -> Self {
+        let database = self.dir.join("silt.sqlite");
+        Self {
+            pool: SqlitePoolOptions::new().max_connections(4).connect_lazy_with(self.options.clone()),
+            blobs: BlobStore::with_rows(self.dir.join("blobs"), database.clone()),
+            file_states: FileStates::new(database.clone(), self.dir.join("files")),
+            delta_reader: DeltaReader::new(database),
+            watch: Arc::clone(&self.watch),
+            records: Arc::clone(&self.records),
+            dir: self.dir.clone(),
+            options: self.options.clone(),
+        }
     }
 
     /// What compacting the store would give back: the space deleted rows

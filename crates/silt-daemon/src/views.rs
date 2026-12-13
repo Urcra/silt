@@ -1103,6 +1103,7 @@ pub(crate) fn diff_stat(change: &FileChange) -> DiffStat {
         size: rendered.len() as u64,
         unrecorded: change.unrecorded(),
         not_kept: change.not_kept.clone(),
+        seen: None,
     }
 }
 
