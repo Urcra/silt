@@ -1017,7 +1017,7 @@ impl Core {
         let models = std::sync::Arc::new(crate::models::LocalModelsHere::new(data_dir, store.clone()));
         let bus = front.bus().clone();
         let listing = std::sync::Arc::clone(front.listing());
-        let loader = if resident { Some(crate::families::Loader::start(data_dir, &store, pulse.loads())?) } else { None };
+        let loader = if resident { Some(crate::families::Loader::start(&store, pulse.loads())?) } else { None };
         let mut core = Self {
             lan: crate::lan::Lan::new(data_dir, bus.clone()),
             log,
