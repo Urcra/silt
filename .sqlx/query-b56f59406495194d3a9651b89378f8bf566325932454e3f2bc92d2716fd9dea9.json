@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COALESCE(MAX(idx) + 1, 0) AS \"total!: i64\", COALESCE(MAX(changed), 0) AS \"version!: i64\"\n         FROM history_entries WHERE thread_id = ?",
+  "query": "SELECT (SELECT COALESCE(MAX(idx) + 1, 0) FROM history_entries WHERE thread_id = ?1) AS \"total!: i64\",\n            (SELECT COALESCE(MAX(changed), 0) FROM history_entries WHERE thread_id = ?1) AS \"version!: i64\"",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "632c17f96fde099a23da1c5acb2625246e2438a585455ac55183c41d3942e6ec"
+  "hash": "b56f59406495194d3a9651b89378f8bf566325932454e3f2bc92d2716fd9dea9"
 }

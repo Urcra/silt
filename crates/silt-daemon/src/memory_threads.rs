@@ -22,6 +22,8 @@ pub(crate) struct MemoryThreads {
     last: Option<Instant>,
     /// The stores whose thread is adopted once its family is loaded.
     waiting: std::collections::HashSet<PathBuf>,
+    /// Where in the stores the next tick starts.
+    next: usize,
 }
 
 impl MemoryThreads {
@@ -55,11 +57,15 @@ impl Core {
         self.memory_threads.last = Some(Instant::now());
         let places = self.memory_places();
         self.pulse.note("memory_stores", places.len() as u64);
-        for (project, folder) in places {
-            match self.keep_memory_thread(project.as_deref(), &folder, Defer::UntilLoaded).await {
-                // One store's thread a tick: after a data dir moved, each of
-                // a few dozen is adopted again, a second's work in all.
+        // One store's thread a tick: after a data dir moved, each of a few
+        // dozen is adopted again, a second's work in all. The next tick goes
+        // on from the store after, so one adopted again and again can't keep
+        // the others from their turn.
+        let from = self.memory_threads.next.min(places.len());
+        for (at, (project, folder)) in places.iter().enumerate().skip(from).chain(places.iter().enumerate().take(from)) {
+            match self.keep_memory_thread(project.as_deref(), folder, Defer::UntilLoaded).await {
                 Ok(true) => {
+                    self.memory_threads.next = at + 1;
                     self.memory_threads.wake();
                     return;
                 }
@@ -67,6 +73,7 @@ impl Core {
                 Err(error) => warn!(%error, folder = %folder.display(), "couldn't keep this memory in a thread"),
             }
         }
+        self.memory_threads.next = 0;
     }
 
     /// The stores of memory here: the memory everywhere, and each project's
@@ -95,7 +102,14 @@ impl Core {
             .filter(|record| record.repo == name)
             .min_by_key(|record| (record.created_ms, record.id))
             .map(|record| record.id);
-        let held = self.checkouts.values().find(|checkout| checkout.record.path == folder).map(|checkout| checkout.record.thread);
+        // A checkout records its folder as the file system names it: on macOS
+        // a data dir under `/var` is `/private/var` there.
+        let canonical = silt_os::canonicalize(folder).ok();
+        let held = self
+            .checkouts
+            .values()
+            .find(|checkout| checkout.record.path == folder || canonical.as_ref() == Some(&checkout.record.path))
+            .map(|checkout| checkout.record.thread);
         match (held, listed) {
             // The folder already holds the oldest, or no thread is listed yet.
             (Some(held), Some(oldest)) if held == oldest => return Ok(false),

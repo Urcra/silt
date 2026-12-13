@@ -1,0 +1,1 @@
+- On macOS and Windows, a store of memory whose data dir the system names otherwise (`/var` is `/private/var` on macOS) was adopted into its thread again and again, and another store could wait behind it: its checkout is now recognized by the path the file system gives it.

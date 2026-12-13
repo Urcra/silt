@@ -309,6 +309,12 @@ async fn write_index_queue(db: SqlitePool, mut jobs: tokio::sync::mpsc::Receiver
                 next = jobs.try_recv().ok();
             }
         }
+        if stores.is_empty() && batch.is_empty() {
+            for written in flushes {
+                let _ = written.send(());
+            }
+            continue;
+        }
         let mut stored: Vec<(Store, Result<i64, ServerError>)> = Vec::with_capacity(stores.len());
         let written = async {
             let mut tx = write_transaction(&db).await?;

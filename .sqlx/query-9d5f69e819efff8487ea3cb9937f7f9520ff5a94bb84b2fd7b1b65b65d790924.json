@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT entry FROM history_entries WHERE thread_id = ? AND idx < ? AND task = 1 ORDER BY idx",
+  "query": "SELECT entry FROM history_entries INDEXED BY history_entries_tasks\n         WHERE thread_id = ? AND task = 1 AND idx < ? ORDER BY idx",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "8910d7552c2957b3b8088e333a9bae8878118d4496d724f26a57b2ec5843c9a4"
+  "hash": "9d5f69e819efff8487ea3cb9937f7f9520ff5a94bb84b2fd7b1b65b65d790924"
 }
