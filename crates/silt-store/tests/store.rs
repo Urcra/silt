@@ -483,12 +483,38 @@ async fn a_thread_s_agent_run_is_kept_and_replaced() {
 }
 
 #[tokio::test]
+async fn a_snapshot_in_parts_reads_whole_and_a_part_at_a_time() {
+    let (_dir, store) = store_with_thread().await;
+    let parted = Snapshot { format: 1, covers: 2, data: b"treeindexrest".to_vec(), parts: vec![4, 9] };
+    store.put_snapshot(FAMILY, &parted).await.expect("saves");
+    assert_eq!(store.snapshot(FAMILY).await.expect("reads"), Some(parted.clone()), "joined again");
+    let store = &store;
+    let part = async |at| store.snapshot_part(FAMILY, at).await.expect("reads").map(|part| part.data);
+    assert_eq!(part(0).await.as_deref(), Some(&b"tree"[..]));
+    assert_eq!(part(2).await.as_deref(), Some(&b"rest"[..]));
+    assert_eq!(store.snapshot_part(FAMILY, 2).await.expect("reads").map(|part| (part.format, part.covers)), Some((1, 2)));
+    assert_eq!(store.family_size(FAMILY).await.expect("sizes"), 13, "its parts counted");
+
+    let whole = Snapshot { format: 1, covers: 3, data: b"whole".to_vec(), parts: Vec::new() };
+    store.put_snapshot(FAMILY, &whole).await.expect("replaces");
+    assert_eq!(store.snapshot(FAMILY).await.expect("reads"), Some(whole));
+    assert_eq!(store.snapshot_part(FAMILY, 2).await.expect("reads"), None, "a snapshot stored whole has none");
+    store.put_snapshot(FAMILY, &parted).await.expect("replaces");
+    store.replace_deltas(FAMILY, &[]).await.expect("replaces");
+    assert_eq!(store.snapshot(FAMILY).await.expect("reads"), None);
+    assert_eq!(store.snapshot_part(FAMILY, 2).await.expect("reads"), None, "nor its parts");
+
+    let wrong = Snapshot { format: 1, covers: 2, data: b"abc".to_vec(), parts: vec![2, 1] };
+    assert!(store.put_snapshot(FAMILY, &wrong).await.is_err(), "parts out of order aren't stored");
+}
+
+#[tokio::test]
 async fn a_snapshot_lasts_until_the_family_s_deltas_are_replaced() {
     let (dir, store) = store_with_thread().await;
     assert_eq!(store.snapshot(FAMILY).await.expect("reads"), None);
-    let snapshot = Snapshot { format: 1, covers: 2, data: b"projection".to_vec() };
+    let snapshot = Snapshot { format: 1, covers: 2, data: b"projection".to_vec(), parts: Vec::new() };
     store.put_snapshot(FAMILY, &snapshot).await.expect("saves");
-    let newer = Snapshot { format: 1, covers: 5, data: b"later".to_vec() };
+    let newer = Snapshot { format: 1, covers: 5, data: b"later".to_vec(), parts: Vec::new() };
     store.put_snapshot(FAMILY, &newer).await.expect("replaces");
     drop(store);
 
@@ -875,7 +901,7 @@ async fn a_long_lived_store_empties_its_wal_once_writes_pause_and_readers_let_go
     add_thread(&store).await;
     let states: Vec<Vec<u8>> = (0..2_000u32).map(|n| n.to_le_bytes().repeat(2_048)).collect();
     let states: Vec<&[u8]> = states.iter().map(Vec::as_slice).collect();
-    let snapshot = Snapshot { format: 1, covers: 1, data: b"snapshot".to_vec() };
+    let snapshot = Snapshot { format: 1, covers: 1, data: b"snapshot".to_vec(), parts: Vec::new() };
     store.put_snapshot_with_states(FAMILY, &snapshot, &states).await.expect("stores");
     assert!(wal_bytes(dir.path()) > 8 * LIMIT, "the burst went through the WAL");
 

@@ -10,6 +10,7 @@ use silt_types::{BlobHash, DeltaId, FamilyId, ThreadId};
 use tracing::warn;
 
 use crate::core::{CoreError, RepoBases};
+use crate::history::RestOf;
 
 /// Deltas recorded since a family's last snapshot before it gets a new one.
 pub(crate) const SNAPSHOT_EVERY: usize = 1000;
@@ -98,6 +99,20 @@ pub(crate) async fn family_unread(store: &Store, family_id: FamilyId, repo: Opti
     family_unread_after(store, family_id, repo, None).await
 }
 
+/// Where a snapshot's rest is among the parts a store keeps of it.
+const REST: i64 = 2;
+
+/// Reads `early`'s threads' histories from the snapshot's `rest` and sends
+/// them, noting which.
+async fn send_early(store: &Store, family_id: FamilyId, rest: RestOf<'_>, early: Option<Early<'_>>) {
+    let Some(early) = early else {
+        return;
+    };
+    let read = crate::history::read_early(store, family_id, rest, early.threads).await;
+    early.sent.extend(read.iter().map(|whole| whole.thread));
+    let _ = early.send.send(read);
+}
+
 /// The threads whose histories someone waits for, read before the family
 /// they're in is decoded whole; where they go; and those sent.
 pub(crate) struct Early<'a> {
@@ -117,11 +132,20 @@ pub(crate) async fn family_unread_after(
     let Some(repo) = repo else {
         return family(store, family_id, None).await;
     };
+    let mut early = early;
+    // Stored in parts, its rest is read alone, before the rest of it.
+    if early.is_some()
+        && let Ok(Some(rest)) = store.snapshot_part(family_id, REST).await
+    {
+        let rest = RestOf { format: rest.format, covers: rest.covers, data: &rest.data };
+        send_early(store, family_id, rest, early.take()).await;
+    }
     let snapshot = usable(store, store.snapshot(family_id).await?);
-    if let (Some(snapshot), Some(early)) = (snapshot.as_ref(), early) {
-        let read = crate::history::read_early(store, family_id, snapshot, early.threads).await;
-        early.sent.extend(read.iter().map(|whole| whole.thread));
-        let _ = early.send.send(read);
+    if let (Some(snapshot), Some(_)) = (snapshot.as_ref(), early.as_ref())
+        && let Some(cut) = silt_log::snapshot_cuts(&snapshot.data).last().copied()
+    {
+        let rest = RestOf { format: snapshot.format, covers: snapshot.covers, data: &snapshot.data[cut..] };
+        send_early(store, family_id, rest, early.take()).await;
     }
     if let Some(snapshot) = snapshot.as_ref()
         && let Some(loaded) = unread(store, family_id, snapshot, repo).await?
@@ -228,7 +252,8 @@ pub(crate) fn apply_stored(family: &mut Family, stored: Vec<Delta>, bases: &mut 
 pub(crate) async fn save_snapshot(store: &Store, family_id: FamilyId, family: &mut Family) -> Result<usize, CoreError> {
     let covers = family.log_len();
     let taken = family.snapshot().map_err(CoreError::Encode)?;
-    let snapshot = Snapshot { format: SNAPSHOT_FORMAT, covers: covers as u64, data: taken.data.clone() };
+    let parts = silt_log::snapshot_cuts(&taken.data);
+    let snapshot = Snapshot { format: SNAPSHOT_FORMAT, covers: covers as u64, data: taken.data.clone(), parts };
     let states: Vec<&[u8]> = taken.files.iter().map(|file| file.data.as_slice()).collect();
     store.put_snapshot_with_states(family_id, &snapshot, &states).await?;
     family.snapshot_stored(&taken, file_reader(store));
@@ -321,7 +346,7 @@ mod tests {
         let taken = family.snapshot().expect("encodes");
         files.store(&taken);
         family.snapshot_stored(&taken, files.reader());
-        Snapshot { format, covers, data: taken.data }
+        Snapshot { format, covers, data: taken.data, parts: Vec::new() }
     }
 
     #[test]
@@ -345,7 +370,7 @@ mod tests {
         let foreign = snapshot_of(&mut other, &files, SNAPSHOT_FORMAT, 6);
         let (mut partway, _) = replay(None, stored[..2].to_vec(), &mut HashMap::new(), None);
         let later_format = snapshot_of(&mut partway, &files, SNAPSHOT_FORMAT + 1, 2);
-        let garbage = Snapshot { format: SNAPSHOT_FORMAT, covers: 2, data: b"not a snapshot".to_vec() };
+        let garbage = Snapshot { format: SNAPSHOT_FORMAT, covers: 2, data: b"not a snapshot".to_vec(), parts: Vec::new() };
         for snapshot in [foreign, later_format, garbage] {
             let (family, covered) = replay(Some(&snapshot), stored.clone(), &mut HashMap::new(), Some(files.reader()));
             assert_eq!(covered, 0);
@@ -529,7 +554,7 @@ mod tests {
         let saved = store.snapshot(family_id).await.expect("reads").expect("saved");
         let comments = postcard::to_allocvec(&Vec::<Delta>::new()).expect("encodes").len();
         let unmarked = saved.data.len() - postcard::to_allocvec(&marks).expect("encodes").len() - comments;
-        let before = Snapshot { format: 7, covers: saved.covers, data: saved.data[..unmarked].to_vec() };
+        let before = Snapshot { format: 7, covers: saved.covers, data: saved.data[..unmarked].to_vec(), parts: Vec::new() };
         store.put_snapshot_with_states(family_id, &before, &[]).await.expect("stores");
 
         let load = || async {

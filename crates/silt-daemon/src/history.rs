@@ -534,7 +534,7 @@ async fn read_plain(
 pub(crate) async fn read_early(
     store: &silt_store::Store,
     id: FamilyId,
-    snapshot: &silt_store::Snapshot,
+    snapshot: RestOf<'_>,
     threads: &[ThreadId],
 ) -> Vec<WholeRead> {
     let Some(read) = early_reader(store, id, snapshot).await else {
@@ -564,15 +564,24 @@ pub(crate) async fn read_early(
     wholes
 }
 
+/// The last part of a family's snapshot, its rest ([`silt_log::snapshot_cuts`]),
+/// and what the whole says of it.
+#[derive(Clone, Copy)]
+pub(crate) struct RestOf<'a> {
+    pub(crate) format: i64,
+    pub(crate) covers: u64,
+    pub(crate) data: &'a [u8],
+}
+
 /// What [`read_early`] reads histories from: the family's threads and
 /// graph as of its snapshot, and the deltas stored after those it covers.
-async fn early_reader(store: &silt_store::Store, id: FamilyId, snapshot: &silt_store::Snapshot) -> Option<(Family, Vec<Delta>)> {
+async fn early_reader(store: &silt_store::Store, id: FamilyId, snapshot: RestOf<'_>) -> Option<(Family, Vec<Delta>)> {
     let covered = usize::try_from(snapshot.covers).ok()?;
     let last_covered = i64::try_from(covered.checked_sub(1)?).ok()?;
     let mut stored = store.deltas_in(id, last_covered..i64::MAX).await.ok()?.into_iter();
     let last = stored.next()?.span.first();
     let read = crate::load::read_covered(store.delta_reader().clone(), id, covered, last);
-    let family = Family::history_reader(&snapshot.data, snapshot.format, covered, last, read).ok()?;
+    let family = Family::history_reader(snapshot.data, snapshot.format, covered, last, read).ok()?;
     Some((family, stored.collect()))
 }
 

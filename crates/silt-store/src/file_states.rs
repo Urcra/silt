@@ -235,7 +235,7 @@ mod tests {
     use crate::Snapshot;
 
     fn snapshot() -> Snapshot {
-        Snapshot { format: 7, covers: 3, data: b"snapshot".to_vec() }
+        Snapshot { format: 7, covers: 3, data: b"snapshot".to_vec(), parts: Vec::new() }
     }
 
     async fn store(dir: &Path) -> Store {

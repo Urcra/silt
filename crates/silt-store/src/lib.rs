@@ -135,6 +135,18 @@ pub struct Snapshot {
     pub format: i64,
     pub covers: u64,
     pub data: Vec<u8>,
+    /// Where `data` is cut into the parts stored apart, ascending; none
+    /// stores it whole (#815).
+    pub parts: Vec<usize>,
+}
+
+/// One part of a family's snapshot stored in parts, with what the whole
+/// says of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPart {
+    pub format: i64,
+    pub covers: u64,
+    pub data: Vec<u8>,
 }
 
 /// What the views across families read of a family, as of the store's
@@ -1635,7 +1647,44 @@ impl Store {
         let row = sqlx::query!("SELECT format, covers, data FROM family_snapshots WHERE family_id = ?", family)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.map(|row| Snapshot { format: row.format, covers: u64::try_from(row.covers).unwrap_or_default(), data: row.data }))
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let covers = u64::try_from(row.covers).unwrap_or_default();
+        let parts = sqlx::query_scalar!("SELECT data FROM family_snapshot_parts WHERE family_id = ? ORDER BY part", family)
+            .fetch_all(&self.pool)
+            .await?;
+        if parts.is_empty() {
+            return Ok(Some(Snapshot { format: row.format, covers, data: row.data, parts: Vec::new() }));
+        }
+        let mut data = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        let mut cuts = Vec::with_capacity(parts.len() - 1);
+        for part in &parts {
+            if !data.is_empty() {
+                cuts.push(data.len());
+            }
+            data.extend_from_slice(part);
+        }
+        Ok(Some(Snapshot { format: row.format, covers, data, parts: cuts }))
+    }
+
+    /// The `part`th part of the family's snapshot, if it's stored in parts.
+    pub async fn snapshot_part(&self, family: FamilyId, part: i64) -> Result<Option<SnapshotPart>, StoreError> {
+        let family = id_bytes(family.0);
+        let row = sqlx::query!(
+            "SELECT snapshots.format, snapshots.covers, parts.data FROM family_snapshots AS snapshots
+             JOIN family_snapshot_parts AS parts ON parts.family_id = snapshots.family_id
+             WHERE snapshots.family_id = ? AND parts.part = ?",
+            family,
+            part
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| SnapshotPart {
+            format: row.format,
+            covers: u64::try_from(row.covers).unwrap_or_default(),
+            data: row.data,
+        }))
     }
 
     pub async fn put_snapshot(&self, family: FamilyId, snapshot: &Snapshot) -> Result<(), StoreError> {
@@ -1650,7 +1699,8 @@ impl Store {
         let size = sqlx::query_scalar!(
             r#"SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM deltas WHERE family_id = ?1)
                     + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM delta_chunks WHERE family_id = ?1)
-                    + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM family_snapshots WHERE family_id = ?1) AS "size!: i64""#,
+                    + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM family_snapshots WHERE family_id = ?1)
+                    + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM family_snapshot_parts WHERE family_id = ?1) AS "size!: i64""#,
             family
         )
         .fetch_one(&self.pool)
@@ -2449,6 +2499,7 @@ async fn clear_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId) -> R
     sqlx::query!("DELETE FROM deltas WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM delta_chunks WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM family_snapshots WHERE family_id = ?1", family).execute(&mut *tx).await?;
+    sqlx::query!("DELETE FROM family_snapshot_parts WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM family_digests WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM sync_state WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM search_pending WHERE family_id = ?1", family).execute(&mut *tx).await?;
@@ -2509,17 +2560,42 @@ pub(crate) async fn put_snapshot_in(
 ) -> Result<(), StoreError> {
     let family = id_bytes(family.0);
     let covers = i64::try_from(snapshot.covers).unwrap_or(i64::MAX);
+    let parts = snapshot_parts(&snapshot.data, &snapshot.parts)?;
+    let whole: &[u8] = if parts.is_empty() { &snapshot.data } else { &[] };
     sqlx::query!(
         "INSERT INTO family_snapshots (family_id, format, covers, data) VALUES (?, ?, ?, ?)
              ON CONFLICT (family_id) DO UPDATE SET format = excluded.format, covers = excluded.covers, data = excluded.data",
         family,
         snapshot.format,
         covers,
-        snapshot.data,
+        whole,
     )
     .execute(&mut *connection)
     .await?;
+    sqlx::query!("DELETE FROM family_snapshot_parts WHERE family_id = ?", family).execute(&mut *connection).await?;
+    for (at, part) in (0_i64..).zip(parts) {
+        sqlx::query!("INSERT INTO family_snapshot_parts (family_id, part, data) VALUES (?, ?, ?)", family, at, part)
+            .execute(&mut *connection)
+            .await?;
+    }
     Ok(())
+}
+
+/// `data` cut at `cuts`, or nothing when there are none.
+fn snapshot_parts<'a>(data: &'a [u8], cuts: &[usize]) -> Result<Vec<&'a [u8]>, StoreError> {
+    if cuts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cuts.is_sorted() || cuts.iter().any(|cut| *cut == 0 || *cut >= data.len()) {
+        return Err(StoreError::Corrupt { what: "snapshot parts" });
+    }
+    let mut parts = Vec::with_capacity(cuts.len() + 1);
+    let mut from = 0;
+    for cut in cuts.iter().copied().chain(std::iter::once(data.len())) {
+        parts.push(&data[from..cut]);
+        from = cut;
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]

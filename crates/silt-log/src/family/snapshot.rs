@@ -80,6 +80,21 @@ pub fn snapshot_files(snapshot: &[u8], format: i64) -> Result<Vec<BlobHash>, Sna
     }
 }
 
+/// Where a snapshot's encoding is cut into its three parts, each after
+/// its length but the last: the tree, the files' index and the rest, which
+/// a store may keep apart, so the rest is read alone (#815). None for one
+/// that doesn't read.
+pub fn snapshot_cuts(snapshot: &[u8]) -> Vec<usize> {
+    let Ok((_, after)) = framed(snapshot) else {
+        return Vec::new();
+    };
+    let Ok((_, rest)) = framed(after) else {
+        return Vec::new();
+    };
+    let (tree, rest) = (snapshot.len() - after.len(), snapshot.len() - rest.len());
+    if rest == snapshot.len() { Vec::new() } else { vec![tree, rest] }
+}
+
 /// What a snapshot holds besides the file tree and the files, which are
 /// encoded apart so they decode at once on threads of their own (ADR 0034).
 #[derive(Serialize)]
@@ -419,14 +434,15 @@ impl Family {
         Ok(Self::restored(snapshot, marks, Log::unread(covered, read)))
     }
 
-    /// What reading the histories of the family `snapshot` was taken of
-    /// needs, its threads and causal graph, decoded without its tree, files
-    /// or marks: a page opening a long thread draws its history from it
-    /// while the rest of the family decodes (#815). Its first `stored`
-    /// deltas, the last of them `last`, are the ones `read` reads. Only for
-    /// reading histories: it has no files, and applies nothing.
+    /// What reading the histories of the family a snapshot was taken of
+    /// needs, its threads and causal graph, decoded from `rest`, the last of
+    /// its parts ([`snapshot_cuts`]), without its tree, files or marks: a
+    /// page opening a long thread draws its history from it while the rest
+    /// of the family decodes (#815). Its first `stored` deltas, the last of
+    /// them `last`, are the ones `read` reads. Only for reading histories:
+    /// it has no files, and applies nothing.
     pub fn history_reader(
-        snapshot: &[u8],
+        rest: &[u8],
         format: i64,
         stored: usize,
         last: DeltaId,
@@ -435,8 +451,6 @@ impl Family {
         if format != SNAPSHOT_FORMAT {
             return Err(SnapshotError::Format(format));
         }
-        let (_, after) = framed(snapshot)?;
-        let (_, rest) = framed(after)?;
         let (rest, _) = postcard::take_from_bytes::<Rest>(rest)?;
         if rest.log.len() != stored || rest.log.last().map(|logged| logged.id) != Some(last) {
             return Err(SnapshotError::Mismatch);
