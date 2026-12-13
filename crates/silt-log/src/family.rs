@@ -379,7 +379,7 @@ impl ThreadView<'_> {
     pub fn is_executable(&self, inode: InodeId) -> bool {
         match &self.shape.seen {
             None => self.family.is_executable(inode),
-            Some(seen) => self.family.files.get(&inode).is_some_and(|state| state.executable_at(|id| seen.contains(id))),
+            Some(seen) => self.family.files.with(&inode, |state| state.executable_at(|id| seen.contains(id))).unwrap_or(false),
         }
     }
 }
@@ -1235,7 +1235,7 @@ impl Family {
     /// Whether `inode` is a file over the record limit (ADR 0146), without
     /// building its view: a text file's would be its whole text.
     pub fn is_unrecorded(&self, inode: InodeId) -> bool {
-        self.files.get(&inode).is_some_and(|state| matches!(state.content, FileContent::Unrecorded { .. }))
+        self.files.with(&inode, |state| matches!(state.content, FileContent::Unrecorded { .. })).unwrap_or(false)
     }
 
     /// Whether all of `inode`'s content is in `version`'s history: nothing
@@ -1243,49 +1243,53 @@ impl Family {
     /// the file's latest change, so it is cheap for the version a checkout
     /// last recorded the file at.
     pub fn content_unchanged_since(&self, inode: InodeId, version: &Frontier) -> bool {
-        let Some(state) = self.files.get(&inode) else {
-            return false;
-        };
-        // Every text event descends from the content source.
-        match state.content.doc().map(TextDoc::heads).filter(|heads| !heads.is_empty()) {
-            Some(heads) => heads.iter().all(|head| self.graph.is_ancestor(*head, version)),
-            None => self.graph.is_ancestor(state.content_source, version),
-        }
+        self.files
+            .with(&inode, |state| {
+                // Every text event descends from the content source.
+                match state.content.doc().map(TextDoc::heads).filter(|heads| !heads.is_empty()) {
+                    Some(heads) => heads.iter().all(|head| self.graph.is_ancestor(*head, version)),
+                    None => self.graph.is_ancestor(state.content_source, version),
+                }
+            })
+            .unwrap_or(false)
     }
 
     pub fn file(&self, inode: InodeId) -> Option<FileView> {
-        let state = self.files.get(&inode)?;
-        Some(match &state.content {
-            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text()),
-            other => other.unedited_view()?,
-        })
+        self.files
+            .with(&inode, |state| match &state.content {
+                FileContent::Text(doc) | FileContent::BlobText(doc) => Some(FileView::Text(doc.text())),
+                other => other.unedited_view(),
+            })
+            .flatten()
     }
 
     /// The file's content as of the version containing exactly the ids in
     /// `vv`, whether or not the tree there holds it.
     pub fn file_at(&self, inode: InodeId, vv: &VersionVector) -> Option<FileView> {
-        let (_, content) = self.files.get(&inode)?.content_at(|id| vv.contains(id))?;
-        Some(match content {
-            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text_at_vv(vv)),
-            other => other.unedited_view()?,
-        })
+        self.files
+            .with(&inode, |state| match state.content_at(|id| vv.contains(id))?.1 {
+                FileContent::Text(doc) | FileContent::BlobText(doc) => Some(FileView::Text(doc.text_at_vv(vv))),
+                other => other.unedited_view(),
+            })
+            .flatten()
     }
 
     /// The delta that set the file's content as of the version holding
     /// exactly the ids `contains` takes. Text edits since aren't counted, so
     /// only for content set whole is it the same bytes, even unread (ADR 0146).
     pub fn content_source_where(&self, inode: InodeId, contains: impl Fn(DeltaId) -> bool) -> Option<DeltaId> {
-        self.files.get(&inode)?.content_at(contains).map(|(source, _)| source)
+        self.files.with(&inode, |state| state.content_at(contains).map(|(source, _)| source)).flatten()
     }
 
     /// The file's content as of the version holding exactly the ids
     /// `contains` takes, which needn't be causally closed (ADR 0069).
     pub fn file_where(&self, inode: InodeId, contains: impl Fn(DeltaId) -> bool) -> Option<FileView> {
-        let (_, content) = self.files.get(&inode)?.content_at(&contains)?;
-        Some(match content {
-            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text_where(contains)),
-            other => other.unedited_view()?,
-        })
+        self.files
+            .with(&inode, |state| match state.content_at(&contains)?.1 {
+                FileContent::Text(doc) | FileContent::BlobText(doc) => Some(FileView::Text(doc.text_where(&contains))),
+                other => other.unedited_view(),
+            })
+            .flatten()
     }
 
     /// The file at `path` as of `at`, for a permalink into `thread`. `None`
@@ -1306,12 +1310,16 @@ impl Family {
     /// `None` when no file was there, or one Silt never edited as text.
     pub fn lines_at(&self, path: &str, vv: &VersionVector, bases: &mut dyn BaseText) -> Option<Vec<(String, Option<DeltaId>)>> {
         let inode = *self.tree().at(|id| vv.contains(id)).paths().get(path)?;
-        let (source, content) = self.files.get(&inode)?.content_at(|id| vv.contains(id))?;
-        match content {
-            FileContent::Text(doc) => Some(lines_of(doc.attribution_at_vv(vv), false)),
-            FileContent::BlobText(doc) => Some(lines_of(doc.attribution_at_vv(vv), true)),
-            other => unedited_lines(other, source, bases),
-        }
+        self.files
+            .with(&inode, |state| {
+                let (source, content) = state.content_at(|id| vv.contains(id))?;
+                match content {
+                    FileContent::Text(doc) => Some(lines_of(doc.attribution_at_vv(vv), false)),
+                    FileContent::BlobText(doc) => Some(lines_of(doc.attribution_at_vv(vv), true)),
+                    other => unedited_lines(other, source, bases),
+                }
+            })
+            .flatten()
     }
 
     /// [`Self::lines_at`] as of the version holding exactly the ids
@@ -1324,12 +1332,16 @@ impl Family {
         bases: &mut dyn BaseText,
     ) -> Option<Vec<(String, Option<DeltaId>)>> {
         let inode = *self.tree().at(&contains).paths().get(path)?;
-        let (source, content) = self.files.get(&inode)?.content_at(&contains)?;
-        match content {
-            FileContent::Text(doc) => Some(lines_of(doc.attribution_where(contains), false)),
-            FileContent::BlobText(doc) => Some(lines_of(doc.attribution_where(contains), true)),
-            other => unedited_lines(other, source, bases),
-        }
+        self.files
+            .with(&inode, |state| {
+                let (source, content) = state.content_at(&contains)?;
+                match content {
+                    FileContent::Text(doc) => Some(lines_of(doc.attribution_where(&contains), false)),
+                    FileContent::BlobText(doc) => Some(lines_of(doc.attribution_where(&contains), true)),
+                    other => unedited_lines(other, source, bases),
+                }
+            })
+            .flatten()
     }
 
     pub fn text_doc(&self, inode: InodeId) -> Option<&TextDoc> {
@@ -1337,7 +1349,7 @@ impl Family {
     }
 
     pub fn is_executable(&self, inode: InodeId) -> bool {
-        self.files.get(&inode).is_some_and(|state| state.executable)
+        self.files.with(&inode, |state| state.executable).unwrap_or(false)
     }
 
     /// A delta for `op` by `actor` on `thread`, based on `parents`, using the

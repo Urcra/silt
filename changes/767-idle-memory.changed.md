@@ -1,0 +1,1 @@
+- An idle daemon keeps much less: reading a file to show a diff, rescan a checkout or place a comment no longer keeps its decoded state for minutes after, and a long thread's record of which files each change touched takes less than half the memory ([ADR 0199](docs/adr/0199-a-read-keeps-nothing-it-decoded.md)).

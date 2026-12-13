@@ -170,7 +170,9 @@ fn decode_rest(rest: &[u8], marked: bool) -> DecodedRest {
         return Ok((postcard::from_bytes(rest)?, None));
     }
     let (rest, marks) = postcard::take_from_bytes(rest)?;
-    Ok((rest, Some(postcard::from_bytes(marks)?)))
+    let mut marks: Marks = postcard::from_bytes(marks)?;
+    marks.shrink_to_fit();
+    Ok((rest, Some(marks)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -634,7 +636,7 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(restored.decoded_files(), 0, "nothing is decoded until read");
         assert_eq!(text(&restored, a), Some(FileView::Text("alpha\n".into())));
-        assert_eq!(restored.decoded_files(), 1);
+        assert_eq!(restored.decoded_files(), 0, "a read decodes it for the read alone");
 
         let typed = restored.delta(
             ActorId(2),
@@ -645,8 +647,9 @@ mod tests {
             Op::Text { inode: b, op: TextOp::Insert { pos: 0, content: "and ".into() } },
         );
         restored.apply(typed, &mut HashMap::new()).expect("applies");
-        assert_eq!(restored.release_files(), 0, "both were used since loading");
-        assert_eq!(restored.release_files(), 1, "a is as stored; b changed and isn't stored yet");
+        assert_eq!(restored.decoded_files(), 1, "an edit keeps b's state");
+        assert_eq!(restored.release_files(), 0);
+        assert_eq!(restored.release_files(), 0, "b changed and isn't stored yet");
         assert_eq!(restored.decoded_files(), 1);
         assert_eq!(text(&restored, a), Some(FileView::Text("alpha\n".into())), "a is read again");
         assert_eq!(text(&restored, b), Some(FileView::Text("and beta\n".into())));

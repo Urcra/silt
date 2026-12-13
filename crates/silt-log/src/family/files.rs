@@ -112,6 +112,24 @@ impl Files {
         }
     }
 
+    /// Lends the file's state to `read`, decoding it for the read alone
+    /// when it isn't already: a diff or a rescan reads every file once, and
+    /// keeping each state it decoded held a long family's files (ADR 0199).
+    pub(super) fn with<R>(&self, inode: &InodeId, read: impl FnOnce(&FileState) -> R) -> Option<R> {
+        let slot = self.slots.get(inode)?;
+        slot.used.store(self.generation, Ordering::Relaxed);
+        if let Some(state) = slot.state.get() {
+            return Some(read(state));
+        }
+        match self.read_state(slot) {
+            Some(state) => Some(read(&state)),
+            None => {
+                self.unreadable.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
     pub(super) fn get_mut(&mut self, inode: &InodeId) -> Option<&mut FileState> {
         self.get(inode)?;
         let slot = self.slots.get_mut(inode).expect("read above");
