@@ -135,7 +135,37 @@ pub(crate) struct KeptStats {
     /// counted is answered with it, as one starting the count would be,
     /// and asks again to wait for the rest (ADR 0193).
     listed: HashMap<Asked, (Counted, usize)>,
+    /// Stats being read from disk off the turn, and who waits for them:
+    /// decoding the heaviest thread's 191,000 took a second of the side
+    /// (#766).
+    reading: HashMap<Asked, Vec<AskedAgain>>,
+    /// The log, by its length and last delta, each diff's kept stats were
+    /// last read from disk for: not read again until it changes.
+    read_for: HashMap<Asked, (usize, Option<DeltaSpan>)>,
 }
+
+/// A request for stats, asked again once they're read from disk.
+pub(crate) struct AskedAgain {
+    thread: String,
+    turns: TurnRange,
+    base: Option<String>,
+    hide: Hide,
+    page: StatsPage,
+    reply: Option<oneshot::Sender<Response>>,
+}
+
+/// What stats read from disk off the turn are for: `asked`, as its family's
+/// log was.
+pub(crate) struct ReadKept {
+    asked: Asked,
+    len: usize,
+    last: Option<DeltaSpan>,
+    range: Option<TurnVersions>,
+}
+
+/// How many diffs' reads from disk are remembered, so as not to read again
+/// while their log is the same.
+const READ_FOR_AT_MOST: usize = 256;
 
 impl KeptStats {
     /// Forgets what's kept of `family`, whose copy here was replaced or
@@ -281,7 +311,7 @@ const ON_DISK_AT_MOST: usize = 256;
 
 /// A diff's counted stats as kept on disk, with the log they're of.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct OnDisk {
+pub(crate) struct OnDisk {
     family: String,
     len: usize,
     last: Option<DeltaSpan>,
@@ -468,19 +498,26 @@ impl Core {
         let mut reply = reply;
         let on_disk = on_disk_path(&self.data_dir, &asked);
         let range = turn_versions(&self.families[&family_id], thread, &asked);
-        if let Some((kept, age)) = read_on_disk(&on_disk, family_id, len, last, range.as_ref()) {
-            self.pulse.note("stats_kept_on_disk", kept.stats.len() as u64);
-            let listed = kept.listed.filter(|listed| listed.len() == kept.stats.len());
-            let counted = Counted::with(kept.stats, listed);
-            if let Some(reply) = reply.take() {
-                let _ = reply.send(self.counted_answer(&counted, &page));
+        let read_already = self.kept_stats.read_for.get(&asked) == Some(&(len, last));
+        if !read_already && on_disk.exists() {
+            let again = AskedAgain {
+                thread: thread.to_string(),
+                turns,
+                base: base.map(str::to_owned),
+                hide,
+                page: page.clone(),
+                reply: reply.take(),
+            };
+            let waiting = self.kept_stats.reading.entry(asked.clone()).or_default();
+            waiting.push(again);
+            if waiting.len() == 1 {
+                let read = ReadKept { asked, len, last, range: range.clone() };
+                self.off_core(
+                    move || read_on_disk(&on_disk, family_id, len, last, range.as_ref()),
+                    move |found| Done::KeptRead(Box::new((read, found.flatten()))),
+                );
             }
-            let from = kept.from;
-            let kept = Kept { family: family_id, len, last, at: Instant::now(), answer: counted, from, range: range.clone() };
-            self.kept_stats.keep(asked.clone(), kept);
-            if age < KEPT_FOR {
-                return;
-            }
+            return;
         }
         // A turn's files compared off the turn first: the side answers
         // everyone else meanwhile (#850).
@@ -709,6 +746,44 @@ impl Core {
 
     /// Answers those waiting for stats counted off the turn, and keeps them
     /// unless what's kept was forgotten meanwhile.
+    /// Answers those waiting for stats read from disk off the turn, and keeps
+    /// them; counted again behind the answer when counted a while ago, and
+    /// counted when there were none.
+    pub(crate) fn kept_read(&mut self, read: ReadKept, found: Option<(OnDisk, Duration)>) {
+        let ReadKept { asked, len, last, range } = read;
+        let waiting = self.kept_stats.reading.remove(&asked).unwrap_or_default();
+        if self.kept_stats.read_for.len() >= READ_FOR_AT_MOST {
+            self.kept_stats.read_for.clear();
+        }
+        self.kept_stats.read_for.insert(asked.clone(), (len, last));
+        let family = self.thread_records().get(&asked.thread).map(|record| record.family);
+        let (Some((kept, age)), Some(family)) = (found, family) else {
+            for again in waiting {
+                let AskedAgain { thread, turns, base, hide, page, reply } = again;
+                self.diff_stats_asked(&thread, turns, base.as_deref(), hide, page, reply);
+            }
+            return;
+        };
+        self.pulse.note("stats_kept_on_disk", kept.stats.len() as u64);
+        let listed = kept.listed.filter(|listed| listed.len() == kept.stats.len());
+        let counted = Counted::with(kept.stats, listed);
+        let mut recount = None;
+        for again in waiting {
+            if let Some(reply) = again.reply {
+                let _ = reply.send(self.counted_answer(&counted, &again.page));
+            }
+            recount.get_or_insert((again.thread, again.turns, again.base, again.hide, again.page));
+        }
+        // Counted again before keeping these, which would answer it.
+        if age >= KEPT_FOR
+            && let Some((thread, turns, base, hide, page)) = recount
+        {
+            self.diff_stats_asked(&thread, turns, base.as_deref(), hide, page, None);
+        }
+        let kept = Kept { family, len, last, at: Instant::now(), answer: counted, from: kept.from, range };
+        self.kept_stats.keep(asked, kept);
+    }
+
     pub(crate) fn counted(&mut self, counting: Counting, counted: Option<Counted>) {
         let waiting = self.kept_stats.waiting.remove(&counting.asked).unwrap_or_default();
         self.kept_stats.listed.remove(&counting.asked);

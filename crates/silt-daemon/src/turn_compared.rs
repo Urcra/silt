@@ -104,8 +104,11 @@ impl TurnCompared {
 impl Core {
     /// The versions a turn's diff of `thread` runs between, in a family
     /// large enough to compare them off the turn and not compared yet.
+    /// A whole thread's diff from where it started is compared the same way:
+    /// counting the heaviest's again took two seconds of the files' side
+    /// each time its Changes opened (#766).
     fn to_compare(&self, thread: &str, turns: TurnRange, base: Option<&str>, hide: Hide) -> Option<(Key, ThreadId)> {
-        if turns.turn.is_none() || base.is_some() || hide.any() {
+        if (turns.turn.is_none() && turns.to_turn.is_some()) || base.is_some() || hide.any() {
             return None;
         }
         let thread = self.find_thread(thread).ok()?;
@@ -308,6 +311,72 @@ mod tests {
             let apart = counted(pair.ask(stats).await);
             assert_eq!(apart, on_the_turn);
             assert_eq!(apart["totals"]["files"], json!(StatsPage::FIRST + 51), "{apart}");
+        });
+    }
+
+    #[test]
+    fn a_whole_threads_diff_compared_off_the_turn_is_the_diff_compared_on_it() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write them"}));
+            pair.settle().await;
+            let _started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            std::fs::create_dir(pair.root.join("dir")).expect("makes a folder");
+            std::fs::write(pair.root.join("dir/one.txt"), "one\n").expect("writes");
+            std::fs::write(pair.root.join("README.md"), "hello\nagain\n").expect("writes");
+            let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            pair.settle().await;
+            let thread = pair.thread.to_string();
+            let asks = || {
+                let thread = thread.clone();
+                [
+                    Request::DiffStats {
+                        thread: thread.clone(),
+                        turn: None,
+                        to_turn: None,
+                        base: None,
+                        hide_git: false,
+                        hide_others: false,
+                        page: StatsPage::default(),
+                    },
+                    Request::Diff {
+                        thread: thread.clone(),
+                        turn: None,
+                        to_turn: None,
+                        base: None,
+                        files: None,
+                        path: None,
+                        hide_git: false,
+                        hide_others: false,
+                    },
+                    Request::DiffTurns {
+                        thread,
+                        turn: None,
+                        to_turn: None,
+                        base: None,
+                        files: None,
+                        path: None,
+                        hide_git: false,
+                        hide_others: false,
+                    },
+                ]
+            };
+            let mut on_the_turn = Vec::new();
+            for asked in asks() {
+                on_the_turn.push(data(pair.ask(asked).await));
+            }
+            for side in [&mut pair.agent, &mut pair.files] {
+                side.compared_apart_from = 0;
+                side.kept_stats = crate::diff_kept::KeptStats::default();
+                let _ = std::fs::remove_dir_all(side.data_dir.join("kept-stats"));
+            }
+            let mut apart = Vec::new();
+            for asked in asks() {
+                apart.push(data(pair.ask(asked).await));
+            }
+            assert_eq!(apart, on_the_turn, "the same answers");
+            assert!(on_the_turn[1].as_str().is_some_and(|diff| diff.contains("dir/one.txt")), "{:?}", on_the_turn[1]);
+            assert_eq!(pair.files.turn_compared.kept_len(), 1, "the files' side compared it once");
         });
     }
 
