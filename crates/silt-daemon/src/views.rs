@@ -1201,13 +1201,37 @@ fn names_len(change: &FileChange) -> u64 {
 /// before for the same bases. What's known is looked up, and what's new
 /// kept, under one lock each: threads counting a diff's shares between
 /// them otherwise wait on each other for every file.
-pub(crate) fn counted_stats(changes: Vec<ChangeToRead>, bases: &mut dyn BaseText) -> Vec<DiffStat> {
+///
+/// Those not in memory are looked up in `kept`, the store's, and what's
+/// counted is kept there too, so a diff counted again after a restart, or
+/// another diff holding the same changes, reads only what's new (ADR 0206).
+pub(crate) fn counted_stats(
+    changes: Vec<ChangeToRead>,
+    bases: &mut dyn BaseText,
+    kept: Option<&silt_store::DiffCounts>,
+) -> Vec<DiffStat> {
     let keys: Vec<Option<Sides>> = changes.iter().map(ChangeToRead::bases).collect();
-    let known: Vec<Option<Counts>> = {
+    let mut known: Vec<Option<Counts>> = {
         let counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         keys.iter().map(|key| key.and_then(|key| counted.get(&key).copied())).collect()
     };
     let mut fresh = Vec::new();
+    if let Some(kept) = kept {
+        let missing: Vec<(usize, Sides)> = keys
+            .iter()
+            .zip(&known)
+            .enumerate()
+            .filter_map(|(at, (key, known))| if known.is_none() { Some((at, (*key)?)) } else { None })
+            .collect();
+        let read = kept.read_many(&missing.iter().map(|(_, sides)| sides_key(sides)).collect::<Vec<_>>());
+        for ((at, sides), read) in missing.into_iter().zip(read) {
+            if let Some(read) = read {
+                let counts = Counts { added: read.added, removed: read.removed, hunks: read.hunks };
+                known[at] = Some(counts);
+                fresh.push((sides, counts, false));
+            }
+        }
+    }
     let stats = changes
         .into_iter()
         .zip(keys)
@@ -1223,20 +1247,59 @@ pub(crate) fn counted_stats(changes: Vec<ChangeToRead>, bases: &mut dyn BaseText
             }
             (Some(key), None) => {
                 let (stat, counts) = count_one(change.read(bases));
-                fresh.push((key, counts));
+                fresh.push((key, counts, true));
                 stat
             }
             (None, _) => diff_stat(&change.read(bases)),
         })
         .collect();
+    if let Some(kept) = kept {
+        let counted: Vec<([u8; 32], silt_store::KeptCount)> = fresh
+            .iter()
+            .filter(|(.., counted)| *counted)
+            .map(|(sides, counts, _)| {
+                (sides_key(sides), silt_store::KeptCount { added: counts.added, removed: counts.removed, hunks: counts.hunks })
+            })
+            .collect();
+        // A large diff's counts are written behind its answer: 190,000 of
+        // them took a second.
+        let keep = |kept: &silt_store::DiffCounts, counted: &[([u8; 32], silt_store::KeptCount)]| {
+            if let Err(error) = kept.keep(counted) {
+                tracing::warn!(%error, "could not keep a diff's counts");
+            }
+        };
+        if counted.len() > KEPT_IN_LINE {
+            let kept = kept.clone();
+            std::thread::spawn(move || keep(&kept, &counted));
+        } else {
+            keep(kept, &counted);
+        }
+    }
     if !fresh.is_empty() {
         let mut counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if counted.len() + fresh.len() > COUNTED_AT_MOST {
             counted.clear();
         }
-        counted.extend(fresh);
+        counted.extend(fresh.into_iter().map(|(sides, counts, _)| (sides, counts)));
     }
     stats
+}
+
+/// How many new counts are written to the store before a count answers;
+/// more are written on a thread of their own.
+const KEPT_IN_LINE: usize = 1000;
+
+/// The key a pair of texts' counts are kept under in the store.
+fn sides_key((old, new): &Sides) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for side in [old, new] {
+        match side {
+            None => hasher.update(&[0]),
+            Some(Base::Git(oid)) => hasher.update(&[1]).update(&oid.0),
+            Some(Base::Blob(hash)) => hasher.update(&[2]).update(&hash.0),
+        };
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// A change's stat, and what it counts paths aside.
@@ -1325,6 +1388,11 @@ impl Only<'_> {
 
 /// A file's counts and size, as its part of the diff has them.
 pub(crate) fn diff_stat(change: &FileChange) -> DiffStat {
+    one_sided_stat(change).unwrap_or_else(|| rendered_stat(change))
+}
+
+/// [`diff_stat`] counted from the change's rendered diff.
+fn rendered_stat(change: &FileChange) -> DiffStat {
     let rendered = render_diff(std::slice::from_ref(change));
     let (mut added, mut removed) = (0, 0);
     // Past the headers, a line's first character says what it is.
@@ -1351,6 +1419,60 @@ pub(crate) fn diff_stat(change: &FileChange) -> DiffStat {
     }
 }
 
+/// What [`similar`] writes after a last line without one's end.
+const NO_NEWLINE: &str = "\n\\ No newline at end of file\n";
+
+/// [`diff_stat`] of a file added or removed whole, counted as its diff
+/// would render without rendering it: every line of one side, signed. A
+/// diff of 190,000 files written rendered 1.3 GB to count them.
+fn one_sided_stat(change: &FileChange) -> Option<DiffStat> {
+    if change.binary || change.unrecorded().is_some() || change.not_kept.is_some() {
+        return None;
+    }
+    let (text, added) = match (change.old_text.is_empty(), change.new_text.is_empty()) {
+        (true, false) => (&change.new_text, true),
+        (false, true) => (&change.old_text, false),
+        _ => return None,
+    };
+    let mut header = String::new();
+    let (old_name, new_name) = render_header(change, &mut header);
+    let (mut lines, mut counted, mut at_start, mut body) = (0_usize, 0_u32, true, 0_usize);
+    // Lines end at `\n`, `\r` or `\r\n`, as `similar` splits them; a stat
+    // counts those of the rendered diff that start with a sign, so a line
+    // after one ending at a lone `\r` doesn't count.
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = match memchr::memchr2(b'\n', b'\r', &bytes[start..]) {
+            Some(at) if bytes[start + at] == b'\r' && bytes.get(start + at + 1) == Some(&b'\n') => start + at + 2,
+            Some(at) => start + at + 1,
+            None => bytes.len(),
+        };
+        lines += 1;
+        counted += u32::from(at_start);
+        at_start = bytes[end - 1] == b'\n';
+        body += 1 + end - start;
+        if !matches!(bytes[end - 1], b'\n' | b'\r') {
+            body += NO_NEWLINE.len();
+        }
+        start = end;
+    }
+    let range = if lines == 1 { "1".to_owned() } else { format!("1,{lines}") };
+    let hunk = if added { format!("@@ -0,0 +{range} @@\n") } else { format!("@@ -{range} +0,0 @@\n") };
+    let files = format!("--- {old_name}\n+++ {new_name}\n");
+    Some(DiffStat {
+        path: change.path().to_owned(),
+        old_path: change.new_path.as_ref().and(change.old_path.clone()).filter(|old| Some(old) != change.new_path.as_ref()),
+        added: if added { counted } else { 0 },
+        removed: if added { 0 } else { counted },
+        binary: false,
+        size: (header.len() + files.len() + hunk.len() + body) as u64,
+        unrecorded: None,
+        not_kept: None,
+        seen: None,
+    })
+}
+
 /// The page of `items` that `files` asks for, or all of them.
 fn page_of<T>(items: Vec<T>, files: Option<FilePage>) -> Vec<T> {
     match files {
@@ -1363,16 +1485,7 @@ fn page_of<T>(items: Vec<T>, files: Option<FilePage>) -> Vec<T> {
 pub(crate) fn render_diff(changes: &[FileChange]) -> String {
     let mut out = String::new();
     for change in changes {
-        let shown = change.path();
-        let (old, new) = (change.old_path.as_deref().unwrap_or(shown), change.new_path.as_deref().unwrap_or(shown));
-        out.push_str(&format!("diff --git a/{old} b/{new}\n"));
-        if let (Some(old), Some(new)) = (&change.old_path, &change.new_path)
-            && old != new
-        {
-            out.push_str(&format!("rename from {old}\nrename to {new}\n"));
-        }
-        let old_name = change.old_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("a/{path}"));
-        let new_name = change.new_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("b/{path}"));
+        let (old_name, new_name) = render_header(change, &mut out);
         let named = if change.new_path.is_some() { &new_name } else { &old_name };
         if let Some(sizes) = change.unrecorded() {
             out.push_str(&format!("Unrecorded file {named}: {}\n", sizes.shown()));
@@ -1386,6 +1499,22 @@ pub(crate) fn render_diff(changes: &[FileChange]) -> String {
         }
     }
     out
+}
+
+/// Writes a change's `diff --git` line, and its rename's, and returns the
+/// names its two sides are shown by.
+fn render_header(change: &FileChange, out: &mut String) -> (String, String) {
+    let shown = change.path();
+    let (old, new) = (change.old_path.as_deref().unwrap_or(shown), change.new_path.as_deref().unwrap_or(shown));
+    out.push_str(&format!("diff --git a/{old} b/{new}\n"));
+    if let (Some(old), Some(new)) = (&change.old_path, &change.new_path)
+        && old != new
+    {
+        out.push_str(&format!("rename from {old}\nrename to {new}\n"));
+    }
+    let old_name = change.old_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("a/{path}"));
+    let new_name = change.new_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("b/{path}"));
+    (old_name, new_name)
 }
 
 /// A diff base that is a commit in the clone rather than a version of the
@@ -1588,6 +1717,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn counts_kept_in_the_store_are_read_rather_than_the_texts_after_a_restart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = silt_store::Store::open(dir.path()).await.expect("opens");
+        let base = |byte: u8| Base::Git(GitOid([byte; 20]));
+        let mut texts: HashMap<Base, String> = HashMap::new();
+        texts.insert(base(1), "one\ntwo\nthree\n".into());
+        texts.insert(base(2), "one\n2\nthree\nfour".into());
+        let change = |old: u8, new: u8| ChangeToRead {
+            change: FileChange {
+                inode: None,
+                old_path: Some("src/a.rs".to_owned()),
+                new_path: Some("src/a.rs".to_owned()),
+                old_text: String::new(),
+                new_text: String::new(),
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            },
+            old: Some(FileView::GitText(GitOid([old; 20]))),
+            new: Some(FileView::GitText(GitOid([new; 20]))),
+        };
+        let counted = counted_stats(vec![change(1, 2)], &mut texts, Some(store.diff_counts()));
+        // A restart: nothing held in memory.
+        COUNTED.lock().expect("not poisoned").clear();
+        let again = counted_stats(vec![change(1, 2)], &mut Unreadable, Some(store.diff_counts()));
+        assert_eq!(again, counted);
+        assert_eq!((again[0].added, again[0].removed), (2, 1));
+    }
+
     #[test]
     fn a_file_counted_once_is_counted_the_same_from_its_bases_without_reading_them() {
         let base = |byte: u8| Base::Git(GitOid([byte; 20]));
@@ -1614,12 +1776,51 @@ mod tests {
         };
         // Added, removed, changed, and moved unchanged.
         for (old, new) in [(None, Some(3)), (Some(1), None), (Some(1), Some(2)), (Some(2), Some(2))] {
-            let first = counted_stats(vec![change(old, new, ("src/a.rs", "src/a.rs"))], &mut texts).remove(0);
+            let first = counted_stats(vec![change(old, new, ("src/a.rs", "src/a.rs"))], &mut texts, None).remove(0);
             assert_eq!(first, diff_stat(&change(old, new, ("src/a.rs", "src/a.rs")).read(&mut texts)));
             // The same bases under other paths: their header differs, nothing else.
             let paths = ("lib/old/name.rs", "lib/new.rs");
-            let again = counted_stats(vec![change(old, new, paths)], &mut Unreadable).remove(0);
+            let again = counted_stats(vec![change(old, new, paths)], &mut Unreadable, None).remove(0);
             assert_eq!(again, diff_stat(&change(old, new, paths).read(&mut texts)), "{old:?} to {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_added_or_removed_whole_counts_as_its_rendered_diff_does() {
+        let pieces = ["a", "bc", "\n", "\r", "\r\n", "é", " ", "+", "@@ x"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..5000 {
+            let len = next() % 14;
+            let text: String = (0..len).map(|_| pieces[(next() % pieces.len() as u64) as usize]).collect();
+            if text.is_empty() {
+                continue;
+            }
+            let (old_path, new_path) = match case % 3 {
+                0 => (None, Some("src/new.rs".to_owned())),
+                1 => (Some("src/old.rs".to_owned()), None),
+                _ => (Some("src/old.rs".to_owned()), Some("lib/moved.rs".to_owned())),
+            };
+            let removed = case % 3 == 1 || (case % 3 == 2 && case % 2 == 0);
+            let change = FileChange {
+                inode: None,
+                old_path,
+                new_path,
+                old_text: if removed { text.clone() } else { String::new() },
+                new_text: if removed { String::new() } else { text.clone() },
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            };
+            assert_eq!(one_sided_stat(&change), Some(rendered_stat(&change)), "{text:?}, removed: {removed}");
         }
     }
 
