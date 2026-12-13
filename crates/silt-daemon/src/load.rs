@@ -116,6 +116,7 @@ async fn send_early(store: &Store, family_id: FamilyId, rest: RestOf<'_>, early:
 
 /// The threads whose histories someone waits for, read before the family
 /// they're in is decoded whole, and where they go.
+#[derive(Debug)]
 pub(crate) struct Early {
     pub(crate) threads: Vec<ThreadId>,
     pub(crate) send: tokio::sync::mpsc::UnboundedSender<crate::history::EarlyRead>,
@@ -125,11 +126,7 @@ pub(crate) struct Early {
 /// stored apart, on a thread of its own, so the family's load goes on
 /// beside it rather than after it. Its answer: the threads sent, or
 /// `early` back when there's no rest stored apart to read.
-fn read_early_apart(
-    store: &Store,
-    family_id: FamilyId,
-    early: Early,
-) -> Option<std::thread::JoinHandle<Result<Vec<ThreadId>, Early>>> {
+pub(crate) fn read_early_apart(store: &Store, family_id: FamilyId, early: Early) -> Option<ReadingEarly> {
     let store = store.clone();
     let read = move || {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
@@ -148,6 +145,18 @@ fn read_early_apart(
     std::thread::Builder::new().name("silt-early-history".into()).spawn(read).ok()
 }
 
+/// An early read under way: the threads it sent, or what it was to read
+/// when there was no rest stored apart to read it from.
+pub(crate) type ReadingEarly = std::thread::JoinHandle<Result<Vec<ThreadId>, Early>>;
+
+/// The histories someone waits for: to read, or being read already, as a
+/// load that waits behind another's starts them as it's queued (#798).
+#[derive(Debug)]
+pub(crate) enum EarlyReads {
+    Read(Early),
+    Reading(ReadingEarly),
+}
+
 /// [`family_unread`], sending `early`'s threads' histories as soon as
 /// they're read from the snapshot's threads and graph alone (#815), and
 /// noting in `sent` which were.
@@ -155,13 +164,21 @@ pub(crate) async fn family_unread_after(
     store: &Store,
     family_id: FamilyId,
     repo: Option<&Repo>,
-    early: Option<Early>,
+    early: Option<EarlyReads>,
     sent: &mut Vec<ThreadId>,
 ) -> Result<Loaded, CoreError> {
     let Some(repo) = repo else {
+        if let Some(EarlyReads::Reading(reading)) = early
+            && let Ok(Ok(read)) = reading.join()
+        {
+            sent.extend(read);
+        }
         return family(store, family_id, None).await;
     };
-    let reading = early.and_then(|early| read_early_apart(store, family_id, early));
+    let reading = early.and_then(|early| match early {
+        EarlyReads::Read(early) => read_early_apart(store, family_id, early),
+        EarlyReads::Reading(reading) => Some(reading),
+    });
     let snapshot = usable(store, store.snapshot(family_id).await?);
     let stored_apart = snapshot.as_ref().is_some_and(|snapshot| !snapshot.parts.is_empty());
     // Stored whole, it's read from the whole, now that's read.

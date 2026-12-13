@@ -360,13 +360,20 @@ struct Job {
     threads: Vec<ThreadId>,
     /// Where those histories go as soon as they're read, before the family
     /// is decoded whole, when someone waits for them (#815).
-    early: Option<tokio::sync::mpsc::UnboundedSender<crate::history::EarlyRead>>,
+    early: Option<EarlyJob>,
     reply: Reply,
     urgent: bool,
     /// When it was asked for, as [`Loader::asked`] counts.
     asked: u64,
     /// When it was asked for, to tell how long it waited in the queue.
     queued: Instant,
+}
+
+/// Where a job's early histories go, or their read already under way.
+#[derive(Debug)]
+enum EarlyJob {
+    Send(tokio::sync::mpsc::UnboundedSender<crate::history::EarlyRead>),
+    Reading(load::ReadingEarly),
 }
 
 #[derive(Debug)]
@@ -523,7 +530,16 @@ impl Loader {
                         && lane_of(store, queued.job.family).await == Lane::Large
                     {
                         let behind = on_lane(&large).family;
-                        let _ = passed.send(Queued { job: queued.job, behind });
+                        let mut job = queued.job;
+                        // The histories someone waits for are read now, from
+                        // the snapshot's rest alone, rather than once the
+                        // large lane is free: a thread opened as the
+                        // heaviest loads waited for its load (#798).
+                        if let Some(EarlyJob::Send(send)) = job.early.take() {
+                            let early = load::Early { threads: job.threads.clone(), send };
+                            job.early = load::read_early_apart(store, job.family, early).map(EarlyJob::Reading);
+                        }
+                        let _ = passed.send(Queued { job, behind });
                         lane_shared.urgent_done();
                         continue;
                     }
@@ -621,7 +637,7 @@ impl Loader {
         let (reply, answer) = oneshot::channel();
         let urgent = waits == Waits::Someone;
         let (queue, on) = if urgent { (&self.urgent, &self.small_on) } else { (&self.later, &self.large_on) };
-        let early = early.filter(|_| urgent && !threads.is_empty());
+        let early = early.filter(|_| urgent && !threads.is_empty()).map(EarlyJob::Send);
         let job =
             Job { family, root, threads, early, reply: Reply::Later(reply), urgent, asked: self.ask(), queued: Instant::now() };
         let behind = on_lane(on).family;
@@ -654,7 +670,10 @@ async fn run_job(lane: Lane, store: &Result<Store, silt_store::StoreError>, queu
     let loaded = match store {
         Ok(store) => {
             let repo = job.root.as_deref().and_then(|root| Repo::discover(root).ok());
-            let early = job.early.take().map(|send| load::Early { threads: job.threads.clone(), send });
+            let early = job.early.take().map(|early| match early {
+                EarlyJob::Send(send) => load::EarlyReads::Read(load::Early { threads: job.threads.clone(), send }),
+                EarlyJob::Reading(reading) => load::EarlyReads::Reading(reading),
+            });
             load::family_unread_after(store, job.family, repo.as_ref(), early, &mut sent).await
         }
         Err(error) => Err(CoreError::Invalid(format!("the loader's store didn't open: {error}"))),
