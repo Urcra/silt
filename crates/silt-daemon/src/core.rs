@@ -578,6 +578,8 @@ pub(crate) const RENAME_WAIT: Duration = Duration::from_millis(1000);
 
 /// How old a file's modification time must be for its stat to be trusted:
 /// a write within it may leave the size and time as they were.
+/// Files a run of checkout writes records in one transaction.
+const ENTRIES_PER_BATCH: usize = 1_000;
 const SETTLE_MS: i64 = 2_000;
 
 #[derive(Debug, Clone)]
@@ -3524,25 +3526,51 @@ impl Core {
         self.files_side()?;
         let actions = self.without_case_clashes(checkout_id, actions)?;
         let mut changed_meanwhile = Vec::new();
+        // What's written is recorded a batch at a time: a transaction each
+        // took most of a new fork's checkout, 10,000 files in 2 s.
+        let mut written = Vec::new();
         for action in actions {
-            match self.perform_action(checkout_id, action, force).await {
+            match self.perform_action(checkout_id, action, force, &mut written).await {
                 Ok(Some(path)) => changed_meanwhile.push(path),
                 Ok(None) => {}
                 // One file that can't be written must not keep the others
                 // from reaching the disk.
                 Err(error) => warn!(%error, "could not update a file of the checkout"),
             }
+            if written.len() >= ENTRIES_PER_BATCH {
+                self.persist_entries(checkout_id, std::mem::take(&mut written)).await?;
+            }
         }
+        self.persist_entries(checkout_id, written).await?;
         Ok(changed_meanwhile)
+    }
+
+    /// Stores what the checkout's bridge holds of each of `paths`, in one
+    /// transaction: their entries, or their removal.
+    async fn persist_entries(&self, checkout_id: CheckoutId, paths: Vec<String>) -> Result<(), CoreError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let entries = self.checkout(checkout_id)?.bridge.entries();
+        let (kept, gone): (Vec<String>, Vec<String>) = paths.into_iter().partition(|path| entries.contains_key(path));
+        let stored: Vec<(&str, silt_store::DiskFile)> =
+            kept.iter().filter_map(|path| Some((path.as_str(), stored_entry(entries.get(path)?)))).collect();
+        self.store.put_disk_files(checkout_id, &stored).await?;
+        if !gone.is_empty() {
+            self.store.remove_disk_files(checkout_id, &gone).await?;
+        }
+        Ok(())
     }
 
     /// Applies one disk action; returns the path when the file changed on
     /// disk since it was last recorded.
+    /// A file written is noted in `written`, for the caller to record.
     async fn perform_action(
         &mut self,
         checkout_id: CheckoutId,
         action: DiskAction,
         force: bool,
+        written: &mut Vec<String>,
     ) -> Result<Option<String>, CoreError> {
         let root = self.checkout(checkout_id)?.record.path.clone();
         // One write of a file at a time: this one follows once it's done.
@@ -3587,10 +3615,15 @@ impl Core {
                     modes_count: checkout.repo.tracks_file_mode(),
                     off_core: None,
                 };
-                let Some(written) = write_checked(&source, self.store.blobs(), &root, &path, &checked)? else {
+                let Some(hashed) = write_checked(&source, self.store.blobs(), &root, &path, &checked)? else {
                     return Ok(Some(path));
                 };
-                return self.record_write(checkout_id, &root, path, inode, version, written, moved_from).await;
+                self.note_written(checkout_id, &path, inode, version, hashed)?;
+                written.push(path);
+                return match moved_from {
+                    Some(old) => self.remove_from_disk(checkout_id, &root, old).await,
+                    None => Ok(None),
+                };
             }
             DiskAction::Remove { path } => return self.remove_from_disk(checkout_id, &root, path).await,
             DiskAction::AwaitBase { path, inode, base } => {
@@ -3621,6 +3654,23 @@ impl Core {
         written: disk::Hashed,
         moved_from: Option<String>,
     ) -> Result<Option<String>, CoreError> {
+        self.note_written(checkout_id, &path, inode, version, written)?;
+        self.persist_entry(checkout_id, &path).await?;
+        match moved_from {
+            Some(old) => self.remove_from_disk(checkout_id, root, old).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Notes in the checkout's bridge what a write put on disk.
+    fn note_written(
+        &mut self,
+        checkout_id: CheckoutId,
+        path: &str,
+        inode: InodeId,
+        version: Frontier,
+        written: disk::Hashed,
+    ) -> Result<(), CoreError> {
         let entry = DiskEntry {
             inode,
             hash: Some(written.hash),
@@ -3633,12 +3683,8 @@ impl Core {
             .get_mut(&checkout_id)
             .ok_or_else(|| CoreError::Invalid(format!("unknown checkout {checkout_id}")))?
             .bridge
-            .record_written(&path, entry);
-        self.persist_entry(checkout_id, &path).await?;
-        match moved_from {
-            Some(old) => self.remove_from_disk(checkout_id, root, old).await,
-            None => Ok(None),
-        }
+            .record_written(path, entry);
+        Ok(())
     }
 
     /// Removes a file the thread no longer has there, unless it changed on
