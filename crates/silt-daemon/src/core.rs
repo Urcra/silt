@@ -599,33 +599,24 @@ pub(crate) struct RepoBases<'a> {
     /// Bases a capture batch staged and hasn't stored yet, as those kept as
     /// rows are stored with the batch's deltas (ADR 0152).
     staged: &'a [TextBase],
-    /// Bases read already, off the files' side's turn.
-    read: Option<&'a HashMap<Base, String>>,
 }
 
 impl<'a> RepoBases<'a> {
     pub(crate) fn new(repo: &'a Repo, blobs: &'a silt_store::BlobStore) -> Self {
-        Self { repo: Some(repo), blobs, staged: &[], read: None }
+        Self { repo: Some(repo), blobs, staged: &[] }
     }
 
     pub(crate) fn maybe(repo: Option<&'a Repo>, blobs: &'a silt_store::BlobStore) -> Self {
-        Self { repo, blobs, staged: &[], read: None }
+        Self { repo, blobs, staged: &[] }
     }
 
     fn with_staged(self, staged: &'a [TextBase]) -> Self {
         Self { staged, ..self }
     }
-
-    fn with_read(self, read: &'a HashMap<Base, String>) -> Self {
-        Self { read: Some(read), ..self }
-    }
 }
 
 impl BaseText for RepoBases<'_> {
     fn text(&mut self, base: Base) -> Option<String> {
-        if let Some(text) = self.read.and_then(|read| read.get(&base)) {
-            return Some(text.clone());
-        }
         let bytes = match base {
             Base::Git(oid) => self.repo?.blob(oid).ok()?,
             Base::Blob(hash) => {
@@ -3145,13 +3136,8 @@ impl Core {
             family.file(*paths.get(path)?)
         };
         let modes_count = checkout.repo.tracks_file_mode();
-        let git_root = checkout.repo.root().to_owned();
         let looking = paths.into_iter().map(|path| {
             let recorded = recorded_as(&path);
-            let base = match &recorded {
-                Some(view @ (silt_log::FileView::GitText(_) | silt_log::FileView::TextBlob(_))) => view.base(),
-                _ => None,
-            };
             let git = match recorded {
                 Some(silt_log::FileView::GitText(oid)) => Some(oid),
                 _ => None,
@@ -3159,14 +3145,11 @@ impl Core {
             let unread = matches!(recorded, Some(silt_log::FileView::Unrecorded { .. }));
             // A file read ahead of an edit is recorded as it was kept then.
             let root = self.kept_ahead.get(&path).map_or(&root, |(kept, _)| kept).clone();
-            let (blobs, entry, git_root) = (blobs.clone(), entries.get(&path).cloned(), git_root.clone());
+            let (blobs, entry) = (blobs.clone(), entries.get(&path).cloned());
             move || {
                 let looking = Looking { modes_count, git, unread, limit };
                 let scan = look(&root, &path, entry.as_ref(), looking, &blobs, &disk::Progress::default());
-                // Only a file that changed is edited from its base.
-                let changed = matches!(&scan, Ok((disk::Scan::Found(scanned), _)) if entry.as_ref().is_none_or(|entry| entry.hash != Some(scanned.hash)));
-                let read = base.filter(|_| changed).and_then(|base| Some((base, read_base(&git_root, &blobs, base)?)));
-                (path, entry, scan, read)
+                (path, entry, scan)
             }
         });
         let mut scans = on_blocking_threads(looking.collect::<Vec<_>>());
@@ -3185,10 +3168,7 @@ impl Core {
                 break;
             };
             let (path, entry, scan) = match joined {
-                Ok((path, entry, scan, read)) => {
-                    batch.read.extend(read);
-                    (path, entry, scan)
-                }
+                Ok(scanned) => scanned,
                 Err(error) => {
                     warn!(%error, "could not read a file to record it");
                     continue;
@@ -3308,7 +3288,7 @@ impl Core {
         }
         let ingested = checkout.bridge.ingest(
             family,
-            &mut RepoBases::new(&checkout.repo, self.store.blobs()).with_staged(&batch.bases).with_read(&batch.read),
+            &mut RepoBases::new(&checkout.repo, self.store.blobs()).with_staged(&batch.bases),
             path,
             disk_file,
             &author,
@@ -4646,28 +4626,6 @@ fn parallel_reads() -> usize {
 
 /// Runs `jobs` on blocking threads, [`parallel_reads`] at a time, giving
 /// their results in order.
-/// A file's base text, as [`RepoBases`] reads it, on a blocking thread:
-/// each keeps the repositories it opened.
-fn read_base(git_root: &Path, blobs: &silt_store::BlobStore, base: Base) -> Option<String> {
-    thread_local! {
-        static REPOS: std::cell::RefCell<HashMap<PathBuf, Repo>> = std::cell::RefCell::new(HashMap::new());
-    }
-    let bytes = match base {
-        Base::Git(oid) => REPOS.with(|repos| {
-            let mut repos = repos.borrow_mut();
-            if !repos.contains_key(git_root) {
-                repos.insert(git_root.to_owned(), Repo::discover(git_root).ok()?);
-            }
-            repos.get(git_root)?.blob(oid).ok()
-        })?,
-        Base::Blob(hash) => blobs.read(hash).ok()?,
-    };
-    if bytes.contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
 fn on_blocking_threads<T: Send + 'static>(
     jobs: impl IntoIterator<Item = impl FnOnce() -> T + Send + 'static>,
 ) -> impl Stream<Item = Result<T, tokio::task::JoinError>> + Unpin {
@@ -4785,9 +4743,6 @@ pub(crate) struct Captured {
     found: Vec<(String, silt_store::FolderFile)>,
     /// The text bases the deltas name.
     bases: Vec<TextBase>,
-    /// The bases of files at their base, read beside the files themselves,
-    /// for the bridge to diff against without reading them in its turn.
-    read: HashMap<Base, String>,
     bytes: usize,
 }
 
