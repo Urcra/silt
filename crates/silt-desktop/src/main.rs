@@ -359,6 +359,9 @@ impl State {
 }
 
 fn main() {
+    if env::var_os("SILT_DESKTOP_SMOKE_PAGES").is_some() {
+        smoke_pages();
+    }
     timeline::begin();
     logging::init(&logging::data_dir(|name| env::var_os(name), cfg!(windows)));
     tracing::info!(version = VERSION, os = env::consts::OS, arch = env::consts::ARCH, "desktop app starting");
@@ -1592,6 +1595,55 @@ fn explain(error: &Exn<DesktopError>) -> String {
         source = cause.source();
     }
     causes.join(": ")
+}
+
+/// Whether child webviews work on this platform, as the window keeps pages
+/// (ADR 0198): a window with two pages of the app's starting page, the first
+/// hidden for the second as a switch does, a path sent to the second as to a
+/// kept page, and both loaded. Exits 0 if all went, else 1 saying what
+/// didn't; the platform runs call it with `SILT_DESKTOP_SMOKE_PAGES=1`.
+fn smoke_pages() -> ! {
+    use std::sync::atomic::AtomicUsize;
+    const WAIT: Duration = Duration::from_secs(60);
+    let counted = Arc::new(AtomicUsize::new(0));
+    let result = tauri::Builder::default()
+        .setup(move |app| {
+            let window = Window::builder(app, MAIN).title("Silt pages").inner_size(800.0, 600.0).build()?;
+            let size = window.inner_size()?.to_logical::<f64>(window.scale_factor()?);
+            let page = |label: &str, counted: Arc<AtomicUsize>| {
+                WebviewBuilder::new(label, WebviewUrl::App("index.html".into())).auto_resize().on_page_load(move |_, payload| {
+                    if payload.event() == PageLoadEvent::Finished {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            let first = window.add_child(page("page-0", counted.clone()), LogicalPosition::new(0.0, 0.0), size)?;
+            first.hide()?;
+            let second = window.add_child(page("page-1", counted.clone()), LogicalPosition::new(0.0, 0.0), size)?;
+            second.show()?;
+            second.eval(open_script(&Url::parse("http://127.0.0.1/t/0123456789abcdef").expect("a URL")))?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + WAIT;
+                while Instant::now() < deadline && counted.load(Ordering::SeqCst) < 2 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let pages = handle.get_window(MAIN).map_or(0, |window| window.webviews().len());
+                let done = counted.load(Ordering::SeqCst);
+                println!("silt-desktop: smoke pages: {pages} pages made, {done} loaded");
+                handle.exit(if pages == 2 && done >= 2 { 0 } else { 1 });
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!());
+    match result {
+        Ok(app) => app.run(|_, _| {}),
+        Err(error) => {
+            eprintln!("silt-desktop: smoke pages: the app didn't start: {error}");
+            std::process::exit(1);
+        }
+    }
+    std::process::exit(0)
 }
 
 #[cfg(test)]
