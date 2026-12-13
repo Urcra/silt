@@ -132,7 +132,7 @@ test('shows a thread with compaction, turn diffs and comments', async ({ page })
   await page.getByLabel('diff base').selectOption('last-commit')
   await expect(changes.getByTestId('diff')).toContainText('+ fn farewell() {}')
   // Hiding git's changes leaves them out of the Changes tab's counts too, whatever the panel compares.
-  const counted = page.waitForRequest((request) => /\/diff\/stats\?git=hide$/.test(request.url()))
+  const counted = page.waitForRequest((request) => /\/diff\/stats\?git=hide&limit=300$/.test(request.url()))
   await page.getByRole('button', { name: 'How the diff shows' }).click()
   await page.getByRole('checkbox', { name: 'Hide git’s changes' }).check()
   await counted
@@ -387,8 +387,8 @@ test("a project's memory goes to Copilot Memory only on GitHub, and says when it
     await expect(place.getByText('github.com/acme/repo · off')).toBeVisible()
     await place.getByRole('switch', { name: 'Also save to Copilot Memory' }).click()
     // This machine has no Copilot CLI: what failed is said, and the memory waits to be sent.
-    await expect(place.getByText(/\d+ to send/)).toBeVisible({ timeout: 15_000 })
-    await expect(place.getByText("couldn't run the Copilot CLI", { exact: false })).toBeVisible({ timeout: 15_000 })
+    await expect(place.getByText(/\d+ to send/)).toBeVisible()
+    await expect(place.getByText("couldn't run the Copilot CLI", { exact: false })).toBeVisible()
     await place.getByRole('switch', { name: 'Also save to Copilot Memory' }).click()
     await expect(place.getByText('github.com/acme/repo · off')).toBeVisible()
   } finally {

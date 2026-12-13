@@ -26,9 +26,11 @@ fn malformed_deltas_are_refused_quickly() {
     let mut huge =
         family.delta(ActorId(2), THREAD, Author::User, 0, family.thread_head(THREAD), Op::Conv(ConvOp::Title("x".into())));
     huge.span.len = 1 << 62;
+    // Walking a span of 2^62 would take years, so a deadline a busy
+    // machine never comes near still catches it.
     let started = Instant::now();
     assert!(matches!(room.push(vec![huge]), Err(PushError::Invalid { .. })));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(60), "refusing took {:?}", started.elapsed());
 
     let mut late =
         family.delta(ActorId(2), THREAD, Author::User, 0, family.thread_head(THREAD), Op::Conv(ConvOp::Title("x".into())));

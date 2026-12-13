@@ -384,7 +384,7 @@ pub struct GeneratedThread {
 }
 
 /// Bump when the generator changes, so no stale store is measured.
-const GENERATOR: u32 = 4;
+const GENERATOR: u32 = 5;
 /// The data dir's name in a generated store's dir, as [`Home`] names it.
 const DATA: &str = "silt";
 const READY: &str = "ready";
@@ -394,6 +394,11 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// first time it's asked for, then started once and stopped as a daemon
 /// leaves it: its digests and search index written, its checkouts scanned.
 /// Built in place, as the store names its clones by their paths.
+///
+/// It's kept for the `silt` that warmed it: another build may write
+/// digests or search rows another way, and a store warmed by an older one
+/// would measure its first start after an update, not its steady state.
+/// Stores of the same scale kept for another build are removed.
 pub async fn cached(
     fixtures: &Path,
     profile: &Profile,
@@ -402,20 +407,58 @@ pub async fn cached(
 ) -> Result<(PathBuf, Generated), Exn<BenchError>> {
     let failed = || BenchError("cannot generate the real-shaped store".into());
     let json = serde_json::to_vec(profile).or_raise(failed)?;
-    let key = fnv1a(&json) ^ u64::from(GENERATOR);
-    let dir = fixtures.join(format!("real-shape-{scale:?}-{key:016x}").to_lowercase());
+    let warmed_by = fs::read(silt).or_raise(|| BenchError(format!("cannot read {}", silt.display())))?;
+    let key = fnv1a(&json) ^ u64::from(GENERATOR) ^ fnv1a(&warmed_by).rotate_left(1);
+    let prefix = format!("real-shape-{scale:?}-").to_lowercase();
+    let dir = fixtures.join(format!("{prefix}{key:016x}"));
     if !dir.join(READY).is_file() {
-        if dir.exists() {
-            fs::remove_dir_all(&dir).or_raise(failed)?;
+        for entry in fs::read_dir(fixtures).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                fs::remove_dir_all(entry.path()).or_raise(failed)?;
+            }
         }
         eprintln!("silt-bench: generating a store shaped like the profile at {scale:?} scale in {}", dir.display());
-        let plan = Plan::new(profile, scale);
-        let generated = build(&plan, &dir).await?;
-        warm(silt, &dir, &generated).await?;
+        build_apart(&json, scale, &dir)?;
+        let generated = fs::read(dir.join("generated.json")).or_raise(failed)?;
+        let generated: Generated = serde_json::from_slice(&generated).or_raise(failed)?;
+        warm(silt, &dir, &generated, profile.heaviest.distinct().len()).await?;
         fs::write(dir.join(READY), "").or_raise(failed)?;
     }
     let generated = fs::read(dir.join("generated.json")).or_raise(failed)?;
     Ok((dir.join(DATA), serde_json::from_slice(&generated).or_raise(failed)?))
+}
+
+/// Builds the store in a process of its own (`silt-bench generate`), so
+/// what writing it took is given back before a daemon starts on it: the
+/// allocator keeps freed memory for this process otherwise.
+fn build_apart(profile: &[u8], scale: Scale, dir: &Path) -> Result<(), Exn<BenchError>> {
+    let failed = || BenchError("cannot generate the real-shaped store".into());
+    fs::create_dir_all(dir).or_raise(failed)?;
+    let profile_path = dir.join("profile.json");
+    fs::write(&profile_path, profile).or_raise(failed)?;
+    let bench = std::env::current_exe().or_raise(failed)?;
+    let scale = match scale {
+        Scale::Ci => "ci",
+        Scale::Full => "full",
+    };
+    let status = Command::new(bench)
+        .arg("generate")
+        .arg(dir)
+        .args(["--scale", scale])
+        .arg("--profile")
+        .arg(&profile_path)
+        .status()
+        .or_raise(failed)?;
+    if !status.success() {
+        return Err(fail(format!("generating the store in {} failed: {status}", dir.display())));
+    }
+    Ok(())
+}
+
+/// What `silt-bench generate` runs: the store `profile` describes at
+/// `scale`, built in `dir`.
+pub async fn generate(profile: &Profile, scale: Scale, dir: &Path) -> Result<(), Exn<BenchError>> {
+    build(&Plan::new(profile, scale), dir).await.map(|_| ())
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -425,7 +468,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// Starts a daemon on the new store and waits until it has nothing left to
 /// do: digests, the search index, and each recorded session's checkout
 /// scanned as its agent's last turn ended, as a store a daemon ran on has.
-async fn warm(silt: &Path, dir: &Path, generated: &Generated) -> Result<(), Exn<BenchError>> {
+/// Then opens the first `opened` threads, the heaviest families', as the
+/// person whose store it was had, and waits again: what that keeps (the
+/// histories read whole, #650) is there.
+async fn warm(silt: &Path, dir: &Path, generated: &Generated, opened: usize) -> Result<(), Exn<BenchError>> {
     let failed = || BenchError("cannot warm the generated store".into());
     let started = std::time::Instant::now();
     let home = Home::new(silt, dir);
@@ -439,6 +485,30 @@ async fn warm(silt: &Path, dir: &Path, generated: &Generated) -> Result<(), Exn<
     }
     let store = Store::open(&home.data).await.or_raise(failed)?;
     let deadline = std::time::Instant::now() + WARM_TIMEOUT;
+    settle(&daemon, &store, deadline).await?;
+    for thread in generated.threads.iter().take(opened) {
+        let page = Request::HistoryRead {
+            thread: thread.id.clone(),
+            offset: 0,
+            limit: usize::MAX,
+            known: None,
+            cut: true,
+            tail: Some(50),
+            before: None,
+        };
+        home.request(&page)?;
+    }
+    settle(&daemon, &store, deadline).await?;
+    store.close().await;
+    daemon.stop()?;
+    eprintln!("silt-bench: the generated store's first start settled in {:.1?}", started.elapsed());
+    Ok(())
+}
+
+/// Waits until the daemon has no search left to index and has been idle for
+/// three half seconds running.
+async fn settle(daemon: &crate::daemon::Daemon, store: &Store, deadline: std::time::Instant) -> Result<(), Exn<BenchError>> {
+    let failed = || BenchError("cannot warm the generated store".into());
     let mut quiet = 0;
     while quiet < 3 {
         if std::time::Instant::now() > deadline {
@@ -450,9 +520,6 @@ async fn warm(silt: &Path, dir: &Path, generated: &Generated) -> Result<(), Exn<
         let pending = store.pending_search().await.or_raise(failed)?;
         quiet = if pending.is_empty() && busy < Duration::from_millis(50) { quiet + 1 } else { 0 };
     }
-    store.close().await;
-    daemon.stop()?;
-    eprintln!("silt-bench: the generated store's first start settled in {:.1?}", started.elapsed());
     Ok(())
 }
 
@@ -610,17 +677,21 @@ fn uuid(ids: &mut Words) -> String {
 }
 
 /// One family being written: its deltas applied as they're made, stored in
-/// batches, and its snapshot taken where the plan says.
+/// batches, and its snapshot taken where the plan says. Its log is let go
+/// of once stored, so a family of gigabytes isn't held whole.
 struct Writer<'a> {
     store: &'a Store,
     id: FamilyId,
     family: Family,
     batch: Vec<Delta>,
+    /// About how many bytes of text `batch` holds.
+    batch_bytes: usize,
     time_ms: i64,
     snapshot_at: Option<u64>,
 }
 
 const BATCH: usize = 5_000;
+const BATCH_BYTES: usize = 64 << 20;
 /// 2026-06-01, when the generated store's first session starts.
 const FIRST_MS: i64 = 1_780_272_000_000;
 
@@ -638,11 +709,20 @@ impl Writer<'_> {
         delta
     }
 
+    /// Counts `bytes` of text in what was just pushed.
+    fn weigh(&mut self, bytes: usize) {
+        self.batch_bytes += bytes;
+    }
+
     async fn settle(&mut self, force: bool) -> Result<(), Exn<BenchError>> {
         let failed = || BenchError("cannot store a generated family".into());
         let due = self.snapshot_at.is_some_and(|at| self.family.log_len() as u64 >= at);
-        if force || due || self.batch.len() >= BATCH {
+        if force || due || self.batch.len() >= BATCH || self.batch_bytes >= BATCH_BYTES {
             self.store.append_deltas_unindexed(self.id, &std::mem::take(&mut self.batch)).await.or_raise(failed)?;
+            self.batch_bytes = 0;
+            self.family.note_logged().or_raise(failed)?;
+            // Nothing the generator does reads a family's log back.
+            self.family.release_log(Box::new(|| unreachable!("the generator never reads a family's log back")));
         }
         if due {
             self.snapshot_at = None;
@@ -749,6 +829,7 @@ async fn write_family(
         id: family_id,
         family: Family::new(),
         batch: Vec::new(),
+        batch_bytes: 0,
         time_ms: FIRST_MS + i64::try_from(words.next() % (180 * 86_400_000)).unwrap_or(0),
         snapshot_at: shape.snapshot_covers,
     };
@@ -1134,6 +1215,7 @@ fn edit(
     } else {
         let bytes = shape.inserted_mean.unwrap_or_else(|| plan.inserted_per_edit.at(words.unit()));
         let content = pool.cut(words, usize::try_from(bytes.clamp(1, 64 << 10)).unwrap_or(1));
+        writer.weigh(content.len());
         let pos = file.length;
         file.length += content.len();
         TextOp::Insert { pos, content }
@@ -1241,6 +1323,7 @@ fn native(
     session.parent = Some(uuid);
     let op = ConvOp::Native { session: session.reference.clone(), file: SessionFile::Main, line: line.to_string() };
     writer.push(session.actor, session.thread, session.author(None), Op::Conv(op));
+    writer.weigh(bytes);
 }
 
 #[cfg(test)]

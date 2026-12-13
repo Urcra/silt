@@ -31,6 +31,8 @@ pub(crate) struct Web {
     /// phones, each checked against what it may do (ADR 0112).
     lan: Option<Arc<crate::lan::Shared>>,
     bus: broadcast::Sender<BusEvent>,
+    /// The thread listing last sent, while nothing announced a change.
+    listing: Arc<crate::listing::Listing>,
     /// The person's themes, read here rather than in a turn of the core:
     /// the page itself is served with one (ADR 0169).
     themes: Arc<crate::front::Themes>,
@@ -47,7 +49,18 @@ pub(crate) struct Web {
     room_peers: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     /// Each server's one socket for every view's room here.
     room_mux: crate::room_mux::Upstreams,
+    /// Merge requests' diffs as last shown, cut into their files, for the
+    /// pages of them asked for after (ADR 0193).
+    mr_diffs: Arc<Mutex<MrDiffs>>,
 }
+
+/// A merge request's diff, by the request and what it leaves out, and when
+/// it was made.
+type MrDiffs = HashMap<(String, bool, bool), (Instant, Arc<silt_proto::view::SplitDiff>)>;
+
+/// How long a merge request's diff answers its pages; its details make it
+/// again each time they're asked for.
+const MR_DIFF_FOR: Duration = Duration::from_secs(30);
 
 /// Codes that each stand in for the token once, shortly. Shared between the
 /// daemon, which hands them out, and the web server, which trades them in.
@@ -110,6 +123,7 @@ fn project_query(project: Option<&std::path::Path>) -> String {
 pub(crate) async fn start(
     doors: crate::route::Doors,
     bus: broadcast::Sender<BusEvent>,
+    listing: Arc<crate::listing::Listing>,
     themes: Arc<crate::front::Themes>,
 ) -> std::io::Result<WebInfo> {
     let port = std::env::var("SILT_WEB_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(0);
@@ -121,6 +135,7 @@ pub(crate) async fn start(
         doors,
         lan: None,
         bus,
+        listing,
         themes,
         token: token.clone(),
         port,
@@ -130,6 +145,7 @@ pub(crate) async fn start(
         frames: Arc::default(),
         room_peers: Arc::default(),
         room_mux: Arc::default(),
+        mr_diffs: Arc::default(),
     };
     let api =
         api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate)).layer(middleware::from_fn(time_request));
@@ -185,8 +201,11 @@ fn api_routes() -> Router<Web> {
         .route("/api/status", get(status))
         .route("/api/threads", get(threads))
         .route("/api/threads/{id}/history", get(history))
+        .route("/api/threads/{id}/history/{index}/image", get(history_image))
         .route("/api/threads/{id}/show", get(show))
         .route("/api/threads/{id}/turns", get(turns))
+        .route("/api/threads/{id}/opened", get(opened))
+        .route("/api/threads/{id}/opened/files", get(opened_files))
         .route("/api/threads/{id}/unwritten", get(unwritten))
         .route("/api/threads/{id}/commits", get(commits))
         .route("/api/threads/{id}/waiting", get(waiting))
@@ -369,6 +388,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/asks/{ask}/stop", post(ask_stop))
         .route("/api/asks/{ask}/take", post(ask_take))
         .route("/api/mrs/{id}", get(merge_request))
+        .route("/api/mrs/{id}/diff", get(mr_diff_file))
+        .route("/api/mrs/{id}/diff/stats", get(mr_diff_stats))
         .route("/api/mrs/{id}/approve", post(approve))
         .route("/api/mrs/{id}/decline", post(decline))
         .route("/api/mrs/{id}/request-changes", post(mr_request_changes))
@@ -963,8 +984,45 @@ async fn voice_dictate(State(web): State<Web>, upgrade: WebSocketUpgrade) -> Htt
     upgrade.max_message_size(voice::MOST_FRAME_BYTES).on_upgrade(move |socket| voice::dictate(socket, web.voice))
 }
 
-async fn threads(State(web): State<Web>) -> HttpResponse {
-    ask(&web, Request::Threads).await
+/// The thread listing, sent again only when it may have changed: an
+/// unchanged one takes no turn of the core, and one the asker holds is
+/// answered `304 Not Modified` (ADR 0189).
+async fn threads(State(web): State<Web>, headers: axum::http::HeaderMap) -> HttpResponse {
+    if let Some(lan) = &web.lan
+        && let Err(failed) = allowed_for_phone(lan, &Request::Threads)
+    {
+        return failed.into_response();
+    }
+    let kept = match web.listing.current() {
+        Some(kept) => kept,
+        None => {
+            let version = web.listing.version();
+            let data = match answer(&web, Request::Threads).await {
+                Ok(data) => data,
+                Err(failed) => return failed.into_response(),
+            };
+            let Ok(body) = serde_json::to_vec(&data) else {
+                let message = "could not encode the thread listing".to_owned();
+                return Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message }.into_response();
+            };
+            web.listing.keep(version, body.into())
+        }
+    };
+    listed(&headers, kept.etag, kept.body)
+}
+
+/// A listing's answer: `304` when `headers` say the asker holds it.
+fn listed(headers: &axum::http::HeaderMap, etag: String, body: axum::body::Bytes) -> HttpResponse {
+    let held = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| silt_proto::view::etag_matches(value, &etag));
+    // Asked again each time, as it changes without the URL changing.
+    let headers = [(header::ETAG, etag), (header::CACHE_CONTROL, "no-cache".to_owned())];
+    if held {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (headers, [(header::CONTENT_TYPE, "application/json".to_owned())], body).into_response()
 }
 
 /// A page of a thread's history; all of it unless asked for less.
@@ -993,8 +1051,105 @@ async fn history(State(web): State<Web>, Path(thread): Path<String>, Query(page)
     ask(&web, request).await
 }
 
+/// Which recording of an entry its picture is asked of.
+#[derive(Deserialize)]
+struct ImageQuery {
+    time: i64,
+}
+
+/// The picture a history entry carried, as the image it is, which a page
+/// shows by its URL rather than read into its own memory (#682).
+async fn history_image(
+    State(web): State<Web>,
+    Path((thread, index)): Path<(String, usize)>,
+    Query(at): Query<ImageQuery>,
+) -> HttpResponse {
+    let request = Request::HistoryRead {
+        thread: thread.clone(),
+        offset: index,
+        limit: 1,
+        known: None,
+        cut: false,
+        tail: None,
+        before: None,
+    };
+    let page = match answer(&web, request).await.map(serde_json::from_value::<silt_proto::view::HistoryPage>) {
+        Ok(Ok(page)) => page,
+        Ok(Err(error)) => {
+            return Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response();
+        }
+        Err(failed) => return failed.into_response(),
+    };
+    let Some(bytes) =
+        page.entries.first().filter(|entry| entry.index == index).and_then(|entry| silt_proto::view::image_bytes(entry, at.time))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let size = bytes.len() as u64;
+    silt_media::serve::source(std::io::Cursor::new(bytes), size, &format!("{thread}-{index}-{}", at.time), None, None).await
+}
+
 async fn show(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
     ask(&web, Request::Show { thread }).await
+}
+
+/// What a thread's page reads as it opens from the agent's side, in one
+/// answer (ADR 0195): each part asked for as its own route asks, all at
+/// once, and left out if it fails.
+async fn opened(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    let silt_log::Hide { git: hide_git, others: hide_others } = silt_proto::view::GitQuery::default().hide();
+    let parts = [
+        Request::Live { thread: thread.clone() },
+        Request::Turns { thread: thread.clone() },
+        Request::Comments { thread: thread.clone(), base: None, hide_git, hide_others, cwd: no_clone() },
+        Request::Queue { thread: thread.clone() },
+        Request::FilesBehind { thread: thread.clone() },
+        Request::ThreadDesignSystem { thread: thread.clone() },
+        Request::Approvals { thread: Some(thread), all: false },
+    ];
+    let [live, turns, comments, queue, behind, design, approvals] = answers(&web, parts).await;
+    Json(silt_proto::view::ThreadOpened {
+        live,
+        turns: turns.and_then(typed),
+        comments: comments.and_then(typed),
+        queue,
+        behind: behind.and_then(typed),
+        design,
+        approvals,
+        ..Default::default()
+    })
+    .into_response()
+}
+
+/// What a thread's page reads as it opens from the files' side, in one
+/// answer (ADR 0195), apart from the agent's side's so neither waits on
+/// the other.
+async fn opened_files(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    let parts =
+        [Request::Unwritten { thread: thread.clone() }, Request::Waiting { thread: thread.clone() }, Request::Handoff { thread }];
+    let [unwritten, waiting, handoff] = answers(&web, parts).await;
+    Json(silt_proto::view::ThreadOpened {
+        unwritten: unwritten.and_then(typed),
+        waiting: waiting.and_then(typed),
+        handoff: handoff.and_then(typed),
+        ..Default::default()
+    })
+    .into_response()
+}
+
+/// Each request's answer, asked for all at once; none for one that failed.
+async fn answers<const N: usize>(web: &Web, requests: [Request; N]) -> [Option<serde_json::Value>; N] {
+    futures_util::future::join_all(requests.map(|request| answer(web, request)))
+        .await
+        .into_iter()
+        .map(Result::ok)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| std::array::from_fn(|_| None))
+}
+
+fn typed<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+    serde_json::from_value(value).ok()
 }
 
 async fn turns(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
@@ -1050,6 +1205,9 @@ struct DiffQuery {
     /// `hide` leaves out other agents' edits (ADR 0089).
     #[serde(default)]
     others: Option<String>,
+    /// Of a diff's stats, only the files whose path holds this.
+    #[serde(default)]
+    filter: Option<String>,
 }
 
 impl DiffQuery {
@@ -1069,7 +1227,8 @@ async fn diff(State(web): State<Web>, Path(thread): Path<String>, Query(query): 
 async fn diff_stats(State(web): State<Web>, Path(thread): Path<String>, Query(query): Query<DiffQuery>) -> HttpResponse {
     let silt_log::Hide { git: hide_git, others: hide_others } = query.hide();
     let base = query.base.filter(|base| !base.is_empty());
-    ask(&web, Request::DiffStats { thread, turn: query.turn, to_turn: query.to_turn, base, hide_git, hide_others }).await
+    let page = silt_proto::view::StatsPage { offset: query.offset.unwrap_or(0), limit: query.limit, filter: query.filter };
+    ask(&web, Request::DiffStats { thread, turn: query.turn, to_turn: query.to_turn, base, hide_git, hide_others, page }).await
 }
 
 async fn thread_seen(State(web): State<Web>, Path(thread): Path<String>, Query(query): Query<DiffQuery>) -> HttpResponse {
@@ -2932,15 +3091,80 @@ async fn merge_request(
     Query(brief): Query<silt_proto::view::MrQuery>,
 ) -> HttpResponse {
     let silt_log::Hide { git: hide_git, others: hide_others } = query.hide();
-    let request = Request::MrShow { mr, hide_git, hide_others };
-    if !brief.brief {
-        return ask(&web, request).await;
-    }
-    match answer(&web, request).await {
-        Ok(mut details) => {
-            silt_proto::view::brief_mr(&mut details);
+    match mr_shown(&web, mr, hide_git, hide_others).await {
+        Ok((mut details, _)) => {
+            if brief.brief {
+                silt_proto::view::brief_mr(&mut details);
+            }
             Json(details).into_response()
         }
+        Err(failed) => failed.into_response(),
+    }
+}
+
+/// A merge request's details, its diff left out when too large to read
+/// whole, and that diff cut into its files, kept for the pages asked for
+/// after (ADR 0193).
+async fn mr_shown(
+    web: &Web,
+    mr: String,
+    hide_git: bool,
+    hide_others: bool,
+) -> Result<(serde_json::Value, Arc<silt_proto::view::SplitDiff>), Failed> {
+    let mut details = answer(web, Request::MrShow { mr: mr.clone(), hide_git, hide_others }).await?;
+    let split = Arc::new(silt_proto::view::split_mr(&mut details));
+    let mut kept = web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|_, (at, _)| at.elapsed() < MR_DIFF_FOR);
+    kept.insert((mr, hide_git, hide_others), (Instant::now(), split.clone()));
+    Ok((details, split))
+}
+
+/// A merge request's diff cut into its files: as last shown, else shown
+/// again.
+async fn mr_split(web: &Web, mr: String, hide: silt_log::Hide) -> Result<Arc<silt_proto::view::SplitDiff>, Failed> {
+    let key = (mr, hide.git, hide.others);
+    let kept = web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
+    match kept {
+        Some((at, split)) if at.elapsed() < MR_DIFF_FOR => Ok(split),
+        _ => Ok(mr_shown(web, key.0, key.1, key.2).await?.1),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MrDiffQuery {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+    filter: Option<String>,
+    path: Option<String>,
+}
+
+/// A page of a merge request's files with their counts, and what they all
+/// add up to (ADR 0193).
+async fn mr_diff_stats(
+    State(web): State<Web>,
+    Path(mr): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(page): Query<MrDiffQuery>,
+) -> HttpResponse {
+    match mr_split(&web, mr, query.hide()).await {
+        Ok(split) => {
+            let page = silt_proto::view::StatsPage { offset: page.offset, limit: page.limit, filter: page.filter };
+            Json(split.page(&page)).into_response()
+        }
+        Err(failed) => failed.into_response(),
+    }
+}
+
+/// One file of a merge request's diff.
+async fn mr_diff_file(
+    State(web): State<Web>,
+    Path(mr): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(asked): Query<MrDiffQuery>,
+) -> HttpResponse {
+    match mr_split(&web, mr, query.hide()).await {
+        Ok(split) => Json(split.file(asked.path.as_deref().unwrap_or_default()).unwrap_or_default()).into_response(),
         Err(failed) => failed.into_response(),
     }
 }
@@ -3157,6 +3381,7 @@ mod tests {
                 false,
             )),
             bus,
+            listing: Arc::default(),
             token: "secret".into(),
             port: 1,
             codes: codes.clone(),
@@ -3165,6 +3390,7 @@ mod tests {
             frames: Arc::default(),
             room_peers: Arc::default(),
             room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
         };
         let info = WebInfo { port: 1, token: "secret".into(), codes, web: web.clone() };
         let url = info.one_time_url(None);
@@ -3190,6 +3416,7 @@ mod tests {
             lan: None,
             themes: Arc::new(themes),
             bus,
+            listing: Arc::default(),
             token: "secret".into(),
             port: 1,
             codes: OneTimeCodes::default(),
@@ -3198,6 +3425,7 @@ mod tests {
             frames: Arc::default(),
             room_peers: Arc::default(),
             room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
         };
         let request = HttpRequest::builder().uri("/").body(Body::empty()).expect("a request");
         let page = tokio::time::timeout(Duration::from_secs(5), asset(State(web), request)).await.expect("waits for no core");
@@ -3205,6 +3433,59 @@ mod tests {
         let body = axum::body::to_bytes(page.into_body(), usize::MAX).await.expect("a body");
         assert!(String::from_utf8_lossy(&body).contains("<style id=\"silt-theme\">"), "the theme is in the page");
         assert!(inbox.try_recv().is_err(), "and the core was asked nothing");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_listing_takes_no_turn_of_the_core() {
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let bus = broadcast::channel(1).0;
+        let themes = crate::front::Themes::new(std::path::Path::new("."), bus.clone(), crate::watch::Watchers::new(), false);
+        let listing: Arc<crate::listing::Listing> = Arc::default();
+        let web = Web {
+            doors: crate::route::Doors::one(crate::route::Door::new(events.clone(), events)),
+            lan: None,
+            themes: Arc::new(themes),
+            bus,
+            listing: Arc::clone(&listing),
+            token: "secret".into(),
+            port: 1,
+            codes: OneTimeCodes::default(),
+            voice: Arc::new(Voice::new()),
+            vendor: Arc::new(silt_vendor::Vendor::new(std::path::Path::new("vendor"))),
+            frames: Arc::default(),
+            room_peers: Arc::default(),
+            room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
+        };
+        // The core answers one listing.
+        let answering = tokio::spawn(async move {
+            let Some(crate::core::Event::Request(Request::Threads, reply)) = inbox.recv().await else {
+                panic!("asked for something else");
+            };
+            let _ = reply.send(Response::ok(vec!["listed"]));
+            inbox
+        });
+        let first = threads(State(web.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers()[header::ETAG].to_str().expect("a tag").to_owned();
+        assert_eq!(&axum::body::to_bytes(first.into_body(), usize::MAX).await.expect("a body")[..], br#"["listed"]"#);
+        let mut inbox = answering.await.expect("answered");
+
+        let again = threads(State(web.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let mut held = axum::http::HeaderMap::new();
+        held.insert(header::IF_NONE_MATCH, etag.parse().expect("a header"));
+        let unchanged = threads(State(web.clone()), held.clone()).await;
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert!(inbox.try_recv().is_err(), "the core was asked nothing");
+
+        listing.changed();
+        let asked = tokio::spawn(async move { threads(State(web), held).await });
+        let Some(crate::core::Event::Request(Request::Threads, reply)) = inbox.recv().await else {
+            panic!("a change asks the core again");
+        };
+        let _ = reply.send(Response::ok(vec!["listed"]));
+        assert_eq!(asked.await.expect("answered").status(), StatusCode::NOT_MODIFIED, "built again, but the same");
     }
 
     #[test]

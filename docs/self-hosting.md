@@ -239,6 +239,13 @@ max_file_mib = 2048
 
 A larger file stays on the machine that made it, and the rest of the thread syncs without it. That machine shows it with a note that the server won't keep it; other machines say which machine has it and why.
 
+## Memory
+The server keeps every family on disk and holds in memory only those in use: a family is loaded when someone first syncs or reads it, and let go of after 10 minutes unused, or sooner, least recently used first, once those held weigh more than 256 MiB as their deltas are stored ([ADR 0183](adr/0183-the-server-holds-the-rooms-in-use.md)). Change it in `server.toml`:
+
+```toml
+room_budget_mib = 512
+```
+
 ## Deleting threads
 `silt thread delete <thread>` moves one of your threads to the trash on every device, and `silt thread restore <thread>` brings it back. `silt thread purge <thread>` removes it for good. Threads left in the trash are purged after `trash_days` (30 by default). Forks keep what they built on.
 

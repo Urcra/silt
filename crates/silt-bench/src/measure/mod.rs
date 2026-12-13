@@ -1,7 +1,16 @@
+mod acp;
 mod blobs;
+mod busy;
 mod capture;
+mod churn;
+mod cli;
+mod cold;
 mod daemon;
+mod handoff;
 mod hook;
+mod hosted;
+mod idle;
+mod multi;
 mod pages;
 mod real_shape;
 mod rescan;
@@ -14,15 +23,35 @@ use std::path::Path;
 use exn::{Exn, ResultExt};
 
 pub(crate) use self::daemon::cpu_ns;
+pub(crate) use self::real_shape::store;
 use crate::BenchError;
+use crate::budgets::{
+    ACP_PROMPT, ACP_START, BUSY_AGENT_EVENT, BUSY_CHANGES, BUSY_FILES_EVENT, BUSY_GROWTH, BUSY_HOOK, BUSY_HOOK_MAX, BUSY_IDLE,
+    BUSY_LIVE, BUSY_MEMORY, BUSY_OPEN, BUSY_RETAINED, BUSY_SETTLE, BUSY_THREADS, BUSY_WAL, CHURN_FILES_EVENT, CHURN_MEMORY,
+    CHURN_PROMPT, CHURN_SETTLE, CHURN_TOOL, CHURN_WAIT, CLI_CLAUDE, CLI_CLAUDE_NODAEMON, CLI_DIFF, CLI_FORK, CLI_HISTORY,
+    CLI_IMPORT, CLI_LOG, CLI_LOG_NODAEMON, CLI_RESUME, CLI_SEARCH, CLI_SHOW, IDLE_CPU, IDLE_GROWTH, OPEN_COLD, OPEN_WARM,
+    START_COLD_ANSWER, START_COLD_FILES, START_COLD_PAGE, START_COLD_THREADS,
+};
 use crate::budgets::{
     AGENT_EVENT, APP_HISTORY, APP_THREADS, BLOB_RANGE, BLOB_READ, BLOB_SIZE, BLOB_STORE, CAPTURE_VIEW_WAIT, CHECKOUT_RESCAN,
     DAEMON_IDLE, DAEMON_READY, DAEMON_STARTUP, DOC_REPLAY, FILES_EVENT, FOLDER_DISK, FOLDER_MEMORY, FOLDER_RESTART, FOLDER_START,
     FOLDER_VIEW, IMPORT_SESSION, Measured, PAGE_FOLD, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE,
-    REAL_INBOX, REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST,
-    REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH,
-    REAL_START_AGENT, REAL_START_FILES, REAL_THREADS, RECORD_HOOK, RECORD_HOOK_DAEMONLESS, RECORD_IMPORT, REPO_DISK, REPO_MEMORY,
-    REPO_RESTART, REPO_START, REPO_VIEW, SHEET_EVAL, STORE_SIZE, SYNC_PULL, SYNC_PUSH,
+    REAL_INBOX, REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED, REAL_MEMORY_UPGRADED,
+    REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL,
+    REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT,
+    REAL_START_FILES, REAL_THREADS, RECORD_HOOK, RECORD_HOOK_DAEMONLESS, RECORD_IMPORT, REPO_DISK, REPO_MEMORY, REPO_RESTART,
+    REPO_START, REPO_VIEW, SHEET_EVAL, STORE_SIZE, SYNC_PULL, SYNC_PUSH,
+};
+// More than one machine, and the server (ADR 0180).
+use crate::budgets::{
+    APP_REAL_INBOX, APP_REAL_MR, APP_REAL_MRS, APP_REAL_OPEN_HEAVIEST, APP_REAL_OPEN_SMALL, APP_REAL_OPEN_TYPICAL,
+    APP_REAL_PROJECTS, APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE,
+    MULTI_MR_MERGE, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST,
+    MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL,
+    MULTI_NEW_SYNCED, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
+    MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
+    MULTI_SWITCH, SERVER_FANOUT, SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ,
+    SERVER_MEMORY_REAL, SERVER_START_REAL,
 };
 use crate::fixtures::{Fixtures, TreeSize};
 use crate::generate::Scale;
@@ -36,6 +65,8 @@ pub struct Options<'a> {
     /// The real-shaped store's profile and scale (ADR 0175).
     pub profile: &'a Profile,
     pub scale: Scale,
+    /// The memory each measured real-shaped daemon is held to, if any.
+    pub daemon_memory: Option<u64>,
 }
 
 /// A set of budgets measured together, on the same setup.
@@ -56,10 +87,26 @@ pub enum Scenario {
     Blobs,
     /// A store shaped like one person's real use (ADR 0175).
     RealShape,
+    /// Several agents recording at once on that store (ADR 0178).
+    Busy,
+    /// A person's `git checkout` of thousands of files in a watched checkout.
+    Churn,
+    /// The daemon and `silt open` started with the page cache dropped.
+    Cold,
+    /// The `silt` commands people run, on the real-shaped store.
+    Cli,
+    /// A thread with an ACP agent started and prompted from the web UI.
+    Acp,
+    /// The daemon left alone for a minute on the real-shaped store.
+    Idle,
+    /// That store moving between machines through a server (ADR 0180).
+    Handoff,
+    /// A server holding that store, for several people and machines (ADR 0180).
+    Hosted,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 19] = [
         Self::Hook,
         Self::Rescan,
         Self::Daemon,
@@ -71,6 +118,14 @@ impl Scenario {
         Self::LargeFolder,
         Self::Blobs,
         Self::RealShape,
+        Self::Busy,
+        Self::Churn,
+        Self::Cold,
+        Self::Cli,
+        Self::Acp,
+        Self::Idle,
+        Self::Handoff,
+        Self::Hosted,
     ];
 
     pub fn budgets(self) -> &'static [&'static str] {
@@ -101,10 +156,94 @@ impl Scenario {
                 REAL_THREADS,
                 REAL_PROJECTS,
                 REAL_SEARCH,
+                REAL_SEARCH_THREADS,
+                REAL_SEARCH_UPGRADED,
+                REAL_MEMORY_UPGRADED,
                 REAL_INBOX,
                 REAL_MEMORY,
                 REAL_MEMORY_HEAVIEST,
+                REAL_MEMORY_PEAK,
+                REAL_MEMORY_SETTLED,
                 REAL_IDLE,
+            ],
+            Self::Busy => &[
+                BUSY_HOOK,
+                BUSY_HOOK_MAX,
+                BUSY_THREADS,
+                BUSY_OPEN,
+                BUSY_LIVE,
+                BUSY_CHANGES,
+                BUSY_AGENT_EVENT,
+                BUSY_FILES_EVENT,
+                BUSY_SETTLE,
+                BUSY_WAL,
+                BUSY_MEMORY,
+                BUSY_RETAINED,
+                BUSY_GROWTH,
+                BUSY_IDLE,
+            ],
+            Self::Churn => &[CHURN_WAIT, CHURN_SETTLE, CHURN_PROMPT, CHURN_TOOL, CHURN_FILES_EVENT, CHURN_MEMORY],
+            Self::Cold => &[START_COLD_ANSWER, START_COLD_THREADS, START_COLD_PAGE, START_COLD_FILES, OPEN_COLD, OPEN_WARM],
+            Self::Cli => &[
+                CLI_LOG,
+                CLI_SHOW,
+                CLI_HISTORY,
+                CLI_DIFF,
+                CLI_SEARCH,
+                CLI_LOG_NODAEMON,
+                CLI_CLAUDE,
+                CLI_CLAUDE_NODAEMON,
+                CLI_FORK,
+                CLI_RESUME,
+                CLI_IMPORT,
+            ],
+            Self::Acp => &[ACP_START, ACP_PROMPT],
+            Self::Idle => &[IDLE_CPU, IDLE_GROWTH],
+            Self::Handoff => &[
+                MULTI_PUSH_FIRST,
+                MULTI_NEW_LISTED,
+                MULTI_NEW_SHOW_SMALL,
+                MULTI_NEW_SHOW_TYPICAL,
+                MULTI_NEW_SHOW_HEAVIEST,
+                MULTI_NEW_RESUME_SMALL,
+                MULTI_NEW_RESUME_TYPICAL,
+                MULTI_NEW_RESUME_HEAVIEST,
+                MULTI_NEW_SYNCED,
+                MULTI_NEW_MEMORY,
+                MULTI_LIVE,
+                MULTI_RESUME_CURRENT_SMALL,
+                MULTI_RESUME_CURRENT_TYPICAL,
+                MULTI_RESUME_CURRENT_HEAVIEST,
+                MULTI_PUSH_DAY,
+                MULTI_RESUME_BEHIND_SMALL,
+                MULTI_RESUME_BEHIND_TYPICAL,
+                MULTI_RESUME_BEHIND_HEAVIEST,
+                MULTI_CATCHUP,
+                MULTI_SWITCH,
+                MULTI_POLL,
+                MULTI_FORK,
+                MULTI_MR_REACH,
+                MULTI_MR_VIEW,
+                APP_REAL_MR,
+                MULTI_MR_MERGE,
+            ],
+            Self::Hosted => &[
+                SERVER_START_REAL,
+                SERVER_MEMORY_REAL,
+                APP_REAL_THREADS,
+                APP_REAL_OPEN_SMALL,
+                APP_REAL_OPEN_TYPICAL,
+                APP_REAL_OPEN_HEAVIEST,
+                APP_REAL_SEARCH,
+                APP_REAL_INBOX,
+                APP_REAL_MRS,
+                APP_REAL_PROJECTS,
+                APP_REAL_THREADS_OTHER,
+                SERVER_MEMORY_READ,
+                SERVER_FANOUT,
+                SERVER_FANOUT_CPU,
+                SERVER_FANOUT_MEMORY,
+                SERVER_LIVE_FANOUT,
             ],
         }
     }
@@ -141,11 +280,28 @@ impl Scenario {
                 let transcript = fixtures.transcript().or_raise(|| BenchError("cannot write the transcript".into()))?;
                 blobs::measure(root.path(), &transcript)
             }
-            Self::RealShape => real_shape::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::RealShape => {
+                real_shape::measure(silt, root.path(), fixtures.root(), options.profile, options.scale, options.daemon_memory)
+                    .await
+            }
+            Self::Busy => busy::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::Churn => churn::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::Cold => cold::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::Cli => cli::measure(silt, root.path(), fixtures, options.profile, options.scale).await,
+            Self::Acp => acp::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::Idle => idle::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::Handoff => handoff::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
+            Self::Hosted => hosted::measure(silt, root.path(), fixtures.root(), options.profile, options.scale).await,
         };
         if keep {
             eprintln!("silt-bench: kept {self:?} in {}", root.keep().display());
         }
         measured
     }
+}
+
+/// The daemon's threads and open files, to see what grows.
+pub(crate) fn daemon_resources(pid: u32) -> String {
+    let count = |dir: String| std::fs::read_dir(dir).map_or(0, Iterator::count);
+    format!("{} threads, {} open files", count(format!("/proc/{pid}/task")), count(format!("/proc/{pid}/fd")))
 }

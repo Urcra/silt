@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use silt_crdt::InodeKind;
 use silt_log::MergeRequest;
 use silt_proto::view::{GraphRow, MrSummary};
 use silt_store::{StoredDigest, ThreadRecord};
@@ -38,6 +39,30 @@ pub(crate) struct ThreadDigest {
     /// The last commit it recorded, which a checkout's HEAD is checked
     /// against.
     pub(crate) commit: Option<GitOid>,
+    /// A fingerprint of the paths of the files it has, which a rescan
+    /// compares with its checkout's entries to tell, without the family,
+    /// that the thread has no file they don't (ADR 0194). None in a digest
+    /// taken before there was one, or of a family not held.
+    #[serde(default)]
+    pub(crate) files: Option<String>,
+    /// Its docs' and sheets' text, which search reads (ADR 0176); none in
+    /// a digest taken before, whose threads a search reads from the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited: Option<Vec<crate::search::Edited>>,
+    /// Where its turns start and its agent compacted, which places search
+    /// hits (ADR 0191); none in a digest taken before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placing: Option<crate::search::Placing>,
+}
+
+/// The fingerprint of a set of paths, given in order.
+pub(crate) fn files_print<'a>(paths: impl Iterator<Item = &'a str>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for path in paths {
+        hasher.update(path.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 impl Digest {
@@ -63,6 +88,15 @@ impl Core {
             None => self.families.loaded_raw(&family).map_or(0, Vec::len),
         };
         (held == digest.log_len).then_some(digest)
+    }
+
+    /// The family's digest while the store holds just what it was taken
+    /// from, which a family not held here can outgrow unseen: the other
+    /// side's deltas for it aren't taken in until it's loaded.
+    pub(crate) async fn digest_as_stored_now(&self, family: FamilyId) -> Option<&Digest> {
+        let taken_at = *self.digest_positions.get(&family)?;
+        let now = self.log.position(family).await.unwrap_or(-1);
+        (now == taken_at).then(|| self.digested(family)).flatten()
     }
 
     /// The family for a view across families, once it has no digest to read
@@ -93,6 +127,16 @@ impl Core {
                     commits: if projected.is_some() { self.commits(record.id) } else { Vec::new() },
                     touched: if projected.is_some() { self.files_changed_by(record.id) } else { Vec::new() },
                     commit: self.recorded_commit(family, record.id),
+                    files: projected.map(|projected| {
+                        let view = projected.thread_view(record.id);
+                        let paths = view.paths();
+                        let files = paths.iter().filter(|(_, inode)| view.tree().kind(**inode) != Some(InodeKind::Dir));
+                        files_print(files.map(|(path, _)| path.as_str()))
+                    }),
+                    edited: self.edited_now(family, record.id),
+                    placing: Some(self.folded(family, |folded| {
+                        folded.threads.get(&record.id).map(|fold| fold.placing.clone()).unwrap_or_default()
+                    })),
                 };
                 (record.id, digest)
             })
@@ -112,6 +156,7 @@ impl Core {
         let data = serde_json::to_vec(&digest).map_err(|error| CoreError::Invalid(error.to_string()))?;
         self.store.put_digest(family, &StoredDigest { format: DIGEST_FORMAT, position, data }).await?;
         self.digests.insert(family, digest);
+        self.digest_positions.insert(family, position);
         Ok(())
     }
 
@@ -129,6 +174,7 @@ impl Core {
             match stored.get(family).filter(|digest| digest.position == position).and_then(Digest::decode) {
                 Some(digest) => {
                     self.digests.insert(*family, digest);
+                    self.digest_positions.insert(*family, position);
                 }
                 None => stale.push(*family),
             }
@@ -145,6 +191,7 @@ impl Core {
         let mut stale = self.read_current_digests(families).await?;
         stale.sort();
         self.stale_digests = stale;
+        self.place_older_digests();
         if !self.stale_digests.is_empty() {
             tracing::info!(stale = self.stale_digests.len(), "taking stale digests; requests wait for them");
             let _ = self.events.send(Event::Digests);

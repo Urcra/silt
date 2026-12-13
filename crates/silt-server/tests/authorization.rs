@@ -199,7 +199,7 @@ async fn each_person_sees_and_writes_by_visibility() {
                 0,
                 first.clone(),
                 Op::Comment(CommentOp::Added {
-                    target: CommentTarget::Message { delta: first.ids()[0] },
+                    target: Box::new(CommentTarget::Message { delta: first.ids()[0] }),
                     text: "hello".into(),
                     by: (*person).into(),
                 }),
@@ -297,7 +297,7 @@ async fn a_merge_request_shares_a_private_fork_read_past_before() {
         family.delta(ActorId(500), FORK, Author::User, 0, forked.span.last().into(), file("quiet.rs", Content::Empty)),
     );
     let comment = Op::Comment(CommentOp::Added {
-        target: CommentTarget::Message { delta: head.ids()[0] },
+        target: Box::new(CommentTarget::Message { delta: head.ids()[0] }),
         text: "after the fork".into(),
         by: "bob".into(),
     });
@@ -922,7 +922,7 @@ async fn each_person_chooses_which_notifications_notify_them() {
     let bob = &world.people.iter().find(|(name, _)| *name == "bob").expect("bob").1;
     let head = world.family.thread_head(THREAD);
     let comment = Op::Comment(CommentOp::Added {
-        target: CommentTarget::Message { delta: head.ids()[0] },
+        target: Box::new(CommentTarget::Message { delta: head.ids()[0] }),
         text: "nice".into(),
         by: "bob".into(),
     });
@@ -1313,7 +1313,7 @@ async fn the_hosted_app_reads_what_each_person_sees() {
     }));
     let titled = add(Op::Conv(ConvOp::Title("Tokenizer".into())));
     let commented = add(Op::Comment(CommentOp::Added {
-        target: CommentTarget::Message { delta: said.span.first() },
+        target: Box::new(CommentTarget::Message { delta: said.span.first() }),
         text: "which tokenizer?".into(),
         by: "bob".into(),
     }));
@@ -2050,4 +2050,169 @@ async fn an_artifacts_routes_grants_meta_and_pins_follow_the_thread() {
     assert_eq!(erin.put(&format!("{base}/grants"), grant).await.0, StatusCode::NOT_FOUND);
     let refused = person("erin").send(person("erin").request(Method::PUT, "/v1/me/artifact-pins").json(&pin)).await;
     assert_eq!(refused, StatusCode::NOT_FOUND, "erin can't pin what she can't read");
+}
+
+/// A page of a thread's own history comes from what the index kept of it,
+/// as reading its log tells it: a tail starts at its turn, carries the news
+/// of tasks before it, and marks what a revert rewound (ADR 0183).
+#[tokio::test]
+async fn the_hosted_app_pages_a_threads_history_from_what_the_index_kept() {
+    use silt_log::{ConvOp, SessionFile, SessionRef};
+    let mut world = world(Visibility::Org).await;
+    let session = SessionRef { agent: "claude-code".into(), id: "s".into() };
+    let line = |text: &str| Op::Conv(ConvOp::Native { session: session.clone(), file: SessionFile::Main, line: text.into() });
+    let family = &mut world.family;
+    let mut add =
+        |time, op| applied(family, family.delta(ActorId(1), THREAD, Author::User, time, family.thread_head(THREAD), op));
+    let first = add(10, line(r#"{"type":"user","message":{"role":"user","content":"Look into the lexer"}}"#));
+    let mut deltas = vec![
+        first.clone(),
+        add(
+            11,
+            line(
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{"description":"Investigate","prompt":"Investigate the lexer"}}]}}"#,
+            ),
+        ),
+        add(
+            12,
+            line(
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"fine"}]},"toolUseResult":{"agentId":"a1","status":"completed"}}"#,
+            ),
+        ),
+        add(13, line(r#"{"type":"user","message":{"role":"user","content":"Now the parser"}}"#)),
+    ];
+    let rewound =
+        add(14, line(r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"On it"}]}}"#));
+    deltas.push(rewound.clone());
+    deltas.push(add(15, Op::Conv(ConvOp::Rewound { to: first.span.first() })));
+    deltas.push(add(16, line(r#"{"type":"user","message":{"role":"user","content":"Then the printer"}}"#)));
+    assert_eq!(world.alice.push(deltas).await, StatusCode::OK);
+
+    let alice = Browser::sign_in(&world.alice, "alice").await;
+    let (status, whole) = alice.get(&format!("/threads/{THREAD}/history")).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    let entries = whole["entries"].as_array().cloned().expect("entries");
+    let total = entries.len();
+    assert_eq!(whole["total"], total);
+    let texts: Vec<&str> = entries.iter().map(|entry| entry["text"].as_str().unwrap_or_default()).collect();
+    let at = |text: &str| texts.iter().position(|said| said.contains(text)).expect(text);
+    assert!(entries[at("On it")]["rewound"].as_bool().expect("rewound"), "{entries:?}");
+    assert!(!entries[at("Then the printer")]["rewound"].as_bool().expect("rewound"));
+
+    let (_, tail) = alice.get(&format!("/threads/{THREAD}/history?tail=1")).await;
+    assert_eq!(tail["from"], at("Then the printer"), "a tail starts at its turn: {tail}");
+    assert_eq!(tail["entries"].as_array().map(Vec::len), Some(total - at("Then the printer")));
+    assert_eq!(tail["entries"][0]["index"], at("Then the printer"));
+    let tasks = tail["tasks"].as_array().cloned().unwrap_or_default();
+    assert!(tasks.iter().any(|entry| entry["task"]["call"] == "toolu_a"), "news of the earlier task: {tail}");
+    let (_, before) = alice.get(&format!("/threads/{THREAD}/history?tail=1&before={}", at("Then the printer"))).await;
+    assert_eq!(before["from"], at("Now the parser"), "{before}");
+    let (_, offset) = alice.get(&format!("/threads/{THREAD}/history?offset=1&limit=2")).await;
+    assert_eq!(offset["entries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(offset["entries"][0], entries[1]);
+
+    // A page asked for since a version starts where the history changed,
+    // as the daemon's do.
+    let version = whole["version"].as_u64().expect("a version");
+    let since = |known: u64, offset: usize| format!("/threads/{THREAD}/history?offset={offset}&limit=100&known={known}");
+    let (_, unchanged) = alice.get(&since(version, total)).await;
+    assert_eq!((&unchanged["from"], &unchanged["version"]), (&total.into(), &version.into()), "{unchanged}");
+    let family = &mut world.family;
+    let said = applied(
+        family,
+        family.delta(
+            ActorId(1),
+            THREAD,
+            Author::User,
+            17,
+            family.thread_head(THREAD),
+            line(r#"{"type":"user","message":{"role":"user","content":"And the docs"}}"#),
+        ),
+    );
+    assert_eq!(world.alice.push(vec![said]).await, StatusCode::OK);
+    let (_, appended) = alice.get(&since(version, total)).await;
+    assert_eq!(appended["from"], total, "only what was added: {appended}");
+    assert_eq!(appended["entries"].as_array().map(Vec::len), Some(1));
+    let appended_at = appended["version"].as_u64().expect("a version");
+    assert!(appended_at > version);
+    let family = &mut world.family;
+    let rewind = applied(
+        family,
+        family.delta(
+            ActorId(1),
+            THREAD,
+            Author::User,
+            18,
+            family.thread_head(THREAD),
+            Op::Conv(ConvOp::Rewound { to: first.span.first() }),
+        ),
+    );
+    assert_eq!(world.alice.push(vec![rewind]).await, StatusCode::OK);
+    let (_, rewound) = alice.get(&since(appended_at, total + 1)).await;
+    assert_eq!(rewound["from"], 1, "from the first entry the rewind marked: {rewound}");
+    assert!(rewound["entries"][0]["rewound"].as_bool().expect("rewound"));
+    let (_, unknown) = alice.get(&since(u64::from(u32::MAX), total + 1)).await;
+    assert_eq!(unknown["from"], 0, "a version this server didn't write names nothing kept");
+}
+
+#[tokio::test]
+async fn the_hosted_app_shows_a_merge_requests_changes_a_writers_device_handed_over() {
+    const FORK: ThreadId = ThreadId(304);
+    let mut world = world(Visibility::Org).await;
+    let person = |name: &str| &world.people.iter().find(|(person, _)| *person == name).expect("a person").1;
+    let (bobs, carols) = (person("bob"), person("carol"));
+    let info = ThreadInfo {
+        id: FORK,
+        family: FAMILY,
+        repo: REPO.into(),
+        created_ms: 3,
+        lease: None,
+        owner: String::new(),
+        collaborators: Vec::new(),
+    };
+    assert_eq!(bobs.send(bobs.request(Method::POST, "/v1/threads").json(&info)).await, StatusCode::NO_CONTENT);
+    let family = &mut world.family;
+    let head = family.thread_head(THREAD);
+    let forked = applied(family, family.delta(ActorId(500), FORK, Author::User, 0, head, Op::Fork { from: THREAD }));
+    let opened = Op::Mr(silt_log::MrOp::Opened { target: THREAD, title: "Quiet work".into(), summary: "a quiet file".into() });
+    let opened = applied(family, family.delta(ActorId(500), FORK, Author::User, 0, forked.span.last().into(), opened));
+    assert_eq!(bobs.push(vec![forked, opened]).await, StatusCode::OK);
+    let mr = opened_id(family).to_string();
+    let digest = family.thread_marks(THREAD).expect("the target's marks").digest();
+
+    let view = |diff: &str| silt_proto::KeptMrView {
+        target_digest: digest,
+        open: true,
+        diff: diff.into(),
+        conflicts: Vec::new(),
+        binary_conflicts: Vec::new(),
+        files: vec![("quiet.rs".into(), "a hash".into())],
+    };
+    let keep = |client: &Client, diff: &str| client.request(Method::PUT, &format!("/v1/mrs/{mr}/view")).json(&view(diff));
+    assert_eq!(carols.send(keep(carols, "made up")).await, StatusCode::NOT_FOUND, "someone who only reads it");
+    assert_eq!(bobs.send(keep(bobs, "+quiet\n")).await, StatusCode::NO_CONTENT, "the fork's owner");
+
+    // No device is online, and the page shows the changes all the same.
+    let alice = Browser::sign_in(&world.alice, "alice").await;
+    let (status, shown) = alice.get(&format!("/mrs/{mr}")).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["diff"].as_str(), Some("+quiet\n"), "{shown}");
+    assert_eq!(shown["files"][0]["path"].as_str(), Some("quiet.rs"));
+    assert_eq!(shown["files"][0]["seen"], false);
+
+    // Too large to read whole, its diff is left out for its totals, and its
+    // files are asked for a page at a time (ADR 0193).
+    let many: String =
+        (0..301).map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n")).collect();
+    assert_eq!(bobs.send(keep(bobs, &many)).await, StatusCode::NO_CONTENT);
+    let (status, shown) = alice.get(&format!("/mrs/{mr}")).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!((shown["diff"].as_str(), shown["totals"]["files"].as_u64()), (Some(""), Some(301)), "{shown}");
+    let (status, page) = alice.get(&format!("/mrs/{mr}/diff/stats?offset=1&limit=2")).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let paths: Vec<&str> = page["stats"].as_array().expect("its files").iter().filter_map(|stat| stat["path"].as_str()).collect();
+    assert_eq!((paths, page["totals"]["added"].as_u64()), (vec!["f1", "f2"], Some(301)));
+    let (status, one) = alice.get(&format!("/mrs/{mr}/diff?path=f7")).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one.as_str(), Some("diff --git a/f7 b/f7\n--- /dev/null\n+++ b/f7\n@@ -0,0 +1 @@\n+7\n"));
 }
