@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ThreadSummary } from '../api'
 import { InVirtualList, SidebarScroll } from '../sidebarScroll'
+import { observeRect, observedSize, windowRect } from '../virtualRows'
 
 /** From how many rows a list in the sidebar draws only those in view; shorter ones draw every row, as before. */
 export const VIRTUAL_FROM = 80
@@ -60,6 +61,9 @@ function Virtual<T>({
     estimateSize: () => 40,
     overscan: 10,
     scrollMargin: margin,
+    initialRect: windowRect(),
+    measureElement: observedSize,
+    observeElementRect: observeRect,
   })
   // The thread open shows in the list however far down it is, as a drawn row scrolls itself into view.
   const ids = useMemo(() => new Map(rows.map((row, index) => [threadOf(row).id, index])), [rows, threadOf])

@@ -2090,14 +2090,19 @@ async fn waiting_files(server: &Server, browser: &Browser, id: &str) -> Result<V
     let readable = Readable::load(server, browser.user).await?;
     let row = readable.row(id)?;
     let (thread, family_id) = (row.id, row.family);
-    let log = readable.of(server, row).await.log.clone();
+    let browsed = readable.of(server, row).await;
     let git_dir = server.git_root().join(format!("{family_id}.git"));
     let blobs = server.blobs().clone();
     let missing = tokio::task::spawn_blocking(move || {
+        // A file waits only on content the server lacks, and it rarely lacks any: replaying the family to see which
+        // paths name it took the open of a large family's Changes half a second (#704).
+        if file_contents(&browsed.log).into_iter().all(|hash| blobs.contains(hash)) {
+            return Vec::new();
+        }
         let mut bases = MirrorBases::new(git_dir, blobs.clone());
         let mut family = silt_log::Family::new();
-        for delta in log {
-            let _ = family.apply(delta, &mut bases);
+        for delta in &browsed.log {
+            let _ = family.apply(delta.clone(), &mut bases);
         }
         let view = family.thread_view(thread);
         view.paths()
@@ -2119,6 +2124,18 @@ async fn waiting_files(server: &Server, browser: &Browser, id: &str) -> Result<V
         files.push(WaitingFile { path, text, size: state.size, received, why: Waiting::from_state(&state) });
     }
     Ok(silt_proto::view::waiting_listing(files))
+}
+
+/// The blobs `log` sets files' content to, each once.
+fn file_contents(log: &[Delta]) -> std::collections::HashSet<silt_types::BlobHash> {
+    use silt_log::Content;
+    log.iter()
+        .filter_map(|delta| match &delta.op {
+            Op::Create { content: Content::Blob(hash) | Content::TextBlob(hash), .. }
+            | Op::SetContent { content: Content::Blob(hash) | Content::TextBlob(hash), .. } => Some(*hash),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn mirror_subject(mirror: &std::path::Path, commit: &str) -> Option<String> {
@@ -2762,6 +2779,29 @@ mod tests {
         assert_eq!(view.file(notes), Some(FileView::Text("later".into())));
         assert_eq!(view.file(main).and_then(|file| file.base()), Some(silt_log::Base::Git(base)));
         assert_eq!(family.thread_head(thread), device.thread_head(thread));
+    }
+
+    #[test]
+    fn a_files_waiting_is_worked_out_only_for_content_the_log_names_once_each() {
+        use silt_crdt::{InodeKind, Parent};
+        use silt_log::{Author, Content};
+        let thread = ThreadId(1);
+        let mut family = silt_log::Family::new();
+        let mut log = Vec::new();
+        let (photo, notes, attached) =
+            (silt_types::BlobHash([1; 32]), silt_types::BlobHash([2; 32]), silt_types::BlobHash([3; 32]));
+        for (name, content) in
+            [("a.png", Content::Blob(photo)), ("b.png", Content::Blob(photo)), ("c.md", Content::TextBlob(notes))]
+        {
+            let op = Op::Create { kind: InodeKind::File, parent: Parent::Root, name: name.into(), content, executable: false };
+            let delta = family.delta(silt_types::ActorId(1), thread, Author::User, 0, family.thread_head(thread), op);
+            family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+            log.push(delta);
+        }
+        let session = silt_log::SessionRef { agent: "claude".into(), id: "s".into() };
+        let op = Op::Conv(ConvOp::Attachment { session, name: "x.png".into(), blob: attached });
+        log.push(family.delta(silt_types::ActorId(1), thread, Author::User, 0, family.thread_head(thread), op));
+        assert_eq!(file_contents(&log), std::collections::HashSet::from([photo, notes]));
     }
 
     #[test]

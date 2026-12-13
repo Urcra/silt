@@ -38,7 +38,7 @@ pub(crate) async fn family(store: &Store, family_id: FamilyId, repo: Option<&Rep
 /// Reads families' files' states from the store as they're first used.
 pub(crate) fn file_reader(store: &Store) -> ReadFile {
     let states = store.file_states().clone();
-    Arc::new(move |hash| states.read(hash).ok())
+    Arc::new(move |hashes| states.read_many(hashes))
 }
 
 /// How many of the file states a snapshot names are looked up as it's
