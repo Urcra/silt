@@ -1,0 +1,1 @@
+- A thread started on one machine shows up in your other machines' thread lists within a moment, rather than up to a few seconds later: a daemon now waits on its server's listing for a new thread, and lists it as soon as one is registered ([ADR 0207](docs/adr/0207-a-listing-waits-for-a-new-thread.md)). An older server is listed every 3 seconds as before.

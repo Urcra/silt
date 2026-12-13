@@ -611,6 +611,7 @@ impl Core {
                 Err(error) => warn!(%error, id = %delta.span.first(), "skipping a delta that can't apply here"),
             }
         }
+        self.projected_unsnapshotted.insert(family_id, family.log_len());
         self.families.hold(
             family_id,
             crate::load::Loaded::Projected { family: Box::new(family), covered: 0, outdated: false },

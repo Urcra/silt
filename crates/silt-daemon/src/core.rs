@@ -114,6 +114,13 @@ pub enum Event {
         server: String,
         listing: Result<Listing, String>,
         requested: Instant,
+        /// The server's version of its threads, if it keeps one.
+        version: Option<u64>,
+    },
+    /// A wait for a server's threads to move ended, with their version.
+    ThreadsMoved {
+        server: String,
+        version: Option<u64>,
     },
     /// A server heard, or not, that this machine's person left its org.
     LeaveSent {
@@ -387,6 +394,10 @@ pub struct Core {
     pub(crate) known_secrets: HashSet<String>,
     /// When each server's listing was last asked for, by URL.
     pub(crate) last_listings: HashMap<String, Instant>,
+    /// Each server's version of its threads as last listed, and the servers
+    /// waited on for it to move: a thread made elsewhere is heard of at once.
+    pub(crate) listed_versions: HashMap<String, u64>,
+    pub(crate) waiting_listings: HashSet<String>,
     pub(crate) notes_settings: crate::notes::NotesSettings,
     /// The local models here and their downloads (ADR 0092).
     pub(crate) models: std::sync::Arc<crate::models::LocalModelsHere>,
@@ -414,6 +425,10 @@ pub struct Core {
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
     /// Families whose marks are being found off the turn (#710).
     pub(crate) marking: HashSet<FamilyId>,
+    /// Families a resume projected from their deltas, with no snapshot here
+    /// yet, and how long their logs were then: their first is taken once
+    /// they're idle, not in the resume's own writes.
+    pub(crate) projected_unsnapshotted: HashMap<FamilyId, usize>,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
     /// Where deltas are appended, and what others appended is noticed
@@ -578,6 +593,8 @@ pub(crate) const RENAME_WAIT: Duration = Duration::from_millis(1000);
 
 /// How old a file's modification time must be for its stat to be trusted:
 /// a write within it may leave the size and time as they were.
+/// Files a run of checkout writes records in one transaction.
+const ENTRIES_PER_BATCH: usize = 1_000;
 const SETTLE_MS: i64 = 2_000;
 
 #[derive(Debug, Clone)]
@@ -1070,6 +1087,8 @@ impl Core {
             redactor: redactor(data_dir),
             known_secrets: HashSet::new(),
             last_listings: HashMap::new(),
+            listed_versions: HashMap::new(),
+            waiting_listings: HashSet::new(),
             notes_settings: crate::notes::NotesSettings::default(),
             models,
             usage: std::sync::Arc::new(crate::usage::Usage::new()),
@@ -1085,6 +1104,7 @@ impl Core {
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
             marking: HashSet::new(),
+            projected_unsnapshotted: HashMap::new(),
             stale_digests: Vec::new(),
             side,
             other,
@@ -3524,25 +3544,51 @@ impl Core {
         self.files_side()?;
         let actions = self.without_case_clashes(checkout_id, actions)?;
         let mut changed_meanwhile = Vec::new();
+        // What's written is recorded a batch at a time: a transaction each
+        // took most of a new fork's checkout, 10,000 files in 2 s.
+        let mut written = Vec::new();
         for action in actions {
-            match self.perform_action(checkout_id, action, force).await {
+            match self.perform_action(checkout_id, action, force, &mut written).await {
                 Ok(Some(path)) => changed_meanwhile.push(path),
                 Ok(None) => {}
                 // One file that can't be written must not keep the others
                 // from reaching the disk.
                 Err(error) => warn!(%error, "could not update a file of the checkout"),
             }
+            if written.len() >= ENTRIES_PER_BATCH {
+                self.persist_entries(checkout_id, std::mem::take(&mut written)).await?;
+            }
         }
+        self.persist_entries(checkout_id, written).await?;
         Ok(changed_meanwhile)
+    }
+
+    /// Stores what the checkout's bridge holds of each of `paths`, in one
+    /// transaction: their entries, or their removal.
+    async fn persist_entries(&self, checkout_id: CheckoutId, paths: Vec<String>) -> Result<(), CoreError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let entries = self.checkout(checkout_id)?.bridge.entries();
+        let (kept, gone): (Vec<String>, Vec<String>) = paths.into_iter().partition(|path| entries.contains_key(path));
+        let stored: Vec<(&str, silt_store::DiskFile)> =
+            kept.iter().filter_map(|path| Some((path.as_str(), stored_entry(entries.get(path)?)))).collect();
+        self.store.put_disk_files(checkout_id, &stored).await?;
+        if !gone.is_empty() {
+            self.store.remove_disk_files(checkout_id, &gone).await?;
+        }
+        Ok(())
     }
 
     /// Applies one disk action; returns the path when the file changed on
     /// disk since it was last recorded.
+    /// A file written is noted in `written`, for the caller to record.
     async fn perform_action(
         &mut self,
         checkout_id: CheckoutId,
         action: DiskAction,
         force: bool,
+        written: &mut Vec<String>,
     ) -> Result<Option<String>, CoreError> {
         let root = self.checkout(checkout_id)?.record.path.clone();
         // One write of a file at a time: this one follows once it's done.
@@ -3587,10 +3633,15 @@ impl Core {
                     modes_count: checkout.repo.tracks_file_mode(),
                     off_core: None,
                 };
-                let Some(written) = write_checked(&source, self.store.blobs(), &root, &path, &checked)? else {
+                let Some(hashed) = write_checked(&source, self.store.blobs(), &root, &path, &checked)? else {
                     return Ok(Some(path));
                 };
-                return self.record_write(checkout_id, &root, path, inode, version, written, moved_from).await;
+                self.note_written(checkout_id, &path, inode, version, hashed)?;
+                written.push(path);
+                return match moved_from {
+                    Some(old) => self.remove_from_disk(checkout_id, &root, old).await,
+                    None => Ok(None),
+                };
             }
             DiskAction::Remove { path } => return self.remove_from_disk(checkout_id, &root, path).await,
             DiskAction::AwaitBase { path, inode, base } => {
@@ -3621,6 +3672,23 @@ impl Core {
         written: disk::Hashed,
         moved_from: Option<String>,
     ) -> Result<Option<String>, CoreError> {
+        self.note_written(checkout_id, &path, inode, version, written)?;
+        self.persist_entry(checkout_id, &path).await?;
+        match moved_from {
+            Some(old) => self.remove_from_disk(checkout_id, root, old).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Notes in the checkout's bridge what a write put on disk.
+    fn note_written(
+        &mut self,
+        checkout_id: CheckoutId,
+        path: &str,
+        inode: InodeId,
+        version: Frontier,
+        written: disk::Hashed,
+    ) -> Result<(), CoreError> {
         let entry = DiskEntry {
             inode,
             hash: Some(written.hash),
@@ -3633,12 +3701,8 @@ impl Core {
             .get_mut(&checkout_id)
             .ok_or_else(|| CoreError::Invalid(format!("unknown checkout {checkout_id}")))?
             .bridge
-            .record_written(&path, entry);
-        self.persist_entry(checkout_id, &path).await?;
-        match moved_from {
-            Some(old) => self.remove_from_disk(checkout_id, root, old).await,
-            None => Ok(None),
-        }
+            .record_written(path, entry);
+        Ok(())
     }
 
     /// Removes a file the thread no longer has there, unless it changed on
@@ -3978,11 +4042,36 @@ impl Core {
         if !outdated && family.log_len() < covered + load::SNAPSHOT_EVERY {
             return;
         }
+        // A family a resume just projected has no snapshot here, so the
+        // resume's first write, its lease, made the whole family due, half a
+        // second of the longest's handoff. It's taken once the family is let
+        // go of, at shutdown, or once it has grown, when no one waits on it.
+        if load::first_snapshot_later(covered, self.projected_unsnapshotted.get(&family_id).copied(), family.log_len()) {
+            return;
+        }
         match load::save_snapshot(&self.store, family_id, family).await {
             Ok(covers) => {
                 self.families.set_snapshotted(&family_id, covers);
             }
             Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+        }
+    }
+
+    /// Takes the first snapshots left for later of the families resumes
+    /// projected here, as the daemon stops: else its next start replays them.
+    pub(crate) async fn snapshot_projected(&mut self) {
+        let projected: Vec<FamilyId> = self.projected_unsnapshotted.drain().map(|(family, _)| family).collect();
+        for family_id in projected {
+            if self.families.snapshotted(&family_id).is_none_or(|(covered, _)| covered > 0) {
+                continue;
+            }
+            let Some(family) = self.families.loaded_mut(&family_id) else {
+                continue;
+            };
+            match load::save_snapshot(&self.store, family_id, family).await {
+                Ok(covers) => self.families.set_snapshotted(&family_id, covers),
+                Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+            }
         }
     }
 
