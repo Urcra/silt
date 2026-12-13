@@ -283,6 +283,7 @@ pub const APP_REAL_THREADS: &str = "app.real.threads";
 pub const APP_REAL_OPEN_SMALL: &str = "app.real.open.small";
 pub const APP_REAL_OPEN_TYPICAL: &str = "app.real.open.typical";
 pub const APP_REAL_OPEN_HEAVIEST: &str = "app.real.open.heaviest";
+pub const APP_REAL_OPEN_HEAVIEST_LET_GO: &str = "app.real.open.heaviest.let_go";
 pub const APP_REAL_SEARCH: &str = "app.real.search";
 pub const APP_REAL_INBOX: &str = "app.real.inbox";
 pub const APP_REAL_MRS: &str = "app.real.mrs";
@@ -1595,6 +1596,14 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: APP_REAL_OPEN_HEAVIEST,
         measures: "the same for the heaviest thread",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_OPEN_HEAVIEST_LET_GO,
+        measures: "the hosted app's `opened` of the heaviest thread once nothing holds its family's room, as after the server let it go unused (#704)",
         dev: millis(200),
         cloud: millis(870),
         ci: millis(520),
