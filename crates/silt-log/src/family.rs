@@ -1321,6 +1321,18 @@ impl Family {
     /// `None` when no file was there, or one Silt never edited as text.
     pub fn lines_at(&self, path: &str, vv: &VersionVector, bases: &mut dyn BaseText) -> Option<Vec<(String, Option<DeltaId>)>> {
         let inode = *self.tree().paths_at(vv).get(path)?;
+        self.inode_lines_at(inode, vv, bases)
+    }
+
+    /// [`Self::lines_at`] of the file `inode`, for a caller that knows which
+    /// it is: finding a path's file builds every path of the tree, half a
+    /// second for a large family's (#855).
+    pub fn inode_lines_at(
+        &self,
+        inode: InodeId,
+        vv: &VersionVector,
+        bases: &mut dyn BaseText,
+    ) -> Option<Vec<(String, Option<DeltaId>)>> {
         self.files
             .with(&inode, |state| {
                 let (source, content) = state.content_at(|id| vv.contains(id))?;
@@ -1343,6 +1355,16 @@ impl Family {
         bases: &mut dyn BaseText,
     ) -> Option<Vec<(String, Option<DeltaId>)>> {
         let inode = *self.tree().at(&contains).paths().get(path)?;
+        self.inode_lines_where(inode, contains, bases)
+    }
+
+    /// [`Self::lines_where`] of the file `inode`.
+    pub fn inode_lines_where(
+        &self,
+        inode: InodeId,
+        contains: impl Fn(DeltaId) -> bool,
+        bases: &mut dyn BaseText,
+    ) -> Option<Vec<(String, Option<DeltaId>)>> {
         self.files
             .with(&inode, |state| {
                 let (source, content) = state.content_at(&contains)?;
