@@ -3,9 +3,10 @@
 //! trees at two versions took a second of the agent's side for each turn
 //! bar a page showed, and every diff page of a turn did it again.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use silt_crdt::{FileTree, VersionVector};
+use silt_crdt::{FileTree, InodeId, VersionVector};
 use silt_log::Hide;
 use silt_proto::view::StatsPage;
 use silt_types::{FamilyId, ThreadId};
@@ -14,7 +15,7 @@ use tokio::sync::oneshot;
 use crate::core::Core;
 use crate::off_core::Done;
 use crate::protocol::{Request, Response};
-use crate::views::{Compared, DiffRange, TurnRange, compare_trees, diff_range};
+use crate::views::{ChangeToRead, Compared, DiffRange, TurnRange, compare_trees, diff_range, kept_changes};
 
 /// How many turns' compared files are kept: the few a page shows at once.
 const KEPT: usize = 8;
@@ -41,9 +42,22 @@ pub(crate) enum Parked {
     },
 }
 
+/// A turn's files compared, and those of them whose paths stayed and
+/// content changed, read: what its stats count first (#852).
+pub(crate) struct Apart {
+    compared: Vec<Compared>,
+    changes: Vec<ChangeToRead>,
+}
+
+struct Kept {
+    key: Key,
+    compared: Arc<Vec<Compared>>,
+    changes: Arc<Vec<ChangeToRead>>,
+}
+
 #[derive(Default)]
 pub(crate) struct TurnCompared {
-    kept: Vec<(Key, Arc<Vec<Compared>>)>,
+    kept: Vec<Kept>,
     comparing: Vec<(Key, Vec<Parked>)>,
     /// A copy of a family's tree as its log was this long, shared by the
     /// turns compared from it meanwhile.
@@ -53,20 +67,29 @@ pub(crate) struct TurnCompared {
 impl TurnCompared {
     /// `family`'s files compared between `from` and `to`, if kept.
     pub(crate) fn kept(&self, family: FamilyId, from: &VersionVector, to: &VersionVector) -> Option<&Arc<Vec<Compared>>> {
-        self.kept.iter().find(|(key, _)| key.family == family && key.from == *from && key.to == *to).map(|(_, compared)| compared)
+        self.find(family, from, to).map(|kept| &kept.compared)
     }
 
-    fn keep(&mut self, key: Key, compared: Vec<Compared>) {
-        self.kept.retain(|(kept, _)| *kept != key);
+    /// Those of them whose paths stayed and content changed, read.
+    pub(crate) fn changes(&self, family: FamilyId, from: &VersionVector, to: &VersionVector) -> Option<&Arc<Vec<ChangeToRead>>> {
+        self.find(family, from, to).map(|kept| &kept.changes)
+    }
+
+    fn find(&self, family: FamilyId, from: &VersionVector, to: &VersionVector) -> Option<&Kept> {
+        self.kept.iter().find(|kept| kept.key.family == family && kept.key.from == *from && kept.key.to == *to)
+    }
+
+    fn keep(&mut self, key: Key, Apart { compared, changes }: Apart) {
+        self.kept.retain(|kept| kept.key != key);
         if self.kept.len() >= KEPT {
             self.kept.remove(0);
         }
-        self.kept.push((key, Arc::new(compared)));
+        self.kept.push(Kept { key, compared: Arc::new(compared), changes: Arc::new(changes) });
     }
 
     /// Forgets what's kept of `family`, let go of.
     pub(crate) fn forget(&mut self, family: FamilyId) {
-        self.kept.retain(|(key, _)| key.family != family);
+        self.kept.retain(|kept| kept.key.family != family);
         if self.tree.as_ref().is_some_and(|(of, ..)| *of == family) {
             self.tree = None;
         }
@@ -181,21 +204,38 @@ impl Core {
         });
         let now = family.graph().version_vector(family.graph().frontier());
         let touched = family.touched_between(&key.from, &key.to);
+        // Whose paths stayed is known once compared: those are of the touched.
+        let touched_in_order: Vec<InodeId> = touched.iter().copied().collect();
+        let files = family.files_apart(&touched_in_order);
+        let blobs = self.store.blobs().clone();
         self.pulse.note_since("compare_apart_ms", started);
         self.turn_compared.comparing.push((key.clone(), vec![parked]));
         let (from, to) = (key.from.clone(), key.to.clone());
         self.off_core(
-            move || compare_trees(&tree, &now, &from, &to, &touched),
-            move |compared| Done::TurnCompared { key: Box::new(key), compared },
+            move || {
+                let compared = compare_trees(&tree, &now, &from, &to, &touched);
+                let (kept, mut compared): (Vec<Compared>, Vec<Compared>) =
+                    compared.into_iter().partition(|compared| compared.old_path == compared.new_path);
+                let mut kept: HashMap<InodeId, Compared> = kept.into_iter().map(|kept| (kept.inode, kept)).collect();
+                let these: Vec<bool> = touched_in_order.iter().map(|inode| kept.contains_key(inode)).collect();
+                let kept: Vec<Compared> = touched_in_order.iter().filter_map(|inode| kept.remove(inode)).collect();
+                let changes = kept_changes(files.only(&these), kept.clone(), &from, &to, &blobs);
+                // What stayed as it was is no change for any reader.
+                let changed: HashSet<InodeId> = changes.iter().filter_map(|change| change.change().inode).collect();
+                compared.extend(kept.into_iter().filter(|kept| changed.contains(&kept.inode)));
+                compared.sort_by_key(|compared| compared.inode);
+                Apart { compared, changes }
+            },
+            move |apart| Done::TurnCompared { key: Box::new(key), apart: apart.map(Box::new) },
         );
     }
 
     /// Keeps a turn's files compared off the turn, and asks again what
     /// waited for them.
-    pub(crate) async fn turn_compared(&mut self, key: Key, compared: Option<Vec<Compared>>) {
+    pub(crate) async fn turn_compared(&mut self, key: Key, apart: Option<Apart>) {
         let at = self.turn_compared.comparing.iter().position(|(comparing, _)| *comparing == key);
         let waiting = at.map(|at| self.turn_compared.comparing.swap_remove(at).1).unwrap_or_default();
-        let Some(compared) = compared else {
+        let Some(apart) = apart else {
             for parked in waiting {
                 if let Parked::Asked(_, reply) = parked {
                     let _ = reply.send(Response::error("the diff's files couldn't be compared"));
@@ -203,7 +243,7 @@ impl Core {
             }
             return;
         };
-        self.turn_compared.keep(key, compared);
+        self.turn_compared.keep(key, apart);
         for parked in waiting {
             match parked {
                 Parked::Asked(request, reply) => Box::pin(self.request(request, reply)).await,
@@ -227,6 +267,48 @@ mod tests {
             panic!("answered: {answer:?}");
         };
         data
+    }
+
+    #[test]
+    fn a_large_turns_stats_counted_from_its_files_read_off_the_turn_are_those_read_on_it() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write them"}));
+            pair.settle().await;
+            let _started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            for n in 0..StatsPage::FIRST + 50 {
+                std::fs::write(pair.root.join(format!("f{n:03}.txt")), "written\n").expect("writes");
+            }
+            std::fs::write(pair.root.join("README.md"), "hello\nagain\n").expect("writes");
+            let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1"}));
+            pair.settle().await;
+            let _stopped = pair.hook("Stop", json!({}));
+            pair.settle().await;
+            let stats = Request::DiffStats {
+                thread: pair.thread.to_string(),
+                turn: Some(1),
+                to_turn: None,
+                base: None,
+                hide_git: false,
+                hide_others: false,
+                page: StatsPage { offset: 0, limit: Some(1000), filter: None },
+            };
+            let counted = |answer: Response| {
+                let mut page = data(answer);
+                page["counting"] = json!(null);
+                page
+            };
+            pair.agent.compared_apart_from = usize::MAX;
+            let _first = pair.ask(stats.clone()).await;
+            let on_the_turn = counted(pair.ask(stats.clone()).await);
+            pair.agent.compared_apart_from = 0;
+            pair.agent.kept_stats = crate::diff_kept::KeptStats::default();
+            let _ = std::fs::remove_dir_all(pair.agent.data_dir.join("kept-stats"));
+            let _first = pair.ask(stats.clone()).await;
+            let apart = counted(pair.ask(stats).await);
+            assert_eq!(apart, on_the_turn);
+            assert_eq!(apart["totals"]["files"], json!(StatsPage::FIRST + 51), "{apart}");
+        });
     }
 
     #[test]

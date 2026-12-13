@@ -86,6 +86,12 @@ impl FilesApart {
     /// `view` of each state, in the order they were taken. Those stored are
     /// read [`READ_TOGETHER`] at a time in their hashes' order, the store's,
     /// and each is let go of once viewed (ADR 0199). `None` for one not read.
+    /// Only the files `keep` says, in their order.
+    pub fn only(self, keep: &[bool]) -> Self {
+        let files = self.files.into_iter().zip(keep).filter_map(|(file, keep)| keep.then_some(file)).collect();
+        Self { read: self.read, files }
+    }
+
     pub fn read_with<T>(self, mut view: impl FnMut(Option<&FileApart>) -> T) -> Vec<T> {
         let mut viewed: Vec<Option<T>> = Vec::with_capacity(self.files.len());
         let mut stored: Vec<(BlobHash, usize)> = Vec::new();
