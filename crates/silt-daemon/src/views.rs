@@ -719,7 +719,7 @@ impl Core {
             return Vec::new();
         };
         let hidden = hidden.filter(|hidden| !hidden.is_empty());
-        let compared = self.files_compared(family, before, after, only, hidden);
+        let compared = self.files_compared(family_id, family, before, after, only, hidden);
         self.changes_compared(family, before, after, only.files, hidden, compared)
     }
 
@@ -740,14 +740,31 @@ impl Core {
             return ToCount::Ready(Vec::new());
         };
         let hidden = hidden.filter(|hidden| !hidden.is_empty());
-        let mut compared = self.files_compared(family, before, after, Only::default(), hidden);
-        let kept_paths = compared.iter().filter(|compared| compared.old_path == compared.new_path).count();
-        if compared.len() <= crate::diff_kept::COUNTED_IN_TURN || kept_paths > VIEWED_IN_TURN {
-            return ToCount::Ready(self.changes_compared(family, before, after, None, hidden, compared));
-        }
-        // Those whose paths stayed are changes only if their content did.
-        let kept: Vec<Compared> = compared.extract_if(.., |compared| compared.old_path == compared.new_path).collect();
-        let mut changed = self.changes_compared(family, before, after, None, hidden, kept);
+        let mut compared = self.files_compared(family_id, family, before, after, Only::default(), hidden);
+        // A turn's files whose paths stayed were read off the turn with its
+        // comparison (#852).
+        let read_apart = hidden.is_none().then(|| self.turn_compared.changes(family_id, before, after)).flatten();
+        let mut changed = match read_apart {
+            Some(changes) => {
+                compared.retain(|compared| compared.old_path != compared.new_path);
+                let mut changed = changes.to_vec();
+                if compared.len() + changed.len() <= crate::diff_kept::COUNTED_IN_TURN {
+                    changed.extend(self.changes_compared(family, before, after, None, hidden, compared));
+                    changed.sort_by(|a, b| a.path().cmp(b.path()));
+                    return ToCount::Ready(changed);
+                }
+                changed
+            }
+            None => {
+                let kept_paths = compared.iter().filter(|compared| compared.old_path == compared.new_path).count();
+                if compared.len() <= crate::diff_kept::COUNTED_IN_TURN || kept_paths > VIEWED_IN_TURN {
+                    return ToCount::Ready(self.changes_compared(family, before, after, None, hidden, compared));
+                }
+                // Those whose paths stayed are changes only if their content did.
+                let kept: Vec<Compared> = compared.extract_if(.., |compared| compared.old_path == compared.new_path).collect();
+                self.changes_compared(family, before, after, None, hidden, kept)
+            }
+        };
         changed.sort_by(|a, b| a.path().cmp(b.path()));
         compared.sort_by(|a, b| a.path().cmp(b.path()));
         let mut changed = changed.into_iter().peekable();
@@ -788,57 +805,49 @@ impl Core {
     }
 
     /// The files whose paths or content may differ between `before` and
-    /// `after`, as their trees and the deltas between them tell.
+    /// `after`, as their trees and the deltas between them tell. A turn's,
+    /// with nothing hidden, come from those compared off the turn (#850).
     fn files_compared(
         &self,
+        family_id: FamilyId,
         family: &Family,
         before: &VersionVector,
         after: &VersionVector,
         only: Only<'_>,
         hidden: Option<&Hidden>,
     ) -> Vec<Compared> {
-        let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.is_some_and(|hidden| hidden.contains(id));
-        let now = family.graph().version_vector(family.graph().frontier());
-        let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
-            let files = |tree: &silt_crdt::FileTree| -> BTreeMap<InodeId, String> {
-                tree.paths()
-                    .into_iter()
-                    .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
-                    .map(|(path, inode)| (inode, path))
-                    .collect()
-            };
-            // The family as it is now needs no copy of its tree: a diff of a
-            // large thread's head would hold two.
-            match hidden {
-                None if *vv == now => files(family.tree()),
-                // Its paths, without copying a long family's tree (#700).
-                None => family
-                    .tree()
-                    .paths_at(vv)
-                    .into_iter()
-                    .filter(|(_, inode)| family.tree().kind(*inode) == Some(InodeKind::File))
-                    .map(|(path, inode)| (inode, path))
-                    .collect(),
-                Some(_) => files(&family.tree().at(|id| seen(vv, id))),
+        let only_these = |compared: &Compared| {
+            compared.old_path.as_deref().is_some_and(|path| only.has(path))
+                || compared.new_path.as_deref().is_some_and(|path| only.has(path))
+        };
+        if hidden.is_none()
+            && let Some(kept) = self.turn_compared.kept(family_id, before, after)
+        {
+            return kept.iter().filter(|compared| only_these(compared)).cloned().collect();
+        }
+        let started = std::time::Instant::now();
+        let compared = match hidden {
+            None => {
+                let now = family.graph().version_vector(family.graph().frontier());
+                compare_trees(family.tree(), &now, before, after, &family.touched_between(before, after))
+            }
+            Some(hidden) => {
+                let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.contains(id);
+                let files = |tree: &silt_crdt::FileTree| -> BTreeMap<InodeId, String> {
+                    tree.paths()
+                        .into_iter()
+                        .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+                        .map(|(path, inode)| (inode, path))
+                        .collect()
+                };
+                let before_files = files(&family.tree().at(|id| seen(before, id)));
+                let after_files = files(&family.tree().at(|id| seen(after, id)));
+                compared_of(before_files, after_files, &family.touched_between(before, after))
             }
         };
-        let started = std::time::Instant::now();
-        let (mut before_files, mut after_files) = (files_at(before), files_at(after));
         self.pulse.note_since("trees_ms", started);
-        // A file's content is what its own deltas seen make it: one no delta
-        // between the two versions touched is the same on both sides.
-        let touched = family.touched_between(before, after);
-        let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
-        self.pulse.note("files_compared", inodes.len() as u64);
-        inodes
-            .into_iter()
-            .map(|inode| Compared { inode, old_path: before_files.remove(&inode), new_path: after_files.remove(&inode) })
-            .filter(|compared| compared.old_path != compared.new_path || touched.contains(&compared.inode))
-            .filter(|compared| {
-                compared.old_path.as_deref().is_some_and(|path| only.has(path))
-                    || compared.new_path.as_deref().is_some_and(|path| only.has(path))
-            })
-            .collect()
+        self.pulse.note("files_compared", compared.len() as u64);
+        compared.into_iter().filter(only_these).collect()
     }
 
     /// Those of `compared` that changed, their states read now, in their
@@ -855,17 +864,8 @@ impl Core {
         let started = std::time::Instant::now();
         let inodes: Vec<InodeId> = compared.iter().map(|compared| compared.inode).collect();
         let viewed = family.files_apart(&inodes).read_with(|state| Viewed::of(state, before, after, hidden));
-        let mut changed = Vec::new();
-        for (Compared { inode, old_path, new_path }, viewed) in compared.into_iter().zip(viewed) {
-            let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
-            // Two versions never read are told apart by the deltas that set them (ADR 0146).
-            let unread_changed = matches!(old, Some(FileView::Unrecorded { .. })) && viewed.old_source != viewed.new_source;
-            if old == new && old_path == new_path && !unread_changed {
-                continue;
-            }
-            let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
-            changed.push((inode, old_path, new_path, old, new, sources));
-        }
+        let mut changed: Vec<_> =
+            compared.into_iter().zip(viewed).filter_map(|(compared, viewed)| change_of(compared, viewed)).collect();
         self.pulse.note_since("compared_ms", started);
         changed.sort_by(|(_, old_a, new_a, ..), (_, old_b, new_b, ..)| {
             new_a.as_ref().or(old_a.as_ref()).cmp(&new_b.as_ref().or(old_b.as_ref()))
@@ -899,6 +899,42 @@ pub(crate) struct Compared {
 pub(crate) struct Listed {
     pub(crate) inode: InodeId,
     pub(crate) old_path: Option<String>,
+}
+
+/// The files whose paths or content may differ between `before` and
+/// `after` in `tree`, `now` being its own version: one no delta between
+/// the two touched is the same on both sides. Needs nothing of the core,
+/// so a large family's is worked out off its turn (#850).
+pub(crate) fn compare_trees(
+    tree: &silt_crdt::FileTree,
+    now: &VersionVector,
+    before: &VersionVector,
+    after: &VersionVector,
+    touched: &HashSet<InodeId>,
+) -> Vec<Compared> {
+    let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
+        // The tree as it is now needs no rewinding.
+        let paths = if vv == now { tree.paths() } else { tree.paths_at(vv) };
+        paths
+            .into_iter()
+            .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+            .map(|(path, inode)| (inode, path))
+            .collect()
+    };
+    compared_of(files_at(before), files_at(after), touched)
+}
+
+fn compared_of(
+    mut before_files: BTreeMap<InodeId, String>,
+    mut after_files: BTreeMap<InodeId, String>,
+    touched: &HashSet<InodeId>,
+) -> Vec<Compared> {
+    let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
+    inodes
+        .into_iter()
+        .map(|inode| Compared { inode, old_path: before_files.remove(&inode), new_path: after_files.remove(&inode) })
+        .filter(|compared| compared.old_path != compared.new_path || touched.contains(&compared.inode))
+        .collect()
 }
 
 impl Compared {
@@ -955,6 +991,38 @@ impl LaterChanges {
             })
             .collect()
     }
+}
+
+/// The files of `kept`, whose paths stayed, whose content changed, read
+/// from `files`, taken of the same files in the same order: needing
+/// nothing of the core, a large turn's are read off its turn (#852).
+pub(crate) fn kept_changes(
+    files: silt_log::FilesApart,
+    kept: Vec<Compared>,
+    before: &VersionVector,
+    after: &VersionVector,
+    blobs: &silt_store::BlobStore,
+) -> Vec<ChangeToRead> {
+    let viewed = files.read_with(|state| Viewed::of(state, before, after, None));
+    kept.into_iter()
+        .zip(viewed)
+        .filter_map(|(compared, viewed)| change_of(compared, viewed))
+        .map(|(inode, old_path, new_path, old, new, sources)| change_to_read(blobs, inode, old_path, new_path, old, new, sources))
+        .collect()
+}
+
+type Change = (InodeId, Option<String>, Option<String>, Option<FileView>, Option<FileView>, (Option<DeltaId>, Option<DeltaId>));
+
+/// `compared` as it was viewed, unless it's the same on both sides.
+fn change_of(Compared { inode, old_path, new_path }: Compared, viewed: Viewed) -> Option<Change> {
+    let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
+    // Two versions never read are told apart by the deltas that set them (ADR 0146).
+    let unread_changed = matches!(old, Some(FileView::Unrecorded { .. })) && viewed.old_source != viewed.new_source;
+    if old == new && old_path == new_path && !unread_changed {
+        return None;
+    }
+    let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
+    Some((inode, old_path, new_path, old, new, sources))
 }
 
 /// A file as of a diff's two versions, and the deltas that set each.
@@ -1702,15 +1770,17 @@ fn imported_version(family: &Family, thread: ThreadId) -> Frontier {
 /// with the agent's edits recorded just after it, as transcripts trail them.
 /// What the person did in the clone between turns isn't the turn's (ADR
 /// 0047). None when the agent didn't stop before `next`.
+/// Read from the thread's marks, which keep its stops and its agents'
+/// deltas in the log's order: reading the log decoded a long family's
+/// every delta (#852).
 fn turn_end(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier) -> Option<Frontier> {
     let graph = family.graph();
     let (from, to) = (graph.version_vector(start), graph.version_vector(next));
-    let within = |delta: &&Delta| delta.thread == thread && !from.contains(delta.span.first()) && to.contains(delta.span.first());
-    let in_turn: Vec<&Delta> = family.log().iter().filter(within).collect();
-    let stop = in_turn.iter().position(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. })))?;
-    let late =
-        in_turn[stop + 1..].iter().copied().filter(|delta| matches!(delta.author, Author::Agent { .. } | Author::Agents { .. }));
-    Some(graph.minimize(std::iter::once(in_turn[stop]).chain(late).map(|delta| delta.span.last())))
+    let mut in_turn =
+        family.thread_marks(thread)?.ends().iter().filter(|end| !from.contains(end.first) && to.contains(end.first));
+    let stop = in_turn.by_ref().find(|end| end.stop)?;
+    let late = in_turn.filter(|end| end.agent);
+    Some(graph.minimize(std::iter::once(stop).chain(late).map(silt_log::EndMark::last)))
 }
 
 /// The version at the start of each prompt: its mark, and with it what the
@@ -1761,6 +1831,56 @@ mod tests {
         fn text(&mut self, base: Base) -> Option<String> {
             panic!("{base} was read again")
         }
+    }
+
+    /// Where a turn ended as it was found before the marks kept it, from the log.
+    fn turn_end_in_log(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier) -> Option<Frontier> {
+        let graph = family.graph();
+        let (from, to) = (graph.version_vector(start), graph.version_vector(next));
+        let within =
+            |delta: &&Delta| delta.thread == thread && !from.contains(delta.span.first()) && to.contains(delta.span.first());
+        let in_turn: Vec<&Delta> = family.log().iter().filter(within).collect();
+        let stop =
+            in_turn.iter().position(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. })))?;
+        let late = in_turn[stop + 1..]
+            .iter()
+            .copied()
+            .filter(|delta| matches!(delta.author, Author::Agent { .. } | Author::Agents { .. }));
+        Some(graph.minimize(std::iter::once(in_turn[stop]).chain(late).map(|delta| delta.span.last())))
+    }
+
+    #[test]
+    fn a_turns_end_read_from_the_marks_is_where_the_log_says_it_ended_with_a_delta_concurrent_with_the_next_prompt() {
+        use silt_log::SessionRef;
+        use silt_types::ActorId;
+        let (mine, theirs, thread) = (ActorId(1), ActorId(2), ThreadId(1));
+        let session = SessionRef { agent: "claude".into(), id: "s".into() };
+        let agent = Author::Agent { agent: "claude".into(), session: "s".into(), tool_use_id: None };
+        let mut family = Family::new();
+        let mut add = |actor: ActorId, author: Author, parents: Frontier, op: Op| {
+            let delta = family.delta(actor, thread, author, 0, parents, op);
+            family.apply(delta.clone(), &mut Unreadable).expect("applies");
+            Frontier::single(delta.span.last())
+        };
+        let mark = |mark: TurnMark| Op::Conv(ConvOp::Turn { session: session.clone(), mark });
+        let said = |text: &str| Op::Conv(ConvOp::Title(text.into()));
+        let prompt = add(mine, Author::User, Frontier::root(), mark(TurnMark::PromptSubmitted));
+        let worked = add(mine, agent.clone(), prompt.clone(), said("working"));
+        let stopped = add(mine, Author::User, worked, mark(TurnMark::Stopped));
+        let late = add(mine, agent.clone(), stopped.clone(), said("late"));
+        // Another device's agent, after the stop and concurrent with the next prompt.
+        let concurrent = add(theirs, agent.clone(), stopped.clone(), said("elsewhere"));
+        let again = add(mine, Author::User, late.clone(), mark(TurnMark::PromptSubmitted));
+        let stopped_again = add(mine, Author::User, again.clone(), mark(TurnMark::Stopped));
+        let mut both = stopped_again.clone();
+        both.insert(concurrent.ids()[0]);
+        let after_both = add(mine, agent.clone(), both, said("after"));
+        let head = family.thread_head(thread);
+        for (start, next) in [(&prompt, &again), (&again, &head), (&prompt, &head), (&stopped, &after_both)] {
+            assert_eq!(turn_end(&family, thread, start, next), turn_end_in_log(&family, thread, start, next));
+        }
+        assert_eq!(turn_end(&family, thread, &prompt, &again), Some(late), "the concurrent delta is no part of it");
+        assert!(!family.thread_marks(thread).expect("marked").ends().is_empty());
     }
 
     #[tokio::test]

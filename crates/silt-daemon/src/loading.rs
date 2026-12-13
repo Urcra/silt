@@ -67,6 +67,8 @@ impl Core {
                 self.waiting.1.push(event);
                 return None;
             }
+            Event::Request(request, _) if request.reads_no_family() => return Some(event),
+            Event::Request(Request::Comments { .. }, _) if self.answerable_early(&event) => return Some(event),
             Event::Request(request, _) => self.families_named(request),
             Event::JobFor { family, .. } => std::iter::once(*family).collect(),
             // What a watcher or a rescan heard is compared with the checkout's
@@ -269,15 +271,20 @@ impl Core {
             self.waiting.3.insert(family);
         }
         let root = self.families.root(&family).map(ToOwned::to_owned);
-        let (early, read_early) = oneshot::channel();
+        let (early, mut read_early) = tokio::sync::mpsc::unbounded_channel();
         let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits, Some(early));
         let events = self.events.clone();
         let early_events = self.events.clone();
         tokio::spawn(async move {
-            if let Ok(histories) = read_early.await
-                && !histories.is_empty()
-            {
-                let _ = early_events.send(Event::EarlyHistories { family, histories });
+            while let Some(read) = read_early.recv().await {
+                let event = match read {
+                    crate::history::EarlyRead::Histories(histories) if histories.is_empty() => continue,
+                    crate::history::EarlyRead::Histories(histories) => Event::EarlyHistories { family, histories },
+                    crate::history::EarlyRead::Comments { comments, version } => {
+                        Event::EarlyComments { family, comments, version }
+                    }
+                };
+                let _ = early_events.send(event);
             }
         });
         tokio::spawn(async move {
@@ -300,16 +307,43 @@ impl Core {
         for whole in histories.into_iter().filter(|whole| whole.version() == length) {
             self.take_whole(whole);
         }
+        self.send_on_answerable(family);
+    }
+
+    /// Keeps the comments read early in the family being loaded, if read at
+    /// the length its log has here, and lets the requests for them go on.
+    /// Only while it loads: all that changes it waits for that (#843).
+    pub(crate) fn early_comments_read(&mut self, family: FamilyId, comments: Vec<silt_log::Delta>, version: usize) {
+        if self.families.is_loaded(&family) || !self.waiting.0.contains_key(&family) || version != self.local_log_len(family) {
+            return;
+        }
+        self.early_comments.insert(family, comments);
+        self.send_on_answerable(family);
+    }
+
+    /// Lets the requests waiting for the family go on that what was read of
+    /// it early answers: histories and turns kept now, and comments.
+    fn send_on_answerable(&mut self, family: FamilyId) {
         let Some(waiting) = self.waiting.0.get_mut(&family) else {
             return;
         };
         let events = std::mem::take(waiting);
-        let (ready, still): (Vec<Event>, Vec<Event>) = events
-            .into_iter()
-            .partition(|event| self.history_asked(event).is_some_and(|(thread, cut)| cut && self.history_kept_now(thread)));
+        let (ready, still): (Vec<Event>, Vec<Event>) = events.into_iter().partition(|event| self.answerable_early(event));
         self.waiting.0.insert(family, still);
         for event in ready {
             self.send_on(event);
+        }
+    }
+
+    fn answerable_early(&self, event: &Event) -> bool {
+        if let Some((thread, cut)) = self.history_asked(event) {
+            return cut && self.history_kept_now(thread);
+        }
+        match event {
+            Event::Request(Request::Comments { thread, .. }, _) => {
+                self.find_thread(thread).is_ok_and(|thread| self.early_comments(thread).is_some())
+            }
+            _ => false,
         }
     }
 
@@ -328,6 +362,7 @@ impl Core {
             Ok(_) | Err(CoreError::LoadedAlready) => {}
             Err(error) => warn!(%error, %family, "could not load the family; what needs it loads it again"),
         }
+        self.early_comments.remove(&family);
         self.waiting.3.remove(&family);
         for event in self.waiting.0.remove(&family).unwrap_or_default() {
             self.send_on(event);

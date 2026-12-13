@@ -330,13 +330,31 @@ export function useBusEvents(listener: Listener) {
 }
 
 /**
+ * The lists every page shows, by their keys' first part: each is fetched whole, and a large change or an import
+ * announces them many times a second while it's recorded. A burst fetches them again at most this often.
+ */
+const SPACED_MS = 1000
+const SPACED = new Set(['threads', 'projects', 'graph'])
+
+type RefetchType = 'active' | 'all'
+
+interface Spaced {
+  at: number
+  timer?: ReturnType<typeof setTimeout>
+  waiting: Map<string, [readonly unknown[], RefetchType]>
+}
+
+/**
  * Fetches again what an event says changed. A fetch under way finishes rather than starting over: a burst of
  * events, such as an import's, would otherwise restart a slow one until requests pile up past what the browser
  * allows. What changed after it began is fetched once more when it ends, else a turn's last words could miss it.
+ * The lists in `SPACED` are fetched at once after a quiet spell, then at most every `SPACED_MS` while changes go on.
  */
 export class Refetcher {
   /** What to fetch again once its fetch ends: whether inactive queries too. */
-  private readonly again = new Map<string, 'active' | 'all'>()
+  private readonly again = new Map<string, RefetchType>()
+  /** For each spaced list, when it was last fetched again, and what waits for its next turn. */
+  private readonly spaced = new Map<string, Spaced>()
   private readonly queries: QueryClient
 
   constructor(queries: QueryClient) {
@@ -345,16 +363,46 @@ export class Refetcher {
 
   /** Watches for fetches ending; answers how to stop. */
   start(): () => void {
-    return this.queries.getQueryCache().subscribe(({ query }) => {
+    const unsubscribe = this.queries.getQueryCache().subscribe(({ query }) => {
       const refetchType = this.again.get(query.queryHash)
       if (query.state.fetchStatus === 'fetching' || !refetchType) return
       this.again.delete(query.queryHash)
-      void this.queries.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType }, { cancelRefetch: false })
+      if (spacedGroup(query.queryKey)) this.refetch(query.queryKey, refetchType)
+      else void this.queries.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType }, { cancelRefetch: false })
     })
+    return () => {
+      unsubscribe()
+      for (const group of this.spaced.values()) clearTimeout(group.timer)
+      this.spaced.clear()
+    }
   }
 
   /** Fetches `queryKey` again where shown, or, with `all`, where kept but not shown too. */
-  refetch(queryKey?: readonly unknown[], refetchType: 'active' | 'all' = 'active') {
+  refetch(queryKey?: readonly unknown[], refetchType: RefetchType = 'active') {
+    const name = spacedGroup(queryKey)
+    if (name && queryKey) {
+      const group: Spaced = this.spaced.get(name) ?? { at: Number.NEGATIVE_INFINITY, waiting: new Map() }
+      this.spaced.set(name, group)
+      const wait = group.at + SPACED_MS - Date.now()
+      if (group.timer !== undefined || wait > 0) {
+        const hash = JSON.stringify(queryKey)
+        const before = group.waiting.get(hash)?.[1]
+        group.waiting.set(hash, [queryKey, before === 'all' ? 'all' : refetchType])
+        group.timer ??= setTimeout(() => {
+          group.timer = undefined
+          group.at = Date.now()
+          const waiting = [...group.waiting.values()]
+          group.waiting.clear()
+          for (const [key, type] of waiting) this.fetchAgain(key, type)
+        }, wait)
+        return
+      }
+      group.at = Date.now()
+    }
+    this.fetchAgain(queryKey, refetchType)
+  }
+
+  private fetchAgain(queryKey: readonly unknown[] | undefined, refetchType: RefetchType) {
     for (const query of this.queries.getQueryCache().findAll({ queryKey })) {
       if (query.state.fetchStatus === 'fetching' && this.again.get(query.queryHash) !== 'all') {
         this.again.set(query.queryHash, refetchType)
@@ -381,6 +429,11 @@ export async function readAgain(queries: QueryClient) {
     queries.invalidateQueries(),
     ...warm.threads().map((thread) => queries.refetchQueries({ queryKey: historyKey(thread), exact: true })),
   ])
+}
+
+function spacedGroup(queryKey: readonly unknown[] | undefined): string | undefined {
+  const first = queryKey?.[0]
+  return typeof first === 'string' && SPACED.has(first) ? first : undefined
 }
 
 /** How long a burst of `lagged` events counts as one. */

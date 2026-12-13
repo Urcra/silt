@@ -270,6 +270,9 @@ pub const MULTI_POLL: &str = "multi.poll";
 pub const IDLE_SIGNED_IN: &str = "idle.signed_in";
 pub const IDLE_SIGNED_IN_WAKEUPS: &str = "idle.signed_in.wakeups";
 pub const MULTI_FORK: &str = "multi.fork";
+pub const MULTI_FORK_TURN: &str = "multi.fork.turn";
+pub const MULTI_MR_OPEN: &str = "multi.mr.open";
+pub const MULTI_MR_OPEN_SMALL: &str = "multi.mr.open.small";
 pub const MULTI_MR_REACH: &str = "multi.mr.reach";
 pub const MULTI_MR_VIEW: &str = "multi.mr.view";
 pub const APP_REAL_MR: &str = "app.real.mr";
@@ -280,6 +283,7 @@ pub const APP_REAL_THREADS: &str = "app.real.threads";
 pub const APP_REAL_OPEN_SMALL: &str = "app.real.open.small";
 pub const APP_REAL_OPEN_TYPICAL: &str = "app.real.open.typical";
 pub const APP_REAL_OPEN_HEAVIEST: &str = "app.real.open.heaviest";
+pub const APP_REAL_OPEN_HEAVIEST_LET_GO: &str = "app.real.open.heaviest.let_go";
 pub const APP_REAL_SEARCH: &str = "app.real.search";
 pub const APP_REAL_INBOX: &str = "app.real.inbox";
 pub const APP_REAL_MRS: &str = "app.real.mrs";
@@ -1494,6 +1498,30 @@ pub const BUDGETS: &[Budget] = &[
         status: Status::Pending(MULTI_MEASURED),
     },
     Budget {
+        name: MULTI_FORK_TURN,
+        measures: "the slowest hook of an agent's first turn in the fork of a thread holding a whole 10,000-file project: a prompt, a file written and its tool's end every 300 ms for 3 s from the fork, and its end (#700)",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_MR_OPEN,
+        measures: "on C, opening a merge request from the heaviest thread's fork a second after its change was recorded (#700)",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_MR_OPEN_SMALL,
+        measures: "the same from the small thread's fork",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
         name: MULTI_MR_REACH,
         measures: "the fork's merge request, from its creation to the target's machine listing it",
         dev: millis(1_000),
@@ -1568,6 +1596,14 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: APP_REAL_OPEN_HEAVIEST,
         measures: "the same for the heaviest thread",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: APP_REAL_OPEN_HEAVIEST_LET_GO,
+        measures: "the hosted app's `opened` of the heaviest thread once nothing holds its family's room, as after the server let it go unused (#704)",
         dev: millis(200),
         cloud: millis(870),
         ci: millis(520),

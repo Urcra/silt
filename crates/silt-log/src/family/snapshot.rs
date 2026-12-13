@@ -14,11 +14,16 @@ use crate::delta::{Delta, SessionRef};
 /// The encoding of [`Family::snapshot`]: the tree, an index of the files'
 /// states, stored apart, and the rest (ADR 0116), with content held by
 /// reference to a blob or not recorded (ADR 0146), and the threads' marks
-/// after the rest (#654), and the comments' deltas after them (#802).
-pub const SNAPSHOT_FORMAT: i64 = 9;
+/// after the rest (#654), and the comments' deltas after them (#802), with
+/// where each turn ended among the marks (#852).
+pub const SNAPSHOT_FORMAT: i64 = 10;
 
-/// [`SNAPSHOT_FORMAT`] before the comments' deltas, which are found in the
-/// log when one in it is read, until it's taken again.
+/// [`SNAPSHOT_FORMAT`] before the turns' ends, whose marks are found again
+/// from the log as [`BEFORE_MARKS`]'s are.
+const BEFORE_TURN_ENDS: i64 = 9;
+
+/// [`SNAPSHOT_FORMAT`] before the comments' deltas, whose marks are found
+/// again as [`BEFORE_TURN_ENDS`]'s are.
 const BEFORE_COMMENTS: i64 = 8;
 
 /// [`SNAPSHOT_FORMAT`] before the marks, which are found again from the log
@@ -39,7 +44,7 @@ const FILES_WITHIN: i64 = 5;
 
 /// Whether a snapshot in `format` can be read; one that can't is replayed.
 pub fn is_readable_format(format: i64) -> bool {
-    matches!(format, SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT | FILES_WITHIN)
+    matches!(format, SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT | FILES_WITHIN)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,7 +74,7 @@ pub struct TakenSnapshot {
 /// they're all there before reading it.
 pub fn snapshot_files(snapshot: &[u8], format: i64) -> Result<Vec<BlobHash>, SnapshotError> {
     match format {
-        SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
+        SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
             let (_, after) = framed(snapshot)?;
             let (index, _) = framed(after)?;
             let index: Vec<(InodeId, BlobHash)> = postcard::from_bytes(index)?;
@@ -135,8 +140,10 @@ impl Read {
         let (tree, after) = framed(snapshot)?;
         let (files, rest) = framed(after)?;
         let files = match (format, read) {
-            (SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, Some(read)) => Part::Index(files, read),
-            (SNAPSHOT_FORMAT | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => {
+            (SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, Some(read)) => {
+                Part::Index(files, read)
+            }
+            (SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => {
                 return Err(SnapshotError::Format(format));
             }
             (FILES_WITHIN, read) => Part::Within(files, read),
@@ -195,10 +202,8 @@ fn decode_rest(rest: &[u8], format: i64) -> DecodedRest {
             let (marks, after) = postcard::take_from_bytes::<Marks>(after)?;
             (rest, marks, Some(postcard::from_bytes(after)?))
         }
-        BEFORE_COMMENTS => {
-            let (rest, marks) = postcard::take_from_bytes(rest)?;
-            (rest, postcard::from_bytes(marks)?, None)
-        }
+        // Marks without the turns' ends, found again with them.
+        BEFORE_TURN_ENDS | BEFORE_COMMENTS => return Ok((postcard::take_from_bytes(rest)?.0, None)),
         _ => return Ok((postcard::from_bytes(rest)?, None)),
     };
     let mut marks: Marks = marks;
@@ -447,16 +452,29 @@ impl Family {
         stored: usize,
         last: DeltaId,
         read: ReadCovered,
-    ) -> Result<Self, SnapshotError> {
+    ) -> Result<(Self, usize), SnapshotError> {
         if format != SNAPSHOT_FORMAT {
             return Err(SnapshotError::Format(format));
         }
-        let (rest, _) = postcard::take_from_bytes::<Rest>(rest)?;
-        if rest.log.len() != stored || rest.log.last().map(|logged| logged.id) != Some(last) {
+        let (decoded, after) = postcard::take_from_bytes::<Rest>(rest)?;
+        if decoded.log.len() != stored || decoded.log.last().map(|logged| logged.id) != Some(last) {
             return Err(SnapshotError::Mismatch);
         }
-        let decoded = Read { tree: FileTree::default(), files: Files::default(), rest, marks: None };
-        Ok(Self::restored(decoded, LazyMarks::default(), Log::unread(stored, read)))
+        let read_to = rest.len() - after.len();
+        let decoded = Read { tree: FileTree::default(), files: Files::default(), rest: decoded, marks: None };
+        Ok((Self::restored(decoded, LazyMarks::default(), Log::unread(stored, read)), read_to))
+    }
+
+    /// The deltas of every comment in the family a snapshot was taken of,
+    /// from what follows its rest's threads and graph in its last part,
+    /// where [`Self::history_reader`] stopped reading: none in a format
+    /// that doesn't keep them (#843).
+    pub fn snapshot_comments(marked: &[u8], format: i64) -> Result<Option<Vec<Delta>>, SnapshotError> {
+        if format != SNAPSHOT_FORMAT {
+            return Ok(None);
+        }
+        let (_, after) = postcard::take_from_bytes::<Marks>(marked)?;
+        Ok(Some(postcard::from_bytes(after)?))
     }
 
     fn restored(read: Read, marks: LazyMarks, log: Log) -> Self {
@@ -630,20 +648,45 @@ mod tests {
         let read = unread(&snapshot, SNAPSHOT_FORMAT);
         assert_eq!(read.comments(THREAD), comments);
         assert_eq!(read_count(), 0, "the comments are read without the log");
+        let rest = &snapshot[*snapshot_cuts(&snapshot).last().expect("cut")..];
+        let (_, read_to) = Family::history_reader(rest, SNAPSHOT_FORMAT, 4, last, Box::new(Vec::new)).expect("reads");
+        let early = Family::snapshot_comments(&rest[read_to..], SNAPSHOT_FORMAT).expect("decodes").expect("kept");
+        assert_eq!(crate::comments_in(&early, THREAD), comments, "and from the rest alone");
 
         let kept: Vec<Delta> = stored.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect();
         let without = postcard::to_allocvec(&kept).expect("encodes").len();
         let before = &snapshot[..snapshot.len() - without];
-        let mut older = unread(before, BEFORE_COMMENTS);
+        let older_rest = &before[*snapshot_cuts(before).last().expect("cut")..];
+        assert_eq!(Family::snapshot_comments(older_rest, BEFORE_COMMENTS).expect("decodes"), None, "not kept then");
+        // Its marks lack the turns' ends too: they're found again from the
+        // store, the comments with them (#852).
+        let covered = stored.clone();
+        let refused = Family::from_snapshot_unread(
+            before,
+            BEFORE_COMMENTS,
+            4,
+            last,
+            Box::new(move || covered.clone()),
+            Some(files.reader()),
+        );
+        assert!(matches!(refused, Err(SnapshotError::Unmarked)));
+        let (covered, marked) = (stored.clone(), stored.clone());
+        let mut older = Family::from_snapshot_unread_marked(
+            before,
+            BEFORE_COMMENTS,
+            4,
+            last,
+            Box::new(move || covered.clone()),
+            Some(files.reader()),
+            std::sync::Arc::new(move || Marks::of(&marked)),
+        )
+        .expect("the snapshot covers them");
         assert_eq!(older.comments(THREAD), comments);
-        assert_eq!(older.comments(THREAD), comments);
-        assert_eq!(read_count(), 1, "found in the log once");
-        assert!(!older.log_decoded(), "which isn't kept");
+        assert!(!older.log_decoded(), "the log isn't read for them");
         let again = take(&mut older, &files);
-        assert_eq!(read_count(), 1, "nor read again to take the snapshot again");
         let read = unread(&again, SNAPSHOT_FORMAT);
         assert_eq!(read.comments(THREAD), comments, "taken again with them");
-        assert_eq!(read_count(), 1);
+        assert_eq!(read_count(), 0);
     }
 
     #[test]

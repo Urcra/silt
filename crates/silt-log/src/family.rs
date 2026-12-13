@@ -22,7 +22,7 @@ pub use files::{FileApart, FilesApart, MemoryFiles, NewFile, ReadFile, file_hash
 use log::Log;
 pub use log::ReadCovered;
 use marks::LazyMarks;
-pub use marks::{CommitMark, Marks, MrMarks, ReadMarks, ThreadMarks, thread_digest};
+pub use marks::{CommitMark, EndMark, Marks, MrMarks, ReadMarks, ThreadMarks, thread_digest};
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_cuts, snapshot_files};
 use turns::Turns;
 

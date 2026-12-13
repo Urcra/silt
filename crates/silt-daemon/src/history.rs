@@ -536,11 +536,12 @@ pub(crate) async fn read_early(
     id: FamilyId,
     snapshot: RestOf<'_>,
     threads: &[ThreadId],
-) -> Vec<WholeRead> {
+    send: &tokio::sync::mpsc::UnboundedSender<EarlyRead>,
+) -> Vec<ThreadId> {
     let Some(read) = early_reader(store, id, snapshot).await else {
         return Vec::new();
     };
-    let (family, after) = &read;
+    let (family, after, read_to) = &read;
     let version = family.log_len() + after.len();
     let mut wholes = Vec::new();
     for thread in threads {
@@ -561,7 +562,24 @@ pub(crate) async fn read_early(
             wholes.push(whole);
         }
     }
-    wholes
+    let sent = wholes.iter().map(|whole| whole.thread).collect();
+    let _ = send.send(EarlyRead::Histories(wholes));
+    // Then the comments, which a page opening the thread lists beside it.
+    if let Ok(Some(mut comments)) = Family::snapshot_comments(&snapshot.data[*read_to..], snapshot.format) {
+        comments.extend(after.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned());
+        let _ = send.send(EarlyRead::Comments { comments, version });
+    }
+    sent
+}
+
+/// What the loader reads of a family before decoding it whole (#815, #843).
+pub(crate) enum EarlyRead {
+    Histories(Vec<WholeRead>),
+    /// Every comment's delta, at the log's length `version`.
+    Comments {
+        comments: Vec<Delta>,
+        version: usize,
+    },
 }
 
 /// The last part of a family's snapshot, its rest ([`silt_log::snapshot_cuts`]),
@@ -575,14 +593,14 @@ pub(crate) struct RestOf<'a> {
 
 /// What [`read_early`] reads histories from: the family's threads and
 /// graph as of its snapshot, and the deltas stored after those it covers.
-async fn early_reader(store: &silt_store::Store, id: FamilyId, snapshot: RestOf<'_>) -> Option<(Family, Vec<Delta>)> {
+async fn early_reader(store: &silt_store::Store, id: FamilyId, snapshot: RestOf<'_>) -> Option<(Family, Vec<Delta>, usize)> {
     let covered = usize::try_from(snapshot.covers).ok()?;
     let last_covered = i64::try_from(covered.checked_sub(1)?).ok()?;
     let mut stored = store.deltas_in(id, last_covered..i64::MAX).await.ok()?.into_iter();
     let last = stored.next()?.span.first();
     let read = crate::load::read_covered(store.delta_reader().clone(), id, covered, last);
-    let family = Family::history_reader(snapshot.data, snapshot.format, covered, last, read).ok()?;
-    Some((family, stored.collect()))
+    let (family, read_to) = Family::history_reader(snapshot.data, snapshot.format, covered, last, read).ok()?;
+    Some((family, stored.collect(), read_to))
 }
 
 /// Reads `whole`, kept at an earlier length of the family's log, on over

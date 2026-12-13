@@ -86,3 +86,19 @@ fn deltas_overlapping_stored_ones_are_conflicts() {
     assert!(room.push(vec![mid]).is_err());
     assert_eq!(room.seq(), 1);
 }
+
+#[test]
+fn a_room_replayed_a_delta_at_a_time_is_the_room_pushed_as_one_batch() {
+    let mut family = Family::new();
+    let deltas: Vec<Delta> = (0..5).map(|n| title(&mut family, ActorId(1 + n % 2), &n.to_string())).collect();
+    let mut batched = Room::new(1);
+    batched.push(deltas.clone()).expect("pushes");
+    let mut replayed = Room::new(1);
+    replayed.reserve(deltas.len());
+    for delta in &deltas {
+        assert_eq!(replayed.push(vec![delta.clone()]).expect("pushes").accepted, 1);
+    }
+    assert_eq!(replayed.push(vec![deltas[2].clone()]).expect("pushes again").accepted, 0, "stored already");
+    assert_eq!(replayed.deltas(), batched.deltas());
+    assert_eq!(replayed.position(deltas[4].span.first()), Some(5));
+}

@@ -53,6 +53,41 @@ test('a change announced while its fetch is under way is fetched once that fetch
   unsubscribe()
 })
 
+test('a burst of changes to the thread list fetches it at once, then at most once a second', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  const queries = new QueryClient()
+  const list = vi.fn(() => Promise.resolve('list'))
+  const history = vi.fn(() => Promise.resolve('history'))
+  const unsubscribe = [
+    new QueryObserver(queries, { queryKey: ['threads'], queryFn: list }).subscribe(() => {}),
+    new QueryObserver(queries, { queryKey: ['thread', 't', 'history'], queryFn: history }).subscribe(() => {}),
+  ]
+  const refetcher = new Refetcher(queries)
+  const stop = refetcher.start()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(list).toHaveBeenCalledTimes(1)
+
+  refetcher.refetch(['threads'])
+  await vi.advanceTimersByTimeAsync(0)
+  expect(list).toHaveBeenCalledTimes(2)
+  for (let i = 0; i < 20; i += 1) {
+    refetcher.refetch(['threads'])
+    refetcher.refetch(['thread', 't'])
+    await vi.advanceTimersByTimeAsync(40)
+  }
+  expect(list).toHaveBeenCalledTimes(2)
+  // A thread's own changes aren't held back.
+  expect(history.mock.calls.length).toBeGreaterThan(10)
+  await vi.advanceTimersByTimeAsync(200)
+  expect(list).toHaveBeenCalledTimes(3)
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(list).toHaveBeenCalledTimes(3)
+
+  stop()
+  for (const stopObserving of unsubscribe) stopObserving()
+  vi.useRealTimers()
+})
+
 test('a read that never ends is given up and read again once the page comes back', async () => {
   const queries = new QueryClient()
   let calls = 0
