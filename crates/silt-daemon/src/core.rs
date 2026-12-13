@@ -345,6 +345,8 @@ pub struct Core {
     /// Sync's work no one waits on, such as taking in a page of a first
     /// sync: taken only when nothing else is queued (#745).
     pub(crate) background: Views,
+    /// The families whose snapshot waits in `background` (#666).
+    pub(crate) snapshots_queued: HashSet<FamilyId>,
     pub(crate) data_dir: PathBuf,
     /// The servers this machine is signed in to, the default first (ADR 0032).
     pub(crate) remotes: Vec<Remote>,
@@ -1142,6 +1144,7 @@ impl Core {
             history_cache: Mutex::default(),
             views,
             background: Views::default(),
+            snapshots_queued: HashSet::new(),
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -3953,6 +3956,35 @@ impl Core {
         if self.side == Some(crate::log_hub::Side::Files) {
             return;
         }
+        // A process with one side has no loop to take it later.
+        if self.side.is_none() {
+            return self.snapshot_now(family_id).await;
+        }
+        let Some((covered, outdated)) = self.families.snapshotted(&family_id) else {
+            return;
+        };
+        let due = outdated
+            || self
+                .families
+                .loaded(&family_id)
+                .is_some_and(|family| family.log_len() >= covered + load::SNAPSHOT_EVERY || family.marks_reader().is_some());
+        if !due || !self.snapshots_queued.insert(family_id) {
+            return;
+        }
+        // A snapshot takes as long as its family is long, as one projected
+        // for its first resume here is, whole: it's taken once nothing else
+        // is queued, not in the turn of the delta that made it due (#666).
+        let job = Box::new(move |core: &mut Core| -> crate::sides::Doing<'_, ()> {
+            Box::pin(async move {
+                core.snapshots_queued.remove(&family_id);
+                core.snapshot_now(family_id).await;
+            })
+        });
+        let _ = self.background.sender.send(Event::Job { name: "memory: snapshot", job });
+    }
+
+    /// Saves the family's snapshot now if it's due.
+    async fn snapshot_now(&mut self, family_id: FamilyId) {
         let draining = |session: &&crate::sessions::Session| self.draining.contains(&session.record.session_id);
         if self.sessions.iter().filter(draining).any(|session| session.family == family_id) {
             return;
