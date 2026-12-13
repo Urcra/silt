@@ -14,6 +14,10 @@ use crate::core::{CoreError, RepoBases};
 /// Deltas recorded since a family's last snapshot before it gets a new one.
 pub(crate) const SNAPSHOT_EVERY: usize = 1000;
 
+/// How long a family's log stays the same length before its due snapshot
+/// is taken: a large change grows it for seconds on end.
+pub(crate) const SNAPSHOT_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Whether a family of `len` deltas, which a resume projected from its
 /// deltas when it was `projected` long and has no snapshot here (`covered`
 /// 0), leaves its first for later: until it's let go of, the daemon stops,

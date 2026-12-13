@@ -424,6 +424,10 @@ pub struct Core {
     /// yet, and how long their logs were then: their first is taken once
     /// they're idle, not in the resume's own writes.
     pub(crate) projected_unsnapshotted: HashMap<FamilyId, usize>,
+    /// Families whose snapshot is due, with how long their logs were when
+    /// last looked at and since when: it's taken once they're idle, not in
+    /// the turn of a write someone waits on (#766).
+    pub(crate) snapshots_due: HashMap<FamilyId, (usize, Instant)>,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
     /// Where deltas are appended, and what others appended is noticed
@@ -1103,6 +1107,7 @@ impl Core {
             kept_stats: crate::diff_kept::KeptStats::default(),
             marking: HashSet::new(),
             projected_unsnapshotted: HashMap::new(),
+            snapshots_due: HashMap::new(),
             stale_digests: Vec::new(),
             side,
             other,
@@ -2372,6 +2377,7 @@ impl Core {
             self.drive_control().await;
         }
         self.end_quiet_own_turns().await;
+        self.take_idle_snapshots(false).await;
         self.notice_ended_background().await;
         self.poll_sessions();
         let ids: Vec<String> = self
@@ -4032,11 +4038,46 @@ impl Core {
         if load::first_snapshot_later(covered, self.projected_unsnapshotted.get(&family_id).copied(), family.log_len()) {
             return;
         }
-        match load::save_snapshot(&self.store, family_id, family).await {
-            Ok(covers) => {
-                self.families.set_snapshotted(&family_id, covers);
+        // A snapshot of a long family takes most of a second, and the write
+        // that made it due is often a hook's mark, which the agent waits on
+        // (#766): it's taken once the family has stopped growing.
+        // A process recording on its own has no later turn to take it in.
+        if !self.resident {
+            match load::save_snapshot(&self.store, family_id, family).await {
+                Ok(covers) => self.families.set_snapshotted(&family_id, covers),
+                Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
             }
-            Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+            return;
+        }
+        let len = family.log_len();
+        self.snapshots_due.entry(family_id).or_insert((len, Instant::now()));
+    }
+
+    /// Takes the due snapshots of families that haven't grown for
+    /// [`load::SNAPSHOT_IDLE`], or all of them as the daemon stops.
+    pub(crate) async fn take_idle_snapshots(&mut self, all: bool) {
+        let mut idle = Vec::new();
+        for (family_id, (seen, since)) in &mut self.snapshots_due {
+            let Some(family) = self.families.loaded(family_id) else {
+                idle.push(*family_id);
+                continue;
+            };
+            if family.log_len() != *seen {
+                (*seen, *since) = (family.log_len(), Instant::now());
+            }
+            if all || since.elapsed() >= load::SNAPSHOT_IDLE {
+                idle.push(*family_id);
+            }
+        }
+        for family_id in idle {
+            self.snapshots_due.remove(&family_id);
+            let Some(family) = self.families.loaded_mut(&family_id) else {
+                continue;
+            };
+            match load::save_snapshot(&self.store, family_id, family).await {
+                Ok(covers) => self.families.set_snapshotted(&family_id, covers),
+                Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+            }
         }
     }
 
@@ -5541,5 +5582,41 @@ mod tests {
         // Thread 3's newer lease is held here, so the one arriving late moves nothing.
         let holder = |thread: ThreadId| Some(if thread.0 == 1 { there } else { here });
         assert_eq!(moved_threads(&deltas, here, holder), [ThreadId(1)]);
+    }
+
+    /// A snapshot that falls due while a family grows, as a large change
+    /// grows it, isn't taken in the turn of the write that made it due,
+    /// often a hook's mark the agent waits on, but once the family is idle
+    /// (#766).
+    #[tokio::test]
+    async fn a_due_snapshot_waits_until_the_family_is_idle() {
+        let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        let status = std::process::Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().expect("git runs");
+        assert!(status.success());
+        std::fs::write(repo.path().join("README.md"), "hello\n").expect("writes");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let created = core.create_thread(repo.path(), false, false, None).await.expect("creates");
+        core.resident = true;
+        core.first_captures.clear();
+        for n in 0..=load::SNAPSHOT_EVERY {
+            core.append_conv(created.family, created.thread, Author::User, ConvOp::Title(format!("title {n}")))
+                .await
+                .expect("appends");
+        }
+        let stored = |core: &Core| core.families.snapshotted(&created.family).map(|(covered, _)| covered).unwrap_or_default();
+        assert_eq!(stored(&core), 0, "not taken in the write that made it due");
+        assert!(core.snapshots_due.contains_key(&created.family));
+
+        core.take_idle_snapshots(false).await;
+        assert_eq!(stored(&core), 0, "nor while the family has just grown");
+
+        // As when it hasn't grown for a while.
+        let len = core.families.loaded(&created.family).expect("held").log_len();
+        core.snapshots_due.insert(created.family, (len, Instant::now() - load::SNAPSHOT_IDLE));
+        core.take_idle_snapshots(false).await;
+        assert_eq!(stored(&core), len, "taken once it's idle");
+        assert!(core.snapshots_due.is_empty());
     }
 }
