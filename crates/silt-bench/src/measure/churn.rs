@@ -58,10 +58,9 @@ pub async fn measure(
 
     let mut daemon = home.spawn()?;
     daemon.ready()?;
-    if std::env::var_os("CHURN_LIVE").is_some() {
-        let adopted = home.request(&Request::Adopt { thread: started_session.thread.clone() });
-        eprintln!("silt-bench: the agent's session adopted live: {}", adopted.is_ok());
-    }
+    // The session is live, as a `silt claude` wrapper leaves it: what the
+    // watcher hears while a tool runs is recorded then, as the tool's.
+    home.request(&Request::Adopt { thread: started_session.thread.clone() })?;
     let url = home.request(&Request::OpenWeb { cwd: None, once: false })?;
     let api = Api::new(url.as_str().ok_or_else(|| fail(format!("the daemon gave no web address: {url}")))?)?;
     let hook = |event: &str, tool: usize, command: &str| {
