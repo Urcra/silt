@@ -532,9 +532,11 @@ impl Core {
             import(&mut family, self.thread_actor(thread), thread, head.map(|commit| (commit, branch)), &files, now_ms())?;
         self.pulse.note_since("place_import_ms", since);
         let since = std::time::Instant::now();
-        // Held projected here from its first delta on.
+        // Held projected here from its first delta on. No one else knows the
+        // family yet, so the agent's side commits meanwhile rather than wait
+        // for its whole import to be written (#736).
         let by = crate::log_hub::By { side: self.side, projected: true };
-        self.log.commit(by, family_id, &deltas, self.store.append_deltas(family_id, &deltas)).await?;
+        self.log.commit_new(by, family_id, &deltas, self.store.append_deltas(family_id, &deltas)).await?;
         self.families.insert(family_id, family);
         self.announce_family(family_id, &deltas);
         self.pulse.note_since("place_store_ms", since);
