@@ -320,7 +320,7 @@ impl Core {
     }
 
     /// Notes that a page read `thread`, so its family is held a while yet.
-    pub(crate) fn viewed(&self, thread: &str) {
+    pub(crate) fn note_viewed(&self, thread: &str) {
         if let Ok(thread) = self.find_thread(thread)
             && let Some(record) = self.threads.get(&thread)
         {
@@ -1749,7 +1749,7 @@ mod tests {
         core.families.get(&FAMILY);
         std::thread::sleep(Duration::from_millis(20));
         let before = core.families.unviewed_for(&FAMILY);
-        core.viewed(&THREAD.to_string());
+        core.note_viewed(&THREAD.to_string());
         assert!(core.families.unviewed_for(&FAMILY) < before);
         assert_eq!(Request::Show { thread: THREAD.to_string() }.viewed_thread(), Some(THREAD.to_string().as_str()));
         assert_eq!(Request::Threads.viewed_thread(), None, "a listing views no family");

@@ -18,12 +18,11 @@ use silt_daemon::protocol::Request;
 
 use super::daemon::idle;
 use crate::budgets::{
-    self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE, REAL_INBOX, REAL_MEMORY,
-    REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_RESTED, REAL_MEMORY_SETTLED, REAL_MEMORY_UPGRADED, REAL_OPEN_HEAVIEST,
-    REAL_OPEN_HEAVIEST_REOPENED, REAL_CHANGES_HEAVIEST_REOPENED, REAL_SWITCH_RECENT,
-    REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM,
-    REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT, REAL_START_FILES, REAL_THREADS,
-    Verdict,
+    self, Machine, Measured, REAL_CHANGES_HEAVIEST, REAL_CHANGES_HEAVIEST_REOPENED, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL,
+    REAL_IDLE, REAL_INBOX, REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_RESTED, REAL_MEMORY_SETTLED,
+    REAL_MEMORY_UPGRADED, REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_REOPENED, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST,
+    REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL, REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH,
+    REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT, REAL_START_FILES, REAL_SWITCH_RECENT, REAL_THREADS, Verdict,
 };
 use crate::cgroup::Limited;
 use crate::daemon::{Daemon, Home};
@@ -330,7 +329,8 @@ async fn ask(
     tokio::time::sleep(IDLE + RESTED_AFTER).await;
     run.bytes.insert(REAL_MEMORY_RESTED, resident(daemon.pid())?);
     *step = "reopening";
-    run.times.insert(REAL_OPEN_HEAVIEST_REOPENED, api.time(&format!("/api/threads/{}/{FIRST_PAGE}", api_id(&picks.heaviest))).await?);
+    run.times
+        .insert(REAL_OPEN_HEAVIEST_REOPENED, api.time(&format!("/api/threads/{}/{FIRST_PAGE}", api_id(&picks.heaviest))).await?);
     run.times.insert(REAL_CHANGES_HEAVIEST_REOPENED, changes(&api, &picks.heaviest).await?);
     *step = "switching";
     let pages = [&picks.small, &picks.typical].map(|pick| format!("/api/threads/{}/{FIRST_PAGE}", api_id(pick)));

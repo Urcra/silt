@@ -1209,7 +1209,7 @@ impl Core {
             self.listing.changed();
         }
         if let Some(thread) = request.viewed_thread() {
-            self.viewed(thread);
+            self.note_viewed(thread);
         }
         if let Request::Hook { event, input } = request {
             return self.hook_asked(&event, input, reply).await;
