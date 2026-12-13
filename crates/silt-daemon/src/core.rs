@@ -345,8 +345,11 @@ pub struct Core {
     /// Sync's work no one waits on, such as taking in a page of a first
     /// sync: taken only when nothing else is queued (#745).
     pub(crate) background: Views,
-    /// The families whose snapshot waits in `background` (#666).
-    pub(crate) snapshots_queued: HashSet<FamilyId>,
+    /// The families whose snapshot is due, taken one a turn once nothing
+    /// else is queued (#666).
+    pub(crate) snapshots_due: HashSet<FamilyId>,
+    /// Whether a job to take one of `snapshots_due` is in `background`.
+    pub(crate) snapshot_queued: bool,
     pub(crate) data_dir: PathBuf,
     /// The servers this machine is signed in to, the default first (ADR 0032).
     pub(crate) remotes: Vec<Remote>,
@@ -1144,7 +1147,8 @@ impl Core {
             history_cache: Mutex::default(),
             views,
             background: Views::default(),
-            snapshots_queued: HashSet::new(),
+            snapshots_due: HashSet::new(),
+            snapshot_queued: false,
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -3971,26 +3975,35 @@ impl Core {
         if !due {
             return;
         }
-        // A family's first snapshot here covers all of it, as one projected
-        // for its first resume here is: it's taken once nothing else is
-        // queued, not in the turn of the delta that made it due (#666).
-        // Later ones stay in that turn, so they never queue ahead of what
-        // the background lane answers.
-        if covered > 0 {
-            return self.snapshot_now(family_id).await;
-        }
-        if !self.snapshots_queued.insert(family_id) {
-            return;
-        }
-        let _ = self.background.sender.send(Event::Job {
-            name: "memory: snapshot",
-            job: Box::new(move |core: &mut Core| Box::pin(core.take_queued_snapshot(family_id))),
-        });
+        // A snapshot takes as long as its family is long: it's taken once
+        // nothing else is queued, not in the turn of the delta that made it
+        // due, as a resume's are (#666).
+        self.snapshots_due.insert(family_id);
+        self.queue_snapshot();
     }
 
-    async fn take_queued_snapshot(&mut self, family_id: FamilyId) {
-        self.snapshots_queued.remove(&family_id);
-        self.snapshot_now(family_id).await;
+    fn queue_snapshot(&mut self) {
+        if self.snapshot_queued || self.snapshots_due.is_empty() {
+            return;
+        }
+        self.snapshot_queued = self
+            .background
+            .sender
+            .send(Event::Job { name: "memory: snapshot", job: Box::new(|core: &mut Core| Box::pin(core.take_due_snapshot())) })
+            .is_ok();
+    }
+
+    async fn take_due_snapshot(&mut self) {
+        self.snapshot_queued = false;
+        // Behind whatever was queued since, such as a first sync's pages.
+        let waiting = self.background.receiver.len() + self.views.receiver.len();
+        if waiting == 0
+            && let Some(family_id) = self.snapshots_due.iter().next().copied()
+        {
+            self.snapshots_due.remove(&family_id);
+            self.snapshot_now(family_id).await;
+        }
+        self.queue_snapshot();
     }
 
     /// Saves the family's snapshot now if it's due.
