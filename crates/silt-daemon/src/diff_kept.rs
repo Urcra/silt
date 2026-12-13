@@ -377,11 +377,11 @@ impl Core {
                 }
                 return;
             }
-            // Counted again for each chunk a large change records, its files
-            // were listed on this side between chunks and counted on every
-            // core but one: recording took three times as long with its
-            // Changes open. What was counted is answered, still counting,
-            // until the change is recorded.
+            // Counted again for each chunk a large change or a first scan
+            // records, its files were listed on this side between chunks and
+            // counted on every core but one: recording took three times as
+            // long with its Changes open. What was counted is answered, still
+            // counting, until it's recorded.
             if grown_only && recording {
                 let (stats, totals) = &*kept.answer.0;
                 let mut answer = page.of(stats, *totals);
@@ -711,10 +711,12 @@ impl Core {
         });
     }
 
-    /// Whether a large change of one of `thread`'s checkouts is still being
-    /// recorded, a chunk a turn.
+    /// Whether one of `thread`'s checkouts is still being recorded a chunk
+    /// a turn: a large change, or its first scan.
     fn thread_recording_large_change(&self, thread: ThreadId) -> bool {
+        let first_scans = self.first_captures.iter().map(|(checkout, queued)| (*checkout, queued.len()));
         self.large_changes_left()
+            .chain(first_scans)
             .any(|(checkout, left)| left > 0 && self.checkouts.get(&checkout).is_some_and(|held| held.record.thread == thread))
     }
 
