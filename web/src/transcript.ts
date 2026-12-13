@@ -528,3 +528,38 @@ function startsSubagent(call: HistoryEntry): boolean {
 }
 
 export { sameList }
+
+/** The conversation's line height, and the width of a character of its text, in pixels, for `estimatedHeight`. */
+const LINE_PX = 24
+const CHAR_PX = 7.6
+
+/** `text`'s height in lines of `perLine` characters, each paragraph at least a line. */
+function linesOf(text: string, perLine: number): number {
+  let lines = 0
+  for (const paragraph of text.split('\n')) lines += Math.max(1, Math.ceil(paragraph.length / perLine))
+  return lines
+}
+
+/**
+ * About how tall `row` is drawn in a column `width` pixels wide, before it's measured: its prompt and its agent's
+ * messages as lines of text, each run of folded tool steps as one line, each picture as one. The list lays out and
+ * draws what fits by these, so a guess far under a turn's height drew and parsed several screens of turns to show one
+ * (#766). It needn't be exact: each row drawn is measured.
+ */
+export function estimatedHeight(row: Row, width: number): number {
+  if (row.kind === 'origin') return 44
+  if (row.kind === 'compaction') return 72
+  const perLine = Math.max(20, Math.floor(width / CHAR_PX))
+  let lines = row.prompt ? linesOf(row.prompt.text, perLine) + 2 : 0
+  let folded = false
+  for (const entry of row.entries) {
+    if (FOLDED.has(entry.kind)) {
+      if (!folded) lines += 2
+      folded = true
+      continue
+    }
+    folded = false
+    if (entry.kind === 'assistant') lines += linesOf(entry.text, perLine) + 1
+  }
+  return Math.min(8000, 56 + lines * LINE_PX + row.images.length * 160)
+}

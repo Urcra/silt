@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest'
 import type { HistoryEntry } from './api'
 import {
+  estimatedHeight,
   foldInherited,
   headline,
   imageSize,
@@ -13,6 +14,7 @@ import {
   testsOf,
   thoughtTotal,
   toolSummary,
+  type Row,
 } from './transcript'
 
 const entry = (index: number, kind: string, text: string, origin = 'own'): HistoryEntry =>
@@ -221,4 +223,26 @@ test('a run keeps its thoughts between its steps, each timed to what came after 
   expect(runItems([thinking(0, 'Hm.', 5000), at(call(1, 'a', 'read', 'x'), 5000)], null)[0]).toMatchObject({ took: null })
   expect(headline('**Empty store** The image has no certificates.')).toBe('Empty store')
   expect(headline('The directory is empty. So add the package.')).toBe('The directory is empty.')
+})
+
+test('a turn is guessed about as tall as its text, its folded steps a line each run', () => {
+  const turn = (entries: HistoryEntry[]): Row => ({
+    kind: 'turn',
+    key: 't',
+    prompt: entry(0, 'user', 'hello'),
+    images: [],
+    entries,
+    turn: null,
+    tokens: 0,
+  })
+  const short = estimatedHeight(turn([entry(1, 'assistant', 'ok')]), 760)
+  const long = estimatedHeight(turn([entry(1, 'assistant', 'word '.repeat(2000))]), 760)
+  expect(short).toBeLessThan(200)
+  // 10,000 characters at 100 a line: a hundred lines and more.
+  expect(long).toBeGreaterThan(100 * 24)
+  const steps = [entry(1, 'tool_call', 'a'), entry(2, 'tool_result', 'b'), entry(3, 'thinking', 'c')]
+  expect(estimatedHeight(turn(steps), 760)).toBe(estimatedHeight(turn([entry(1, 'tool_call', 'a')]), 760))
+  // Narrower, the same text takes more lines.
+  expect(estimatedHeight(turn([entry(1, 'assistant', 'word '.repeat(2000))]), 380)).toBeGreaterThan(long)
+  expect(estimatedHeight({ kind: 'origin', key: 'o', origin: 'own', thread: 'x' }, 760)).toBeLessThan(100)
 })

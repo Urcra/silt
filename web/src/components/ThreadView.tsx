@@ -8,6 +8,7 @@ import {
   type RefObject,
   Suspense,
   lazy,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -73,6 +74,7 @@ import {
   sameList,
   taskEntries,
   callsById,
+  estimatedHeight,
 } from '../transcript'
 import {
   SessionLive,
@@ -1881,6 +1883,28 @@ function keepSizes(thread: string, sizes: VirtualItem[]) {
   }
 }
 
+/** Rows drawn beyond the view once a thread is drawn, for scrolling; its first draw draws no more than it must. */
+const OVERSCAN = 6
+
+/**
+ * How many rows the list draws past the view: one on a thread's first draw, whose rows are parsed then, and the usual
+ * once the page is idle after it. A thread drawn before keeps its sizes and its rows' Markdown, so it draws them at once.
+ */
+function useFirstDrawOverscan(thread: string, drawn: boolean): number {
+  const [overscan, setOverscan] = useState(() => (SIZES.has(thread) ? OVERSCAN : 1))
+  useEffect(() => {
+    if (!drawn || overscan === OVERSCAN) return undefined
+    const raise = () => startTransition(() => setOverscan(OVERSCAN))
+    if ('requestIdleCallback' in window) {
+      const asked = requestIdleCallback(raise, { timeout: 500 })
+      return () => cancelIdleCallback(asked)
+    }
+    const timer = setTimeout(raise, 100)
+    return () => clearTimeout(timer)
+  }, [drawn, overscan])
+  return overscan
+}
+
 const HistoryList = memo(function HistoryList({
   thread,
   rows,
@@ -1923,12 +1947,21 @@ const HistoryList = memo(function HistoryList({
   // Sizes are kept by row rather than by place: an earlier page put before the rows shown moves them to new places
   // without measuring them again, and by place each took the size of whichever row was there before, drawn over the next.
   const keyOf = useCallback((index: number) => rows[index]?.key ?? index, [rows])
+  // A row not measured yet is laid out at about the height its text takes, so the first draw parses about what fits.
+  const estimate = useCallback(
+    (index: number) => {
+      const row = rows[index]
+      return row ? estimatedHeight(row, list.current?.clientWidth || 720) : 96
+    },
+    [rows],
+  )
+  const overscan = useFirstDrawOverscan(thread, rows.length > 0)
   const virtual = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scroll.current,
     getItemKey: keyOf,
-    estimateSize: () => 96,
-    overscan: 6,
+    estimateSize: estimate,
+    overscan,
     scrollMargin: list.current?.offsetTop ?? 0,
     initialMeasurementsCache: SIZES.get(thread),
   })
