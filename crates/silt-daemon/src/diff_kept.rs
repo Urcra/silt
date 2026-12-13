@@ -515,14 +515,13 @@ impl Core {
         if !same_last || family.log_len() < kept.len {
             return None;
         }
-        // The thread's head is the family's, so its tree is the family's own.
         let to = family.graph().version_vector(&family.thread_head(thread));
-        if to != family.graph().version_vector(family.graph().frontier()) {
-            return None;
-        }
-        let tree = family.tree();
+        // The tree at the thread's head, as its view keeps it.
+        let view = family.thread_view(thread);
+        let tree = view.tree();
         let mut touched: HashMap<InodeId, Touch> = HashMap::new();
-        for delta in family.log_since(kept.len)? {
+        // Other threads' deltas are no part of this one's diff.
+        for delta in family.log_since(kept.len)?.iter().filter(|delta| to.contains(delta.span.first())) {
             match &delta.op {
                 Op::Conv(_) | Op::Lease { .. } | Op::Mr(_) | Op::Comment(_) | Op::Page(_) => {}
                 Op::Text { inode, .. } | Op::SetContent { inode, .. } | Op::SetExecutable { inode, .. } => {
