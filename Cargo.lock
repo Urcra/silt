@@ -6445,6 +6445,7 @@ dependencies = [
  "uuid",
  "web-push-native",
  "zip",
+ "zstd",
 ]
 
 [[package]]

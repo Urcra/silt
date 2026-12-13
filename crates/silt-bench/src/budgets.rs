@@ -13,6 +13,8 @@ pub enum Limit {
     CoreShare(f64),
     /// Bytes of memory.
     Bytes(u64),
+    /// Times a second.
+    Rate(f64),
     /// Checked somewhere else, or not set yet.
     Described(&'static str),
 }
@@ -25,6 +27,7 @@ impl Limit {
             Self::Time(limit) => Self::Time(limit.mul_f64(factor)),
             Self::Ratio(limit) => Self::Ratio(limit * factor),
             Self::CoreShare(limit) => Self::CoreShare(limit * factor),
+            Self::Rate(limit) => Self::Rate(limit * factor),
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -43,6 +46,7 @@ pub enum Measured {
     Ratio(f64),
     CoreShare(f64),
     Bytes(u64),
+    Rate(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +263,8 @@ pub const MULTI_RESUME_BEHIND_HEAVIEST: &str = "multi.resume.behind.heaviest";
 pub const MULTI_CATCHUP: &str = "multi.catchup";
 pub const MULTI_SWITCH: &str = "multi.switch";
 pub const MULTI_POLL: &str = "multi.poll";
+pub const IDLE_SIGNED_IN: &str = "idle.signed_in";
+pub const IDLE_SIGNED_IN_WAKEUPS: &str = "idle.signed_in.wakeups";
 pub const MULTI_FORK: &str = "multi.fork";
 pub const MULTI_MR_REACH: &str = "multi.mr.reach";
 pub const MULTI_MR_VIEW: &str = "multi.mr.view";
@@ -916,7 +922,7 @@ pub const BUDGETS: &[Budget] = &[
     },
     Budget {
         name: REAL_IDLE,
-        measures: "CPU of the daemon with nothing more to do once a search read every family, over 10 s",
+        measures: "CPU of the daemon over 10 s once it settled after the search: what starting left it to do done, as adopting the stores of memory a data dir moved with",
         dev: Limit::CoreShare(0.006),
         cloud: Limit::CoreShare(0.012),
         ci: Limit::CoreShare(0.012),
@@ -1421,6 +1427,22 @@ pub const BUDGETS: &[Budget] = &[
         status: Status::Pending(MULTI_MEASURED),
     },
     Budget {
+        name: IDLE_SIGNED_IN,
+        measures: "CPU of machine A's daemon, signed in and caught up, left alone for 30 s once it settled (#780)",
+        dev: Limit::CoreShare(0.002),
+        cloud: Limit::CoreShare(0.004),
+        ci: Limit::CoreShare(0.004),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: IDLE_SIGNED_IN_WAKEUPS,
+        measures: "the times a second its threads were woken over the same 30 s (#780)",
+        dev: Limit::Rate(2.0),
+        cloud: Limit::Rate(4.0),
+        ci: Limit::Rate(4.0),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
         name: MULTI_FORK,
         measures: "forking the heaviest thread, on a machine that holds it",
         dev: millis(1_000),
@@ -1608,6 +1630,7 @@ pub fn verdict(limit: Limit, measured: Measured) -> Verdict {
         (Limit::Ratio(limit), Measured::Ratio(measured)) => measured <= limit,
         (Limit::CoreShare(limit), Measured::CoreShare(measured)) => measured <= limit,
         (Limit::Bytes(limit), Measured::Bytes(measured)) => measured <= limit,
+        (Limit::Rate(limit), Measured::Rate(measured)) => measured <= limit,
         _ => return Verdict::Mismatched,
     };
     if within { Verdict::Within } else { Verdict::Over }
@@ -1620,6 +1643,7 @@ impl fmt::Display for Limit {
             Self::Ratio(limit) => write!(f, "≤ {limit:.2}×"),
             Self::CoreShare(limit) => write!(f, "≤ {}", Measured::CoreShare(*limit)),
             Self::Bytes(limit) => write!(f, "≤ {}", Measured::Bytes(*limit)),
+            Self::Rate(limit) => write!(f, "≤ {}", Measured::Rate(*limit)),
             Self::Described(text) => f.write_str(text),
         }
     }
@@ -1632,6 +1656,7 @@ impl fmt::Display for Measured {
             Self::Time(time) => write!(f, "{:.2} s", time.as_secs_f64()),
             Self::Ratio(ratio) => write!(f, "{ratio:.2}×"),
             Self::CoreShare(share) => write!(f, "{:.2} % of a core", share * 100.0),
+            Self::Rate(rate) => write!(f, "{rate:.1} /s"),
             #[expect(clippy::cast_precision_loss, reason = "a size shown to two places")]
             Self::Bytes(bytes) if *bytes >= 1 << 30 => write!(f, "{:.2} GiB", *bytes as f64 / f64::from(1u32 << 30)),
             #[expect(clippy::cast_precision_loss, reason = "a size shown to one place")]
@@ -1805,7 +1830,9 @@ mod tests {
             for other in [budget.cloud, budget.ci] {
                 let looser = match (budget.dev, other) {
                     (Limit::Time(dev), Limit::Time(other)) => other >= dev,
-                    (Limit::Ratio(dev), Limit::Ratio(other)) | (Limit::CoreShare(dev), Limit::CoreShare(other)) => other >= dev,
+                    (Limit::Ratio(dev), Limit::Ratio(other))
+                    | (Limit::CoreShare(dev), Limit::CoreShare(other))
+                    | (Limit::Rate(dev), Limit::Rate(other)) => other >= dev,
                     (Limit::Bytes(dev), Limit::Bytes(other)) => other >= dev,
                     (Limit::Described(_), Limit::Described(_)) => true,
                     _ => false,

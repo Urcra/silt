@@ -24,7 +24,13 @@ const FORKS: usize = 10;
 const IMPORTED_ID: &str = "5e1f0000-0000-4000-8000-0000000000aa";
 const STARTS: usize = 3;
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// A window the daemon must stay under [`QUIET_SHARE`] for, twice running,
+/// to count as settled: longer than its idle tick, so work it does at every
+/// tick, as adopting a store of memory a tick after its data dir moved,
+/// counts as busy.
+const QUIET_WINDOW: Duration = Duration::from_secs(3);
+const QUIET_SHARE: f64 = 0.01;
 const IDLE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Measures the budgets `wanted` asks for, and those set up on the way.
@@ -226,12 +232,14 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Exn<BenchEr
     serde_json::from_value(value).or_raise(|| BenchError("the daemon answered something unexpected".into()))
 }
 
-/// The share of a core the daemon uses once it has settled after starting.
+/// The share of a core the daemon uses once it has settled after starting:
+/// once it did what starting left it to do, which a tick at a time can
+/// take a while.
 pub(super) fn idle(daemon: &Daemon) -> Result<f64, Exn<BenchError>> {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     let mut quiet = 0;
     while quiet < 2 && Instant::now() < deadline {
-        quiet = if cpu_share(daemon.pid(), Duration::from_secs(1))? < 0.05 { quiet + 1 } else { 0 };
+        quiet = if cpu_share(daemon.pid(), QUIET_WINDOW)? < QUIET_SHARE { quiet + 1 } else { 0 };
     }
     cpu_share(daemon.pid(), IDLE_WINDOW)
 }
@@ -249,15 +257,32 @@ fn cpu_share(pid: u32, over: Duration) -> Result<f64, Exn<BenchError>> {
 /// `/proc/<pid>/stat` are 10 ms, a tenth of the whole budget over its
 /// window, so each thread's `schedstat` is summed instead.
 pub(crate) fn cpu_ns(pid: u32) -> Result<u64, Exn<BenchError>> {
+    Ok(scheduled(pid)?.ran_ns)
+}
+
+/// What the scheduler counted of the process's threads, summed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Scheduled {
+    /// Nanoseconds they ran.
+    pub(crate) ran_ns: u64,
+    /// The times they were given a CPU: each is a wake-up.
+    pub(crate) slices: u64,
+}
+
+pub(crate) fn scheduled(pid: u32) -> Result<Scheduled, Exn<BenchError>> {
     let failed = || BenchError("cannot read the daemon's CPU time".into());
-    let mut total = 0;
+    let unreadable = || BenchError("the daemon's schedstat is unreadable".into());
+    let mut total = Scheduled::default();
     for task in fs::read_dir(format!("/proc/{pid}/task")).or_raise(failed)? {
         // A thread that ended meanwhile has nothing to add.
         let Ok(schedstat) = fs::read_to_string(task.or_raise(failed)?.path().join("schedstat")) else {
             continue;
         };
-        let ran = schedstat.split_whitespace().next().ok_or_else(|| fail("the daemon's schedstat is unreadable"))?;
-        total += ran.parse::<u64>().or_raise(|| BenchError("the daemon's schedstat is unreadable".into()))?;
+        let mut fields = schedstat.split_whitespace();
+        let ran = fields.next().ok_or_else(|| fail("the daemon's schedstat is unreadable"))?;
+        let slices = fields.nth(1).ok_or_else(|| fail("the daemon's schedstat is unreadable"))?;
+        total.ran_ns += ran.parse::<u64>().or_raise(unreadable)?;
+        total.slices += slices.parse::<u64>().or_raise(unreadable)?;
     }
     Ok(total)
 }
