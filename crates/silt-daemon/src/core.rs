@@ -3968,12 +3968,20 @@ impl Core {
                 .families
                 .loaded(&family_id)
                 .is_some_and(|family| family.log_len() >= covered + load::SNAPSHOT_EVERY || family.marks_reader().is_some());
-        if !due || !self.snapshots_queued.insert(family_id) {
+        if !due {
             return;
         }
-        // A snapshot takes as long as its family is long, as one projected
-        // for its first resume here is, whole: it's taken once nothing else
-        // is queued, not in the turn of the delta that made it due (#666).
+        // A family's first snapshot here covers all of it, as one projected
+        // for its first resume here is: it's taken once nothing else is
+        // queued, not in the turn of the delta that made it due (#666).
+        // Later ones stay in that turn, so they never queue ahead of what
+        // the background lane answers.
+        if covered > 0 {
+            return self.snapshot_now(family_id).await;
+        }
+        if !self.snapshots_queued.insert(family_id) {
+            return;
+        }
         let _ = self.background.sender.send(Event::Job {
             name: "memory: snapshot",
             job: Box::new(move |core: &mut Core| Box::pin(core.take_queued_snapshot(family_id))),
