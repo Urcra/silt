@@ -321,9 +321,28 @@ impl Core {
         let checkouts: Vec<CheckoutId> =
             self.checkouts.iter().filter(|(_, checkout)| checkout.record.thread == thread).map(|(id, _)| *id).collect();
         for checkout in checkouts {
+            if self.disk_recorded(checkout) {
+                self.pulse.note("rescans_skipped", 1);
+                continue;
+            }
             self.rescan(checkout).await?;
         }
         Ok(())
+    }
+
+    /// Whether everything on the checkout's disk is recorded already: its
+    /// watcher has told of every change, and nothing it told of or was
+    /// asked waits here. A rescan of a large checkout took most of opening
+    /// a merge request (#700). Whenever it isn't sure, it's rescanned.
+    fn disk_recorded(&self, checkout_id: CheckoutId) -> bool {
+        let Some(checkout) = self.checkouts.get(&checkout_id) else {
+            return false;
+        };
+        checkout._watched.as_ref().is_some_and(crate::watch::Watched::quiet)
+            && !self.files.pending(checkout_id)
+            && !self.settling.contains(&checkout_id)
+            && !self.large_changes.contains_key(&checkout_id)
+            && !self.first_captures.contains_key(&checkout_id)
     }
 
     /// Merge requests involving `selector`'s thread, or all of them.
@@ -1107,6 +1126,40 @@ fn mr_summary(request: &MergeRequest, fork_moved_ms: Option<i64>) -> MrSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_checkout_is_rescanned_unless_its_watcher_told_of_everything_and_nothing_waits() {
+        let home = tempfile::tempdir().expect("home");
+        let dir = tempfile::tempdir().expect("checkout");
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).status().expect("git").success());
+        let root = silt_os::canonicalize(dir.path()).expect("canonical");
+        std::fs::write(root.join("a.txt"), "a").expect("write");
+        let store = silt_store::Store::open(home.path()).await.expect("store");
+        let mut core = Core::visiting(store, silt_types::ActorId(1), home.path()).await.expect("core");
+        core.start_session(&root, "claude", None, false, false).await.expect("session");
+        let id = *core.checkouts.keys().next().expect("checkout");
+        assert!(!core.disk_recorded(id), "a checkout nothing watches");
+
+        let watchers = crate::watch::Watchers::new();
+        let watched = watchers.watch(&root, |_| {});
+        core.checkouts.get_mut(&id).expect("checkout")._watched = Some(watched);
+        let quiet = |core: &Core| core.checkouts[&id]._watched.as_ref().is_some_and(crate::watch::Watched::quiet);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !quiet(&core) {
+            assert!(std::time::Instant::now() < deadline, "the watcher settles");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(core.disk_recorded(id), "watched, quiet, nothing waiting");
+
+        core.settling.insert(id);
+        assert!(!core.disk_recorded(id), "files left to settle");
+        core.settling.remove(&id);
+        core.first_captures.insert(id, std::collections::VecDeque::from(["a.txt".to_owned()]));
+        assert!(!core.disk_recorded(id), "files left to a first capture");
+        core.first_captures.remove(&id);
+        core.files.push(id, crate::files_queue::Work::ScanDated);
+        assert!(!core.disk_recorded(id), "work asked of the checkout");
+    }
 
     #[test]
     fn a_generated_summary_names_the_first_files_of_many() {

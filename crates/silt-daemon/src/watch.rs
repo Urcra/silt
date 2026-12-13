@@ -24,6 +24,9 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 /// default is a quarter of `DEBOUNCE`.
 const TICK: Duration = DEBOUNCE;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a change takes at most to be heard once made, as the debouncer
+/// holds events until they've settled and looks for those every tick.
+const HEARD_WITHIN: Duration = DEBOUNCE.saturating_add(TICK);
 /// How soon a checkout that couldn't be watched is first rescanned, and how
 /// rarely at most: a rescan of one big enough to run out of watches is
 /// itself costly, and an agent's hooks capture its edits meanwhile.
@@ -61,6 +64,9 @@ struct Root {
     rules: Option<silt_git::WatchRulesStamp>,
     /// When the root ran out of watches, to try watching it again later.
     out_of_watches: Option<Instant>,
+    /// When its checkouts were last told something may have changed, or it
+    /// started being watched.
+    heard: Instant,
 }
 
 impl Root {
@@ -72,6 +78,7 @@ impl Root {
             skipped: BTreeSet::new(),
             rules: None,
             out_of_watches: None,
+            heard: Instant::now(),
         }
     }
 
@@ -178,6 +185,15 @@ impl Watched {
 
     fn mode(&self) -> Option<WatchMode> {
         lock(&self.watchers.shared).roots.get(&self.root).map(|root| root.mode)
+    }
+
+    /// Whether everything that changed in the checkout has been told of:
+    /// it's watched as the OS tells of changes, and nothing was heard, lost
+    /// events included, for longer than a change takes to be heard. A
+    /// checkout polled, rescanned whole or still being watched never is.
+    pub(crate) fn quiet(&self) -> bool {
+        let shared = lock(&self.watchers.shared);
+        shared.roots.get(&self.root).is_some_and(|root| root.mode == WatchMode::Native && root.heard.elapsed() > HEARD_WITHIN)
     }
 
     #[cfg(test)]
@@ -290,8 +306,9 @@ impl Watchers {
         }
         // The core didn't wait for these watches, so what changed meanwhile
         // went unheard.
-        let shared = lock(&self.shared);
-        if shared.roots.get(root).is_some_and(|state| state.mode != WatchMode::Rescan) {
+        let mut shared = lock(&self.shared);
+        if let Some(state) = shared.roots.get_mut(root).filter(|state| state.mode != WatchMode::Rescan) {
+            state.heard = Instant::now();
             for route in shared.routes.iter().filter(|route| route.root == root) {
                 (route.on_change)(vec![root.to_owned()]);
             }
@@ -343,7 +360,10 @@ impl Watchers {
             }
         }
         if report && !reported.is_empty() {
-            let shared = lock(&self.shared);
+            let mut shared = lock(&self.shared);
+            if let Some(state) = shared.roots.get_mut(root) {
+                state.heard = Instant::now();
+            }
             for route in shared.routes.iter().filter(|route| route.root == root) {
                 (route.on_change)(reported.clone());
             }
@@ -736,9 +756,17 @@ fn handler(shared: &Arc<Mutex<Shared>>, jobs: mpsc::Sender<Job>) -> impl FnMut(D
     let shared = Arc::clone(shared);
     move |result| {
         let events = result.as_deref().ok();
-        let shared = lock(&shared);
-        let roots: Vec<&Path> = shared.routes.iter().map(|route| route.root.as_path()).collect();
-        for (index, paths) in route(&roots, &shared.roots, events) {
+        let mut shared = lock(&shared);
+        let routed = {
+            let roots: Vec<&Path> = shared.routes.iter().map(|route| route.root.as_path()).collect();
+            route(&roots, &shared.roots, events)
+        };
+        let now = Instant::now();
+        for (index, paths) in routed {
+            let root = shared.routes[index].root.clone();
+            if let Some(state) = shared.roots.get_mut(&root) {
+                state.heard = now;
+            }
             (shared.routes[index].on_change)(paths);
         }
         for job in structural(&shared.roots, events) {
@@ -973,6 +1001,66 @@ mod tests {
         watchers.settled();
         let heard: Vec<PathBuf> = receiver.try_iter().flatten().collect();
         assert!(heard.iter().any(|path| root.join("src/early.rs").starts_with(path)), "{heard:?}");
+    }
+
+    fn quiet_once_settled(watched: &Watched) -> bool {
+        std::thread::sleep(HEARD_WITHIN + DEBOUNCE);
+        watched.quiet()
+    }
+
+    #[test]
+    fn a_watched_checkout_is_quiet_only_once_what_changed_was_heard() {
+        let (_dir, root) = git_repo();
+        let watchers = Watchers::new();
+        let (sender, heard) = std::sync::mpsc::channel();
+        let watched = watchers.watch(&root, move |paths| {
+            let _ = sender.send(paths);
+        });
+        assert!(!watched.quiet(), "not while its watches are registered");
+        watchers.settled();
+        assert!(quiet_once_settled(&watched));
+        while heard.try_recv().is_ok() {}
+        std::fs::write(root.join("new.rs"), "changed").expect("write");
+        until("the change is heard", || heard.try_recv().is_ok());
+        assert!(!watched.quiet(), "not right after a change was heard");
+        assert!(quiet_once_settled(&watched));
+    }
+
+    #[test]
+    fn a_polled_checkout_is_never_quiet() {
+        let (_dir, root) = git_repo();
+        let watchers = Watchers::starting(true);
+        let watched = watchers.watch(&root, |_| {});
+        watchers.settled();
+        assert!(!quiet_once_settled(&watched));
+    }
+
+    #[test]
+    fn a_checkout_starting_or_rescanned_whole_is_never_quiet() {
+        let (_dir, root) = git_repo();
+        let watchers = Watchers::new();
+        let watched = watchers.watch(&root, |_| {});
+        watchers.settled();
+        assert!(quiet_once_settled(&watched));
+        lock(&watchers.shared).roots.get_mut(&root).expect("watched").mode = WatchMode::Starting;
+        assert!(!watched.quiet(), "starting");
+        lock(&watchers.shared).roots.get_mut(&root).expect("watched").mode = WatchMode::Native;
+        watchers.rescan_instead(&watched);
+        assert!(!quiet_once_settled(&watched), "rescanned whole");
+    }
+
+    #[test]
+    fn lost_events_keep_a_checkout_from_being_quiet() {
+        let (_dir, root) = git_repo();
+        let watchers = Watchers::new();
+        let watched = watchers.watch(&root, |_| {});
+        watchers.settled();
+        assert!(quiet_once_settled(&watched));
+        let (jobs, _ignored) = mpsc::channel();
+        let mut handle = handler(&watchers.shared, jobs);
+        handle(Err(vec![notify::Error::generic("events lost")]));
+        assert!(!watched.quiet(), "lost events are heard as everything changed");
+        assert!(quiet_once_settled(&watched));
     }
 
     #[test]
