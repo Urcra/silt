@@ -9,7 +9,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use futures_util::future::join_all;
 use serde_json::json;
+use tower::ServiceExt;
 
 use silt_proto::{Capabilities, ErrorReply};
 
@@ -62,15 +64,21 @@ pub(crate) fn router(server: &Server) -> Router<Server> {
         )
         .layer(middleware::from_fn(as_the_app_reads))
         .layer(middleware::from_fn_with_state(server.clone(), browser_session));
+    // What the page carries of the first screen's reads is read through the API itself, as the app would.
+    let reads = api.clone().with_state(server.clone());
+    let page = move |State(server): State<Server>, headers: HeaderMap, uri: Uri| {
+        let reads = reads.clone();
+        async move { page(server, headers, uri, reads).await }
+    };
     Router::new()
         .route("/app", get(|| async { Redirect::permanent("/app/") }))
-        .route("/app/", get(page))
+        .route("/app/", get(page.clone()))
         .route("/app/{*path}", get(page))
         .merge(api)
 }
 
 /// The page or one of its assets; someone not signed in signs in first.
-async fn page(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Response {
+async fn page(server: Server, headers: HeaderMap, uri: Uri, reads: Router) -> Response {
     // The bundle's scripts and styles are the same for everyone, and a
     // read-only link's page loads them before anyone signs in (ADR 0073).
     let asset = uri.path().trim_start_matches("/app/");
@@ -91,8 +99,11 @@ async fn page(State(server): State<Server>, headers: HeaderMap, uri: Uri) -> Res
     }
     match silt_web::Assets::get("index.html") {
         Some(file) => {
-            let html = hosted_index(&String::from_utf8_lossy(&file.data));
-            ([(header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned())], html).into_response()
+            let first = first_reads(&reads, &headers, path).await;
+            let html = with_first(hosted_index(&String::from_utf8_lossy(&file.data)), &first);
+            // It carries the person's threads: never kept, nor shown again from a cache.
+            let headers = [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")];
+            (headers, html).into_response()
         }
         None => (StatusCode::NOT_FOUND, "the web UI was not built; run `pnpm -C web build` and rebuild silt").into_response(),
     }
@@ -122,6 +133,68 @@ pub(crate) fn link_index() -> Option<String> {
         r#"<head><meta name="silt-link" content="artifact" /><meta name="robots" content="noindex" />"#,
         1,
     ))
+}
+
+/// What the hosted app's first screen reads (`web/src/early.ts`), which the
+/// page carries so it draws without a round trip for them (ADR 0202).
+const FIRST_READS: [&str; 4] = ["/api/threads", "/api/projects", "/api/inbox", "/api/themes"];
+
+/// The entries of a thread's history its page reads first: `FIRST_PAGE` in
+/// `web/src/historyLoad.ts`. Were they to differ, the page would read it
+/// again, as without this.
+const FIRST_PAGE: usize = 50;
+
+/// The largest answer a page carries; a larger one is left for the app to read.
+const FIRST_READ_LIMIT: usize = 16 << 20;
+
+/// The first screen's reads, each as the app's API answers it to the person
+/// signed in, by the session cookie the page was asked for with; on a
+/// thread's page (`t/<id>`) its history's first page too. What the thread
+/// opens with (ADR 0195) isn't carried: its files' half can take the server
+/// half a second, which the whole page would wait on; `early.ts` asks for it.
+/// A read refused or too large is left out.
+async fn first_reads(reads: &Router, headers: &HeaderMap, path: &str) -> Vec<(String, Vec<u8>)> {
+    let thread = path.strip_prefix("t/").filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let opening = thread.map(|id| format!("/api/threads/{id}/history?tail={FIRST_PAGE}"));
+    let paths: Vec<String> = opening.into_iter().chain(FIRST_READS.iter().map(|read| (*read).to_owned())).collect();
+    let answers = paths.into_iter().map(|path| async move {
+        let mut request = Request::get(format!("/app{path}")).body(Body::empty()).ok()?;
+        if let Some(cookie) = headers.get(header::COOKIE) {
+            request.headers_mut().insert(header::COOKIE, cookie.clone());
+        }
+        let response = reads.clone().oneshot(request).await.ok()?;
+        let json =
+            response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+        if response.status() != StatusCode::OK || !json {
+            return None;
+        }
+        let body = axum::body::to_bytes(response.into_body(), FIRST_READ_LIMIT).await.ok()?;
+        Some((path, body.to_vec()))
+    });
+    join_all(answers).await.into_iter().flatten().collect()
+}
+
+/// The hosted page with `first`'s answers in it, as JSON by the path each
+/// answers, read by `web/src/early.ts` before it would ask for them. They
+/// go right after the meta saying the server serves it, before the script.
+fn with_first(html: String, first: &[(String, Vec<u8>)]) -> String {
+    const SERVED_BY: &str = r#"<meta name="silt-served-by" content="server" />"#;
+    if first.is_empty() || !html.contains(SERVED_BY) {
+        return html;
+    }
+    let mut json = String::from("{");
+    for (at, (path, body)) in first.iter().enumerate() {
+        if at > 0 {
+            json.push(',');
+        }
+        json.push_str(&serde_json::Value::String(path.clone()).to_string());
+        json.push(':');
+        json.push_str(&String::from_utf8_lossy(body));
+    }
+    json.push('}');
+    // `<` only appears in JSON's strings, where `\u003c` reads the same, and so no `</script>` ends the element early.
+    let script = format!(r#"<script type="application/json" id="silt-first">{}</script>"#, json.replace('<', "\\u003c"));
+    html.replacen(SERVED_BY, &format!("{SERVED_BY}{script}"), 1)
 }
 
 /// The app's page as the server hosts it: under `/app/`, saying the server
@@ -284,6 +357,52 @@ mod tests {
         assert!(hosted.contains(r#"<base href="/app/" />"#), "{hosted}");
         assert!(hosted.contains(r#"content="server""#), "{hosted}");
         assert!(hosted.contains(r#"src="./assets/a.js""#));
+    }
+
+    #[test]
+    fn the_hosted_page_carries_its_first_reads_before_its_scripts_and_nothing_ends_them_early() {
+        let html = hosted_index(r#"<head><meta name="silt-served-by" content="daemon" /><script>early()</script>"#);
+        let first = [
+            ("/api/threads".to_owned(), br#"[{"title":"</script><script>alert(1)</script>"}]"#.to_vec()),
+            ("/api/inbox".to_owned(), b"[]".to_vec()),
+        ];
+        let page = with_first(html, &first);
+        let carried = page.split(r#"id="silt-first">"#).nth(1).and_then(|rest| rest.split("</script>").next()).expect("carried");
+        assert!(page.find("silt-first").expect("carried") < page.find("early()").expect("the script"));
+        assert!(!carried.contains('<'), "{carried}");
+        let read: serde_json::Value = serde_json::from_str(carried).expect("JSON");
+        assert_eq!(read["/api/threads"][0]["title"], "</script><script>alert(1)</script>");
+        assert_eq!(read["/api/inbox"], json!([]));
+        assert_eq!(with_first("<head></head>".to_owned(), &first), "<head></head>");
+    }
+
+    #[tokio::test]
+    async fn a_page_carries_the_reads_answered_with_its_cookie_and_leaves_out_the_refused() {
+        async fn threads(headers: HeaderMap) -> Response {
+            match headers.get(header::COOKIE) {
+                Some(cookie) if cookie == "silt_session=s" => Json(json!([{ "id": "t" }])).into_response(),
+                _ => refused(StatusCode::UNAUTHORIZED, "sign in at /login"),
+            }
+        }
+        let thread = "0123456789abcdef0123456789abcdef";
+        let reads = Router::new()
+            .route("/app/api/threads", get(threads))
+            .route("/app/api/projects", get(|| async { Json(json!([])) }))
+            .route("/app/api/themes", get(|| async { "not JSON" }))
+            .route(&format!("/app/api/threads/{thread}/history"), get(|| async { Json(json!({ "entries": [] })) }));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "silt_session=s".parse().expect("cookie"));
+        let carried = |first: Vec<(String, Vec<u8>)>| first.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+
+        let first = first_reads(&reads, &headers, "").await;
+        assert_eq!(
+            first,
+            vec![("/api/threads".to_owned(), br#"[{"id":"t"}]"#.to_vec()), ("/api/projects".to_owned(), b"[]".to_vec())]
+        );
+        let on_thread = carried(first_reads(&reads, &headers, &format!("t/{thread}")).await);
+        assert_eq!(on_thread[0], format!("/api/threads/{thread}/history?tail={FIRST_PAGE}"));
+        assert!(carried(first_reads(&reads, &headers, "t/not-a-thread").await).iter().all(|path| !path.contains("history")));
+        assert!(carried(first_reads(&reads, &HeaderMap::new(), "").await).iter().all(|path| path != "/api/threads"));
     }
 
     #[tokio::test]

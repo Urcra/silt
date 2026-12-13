@@ -664,6 +664,45 @@ mod tests {
     }
 
     #[test]
+    fn files_taken_apart_are_read_together_and_kept_by_nobody() {
+        let files = MemoryFiles::default();
+        let mut family = Family::new();
+        let (a, mut stored) = file(&mut family, "a", "alpha\n");
+        let (b, more) = file(&mut family, "b", "beta\n");
+        stored.extend(more);
+        let snapshot = take(&mut family, &files);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = std::sync::Arc::clone(&calls);
+        let inner = files.reader();
+        let read: ReadFile = std::sync::Arc::new(move |hashes| {
+            asked.lock().expect("not poisoned").push(hashes.len());
+            inner(hashes)
+        });
+        let mut restored = Family::from_snapshot(&snapshot, SNAPSHOT_FORMAT, &mut stored, Some(read)).expect("matches");
+        let typed = restored.delta(
+            ActorId(2),
+            THREAD,
+            Author::User,
+            0,
+            restored.thread_head(THREAD),
+            Op::Text { inode: b, op: TextOp::Insert { pos: 0, content: "and ".into() } },
+        );
+        restored.apply(typed, &mut HashMap::new()).expect("applies");
+        calls.lock().expect("not poisoned").clear();
+
+        let missing = InodeId(silt_types::DeltaId::new(ActorId(9), silt_types::Lamport(9_999)));
+        let viewed = restored.files_apart(&[b, missing, a]).read_with(|state| state.and_then(|state| state.view_where(|_| true)));
+        assert_eq!(
+            viewed,
+            [Some(FileView::Text("and beta\n".into())), None, Some(FileView::Text("alpha\n".into()))],
+            "in the order taken: b as changed since it was stored, then a as stored"
+        );
+        assert_eq!(*calls.lock().expect("not poisoned"), [1], "only a was read");
+        assert_eq!(restored.decoded_files(), 1, "a isn't kept; b is, as changed");
+        assert!(!restored.files_unreadable());
+    }
+
+    #[test]
     fn a_snapshot_of_a_family_whose_log_was_let_go_of_reads_only_what_came_since() {
         let files = MemoryFiles::default();
         let mut family = Family::new();

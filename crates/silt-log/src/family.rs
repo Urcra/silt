@@ -18,7 +18,7 @@ mod snapshot;
 mod turns;
 
 use files::Files;
-pub use files::{MemoryFiles, NewFile, ReadFile, file_hash};
+pub use files::{FileApart, FilesApart, MemoryFiles, NewFile, ReadFile, file_hash};
 use log::Log;
 pub use log::ReadCovered;
 use marks::LazyMarks;
@@ -196,6 +196,16 @@ impl FileState {
             .chain(self.earlier.iter().map(|(source, content)| (*source, content)))
             .filter(|(source, _)| contains(*source))
             .max_by_key(|(source, _)| Stamp::from(*source))
+    }
+
+    /// The content as of the version holding exactly the ids `contains`
+    /// takes.
+    fn view_where(&self, contains: impl Fn(DeltaId) -> bool) -> Option<FileView> {
+        let (_, content) = self.content_at(&contains)?;
+        Some(match content {
+            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text_where(contains)),
+            other => other.unedited_view()?,
+        })
     }
 
     fn executable_at(&self, contains: impl Fn(DeltaId) -> bool) -> bool {
@@ -1284,12 +1294,13 @@ impl Family {
     /// The file's content as of the version holding exactly the ids
     /// `contains` takes, which needn't be causally closed (ADR 0069).
     pub fn file_where(&self, inode: InodeId, contains: impl Fn(DeltaId) -> bool) -> Option<FileView> {
-        self.files
-            .with(&inode, |state| match state.content_at(&contains)?.1 {
-                FileContent::Text(doc) | FileContent::BlobText(doc) => Some(FileView::Text(doc.text_where(&contains))),
-                other => other.unedited_view(),
-            })
-            .flatten()
+        self.files.with(&inode, |state| state.view_where(contains)).flatten()
+    }
+
+    /// `inodes`' files' states taken to read and view on another thread, as
+    /// a diff of thousands of files does off its side's turn.
+    pub fn files_apart(&self, inodes: &[InodeId]) -> FilesApart {
+        self.files.apart(inodes)
     }
 
     /// The file at `path` as of `at`, for a permalink into `thread`. `None`
