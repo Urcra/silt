@@ -47,12 +47,12 @@ test("the hosted app's page reads under /app/ only what its first screen shows",
   )
 })
 
-test("a thread's page also reads the history's first page and what it opens with, and loads its scripts", async () => {
+test("a thread's page loads its scripts beside the app's, other pages fetch them, and nothing of a thread is read early", async () => {
   const asked = await runEarly('daemon', `/t/${THREAD}`)
-  // The same page historyLoad asks for, so the request takes the early read.
-  expect(asked).toContain(`/api/threads/${THREAD}/history?tail=${FIRST_PAGE} Bearer abc123`)
-  expect(asked).toContain(`/api/threads/${THREAD}/opened Bearer abc123`)
+  expect(asked.some((url) => url.includes(THREAD))).toBe(false)
   expect(document.head.querySelector('link[rel="modulepreload"]')?.getAttribute('href')).toBe('/assets/thread.js')
+  await runEarly('daemon', '/threads')
+  expect(document.head.querySelector('link[rel="prefetch"]')?.getAttribute('href')).toBe('/assets/thread.js')
 })
 
 test('nothing is read for a one-time code, a link to an artifact, or a phone on the network', async () => {
@@ -116,4 +116,19 @@ test("the hosted page's carried answers are taken without reading them, and the 
 test('a page whose carried answers do not read reads them all', async () => {
   const asked = await runEarly('server', '/app/', '', '<script type="application/json" id="silt-first">{not json</script>')
   expect(asked.some((line) => line.startsWith('/app/api/threads '))).toBe(true)
+})
+
+test('once the socket listens, what early answers filled is read again, and those not taken are dropped', async () => {
+  await runEarly('daemon')
+  const { earlyAnswers, earlyUnheard, seedEarly, takeEarly } = await import('./firstReads')
+  await earlyAnswers()
+  const queries = new QueryClient()
+  seedEarly(queries)
+  const invalidated = vi.spyOn(queries, 'invalidateQueries')
+  earlyUnheard(queries)
+  expect(invalidated).toHaveBeenCalledWith({ queryKey: keys.threads, exact: true })
+  expect(takeEarly('/api/themes')).toBeUndefined()
+  invalidated.mockClear()
+  earlyUnheard(queries)
+  expect(invalidated).not.toHaveBeenCalled()
 })

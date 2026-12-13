@@ -5,10 +5,11 @@
 import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { abortReads, token, type BusEvent } from './api'
+import { earlyUnheard } from './firstReads'
 import { historyKey } from './historyLoad'
 import { letGo } from './opened'
 import { tell } from './pageLog'
-import { keys } from './query'
+import { keys, queryClient } from './query'
 import { apiUrl, hosted } from './served'
 
 const RECONNECT_MS = 1000
@@ -171,8 +172,9 @@ export class Bus {
       this.heardAt = Date.now()
       this.setOpen(true)
       this.send({ subscribe: [...this.topics.keys()] })
-      // Whatever happened while no socket was open went unheard.
+      // Whatever happened while no socket was open went unheard, as did what changed since the page's early reads.
       if (this.openedOnce) this.resume()
+      else earlyUnheard(queryClient)
       this.openedOnce = true
       if (this.lostAt !== null) tell({ kind: 'reconnected', ms: Date.now() - this.lostAt })
       this.lostAt = null

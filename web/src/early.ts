@@ -51,12 +51,15 @@ function carried(): Record<string, unknown> {
   }
 }
 
-/** On a thread's page, loads its scripts beside the app's, rather than once the app's have run and asked for them. */
+/**
+ * Loads a thread's page's scripts beside the app's: on a thread's URL to run at once, elsewhere only into the cache, as
+ * compiling them there cost the first screen, so the first thread opened needn't wait on the network for them.
+ */
 function preloadThreadPage(base: string) {
-  if (!window.location.pathname.startsWith(`${base}t/`)) return
+  const now = window.location.pathname.startsWith(`${base}t/`)
   for (const file of THREAD_PAGE) {
     const link = document.createElement('link')
-    link.rel = 'modulepreload'
+    link.rel = now ? 'modulepreload' : 'prefetch'
     link.crossOrigin = ''
     link.href = base + file
     document.head.append(link)
@@ -72,18 +75,14 @@ function start() {
   // A one-time code is exchanged for the token first.
   if (!paths || /code=/.test(window.location.hash)) return
   const token = window.location.hash.match(/token=([0-9a-f]+)/)?.[1] ?? sessionStorage.getItem('silt-token') ?? ''
-  // A thread's page reads its last page of history and what it holds as it opens (historyLoad.ts, ADR 0195).
-  const thread = window.location.pathname.slice(base.length).match(/^t\/([0-9a-f]{32})$/)?.[1]
-  const opening = thread
-    ? [`/api/threads/${thread}/history?tail=50`, `/api/threads/${thread}/opened`, `/api/threads/${thread}/opened/files`]
-    : []
   const reads = new Map<string, EarlyRead>()
-  // The hosted server writes the answers it read for the person into the page (ADR 0202): no round trip for those.
+  // The hosted server writes the answers it read for the person into the page (ADR 0202): no round trip for those. It
+  // has no event socket, but reads what's shown again every few seconds, so a thread's history is carried too.
   for (const [path, data] of Object.entries(carried())) {
     const answer = { ok: true, data }
     reads.set(path, { answer: Promise.resolve(answer), settled: answer })
   }
-  for (const path of [...opening, ...paths]) {
+  for (const path of paths) {
     if (reads.has(path)) continue
     const read: EarlyRead = {
       answer: fetch(base + path.slice(1), { headers: { Authorization: `Bearer ${token}`, 'X-Silt-Request': '1' } })

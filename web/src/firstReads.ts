@@ -19,7 +19,25 @@ export function takeEarly(path: string): Promise<EarlyAnswer> | undefined {
   const read = reads?.get(path)
   if (!read) return undefined
   reads!.delete(path)
+  used = true
   return read.answer
+}
+
+/** Whether an early answer was drawn from or taken. */
+let used = false
+
+/**
+ * The event socket opened for the first time. The early answers were read before it listened, so what changed in
+ * between went unheard: the queries they filled are read again, which the listing's ETag answers with `304` when
+ * nothing did. Those not taken are dropped, for the app to read afresh.
+ */
+export function earlyUnheard(queries: QueryClient) {
+  window.siltEarly?.clear()
+  window.siltEarly = undefined
+  if (!used) return
+  used = false
+  for (const [, key] of SEEDED) void queries.invalidateQueries({ queryKey: key, exact: true })
+  void queries.invalidateQueries({ queryKey: keys.themes, exact: true })
 }
 
 /** How long the first render waits for early answers: drawing the list in one render saves more than this. */
@@ -47,6 +65,7 @@ export function seedEarly(queries: QueryClient) {
     const settled = reads.get(path)?.settled
     if (!settled?.ok) continue
     reads.delete(path)
+    used = true
     queries.setQueryData(key, settled.data)
   }
 }
