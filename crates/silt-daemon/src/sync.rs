@@ -1361,10 +1361,14 @@ pub(crate) struct Pulls {
 impl Pulls {
     /// Whether the family's server holds more of it than was pulled, as
     /// far as its listing says, and a pull since didn't find it has none.
+    /// One not listed yet counts as behind until a pull finds it isn't: a
+    /// daemon starting a day behind would otherwise take in a page of every
+    /// family at once, ahead of everything a person asks of it (#766).
     fn behind(&self, family: FamilyId, pulled: u64) -> bool {
-        self.server_seq
-            .get(&family)
-            .is_some_and(|seq| pulled < *seq && self.emptied.get(&family).is_none_or(|emptied| emptied < seq))
+        match self.server_seq.get(&family) {
+            Some(seq) => pulled < *seq && self.emptied.get(&family).is_none_or(|emptied| emptied < seq),
+            None => !self.emptied.contains_key(&family),
+        }
     }
 
     fn answered(&mut self, family: FamilyId, outcome: &Outcome) {
@@ -1737,7 +1741,10 @@ mod tests {
     fn a_family_is_caught_up_with_once_a_pull_finds_nothing_more_until_its_server_holds_more() {
         let family = FamilyId(1);
         let mut pulls = Pulls::default();
-        assert!(!pulls.behind(family, 0), "not listed yet");
+        assert!(pulls.behind(family, 0), "not listed yet: behind until a pull finds otherwise");
+        pulls.answered(family, &Outcome::Pulled(Vec::new()));
+        assert!(!pulls.behind(family, 0), "a pull found nothing more");
+        pulls.emptied.clear();
         pulls.server_seq.insert(family, 40);
         assert!(pulls.behind(family, 10));
         assert!(!pulls.behind(family, 40));
