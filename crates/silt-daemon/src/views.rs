@@ -741,13 +741,30 @@ impl Core {
         };
         let hidden = hidden.filter(|hidden| !hidden.is_empty());
         let mut compared = self.files_compared(family_id, family, before, after, Only::default(), hidden);
-        let kept_paths = compared.iter().filter(|compared| compared.old_path == compared.new_path).count();
-        if compared.len() <= crate::diff_kept::COUNTED_IN_TURN || kept_paths > VIEWED_IN_TURN {
-            return ToCount::Ready(self.changes_compared(family, before, after, None, hidden, compared));
-        }
-        // Those whose paths stayed are changes only if their content did.
-        let kept: Vec<Compared> = compared.extract_if(.., |compared| compared.old_path == compared.new_path).collect();
-        let mut changed = self.changes_compared(family, before, after, None, hidden, kept);
+        // A turn's files whose paths stayed were read off the turn with its
+        // comparison (#852).
+        let read_apart = hidden.is_none().then(|| self.turn_compared.changes(family_id, before, after)).flatten();
+        let mut changed = match read_apart {
+            Some(changes) => {
+                compared.retain(|compared| compared.old_path != compared.new_path);
+                let mut changed = changes.to_vec();
+                if compared.len() + changed.len() <= crate::diff_kept::COUNTED_IN_TURN {
+                    changed.extend(self.changes_compared(family, before, after, None, hidden, compared));
+                    changed.sort_by(|a, b| a.path().cmp(b.path()));
+                    return ToCount::Ready(changed);
+                }
+                changed
+            }
+            None => {
+                let kept_paths = compared.iter().filter(|compared| compared.old_path == compared.new_path).count();
+                if compared.len() <= crate::diff_kept::COUNTED_IN_TURN || kept_paths > VIEWED_IN_TURN {
+                    return ToCount::Ready(self.changes_compared(family, before, after, None, hidden, compared));
+                }
+                // Those whose paths stayed are changes only if their content did.
+                let kept: Vec<Compared> = compared.extract_if(.., |compared| compared.old_path == compared.new_path).collect();
+                self.changes_compared(family, before, after, None, hidden, kept)
+            }
+        };
         changed.sort_by(|a, b| a.path().cmp(b.path()));
         compared.sort_by(|a, b| a.path().cmp(b.path()));
         let mut changed = changed.into_iter().peekable();
@@ -847,17 +864,8 @@ impl Core {
         let started = std::time::Instant::now();
         let inodes: Vec<InodeId> = compared.iter().map(|compared| compared.inode).collect();
         let viewed = family.files_apart(&inodes).read_with(|state| Viewed::of(state, before, after, hidden));
-        let mut changed = Vec::new();
-        for (Compared { inode, old_path, new_path }, viewed) in compared.into_iter().zip(viewed) {
-            let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
-            // Two versions never read are told apart by the deltas that set them (ADR 0146).
-            let unread_changed = matches!(old, Some(FileView::Unrecorded { .. })) && viewed.old_source != viewed.new_source;
-            if old == new && old_path == new_path && !unread_changed {
-                continue;
-            }
-            let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
-            changed.push((inode, old_path, new_path, old, new, sources));
-        }
+        let mut changed: Vec<_> =
+            compared.into_iter().zip(viewed).filter_map(|(compared, viewed)| change_of(compared, viewed)).collect();
         self.pulse.note_since("compared_ms", started);
         changed.sort_by(|(_, old_a, new_a, ..), (_, old_b, new_b, ..)| {
             new_a.as_ref().or(old_a.as_ref()).cmp(&new_b.as_ref().or(old_b.as_ref()))
@@ -983,6 +991,38 @@ impl LaterChanges {
             })
             .collect()
     }
+}
+
+/// The files of `kept`, whose paths stayed, whose content changed, read
+/// from `files`, taken of the same files in the same order: needing
+/// nothing of the core, a large turn's are read off its turn (#852).
+pub(crate) fn kept_changes(
+    files: silt_log::FilesApart,
+    kept: Vec<Compared>,
+    before: &VersionVector,
+    after: &VersionVector,
+    blobs: &silt_store::BlobStore,
+) -> Vec<ChangeToRead> {
+    let viewed = files.read_with(|state| Viewed::of(state, before, after, None));
+    kept.into_iter()
+        .zip(viewed)
+        .filter_map(|(compared, viewed)| change_of(compared, viewed))
+        .map(|(inode, old_path, new_path, old, new, sources)| change_to_read(blobs, inode, old_path, new_path, old, new, sources))
+        .collect()
+}
+
+type Change = (InodeId, Option<String>, Option<String>, Option<FileView>, Option<FileView>, (Option<DeltaId>, Option<DeltaId>));
+
+/// `compared` as it was viewed, unless it's the same on both sides.
+fn change_of(Compared { inode, old_path, new_path }: Compared, viewed: Viewed) -> Option<Change> {
+    let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
+    // Two versions never read are told apart by the deltas that set them (ADR 0146).
+    let unread_changed = matches!(old, Some(FileView::Unrecorded { .. })) && viewed.old_source != viewed.new_source;
+    if old == new && old_path == new_path && !unread_changed {
+        return None;
+    }
+    let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
+    Some((inode, old_path, new_path, old, new, sources))
 }
 
 /// A file as of a diff's two versions, and the deltas that set each.
