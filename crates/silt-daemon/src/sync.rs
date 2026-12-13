@@ -283,11 +283,12 @@ impl Core {
             return;
         };
         let (background, events) = (self.background.sender.clone(), self.events.clone());
+        let asked = self.asked_for.contains(&family);
         tokio::spawn(async move {
             let (generation, outcome, error) = remote.pull(family, pull.after, pull.last, PULL_WAIT).await;
             let news = match (&outcome, behind) {
                 (_, Behind::Yes) => false,
-                (Outcome::Pulled(page), Behind::No) => page.len() <= NEWS,
+                (Outcome::Pulled(page), Behind::No) => asked || page.len() <= NEWS,
                 (_, Behind::No) => true,
             };
             let to = if news { events } else { background };

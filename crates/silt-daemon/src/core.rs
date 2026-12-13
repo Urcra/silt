@@ -499,6 +499,9 @@ pub struct Core {
     pub(crate) pushes: crate::sync::Pushes,
     /// Pulls of families behind their servers, a few at a time (#665).
     pub(crate) pulls: crate::sync::Pulls,
+    /// Families a person asked for, as by resuming one of their threads:
+    /// whatever their pulls bring is taken in at once.
+    pub(crate) asked_for: HashSet<FamilyId>,
     /// Checkout writes waiting for a blob being fetched (ADR 0121).
     pub(crate) fetches: crate::sync::BlobFetches,
     /// Large files being written into checkouts off the core.
@@ -1154,6 +1157,7 @@ impl Core {
             deferred: Default::default(),
             pushes: Default::default(),
             pulls: Default::default(),
+            asked_for: HashSet::new(),
             handoffs: Default::default(),
             media_files,
             registry_checked: false,

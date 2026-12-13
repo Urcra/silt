@@ -948,9 +948,11 @@ struct PullFrom {
 pub(crate) async fn pull_first(agents: &crate::sides::Reach, selector: String) {
     let from = agents
         .call("resume: pull from", move |core| {
-            Box::pin(
-                async move { core.find_thread(&selector).ok().and_then(|thread| core.pull_from(core.threads[&thread].family)) },
-            )
+            Box::pin(async move {
+                let family = core.threads[&core.find_thread(&selector).ok()?].family;
+                core.asked_for.insert(family);
+                core.pull_from(family)
+            })
         })
         .await;
     let Ok(Some(PullFrom { family, remote, after, last })) = from else {
