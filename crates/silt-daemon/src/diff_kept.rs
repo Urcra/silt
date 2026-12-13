@@ -379,7 +379,9 @@ impl Core {
         }
         // A whole thread's diff after a turn: what it touched is counted
         // again, the rest kept (ADR 0211).
-        let from = whole_from(family, thread, &asked);
+        // Where it starts is looked for only when there's something to patch.
+        let patchable = self.kept_stats.kept.get(&asked).is_some_and(|kept| kept.answer.1.is_some() && kept.from.is_some());
+        let from = if patchable { whole_from(family, thread, &asked) } else { None };
         let started = Instant::now();
         if let Some((counted, touched)) = self.patched(&asked, thread, family_id, from.as_ref()) {
             self.kept_stats.patched += 1;
@@ -427,6 +429,7 @@ impl Core {
                 return;
             }
         }
+        let from = from.or_else(|| whole_from(self.families.get(&family_id)?, thread, &asked));
         let first = if page.is_first() { page.limit() } else { 0 };
         let to_count = match self.diff_changes_to_count(thread, turns, base, hide, first) {
             Ok(Some((_, to_count))) => to_count,
