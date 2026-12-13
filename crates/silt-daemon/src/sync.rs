@@ -194,13 +194,18 @@ impl Core {
             .filter(|family| remotes.contains_key(family))
             .partition(|family| self.pulls.behind(*family, self.syncs.get(family).map_or(0, ClientSync::pulled)));
         // The families used a moment ago first, then those with a checkout
-        // here, which are the ones a person goes on with on this machine
-        // (#766), then the least recently used. Read once each: how long
-        // since a family was used moves while sorting.
+        // here, which are the ones a person goes on with on this machine,
+        // those with the most left to pull first: the longest to fetch when
+        // someone resumes one (#766). Then the rest, most recently used
+        // first. Read once each: they move while sorting.
         let checked_out: HashSet<FamilyId> = self.checkouts.values().map(|checkout| checkout.family).collect();
         behind.sort_by_cached_key(|family| {
             let unused = self.families.unused_for(family);
-            (unused >= USED_LATELY, !checked_out.contains(family), unused)
+            let left = checked_out.contains(family).then(|| {
+                let pulled = self.syncs.get(family).map_or(0, ClientSync::pulled);
+                self.pulls.server_seq.get(family).map_or(0, |seq| seq.saturating_sub(pulled))
+            });
+            (unused >= USED_LATELY, left.is_none(), std::cmp::Reverse(left), unused)
         });
         behind.truncate(PULLS_CATCHING_UP.saturating_sub(catching_up));
         for family in behind {
