@@ -9,7 +9,7 @@ use silt_crdt::{CausalGraph, FileTree, InodeId};
 use silt_types::{BlobHash, DeltaId, ThreadId};
 
 use super::{Family, FileState, Files, LazyMarks, Log, Marks, NewFile, ReadCovered, ReadFile, ReadMarks, ThreadState, Turns};
-use crate::delta::{Delta, Op, SessionRef};
+use crate::delta::{Delta, SessionRef};
 
 /// The encoding of [`Family::snapshot`]: the tree, an index of the files'
 /// states, stored apart, and the rest (ADR 0116), with content held by
@@ -238,14 +238,7 @@ impl Family {
     pub fn snapshot(&mut self) -> Result<TakenSnapshot, postcard::Error> {
         self.note_logged()?;
         let marks = self.marks.get(|covered| self.log.since(covered).unwrap_or(&[]));
-        let found: Vec<Delta>;
-        let comments = match marks.comments() {
-            Some(comments) => comments,
-            None => {
-                found = self.log.peek().iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect();
-                &found
-            }
-        };
+        let comments = marks.comments(|| self.log.peek());
         let rest = Written {
             graph: &self.graph,
             threads: &self.threads,
@@ -370,10 +363,8 @@ impl Family {
             .enumerate()
             .filter_map(|(index, delta)| held.next_if_eq(&index).map(|_| delta))
             .collect();
-        let mut marks = read.marks.take().unwrap_or_else(|| Marks::of(&log));
-        if marks.comments().is_none() {
-            marks.set_comments(Some(log.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect()));
-        }
+        let marks = read.marks.take().unwrap_or_else(|| Marks::of(&log));
+        marks.comments(|| std::borrow::Cow::Borrowed(&log));
         Ok(Self::restored(read, LazyMarks::known(marks), Log::from(log)))
     }
 
@@ -586,26 +577,33 @@ mod tests {
         assert_eq!(comments[0].replies.len(), 1);
 
         let last = stored[3].span.first();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let unread = |snapshot: &[u8], format| {
-            let covered = stored.clone();
-            Family::from_snapshot_unread(snapshot, format, 4, last, Box::new(move || covered.clone()), Some(files.reader()))
-                .expect("the snapshot covers them")
+            let (covered, counted) = (stored.clone(), std::sync::Arc::clone(&reads));
+            let read: ReadCovered = Box::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                covered.clone()
+            });
+            Family::from_snapshot_unread(snapshot, format, 4, last, read, Some(files.reader())).expect("the snapshot covers them")
         };
+        let read_count = || reads.load(std::sync::atomic::Ordering::SeqCst);
         let read = unread(&snapshot, SNAPSHOT_FORMAT);
         assert_eq!(read.comments(THREAD), comments);
-        assert!(!read.log_decoded(), "the comments are read without the log");
+        assert_eq!(read_count(), 0, "the comments are read without the log");
 
         let kept: Vec<Delta> = stored.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect();
         let without = postcard::to_allocvec(&kept).expect("encodes").len();
         let before = &snapshot[..snapshot.len() - without];
         let mut older = unread(before, BEFORE_COMMENTS);
         assert_eq!(older.comments(THREAD), comments);
-        assert!(!older.log_decoded(), "found in the log, which isn't kept");
+        assert_eq!(older.comments(THREAD), comments);
+        assert_eq!(read_count(), 1, "found in the log once");
+        assert!(!older.log_decoded(), "which isn't kept");
         let again = take(&mut older, &files);
+        assert_eq!(read_count(), 1, "nor read again to take the snapshot again");
         let read = unread(&again, SNAPSHOT_FORMAT);
         assert_eq!(read.comments(THREAD), comments, "taken again with them");
-        assert!(!read.log_decoded());
-        assert!(!older.log_decoded(), "nor kept to take it");
+        assert_eq!(read_count(), 1);
     }
 
     #[test]

@@ -197,14 +197,14 @@ pub struct Marks {
     comments: Comments,
 }
 
-/// The comments' deltas, or none from a snapshot taken before they were
-/// kept: those are found in the log.
+/// The comments' deltas, unset from a snapshot taken before they were
+/// kept until they're found in the log, once.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Comments(Option<Vec<Delta>>);
+struct Comments(OnceLock<Vec<Delta>>);
 
 impl Default for Comments {
     fn default() -> Self {
-        Self(Some(Vec::new()))
+        Self(OnceLock::from(Vec::new()))
     }
 }
 
@@ -223,7 +223,7 @@ impl Marks {
     pub(super) fn shrink_to_fit(&mut self) {
         self.touches.shrink_to_fit();
         self.commits.shrink_to_fit();
-        if let Some(comments) = &mut self.comments.0 {
+        if let Some(comments) = self.comments.0.get_mut() {
             comments.shrink_to_fit();
         }
         for thread in self.threads.values_mut() {
@@ -273,7 +273,7 @@ impl Marks {
                 }
             }
             Op::Comment(_) => {
-                if let Some(comments) = &mut self.comments.0 {
+                if let Some(comments) = self.comments.0.get_mut() {
                     comments.push(delta.clone());
                 }
             }
@@ -281,16 +281,17 @@ impl Marks {
         }
     }
 
-    /// The deltas of the family's comments, unless these marks were read
-    /// from a snapshot taken before they were kept.
-    pub(super) fn comments(&self) -> Option<&[Delta]> {
-        self.comments.0.as_deref()
+    /// The deltas of the family's comments, found in `log`, the whole log
+    /// as read, the first time when these marks were read from a snapshot
+    /// taken before they were kept.
+    pub(super) fn comments<'a>(&self, log: impl FnOnce() -> std::borrow::Cow<'a, [Delta]>) -> &[Delta] {
+        self.comments.0.get_or_init(|| log().iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect())
     }
 
     /// Sets the comments' deltas, as a snapshot keeps them apart from the
-    /// rest of the marks.
+    /// rest of the marks; none to find them in the log when first asked for.
     pub(super) fn set_comments(&mut self, comments: Option<Vec<Delta>>) {
-        self.comments = Comments(comments);
+        self.comments = Comments(comments.map_or_else(OnceLock::new, OnceLock::from));
     }
 
     pub(super) fn thread(&self, thread: ThreadId) -> Option<&ThreadMarks> {
