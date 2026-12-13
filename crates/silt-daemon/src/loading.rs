@@ -67,6 +67,7 @@ impl Core {
                 self.waiting.1.push(event);
                 return None;
             }
+            Event::Request(request, _) if request.reads_no_family() => return Some(event),
             Event::Request(request, _) => self.families_named(request),
             Event::JobFor { family, .. } => std::iter::once(*family).collect(),
             // What a watcher or a rescan heard is compared with the checkout's

@@ -10,6 +10,20 @@ pub use silt_proto::view::{
 pub use silt_proto::{ChoiceAsked, QuestionAsked, QuestionFieldAsked, SignInAsked, SignInChoice, SignInShown};
 
 impl Request {
+    /// Whether it reads nothing of the family of the thread it names, so it
+    /// needn't wait for that family to load: what a page opening a long
+    /// thread asks besides its history and comments (#843).
+    pub(crate) fn reads_no_family(&self) -> bool {
+        matches!(
+            self,
+            Request::Live { .. }
+                | Request::Queue { .. }
+                | Request::FilesBehind { .. }
+                | Request::Approvals { .. }
+                | Request::ThreadDesignSystem { .. }
+        )
+    }
+
     /// Whether it only reads what a page of the web UI shows. Such a request
     /// is answered ahead of other events, and between the steps of a long
     /// one such as recording what an agent wrote, so switching threads never

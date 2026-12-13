@@ -1579,6 +1579,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_reads_no_family_is_answered_while_its_family_is_unheld_and_what_does_waits() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        assert!(!core.families.is_loaded(&FAMILY));
+        let thread = THREAD.to_string();
+        let none_read = [
+            Request::Live { thread: thread.clone() },
+            Request::Queue { thread: thread.clone() },
+            Request::FilesBehind { thread: thread.clone() },
+            Request::Approvals { thread: Some(thread.clone()), all: false },
+            Request::ThreadDesignSystem { thread: thread.clone() },
+        ];
+        for request in none_read {
+            let name = format!("{request:?}");
+            let (reply, answer) = oneshot::channel();
+            let Some(Event::Request(request, reply)) = core.unless_loading(Event::Request(request, reply)) else {
+                panic!("{name} waits for the family");
+            };
+            core.request(request, reply).await;
+            assert!(matches!(answer.await, Ok(crate::protocol::Response::Ok { .. })), "{name} is answered");
+            assert!(!core.families.is_loaded(&FAMILY), "{name} loads nothing");
+        }
+        let (reply, _answer) = oneshot::channel();
+        let comments =
+            Request::Comments { thread, base: None, hide_git: false, hide_others: false, cwd: std::path::PathBuf::new() };
+        assert!(core.unless_loading(Event::Request(comments, reply)).is_none(), "comments wait for it");
+    }
+
+    #[tokio::test]
     async fn a_history_whose_family_isnt_held_is_read_by_the_loader_with_it() {
         let (data, _repo, store) = store_with_thread().await;
         let (mut core, mut inbox) = loaded_core(store, data.path()).await;
