@@ -76,8 +76,7 @@ function start() {
   if (!paths || /code=/.test(window.location.hash)) return
   const token = window.location.hash.match(/token=([0-9a-f]+)/)?.[1] ?? sessionStorage.getItem('silt-token') ?? ''
   const reads = new Map<string, EarlyRead>()
-  // The hosted server writes the answers it read for the person into the page (ADR 0202): no round trip for those. It
-  // has no event socket, but reads what's shown again every few seconds, so a thread's history is carried too.
+  // The hosted server writes the answers it read for the person into the page (ADR 0202): no round trip for those.
   for (const [path, data] of Object.entries(carried())) {
     const answer = { ok: true, data }
     reads.set(path, { answer: Promise.resolve(answer), settled: answer })
