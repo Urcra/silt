@@ -361,6 +361,7 @@ impl Core {
         // family left read is gigabytes held (#650).
         let len = family.log_len();
         let last = len.checked_sub(1).and_then(|at| family.log_since(at)).and_then(|tail| tail.first()).map(|delta| delta.span);
+        let recording = self.thread_recording_large_change(thread);
         if let Some(kept) = self.kept_stats.kept.get_mut(&asked) {
             let same_last = match kept.len.checked_sub(1) {
                 None => true,
@@ -373,6 +374,20 @@ impl Core {
                 let counted = kept.answer.clone();
                 if let Some(reply) = reply {
                     let _ = reply.send(self.counted_answer(&counted, &page));
+                }
+                return;
+            }
+            // Counted again for each chunk a large change or a first scan
+            // records, its files were listed on this side between chunks and
+            // counted on every core but one: recording took three times as
+            // long with its Changes open. What was counted is answered, still
+            // counting, until it's recorded.
+            if grown_only && recording {
+                let (stats, totals) = &*kept.answer.0;
+                let mut answer = page.of(stats, *totals);
+                answer.counting = true;
+                if let Some(reply) = reply {
+                    let _ = reply.send(to_response(Ok(answer)));
                 }
                 return;
             }
@@ -694,6 +709,15 @@ impl Core {
                 tracing::debug!(%error, "couldn't keep a diff's counted stats on disk");
             }
         });
+    }
+
+    /// Whether one of `thread`'s checkouts is still being recorded a chunk
+    /// a turn: a large change, or its first scan.
+    fn thread_recording_large_change(&self, thread: ThreadId) -> bool {
+        let first_scans = self.first_captures.iter().map(|(checkout, queued)| (*checkout, queued.len()));
+        self.large_changes_left()
+            .chain(first_scans)
+            .any(|(checkout, left)| left > 0 && self.checkouts.get(&checkout).is_some_and(|held| held.record.thread == thread))
     }
 
     fn counted_answer(&self, counted: &Counted, page: &StatsPage) -> Response {
