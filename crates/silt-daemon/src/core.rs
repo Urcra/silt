@@ -3974,13 +3974,15 @@ impl Core {
         // A snapshot takes as long as its family is long, as one projected
         // for its first resume here is, whole: it's taken once nothing else
         // is queued, not in the turn of the delta that made it due (#666).
-        let job = Box::new(move |core: &mut Core| -> crate::sides::Doing<'_, ()> {
-            Box::pin(async move {
-                core.snapshots_queued.remove(&family_id);
-                core.snapshot_now(family_id).await;
-            })
+        let _ = self.background.sender.send(Event::Job {
+            name: "memory: snapshot",
+            job: Box::new(move |core: &mut Core| Box::pin(core.take_queued_snapshot(family_id))),
         });
-        let _ = self.background.sender.send(Event::Job { name: "memory: snapshot", job });
+    }
+
+    async fn take_queued_snapshot(&mut self, family_id: FamilyId) {
+        self.snapshots_queued.remove(&family_id);
+        self.snapshot_now(family_id).await;
     }
 
     /// Saves the family's snapshot now if it's due.
