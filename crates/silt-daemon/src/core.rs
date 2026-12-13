@@ -444,6 +444,8 @@ pub struct Core {
     pub(crate) side: Option<crate::log_hub::Side>,
     /// The way to the daemon's other side, when it has two (ADR 0169).
     pub(crate) other: Option<crate::sides::Reach>,
+    /// The way to its queue of views, which it takes first.
+    pub(crate) other_ahead: Option<crate::sides::Reach>,
     /// How the agent's side's sessions stand, as it last told (ADR 0169).
     pub(crate) told: crate::activity::Told,
     /// What the files' side still has to record, as it last said.
@@ -1012,10 +1014,11 @@ impl Core {
         role: Option<crate::sides::Role>,
         pulse: crate::pulse::Pulse,
     ) -> Result<Self, CoreError> {
-        let (side, other, log, told, behind, files, media_files, collaborators) = match role {
+        let (side, other, other_ahead, log, told, behind, files, media_files, collaborators) = match role {
             Some(role) => (
                 Some(role.side),
                 Some(role.other),
+                Some(role.other_ahead),
                 role.log,
                 role.told,
                 role.behind,
@@ -1026,6 +1029,7 @@ impl Core {
             None => {
                 let log = crate::log_hub::LogHub::new(store.clone());
                 (
+                    None,
                     None,
                     None,
                     log,
@@ -1121,6 +1125,7 @@ impl Core {
             stale_digests: Vec::new(),
             side,
             other,
+            other_ahead,
             told,
             behind,
             ahead_now: None,

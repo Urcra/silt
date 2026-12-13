@@ -423,7 +423,7 @@ impl Core {
         // anything it commits does.
         if self.side == Some(crate::log_hub::Side::Files) {
             return self
-                .on_agent("resume: catch up", move |agents| Box::pin(async move { agents.catch_up(family).await }))
+                .on_agent_ahead("resume: catch up", move |agents| Box::pin(async move { agents.catch_up(family).await }))
                 .await?;
         }
         let Some(PullFrom { remote, after, last, .. }) = self.pull_from(family) else {

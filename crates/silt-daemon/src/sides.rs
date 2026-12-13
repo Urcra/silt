@@ -30,6 +30,9 @@ pub(crate) struct Role {
     pub(crate) side: Side,
     /// The way to the other side.
     pub(crate) other: Reach,
+    /// The way to the other side's queue of views, which it takes first:
+    /// for what a person waits on there, as a resume's catch-up.
+    pub(crate) other_ahead: Reach,
     pub(crate) log: LogHub,
     /// What the agent's side tells of its sessions.
     pub(crate) told: crate::activity::Told,
@@ -51,16 +54,17 @@ impl Role {
     /// loops' queues.
     pub(crate) fn pair(
         log: &LogHub,
-        agents: &mpsc::UnboundedSender<Event>,
-        files: &mpsc::UnboundedSender<Event>,
+        (agents, agents_views): (&mpsc::UnboundedSender<Event>, &mpsc::UnboundedSender<Event>),
+        (files, files_views): (&mpsc::UnboundedSender<Event>, &mpsc::UnboundedSender<Event>),
     ) -> (Self, Self) {
         let (told, behind) = (crate::activity::Told::default(), crate::activity::Behind::default());
         let asked = crate::files_queue::FilesQueues::default();
         let shown = crate::media::MediaFiles::default();
         let shared_with = crate::activity::Collaborators::default();
-        let role = |side, other: &mpsc::UnboundedSender<Event>| Self {
+        let role = |side, other: &mpsc::UnboundedSender<Event>, ahead: &mpsc::UnboundedSender<Event>| Self {
             side,
             other: Reach::new(other.clone()),
+            other_ahead: Reach::new(ahead.clone()),
             log: log.clone(),
             told: told.clone(),
             behind: behind.clone(),
@@ -69,7 +73,7 @@ impl Role {
             collaborators: shared_with.clone(),
             pulse: crate::pulse::Pulse::new(Some(side)),
         };
-        (role(Side::Agent, files), role(Side::Files, agents))
+        (role(Side::Agent, files, files_views), role(Side::Files, agents, agents_views))
     }
 }
 
@@ -224,6 +228,24 @@ impl Core {
         self.on_agent_holding(name, Some(family), job).await
     }
 
+    /// [`Self::on_agent`] ahead of what the agent's side has queued, as its
+    /// views are: for a step a person waits on, which mustn't wait behind
+    /// the agent's side's background work (#766).
+    pub(crate) async fn on_agent_ahead<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        job: impl for<'core> FnOnce(&'core mut Core) -> Doing<'core, T> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        match (self.side, &self.other_ahead) {
+            (Some(Side::Files), Some(agent)) => {
+                let done = agent.call(name, job).await?;
+                Box::pin(self.catch_up_with_store()).await?;
+                Ok(done)
+            }
+            _ => Ok(job(self).await),
+        }
+    }
+
     async fn on_agent_holding<T: Send + 'static>(
         &mut self,
         name: &'static str,
@@ -314,7 +336,8 @@ pub(crate) mod tests {
             log.join(Side::Files).await;
             log.wakes(Side::Agent, agent_events.clone()).await;
             log.wakes(Side::Files, files_events.clone()).await;
-            let (agents_role, files_role) = Role::pair(&log, &agent_events, &files_events);
+            let (agents_role, files_role) =
+                Role::pair(&log, (&agent_events, &agent_views.sender), (&files_events, &files_views.sender));
             let mut agent =
                 Core::load_behind(front.clone(), store.clone(), ActorId(1), data.path(), agent_events, Some(agents_role))
                     .await
