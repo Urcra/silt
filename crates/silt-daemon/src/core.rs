@@ -345,11 +345,6 @@ pub struct Core {
     /// Sync's work no one waits on, such as taking in a page of a first
     /// sync: taken only when nothing else is queued (#745).
     pub(crate) background: Views,
-    /// The families whose snapshot is due, taken one a turn once nothing
-    /// else is queued (#666).
-    pub(crate) snapshots_due: HashSet<FamilyId>,
-    /// Whether a job to take one of `snapshots_due` is in `background`.
-    pub(crate) snapshot_queued: bool,
     pub(crate) data_dir: PathBuf,
     /// The servers this machine is signed in to, the default first (ADR 0032).
     pub(crate) remotes: Vec<Remote>,
@@ -419,6 +414,8 @@ pub struct Core {
     pub(crate) kept_stats: crate::diff_kept::KeptStats,
     /// Families whose marks are being found off the turn (#710).
     pub(crate) marking: HashSet<FamilyId>,
+    /// The families whose snapshot is being written (#666).
+    pub(crate) snapshotting: HashSet<FamilyId>,
     /// Families whose stored digests don't say what the store holds.
     pub(crate) stale_digests: Vec<FamilyId>,
     /// Where deltas are appended, and what others appended is noticed
@@ -1090,6 +1087,7 @@ impl Core {
             waiting: crate::loading::Waiting::default(),
             kept_stats: crate::diff_kept::KeptStats::default(),
             marking: HashSet::new(),
+            snapshotting: HashSet::new(),
             stale_digests: Vec::new(),
             side,
             other,
@@ -1147,8 +1145,6 @@ impl Core {
             history_cache: Mutex::default(),
             views,
             background: Views::default(),
-            snapshots_due: HashSet::new(),
-            snapshot_queued: false,
             prelisted: None,
             listed_unchanged: None,
             first_captures: HashMap::new(),
@@ -3960,54 +3956,6 @@ impl Core {
         if self.side == Some(crate::log_hub::Side::Files) {
             return;
         }
-        // A process with one side has no loop to take it later.
-        if self.side.is_none() {
-            return self.snapshot_now(family_id).await;
-        }
-        let Some((covered, outdated)) = self.families.snapshotted(&family_id) else {
-            return;
-        };
-        let due = outdated
-            || self
-                .families
-                .loaded(&family_id)
-                .is_some_and(|family| family.log_len() >= covered + load::SNAPSHOT_EVERY || family.marks_reader().is_some());
-        if !due {
-            return;
-        }
-        // A snapshot takes as long as its family is long: it's taken once
-        // nothing else is queued, not in the turn of the delta that made it
-        // due, as a resume's are (#666).
-        self.snapshots_due.insert(family_id);
-        self.queue_snapshot();
-    }
-
-    fn queue_snapshot(&mut self) {
-        if self.snapshot_queued || self.snapshots_due.is_empty() {
-            return;
-        }
-        self.snapshot_queued = self
-            .background
-            .sender
-            .send(Event::Job { name: "memory: snapshot", job: Box::new(|core: &mut Core| Box::pin(core.take_due_snapshot())) })
-            .is_ok();
-    }
-
-    async fn take_due_snapshot(&mut self) {
-        self.snapshot_queued = false;
-        // Behind whatever was queued since, such as a first sync's pages.
-        let waiting = self.background.receiver.len() + self.views.receiver.len();
-        if waiting == 0
-            && let Some(family_id) = self.snapshots_due.iter().next().copied()
-        {
-            self.snapshots_due.remove(&family_id);
-            self.snapshot_now(family_id).await;
-        }
-        self.queue_snapshot();
-    }
-
-    /// Saves the family's snapshot now if it's due.
-    async fn snapshot_now(&mut self, family_id: FamilyId) {
         let draining = |session: &&crate::sessions::Session| self.draining.contains(&session.record.session_id);
         if self.sessions.iter().filter(draining).any(|session| session.family == family_id) {
             return;
@@ -4031,11 +3979,53 @@ impl Core {
         if !outdated && family.log_len() < covered + load::SNAPSHOT_EVERY {
             return;
         }
-        match load::save_snapshot(&self.store, family_id, family).await {
-            Ok(covers) => {
-                self.families.set_snapshotted(&family_id, covers);
+        // A process with one side has no loop to hear the write end.
+        if self.side.is_none() {
+            match load::save_snapshot(&self.store, family_id, family).await {
+                Ok(covers) => self.families.set_snapshotted(&family_id, covers),
+                Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
             }
-            Err(error) => warn!(%error, family = %family_id, "could not save a snapshot of the family"),
+            return;
+        }
+        if self.snapshotting.contains(&family_id) {
+            return;
+        }
+        let (covers, taken) = match load::take_snapshot(family) {
+            Ok(taken) => taken,
+            Err(error) => return warn!(%error, family = %family_id, "could not take a snapshot of the family"),
+        };
+        // A long family's snapshot takes long to write, as one projected for
+        // its first resume here, whole: it's written off the turn (#666).
+        self.snapshotting.insert(family_id);
+        let store = self.store.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let stored = load::store_snapshot(&store, family_id, covers, &taken)
+                .await
+                .inspect_err(|error| warn!(%error, family = %family_id, "could not save a snapshot of the family"))
+                .is_ok();
+            let taken = Box::new(taken);
+            let _ = events.send(Event::Done(Box::new(crate::off_core::Done::Snapshotted {
+                family: family_id,
+                covers,
+                taken,
+                stored,
+            })));
+        });
+    }
+
+    pub(crate) fn snapshot_written(&mut self, family_id: FamilyId, covers: usize, taken: &silt_log::TakenSnapshot, stored: bool) {
+        self.snapshotting.remove(&family_id);
+        if !stored {
+            return;
+        }
+        self.families.set_snapshotted(&family_id, covers);
+        let read = load::file_reader(&self.store);
+        // Its files are as stored only while nothing changed since.
+        if let Some(family) = self.families.loaded_mut(&family_id)
+            && family.log_len() == covers
+        {
+            family.snapshot_stored(taken, read);
         }
     }
 

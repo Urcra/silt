@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use silt_git::Repo;
-use silt_log::{BaseText, Delta, Family, ReadCovered, ReadFile, SNAPSHOT_FORMAT, is_readable_format, snapshot_files};
+use silt_log::{
+    BaseText, Delta, Family, ReadCovered, ReadFile, SNAPSHOT_FORMAT, TakenSnapshot, is_readable_format, snapshot_files,
+};
 use silt_store::{DeltaReader, Snapshot, Store};
 use silt_types::{BlobHash, DeltaId, FamilyId};
 use tracing::warn;
@@ -194,13 +196,30 @@ pub(crate) fn apply_stored(family: &mut Family, stored: Vec<Delta>, bases: &mut 
 /// Saves the family's projection, its files' new states first; returns how
 /// much of its log it covers.
 pub(crate) async fn save_snapshot(store: &Store, family_id: FamilyId, family: &mut Family) -> Result<usize, CoreError> {
+    let (covers, taken) = take_snapshot(family)?;
+    store_snapshot(store, family_id, covers, &taken).await?;
+    family.snapshot_stored(&taken, file_reader(store));
+    Ok(covers)
+}
+
+/// The family's snapshot, to store with [`store_snapshot`], and how much of
+/// its log it covers.
+pub(crate) fn take_snapshot(family: &mut Family) -> Result<(usize, TakenSnapshot), CoreError> {
     let covers = family.log_len();
     let taken = family.snapshot().map_err(CoreError::Encode)?;
+    Ok((covers, taken))
+}
+
+pub(crate) async fn store_snapshot(
+    store: &Store,
+    family_id: FamilyId,
+    covers: usize,
+    taken: &TakenSnapshot,
+) -> Result<(), CoreError> {
     let snapshot = Snapshot { format: SNAPSHOT_FORMAT, covers: covers as u64, data: taken.data.clone() };
     let states: Vec<&[u8]> = taken.files.iter().map(|file| file.data.as_slice()).collect();
     store.put_snapshot_with_states(family_id, &snapshot, &states).await?;
-    family.snapshot_stored(&taken, file_reader(store));
-    Ok(covers)
+    Ok(())
 }
 
 /// A family rebuilt from its stored deltas, starting from `snapshot` when it

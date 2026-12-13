@@ -17,6 +17,8 @@ pub(crate) enum Done {
     Counted(Box<(crate::diff_kept::Counting, Option<crate::diff_kept::Counted>)>),
     /// The marks of the deltas a family's snapshot covers were found.
     Marked { family: silt_types::FamilyId, covered: usize, marks: Option<Box<silt_log::Marks>> },
+    /// A family's snapshot was written to the store, or couldn't be.
+    Snapshotted { family: silt_types::FamilyId, covers: usize, taken: Box<silt_log::TakenSnapshot>, stored: bool },
 }
 
 impl Core {
@@ -61,6 +63,7 @@ impl Core {
                     held.give_marks(covered, *marks);
                 }
             }
+            Done::Snapshotted { family, covers, taken, stored } => self.snapshot_written(family, covers, &taken, stored),
         }
     }
 }
