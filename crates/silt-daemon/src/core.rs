@@ -3975,7 +3975,7 @@ impl Core {
         let Some(family) = self.families.loaded_mut(&family_id) else {
             return;
         };
-        if !outdated && family.log_len() < covered + load::SNAPSHOT_EVERY {
+        if !outdated && !load::snapshot_due(covered, family.log_len()) {
             return;
         }
         match load::save_snapshot(&self.store, family_id, family).await {

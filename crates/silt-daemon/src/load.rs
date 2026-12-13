@@ -14,6 +14,16 @@ use crate::core::{CoreError, RepoBases};
 /// Deltas recorded since a family's last snapshot before it gets a new one.
 pub(crate) const SNAPSHOT_EVERY: usize = 1000;
 
+/// Whether a family of `len` deltas, whose stored snapshot covers the first
+/// `covered`, is due a new one: once `SNAPSHOT_EVERY` are new, or a tenth of
+/// what it covers for a long family. A snapshot is rewritten whole, and the
+/// longest family's was 25 MB written for each thousand deltas, the one that
+/// fell due in a resume's lease taking half a second of it; a tenth more to
+/// replay at its next load is a few tens of milliseconds.
+pub(crate) fn snapshot_due(covered: usize, len: usize) -> bool {
+    len >= covered + SNAPSHOT_EVERY.max(covered / 10)
+}
+
 /// A family as the store holds it.
 #[derive(Debug)]
 pub(crate) enum Loaded {
@@ -236,6 +246,15 @@ mod tests {
     use silt_log::MemoryFiles;
 
     use super::*;
+
+    #[test]
+    fn a_long_familys_snapshot_is_rewritten_once_a_tenth_of_it_is_new() {
+        assert!(!snapshot_due(0, 999));
+        assert!(snapshot_due(0, 1_000));
+        assert!(snapshot_due(5_000, 6_000), "a short family as before");
+        assert!(!snapshot_due(100_000, 104_000), "4% new");
+        assert!(snapshot_due(100_000, 110_000));
+    }
 
     #[test]
     fn a_long_familys_states_are_looked_up_a_few_spread_over_it() {
