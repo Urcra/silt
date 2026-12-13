@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use silt_crdt::InodeId;
 use silt_types::{BlobHash, DeltaId};
 
-use super::{FileState, FileView};
 use super::snapshot::TakenSnapshot;
+use super::{FileState, FileView};
 
 /// Reads files' states, kept apart from their family's snapshot, by their
 /// hashes: an answer for each, `None` for one not found. Many are read in
@@ -105,7 +105,9 @@ impl FilesApart {
         for some in stored.chunks(READ_AHEAD_AT_ONCE) {
             let hashes: Vec<BlobHash> = some.iter().map(|(hash, _)| *hash).collect();
             for ((_, index), bytes) in some.iter().zip(reader(&hashes)) {
-                read[*index] = bytes.and_then(|bytes| postcard::from_bytes::<FileState>(&bytes).ok()).map(|state| FileApart(Box::new(state)));
+                read[*index] = bytes
+                    .and_then(|bytes| postcard::from_bytes::<FileState>(&bytes).ok())
+                    .map(|state| FileApart(Box::new(state)));
             }
         }
         read

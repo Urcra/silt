@@ -171,7 +171,7 @@ fn count_apart(changes: Vec<ChangeToRead>, root: Option<&Path>, blobs: &BlobStor
 /// A diff's changes counted off the turn: read already, or to read there.
 enum Changes {
     Read(Vec<ChangeToRead>),
-    Later(LaterChanges),
+    Later(Box<LaterChanges>),
 }
 
 /// Where counted stats are kept across restarts: a diff's counts are the

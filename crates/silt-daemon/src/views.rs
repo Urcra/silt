@@ -751,33 +751,36 @@ impl Core {
         let mut entries = Vec::with_capacity(compared.len() + changed.len());
         for compared in compared {
             while let Some(read) = changed.next_if(|read| read.path() < compared.path()) {
-                entries.push(Later::Read(read));
+                entries.push(Later::Read(Box::new(read)));
             }
             entries.push(Later::ToRead(compared));
         }
-        entries.extend(changed.map(Later::Read));
+        entries.extend(changed.map(|read| Later::Read(Box::new(read))));
         let listed = &entries[..first.min(entries.len())];
-        let now = listed.iter().filter_map(|entry| if let Later::ToRead(compared) = entry { Some(compared.clone()) } else { None });
+        let now =
+            listed.iter().filter_map(|entry| if let Later::ToRead(compared) = entry { Some(compared.clone()) } else { None });
         let mut read_now = self.changes_compared(family, before, after, None, hidden, now.collect()).into_iter();
         let first: Vec<ChangeToRead> = listed
             .iter()
             .filter_map(|entry| match entry {
-                Later::Read(read) => Some(read.clone()),
+                Later::Read(read) => Some(read.as_ref().clone()),
                 Later::ToRead(_) => read_now.next(),
             })
             .collect();
-        let inodes: Vec<InodeId> =
-            entries.iter().filter_map(|entry| if let Later::ToRead(compared) = entry { Some(compared.inode) } else { None }).collect();
+        let inodes: Vec<InodeId> = entries
+            .iter()
+            .filter_map(|entry| if let Later::ToRead(compared) = entry { Some(compared.inode) } else { None })
+            .collect();
         ToCount::Later {
             first,
-            later: LaterChanges {
+            later: Box::new(LaterChanges {
                 files: family.files_apart(&inodes),
                 entries,
                 before: before.clone(),
                 after: after.clone(),
                 hidden: hidden.cloned(),
                 blobs: self.store.blobs().clone(),
-            },
+            }),
         }
     }
 
@@ -895,11 +898,14 @@ impl Compared {
 pub(crate) enum ToCount {
     Ready(Vec<ChangeToRead>),
     /// Its first page read, and the whole of it to read off the turn.
-    Later { first: Vec<ChangeToRead>, later: LaterChanges },
+    Later {
+        first: Vec<ChangeToRead>,
+        later: Box<LaterChanges>,
+    },
 }
 
 enum Later {
-    Read(ChangeToRead),
+    Read(Box<ChangeToRead>),
     ToRead(Compared),
 }
 
@@ -922,12 +928,13 @@ impl LaterChanges {
 
     pub(crate) fn read(self) -> Vec<ChangeToRead> {
         let Self { files, entries, before, after, hidden, blobs } = self;
-        let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.as_ref().is_some_and(|hidden| hidden.contains(id));
+        let seen =
+            |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.as_ref().is_some_and(|hidden| hidden.contains(id));
         let mut states = files.read().into_iter();
         entries
             .into_iter()
             .map(|entry| match entry {
-                Later::Read(read) => read,
+                Later::Read(read) => *read,
                 Later::ToRead(Compared { inode, old_path, new_path }) => {
                     let state = states.next().flatten();
                     let at = |vv: &VersionVector| state.as_ref().and_then(|state| state.view_where(|id| seen(vv, id)));
@@ -1256,7 +1263,10 @@ fn unread(view: Option<&FileView>, source: impl FnOnce() -> Option<DeltaId>) -> 
 }
 
 /// What's noted of the first of `hashes` this machine didn't keep.
-fn not_kept_file<const N: usize>(blobs: &silt_store::BlobStore, hashes: [Option<BlobHash>; N]) -> Option<silt_proto::view::NotKeptFile> {
+fn not_kept_file<const N: usize>(
+    blobs: &silt_store::BlobStore,
+    hashes: [Option<BlobHash>; N],
+) -> Option<silt_proto::view::NotKeptFile> {
     let note = hashes.into_iter().flatten().find_map(|hash| blobs.not_kept(hash))?;
     Some(silt_proto::view::NotKeptFile { size: note.size, from: note.from, here: note.here })
 }

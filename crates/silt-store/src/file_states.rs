@@ -53,9 +53,10 @@ impl FileStates {
                 let places = vec!["?"; batch.len()].join(",");
                 let mut statement =
                     connection.prepare_cached(&format!("SELECT hash, data FROM file_states WHERE hash IN ({places})"))?;
-                let rows = statement.query_map(rusqlite::params_from_iter(batch.iter().map(|&index| hashes[index].0.as_slice())), |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(batch.iter().map(|&index| hashes[index].0.as_slice())), |row| {
+                        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?;
                 rows.collect::<rusqlite::Result<std::collections::HashMap<Vec<u8>, Vec<u8>>>>()
             });
             let found = found.unwrap_or_default();
