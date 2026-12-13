@@ -114,6 +114,16 @@ impl Marks {
         marks
     }
 
+    /// Holds what it decoded at its length: decoding grew it to up to
+    /// twice that (ADR 0199).
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.touches.shrink_to_fit();
+        self.commits.shrink_to_fit();
+        for thread in self.threads.values_mut() {
+            thread.prompts.shrink_to_fit();
+        }
+    }
+
     /// Takes in the next delta of the log.
     pub fn record(&mut self, delta: &Delta) {
         let thread = self.threads.entry(delta.thread).or_default();
