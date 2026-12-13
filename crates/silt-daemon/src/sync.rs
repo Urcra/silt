@@ -234,9 +234,26 @@ impl Core {
         self.drive_pushes_after(None).await;
     }
 
+    /// Whether sync is under way, which the tick drives: a push in flight,
+    /// a family its server holds more of, or a server neither listed nor
+    /// failed yet, as its listing tells what's behind.
+    pub(crate) fn syncing(&self) -> bool {
+        if self.remotes.is_empty() {
+            return false;
+        }
+        let unlisted = |server: &String| !self.listed_from.contains(server) && !self.sync_errors.contains_key(server);
+        self.remotes.iter().any(|remote| unlisted(&remote.config.url))
+            || self.syncs.values().any(ClientSync::pushing)
+            || self
+                .pulls
+                .server_seq
+                .iter()
+                .any(|(family, _)| self.pulls.behind(*family, self.syncs.get(family).map_or(0, ClientSync::pulled)))
+    }
+
     /// Asks for the pushes due when a log grew since this was last asked:
     /// what was just recorded goes now, not at the next tick, which is
-    /// seconds away at rest (ADR 0201).
+    /// seconds away at rest (#780).
     pub(crate) async fn push_what_grew(&mut self) {
         if self.log.grew().await && !self.remotes.is_empty() {
             self.ask_to_push();

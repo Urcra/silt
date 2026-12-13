@@ -106,7 +106,7 @@ struct State {
     /// takes in from the store meanwhile.
     new: HashSet<FamilyId>,
     /// Whether any family's log grew since [`LogHub::grew`] was last asked:
-    /// what syncs it has something to push (ADR 0201).
+    /// what syncs it has something to push (#780).
     grew: bool,
 }
 
