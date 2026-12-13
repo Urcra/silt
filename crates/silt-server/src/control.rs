@@ -920,7 +920,7 @@ mod tests {
     fn a_report_names_the_threads_whose_agent_changed_or_went() {
         let working = report(AgentState::Working, None, 0);
         let other = AgentReport { thread: ThreadId(8), ..report(AgentState::Idle, None, 0) };
-        assert_eq!(reported_changes(&[], &[working.clone()]), vec![ThreadId(7)], "newly running");
+        assert_eq!(reported_changes(&[], std::slice::from_ref(&working)), vec![ThreadId(7)], "newly running");
         assert_eq!(reported_changes(&[working.clone(), other.clone()], &[working.clone(), other.clone()]), vec![], "unchanged");
         let asking = report(AgentState::AwaitingPermission, Some(1), 0);
         assert_eq!(reported_changes(&[working.clone(), other.clone()], &[asking, other]), vec![ThreadId(7)], "asks now");
