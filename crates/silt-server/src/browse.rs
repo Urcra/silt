@@ -126,7 +126,7 @@ pub(crate) struct Browsed {
     documents: std::sync::Mutex<HashMap<(ThreadId, silt_types::ArtifactId), Arc<silt_log::page::Documents>>>,
 }
 
-type ThreadEntries = Arc<Vec<(DeltaId, HistoryEntry)>>;
+pub(crate) type ThreadEntries = Arc<Vec<(DeltaId, HistoryEntry)>>;
 
 impl Browsed {
     pub(crate) fn new(log: Vec<Delta>) -> Self {
@@ -2144,7 +2144,7 @@ pub(crate) fn short(id: DeltaId) -> String {
 pub(crate) struct SeenThread {
     pub(crate) thread: ThreadId,
     pub(crate) family: FamilyId,
-    pub(crate) entries: Vec<(DeltaId, HistoryEntry)>,
+    pub(crate) entries: ThreadEntries,
     pub(crate) comments: Vec<silt_log::Comment>,
     pub(crate) me: String,
 }
@@ -2206,7 +2206,7 @@ pub(crate) async fn seen_thread(server: &Server, user: UserId, selector: &str) -
     Ok(SeenThread {
         thread: row.id,
         family: row.family,
-        entries: entries(log, row.id),
+        entries: browsed.entries(row.id),
         comments: comments_in(log, row.id),
         me: readable.me.clone(),
     })
@@ -2238,8 +2238,12 @@ pub(crate) async fn comments(
     let row = readable.row(&id)?;
     let browsed = readable.of(&server, row).await;
     let log = &browsed.log;
-    let history = entries(log, row.id);
     let comments = comments_in(log, row.id);
+    // The thread's history as kept until its family changes, and only for
+    // a comment on a message: worked out again at each call, it was most
+    // of a long thread's comments (#782).
+    let history =
+        comments.iter().any(|comment| matches!(comment.target, CommentTarget::Message { .. })).then(|| browsed.entries(row.id));
     let commented: BTreeSet<silt_types::ArtifactId> = comments
         .iter()
         .filter_map(|comment| match comment.target {
@@ -2271,11 +2275,14 @@ pub(crate) async fn comments(
                 resolved: comment.resolved,
                 sent: comment.sent,
                 location: match comment.target {
-                    CommentTarget::Message { delta } => {
-                        history.iter().find(|(from, _)| *from == delta).map_or(CommentLocation::Unknown, |(_, entry)| {
-                            CommentLocation::Entry { index: entry.index, excerpt: entry.text.chars().take(120).collect() }
-                        })
-                    }
+                    CommentTarget::Message { delta } => history
+                        .iter()
+                        .flat_map(|history| history.iter())
+                        .find(|(from, _)| *from == delta)
+                        .map_or(CommentLocation::Unknown, |(_, entry)| CommentLocation::Entry {
+                            index: entry.index,
+                            excerpt: entry.text.chars().take(120).collect(),
+                        }),
                     CommentTarget::Page { artifact, start, end } => docs.get(&artifact).map_or(CommentLocation::Unknown, |doc| {
                         silt_proto::edited::doc_comment_location(doc, artifact, &start, &end)
                     }),
