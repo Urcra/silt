@@ -193,18 +193,16 @@ impl Core {
             .into_iter()
             .filter(|family| remotes.contains_key(family))
             .partition(|family| self.pulls.behind(*family, self.syncs.get(family).map_or(0, ClientSync::pulled)));
-        // The families used a moment ago first, then those with a checkout
-        // here, which are the ones a person goes on with on this machine,
-        // those with the most left to pull first: the longest to fetch when
-        // someone resumes one (#766). Then the rest, most recently used
-        // first. Read once each: they move while sorting.
-        let checked_out: HashSet<FamilyId> = self.checkouts.values().map(|checkout| checkout.family).collect();
+        // The families used a moment ago first, then those this machine
+        // already holds some of, the ones with the most left to pull first:
+        // the longest to fetch when someone resumes one, and most often a
+        // person's main work (#766). Then the families new here, as a new
+        // machine has only, most recently used first. Read once each: they
+        // move while sorting.
         behind.sort_by_cached_key(|family| {
             let unused = self.families.unused_for(family);
-            let left = checked_out.contains(family).then(|| {
-                let pulled = self.syncs.get(family).map_or(0, ClientSync::pulled);
-                self.pulls.server_seq.get(family).map_or(0, |seq| seq.saturating_sub(pulled))
-            });
+            let pulled = self.syncs.get(family).map_or(0, ClientSync::pulled);
+            let left = (pulled > 0).then(|| self.pulls.server_seq.get(family).map_or(0, |seq| seq.saturating_sub(pulled)));
             (unused >= USED_LATELY, left.is_none(), std::cmp::Reverse(left), unused)
         });
         behind.truncate(PULLS_CATCHING_UP.saturating_sub(catching_up));
