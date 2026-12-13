@@ -250,6 +250,7 @@ pub const MULTI_NEW_SYNCED: &str = "multi.new.synced";
 pub const MULTI_NEW_OPEN_SYNCED: &str = "multi.new.open.synced";
 pub const MULTI_NEW_MEMORY: &str = "multi.new.memory";
 pub const MULTI_LIVE: &str = "multi.live";
+pub const MULTI_NEW_THREAD: &str = "multi.new_thread";
 pub const MULTI_RESUME_CURRENT_SMALL: &str = "multi.resume.current.small";
 pub const MULTI_RESUME_CURRENT_TYPICAL: &str = "multi.resume.current.typical";
 pub const MULTI_RESUME_CURRENT_HEAVIEST: &str = "multi.resume.current.heaviest";
@@ -1319,6 +1320,14 @@ pub const BUDGETS: &[Budget] = &[
     Budget {
         name: MULTI_LIVE,
         measures: "a line A's agent writes, from its turn's end to another machine's open thread showing it, median of 10",
+        dev: millis(500),
+        cloud: millis(2_200),
+        ci: millis(1_300),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_NEW_THREAD,
+        measures: "a thread started on A, from `silt track` to another machine, running and caught up, listing it, median of 6",
         dev: millis(500),
         cloud: millis(2_200),
         ci: millis(1_300),

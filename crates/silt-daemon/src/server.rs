@@ -234,6 +234,7 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         core.stop_recordings();
         core.end_agents().await;
         core.tick().await;
+        core.snapshot_projected().await;
         core.keep_digests().await;
         if let Err(error) = core.store.checkpoint().await {
             warn!(%error, "could not copy the WAL into the database");
@@ -464,7 +465,11 @@ pub(crate) async fn turn(
         }
         Event::BlobFetched { hash, result } => core.blob_fetched(hash, result).await,
         Event::Done(done) => core.done(*done).await,
-        Event::Listed { server, listing, requested } => core.listed(&server, listing, requested).await,
+        Event::Listed { server, listing, requested, version } => {
+            core.note_listed_version(&server, version);
+            core.listed(&server, listing, requested).await;
+        }
+        Event::ThreadsMoved { server, version } => core.threads_moved(&server, version),
         Event::LeaveSent { server, heard } => core.leave_sent(&server, heard),
         Event::Departed { server } => {
             if let Err(error) = core.departed(&server, crate::core::now_ms(), true) {
@@ -544,6 +549,7 @@ fn label(event: &Event) -> String {
         Event::BlobFetched { .. } => "BlobFetched",
         Event::Done(_) => "Done",
         Event::Listed { .. } => "Listed",
+        Event::ThreadsMoved { .. } => "ThreadsMoved",
         Event::OrgPolicy { .. } => "OrgPolicy",
         Event::LeaveSent { .. } => "LeaveSent",
         Event::Departed { .. } => "Departed",

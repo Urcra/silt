@@ -17,6 +17,8 @@ use crate::homes::Home;
 use crate::remote::{Remote, RemoteError};
 
 const LISTING_INTERVAL: Duration = Duration::from_secs(3);
+/// How long a wait for a server's threads to move is asked to last.
+const THREADS_WAIT: Duration = Duration::from_secs(20);
 /// How often the deltas not on a server yet are counted, for the health
 /// line: it looks at every family.
 const UNPUSHED_LOOKED_AT_EVERY: Duration = Duration::from_secs(30);
@@ -133,13 +135,17 @@ impl Core {
         self.drive_blob_fetches();
         for remote in self.remotes.clone() {
             let server = remote.config.url.clone();
+            self.wait_for_threads(&remote);
             if self.last_listings.get(&server).is_none_or(|last| last.elapsed() >= LISTING_INTERVAL) {
                 let requested = Instant::now();
                 self.last_listings.insert(server.clone(), requested);
                 let events = self.events.clone();
                 tokio::spawn(async move {
-                    let listing = remote.listing().await.map_err(|error| error.to_string());
-                    let _ = events.send(Event::Listed { server: server.clone(), listing, requested });
+                    let (listing, version) = match remote.listing_versioned().await {
+                        Ok((listing, version)) => (Ok(listing), version),
+                        Err(error) => (Err(error.to_string()), None),
+                    };
+                    let _ = events.send(Event::Listed { server: server.clone(), listing, requested, version });
                     // The server's org policy, with each listing (ADR 0065, ADR 0172).
                     let org = remote.org().await;
                     if let Err(RemoteError::Refused(silt_proto::ErrorReply::Departed)) = org {
@@ -160,6 +166,64 @@ impl Core {
         }
         self.ask_to_push();
         self.drive_pulls();
+    }
+
+    /// Keeps a wait under way for the server's threads to move past those
+    /// last listed, once a listing said which version that was: a thread
+    /// made on another machine is then listed here at once, not at the next
+    /// listing, seconds later. A server that keeps no version is never
+    /// waited on.
+    fn wait_for_threads(&mut self, remote: &Remote) {
+        let server = &remote.config.url;
+        let Some(after) = self.listed_versions.get(server).copied() else {
+            return;
+        };
+        if !self.waiting_listings.insert(server.clone()) {
+            return;
+        }
+        let (remote, events, server) = (remote.clone(), self.events.clone(), server.clone());
+        tokio::spawn(async move {
+            let version = remote.threads_moved(after, THREADS_WAIT).await.ok().flatten();
+            let _ = events.send(Event::ThreadsMoved { server, version });
+        });
+    }
+
+    /// Notes the server's version of its threads a listing came with.
+    pub(crate) fn note_listed_version(&mut self, server: &str, version: Option<u64>) {
+        match version {
+            Some(version) => {
+                let known = self.listed_versions.entry(server.to_owned()).or_insert(version);
+                *known = (*known).max(version);
+                if let Some(remote) = self.remotes.iter().find(|remote| remote.config.url == server).cloned() {
+                    self.wait_for_threads(&remote);
+                }
+            }
+            None => {
+                self.listed_versions.remove(server);
+            }
+        }
+    }
+
+    /// A wait for the server's threads ended: lists the server at once if
+    /// they moved, and waits again. One that failed, or a server that keeps
+    /// no version, waits again only once a listing says which it's at.
+    pub(crate) fn threads_moved(&mut self, server: &str, version: Option<u64>) {
+        self.waiting_listings.remove(server);
+        let known = self.listed_versions.get(server).copied();
+        match (version, known) {
+            (Some(version), Some(known)) if version > known => {
+                self.last_listings.remove(server);
+                self.drive_sync();
+            }
+            (Some(_), Some(_)) => {
+                if let Some(remote) = self.remotes.iter().find(|remote| remote.config.url == server).cloned() {
+                    self.wait_for_threads(&remote);
+                }
+            }
+            _ => {
+                self.listed_versions.remove(server);
+            }
+        }
     }
 
     /// Starts the pulls that are due: a wait for what's new of each family

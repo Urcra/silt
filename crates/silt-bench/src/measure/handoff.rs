@@ -22,7 +22,7 @@ use crate::budgets::{
     APP_REAL_MR, IDLE_SIGNED_IN, IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_REACH,
     MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_OPEN_SYNCED, MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL,
     MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED,
-    MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
+    MULTI_NEW_THREAD, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
     MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
     MULTI_SWITCH, Measured, median,
 };
@@ -39,6 +39,7 @@ const DAY_LINES: usize = 2_000;
 const DAY_OTHER_LINES: usize = 200;
 const DAY_OTHERS: usize = 20;
 const LIVE_PROBES: usize = 10;
+const NEW_THREADS: usize = 6;
 const SWITCHES: usize = 3;
 /// How often the desktop app's All machines asks each other machine for
 /// its threads (ADR 0136), and for how long it's measured.
@@ -106,6 +107,11 @@ pub async fn measure(silt: &Path, root: &Path, fixtures: &Path, profile: &Profil
     }
     eprintln!("silt-bench: live lines from A to B: {lags:.1?}");
     out.push((MULTI_LIVE, Measured::Time(median(lags).expect("probed"))));
+    let mut new = Vec::new();
+    for probe in 0..NEW_THREADS {
+        new.push(super::multi::new_thread(&a, &b, root, probe).await?);
+    }
+    out.push((MULTI_NEW_THREAD, Measured::Time(median(new).expect("probed"))));
 
     // C catches up unmeasured, then A records a turn on each thread and
     // stops, and C takes them over with B, which held them, gone.
