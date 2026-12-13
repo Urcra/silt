@@ -335,4 +335,49 @@ mod tests {
         let two = thread(OTHER, "org/repo", None, Some(ThreadId(1)));
         assert!(!sees(facts(vec![(1, one), (2, two)]), 1));
     }
+
+    /// A room of the family holding a file made on `THREAD` and a fork of it.
+    fn forked_room() -> Room {
+        use silt_crdt::{InodeKind, Parent};
+        use silt_log::{Author, Content, Family};
+        let mut family = Family::new();
+        let mut write = |thread: u128, parents: Frontier, op: Op| {
+            let delta = family.delta(silt_types::ActorId(1), ThreadId(thread), Author::User, 0, parents, op);
+            family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+            delta
+        };
+        let file = Op::Create {
+            kind: InodeKind::File,
+            parent: Parent::Root,
+            name: "a.rs".into(),
+            content: Content::Empty,
+            executable: false,
+        };
+        let made = write(1, Frontier::root(), file);
+        let forked = write(2, Frontier::single(made.span.last()), Op::Fork { from: ThreadId(1) });
+        let mut room = Room::new(1);
+        room.push(vec![made]).expect("pushes");
+        room.push(vec![forked]).expect("pushes");
+        room
+    }
+
+    #[test]
+    fn a_family_read_whole_has_one_view_whatever_threads_join_it() {
+        let room = forked_room();
+        let both = Viewer::seeing([ThreadId(1), ThreadId(2)]);
+        assert_eq!(both.view_of(7, &room), both.whole_view());
+        assert!(both.reads_whole(7, room.deltas().iter().map(|delta| delta.thread)));
+    }
+
+    #[test]
+    fn reading_part_of_a_family_or_all_of_it_changes_the_view() {
+        let room = forked_room();
+        let whole = Viewer::seeing([ThreadId(1), ThreadId(2)]).view_of(7, &room);
+        // The fork hidden, as a private one, or the source's taken away.
+        let part = Viewer::seeing([ThreadId(1)]).view_of(7, &room);
+        assert_ne!(part, whole, "access taken away, and given");
+        let nothing = Viewer::seeing([]).view_of(7, &room);
+        assert_eq!(nothing, view_hash(std::iter::empty(), std::iter::empty()));
+        assert_ne!(nothing, whole, "seeing none of it is not reading it whole");
+    }
 }
