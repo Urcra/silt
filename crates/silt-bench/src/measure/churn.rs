@@ -95,6 +95,11 @@ pub async fn measure(
         turn: None,
         behind: format!("/api/threads/{}/behind", started_session.thread),
     };
+    let tab_asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tab = std::env::var_os("SILT_BENCH_CHANGES_OPEN").map(|_| {
+        let (events, url, thread) = (api.events(), url.as_str().unwrap_or_default().to_owned(), started_session.thread.to_string());
+        tokio::spawn(changes_open(events, url, thread, tab_asked.clone()))
+    });
     let checkout = Instant::now();
     let git = Command::new("git")
         .args(["checkout", "-q", "other"])
@@ -147,6 +152,13 @@ pub async fn measure(
     let (prompt, tool) = ui.turn.take().ok_or_else(|| fail("the agent's turn gave nothing"))??;
     let longest = person_wait.max(ui.longest);
     let settled = person.max(agent_settled);
+    if let Some(tab) = tab {
+        tab.abort();
+        if let Ok(Err(error)) = tab.await {
+            return Err(error);
+        }
+        eprintln!("silt-bench: the open Changes tab asked for its stats {} times", tab_asked.load(std::sync::atomic::Ordering::Relaxed));
+    }
     let longest_events = home.request(&Request::LongestEvents { reset: false })?;
     let longest_events: Vec<LongestEvent> =
         serde_json::from_value(longest_events).or_raise(|| BenchError("the daemon's longest events don't read".into()))?;
@@ -165,6 +177,50 @@ pub async fn measure(
         (CHURN_FILES_EVENT, Measured::Time(Duration::from_millis(files.ms))),
         (CHURN_MEMORY, Measured::Bytes(memory)),
     ])
+}
+
+/// The session's Changes tab left open, asking for its stats as the page
+/// does: again 100 ms after an answer still counting, else once the
+/// thread has new deltas (`diffStats.ts`, `bus.ts`).
+async fn changes_open(
+    events: String,
+    url: String,
+    thread: String,
+    asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<(), Exn<BenchError>> {
+    use futures_util::StreamExt;
+    let api = Api::new(&url)?;
+    let (socket, _) =
+        tokio_tungstenite::connect_async(events).await.or_raise(|| BenchError("cannot open the events socket".into()))?;
+    let heard = std::sync::Arc::new(tokio::sync::Notify::new());
+    let listening = tokio::spawn({
+        let (heard, thread) = (heard.clone(), thread.clone());
+        socket.for_each(move |message| {
+            if let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = message
+                && let Ok(event) = serde_json::from_str::<Value>(&text)
+                && event["event"] == "thread"
+                && event["thread"] == thread.as_str()
+            {
+                heard.notify_one();
+            }
+            std::future::ready(())
+        })
+    });
+    let stats = format!("/api/threads/{thread}/diff/stats?limit=300");
+    let result = async {
+        loop {
+            let (answer, _) = api.get(&stats).await?;
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if answer["counting"] == true {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } else {
+                heard.notified().await;
+            }
+        }
+    }
+    .await;
+    listening.abort();
+    result
 }
 
 /// A repository on `main`, and a branch `other` that rewrites

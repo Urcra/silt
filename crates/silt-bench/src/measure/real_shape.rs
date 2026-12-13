@@ -449,6 +449,11 @@ impl Api {
         Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
+    /// The socket the page hears what changed on (ADR 0021).
+    pub(super) fn events(&self) -> String {
+        format!("{}/api/events?token={}", self.base.replacen("http", "ws", 1), self.token)
+    }
+
     pub(super) async fn time(&self, path: &str) -> Result<Duration, Exn<BenchError>> {
         let start = Instant::now();
         let (_, read) = self.get(path).await?;
