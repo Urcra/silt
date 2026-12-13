@@ -1,0 +1,1 @@
+- Opening a long thread whose family isn't loaded, its first page comes before the family is decoded: the loader reads the history from the snapshot's threads and graph alone, which a snapshot now keeps apart from its tree and files.
