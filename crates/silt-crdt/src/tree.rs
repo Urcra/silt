@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use silt_types::{ActorId, DeltaId, Lamport};
 
+use crate::VersionVector;
+
 mod move_log;
 
 use move_log::MoveLog;
@@ -84,7 +86,7 @@ impl LogEntry {
 /// needs, without allocating a name for each.
 #[derive(Deserialize)]
 struct PlacementRef<'a> {
-    _parent: Parent,
+    parent: Parent,
     #[serde(borrow)]
     _name: &'a str,
     _placed_by: Stamp,
@@ -95,9 +97,9 @@ struct PlacementRef<'a> {
 #[derive(Deserialize)]
 struct LogEntryRef<'a> {
     stamp: Stamp,
-    _inode: InodeId,
+    inode: InodeId,
     #[serde(borrow)]
-    _target: PlacementRef<'a>,
+    target: PlacementRef<'a>,
     #[serde(borrow)]
     _previous: Option<PlacementRef<'a>>,
 }
@@ -263,6 +265,52 @@ impl FileTree {
         tree
     }
 
+    /// The paths of [`Self::at`] the version `version` holds, as
+    /// `self.at(|id| version.contains(id)).paths()`, without copying the
+    /// tree. A version holds each actor's deltas up to a lamport, so what
+    /// it leaves out of the log starts no earlier than the move log says
+    /// (`first_left_out`), and only the entries from there are read; what
+    /// replaying them changes is kept beside the tree's own placements. A
+    /// long family's tree holds every inode it ever made: copying it, and
+    /// reading its whole log, was most of a merge request's view (#700).
+    pub fn paths_at(&self, version: &VersionVector) -> BTreeMap<String, InodeId> {
+        let Some(from) = self.log.first_left_out(|actor| version.get(actor)) else {
+            return self.paths();
+        };
+        let held = |id: DeltaId| version.contains(id);
+        let kind = |inode: InodeId| held(inode.0).then(|| self.kinds.get(&inode).copied()).flatten();
+        let own = |entry: &LogEntry| {
+            held(entry.id())
+                && kind(entry.inode).is_some()
+                && match entry.target.parent {
+                    Parent::Dir(parent) => kind(parent).is_some(),
+                    Parent::Root | Parent::Trash => true,
+                }
+        };
+        let mut tail: Vec<LogEntry> = Vec::new();
+        self.log.for_each_from(from, |entry| {
+            if !tail.is_empty() || !own(entry) {
+                tail.push(entry.clone());
+            }
+        });
+        let mut view = Overlay { base: &self.placements, changed: HashMap::new() };
+        for entry in tail.iter().rev() {
+            view.changed.insert(entry.inode, entry.previous.clone());
+        }
+        for entry in &tail {
+            if held(entry.id()) && kind(entry.inode).is_some() && view.allowed(entry.inode, &entry.target, kind) {
+                view.changed.insert(entry.inode, Some(entry.target.clone()));
+            }
+        }
+        let placements =
+            view.base.iter().filter(|(inode, _)| !view.changed.contains_key(inode)).chain(
+                view.changed.iter().filter_map(|(inode, placement)| placement.as_ref().map(|placement| (inode, placement))),
+            );
+        let mut paths = BTreeMap::new();
+        self.collect_from(placements, Parent::Root, "", &mut paths);
+        paths
+    }
+
     /// [`Self::at`] by replaying the whole log, as it was done before.
     #[cfg(test)]
     fn at_by_replay(&self, contains: impl Fn(DeltaId) -> bool) -> FileTree {
@@ -411,9 +459,20 @@ impl FileTree {
     }
 
     fn collect_paths(&self, dir: Parent, prefix: &str, paths: &mut BTreeMap<String, InodeId>) {
+        self.collect_from(self.placements.iter(), dir, prefix, paths);
+    }
+
+    /// Lists the paths under `dir` that `placements` place there.
+    fn collect_from<'a>(
+        &self,
+        placements: impl Iterator<Item = (&'a InodeId, &'a Placement)>,
+        dir: Parent,
+        prefix: &str,
+        paths: &mut BTreeMap<String, InodeId>,
+    ) {
         let mut children: Children = HashMap::new();
         // A long family's trash holds most of what it ever made.
-        for (inode, placement) in self.placements.iter().filter(|(_, placement)| placement.parent != Parent::Trash) {
+        for (inode, placement) in placements.filter(|(_, placement)| placement.parent != Parent::Trash) {
             children.entry(placement.parent).or_default().push((placement.name.as_str(), placement.placed_by, *inode));
         }
         self.collect_under(&mut children, &[dir], prefix, paths);
@@ -543,6 +602,45 @@ fn conflict_name(name: &str, inode: InodeId, taken: &mut HashSet<String>) -> Str
 /// Each directory's entries: their names, and the inodes claiming them.
 type Children<'a> = HashMap<Parent, Vec<(&'a str, Stamp, InodeId)>>;
 
+/// A tree's placements with what a version's replay changed laid over
+/// them: `None` where it leaves an inode unplaced.
+struct Overlay<'a> {
+    base: &'a HashMap<InodeId, Placement>,
+    changed: HashMap<InodeId, Option<Placement>>,
+}
+
+impl Overlay<'_> {
+    fn get(&self, inode: InodeId) -> Option<&Placement> {
+        match self.changed.get(&inode) {
+            Some(changed) => changed.as_ref(),
+            None => self.base.get(&inode),
+        }
+    }
+
+    /// As [`FileTree::allowed`], over these placements and the kinds
+    /// `kind` tells.
+    fn allowed(&self, inode: InodeId, target: &Placement, kind: impl Fn(InodeId) -> Option<InodeKind>) -> bool {
+        let Parent::Dir(parent) = target.parent else {
+            return true;
+        };
+        if kind(parent) != Some(InodeKind::Dir) {
+            return false;
+        }
+        let bound = self.base.len() + self.changed.len();
+        let mut current = parent;
+        for _ in 0..=bound {
+            if current == inode {
+                return false;
+            }
+            match self.get(current).map(|placement| placement.parent) {
+                Some(Parent::Dir(up)) => current = up,
+                _ => return true,
+            }
+        }
+        false
+    }
+}
+
 /// Whether `name` may name a file or directory: no separators, no `.` or
 /// `..`, nothing git would treat as its own directory.
 pub fn is_valid_name(name: &str) -> bool {
@@ -594,6 +692,49 @@ mod tests {
             create(id(1, 3), InodeKind::Dir, Parent::Root, "docs"),
             mv(id(1, 4), id(1, 1), Parent::Dir(InodeId(id(1, 3))), "c.rs"),
         ])
+    }
+
+    /// A long family's tree, shaped as the real-shaped store's heaviest:
+    /// most of what it made is in the trash, its log is sealed in parts,
+    /// and a fork by another actor came last.
+    #[test]
+    fn a_long_familys_versions_list_the_paths_their_trees_do() {
+        let mut tree = FileTree::new();
+        let dir = id(1, 0);
+        tree.apply(&create(dir, InodeKind::Dir, Parent::Root, "src")).expect("applies");
+        let mut lamport = 1;
+        let mut kept = Vec::new();
+        for n in 0..6_000u64 {
+            let file = id(1, lamport);
+            tree.apply(&create(file, InodeKind::File, Parent::Dir(InodeId(dir)), &format!("f{n}.rs"))).expect("applies");
+            lamport += 1;
+            if n % 50 == 0 {
+                kept.push(file);
+            } else {
+                tree.apply(&TreeEvent { id: id(1, lamport), op: TreeOp::Delete { inode: InodeId(file) } }).expect("applies");
+                lamport += 1;
+            }
+            if n % 1_000 == 0 {
+                tree.seal();
+            }
+        }
+        let forked = lamport;
+        for n in 0..20u64 {
+            tree.apply(&create(id(2, lamport), InodeKind::File, Parent::Dir(InodeId(dir)), &format!("fork{n}.rs")))
+                .expect("applies");
+            lamport += 1;
+            tree.apply(&mv(id(1, lamport), kept[n as usize], Parent::Root, &format!("moved{n}.rs"))).expect("applies");
+            lamport += 1;
+        }
+        tree.seal();
+        for version in [
+            [(ActorId(1), Lamport(u64::MAX))].into_iter().collect::<VersionVector>(),
+            [(ActorId(1), Lamport(forked)), (ActorId(2), Lamport(u64::MAX))].into_iter().collect(),
+            [(ActorId(1), Lamport(forked))].into_iter().collect(),
+            [(ActorId(1), Lamport(forked / 2)), (ActorId(2), Lamport(forked + 10))].into_iter().collect(),
+        ] {
+            assert_eq!(tree.paths_at(&version), tree.at(|id| version.contains(id)).paths(), "{version:?}");
+        }
     }
 
     #[test]
@@ -885,6 +1026,56 @@ mod tests {
                 proptest::prop_assert_eq!(rewound.paths(), replayed.paths());
                 proptest::prop_assert_eq!(&rewound.placements, &replayed.placements);
                 proptest::prop_assert_eq!(kinds(&rewound), kinds(&replayed));
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_versions_paths_are_its_trees_without_copying_it(
+            ops in proptest::collection::vec((0u8..4, 0u8..3, 0u8..16, 0u8..16, 0u8..3, 1u64..60, 0u8..8), 1..60),
+            held in proptest::collection::vec(proptest::option::of(0u64..60), 3),
+        ) {
+            let mut tree = FileTree::new();
+            let mut inodes: Vec<InodeId> = Vec::new();
+            let mut used = HashSet::new();
+            for (index, (kind, actor, inode, parent, name, lamport, seal)) in ops.into_iter().enumerate() {
+                let id = id(u128::from(actor) + 1, lamport * 64 + index as u64);
+                if !used.insert(id) {
+                    continue;
+                }
+                let dirs: Vec<InodeId> = inodes.iter().copied().filter(|inode| tree.kind(*inode) == Some(InodeKind::Dir)).collect();
+                let parent = match usize::from(parent) % (dirs.len() + 1) {
+                    0 => Parent::Root,
+                    at => Parent::Dir(dirs[at - 1]),
+                };
+                let name = NAMES[usize::from(name)];
+                let chosen = inodes.get(usize::from(inode) % inodes.len().max(1)).copied();
+                let event = match (kind, chosen) {
+                    // A move of a directory may put it inside itself, which
+                    // replaying refuses; a move of one in the trash restores it.
+                    (1 | 3, Some(inode)) => TreeEvent { id, op: TreeOp::Move { inode, parent, name: name.into() } },
+                    (2, Some(inode)) => TreeEvent { id, op: TreeOp::Delete { inode } },
+                    _ => {
+                        let kind = if inode % 2 == 0 { InodeKind::Dir } else { InodeKind::File };
+                        TreeEvent { id, op: TreeOp::Create { kind, parent, name: name.into() } }
+                    }
+                };
+                if tree.apply(&event).is_ok() && matches!(event.op, TreeOp::Create { .. }) {
+                    inodes.push(InodeId(id));
+                }
+                if seal == 0 {
+                    tree.seal();
+                }
+            }
+            let version: VersionVector = held
+                .iter()
+                .enumerate()
+                .filter_map(|(actor, held)| held.map(|held| (ActorId(actor as u128 + 1), Lamport(held * 64 + 63))))
+                .collect();
+            let whole: VersionVector = (1..=3).map(|actor| (ActorId(actor), Lamport(u64::MAX))).collect();
+            for version in [version, whole, VersionVector::default()] {
+                proptest::prop_assert_eq!(tree.paths_at(&version), tree.at(|id| version.contains(id)).paths());
             }
         }
     }

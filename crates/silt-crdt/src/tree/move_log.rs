@@ -7,7 +7,11 @@ use serde::de::{SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{LogEntry, LogEntryRef, Stamp};
+use std::collections::HashMap;
+
+use silt_types::{ActorId, Lamport};
+
+use super::{InodeId, LogEntry, LogEntryRef, Parent, Stamp};
 
 #[derive(Clone, Default)]
 pub(super) struct MoveLog {
@@ -21,6 +25,38 @@ pub(super) struct MoveLog {
     index: Vec<(Stamp, usize)>,
     /// The entries after them, decoded.
     open: Vec<LogEntry>,
+    /// What says which entries a version holds without reading them.
+    bounds: Bounds,
+}
+
+/// Each actor's first and last stamp in the log, and the earliest entry
+/// naming an inode or a directory stamped after it, as only a peer's
+/// delta could: what a version leaves out of the log is told from these
+/// and its version vector, without reading the entries (#700).
+#[derive(Clone, Default)]
+struct Bounds {
+    actors: HashMap<ActorId, (Lamport, Lamport)>,
+    ahead: Option<Stamp>,
+}
+
+impl Bounds {
+    fn note(&mut self, entry: &LogEntry) {
+        self.note_parts(entry.stamp, entry.inode, entry.target.parent);
+    }
+
+    fn note_parts(&mut self, stamp: Stamp, inode: InodeId, parent: Parent) {
+        let Stamp(lamport, actor) = stamp;
+        let (first, last) = self.actors.entry(actor).or_insert((lamport, lamport));
+        *first = (*first).min(lamport);
+        *last = (*last).max(lamport);
+        let parent = match parent {
+            Parent::Dir(parent) => Some(Stamp::from(parent.0)),
+            Parent::Root | Parent::Trash => None,
+        };
+        if Stamp::from(inode.0) > stamp || parent.is_some_and(|parent| parent > stamp) {
+            self.ahead = Some(self.ahead.map_or(stamp, |ahead| ahead.min(stamp)));
+        }
+    }
 }
 
 impl MoveLog {
@@ -30,11 +66,13 @@ impl MoveLog {
         let mut rest = sealed;
         let mut last = None;
         let mut index = Vec::with_capacity(len / INDEXED_EVERY + 1);
+        let mut bounds = Bounds::default();
         for at in 0..len {
             let (entry, after) = postcard::take_from_bytes::<LogEntryRef<'_>>(rest)?;
             if last.is_some_and(|last| entry.stamp <= last) {
                 return Err(postcard::Error::DeserializeBadEncoding);
             }
+            bounds.note_parts(entry.stamp, entry.inode, entry.target.parent);
             if at % INDEXED_EVERY == 0 {
                 index.push((entry.stamp, sealed.len() - rest.len()));
             }
@@ -42,7 +80,7 @@ impl MoveLog {
             rest = after;
         }
         let used = sealed.len() - rest.len();
-        Ok(Self { sealed: sealed[..used].to_vec(), sealed_len: len, sealed_last: last, index, open: Vec::new() })
+        Ok(Self { sealed: sealed[..used].to_vec(), sealed_len: len, sealed_last: last, index, open: Vec::new(), bounds })
     }
 
     pub(super) fn len(&self) -> usize {
@@ -78,7 +116,21 @@ impl MoveLog {
     /// Adds an entry stamped after every other.
     pub(super) fn push(&mut self, entry: LogEntry) {
         debug_assert!(self.last().is_none_or(|last| entry.stamp > last), "the move log stays in stamp order");
+        self.bounds.note(&entry);
         self.open.push(entry);
+    }
+
+    /// The earliest stamp of an entry that a version, holding each actor's
+    /// deltas up to `version(actor)`, may leave out, or that names what it
+    /// leaves out; `None` when it holds the whole log. Every entry before
+    /// it is in the version, as are the inodes and directories it names.
+    pub(super) fn first_left_out(&self, version: impl Fn(ActorId) -> Option<Lamport>) -> Option<Stamp> {
+        let left_out = self.bounds.actors.iter().filter_map(|(actor, (first, last))| match version(*actor) {
+            None => Some(Stamp(*first, *actor)),
+            Some(held) if held < *last => Some(Stamp(held.next().max(*first), *actor)),
+            Some(_) => None,
+        });
+        left_out.chain(self.bounds.ahead).min()
     }
 
     /// Every entry, in stamp order, each decoded only while `visit` sees it.
@@ -89,7 +141,6 @@ impl MoveLog {
 
     /// The entries stamped at or after `lower`, in stamp order: the newest
     /// part of the log, decoding at most [`INDEXED_EVERY`] entries before it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "a view rewound from the tree as it is reads only these (#710)"))]
     pub(super) fn for_each_from(&self, lower: Stamp, mut visit: impl FnMut(&LogEntry)) {
         self.sealed_from(lower).for_each(|entry| visit(&entry));
         let start = self.open.partition_point(|entry| entry.stamp < lower);
@@ -141,7 +192,8 @@ impl MoveLog {
         let mut decoded = Vec::with_capacity(self.len());
         self.for_each_sealed(|entry| decoded.push(entry.clone()));
         decoded.append(&mut self.open);
-        *self = Self { open: decoded, ..Self::default() };
+        let bounds = std::mem::take(&mut self.bounds);
+        *self = Self { open: decoded, bounds, ..Self::default() };
     }
 
     /// The log as a snapshot stores it: every entry back to back, after
@@ -202,6 +254,7 @@ impl<'de> Deserialize<'de> for MoveLog {
                     if log.last().is_some_and(|last| entry.stamp <= last) {
                         return Err(serde::de::Error::custom("the move log is out of stamp order"));
                     }
+                    log.bounds.note(&entry);
                     log.open.push(entry);
                 }
                 Ok(log)
