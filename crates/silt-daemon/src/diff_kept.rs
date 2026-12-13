@@ -971,21 +971,24 @@ mod tests {
     fn an_agent_going_on_with_another_turn_at_once_has_nothing_counted_ahead_until_it_stops() {
         on_a_deep_stack(|| async {
             let mut pair = Pair::start().await;
-            pair.files.count_ahead_after = Duration::from_millis(50);
+            // Its wait runs out only when this test says.
+            pair.files.count_ahead_after = Duration::from_secs(3600);
             let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write it"}));
             pair.settle().await;
             tool_writes(&mut pair, "t1", "one.txt").await;
             let _stopped = pair.hook("Stop", json!({}));
             pair.settle().await;
+            let ended = pair.files.turns_of(pair.thread).expect("held");
             let _again = pair.hook("UserPromptSubmit", json!({"prompt": "go on"}));
             pair.settle().await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            pair.files.count_ahead_now(pair.thread, ended);
             pair.settle().await;
-            assert_eq!(pair.files.kept_stats.counted(), 0, "its next turn began before it was quiet a while");
+            assert_eq!(pair.files.kept_stats.counted(), 0, "its next turn began before the wait ran out");
 
             let _stopped = pair.hook("Stop", json!({}));
             pair.settle().await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let ended = pair.files.turns_of(pair.thread).expect("held");
+            pair.files.count_ahead_now(pair.thread, ended);
             pair.settle().await;
             assert_eq!(pair.files.kept_stats.counted(), 2, "counted once it stopped and stayed quiet");
         });
