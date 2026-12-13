@@ -188,10 +188,12 @@ async fn changes_open(
     thread: String,
     asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<(), Exn<BenchError>> {
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
     let api = Api::new(&url)?;
-    let (socket, _) =
-        tokio_tungstenite::connect_async(events).await.or_raise(|| BenchError("cannot open the events socket".into()))?;
+    let failed = || BenchError("cannot open the events socket".into());
+    let (mut socket, _) = tokio_tungstenite::connect_async(events).await.or_raise(failed)?;
+    let subscribe = serde_json::json!({ "subscribe": [format!("thread:{thread}")] }).to_string();
+    socket.send(tokio_tungstenite::tungstenite::Message::Text(subscribe.into())).await.or_raise(failed)?;
     let heard = std::sync::Arc::new(tokio::sync::Notify::new());
     let listening = tokio::spawn({
         let (heard, thread) = (heard.clone(), thread.clone());
