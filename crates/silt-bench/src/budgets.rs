@@ -270,6 +270,9 @@ pub const MULTI_POLL: &str = "multi.poll";
 pub const IDLE_SIGNED_IN: &str = "idle.signed_in";
 pub const IDLE_SIGNED_IN_WAKEUPS: &str = "idle.signed_in.wakeups";
 pub const MULTI_FORK: &str = "multi.fork";
+pub const MULTI_FORK_TURN: &str = "multi.fork.turn";
+pub const MULTI_MR_OPEN: &str = "multi.mr.open";
+pub const MULTI_MR_OPEN_SMALL: &str = "multi.mr.open.small";
 pub const MULTI_MR_REACH: &str = "multi.mr.reach";
 pub const MULTI_MR_VIEW: &str = "multi.mr.view";
 pub const APP_REAL_MR: &str = "app.real.mr";
@@ -1491,6 +1494,30 @@ pub const BUDGETS: &[Budget] = &[
         dev: millis(1_000),
         cloud: millis(4_300),
         ci: millis(2_600),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_FORK_TURN,
+        measures: "the slowest hook of an agent's first turn in the fork of a thread holding a whole 10,000-file project: a prompt, a file written and its tool's end every 300 ms for 3 s from the fork, and its end (#700)",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_MR_OPEN,
+        measures: "on C, opening a merge request from the heaviest thread's fork a second after its change was recorded (#700)",
+        dev: millis(200),
+        cloud: millis(870),
+        ci: millis(520),
+        status: Status::Pending(MULTI_MEASURED),
+    },
+    Budget {
+        name: MULTI_MR_OPEN_SMALL,
+        measures: "the same from the small thread's fork",
+        dev: millis(100),
+        cloud: millis(430),
+        ci: millis(260),
         status: Status::Pending(MULTI_MEASURED),
     },
     Budget {
