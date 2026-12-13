@@ -17,6 +17,8 @@ The marks a snapshot keeps (#710) were also held at up to twice their length: de
 
 **What's decoded to a known length is held at that length**, as ADR 0188 has the log and its fingerprints: the marks too.
 
+**A family's touches are held in 32 bytes each, not 80.** The marks keep, for each delta that changed a file, its ids and the file; two of those are ids whose actor is a 16-byte `u128`. A family has few actors, so each touch names them by their place in a list the marks keep. They're encoded as the touches they stand for, so the snapshot's format doesn't change.
+
 ## Consequences
 Measured in #767's pull request.
 - A file read again and again without being edited, such as one a page shows while its diff is scrolled, is decoded each time it's read. Decoding one state takes microseconds to a few milliseconds for a large text; reading every file of a diff already decoded each once.
