@@ -1010,7 +1010,7 @@ export function MergeRequest({ id }: { id: string }) {
                 <>
                   Changes{' '}
                   <span className="font-mono text-fg-2">
-                    {files.length} {files.length === 1 ? 'file' : 'files'}
+                    {fileCount.toLocaleString()} {fileCount === 1 ? 'file' : 'files'}
                   </span>
                 </>
               ),
