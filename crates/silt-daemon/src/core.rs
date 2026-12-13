@@ -460,11 +460,18 @@ pub struct Core {
     /// Whether what's asked of a checkout waits until after the event that
     /// asked, as in a daemon, rather than being done as it's asked.
     pub(crate) defers_files: bool,
+    /// How long an agent stays quiet after a turn before its thread's
+    /// Changes are counted ahead (ADR 0206).
+    pub(crate) count_ahead_after: Duration,
     /// Hooks whose marks and answers wait for what they asked of their
     /// checkouts.
     pub(crate) parked: HashMap<crate::files_queue::Waited, crate::capture::Parked>,
     /// Whether the mark just recorded asked what git did during its tool.
     pub(crate) git_asked: bool,
+    /// Threads whose agent's turn ended in this turn, to count ahead once
+    /// the turn ends, behind whatever it asked of their checkouts, as a
+    /// hook's wait (ADR 0206).
+    pub(crate) counts_ahead: Vec<(CheckoutId, ThreadId)>,
     /// What recovery forks this daemon made, for `silt auth status`.
     pub(crate) recoveries: Vec<String>,
     /// The families a recovery was last asked for, and when.
@@ -1114,8 +1121,10 @@ impl Core {
             front,
             files,
             defers_files: false,
+            count_ahead_after: crate::diff_kept::COUNT_AHEAD_AFTER,
             parked: HashMap::new(),
             git_asked: false,
+            counts_ahead: Vec::new(),
             recoveries: Vec::new(),
             recovering: HashMap::new(),
             recovered: Vec::new(),
@@ -1229,7 +1238,7 @@ impl Core {
         }
         if let Request::DiffStats { thread, turn, to_turn, base, hide_git, hide_others, page } = request {
             let hide = Hide { git: hide_git, others: hide_others };
-            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, reply);
+            return self.diff_stats_asked(&thread, TurnRange { turn, to_turn }, base.as_deref(), hide, page, Some(reply));
         }
         if let Request::OnServer { server, asking } = request {
             let server = server.trim_end_matches('/').to_owned();

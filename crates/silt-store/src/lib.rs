@@ -3,6 +3,7 @@ mod adopted;
 mod blobs;
 mod chunks;
 mod delta_reader;
+mod diff_counts;
 mod file_states;
 mod folder_dirs;
 mod folder_files;
@@ -28,6 +29,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 pub use adopted::{Adopted, NotKept, not_kept};
 pub use blobs::{Blob, BlobStore, ChunkError, Chunked, KeptFile, READ_TOUCH, hash_file};
 pub use delta_reader::{DeltaReader, Deltas, DeltasAt, Pages, RawDeltas, StoredPage};
+pub use diff_counts::{DiffCounts, KeptCount};
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
 pub use histories::StoredHistory;
@@ -419,6 +421,8 @@ pub struct Store {
     /// Families' files' states, kept apart from their snapshots (ADR 0116,
     /// ADR 0151).
     file_states: FileStates,
+    /// What diffs counted, by the pair of texts (ADR 0206).
+    diff_counts: DiffCounts,
     /// Reads stored deltas off the pool, as a log is read when first needed.
     delta_reader: DeltaReader,
     watch: Arc<tokio::sync::Mutex<Watch>>,
@@ -494,6 +498,7 @@ impl Store {
             pool,
             blobs: BlobStore::with_rows(dir.join("blobs"), dir.join("silt.sqlite")),
             file_states: FileStates::new(dir.join("silt.sqlite"), dir.join("files")),
+            diff_counts: DiffCounts::new(dir.join("silt.sqlite")),
             delta_reader: DeltaReader::new(dir.join("silt.sqlite")),
             watch: Arc::new(tokio::sync::Mutex::new(watch)),
             records: Arc::default(),
@@ -512,6 +517,7 @@ impl Store {
             pool: SqlitePoolOptions::new().max_connections(4).connect_lazy_with(self.options.clone()),
             blobs: BlobStore::with_rows(self.dir.join("blobs"), database.clone()),
             file_states: FileStates::new(database.clone(), self.dir.join("files")),
+            diff_counts: DiffCounts::new(database.clone()),
             delta_reader: DeltaReader::new(database),
             watch: Arc::clone(&self.watch),
             records: Arc::clone(&self.records),
@@ -1828,34 +1834,9 @@ impl Store {
 
     /// [`Self::put_disk_file`] for many files, in one transaction.
     pub async fn put_disk_files(&self, checkout: CheckoutId, files: &[(&str, DiskFile)]) -> Result<(), StoreError> {
-        let encoded = files
-            .iter()
-            .map(|(path, file)| Ok((*path, postcard::to_allocvec(&file.inode)?, file, postcard::to_allocvec(&file.version)?)))
-            .collect::<Result<Vec<_>, StoreError>>()?;
+        let files: Vec<(&str, &DiskFile)> = files.iter().map(|(path, file)| (*path, file)).collect();
         let mut tx = self.write_transaction().await?;
-        for batch in encoded.chunks(ROWS_PER_INSERT) {
-            // Built at runtime: sqlx's macros take a fixed number of values.
-            let mut insert = sqlx::QueryBuilder::new(
-                "INSERT INTO disk_files (checkout_id, path, inode, hash, size, mtime_ns, executable, version) ",
-            );
-            insert.push_values(batch, |mut values, (path, inode, file, version)| {
-                values
-                    .push_bind(checkout.0)
-                    .push_bind(*path)
-                    .push_bind(inode.as_slice())
-                    .push_bind(file.hash.as_ref().map_or(&[][..], |hash| hash.0.as_slice()))
-                    .push_bind(i64::try_from(file.size).unwrap_or(i64::MAX))
-                    .push_bind(file.mtime_ns)
-                    .push_bind(file.executable)
-                    .push_bind(version.as_slice());
-            });
-            insert.push(
-                " ON CONFLICT (checkout_id, path) DO UPDATE SET inode = excluded.inode, hash = excluded.hash,
-                  size = excluded.size, mtime_ns = excluded.mtime_ns, executable = excluded.executable,
-                  version = excluded.version",
-            );
-            insert.build().execute(&mut *tx).await?;
-        }
+        put_disk_files_in(&mut tx, checkout, &files).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1885,12 +1866,24 @@ impl Store {
         let mut tx = self.write_transaction().await?;
         rows::insert_in(&mut tx, blobs).await?;
         append_deltas_in(&mut tx, family, deltas).await?;
+        // A run of files recorded goes in as few statements as it can: one a
+        // file was half of a large first scan's writes. A path again, or one
+        // no longer recorded, ends the run, so each keeps its order.
+        let (mut run, mut in_run): (Vec<(&str, &DiskFile)>, HashSet<&str>) = (Vec::new(), HashSet::new());
         for (path, file) in files {
+            if file.is_none() || in_run.contains(path) {
+                put_disk_files_in(&mut tx, checkout, &run).await?;
+                (run, in_run) = (Vec::new(), HashSet::new());
+            }
             match file {
-                Some(file) => put_disk_file_in(&mut tx, checkout, path, file).await?,
+                Some(file) => {
+                    in_run.insert(path);
+                    run.push((path, file));
+                }
                 None => remove_disk_file_in(&mut tx, checkout, path).await?,
             }
         }
+        put_disk_files_in(&mut tx, checkout, &run).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2218,6 +2211,43 @@ impl Store {
     }
 }
 
+/// Records `files` of `checkout`, as [`put_disk_file_in`] does each, a few
+/// hundred rows a statement. Each path must appear once.
+async fn put_disk_files_in(
+    connection: &mut sqlx::SqliteConnection,
+    checkout: CheckoutId,
+    files: &[(&str, &DiskFile)],
+) -> Result<(), StoreError> {
+    let encoded = files
+        .iter()
+        .map(|(path, file)| Ok((*path, postcard::to_allocvec(&file.inode)?, *file, postcard::to_allocvec(&file.version)?)))
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    for batch in encoded.chunks(ROWS_PER_INSERT) {
+        // Built at runtime: sqlx's macros take a fixed number of values.
+        let mut insert = sqlx::QueryBuilder::new(
+            "INSERT INTO disk_files (checkout_id, path, inode, hash, size, mtime_ns, executable, version) ",
+        );
+        insert.push_values(batch, |mut values, (path, inode, file, version)| {
+            values
+                .push_bind(checkout.0)
+                .push_bind(*path)
+                .push_bind(inode.as_slice())
+                .push_bind(file.hash.as_ref().map_or(&[][..], |hash| hash.0.as_slice()))
+                .push_bind(i64::try_from(file.size).unwrap_or(i64::MAX))
+                .push_bind(file.mtime_ns)
+                .push_bind(file.executable)
+                .push_bind(version.as_slice());
+        });
+        insert.push(
+            " ON CONFLICT (checkout_id, path) DO UPDATE SET inode = excluded.inode, hash = excluded.hash,
+              size = excluded.size, mtime_ns = excluded.mtime_ns, executable = excluded.executable,
+              version = excluded.version",
+        );
+        insert.build().execute(&mut *connection).await?;
+    }
+    Ok(())
+}
+
 async fn put_disk_file_in(
     connection: &mut sqlx::SqliteConnection,
     checkout: CheckoutId,
@@ -2525,6 +2555,57 @@ pub(crate) async fn put_snapshot_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disk_file(n: u64) -> DiskFile {
+        DiskFile {
+            inode: DeltaId::new(ActorId(1), Lamport(n)),
+            hash: Some(BlobHash([u8::try_from(n % 256).expect("a byte"); 32])),
+            size: n,
+            mtime_ns: i64::try_from(n).expect("small"),
+            executable: n.is_multiple_of(2),
+            version: Frontier::default(),
+        }
+    }
+
+    /// A capture's records of its files go in a run of rows a statement, and
+    /// a path again or one no longer recorded keeps its place in the order.
+    #[tokio::test]
+    async fn a_captures_records_are_kept_in_their_order_however_many() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path()).await.expect("opens");
+        let thread = ThreadId(11);
+        store
+            .create_thread(&ThreadRecord {
+                id: thread,
+                family: FamilyId(1),
+                repo_root: PathBuf::from("/repo"),
+                repo: "github.com/u/repo".into(),
+                created_ms: 1,
+                owner: String::new(),
+            })
+            .await
+            .expect("thread");
+        let checkout = store.add_checkout(thread, Path::new("/repo"), ActorId(5), false, 1).await.expect("checkout").id;
+        let names: Vec<String> = (0..1_200).map(|n| format!("src/f{n}.ts")).collect();
+        let files: Vec<(&str, Option<DiskFile>)> =
+            names.iter().zip(0..).map(|(path, n)| (path.as_str(), Some(disk_file(n)))).collect();
+        store.append_captured(FamilyId(1), &[], checkout, &files, &[]).await.expect("stores");
+        let again = [
+            ("src/f1.ts", Some(disk_file(5_001))),
+            ("src/f2.ts", None),
+            ("src/f1.ts", Some(disk_file(5_002))),
+            ("src/f2.ts", Some(disk_file(5_003))),
+            ("src/f3.ts", None),
+        ];
+        store.append_captured(FamilyId(1), &[], checkout, &again, &[]).await.expect("stores");
+        let kept = store.disk_files(checkout).await.expect("reads");
+        assert_eq!(kept.len(), 1_199);
+        assert_eq!(kept["src/f0.ts"], disk_file(0));
+        assert_eq!(kept["src/f1.ts"], disk_file(5_002), "the last record of a path in a batch");
+        assert_eq!(kept["src/f2.ts"], disk_file(5_003), "recorded again after it was removed");
+        assert!(!kept.contains_key("src/f3.ts"));
+        assert_eq!(kept["src/f1199.ts"], disk_file(1_199));
+    }
 
     /// A daemon's sides each read the records again when the count changes
     /// (ADR 0169): counted before its row was there, a write was read too

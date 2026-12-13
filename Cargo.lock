@@ -6395,6 +6395,7 @@ dependencies = [
  "futures-util",
  "if-addrs",
  "mdns-sd",
+ "memchr",
  "notify",
  "notify-debouncer-full",
  "postcard",
