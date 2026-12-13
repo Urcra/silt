@@ -962,32 +962,59 @@ fn names_len(change: &FileChange) -> u64 {
     10 + name(change.old_path.as_ref(), "a/") + name(change.new_path.as_ref(), "b/")
 }
 
-/// [`diff_stat`] of the change once its texts are read, or as counted
-/// before for the same bases.
-pub(crate) fn counted_stat(change: ChangeToRead, bases: &mut dyn BaseText) -> DiffStat {
-    let Some(key) = change.bases() else {
-        return diff_stat(&change.read(bases));
+/// [`diff_stat`] of each change once its texts are read, or as counted
+/// before for the same bases. What's known is looked up, and what's new
+/// kept, under one lock each: threads counting a diff's shares between
+/// them otherwise wait on each other for every file.
+pub(crate) fn counted_stats(changes: Vec<ChangeToRead>, bases: &mut dyn BaseText) -> Vec<DiffStat> {
+    let keys: Vec<Option<Sides>> = changes.iter().map(ChangeToRead::bases).collect();
+    let known: Vec<Option<Counts>> = {
+        let counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        keys.iter().map(|key| key.and_then(|key| counted.get(&key).copied())).collect()
     };
-    let known = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied();
-    if let Some(counts) = known {
-        // Its texts unread, so the same as either side's: only its header.
-        let mut stat = diff_stat(&change.change);
-        stat.added = counts.added;
-        stat.removed = counts.removed;
-        stat.size += counts.hunks.map_or(0, |hunks| names_len(&change.change) + hunks);
-        return stat;
+    let mut fresh = Vec::new();
+    let stats = changes
+        .into_iter()
+        .zip(keys)
+        .zip(known)
+        .map(|((change, key), known)| match (key, known) {
+            (Some(_), Some(counts)) => {
+                // Its texts unread, so the same as either side's: only its header.
+                let mut stat = diff_stat(&change.change);
+                stat.added = counts.added;
+                stat.removed = counts.removed;
+                stat.size += counts.hunks.map_or(0, |hunks| names_len(&change.change) + hunks);
+                stat
+            }
+            (Some(key), None) => {
+                let (stat, counts) = count_one(change.read(bases));
+                fresh.push((key, counts));
+                stat
+            }
+            (None, _) => diff_stat(&change.read(bases)),
+        })
+        .collect();
+    if !fresh.is_empty() {
+        let mut counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counted.len() + fresh.len() > COUNTED_AT_MOST {
+            counted.clear();
+        }
+        counted.extend(fresh);
     }
-    let change = change.read(bases);
+    stats
+}
+
+/// A change's stat, and what it counts paths aside.
+fn count_one(mut change: FileChange) -> (DiffStat, Counts) {
     let stat = diff_stat(&change);
-    let header = FileChange { old_text: String::new(), new_text: String::new(), ..change.clone() };
-    let hunks = (change.old_text != change.new_text)
-        .then(|| stat.size.saturating_sub(diff_stat(&header).size).saturating_sub(names_len(&change)));
-    let mut counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if counted.len() >= COUNTED_AT_MOST {
-        counted.clear();
-    }
-    counted.insert(key, Counts { added: stat.added, removed: stat.removed, hunks });
-    stat
+    let differ = change.old_text != change.new_text;
+    // Its header alone, without copying its texts.
+    let texts = (std::mem::take(&mut change.old_text), std::mem::take(&mut change.new_text));
+    let header = diff_stat(&change).size;
+    drop(texts);
+    let hunks = differ.then(|| stat.size.saturating_sub(header).saturating_sub(names_len(&change)));
+    let counts = Counts { added: stat.added, removed: stat.removed, hunks };
+    (stat, counts)
 }
 
 fn text_of(view: Option<FileView>, bases: &mut dyn BaseText) -> String {
@@ -1342,11 +1369,11 @@ mod tests {
         };
         // Added, removed, changed, and moved unchanged.
         for (old, new) in [(None, Some(3)), (Some(1), None), (Some(1), Some(2)), (Some(2), Some(2))] {
-            let first = counted_stat(change(old, new, ("src/a.rs", "src/a.rs")), &mut texts);
+            let first = counted_stats(vec![change(old, new, ("src/a.rs", "src/a.rs"))], &mut texts).remove(0);
             assert_eq!(first, diff_stat(&change(old, new, ("src/a.rs", "src/a.rs")).read(&mut texts)));
             // The same bases under other paths: their header differs, nothing else.
             let paths = ("lib/old/name.rs", "lib/new.rs");
-            let again = counted_stat(change(old, new, paths), &mut Unreadable);
+            let again = counted_stats(vec![change(old, new, paths)], &mut Unreadable).remove(0);
             assert_eq!(again, diff_stat(&change(old, new, paths).read(&mut texts)), "{old:?} to {new:?}");
         }
     }
