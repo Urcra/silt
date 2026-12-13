@@ -3,10 +3,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use silt_crdt::InodeId;
-use silt_log::{Applied, Base, ConvOp, Delta, FileView, LogError, Op};
+use silt_log::{Applied, Base, Delta, FileView, LogError, Op};
 use silt_proto::{Listing, ThreadInfo};
 use silt_redact::Redactor;
-use silt_store::{CheckoutId, SearchRow, Store, SyncState, ThreadRecord};
+use silt_store::{CheckoutId, Store, SyncState, ThreadRecord};
 use silt_sync::{ClientSync, Effect, Outcome};
 use silt_types::{BlobHash, DeltaId, FamilyId, ThreadId};
 use tracing::warn;
@@ -543,27 +543,6 @@ impl Core {
     /// what is already here.
     /// Applies deltas pulled outside the background sync, returning where
     /// they stopped as [`Self::apply_remote`] does.
-    /// What search finds of `deltas`: the entries of their agents' lines.
-    pub(crate) fn search_rows(&mut self, deltas: &[Delta]) -> Vec<SearchRow> {
-        let mut rows = Vec::new();
-        for delta in deltas {
-            if let Op::Conv(ConvOp::Native { .. }) = &delta.op {
-                for entry in crate::transcripts::all_entries(&mut self.index_transcripts, delta) {
-                    if let Some(body) = entry.indexed_text().filter(|text| !text.trim().is_empty()) {
-                        rows.push(SearchRow {
-                            thread: delta.thread,
-                            delta: delta.span.first(),
-                            kind: entry.kind().to_owned(),
-                            body,
-                            time_ms: delta.time_ms,
-                        });
-                    }
-                }
-            }
-        }
-        rows
-    }
-
     pub(crate) async fn apply_pulled(&mut self, family: FamilyId, deltas: Vec<Delta>) -> Result<Option<usize>, CoreError> {
         self.apply_remote(family, deltas).await
     }

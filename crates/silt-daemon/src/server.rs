@@ -454,11 +454,6 @@ pub(crate) async fn turn(
             core.finish_erasures().await;
             core.compact_if_worth_it().await;
         }
-        Event::IndexPending => {
-            if let Err(error) = core.index_pending().await {
-                warn!(%error, "could not write the search rows of pulled deltas; they're written at the next start");
-            }
-        }
         Event::Acp { thread, run, event } => core.acp_event(thread, run, event).await,
         Event::AgentProbed { agent, offered } => core.agent_probed(agent, offered),
         Event::Judged(judged) => core.judged(*judged).await,
@@ -565,7 +560,6 @@ fn label(event: &Event) -> String {
         Event::Snapshotted { .. } => "Snapshotted",
         Event::Drain { .. } => "Drain",
         Event::Compact => "Compact",
-        Event::IndexPending => "IndexPending",
         Event::Acp { .. } => "Acp",
         Event::AgentProbed { .. } => "AgentProbed",
         Event::Judged(_) => "Judged",
