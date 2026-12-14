@@ -770,10 +770,11 @@ mod tests {
         let limit = RecordLimit::from_bytes(1 << 20);
         let scanned = scan(dir.path(), "big.iso", None, None, limit, &blobs).expect("scans");
         assert!(matches!(scanned, Scan::Unrecorded { size: found, .. } if found == size), "{scanned:?}");
+        // Only in a process of its own, as nextest runs each test: beside
+        // others, as under `cargo test`, one streaming a gigabyte counts here.
         #[cfg(target_os = "linux")]
-        {
+        if std::env::var_os("NEXTEST").is_some() {
             let after = read_and_peak();
-            // Other tests read meanwhile, but nothing near the file's size.
             assert!(after.0 - before.0 < 1 << 30, "read {} bytes", after.0 - before.0);
             assert!(after.1 - before.1 < 256 << 20, "peak memory grew by {} bytes", after.1 - before.1);
         }

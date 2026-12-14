@@ -153,8 +153,13 @@ mod tests {
         assert_eq!(counts.read_many(&asked), wanted, "over several batches, one missing and one asked twice");
         assert_eq!(counts.reading_apart().read_many(&[key(3)]), vec![Some(kept[3].1)]);
 
-        // Written again a moment later, so it's the newest.
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Written again after the others, so it's the newest. The others are
+        // aged rather than waited past: a busy machine's clock may not move
+        // in a few milliseconds, or may step back.
+        counts
+            .writer
+            .with(|connection| connection.execute("UPDATE diff_counts SET written_ms = written_ms - 60000", []))
+            .expect("ages");
         counts.keep(&kept[..1]).expect("keeps again");
         assert_eq!(counts.prune(1).expect("prunes"), 2499, "those written longest ago go first");
         assert_eq!(counts.read_many(&[key(0), key(1)]), vec![Some(kept[0].1), None]);
