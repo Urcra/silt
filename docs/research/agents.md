@@ -60,7 +60,7 @@ Google moved most people from Gemini CLI to Antigravity CLI (`agy`) on 2026-06-1
 - **Rules and skills:** `GEMINI.md` and `AGENTS.md` in the workspace, `~/.gemini/GEMINI.md`; skills in `.agents/skills`, `~/.gemini/skills` and `~/.gemini/antigravity-cli/skills`.
 - **ACP:** `agy acp` answers a v2 `initialize` with v1, with `loadSession`, `session/resume`, modes `default`, `accept-edits` and `plan`, every model of the account, and sign-in methods for a Google account, Gemini Enterprise, a Gemini API key and Agent Platform. To a client whose v1 `clientCapabilities.auth.terminal` is `true` it also lists `terminal-login` (`"type": "terminal", "args": ["--login"]`): `agy acp --login` prints `Open this link in a browser to log in with Google:`, the link, and `Then paste the authorization code, or the full URL of the page you land on, and press Enter:`, and a refused code ends it with `couldn't log in: …`. It reads a v2 `initialize` as v1, so it never sees v2's `capabilities`, and refuses v2's `auth.terminal: {}` outright (`cannot unmarshal object … of type bool`); a second, v1 `initialize` on the same connection is answered. The ACP registry's `antigravity-acp` is a different server: a Python one on Antigravity's SDK, where `agy acp` is Go inside the CLI. Since 1.5.0, `agy acp` takes another prompt into a running turn, which the registry's server holds until the turn ends (steering-and-backgrounding.md).
 
-## Codex CLI 0.163.0
+## Codex CLI 0.163.0, and its paginated history to 0.177.4
 - **Layout:** `$CODEX_HOME` (default `~/.codex`; when set, the directory must already exist).
   - Rollouts are `sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl`, with the date and time in local time.
   - `session_index.jsonl` only holds thread names.
@@ -94,6 +94,13 @@ Google moved most people from Gemini CLI to Antigravity CLI (`agy`) on 2026-06-1
     - Paginated only: `item_completed{item}`.
   - **The model context is rebuilt from `response_item` lines; the UI transcript from `event_msg` lines.** Write both.
   - **`compacted{message, replacement_history?}`:** resume starts from the newest one only when it has a `replacement_history` (plus `window_number` and resume metadata). Otherwise the whole file is replayed.
+- **Migrated and compressed rollouts** (checked against `rust-v0.177.4`, `thread-store/src/local/rollout_migration.rs` and `rollout/src/compression.rs`, for #893):
+  - **`codex migrate-rollouts`** rewrites a legacy rollout into paginated history. A staged copy, `.<name>.paginated.tmp`, is projected into `thread_history_1.sqlite`, checked, then renamed over the original, which keeps its path and name. A journal, `rollout-migrations/<id>.pending`, lasts until it's done. Background migration is behind a feature flag, off by default.
+  - **The JSONL file is authoritative;** SQLite is a projection of it. `session_meta` stays first with the same `id` and `cwd`, and gains `history_mode: "paginated"`. Legacy `user_message`, `agent_message` and `agent_reasoning` events become `item_completed` items, and a turn without a start gets `task_started` and `task_complete` with `turn_id` `rollout-<n>`. The assistant's text stays a `message` response item, and is also an `AgentMessage` item, which the reader leaves aside so it isn't counted twice.
+  - **Compression** (behind `local_thread_store_compression`, off by default) replaces a rollout untouched for 7 days with `<name>.jsonl.zst` (zstd), never a live one; resuming it brings back the plain file. Silt doesn't list a `.jsonl.zst` rollout as a session, so a compressed session isn't offered for import until Codex brings it back (#906).
+  - **A rollout Silt recorded and Codex then migrated** has new bytes under the same name. Silt reads a growing transcript from where it stopped, so a session resumed after its rollout was migrated may be read again from a point in the rewritten file (#906).
+  - **Silt never writes into these:** the `.tmp` staged files, `rollout-migrations/`, the SQLite files, or a rollout Codex may have open. A restore writes a legacy rollout, which Codex resumes as legacy; its migration then skips it, as it has no SQLite row.
+  - `crates/silt-agents/src/codex.rs`'s `a_migrated_rollout_is_found_and_read_once` holds a migrated rollout, and `silt-fake-codex` writes paginated rollouts as current Codex does.
 - **Absolute paths** appear in:
   - `session_meta.cwd`, `turn_context.cwd` and the sandbox writable roots;
   - shell `function_call.arguments.workdir` and apply_patch inputs;

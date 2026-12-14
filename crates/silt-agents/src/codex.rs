@@ -862,6 +862,64 @@ mod tests {
         assert!(found[0].started_ms.is_some());
     }
 
+    /// A rollout as `codex migrate-rollouts` leaves it, and as current Codex
+    /// writes every new one: the same path and name, each record with an
+    /// `ordinal`, the prompt as an `item_completed` `UserMessage` item, and
+    /// the assistant's text both as a response item and as an
+    /// `AgentMessage` item. A compressed copy (`.jsonl.zst`) isn't a session.
+    #[test]
+    fn a_migrated_rollout_is_found_and_read_once() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let dir = home.path().join("sessions/2026/12/01");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        let lines = [
+            json!({"timestamp": "2026-12-01T09:00:00.000Z", "ordinal": 0, "type": "session_meta", "payload": {"session_id": id, "id": id, "timestamp": "2026-12-01T09:00:00.000Z", "cwd": "/w/repo", "originator": "codex_cli_rs", "cli_version": "0.177.4", "source": "cli", "history_mode": "paginated"}}),
+            json!({"timestamp": "t", "ordinal": 1, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "rollout-3", "started_at": 1_765_706_400, "model_context_window": null, "collaboration_mode_kind": "default"}}),
+            json!({"timestamp": "t", "ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "List the files"}]}}),
+            json!({"timestamp": "t", "ordinal": 3, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": id, "turn_id": "rollout-3", "item": {"type": "UserMessage", "id": "item-1", "content": [{"type": "text", "text": "List the files", "text_elements": []}]}, "completed_at_ms": 1_765_706_400_000_i64}}),
+            json!({"timestamp": "t", "ordinal": 4, "type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": "{\"command\":[\"ls\"]}", "call_id": "c1"}}),
+            json!({"timestamp": "t", "ordinal": 5, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "README.md\n"}}),
+            json!({"timestamp": "t", "ordinal": 6, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "README.md"}]}}),
+            json!({"timestamp": "t", "ordinal": 7, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": id, "turn_id": "rollout-3", "item": {"type": "AgentMessage", "id": "item-2", "content": [{"type": "Text", "text": "README.md"}]}, "completed_at_ms": 1_765_706_401_000_i64}}),
+            json!({"timestamp": "t", "ordinal": 8, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "rollout-3", "last_agent_message": "README.md"}}),
+            json!({"timestamp": "t", "ordinal": 9, "type": "compacted", "payload": {"message": "We listed files.", "replacement_history": []}}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let rollout = dir.join(format!("rollout-2026-12-01T09-00-00-{id}.jsonl"));
+        fs::write(&rollout, &text).expect("writes");
+        fs::write(dir.join(format!("rollout-2026-11-01T09-00-00-{id}.jsonl.zst")), b"\x28\xb5\x2f\xfd").expect("writes");
+
+        let found = on_disk_in(home.path());
+        assert_eq!(found.len(), 1, "one session, the plain rollout: {found:?}");
+        assert_eq!((found[0].id.as_str(), found[0].cwd.as_deref()), (id, Some(Path::new("/w/repo"))));
+        assert_eq!(transcript_in(home.path(), id), Some(rollout.clone()));
+        let discovered = discover_in(home.path(), Path::new("/w/repo"), 0, &[]).expect("found by its cwd");
+        assert_eq!((discovered.id.as_str(), discovered.transcript), (id, rollout));
+
+        let mut reader = CodexReader::default();
+        let (mut entries, mut marks) = (Vec::new(), Vec::new());
+        for line in text.lines() {
+            let read = reader.push(line);
+            entries.extend(read.entries);
+            marks.extend(read.marks);
+        }
+        let users: Vec<_> = entries.iter().filter(|entry| matches!(entry, Entry::User { .. })).collect();
+        assert_eq!(users, [&Entry::User { text: "List the files".into() }], "the prompt once");
+        let said: Vec<_> = entries.iter().filter(|entry| matches!(entry, Entry::Assistant { .. })).collect();
+        assert_eq!(said, [&Entry::Assistant { text: "README.md".into() }], "the reply once, not again from its item");
+        assert!(entries.contains(&Entry::Compaction { summary: Some("We listed files.".into()) }));
+        assert_eq!(
+            marks,
+            [
+                Mark::PromptSubmitted,
+                Mark::ToolStarted { tool_use_id: "c1".into(), tool: "shell".into() },
+                Mark::ToolFinished { tool_use_id: "c1".into() },
+                Mark::Stopped,
+            ]
+        );
+    }
+
     #[test]
     fn a_subagent_s_rollout_is_its_parent_s_side_transcript_not_a_session() {
         let home = tempfile::tempdir().expect("temp dir");
