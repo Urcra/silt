@@ -1133,6 +1133,7 @@ impl Core {
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         })
     }
 
@@ -1627,6 +1628,12 @@ impl Core {
         let title = run.tool_said.get(&permission.tool_call_id).map_or(permission.title.as_str(), |(title, _)| title.as_str());
         let silt = crate::presets::silt_tool(title).or_else(|| crate::presets::silt_tool(&permission.title));
         let asks = silt == Some("silt_ask");
+        // Silt asks the person for these itself, whatever the preset.
+        let preset = if silt.is_some_and(crate::presets::asks_person_itself) && preset != Preset::Plan {
+            Preset::FullAccess
+        } else {
+            preset
+        };
         let computer = crate::presets::computer_tool(title).or_else(|| crate::presets::computer_tool(&permission.title));
         let kind = silt
             .and_then(crate::presets::silt_tool_kind)
@@ -2263,6 +2270,7 @@ impl Core {
                     self.next_prompt(thread).await?;
                 }
                 self.hand_over_reports(thread).await?;
+                self.cloud_hand_over_news(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Failed(error)) => run.error = Some(crate::protocol::error_chain(&*error)),
             AcpEvent::Agent(silt_acp::Event::Milestone(_)) => {}
@@ -2930,6 +2938,7 @@ pub(crate) fn sandboxed(
         mcp.env.extend(prepared.env.iter().filter(|(name, _)| name.starts_with("SILT_RUN_")).cloned());
     }
     start.env = prepared.env;
+    start.deny_read = prepared.own_sign_in;
     if !prepared.missing.is_empty() {
         tracing::warn!(missing = ?prepared.missing, "credentials the workspace names had no secret to add");
     }
@@ -3290,6 +3299,7 @@ async fn ask_agent(
         sign_in_first: None,
         memory: None,
         instructions: None,
+        deny_read: Vec::new(),
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let handle = silt_acp::start(start, sender);

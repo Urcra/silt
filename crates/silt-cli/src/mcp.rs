@@ -10,8 +10,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use silt_agents::conventions::{self, Skill};
 use silt_daemon::protocol::{
-    ArtifactGuide, ArtifactPut, ArtifactRead, AskCheckout, AskInput, AskState, AskView, Askable, DesignSource, FileTouch,
-    HistoryHit, HistoryPage, InFlight, NewArtifact, Request, Response, SearchResult, TaskView,
+    ArtifactGuide, ArtifactPut, ArtifactRead, AskCheckout, AskInput, AskState, AskView, Askable, CloudApproval, CloudCallKind,
+    CloudCallState, CloudCallView, CloudInput, DesignSource, FileTouch, HistoryHit, HistoryPage, InFlight, NewArtifact, Request,
+    Response, SearchResult, TaskView,
 };
 use silt_daemon::{client, paths};
 
@@ -908,6 +909,23 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 let ask = text_arg(arguments, "ask")?;
                 self.ask_within(Request::AskTake { thread: Some(self.thread.clone()), ask }, REQUEST_TIMEOUT)
             }
+            "silt_cloud" => {
+                let call: CloudInput = serde_json::from_value(arguments.clone())
+                    .map_err(|error| format!("the call's arguments don't read: {error}"))?;
+                let view: CloudCallView = self.ask_within(Request::Cloud { thread: self.thread.clone(), call }, ASK_TIMEOUT)?;
+                cloud_text(&view)
+            }
+            "silt_cloud_send" => {
+                let (to, text) = (text_arg(arguments, "to")?, text_arg(arguments, "text")?);
+                let view: CloudCallView =
+                    self.ask_within(Request::CloudFollow { thread: self.thread.clone(), to, text }, ASK_TIMEOUT)?;
+                cloud_text(&view)
+            }
+            "silt_cloud_wait" => {
+                let to = text_arg(arguments, "to")?;
+                let view: CloudCallView = self.ask_within(Request::CloudWait { thread: self.thread.clone(), to }, ASK_TIMEOUT)?;
+                cloud_text(&view)
+            }
             "silt_research" => {
                 let question = text_arg(arguments, "question")?;
                 let effort: silt_research::Effort =
@@ -1058,6 +1076,62 @@ fn askable_text(agents: &[Askable]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A cloud call as its agent reads it: where it stands, and what to do next.
+fn cloud_text(call: &CloudCallView) -> Result<String, String> {
+    let what = match call.kind {
+        CloudCallKind::Start => format!("Cloud call {} ({}) in {}", call.id, call.title, call.cloud_name),
+        CloudCallKind::Send => format!("Follow-up {} to cloud call {}", call.id, call.of.as_deref().unwrap_or("?")),
+    };
+    let link = call.url.as_deref().map(|url| format!(" Its page: {url}.")).unwrap_or_default();
+    let thread =
+        call.thread.as_deref().map(|thread| format!(" Silt records it as thread {}.", short(thread))).unwrap_or_default();
+    let by = match call.approval {
+        Some(CloudApproval::Unattended) => " The workspace let it through without asking the person.",
+        Some(CloudApproval::Person) => " The person allowed it.",
+        None => "",
+    };
+    let said = call.words.as_deref().map(|words| format!(" They said: {words}")).unwrap_or_default();
+    let warned = if call.warnings.is_empty() { String::new() } else { format!(" Warnings: {}.", call.warnings.join("; ")) };
+    match call.state {
+        CloudCallState::Asking => Ok(format!(
+            "{what} waits for the person to allow it. Their answer comes to you by itself, or wait for it with \
+             silt_cloud_wait to=\"{}\".",
+            call.id
+        )),
+        CloudCallState::Starting => Ok(format!(
+            "{what} was allowed and is starting.{said} Its outcome comes to you by itself, or wait for it with silt_cloud_wait \
+             to=\"{}\".",
+            call.id
+        )),
+        CloudCallState::Running => {
+            let recorded = if call.thread.is_some() {
+                String::new()
+            } else {
+                " No thread records it yet: its turns come back only if the repository records cloud sessions in Silt.".to_owned()
+            };
+            Ok(format!(
+                "{what} is running.{by}{said}{link}{thread}{recorded}{warned} Read its next turn with silt_cloud_wait \
+                 to=\"{}\"; follow it up with silt_cloud_send to=\"{}\".",
+                call.id,
+                call.of.as_deref().unwrap_or(&call.id)
+            ))
+        }
+        CloudCallState::Ended => Ok(format!(
+            "{what}: the session's turn ended.{link}{thread} Its last message, from the cloud session, not your user:\n\n{}\n\n\
+             Follow it up with silt_cloud_send to=\"{}\".",
+            call.report.as_deref().filter(|report| !report.trim().is_empty()).unwrap_or("(it said nothing)"),
+            call.of.as_deref().unwrap_or(&call.id)
+        )),
+        CloudCallState::Refused => {
+            Err(format!("{what} was refused: {}.{said}", call.why.as_deref().unwrap_or("the person said no")))
+        }
+        CloudCallState::Failed => {
+            let held = if call.usage_limit { " Silt holds calls to that cloud for an hour; don't retry." } else { "" };
+            Err(format!("{what} failed: {}.{held}", call.why.as_deref().unwrap_or("no reason given")))
+        }
+    }
 }
 
 /// An ask as its agent reads it: the report once there is one, or how to

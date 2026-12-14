@@ -41,6 +41,30 @@ On a machine with `codex` 0.174 or later, signed in with ChatGPT, the web UI als
 
 When a thread stops to wait for approval or input, its turn ends with a note saying so. Continue it in an interactive client with `codex resume --cloud <id>`; Silt never answers for you. A usage limit or any other failure ends the turn with Codex's message, and Silt doesn't retry.
 
+## Let agents start and steer them
+An agent Silt runs can hand a whole task in its project to a cloud session, as it would ask another agent ([Agents asking other agents](asking-agents.md), [ADR 0217](../adr/0217-agents-start-and-steer-cloud-sessions.md)). The daemon runs your own `claude`, as **In the cloud** does, so this needs a machine where `claude` is signed in, and your sign-in never leaves it.
+- `silt_cloud` starts a session for the agent's project, from its GitHub remote at its current branch, with only the task it gives. It answers with the call's id and the session's link.
+- `silt_cloud_send` sends a session it started a follow-up, through `claude -p --cloud`, as you would.
+- `silt_cloud_wait` waits for what comes next: your answer, the start, or the session's next turn ending, whose last message it returns. Turns come back only from a repository set up as above.
+
+Each waits up to 50 seconds. What comes later, your answer or the start's outcome, reaches the agent by itself, as an ask's report does.
+
+**You allow each call.** Whatever the thread's permissions, a card in the thread asks you, naming the agent, the cloud and its vendor, the repository and branch, that it spends your plan, and the whole task or follow-up. **Allow once** starts it; **Refuse** tells the agent no, with your words if you give any. Only this machine's web UI answers it, on the machine or a phone paired with it. For an agent Silt runs, this card replaces the agent's own permission request for the tool, except on Plan. In the thread, each call shows as a card with its state, who let it through, the session's link and thread, and its last turn.
+
+**Rules,** in Settings › Workspaces, beside the ask rules. An org's policy can turn calls off, narrow them and lower the caps, but never opts you into the three marked *yours only*.
+
+| Rule | By default |
+|---|---|
+| Agents starting cloud sessions: Never or Allowed | Allowed, each call asking you |
+| Clouds they may start | Any: Claude Code on the web, for now. Antigravity's Remote Agents aren't one yet: starting one needs a terminal, and agy may stop to ask you something Silt never answers for you |
+| Without asking you (*yours only*) | No |
+| Agents of another vendor than the cloud's (*yours only*) | No: only Anthropic's agents start Claude Code sessions |
+| Asked agents may start them (*yours only*) | No |
+| Running at once, per thread | 2 |
+| Calls an hour, starts and follow-ups, on this machine | 10 |
+
+A call the rules refuse fails at once, with the reason, and nothing is started or asked. When `claude` says your plan's usage limit is reached, the call fails, and Silt refuses every call to that cloud for an hour, by any agent, rather than retrying. Each call is kept in `cloud_calls.json` in Silt's data folder, with the agent that made it and who let it through.
+
 ## Start Antigravity Remote Agents from the web UI
 > **Experimental, and untried on a real account.** Silt follows Antigravity's documented flags, but nobody has yet run it against an account with Remote Agents (#888). The parts marked *unverified* below are what that run would settle.
 

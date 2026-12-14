@@ -27,13 +27,15 @@ const methods: SignInAsked['methods'] = [
   { id: 'console-login', name: 'Anthropic Console', description: null, by_agent: false },
 ]
 
+const plain: SignInAsked = { methods, running: null, failed: null, sandboxed: false, asked_again: false }
+
 test('offers each way the agent lists to sign in, and says why the last one failed', async () => {
   const sent = posts()
   render(
     <SignInCard
       thread={THREAD}
       agent="Claude"
-      asked={{ methods, running: null, failed: 'the sign-in ended without signing Claude in: Invalid code' }}
+      asked={{ ...plain, failed: 'the sign-in ended without signing Claude in: Invalid code' }}
     />,
   )
   expect(screen.getByText('Claude needs you to sign in')).toBeInTheDocument()
@@ -52,7 +54,7 @@ test("shows the sign-in's page and takes the code it gives back", async () => {
     code_sent: false,
     tail: 'Paste code here if prompted >',
   }
-  render(<SignInCard thread={THREAD} agent="Claude" asked={{ methods, running, failed: null }} />)
+  render(<SignInCard thread={THREAD} agent="Claude" asked={{ ...plain, running }} />)
   const page = screen.getByRole('link', { name: 'Open claude.com' })
   expect(page).toHaveAttribute('href', running.link)
   expect(page).toHaveAttribute('target', '_blank')
@@ -73,16 +75,24 @@ test("shows a device flow's code to enter, and offers no link but https", () => 
     code_sent: false,
     tail: '',
   }
-  const { rerender } = render(<SignInCard thread={THREAD} agent="Copilot" asked={{ methods, running: device, failed: null }} />)
+  const { rerender } = render(<SignInCard thread={THREAD} agent="Copilot" asked={{ ...plain, running: device }} />)
   expect(screen.getByTestId('sign-in-code')).toHaveTextContent('WDJB-MJH7')
   expect(screen.getByText('Waiting for the sign-in to finish')).toBeInTheDocument()
   expect(screen.queryByLabelText('code from the sign-in page')).not.toBeInTheDocument()
   rerender(
-    <SignInCard
-      thread={THREAD}
-      agent="Copilot"
-      asked={{ methods, running: { ...device, link: 'javascript:alert(1)' }, failed: null }}
-    />,
+    <SignInCard thread={THREAD} agent="Copilot" asked={{ ...plain, running: { ...device, link: 'javascript:alert(1)' } }} />,
   )
   expect(screen.queryByRole('link')).not.toBeInTheDocument()
+})
+
+test('in the sandbox, says the sign-in is its own and that its commands can read it, and once why it asks again', () => {
+  posts()
+  const { rerender } = render(<SignInCard thread={THREAD} agent="Claude" asked={{ ...plain, sandboxed: true }} />)
+  expect(screen.getByText(/keeps a sign-in of its own, apart from your Claude's/)).toBeInTheDocument()
+  expect(screen.getByText(/can read this sign-in/)).toBeInTheDocument()
+  expect(screen.queryByText(/no longer does/)).not.toBeInTheDocument()
+  rerender(<SignInCard thread={THREAD} agent="Claude" asked={{ ...plain, sandboxed: true, asked_again: true }} />)
+  expect(screen.getByText(/used to keep a token for Claude in the sandbox, and no longer does/)).toBeInTheDocument()
+  rerender(<SignInCard thread={THREAD} agent="Claude" asked={plain} />)
+  expect(screen.queryByText(/can read this sign-in/)).not.toBeInTheDocument()
 })

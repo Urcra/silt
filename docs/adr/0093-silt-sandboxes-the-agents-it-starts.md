@@ -9,6 +9,7 @@
 - Amended by: [ADR 0104](0104-one-plugin-model.md): One plugin model, in WebAssembly, for Silt's plugins and everyone's
 - Amended by: [ADR 0106](0106-silt-s-sandbox-guards-against-an-eager-agent.md): Silt's sandbox guards against an eager agent, and the person reviews its work
 - Amended by: [ADR 0170](0170-a-person-may-hand-a-credential-to-the-agent.md): A person may hand a credential to the agent, which holds it
+- Amended by: [ADR 0215](0215-a-sandboxed-claude-signs-in-for-itself.md): A sandboxed Claude signs in for itself
 
 ## Context
 People want agents to work freely on everyday development and on devices, while:
