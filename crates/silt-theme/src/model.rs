@@ -671,6 +671,14 @@ fn closed<T>(
     }
 }
 
+/// Walks an object in key order, so warnings come in the same order whether or
+/// not serde_json's `preserve_order` is on in the build.
+fn by_key(map: &Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    entries.into_iter()
+}
+
 fn effects(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Effects {
     let mut effects = Effects::default();
     let Some(value) = value else { return effects };
@@ -678,7 +686,7 @@ fn effects(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Ef
         warn(warnings, path.to_owned(), "should be an object of effects; left out");
         return effects;
     };
-    for (key, value) in map {
+    for (key, value) in by_key(map) {
         let here = pointer(path, key);
         match key.as_str() {
             "texture" => effects.texture = closed(value, here, Texture::parse, Texture::NAMES, warnings),
@@ -697,7 +705,7 @@ fn chrome(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Chr
         warn(warnings, path.to_owned(), "should be an object of chrome styles; left out");
         return chrome;
     };
-    for (key, value) in map {
+    for (key, value) in by_key(map) {
         let here = pointer(path, key);
         match key.as_str() {
             "headers" => chrome.headers = closed(value, here, HeaderStyle::parse, HeaderStyle::NAMES, warnings),
@@ -721,7 +729,7 @@ fn icons(value: Option<&Value>, path: &str, warnings: &mut Vec<Warning>) -> Icon
         warn(warnings, path.to_owned(), "should be an object of icon settings; left out");
         return icons;
     };
-    for (key, value) in map {
+    for (key, value) in by_key(map) {
         let here = pointer(path, key);
         match key.as_str() {
             "style" => icons.style = closed(value, here, IconStyle::parse, IconStyle::NAMES, warnings),
@@ -739,7 +747,7 @@ fn icon_overrides(value: &Value, path: &str, warnings: &mut Vec<Warning>) -> BTr
         warn(warnings, path.to_owned(), "should be an object mapping icon names to SVG paths; left out");
         return overrides;
     };
-    for (key, value) in map {
+    for (key, value) in by_key(map) {
         let here = pointer(path, key);
         if !is_icon_name(key) {
             warn(warnings, here, "isn't an icon Silt has; ignored");
