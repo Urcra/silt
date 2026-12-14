@@ -604,6 +604,61 @@ impl Core {
         );
     }
 
+    /// The changes of a page of a whole thread's diff, from the files its
+    /// kept stats list in the diff's order: only the page's files are read.
+    /// Comparing every file the thread touched again for each page took as
+    /// long as its stats had, after them (#877). `None` unless the stats are
+    /// of the log as it is, and the files read are those they list.
+    pub(crate) fn kept_diff_page(
+        &self,
+        thread: ThreadId,
+        turns: TurnRange,
+        base: Option<&str>,
+        hide: Hide,
+        page: &crate::protocol::FilePage,
+    ) -> Option<Vec<ChangeToRead>> {
+        let asked = Asked {
+            thread,
+            turn: turns.turn,
+            to_turn: turns.to_turn,
+            base: base.map(str::to_owned),
+            hide: (hide.git, hide.others),
+        };
+        let kept = self.kept_stats.kept.get(&asked)?;
+        let listed = kept.answer.1.as_ref()?;
+        let family = self.families.get(&kept.family)?;
+        let from = whole_from(family, thread, &asked)?;
+        if kept.from.as_ref() != Some(&from) {
+            return None;
+        }
+        let same_last = match kept.len.checked_sub(1) {
+            None => true,
+            Some(at) => family.log_since(at)?.first().map(|delta| delta.span) == kept.last,
+        };
+        let added_no_diff = family.log_since(kept.len).is_some_and(|added| added.iter().all(changes_no_diff));
+        if !same_last || kept.len > family.log_len() || !added_no_diff || kept.at.elapsed() >= KEPT_FOR {
+            return None;
+        }
+        let (stats, _) = &*kept.answer.0;
+        let end = page.offset.saturating_add(page.limit).min(listed.len());
+        let start = page.offset.min(end);
+        let to = family.graph().version_vector(&family.thread_head(thread));
+        let view = family.thread_view(thread);
+        let tree = view.tree();
+        let compared = listed[start..end]
+            .iter()
+            .map(|listed| Compared {
+                inode: listed.inode,
+                old_path: listed.old_path.clone(),
+                new_path: (tree.kind(listed.inode) == Some(InodeKind::File)).then(|| tree.placed_path(listed.inode)).flatten(),
+            })
+            .collect();
+        let changes = self.changes_compared(family, &from, &to, None, None, compared);
+        let same = changes.len() == end - start
+            && changes.iter().zip(&stats[start..end]).all(|(change, stat)| change.path() == stat.path);
+        same.then_some(changes)
+    }
+
     /// `asked`'s kept stats patched by what was added to the log since they
     /// were counted, and how many files that touched: those files counted
     /// again, every other as kept. `None` when that can't be told from the
@@ -1015,6 +1070,50 @@ mod tests {
                 let whole = pair.files.diff_stats(pair.thread, TurnRange::default(), None, Hide::default()).expect("counts");
                 assert_eq!((patched.stats.clone(), patched.totals), (whole.clone(), DiffTotals::of(&whole)), "{what}");
             }
+        });
+    }
+
+    #[test]
+    fn a_page_of_a_threads_diff_is_read_from_the_files_its_stats_listed() {
+        on_a_deep_stack(|| async {
+            let mut pair = Pair::start().await;
+            let _prompt = pair.hook("UserPromptSubmit", json!({"prompt": "write them"}));
+            pair.settle().await;
+            tool_writes(&mut pair, "t1", "one.txt").await;
+            std::fs::create_dir(pair.root.join("dir")).expect("makes a folder");
+            tool_writes(&mut pair, "t2", "dir/two.txt").await;
+            tool_writes(&mut pair, "t3", "three.txt").await;
+            let _started = pair.hook("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "u1"}));
+            pair.settle().await;
+            std::fs::rename(pair.root.join("README.md"), pair.root.join("GUIDE.md")).expect("renames");
+            std::fs::rename(pair.root.join("dir/two.txt"), pair.root.join("dir/four.txt")).expect("renames");
+            std::fs::write(pair.root.join("one.txt"), "written\nand again\n").expect("writes");
+            let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "u1"}));
+            pair.settle().await;
+            let listed = page_of(pair.ask(asked(&pair, StatsPage { offset: 0, limit: Some(1000), filter: None })).await);
+            assert_eq!(listed.stats[0].old_path.as_deref(), Some("README.md"), "a file from the start, moved");
+
+            use crate::protocol::FilePage;
+            use crate::views::Only;
+            let pages = [
+                FilePage { offset: 0, limit: 2 },
+                FilePage { offset: 2, limit: 2 },
+                FilePage { offset: 1, limit: 50 },
+                FilePage { offset: 9, limit: 5 },
+            ];
+            let diff = |pair: &Pair, page: FilePage| {
+                let only = Only { files: Some(page), path: None };
+                pair.files.diff(pair.thread, TurnRange::default(), None, only, Hide::default()).expect("diffs")
+            };
+            for page in &pages {
+                let read = pair.files.kept_diff_page(pair.thread, TurnRange::default(), None, Hide::default(), page);
+                assert!(read.is_some(), "{page:?} is read from the stats' files");
+            }
+            let from_stats: Vec<String> = pages.iter().map(|page| diff(&pair, *page)).collect();
+            assert!(from_stats[0].contains("rename from README.md"), "{}", from_stats[0]);
+            pair.files.kept_stats.clear();
+            let compared: Vec<String> = pages.iter().map(|page| diff(&pair, *page)).collect();
+            assert_eq!(from_stats, compared, "as every file compared gives");
         });
     }
 
