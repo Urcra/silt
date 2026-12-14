@@ -1,0 +1,1 @@
+- A thread's Changes show their files as soon as they're counted: each file's name and counts, with room held for its lines, rather than one block until every line has come. The lines come sooner too, as the first page of them is read from the files the count found rather than every file the thread touched compared again.
