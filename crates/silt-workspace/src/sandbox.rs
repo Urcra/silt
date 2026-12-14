@@ -621,7 +621,7 @@ impl SandboxPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Policy;
+    use crate::{Backend, Policy};
 
     fn paths() -> RunPaths {
         RunPaths {
@@ -944,31 +944,58 @@ mod tests {
         assert_eq!(plan.sees(Path::new("/dev/ttyUSB1")), None);
     }
 
+    /// The host's backend is `Reach::of`'s, so tests of what one backend
+    /// does name it, and every host checks each.
+    fn on(backend: Backend) -> Reach {
+        Reach { backend, ..Reach::of(&Policy::default()) }
+    }
+
+    fn refused_on_seatbelt(credential: &str) -> Vec<String> {
+        vec![format!("{credential} isn't handed to the agent: {}", handed_refusal(&on(Backend::Seatbelt)).expect("refused"))]
+    }
+
+    fn mounts_a_handed_file(plan: &SandboxPlan) -> bool {
+        plan.mounts.iter().any(|mount| mount.source.as_deref().is_some_and(|source| source.starts_with("/run/user")))
+    }
+
     #[test]
     fn a_handed_key_is_read_only_at_its_path_and_the_rest_of_ssh_stays_hidden() {
         let paths = RunPaths {
             handed: vec![handed("cc-lab-ssh", "/home/ana/.ssh/id_ed25519"), handed("cc-lab-ssh", "/home/ana/.ssh/config")],
             ..paths()
         };
-        let plan = plan(&paths, &Reach::of(&Policy::default()));
-        assert!(plan.handed_refused.is_empty(), "{:?}", plan.handed_refused);
-        let key = plan.mounts.iter().find(|mount| mount.path == Path::new("/home/ana/.ssh/id_ed25519")).expect("the key");
-        assert_eq!(key.kind, MountKind::ReadOnly);
-        assert_eq!(key.source.as_deref(), Some(Path::new("/run/user/1000/silt-handed/t1-1/id_ed25519")));
-        let hidden = plan.mounts.iter().position(|mount| mount.path == Path::new("/home/ana/.ssh")).expect("hidden");
-        let shown = plan.mounts.iter().position(|mount| mount == key).expect("shown");
-        assert!(hidden < shown, "placed over what's hidden, never under it");
-        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_ed25519")), Some(false));
-        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/config")), Some(false));
-        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_rsa")), None, "the person's own keys stay out");
-        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/known_hosts")), None);
+        for backend in Backend::ALL {
+            let plan = plan(&paths, &on(backend));
+            match backend {
+                Backend::Bubblewrap => {
+                    assert!(plan.handed_refused.is_empty(), "{:?}", plan.handed_refused);
+                    let key =
+                        plan.mounts.iter().find(|mount| mount.path == Path::new("/home/ana/.ssh/id_ed25519")).expect("the key");
+                    assert_eq!(key.kind, MountKind::ReadOnly);
+                    assert_eq!(key.source.as_deref(), Some(Path::new("/run/user/1000/silt-handed/t1-1/id_ed25519")));
+                    let hidden = plan.mounts.iter().position(|mount| mount.path == Path::new("/home/ana/.ssh")).expect("hidden");
+                    let shown = plan.mounts.iter().position(|mount| mount == key).expect("shown");
+                    assert!(hidden < shown, "placed over what's hidden, never under it");
+                    assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_ed25519")), Some(false));
+                    assert_eq!(plan.sees(Path::new("/home/ana/.ssh/config")), Some(false));
+                }
+                Backend::Seatbelt => {
+                    assert_eq!(plan.handed_refused, refused_on_seatbelt("cc-lab-ssh"));
+                    assert!(!mounts_a_handed_file(&plan));
+                    assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_ed25519")), None);
+                    assert_eq!(plan.sees(Path::new("/home/ana/.ssh/config")), None);
+                }
+            }
+            assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_rsa")), None, "{backend:?}: the person's own keys stay out");
+            assert_eq!(plan.sees(Path::new("/home/ana/.ssh/known_hosts")), None, "{backend:?}");
+        }
     }
 
     #[test]
     fn a_refused_handed_credential_is_not_mounted() {
         let paths = RunPaths { handed: vec![handed("cc-lab-ssh", "/home/ana/.ssh/id_ed25519")], ..paths() };
         let refusing = Policy { refuse: [crate::Extra::Handed].into(), ..Policy::default() };
-        for reach in [Reach::of(&refusing), Reach { backend: crate::Backend::Seatbelt, ..Reach::of(&Policy::default()) }] {
+        for reach in [Reach::of(&refusing), on(Backend::Seatbelt)] {
             let plan = plan(&paths, &reach);
             assert!(!plan.mounts.iter().any(|mount| mount.path.starts_with("/home/ana/.ssh/id_ed25519")));
             assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_ed25519")), None);
@@ -983,28 +1010,35 @@ mod tests {
 
     #[test]
     fn a_handed_file_goes_only_where_the_sandbox_has_ground_of_its_own() {
-        for at in [
-            "/home/ana/work/api/.silt/checkouts/t1/key",
-            "/home/ana/work/api/.git/silt/clones/t1/key",
-            "/home/ana/.claude/key",
-            "/home/ana/.cache/key",
-            "/home/ana/.gitconfig",
-            "/home/ana/.local/share/silt/runs/t1-1/key",
-            "/etc/ssh/key",
-            "/home/ana/.claude",
-        ] {
-            let paths = RunPaths { handed: vec![handed("lab", "/tmp/fine"), handed("lab", at)], ..paths() };
-            let plan = plan(&paths, &Reach::of(&Policy::default()));
-            assert!(
-                !plan.mounts.iter().any(|mount| mount.source.as_deref().is_some_and(|source| source.starts_with("/run/user"))),
-                "{at}: in whole or not at all"
-            );
-            assert_eq!(plan.handed_refused.len(), 1, "{at}");
-        }
-        for at in ["/home/ana/.labgrid/key", "/tmp/lab/key", "/home/ana/.netrc", "/silt/handed/key"] {
-            let plan = plan(&RunPaths { handed: vec![handed("lab", at)], ..paths() }, &Reach::of(&Policy::default()));
-            assert!(plan.handed_refused.is_empty(), "{at}: {:?}", plan.handed_refused);
-            assert_eq!(plan.sees(Path::new(at)), Some(false), "{at}");
+        for backend in Backend::ALL {
+            for at in [
+                "/home/ana/work/api/.silt/checkouts/t1/key",
+                "/home/ana/work/api/.git/silt/clones/t1/key",
+                "/home/ana/.claude/key",
+                "/home/ana/.cache/key",
+                "/home/ana/.gitconfig",
+                "/home/ana/.local/share/silt/runs/t1-1/key",
+                "/etc/ssh/key",
+                "/home/ana/.claude",
+            ] {
+                let paths = RunPaths { handed: vec![handed("lab", "/tmp/fine"), handed("lab", at)], ..paths() };
+                let plan = plan(&paths, &on(backend));
+                assert!(!mounts_a_handed_file(&plan), "{backend:?} {at}: in whole or not at all");
+                assert_eq!(plan.handed_refused.len(), 1, "{backend:?} {at}");
+            }
+            for at in ["/home/ana/.labgrid/key", "/tmp/lab/key", "/home/ana/.netrc", "/silt/handed/key"] {
+                let plan = plan(&RunPaths { handed: vec![handed("lab", at)], ..paths() }, &on(backend));
+                match backend {
+                    Backend::Bubblewrap => {
+                        assert!(plan.handed_refused.is_empty(), "{at}: {:?}", plan.handed_refused);
+                        assert_eq!(plan.sees(Path::new(at)), Some(false), "{at}");
+                    }
+                    Backend::Seatbelt => {
+                        assert_eq!(plan.handed_refused, refused_on_seatbelt("lab"), "{at}");
+                        assert!(!mounts_a_handed_file(&plan), "{at}");
+                    }
+                }
+            }
         }
         assert_eq!(handed_at("~/.ssh/id_ed25519", Some(Path::new("/home/ana"))), Ok("/home/ana/.ssh/id_ed25519".into()));
         for at in ["id_ed25519", "~/.ssh/../.aws/key", "/proc/self/key", "/", "/dev/key"] {
