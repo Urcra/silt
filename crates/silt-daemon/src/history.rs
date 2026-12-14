@@ -136,6 +136,9 @@ impl Reading {
 struct Read {
     entries: Vec<(DeltaId, HistoryEntry)>,
     turns: Vec<TurnInfo>,
+    /// The entries and turns before these, read and kept elsewhere: a
+    /// history's rows (ADR 0214).
+    before: (usize, usize),
 }
 
 impl Read {
@@ -153,7 +156,7 @@ impl Read {
             _ => delta.time_ms,
         };
         for shown in entry_texts(&mut reading.reader, delta) {
-            let index = self.entries.len();
+            let index = self.before.0 + self.entries.len();
             if opens_turn(&shown.kind) && shown.side.is_none() {
                 reading.last_prompt = Some((index, shown.text.clone()));
             }
@@ -164,7 +167,7 @@ impl Read {
             && let Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) = delta.op
         {
             let (entry, prompt) = reading.last_prompt.take().map_or((None, String::new()), |(index, text)| (Some(index), text));
-            self.turns.push(TurnInfo { number: self.turns.len() + 1, entry, prompt });
+            self.turns.push(TurnInfo { number: self.before.1 + self.turns.len() + 1, entry, prompt });
         }
     }
 }
@@ -282,7 +285,7 @@ impl WholeRead {
         let version = usize::try_from(stored.version).ok()?;
         let FromStore { entries, turns, reading } = serde_json::from_slice(&stored.data).ok()?;
         let reading = reading.and_then(Reading::restored);
-        Some(Self { thread, version, read: Read { entries, turns }, reading, keep: false })
+        Some(Self { thread, version, read: Read { entries, turns, before: (0, 0) }, reading, keep: false })
     }
 
     /// Reads on over `added`, the family's deltas from its version on, as
@@ -309,6 +312,11 @@ impl WholeRead {
         &self.read.entries
     }
 
+    #[cfg(test)]
+    pub(crate) fn turns(&self) -> &[TurnInfo] {
+        &self.read.turns
+    }
+
     /// The length of the family's log it was read at.
     pub(crate) fn version(&self) -> usize {
         self.version
@@ -318,6 +326,50 @@ impl WholeRead {
 impl std::fmt::Debug for WholeRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WholeRead").field("thread", &self.thread).field("version", &self.version).finish_non_exhaustive()
+    }
+}
+
+/// A thread's history as its rows hold it so far (ADR 0214): how many
+/// entries and turns, and what reading on from there needs.
+pub(crate) struct RowsReading {
+    reading: Reading,
+    entries: usize,
+    turns: usize,
+}
+
+impl RowsReading {
+    pub(crate) fn new() -> Self {
+        Self { reading: Reading::default(), entries: 0, turns: 0 }
+    }
+
+    /// None when what was saved can't be taken up again.
+    pub(crate) fn restored(entries: usize, turns: usize, state: &[u8]) -> Option<Self> {
+        let json = zstd::decode_all(state).ok()?;
+        let saved: SavedReading = serde_json::from_slice(&json).ok()?;
+        Some(Self { reading: Reading::restored(saved)?, entries, turns })
+    }
+
+    /// None when one of its transcripts' readers can't say what it remembers.
+    pub(crate) fn saved(&self) -> Option<Vec<u8>> {
+        let json = serde_json::to_vec(&self.reading.saved()?).ok()?;
+        zstd::encode_all(json.as_slice(), 1).ok()
+    }
+
+    pub(crate) fn entries(&self) -> usize {
+        self.entries
+    }
+
+    pub(crate) fn turns(&self) -> usize {
+        self.turns
+    }
+
+    /// What the thread's next delta of its own conversation adds.
+    pub(crate) fn push(&mut self, delta: &Delta) -> (Vec<(DeltaId, HistoryEntry)>, Vec<TurnInfo>) {
+        let mut read = Read { entries: Vec::new(), turns: Vec::new(), before: (self.entries, self.turns) };
+        read.push(&mut self.reading, delta, HistorySource::Own, false);
+        self.entries += read.entries.len();
+        self.turns += read.turns.len();
+        (read.entries, read.turns)
     }
 }
 
@@ -758,6 +810,7 @@ impl Core {
                 let mut read = Read {
                     entries: std::mem::take(Arc::make_mut(&mut history.entries)),
                     turns: std::mem::take(Arc::make_mut(&mut history.turns)),
+                    before: (0, 0),
                 };
                 for delta in appended {
                     read.push(reading, delta, HistorySource::Own, false);
@@ -1526,7 +1579,7 @@ mod tests {
                 )
             })
             .collect();
-        Read { entries, turns: Vec::new() }
+        Read { entries, turns: Vec::new(), before: (0, 0) }
     }
 
     #[test]

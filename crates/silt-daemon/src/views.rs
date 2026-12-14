@@ -136,6 +136,12 @@ pub(crate) struct LoggedSummary {
     cloud: Option<String>,
 }
 
+impl LoggedSummary {
+    pub(crate) fn last_ms(&self) -> Option<i64> {
+        self.last_ms
+    }
+}
+
 impl Core {
     /// Every thread here but those in the trash.
     pub(crate) fn thread_summaries(&self) -> Vec<ThreadSummary> {

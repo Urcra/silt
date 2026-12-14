@@ -466,8 +466,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// Starts a daemon on the new store and waits until it has nothing left to
-/// do: digests, the search index, and each recorded session's checkout
-/// scanned as its agent's last turn ended, as a store a daemon ran on has.
+/// do: digests, the search index, threads' history rows (ADR 0214), and
+/// each recorded session's checkout scanned as its agent's last turn ended,
+/// as a store a daemon ran on has.
 /// Then opens the first `opened` threads, the heaviest families', as the
 /// person whose store it was had, and waits again: what that keeps (the
 /// histories read whole, #650) is there.
@@ -505,8 +506,8 @@ async fn warm(silt: &Path, dir: &Path, generated: &Generated, opened: usize) -> 
     Ok(())
 }
 
-/// Waits until the daemon has no search left to index and has been idle for
-/// three half seconds running.
+/// Waits until the daemon has no search left to index nor history rows to
+/// write, and has been idle for three half seconds running.
 async fn settle(daemon: &crate::daemon::Daemon, store: &Store, deadline: std::time::Instant) -> Result<(), Exn<BenchError>> {
     let failed = || BenchError("cannot warm the generated store".into());
     let mut quiet = 0;
@@ -518,7 +519,8 @@ async fn settle(daemon: &crate::daemon::Daemon, store: &Store, deadline: std::ti
         tokio::time::sleep(Duration::from_millis(500)).await;
         let busy = Duration::from_nanos(crate::measure::cpu_ns(daemon.pid())?.saturating_sub(ran));
         let pending = store.pending_search().await.or_raise(failed)?;
-        quiet = if pending.is_empty() && busy < Duration::from_millis(50) { quiet + 1 } else { 0 };
+        let rows_behind = store.history_rows_behind().await.or_raise(failed)?;
+        quiet = if pending.is_empty() && rows_behind == 0 && busy < Duration::from_millis(50) { quiet + 1 } else { 0 };
     }
     Ok(())
 }

@@ -18,7 +18,7 @@ The server already does without this. Its index keeps each thread's history as r
 Appending to a history needs the transcripts' reader as the last entry left it, since a line can read differently after earlier ones (ADR 0181). On the same store, that reader saved (`HistoryReader::saved`) every 200 entries was at most 9.6 KB as JSON and 2.7 KB compressed, and it could always be saved. Claude Code's and ACP's readers remember nothing.
 
 ## Decision
-**The store keeps each thread's history as rows, one per entry,** shaped like the server's `history_entries`: the thread, the entry's number, the delta it came from, whether it opens a turn of the thread's own side, whether it has news of a task, whether it was rewound, the thread's history version it was added or rewound at, and the entry cut, as JSON. Each turn is a row too: its number, the entry it opens at and its prompt. Each thread indexed has a row saying:
+**The store keeps each thread's history as rows, one per entry,** shaped like the server's `history_entries`: the thread, the entry's number, the delta it came from and its stored `seq`, whether it opens a turn of the thread's own side, whether it has news of a task, whether it was rewound, the family's log length it was added or rewound at, and the entry cut, as JSON. Each turn is a row too: its number, the entry it opens at and its prompt. Each thread indexed has a row saying:
 - how many entries it has, its history version, and the delta its last entry came from;
 - the prompt the next turn starts with;
 - its transcripts' reader as saved, compressed;
@@ -32,44 +32,37 @@ Each family has a row too: the stored `seq` its deltas are indexed through.
 - from where the history changed since the `known` version;
 - the entries with news of a task before the page.
 
-A page's `version` is the thread's history version, as the server's is. A thread's turns are read from its turn rows. Nothing of the family is read, so a history or its turns, for a thread indexed, joins the requests that wait for no family (`Request::reads_no_family`, ADR 0212). It's answered through the store's pool, off the side's turn, as a search is (ADR 0176). It doesn't wait for a load or a lane.
+A page's `version` is the family's log length its rows take in, as a page read whole says, so a viewer holding a version from either reads on from the other. A thread's turns are read from its turn rows. Nothing of the family is read: a cut page of a thread with rows, or its turns, is answered off the side's turn through the store's pool, as a search is (ADR 0176), unless its history is already held as its log is now, which answers at once as before. It doesn't wait for a load or a lane.
 
 **The rows are a cache the daemon keeps, caught up from the stored deltas.** Like a snapshot (ADR 0210), they're made from the deltas alone. So capture without a daemon writes nothing more (ADR 0018), and `silt.sqlite` and `blobs/` stay a complete backup. One writer takes each family's deltas stored past its indexed `seq`, in stored order:
 - **A conversation line** goes through its thread's reader, taken up from where it was saved. The writer adds the line's entries and saves the reader again.
 - **A turn's start** (`PromptSubmitted`) adds a turn row.
-- **A revert** (`Rewound { to }`) marks rewound the thread's entries after those of `to`, up to the revert, at a new history version, as `silt_log::rewound_in` finds them. Earlier rows are only marked, never written again.
+- **A revert** (`Rewound { to }`) marks rewound the thread's entries after those of `to`, up to the revert, at the log length after it, as `silt_log::rewound_in` finds them. `to`'s position is the store's, from the row every delta keeps of its id. Earlier rows are only marked, never written again.
 - **A merge request merged into the thread** adds its entry.
-- **A fork** (`Fork { from }`) notes the fork point: the source's entry count and history version when the fork was made. The fork starts with a copy of the source's reader as saved then. This holds only when the fork delta's parents name the source's last indexed delta. A fork made from anywhere else is read whole, as below.
-- **A pull** (`Merge { from, mr: None }`) marks the thread as one that pulled.
+- **A fork or a pull** (`Fork`, `Merge`) means the thread's history reaches past its own deltas: its rows go, and it's read whole as before (ADR 0181), as the server reads the room for these.
+- **A reader that can't say what it remembers** leaves its thread without rows too.
 
-The writer runs after each capture and pull, on neither side's turn. A page whose family is indexed through less than the store holds waits for the writer to get there, as the server's readers wait for its writer (ADR 0183). Catching up reads only the deltas past the indexed `seq`: after a capture, a few rows after the last chunk. After a while with no daemon, it reads what was captured meanwhile, once.
+The writer takes in a family's deltas a stored chunk's worth at a time, 1,000, each written in one transaction with its `seq`, so the rows always match some point of the log and a write holds the store's lock briefly. It runs a quarter second after each commit the log hub sees (ADR 0169), on neither side's turn. A page catches its family up first, waiting for a write under way, as the server's readers wait for its writer (ADR 0183). Catching up reads only the deltas past the indexed `seq`: after a capture, a few rows after the last chunk. After a while with no daemon, it reads what was captured meanwhile, once.
 
-**A fork reads its source's rows, then its own.** Entries before the fork point are the source's rows, shown as inherited. A source row rewound at a history version later than the one noted at the fork shows as not rewound. The fork's own rows are numbered from the fork point on, and a fork of a fork follows the chain.
+**Threads stored before this get their rows in the background,** 3 s after a start, the most recently active family first, from their stored deltas. A page of a thread without rows yet is answered as before.
 
-A thread whose history can't be read from rows has none, and its history is read whole as before (ADR 0181), as the server reads the room for these:
-- a thread that pulled;
-- a fork whose revert reaches back before its fork point;
-- a fork made from anywhere but its source's last indexed delta.
+**A log replaced or cleared drops its family's rows** in the same transaction, and it's taken in again, as `thread_histories` was forgotten then.
 
-**Threads stored before this get their rows in the background** after a start, the most recently active first, in the later lane. They're read whole as now, a window of the log at a time (ADR 0181), and their rows written from that read. One asked for before its turn is read whole as now, and its rows are written from that read too.
-
-**A log replaced or cleared drops its family's rows** and is indexed again in the background, as `thread_histories` was forgotten then.
-
-**What this replaces:**
-- `thread_histories` (ADR 0181).
-- The histories held in memory, `HISTORIES_KEPT` and `HISTORIES_BUDGET` (ADR 0127).
-- The loader's early read of a history from the snapshot's rest (ADR 0210).
-
-What reads a whole history reads its rows, all of them or those of a kind, a scan of a table rather than the transcripts read again: artifacts, the gallery, memory, comments placed on messages, and a search within a thread. An entry asked for whole reads its delta by the id its row names, as now.
+**Later, in steps of their own** (#875):
+- **A fork reads its source's rows, then its own.** Entries before the fork point would be the source's rows, shown as inherited, the fork starting from a copy of the source's reader as saved then; a source row rewound after the fork would show as not rewound. Only a fork made from its source's last indexed delta, whose reverts don't reach back past its fork point.
+- **What reads a whole history reads its rows,** all of them or those of a kind, a scan of a table rather than the transcripts read again: artifacts, the gallery, memory, comments placed on messages, a search within a thread, and an entry asked for whole.
+- **Then `thread_histories` (ADR 0181), the histories held in memory (`HISTORIES_KEPT`, `HISTORIES_BUDGET`, ADR 0127) and the loader's early read (ADR 0210) go,** once nothing reads them.
 
 Pages of 200 entries, each with a reader saved at its start, were the other shape considered (#875). Rows per entry are what the server already pages, and they need a saved reader only at the history's end. A row is never read through the reader again, and a fork made from its source's head starts from the reader the source has then.
 
 ## Consequences
 - Opening a thread indexed reads a few rows and decodes about a page of JSON entries, whatever the thread's length or its family's. It no longer waits for its family to load, or for a large family's load in the large lane. `real.open.heaviest` and `real.open.longest` (ADR 0175) are to show how much that saves.
-- The rows take what the entries take cut, as JSON: 35.8 MB for the longest thread on the measured store, about 194 MB for the threads of its 20 largest families. Settings › Storage counts them apart, as a cache, as it does snapshots' files.
+- The rows take what the entries take cut, as JSON: 35.8 MB for the longest thread on the measured store, about 194 MB for the threads of its 20 largest families. They're in `silt.sqlite`, outside the blobs' budget Settings › Storage keeps.
 - Each capture writes a row per entry it adds and saves its thread's reader again, at most a few KB compressed on that store. That's done by the writer, off the sides' turns.
 - The daemon and the server keep histories in the same shape, but in two databases, so the queries that page them are written twice. Sharing them is separate work.
 - The rows are a second projection of the log in the daemon, as the server's digests are in it. Changing what an entry holds bumps a format kept with the rows, and a format the build doesn't write is indexed again in the background.
-- A thread that pulled, and the forks above, still read their history whole, as slowly as now.
-- No history is held in memory beyond the page being answered, up to 64 MiB less in a daemon that has opened long threads.
-- A family whose log is replaced is indexed again. A server restart makes every machine take its families in again (#816), so each restart would index them all again until that's fixed. That may also be why `thread_histories` was empty, which is to be found out before it's taken away.
+- Forks and threads that pulled still read their history whole, as slowly as before, until the steps above.
+- Until those steps, the whole read, `thread_histories` and the histories held stay beside the rows, for what still reads them.
+- A family whose log is replaced is taken in again. A server restart makes every machine take its families in again (#816), so each restart does that for them all until that's fixed.
+- `thread_histories` was empty on the measured store only because its daemon had updated hours before and no long thread had been opened since: the real-shaped store's warm start keeps them as ADR 0181 says.
+- The real-shaped store's warm start (ADR 0175) waits for the rows too, as a store a daemon ran on has them.

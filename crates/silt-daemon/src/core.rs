@@ -588,6 +588,9 @@ pub struct Core {
     /// Threads' history entries, as of the length of the family's log they
     /// were read at, and where they changed between the readings before.
     pub(crate) history_cache: Mutex<HashMap<ThreadId, crate::history::Kept>>,
+    /// Threads' histories kept as rows, which a page reads without the
+    /// family (ADR 0214): the daemon's agent's side only.
+    pub(crate) history_rows: Option<crate::history_rows::HistoryRows>,
     /// The comments of each family being loaded, read with its histories
     /// from its snapshot before it's decoded (#843); let go of once it's
     /// held.
@@ -931,6 +934,7 @@ impl Core {
                 settled: true,
             });
         }
+        core.take_in_history_rows();
         Ok(core)
     }
 
@@ -1205,6 +1209,7 @@ impl Core {
             trusting: None,
             draining: HashSet::new(),
             history_cache: Mutex::default(),
+            history_rows: None,
             early_comments: HashMap::new(),
             views,
             ahead_later: std::collections::VecDeque::new(),
@@ -1229,7 +1234,34 @@ impl Core {
         core.store.learn_secrets(core.redactor.secrets()).await?;
         core.redactor = core.redactor.clone().with(stored.iter().cloned());
         core.known_secrets = stored.into_iter().chain(core.redactor.secrets().iter().cloned()).collect();
+        if resident && core.is_agents() {
+            let rows = crate::history_rows::HistoryRows::start(core.store.clone());
+            core.log.tell_grown(rows.grew_sender()).await;
+            core.history_rows = Some(rows);
+        }
         Ok(core)
+    }
+
+    /// Has the families whose history rows are behind their deltas taken in,
+    /// the most recently active first.
+    pub(crate) fn take_in_history_rows(&self) {
+        let Some(rows) = &self.history_rows else {
+            return;
+        };
+        let mut families: HashMap<FamilyId, i64> = HashMap::new();
+        for record in self.threads.values() {
+            let active = self
+                .digests
+                .get(&record.family)
+                .and_then(|digest| digest.threads.get(&record.id))
+                .and_then(|thread| thread.summary.last_ms())
+                .unwrap_or(record.created_ms);
+            let latest = families.entry(record.family).or_insert(active);
+            *latest = (*latest).max(active);
+        }
+        let mut ordered: Vec<(FamilyId, i64)> = families.into_iter().collect();
+        ordered.sort_by_key(|(_, active)| std::cmp::Reverse(*active));
+        rows.take_in_behind(ordered.into_iter().map(|(family, _)| family).collect());
     }
 
     /// What `silt status` and the page's status read: the servers signed
