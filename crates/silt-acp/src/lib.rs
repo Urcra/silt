@@ -73,18 +73,18 @@ mod meta_tests {
     #[test]
     fn a_session_denies_claude_codes_tools_its_sign_in_in_the_sandbox() {
         let mut denying = start(None, None);
-        denying.deny_read = vec!["/data/sandbox-sign-ins/claude/.credentials.json".into()];
+        denying.deny_read = vec!["/data/sandbox-sign-ins/claude-code/.credentials.json".into()];
         let settings = &super::session_meta(&denying)["claudeCode"]["options"]["settings"];
         assert_eq!(
             settings["permissions"]["deny"],
             serde_json::json!([
-                "Read(//data/sandbox-sign-ins/claude/.credentials.json)",
-                "Edit(//data/sandbox-sign-ins/claude/.credentials.json)"
+                "Read(//data/sandbox-sign-ins/claude-code/.credentials.json)",
+                "Edit(//data/sandbox-sign-ins/claude-code/.credentials.json)"
             ])
         );
         assert_eq!(
             settings["sandbox"]["filesystem"]["denyRead"],
-            serde_json::json!(["/data/sandbox-sign-ins/claude/.credentials.json"])
+            serde_json::json!(["/data/sandbox-sign-ins/claude-code/.credentials.json"])
         );
     }
 
