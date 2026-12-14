@@ -38,6 +38,7 @@ mod frames;
 mod front;
 mod gallery;
 mod gateway;
+pub mod handed;
 mod handoff;
 mod history;
 mod homes;

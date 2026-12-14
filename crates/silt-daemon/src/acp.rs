@@ -2802,13 +2802,22 @@ pub(crate) fn sandboxed(
         tracing::warn!(missing = ?prepared.missing, "credentials the workspace names had no secret to add");
     }
     if !prepared.refused.is_empty() {
-        tracing::warn!(refused = ?prepared.refused, "folders the workspace names were left out of the sandbox");
+        tracing::warn!(refused = ?prepared.refused, "what the workspace names was left out of the sandbox");
+    }
+    if !prepared.expected.is_empty() {
+        tracing::warn!(expected = ?prepared.expected, "credentials the rules expect handed to the agent are missing");
     }
     let handle = tokio::runtime::Handle::current();
     let mut tasks = Vec::new();
     for outside in prepared.outside {
         tasks.push(outside.spawn(&handle)?);
     }
+    // Held until the run's tasks are aborted, as it ends.
+    let copies = prepared.handed;
+    tasks.push(handle.spawn(async move {
+        let _copies = copies;
+        std::future::pending::<()>().await;
+    }));
     Ok(tasks)
 }
 
