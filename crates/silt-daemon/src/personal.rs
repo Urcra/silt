@@ -40,14 +40,23 @@ impl Personal {
         Mine::of(self.states.get(&thread))
     }
 
-    /// Whether the file was looked at as it is now, its `hash`.
-    pub(crate) fn has_seen(&self, mr: &str, path: &str, hash: &str) -> bool {
-        self.seen.get(&(mr.to_owned(), path.to_owned())).is_some_and(|mark| mark.seen && mark.hash == hash)
+    /// The files of `mr` marked seen, each with the hash it was seen as.
+    pub(crate) fn seen_in(&self, mr: &str) -> HashMap<String, String> {
+        self.seen
+            .iter()
+            .filter(|((of, _), mark)| of == mr && mark.seen)
+            .map(|((_, path), mark)| (path.clone(), mark.hash.clone()))
+            .collect()
     }
 
     /// The mark on a thread's file, if the person marked it.
     pub(crate) fn thread_mark(&self, thread: ThreadId, path: &str) -> Option<&SeenMark> {
         self.thread_seen.get(&(thread, path.to_owned()))
+    }
+
+    /// Whether this person marked any of the thread's files seen.
+    pub(crate) fn marked_any(&self, thread: ThreadId) -> bool {
+        self.thread_seen.iter().any(|((marked, _), mark)| *marked == thread && mark.seen)
     }
 
     /// Drops what this person kept of a thread that's gone from here.

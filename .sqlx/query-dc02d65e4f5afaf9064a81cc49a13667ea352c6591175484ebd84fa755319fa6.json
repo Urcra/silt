@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE threads SET deleted_ms = ?, sync_trashed = 1 WHERE id = ? AND deleted_ms IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "dc02d65e4f5afaf9064a81cc49a13667ea352c6591175484ebd84fa755319fa6"
+}

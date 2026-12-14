@@ -170,9 +170,7 @@ export function ShareDialog({ thread }: { thread: ThreadSummary }) {
   const [open, setOpen] = useState(false)
   const status = useQuery({ queryKey: keys.status, queryFn: api.status, enabled: !hosted() })
   const queries = useQueryClient()
-  const [team, setTeam] = useState('')
   const [user, setUser] = useState('')
-  const [teamOpen, setTeamOpen] = useState(false)
   const [error, setError] = useState<string>()
   const act = (action: Promise<unknown>) => {
     setError(undefined)
@@ -184,10 +182,8 @@ export function ShareDialog({ thread }: { thread: ThreadSummary }) {
   const own = thread.visibility
   // The choice shows at once, before the server answers; a refusal takes it back.
   const [picked, setPicked] = useState<string | null>(null)
-  const choice = teamOpen ? 'team' : (picked ?? (own === null ? '' : own.startsWith('team:') ? 'team' : own))
+  const choice = picked ?? own ?? ''
   const choose = (value: string) => {
-    setTeamOpen(value === 'team')
-    if (value === 'team') return
     setPicked(value)
     setError(undefined)
     api.setVisibility(thread.id, value).then(
@@ -228,7 +224,7 @@ export function ShareDialog({ thread }: { thread: ThreadSummary }) {
             <fieldset aria-label="who sees it" className="flex flex-col gap-1.5">
               <legend className="mb-1.5 font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase">Who can see it</legend>
               {own === null && (
-                <Who value="" chosen={choice === ''} title="As its project says" onChoose={() => setTeamOpen(false)}>
+                <Who value="" chosen={choice === ''} title="As its project says" onChoose={() => setPicked(null)}>
                   It follows its project’s or org’s default.
                 </Who>
               )}
@@ -240,39 +236,10 @@ export function ShareDialog({ thread }: { thread: ThreadSummary }) {
               >
                 And the people below, plus work offered through a merge request.
               </Who>
-              <Who value="team" chosen={choice === 'team'} title="A team" onChoose={() => choose('team')}>
-                {own?.startsWith('team:') ? (
-                  <>
-                    Members of <span className="font-mono">{own.slice(5)}</span>
-                  </>
-                ) : (
-                  'Members of one of the org’s teams.'
-                )}
-              </Who>
               <Who value="org" chosen={choice === 'org'} title="Everyone in the org" onChoose={() => choose('org')}>
                 Forks follow this thread unless they set their own.
               </Who>
             </fieldset>
-            {choice === 'team' && (
-              <form
-                className="flex items-center gap-2"
-                onSubmit={(event) => {
-                  event.preventDefault()
-                  void act(api.setVisibility(thread.id, `team:${team.trim()}`)).then(() => setTeamOpen(false))
-                }}
-              >
-                <Input
-                  aria-label="team"
-                  placeholder={own?.startsWith('team:') ? own.slice(5) : 'team name'}
-                  value={team}
-                  onChange={(event) => setTeam(event.target.value)}
-                  className="flex-1"
-                />
-                <Button type="submit" disabled={!team.trim()}>
-                  Show to this team
-                </Button>
-              </form>
-            )}
             <div className="flex flex-col gap-2">
               <label htmlFor="share-person" className="font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase">
                 Who may also write into it

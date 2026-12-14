@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE org SET policy = ?, policy_ms = ? WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b5b5bd8493a7d292ebd3f321e448ac172c25432446f4d79bd3f7549b175d49aa"
+}

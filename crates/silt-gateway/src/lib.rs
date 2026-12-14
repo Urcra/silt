@@ -12,6 +12,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
@@ -98,10 +99,17 @@ impl Gateway {
             let client = TokioIo::new(upgraded);
             if gateway.rules.terminates(&host) {
                 gateway.read_through(client, host, port, addresses).await;
-            } else if let Ok(mut server) = TcpStream::connect(&*addresses).await {
-                let mut client = client;
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
-                let _ = server.shutdown().await;
+                return;
+            }
+            let connecting = Instant::now();
+            match TcpStream::connect(&*addresses).await {
+                Ok(mut server) => {
+                    log_upstream(&Method::CONNECT, &host, port, Ok(None), connecting.elapsed());
+                    let mut client = client;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    let _ = server.shutdown().await;
+                }
+                Err(error) => log_upstream(&Method::CONNECT, &host, port, Err(&error.to_string()), connecting.elapsed()),
             }
         });
         Response::new(empty())
@@ -160,6 +168,7 @@ impl Gateway {
         addresses: &[SocketAddr],
         tls: bool,
     ) -> Response<Body> {
+        let method = request.method().clone();
         let path = request.uri().path().to_owned();
         let headers = request.headers_mut();
         headers.remove("proxy-authorization");
@@ -197,7 +206,11 @@ impl Gateway {
             None => request.map(|body| body.boxed()),
         };
         self.note(host, port, None, added);
-        let response = match self.send(request, host, addresses, tls).await {
+        let sending = Instant::now();
+        let sent = self.send(request, host, addresses, tls).await;
+        let answer = sent.as_ref().map(|response| Some(response.status())).map_err(String::as_str);
+        log_upstream(&method, host, port, answer, sending.elapsed());
+        let response = match sent {
             Ok(response) => response,
             Err(error) => return refuse(StatusCode::BAD_GATEWAY, &format!("Silt's gateway couldn't reach {host}: {error}")),
         };
@@ -246,6 +259,41 @@ impl Gateway {
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
             let _ = std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes());
         }
+    }
+}
+
+/// An upstream answer this slow is logged.
+const SLOW_UPSTREAM: Duration = Duration::from_secs(5);
+
+/// What the daemon's log says of a request sent upstream.
+#[derive(Debug, PartialEq, Eq)]
+enum Upstream {
+    Failed,
+    Slow,
+}
+
+/// Whether a request upstream is worth the log: one that failed, or was
+/// slow to be answered. `answer` is its status, none for a tunnel, or why
+/// it went unanswered.
+fn upstream_news(answer: Result<Option<StatusCode>, &str>, took: Duration) -> Option<Upstream> {
+    match answer {
+        Err(_) => Some(Upstream::Failed),
+        Ok(Some(status)) if status.is_server_error() => Some(Upstream::Failed),
+        Ok(_) if took >= SLOW_UPSTREAM => Some(Upstream::Slow),
+        Ok(_) => None,
+    }
+}
+
+/// Logs a request upstream worth it, by its host alone: its path and query
+/// may carry secrets.
+fn log_upstream(method: &Method, host: &str, port: u16, answer: Result<Option<StatusCode>, &str>, took: Duration) {
+    let (status, ms) = (answer.ok().flatten().map(|status| status.as_u16()), took.as_millis());
+    match upstream_news(answer, took) {
+        Some(Upstream::Failed) => {
+            tracing::warn!(method = %method, host, port, status, ms, error = answer.err(), "an upstream request failed");
+        }
+        Some(Upstream::Slow) => tracing::info!(method = %method, host, port, status, ms, "an upstream request was slow"),
+        None => {}
     }
 }
 
@@ -354,4 +402,21 @@ fn refuse(status: StatusCode, said: &str) -> Response<Body> {
     *response.status_mut() = status;
     response.headers_mut().insert("x-silt-gateway", HeaderValue::from_static("refused"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_failed_or_slow_requests_upstream_are_logged() {
+        let quick = Duration::from_millis(300);
+        assert_eq!(upstream_news(Ok(Some(StatusCode::OK)), quick), None);
+        assert_eq!(upstream_news(Ok(Some(StatusCode::NOT_FOUND)), quick), None, "the host answered");
+        assert_eq!(upstream_news(Ok(None), quick), None);
+        assert_eq!(upstream_news(Ok(Some(StatusCode::OK)), SLOW_UPSTREAM), Some(Upstream::Slow));
+        assert_eq!(upstream_news(Ok(None), SLOW_UPSTREAM), Some(Upstream::Slow), "a tunnel slow to connect");
+        assert_eq!(upstream_news(Ok(Some(StatusCode::SERVICE_UNAVAILABLE)), quick), Some(Upstream::Failed));
+        assert_eq!(upstream_news(Err("connection refused"), quick), Some(Upstream::Failed));
+    }
 }

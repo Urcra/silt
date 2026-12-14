@@ -1,9 +1,8 @@
 //! Deleting threads to the trash, restoring them, and purging them for good
 //! (ADR 0013).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::Json;
@@ -15,12 +14,15 @@ use silt_sync::Room;
 use silt_types::{BlobHash, FamilyId, ThreadId};
 use tokio::sync::OwnedMutexGuard;
 
-use crate::index::{self, Index};
+use crate::events::Moved;
+use crate::index;
 use crate::visibility::Viewer;
 use crate::{
-    ApiError, Caller, RoomSlot, Server, ServerError, SharedRoom, UserId, bad_request, forbidden, id_bytes, id_from, not_found,
-    now_ms,
+    ApiError, Caller, RoomSlot, Server, ServerError, UserId, bad_request, forbidden, id_bytes, id_from, not_found, now_ms,
 };
+
+/// A family's room after a purge, with its index, digest and stored size.
+type Rebuilt = (Room, index::FamilyIndex, index::Digest, u64);
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Blobs this new may belong to a push still on its way, so they stay.
@@ -48,11 +50,13 @@ pub(crate) async fn delete(
     UrlPath(thread): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let (thread, _, _) = owned(&server, &thread, caller).await?;
+    let moved = Moved::Thread { thread, owner: caller.user };
     let (thread, now) = (id_bytes(thread.0), now_ms());
     sqlx::query!("UPDATE threads SET deleted_ms = ? WHERE id = ? AND deleted_ms IS NULL", now, thread)
         .execute(server.db())
         .await?;
     sqlx::query!("DELETE FROM leases WHERE thread_id = ?", thread).execute(server.db()).await?;
+    server.threads_changed(moved);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -62,8 +66,13 @@ pub(crate) async fn restore(
     UrlPath(thread): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let (thread, _, _) = owned(&server, &thread, caller).await?;
+    let moved = Moved::Thread { thread, owner: caller.user };
     let thread = id_bytes(thread.0);
-    sqlx::query!("UPDATE threads SET deleted_ms = NULL WHERE id = ?", thread).execute(server.db()).await?;
+    // What the org's sync level put in the trash comes back only with it.
+    let repo = sqlx::query_scalar!("SELECT repo FROM threads WHERE id = ?", thread).fetch_one(server.db()).await?;
+    crate::orgs::require_thread(server.db(), &repo).await?;
+    sqlx::query!("UPDATE threads SET deleted_ms = NULL, sync_trashed = 0 WHERE id = ?", thread).execute(server.db()).await?;
+    server.threads_changed(moved);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -77,6 +86,7 @@ pub(crate) async fn purge(
         return Err(bad_request("delete the thread first; purging works on the trash"));
     }
     server.purge(&[(thread, family)]).await?;
+    server.threads_changed(Moved::Thread { thread, owner: caller.user });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -105,11 +115,6 @@ pub(crate) async fn trash(
             })
             .collect(),
     ))
-}
-
-/// The blobs a delta needs.
-fn blob_of(delta: &Delta) -> Option<BlobHash> {
-    delta.blob()
 }
 
 impl Server {
@@ -145,21 +150,23 @@ impl Server {
             return Ok(());
         }
         let db = self.db();
-        // Every room, as the index is rebuilt from all of them.
-        let mut rooms = self.shared.rooms.write().await;
-        let mut ordered: Vec<(FamilyId, SharedRoom)> = rooms.iter().map(|(family, room)| (*family, Arc::clone(room))).collect();
-        ordered.sort_by_key(|(family, _)| *family);
+        let families: BTreeSet<FamilyId> = threads.iter().map(|(_, family)| *family).collect();
+        // The purged families' rooms, held throughout, in order.
         let mut slots: BTreeMap<FamilyId, OwnedMutexGuard<RoomSlot>> = BTreeMap::new();
-        for (family, room) in ordered {
-            slots.insert(family, room.lock_owned().await);
+        for family in &families {
+            if let Some(slot) = self.held_room(*family, false).await? {
+                slots.insert(*family, slot);
+            }
         }
+        // What pushes to these families queued is written before they're
+        // indexed again; none can queue more while their rooms are held.
+        self.indexed().await;
         let mut purged = self.shared.purged.lock().await;
-        let _indexing = self.shared.indexing.lock().await;
         let mut now_purged = purged.clone();
         now_purged.extend(threads.iter().map(|(thread, _)| *thread));
         // What changes in memory is decided here and done only after the
         // commit: `None` drops the family's room.
-        let mut rebuilt: Vec<(FamilyId, Option<Room>)> = Vec::new();
+        let mut rebuilt: Vec<(FamilyId, Option<Rebuilt>)> = Vec::new();
         let mut tx = crate::write_transaction(db).await?;
         for (thread, family) in threads {
             let (thread, family, now) = (id_bytes(thread.0), id_bytes(family.0), now_ms());
@@ -174,17 +181,25 @@ impl Server {
             sqlx::query!("DELETE FROM leases WHERE thread_id = ?", thread).execute(&mut *tx).await?;
             sqlx::query!("DELETE FROM notifications WHERE thread_id = ?", thread).execute(&mut *tx).await?;
             sqlx::query!("DELETE FROM thread_state WHERE thread_id = ?", thread).execute(&mut *tx).await?;
-            sqlx::query!("DELETE FROM touches WHERE thread_id = ?", thread).execute(&mut *tx).await?;
-            sqlx::query!("DELETE FROM thread_activity WHERE thread_id = ?", thread).execute(&mut *tx).await?;
-            sqlx::query!("DELETE FROM search WHERE thread_id = ?", thread).execute(&mut *tx).await?;
             sqlx::query!("DELETE FROM artifact_grants WHERE thread_id = ?", thread).execute(&mut *tx).await?;
             sqlx::query!("DELETE FROM artifact_pins WHERE thread_id = ?", thread).execute(&mut *tx).await?;
             sqlx::query!("DELETE FROM threads WHERE id = ?", thread).execute(&mut *tx).await?;
         }
-        let families: HashSet<FamilyId> = threads.iter().map(|(_, family)| *family).collect();
         let mut gone = Vec::new();
         for family in families {
             let family_id = id_bytes(family.0);
+            // The index of the family is worked out again from what's kept.
+            let indexed: Vec<ThreadId> = self
+                .shared
+                .index
+                .lock()
+                .await
+                .digest(family)
+                .map(|digest| digest.threads.keys().copied().collect())
+                .unwrap_or_default();
+            let mut forgotten = indexed;
+            forgotten.extend(threads.iter().filter(|(_, of)| *of == family).map(|(thread, _)| *thread));
+            index::forget(&mut tx, family, forgotten).await?;
             let remaining =
                 sqlx::query_scalar!("SELECT COUNT(*) FROM threads WHERE family_id = ?", family_id).fetch_one(&mut *tx).await?;
             // A fork whose device hasn't registered it yet still has deltas
@@ -216,47 +231,60 @@ impl Server {
                 room.push(kept.clone())?;
             }
             crate::insert_deltas(&mut tx, &family_id, 1, &kept).await?;
-            rebuilt.push((family, Some(room)));
+            let mut held = index::FamilyIndex::default();
+            let mut digest = index::Digest::default();
+            let rows: Vec<index::Row> =
+                room.deltas().iter().flat_map(|delta| digest.observe(&mut held, family, delta, true)).collect();
+            let through = i64::try_from(kept.len()).unwrap_or(i64::MAX);
+            index::keep(&mut tx, &index::Indexed::new(family, rows, &digest, through)).await?;
+            let stored = kept.iter().map(|delta| silt_log::stored_len(delta) as u64).sum();
+            rebuilt.push((family, Some((room, held, digest, stored))));
         }
         tx.commit().await?;
         *purged = now_purged;
-        for (family, room) in rebuilt {
-            match (room, slots.get_mut(&family)) {
-                (Some(room), Some(slot)) => {
-                    slot.room = room;
-                    slot.views.clear();
-                    slot.browsed.clear();
-                }
-                (Some(_), None) => {}
-                (None, slot) => {
-                    if let Some(slot) = slot {
-                        slot.retired = true;
-                    }
-                    rooms.remove(&family);
-                }
-            }
-        }
-        let mut index = Index::default();
-        let mut rows = Vec::new();
-        let mut referenced = HashSet::new();
-        for (family, slot) in slots.iter().filter(|(_, slot)| !slot.retired) {
-            for delta in slot.room.deltas() {
-                rows.extend(index.observe(*family, delta));
-                referenced.extend(blob_of(delta));
-            }
-        }
-        let mut tx = crate::write_transaction(db).await?;
-        index::clear(&mut tx).await?;
-        index::write(&mut tx, &rows).await?;
-        tx.commit().await?;
+        let mut dropped = Vec::new();
         {
-            let mut current = self.shared.index.lock().await;
-            index.forks_version = current.forks_version + 1;
-            *current = index;
+            let mut index = self.shared.index.lock().await;
+            for (family, room) in rebuilt {
+                match (room, slots.get_mut(&family)) {
+                    (Some((room, held, digest, stored)), Some(slot)) => {
+                        let through = i64::try_from(room.deltas().len()).unwrap_or(i64::MAX);
+                        slot.room = room;
+                        slot.index = held;
+                        slot.stored = stored;
+                        slot.snapshotted = 0;
+                        slot.last = through;
+                        slot.views.clear();
+                        slot.browsed.clear();
+                        slot.weigh();
+                        index.absorb(family, digest);
+                        index.set_through(family, through);
+                    }
+                    (Some(_), None) => {}
+                    (None, slot) => {
+                        if let Some(slot) = slot {
+                            slot.retired = true;
+                            slot.stored = 0;
+                            slot.browsed.clear();
+                            slot.weigh();
+                        }
+                        dropped.push(family);
+                    }
+                }
+            }
+            index.rebuild(&dropped);
         }
+        let referenced: HashSet<BlobHash> = index::referenced_blobs(db).await?;
         drop(purged);
         drop(slots);
-        drop(rooms);
+        if !dropped.is_empty() {
+            let mut rooms = self.shared.rooms.write().await;
+            for family in &dropped {
+                if rooms.get(family).is_some_and(|entry| entry.slot.try_lock().is_ok_and(|slot| slot.retired)) {
+                    rooms.remove(family);
+                }
+            }
+        }
         for family in threads.iter().map(|(_, family)| *family).collect::<HashSet<_>>() {
             self.wake_pulls(family);
         }
@@ -314,6 +342,12 @@ impl Server {
         if !expired.is_empty() {
             tracing::info!(threads = expired.len(), "purging threads whose time in the trash is up");
         }
+        // Published artifacts taken down go the same way (ADR 0172).
+        let mut tx = crate::write_transaction(self.db()).await?;
+        sqlx::query!("DELETE FROM published_artifacts WHERE removed_ms IS NOT NULL AND removed_ms < ?", cutoff)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         self.purge(&expired).await
     }
 

@@ -7,6 +7,7 @@ function work(own: Policy, org: Policy | null): WorkspaceView {
     workspace: { id: 'work', name: 'Work', server: null, rules: [], defaults: {}, env: {}, policy: own },
     org_policy: org ? { org: 'acme', server: 'https://silt.acme.dev', policy: org } : null,
     waiting_for_policy: false,
+    leave_pending: false,
     effective: { ...own, ...org },
     projects: [],
   }

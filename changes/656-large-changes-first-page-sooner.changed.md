@@ -1,0 +1,1 @@
+- A thread that wrote thousands of files shows the first page of its Changes sooner, as soon as its files are listed: the files' states are read and counted after the page is answered, and read many at a time rather than one by one. The heaviest thread in `silt-bench`'s full shape showed its first page in about 2.4 s cold, down from about 7 s.

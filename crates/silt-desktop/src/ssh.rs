@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::Url;
 
 use crate::daemon::{self, Answer};
+use crate::logging::took;
 use crate::machines::{self, Failure, Machine, Plan, Platform, Step, StepState, TestReport};
 
 /// The file in the app's data dir that keeps the machines.
@@ -75,15 +76,21 @@ impl Live {
         }
     }
 
-    fn close(&mut self) {
-        if let Some(mut tunnel) = self.tunnel.take() {
+    /// Closes its tunnel, if it has one, and says whether it had.
+    fn close(&mut self) -> bool {
+        let had = self.tunnel.take().map(|mut tunnel| {
             let _ = tunnel.kill();
             let _ = tunnel.wait();
-        }
+        });
         self.url = None;
         // The restart it waited for happens with no tunnel to see it.
         self.pending = None;
+        had.is_some()
     }
+}
+
+fn tunnel_closed(machine: &str, why: &str) {
+    tracing::info!(machine, why, "ssh tunnel closed");
 }
 
 #[derive(Default)]
@@ -224,7 +231,7 @@ impl Machines {
         let written =
             file.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(file, machines::remember_machines(list)));
         if let Err(error) = written {
-            eprintln!("silt-desktop: could not keep the machines: {error}");
+            tracing::warn!(%error, "could not keep the machines");
         }
     }
 
@@ -265,8 +272,10 @@ impl Machines {
         };
         let last_shown = inner.list[at].last_shown;
         inner.list[at] = Machine { last_shown, ..machine };
-        if let Some(mut live) = inner.live.remove(was) {
-            live.close();
+        if let Some(mut live) = inner.live.remove(was)
+            && live.close()
+        {
+            tunnel_closed(was, "the machine changed");
         }
         self.save(&inner.list);
         drop(inner);
@@ -277,8 +286,10 @@ impl Machines {
     pub fn remove(&self, name: &str) {
         let mut inner = self.inner.lock().expect("lock");
         inner.list.retain(|known| known.name != name);
-        if let Some(mut live) = inner.live.remove(name) {
-            live.close();
+        if let Some(mut live) = inner.live.remove(name)
+            && live.close()
+        {
+            tunnel_closed(name, "the machine was removed");
         }
         self.save(&inner.list);
         drop(inner);
@@ -287,7 +298,9 @@ impl Machines {
 
     pub fn disconnect(&self, name: &str) {
         if let Some(live) = self.inner.lock().expect("lock").live.get_mut(name) {
-            live.close();
+            if live.close() {
+                tunnel_closed(name, "disconnected");
+            }
             live.state = State::Idle;
             live.since = now();
         }
@@ -296,8 +309,10 @@ impl Machines {
 
     /// Closes every tunnel, as the app quits.
     pub fn disconnect_all(&self) {
-        for live in self.inner.lock().expect("lock").live.values_mut() {
-            live.close();
+        for (name, live) in &mut self.inner.lock().expect("lock").live {
+            if live.close() {
+                tunnel_closed(name, "the app quits");
+            }
         }
     }
 
@@ -349,7 +364,9 @@ impl Machines {
         let result = match reached {
             Ok(reached) => {
                 if let Some(tunnel) = reached.tunnel {
-                    live.close();
+                    if live.close() {
+                        tunnel_closed(&machine.name, "a new one replaced it");
+                    }
                     live.tunnel = Some(tunnel);
                 }
                 live.url = Some(reached.url.clone());
@@ -360,7 +377,9 @@ impl Machines {
                 Ok(reached.url)
             }
             Err(failure) => {
-                live.close();
+                if live.close() {
+                    tunnel_closed(&machine.name, "reaching the machine failed");
+                }
                 live.pending = None;
                 live.no_silt = failure == Failure::NoSilt;
                 let reason = failure.explain(machine);
@@ -424,6 +443,7 @@ impl Machines {
             } else if let Some(tunnel) = &mut reached.tunnel {
                 let _ = tunnel.kill();
                 let _ = tunnel.wait();
+                tunnel_closed(&machine.name, "a test's, for a machine not kept");
             }
         }
     }
@@ -446,7 +466,18 @@ impl Machines {
         if listed {
             self.set_installing(&machine.name, true);
         }
+        let started = Instant::now();
         let reached = self.put(machine, listed, &mut report);
+        match &reached {
+            Ok(reached) => {
+                let version = reached.version.as_deref();
+                took!(started.elapsed(), machine = %machine.name, version, "installed silt on a machine over ssh");
+            }
+            Err(failure) => {
+                let ms = started.elapsed().as_millis();
+                tracing::warn!(machine = %machine.name, ms, ?failure, "could not install silt on a machine over ssh");
+            }
+        }
         let ok = reached.is_ok();
         if listed {
             if reached.is_err() && self.still_connected(&machine.name) {
@@ -724,8 +755,11 @@ impl Machines {
         if forwarding && daemon::check(url, Duration::from_secs(3)) == Answer::Up {
             return Ok(None);
         }
-        if listed && let Some(live) = self.inner.lock().expect("lock").live.get_mut(&machine.name) {
-            live.close();
+        if listed
+            && let Some(live) = self.inner.lock().expect("lock").live.get_mut(&machine.name)
+            && live.close()
+        {
+            tunnel_closed(&machine.name, "forwarding the daemon's port anew");
         }
         forward(machine, url).map(Some)
     }
@@ -737,10 +771,11 @@ impl Machines {
         std::thread::spawn(move || {
             while let Some(machines) = machines.upgrade() {
                 let mut closed = false;
-                for live in machines.inner.lock().expect("lock").live.values_mut() {
+                for (name, live) in &mut machines.inner.lock().expect("lock").live {
                     if let Some(tunnel) = &mut live.tunnel
-                        && !matches!(tunnel.try_wait(), Ok(None))
+                        && let Some(how) = ended(tunnel)
                     {
+                        tracing::warn!(machine = %name, ended = %how, "ssh tunnel stopped by itself");
                         live.close();
                         live.state = State::Idle;
                         live.since = now();
@@ -754,6 +789,15 @@ impl Machines {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
+    }
+}
+
+/// How the tunnel ended, if it did.
+fn ended(tunnel: &mut Child) -> Option<String> {
+    match tunnel.try_wait() {
+        Ok(None) => None,
+        Ok(Some(status)) => Some(status.to_string()),
+        Err(error) => Some(error.to_string()),
     }
 }
 
@@ -823,6 +867,19 @@ fn on_path(program: &Path) -> Option<PathBuf> {
 /// Starts the tunnel to the daemon at `url` and waits until it answers
 /// through it.
 fn forward(machine: &Machine, url: &Url) -> Result<Child, Failure> {
+    let (started, port) = (Instant::now(), url.port());
+    let forwarded = open_tunnel(machine, url);
+    match &forwarded {
+        Ok(_) => took!(started.elapsed(), machine = %machine.name, port, "ssh tunnel up"),
+        Err(failure) => {
+            let ms = started.elapsed().as_millis();
+            tracing::warn!(machine = %machine.name, port, ms, ?failure, "ssh tunnel could not be opened");
+        }
+    }
+    forwarded
+}
+
+fn open_tunnel(machine: &Machine, url: &Url) -> Result<Child, Failure> {
     let port = url.port().expect("the UI's address has a port");
     // ssh would say so too, but only after signing in.
     TcpListener::bind(("127.0.0.1", port)).map_err(|_| Failure::PortInUse(port))?;

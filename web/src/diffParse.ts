@@ -1,4 +1,4 @@
-import type { DiffStat, NotKeptFile, UnrecordedSizes } from './api'
+import type { DiffTotals, NotKeptFile, UnrecordedSizes } from './api'
 import { sizeOf } from './mediaInfo'
 
 /** A line of code in a hunk, without its `+`, `-` or space. */
@@ -86,9 +86,9 @@ export function badgeOf(
   return binary
 }
 
-/** Whether a diff of these files can be read whole. */
-export function readWhole(stats: readonly DiffStat[]): boolean {
-  return stats.length <= MANY_FILES && stats.reduce((total, stat) => total + stat.size, 0) <= LARGE_TOTAL
+/** Whether a diff of files adding up to these can be read whole. */
+export function readWhole(totals: DiffTotals): boolean {
+  return totals.files <= MANY_FILES && totals.size <= LARGE_TOTAL
 }
 
 /** A size in bytes, as `12 KB` or `448 MB`. */

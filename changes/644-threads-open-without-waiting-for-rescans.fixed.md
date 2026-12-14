@@ -1,0 +1,1 @@
+- A thread opens without waiting minutes after the daemon starts: the daemon no longer loads every checkout's thread history to check which commit it's on, and what a page waits for is loaded before what the start's rescans load. A family that takes 2 s or more to load is now logged with its size.

@@ -44,6 +44,7 @@ enum Action {
     Move { replica: usize, inode: u8, parent: u8, name: u8 },
     Delete { replica: usize, inode: u8 },
     Deliver { from: usize, to: usize, fraction: u8 },
+    Seal { replica: usize, stored: bool },
 }
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
@@ -57,6 +58,7 @@ fn action(replicas: usize) -> impl Strategy<Value = Action> {
         1 => (0..replicas, any::<u8>()).prop_map(|(replica, inode)| Action::Delete { replica, inode }),
         3 => (0..replicas, 0..replicas, any::<u8>())
             .prop_map(|(from, to, fraction)| Action::Deliver { from, to, fraction }),
+        1 => (0..replicas, any::<bool>()).prop_map(|(replica, stored)| Action::Seal { replica, stored }),
     ]
 }
 
@@ -113,6 +115,17 @@ fn run(replica_count: usize, actions: &[Action]) -> Result<(), TestCaseError> {
                 let count = source.events.len() * usize::from(*fraction) / 255;
                 deliver(&source, &mut replicas[*to], count);
             }
+            // Encodes the move log, as a family does now and then (ADR 0188),
+            // and with `stored` reads the tree back from that encoding.
+            Action::Seal { replica, stored } => {
+                let tree = &mut replicas[*replica].tree;
+                let paths = tree.paths();
+                tree.seal();
+                if *stored {
+                    *tree = FileTree::decode(&tree.encode().expect("encodes")).expect("decodes");
+                }
+                prop_assert_eq!(tree.paths(), paths, "sealing changes nothing seen");
+            }
         }
         for replica in &replicas {
             prop_assert!(replica.tree.is_well_formed(), "cycle or orphan mid-run");
@@ -129,6 +142,7 @@ fn run(replica_count: usize, actions: &[Action]) -> Result<(), TestCaseError> {
     let paths = replicas[0].tree.paths();
     for replica in &replicas {
         prop_assert_eq!(&replica.tree.paths(), &paths);
+        prop_assert_eq!(&replica.tree.at(|_| true).paths(), &paths, "a view of every operation is the tree");
         prop_assert!(replica.tree.is_well_formed());
         prop_assert_eq!(replica.tree.inodes().len(), created, "inode lost");
         let tree = &replica.tree;

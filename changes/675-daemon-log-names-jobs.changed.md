@@ -1,0 +1,1 @@
+- The daemon's log names each job one of its sides ran, as `Job (asks: make checkout)`, in its slow-turn lines and `health`'s slowest event, where it said only `Job`.
