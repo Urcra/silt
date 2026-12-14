@@ -148,7 +148,7 @@ export function Banner({
     <div
       role={urgent ? 'alert' : 'status'}
       data-tone={tone}
-      className={cx('silt-banner flex items-start gap-2 rounded-md px-3 py-2 text-sm', TONE[tone])}
+      className={cx('silt-banner flex items-start gap-2 rounded-md px-3 pb-2 text-sm', TONE[tone])}
     >
       <Icon name={tone === 'danger' || tone === 'warn' ? 'alert' : 'info'} className="mt-0.5 shrink-0" />
       <div className="min-w-0">{children}</div>

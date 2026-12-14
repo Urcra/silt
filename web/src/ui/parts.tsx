@@ -24,7 +24,7 @@ export function Dot({ tone, label, className }: { tone: DotTone; label?: string;
       aria-label={label}
       aria-hidden={label ? undefined : true}
       title={label}
-      className={cx('silt-dot inline-block h-1.5 w-1.5 shrink-0 rounded-full', DOT[tone], className)}
+      className={cx('silt-dot inline-block shrink-0', DOT[tone], className)}
     />
   )
 }
@@ -37,10 +37,7 @@ export function Spinner({ label, className }: { label?: string; className?: stri
       aria-label={label}
       aria-hidden={label ? undefined : true}
       title={label}
-      className={cx(
-        'silt-spinner inline-block h-[9px] w-[9px] shrink-0 animate-spin rounded-full border-[1.5px] border-accent border-r-transparent motion-reduce:animate-none',
-        className,
-      )}
+      className={cx('silt-spinner inline-block h-[9px] w-[9px] shrink-0 border-accent border-r-transparent', className)}
     />
   )
 }
@@ -63,12 +60,7 @@ export function Pill({ children, className, ...props }: HTMLAttributes<HTMLSpanE
 /** The tiny upper-case heading over a group, with an optional count or action on its right. */
 export function SectionLabel({ children, aside, className }: { children: ReactNode; aside?: ReactNode; className?: string }) {
   return (
-    <div
-      className={cx(
-        'silt-section-label flex items-center justify-between gap-2 px-3 pt-2.5 pb-1 font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase',
-        className,
-      )}
-    >
+    <div className={cx('silt-section-label flex items-center justify-between gap-2 font-mono text-2xs uppercase', className)}>
       <span className="min-w-0 truncate">{children}</span>
       {aside}
     </div>
@@ -78,7 +70,7 @@ export function SectionLabel({ children, aside, className }: { children: ReactNo
 /** A bordered box on the raised surface. */
 export function Card({ children, className, ...props }: HTMLAttributes<HTMLDivElement>) {
   return (
-    <div className={cx('silt-card rounded-md border border-line bg-elevated', className)} {...props}>
+    <div className={cx('silt-card rounded-md border bg-elevated', className)} {...props}>
       {children}
     </div>
   )
@@ -120,14 +112,11 @@ export function DiffBlock({
   return (
     <section
       id={id}
-      className={cx(
-        'silt-diff scroll-mt-[var(--sticky-top,0px)] overflow-clip rounded-md border border-line bg-elevated',
-        className,
-      )}
+      className={cx('silt-diff scroll-mt-[var(--sticky-top,0px)] overflow-clip rounded-md border bg-elevated', className)}
     >
       <header
         className={cx(
-          'silt-diff-header sticky top-[var(--sticky-top,0px)] z-[5] flex items-center gap-2 bg-surface-1 px-3 py-1.5 font-mono text-2xs text-fg-2',
+          'silt-diff-header sticky top-[var(--sticky-top,0px)] z-[5] flex items-center gap-2 px-3 py-1.5 font-mono text-2xs',
           !folded && 'border-b border-line',
         )}
       >
@@ -137,12 +126,12 @@ export function DiffBlock({
             aria-expanded={!folded}
             aria-label={folded ? 'show this file' : 'fold this file'}
             onClick={() => setFolded(!folded)}
-            className="-ml-1 shrink-0 rounded-sm p-0.5 text-fg-2 hover:bg-surface-2 hover:text-fg-1 max-md:min-h-11"
+            className="-ml-1 shrink-0 rounded-sm p-0.5 hover:bg-surface-2 hover:text-fg-1 max-md:min-h-11"
           >
             <Icon name="chevronDown" className={cx('h-3 w-3 transition-transform', folded && '-rotate-90')} />
           </button>
         )}
-        <span className="silt-diff-path min-w-0 truncate text-fg-1">{path}</span>
+        <span className="silt-diff-path min-w-0 truncate">{path}</span>
         {(added !== undefined || removed !== undefined) && (
           <Counts added={added ?? 0} removed={removed ?? 0} className="ml-auto" />
         )}

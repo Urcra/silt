@@ -192,7 +192,7 @@ export function Layout() {
         <div
           {...sidebar.handle}
           aria-label="resize projects"
-          className="-ml-px hidden w-1 shrink-0 cursor-col-resize hover:bg-accent-tint focus-visible:bg-accent md:block"
+          className="relative -ml-px hidden w-1 shrink-0 cursor-col-resize hover:bg-accent-tint focus-visible:bg-accent md:block"
         />
         {sidebarShown && (
           <button
