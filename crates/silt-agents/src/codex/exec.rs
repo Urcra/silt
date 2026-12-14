@@ -32,13 +32,13 @@ pub(super) fn read(line: &str, started: &mut HashSet<String>) -> Option<Read> {
         }
         "turn.failed" => {
             let error = value.pointer("/error/message").and_then(Value::as_str).unwrap_or("the turn failed");
-            read.entries.push(Entry::Notice { text: stopped_notice(error, None) });
+            read.entries.push(Entry::Assistant { text: stopped_notice(error, None) });
             read.marks.push(Mark::Stopped);
         }
-        "error" => read.entries.push(Entry::Notice { text: stopped_notice(&text("message"), None) }),
+        "error" => read.entries.push(Entry::Assistant { text: stopped_notice(&text("message"), None) }),
         EXITED => {
             let thread = text("thread");
-            read.entries.push(Entry::Notice {
+            read.entries.push(Entry::Assistant {
                 text: stopped_notice(&text("error"), Some(thread.as_str()).filter(|thread| !thread.is_empty())),
             });
             read.marks.push(Mark::Stopped);
@@ -78,7 +78,7 @@ fn item_read(event: &str, item: &Value, started: &mut HashSet<String>, read: &mu
                 .unwrap_or_default();
             read.entries.push(Entry::Plan { steps });
         }
-        "error" if completed => read.entries.push(Entry::Notice { text: stopped_notice(&field("message"), None) }),
+        "error" if completed => read.entries.push(Entry::Assistant { text: stopped_notice(&field("message"), None) }),
         "command_execution" | "file_change" | "mcp_tool_call" | "web_search" | "collab_tool_call" => {
             let call = event != "item.updated" && started.insert(id.clone());
             if call {
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_or_waiting_turn_ends_with_a_notice() {
+    fn a_failed_or_waiting_turn_ends_with_its_reason() {
         let waiting = crate::codex_cloud::exited(
             &format!(
                 "Cloud thread {THREAD} is waiting for approval or user input. Open it in an interactive client to continue."
@@ -210,11 +210,11 @@ mod tests {
             &THREAD.parse().expect("a thread"),
         );
         let (entries, marks) = super::super::read_line(&waiting).into_parts();
-        assert!(matches!(&entries[0], Entry::Notice { text } if text.ends_with(&format!("codex resume --cloud {THREAD}"))));
+        assert!(matches!(&entries[0], Entry::Assistant { text } if text.ends_with(&format!("codex resume --cloud {THREAD}"))));
         assert_eq!(marks, vec![Mark::Stopped]);
         let failed = super::super::read_line(r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit."}}"#);
         assert!(
-            matches!(&failed.entries[0], Entry::Notice { text } if text == "Codex Cloud stopped: You've hit your usage limit.")
+            matches!(&failed.entries[0], Entry::Assistant { text } if text == "Codex Cloud stopped: You've hit your usage limit.")
         );
     }
 

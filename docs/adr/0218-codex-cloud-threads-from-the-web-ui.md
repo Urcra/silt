@@ -40,7 +40,7 @@ The terms ("What the terms allow" in the research) let Silt run the person's unm
   - `file_change` reads as an `apply_patch` call naming its paths, `mcp_tool_call` as a call to its tool, and `web_search` as a search.
   - `todo_list` reads as the plan.
   - `turn.started` opens a turn.
-  - `turn.completed`, `turn.failed` and `silt.exited` end it. A failure or exit is shown as a notice of Silt's.
+  - `turn.completed`, `turn.failed` and `silt.exited` end it. A failure or exit is shown as the turn's last text, with Codex's reason, as Claude's API errors are; a notice of Silt's would open a turn.
 - **The daemon tails the file** as it tails any transcript, so capture, sync, search and history are the ones every session has.
 - **Where it lives:** the thread is made when `thread.started` arrives, in a managed checkout of the clone at its `HEAD`. The agent works in the cloud, so nothing edits the checkout. A thread in the clone itself would take the person's own edits during a turn for the agent's.
 - **Code:** the thread's code is where it started. The agent's changes come back only as the branch it pushes, which the UI and the guide say.
@@ -58,7 +58,7 @@ The terms ("What the terms allow" in the research) let Silt run the person's unm
 - **Only the machine recording the session sends,** as only it holds the transcript the turn is written to. Elsewhere the box says which machine to send from.
 
 **Stopping, never retrying.**
-- **A thread waiting for approval or input:** its notice says to open it in an interactive client, `codex resume --cloud <id>`. Silt never answers for the person.
+- **A thread waiting for approval or input:** its last text says to open it in an interactive client, `codex resume --cloud <id>`. Silt never answers for the person.
 - **A usage limit or any failed turn:** the turn ends with Codex's message, and nothing is sent again by itself.
 - **The daemon stopping** ends the `codex` it ran. The thread runs on in the cloud, and the transcript ends where the stream did.
 
