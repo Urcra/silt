@@ -317,6 +317,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/clones/branches", get(branches))
         .route("/api/cloud", get(cloud_launches).post(cloud_start))
         .route("/api/threads/{id}/cloud/send", post(cloud_send))
+        .route("/api/cloud/calls", get(cloud_calls))
+        .route("/api/cloud/calls/{id}/answer", post(cloud_answer))
         .route("/api/projects", get(projects).post(add_clone))
         .route("/api/org", get(org))
         .route("/api/org/change", post(org_change))
@@ -2808,6 +2810,21 @@ struct CloudSend {
 
 async fn cloud_send(State(web): State<Web>, Path(thread): Path<String>, Json(body): Json<CloudSend>) -> HttpResponse {
     ask(&web, Request::CloudSend { thread, text: body.text }).await
+}
+
+async fn cloud_calls(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::CloudCalls).await
+}
+
+#[derive(Deserialize)]
+struct CloudAnswer {
+    allow: bool,
+    #[serde(default)]
+    words: Option<String>,
+}
+
+async fn cloud_answer(State(web): State<Web>, Path(id): Path<String>, Json(body): Json<CloudAnswer>) -> HttpResponse {
+    ask(&web, Request::CloudAnswer { id, allow: body.allow, words: body.words }).await
 }
 
 #[derive(Deserialize)]

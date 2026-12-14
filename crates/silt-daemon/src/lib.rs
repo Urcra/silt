@@ -12,6 +12,7 @@ mod catch_up;
 pub mod chats;
 pub mod client;
 mod cloud;
+mod cloud_calls;
 mod comments;
 #[cfg(target_os = "linux")]
 pub mod computer;

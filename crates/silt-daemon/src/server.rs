@@ -731,6 +731,9 @@ async fn serve_as(
             Ok(request) if authority == Authority::Run && !matches!(request, Request::Scoped { .. }) => {
                 Response::error("a sandboxed agent's run may only ask with its run's token")
             }
+            // Only the person answers a cloud call, in the web UI: an agent
+            // reaching the socket mustn't approve its own (ADR 0217).
+            Ok(Request::CloudAnswer { .. }) => Response::error("the person answers a cloud call in Silt's web UI"),
             Ok(Request::Events { topics }) => {
                 let Some(front) = queues.front.as_ref() else {
                     break;

@@ -96,3 +96,86 @@ impl Core {
         })
     }
 }
+
+/// A cloud session a backend started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CloudStarted {
+    /// As the vendor names it.
+    pub(crate) id: String,
+    /// Its page on the vendor's site.
+    pub(crate) url: String,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// A vendor's own cloud, reached only through the person's own CLI, which
+/// alone holds their sign-in (ADR 0217). Codex's and Antigravity's join
+/// Claude's as more implementations.
+pub(crate) trait CloudBackend: Send + Sync {
+    /// The key its rules name it by: its agent's.
+    fn agent(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    fn vendor(&self) -> silt_workspace::Vendor;
+    /// What a session spends, as the person's permission card says it.
+    fn plan(&self) -> &'static str;
+    /// Starts a session for the clone at `cwd`, at its remote and branch,
+    /// with `task` as its first message. Blocks.
+    fn start(&self, cwd: &Path, task: &str) -> Result<CloudStarted, String>;
+    /// Sends `session` a follow-up through the vendor's own user-message
+    /// path, never peer messaging. Blocks.
+    fn send(&self, session: &str, text: &str) -> Result<(), String>;
+    /// Whether `error` says the person's plan reached its usage limit, when
+    /// Silt stops calling rather than retrying.
+    fn usage_limited(&self, error: &str) -> bool {
+        usage_limit_in(error)
+    }
+}
+
+/// Words the vendors' CLIs use when a plan's limit is reached.
+pub(crate) fn usage_limit_in(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    ["usage limit", "rate limit", "limit reached", "quota", "too many requests", "out of credits", "429"]
+        .iter()
+        .any(|said| error.contains(said))
+}
+
+/// Claude Code on the web, through `claude --cloud` and `claude -p --cloud`
+/// (ADR 0040).
+pub(crate) struct ClaudeCloud;
+
+impl CloudBackend for ClaudeCloud {
+    fn agent(&self) -> &'static str {
+        "claude"
+    }
+
+    fn name(&self) -> &'static str {
+        "Claude Code on the web"
+    }
+
+    fn vendor(&self) -> silt_workspace::Vendor {
+        silt_workspace::Vendor::Anthropic
+    }
+
+    fn plan(&self) -> &'static str {
+        "your Claude plan"
+    }
+
+    fn start(&self, cwd: &Path, task: &str) -> Result<CloudStarted, String> {
+        let started = cloud::start(cwd, task, cloud::START_TIMEOUT).map_err(|error| error.to_string())?;
+        Ok(CloudStarted { id: started.id.to_string(), url: started.id.url(), warnings: started.warnings })
+    }
+
+    fn send(&self, session: &str, text: &str) -> Result<(), String> {
+        let id: CloudSessionId = session.parse().map_err(|_| format!("{session} isn't a Claude Code cloud session"))?;
+        cloud::send(&id, text).map_err(|error| error.to_string())
+    }
+}
+
+/// The clouds agents may start sessions in, by their agent's key.
+pub(crate) fn backends() -> Vec<Box<dyn CloudBackend>> {
+    vec![Box::new(ClaudeCloud)]
+}
+
+pub(crate) fn backend(agent: &str) -> Option<Box<dyn CloudBackend>> {
+    let key = silt_workspace::agent_key(agent.trim());
+    backends().into_iter().find(|backend| backend.agent() == key.as_str())
+}

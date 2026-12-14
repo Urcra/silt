@@ -1626,6 +1626,12 @@ impl Core {
         let title = run.tool_said.get(&permission.tool_call_id).map_or(permission.title.as_str(), |(title, _)| title.as_str());
         let silt = crate::presets::silt_tool(title).or_else(|| crate::presets::silt_tool(&permission.title));
         let asks = silt == Some("silt_ask");
+        // Silt asks the person for these itself, whatever the preset.
+        let preset = if silt.is_some_and(crate::presets::asks_person_itself) && preset != Preset::Plan {
+            Preset::FullAccess
+        } else {
+            preset
+        };
         let computer = crate::presets::computer_tool(title).or_else(|| crate::presets::computer_tool(&permission.title));
         let kind = silt
             .and_then(crate::presets::silt_tool_kind)
@@ -2262,6 +2268,7 @@ impl Core {
                     self.next_prompt(thread).await?;
                 }
                 self.hand_over_reports(thread).await?;
+                self.cloud_hand_over_news(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Failed(error)) => run.error = Some(crate::protocol::error_chain(&*error)),
             AcpEvent::Agent(silt_acp::Event::Milestone(_)) => {}

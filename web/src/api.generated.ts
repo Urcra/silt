@@ -299,6 +299,85 @@ export type AskCheckout = "here" | "own";
 
 export type AskState = "running" | "done" | "failed" | "stopped";
 
+export type CloudCallView = { id: string, kind: CloudCallKind, 
+/**
+ * For a follow-up, the start it follows.
+ */
+of: string | null, caller: string, caller_agent: string, caller_agent_id: string, 
+/**
+ * The cloud's agent key, such as `claude`.
+ */
+cloud: string, cloud_name: string, vendor: Vendor, 
+/**
+ * What it spends, such as "your Claude plan".
+ */
+plan: string, repo: string, branch: string | null, workspace: string, title: string, 
+/**
+ * The task, or the follow-up.
+ */
+text: string, state: CloudCallState, approval: CloudApproval | null, 
+/**
+ * What the person said with their answer.
+ */
+words: string | null, 
+/**
+ * Why it was refused or failed.
+ */
+why: string | null, 
+/**
+ * The vendor's usage limit stopped it.
+ */
+usage_limit: boolean, session: string | null, url: string | null, 
+/**
+ * The thread recording the session, once one does.
+ */
+thread: string | null, 
+/**
+ * The session's last message when its turn ended.
+ */
+report: string | null, warnings: Array<string>, asked_ms: number, answered_ms: number | null, ended_ms: number | null, };
+
+export type CloudCallKind = "start" | "send";
+
+export type CloudCallState = "asking" | "starting" | "running" | "ended" | "refused" | "failed";
+
+export type CloudApproval = "person" | "unattended";
+
+export type Vendor = "anthropic" | "open_ai" | "google" | "git_hub";
+
+export type CloudPolicy = { 
+/**
+ * Agents may start cloud sessions; they may when unset.
+ */
+allowed?: boolean | null, 
+/**
+ * The clouds they may start, by their agent's key; any when unset.
+ */
+agents?: Array<AgentKey> | null, 
+/**
+ * Calls go through without the person; they don't when unset. Only a
+ * workspace opts in: an org's rule can only say no.
+ */
+unattended?: boolean | null, 
+/**
+ * Agents of another vendor than the cloud's may call; they may not
+ * when unset.
+ */
+other_vendors?: boolean | null, 
+/**
+ * An agent another asked (ADR 0120) may call; it may not when unset.
+ */
+asked?: boolean | null, 
+/**
+ * Sessions running at once per thread; [`CLOUD_AT_ONCE`] when unset.
+ */
+at_once?: number | null, 
+/**
+ * Calls an hour across the workspace's agents on a machine;
+ * [`CLOUD_PER_HOUR`] when unset.
+ */
+per_hour?: number | null, };
+
 export type AgentChoiceItem = { id: string, name: string, description: string | null, };
 
 export type AgentChoices = { agents: Array<AgentChoice>, clones: Array<CloneInfo>, };
@@ -490,7 +569,7 @@ export type BusEvent = { "event": "threads" } | { "event": "thread", thread: str
  * when the words these pieces add to began, as `AgentStatus`'s
  * `said_after`.
  */
-after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "research" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
+after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "cloud_calls" } | { "event": "research" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
 
 export type DataClass = "location";
 
@@ -3245,6 +3324,10 @@ plugins?: PluginPolicy,
  * What agents may ask of other agents (ADR 0120).
  */
 asks?: AskPolicy, 
+/**
+ * What agents may do with cloud sessions in a vendor's cloud (ADR 0217).
+ */
+cloud?: CloudPolicy, 
 /**
  * Who checks commands on Auto for an agent without an auto mode,
  * whatever a thread or the workspace's defaults choose (ADR 0132).
