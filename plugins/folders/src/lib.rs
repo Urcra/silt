@@ -71,7 +71,10 @@ impl Plugin for Folders {
         });
         Ok(Call {
             action: "request".into(),
-            fields: BTreeMap::from([("path".to_owned(), folder.real.clone()), ("writable".to_owned(), writable.to_string())]),
+            fields: BTreeMap::from([
+                ("path".to_owned(), folder.real.clone().into()),
+                ("writable".to_owned(), writable.to_string().into()),
+            ]),
             card: Card { title: format!("Show {} to the agent, {}", folder.real, access(writable)), blocks },
             effects: vec![Effect::Reach { path: folder.real, writable }],
         })

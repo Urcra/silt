@@ -1,5 +1,5 @@
 import { siltTool } from '../askCall'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type Dispatch, type SetStateAction, useEffect, useRef, useState } from 'react'
 import {
   api,
@@ -38,12 +38,16 @@ import { SandboxChip } from './SandboxChip'
 import { JudgeRow } from './AutoJudge'
 import { isModel } from '../agentSettings'
 import { useSandboxChoice } from '../sandbox'
+import { addComputerItem, useComputerChoice } from '../computerView'
+import { ComputerChip } from './ComputerChip'
 import { agentRefused, modeRefused, presetRefused, workspaceOf } from '../rules'
 import { ATTACH, useAttachments } from '../attachments'
 import { AttachedFiles } from './Attachments'
 import { ChipSelect } from './ChipSelect'
 import { ComposerBox, RoundButton } from './Composer'
 import { LargeScanCard } from './LargeScan'
+import { DeepResearchChip } from './DeepResearchChip'
+import { type DeepResearchConfig, defaultDeepResearchConfig } from '../research'
 import { Markdown, StreamingMarkdown } from './Markdown'
 import { PromptQueue } from './Queue'
 import { dropSending } from '../sending'
@@ -693,6 +697,7 @@ export function AgentDock({
   onSent,
   onSending,
   people,
+  onOpenComputer,
 }: {
   thread: string
   status: AgentStatus | null
@@ -708,7 +713,10 @@ export function AgentDock({
   onSending?: (text: string, files: string[]) => number
   /** Everyone else here, whose machines may run an agent in the thread. */
   people: Presence[]
+  /** Opens the thread's Computer tab (ADR 0161). */
+  onOpenComputer?: () => void
 }) {
+  const queries = useQueryClient()
   const [chosenAgent, setAgent] = useState<string>()
   const choices = useQuery({ queryKey: keys.agents, queryFn: api.agents, enabled: !hosted() })
   const agents = choices.data?.agents ?? []
@@ -757,6 +765,7 @@ export function AgentDock({
   const refusedOwn = (mode: string) => modeRefused(workspace, ownAgent, mode)
   const startValue = (setting: AgentSetting) => restart.value(setting, chosenSettings[setting.id])
   const { attached, add, remove, clear, restore, busy, failure } = useAttachments()
+  const [deepResearch, setDeepResearch] = useState<DeepResearchConfig | null>(null)
   const chooseAgent = (chosen: string) => {
     setAgent(chosen)
     setChosenSettings({})
@@ -764,10 +773,11 @@ export function AgentDock({
   }
   // Another agent takes the thread over: this one stops, keeping all it did, and the other starts here.
   const switchAgent = (chosen: string) => {
-    if (live && chosen !== status.agent_id) act(api.stopAgent(thread).then(() => api.startAgent(chosen, { thread }, { preset })))
+    if (live && chosen !== status.agent_id) act(api.restartAgent(thread, chosen, { preset }))
   }
   const turning = working(status)
   const sandbox = useSandboxChoice(thread)
+  const computer = useComputerChoice(thread)
   useActions([
     ...(live ? [{ id: 'stop', label: `Stop ${status.agent}`, run: () => act(api.stopAgent(thread)) }] : []),
     ...(turning ? [{ id: 'cancel', label: 'Cancel the turn', run: () => act(api.cancelTurn(thread)) }] : []),
@@ -876,6 +886,38 @@ export function AgentDock({
       held.current = { now }
       return
     }
+    if (deepResearch) {
+      const question = draft.trim()
+      if (!question) {
+        setError('Enter a research question to start Deep Research.')
+        return
+      }
+      setError(undefined)
+      onDraft('')
+      const cfg = deepResearch
+      setDeepResearch(null)
+      api
+        .researchStart({
+          question,
+          effort: cfg.effort,
+          sources: cfg.sources,
+          review_plan: cfg.reviewPlan,
+          thread,
+          lead_agent: (live ? status.agent_id : agent) || null,
+        })
+        .then(
+          () => {
+            void queries.invalidateQueries({ queryKey: keys.research })
+            onSent?.()
+          },
+          (err: unknown) => {
+            onDraft(question)
+            setDeepResearch(cfg)
+            setError(message(err))
+          },
+        )
+      return
+    }
     if (starting.current) return queueAfter(starting.current)
     if (startable) return start()
     if (turning && draft.trim() && now !== steers) return steer()
@@ -969,7 +1011,22 @@ export function AgentDock({
     </>
   )
 
-  const below = <AttachedFiles files={attached} onRemove={remove} />
+  const below = (
+    <>
+      {deepResearch && (
+        <div className="mb-1.5 flex items-center">
+          <DeepResearchChip
+            config={deepResearch}
+            onChange={setDeepResearch}
+            onRemove={() => setDeepResearch(null)}
+            hasRepo
+            workspace={workspace}
+          />
+        </div>
+      )}
+      <AttachedFiles files={attached} onRemove={remove} />
+    </>
+  )
   const attachable = (live || startable) && !hosted()
   const attach = (files: File[], pasted = false) => act(add(files, pasted))
 
@@ -992,10 +1049,28 @@ export function AgentDock({
               ? {
                   name: status.agent,
                   reach: status.sandbox ?? null,
-                  onRestart: () => act(api.stopAgent(thread).then(() => api.startAgent(runningId, { thread }, { preset }))),
+                  onRestart: () => act(api.restartAgent(thread, runningId, { preset })),
                 }
               : null
           }
+        />
+      )}
+      {!elsewhere && (live || agents.length > 0) && (
+        <ComputerChip
+          workspace={workspace}
+          added={computer.added}
+          agent={live ? { id: runningId, name: status.agent } : (agents.find((each) => each.id === agent) ?? null)}
+          running={
+            live
+              ? {
+                  name: status.agent,
+                  computer: status.computer ?? false,
+                  onRestart: () => act(api.restartAgent(thread, runningId, { preset })),
+                }
+              : null
+          }
+          onOpen={onOpenComputer}
+          onChange={(added) => act(computer.set(added))}
         />
       )}
       {live ? (
@@ -1127,7 +1202,7 @@ export function AgentDock({
         onRefused={setError}
         attach={ATTACH}
         commands={(live ? status.commands : undefined) ?? seen?.commands}
-        voice={!hosted()}
+        voice={!hosted() && { thread }}
         suggestion={live && ready(status) ? (status.suggestion ?? undefined) : undefined}
         placeholder={
           !live
@@ -1153,6 +1228,24 @@ export function AgentDock({
         note={note}
         send={touchSend}
         enter={enter}
+        menu={[
+          ...(!elsewhere && (live || agents.length > 0)
+            ? addComputerItem(workspace, computer.added, () => act(computer.set(true)))
+            : []),
+          ...(hosted()
+            ? []
+            : [
+                {
+                  label: 'Deep research',
+                  icon: 'compass' as const,
+                  checked: Boolean(deepResearch),
+                  onSelect: () =>
+                    setDeepResearch((cur) =>
+                      cur ? null : defaultDeepResearchConfig(true, Boolean(workspace?.effective.local_only)),
+                    ),
+                },
+              ]),
+        ]}
       />
       {statusLine}
       {preset === 'full_access' && (

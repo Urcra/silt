@@ -68,10 +68,14 @@ export const keys = {
   threadSeen: (id: string, spec: DiffSpec) => ['thread', id, 'seen', spec] as const,
   mrs: ['mrs'] as const,
   asks: ['asks'] as const,
+  research: ['research'] as const,
   approvals: (thread: string) => ['approvals', thread] as const,
   allApprovals: ['approvals'] as const,
   access: (thread: string) => ['approvals', 'access', thread] as const,
+  /** Under approvals, so the bus's word for them refetches it too. */
+  hostDesktop: (thread: string) => ['approvals', 'host-desktop', thread] as const,
   sandboxChoice: (thread: string) => ['sandbox-choice', thread] as const,
+  computerChoice: (thread: string) => ['computer-choice', thread] as const,
   plugins: ['plugins'] as const,
   // Apart from `plugins`, so a change to one doesn't ask every repository again.
   pluginUpdates: ['pluginUpdates'] as const,
@@ -89,6 +93,7 @@ export const keys = {
   designSystem: (where: object) => ['design-systems', 'system', where] as const,
   designAsset: (where: object, path: string) => ['design-systems', 'asset', where, path] as const,
   threadDesign: (id: string) => ['thread', id, 'design-system'] as const,
+  computer: (id: string) => ['thread', id, 'computer'] as const,
   artifactSettings: ['artifact-settings'] as const,
   memory: ['memory'] as const,
   memorySettings: ['memory-settings'] as const,
@@ -107,6 +112,10 @@ export const keys = {
   recordLimits: ['record-limit'] as const,
   recordLimit: (repo: string) => ['record-limit', repo] as const,
   voice: ['voice'] as const,
+  /** Where a take would go from one composer (ADR 0168). */
+  voiceAt: (thread: string | null | undefined, workspace: string | null | undefined) =>
+    ['voice', thread ?? '', workspace ?? ''] as const,
+  voiceSettings: ['voice', 'settings'] as const,
   models: ['models'] as const,
   modelSearch: (words: string) => ['models', 'search', words] as const,
   modelFiles: (repo: string) => ['models', 'files', repo] as const,
@@ -122,6 +131,7 @@ export const keys = {
   notificationSettings: ['notification-settings'] as const,
   status: ['status'] as const,
   update: ['update'] as const,
+  daemon: ['daemon'] as const,
   chatSettings: ['chat-settings'] as const,
   // Under `threads`, which the bus refreshes when workspaces or org policies change.
   workspaces: ['threads', 'workspaces'] as const,

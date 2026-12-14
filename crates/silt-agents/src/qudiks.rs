@@ -170,6 +170,7 @@ mod tests {
             start: crate::Start::Resume { id: "s1".into(), prompt: None },
             cwd: "/w".into(),
             mcp: crate::McpServer { command: "silt".into(), args: vec!["mcp".into()] },
+            computer: None,
             hook_command: String::new(),
             hook_program: "silt".into(),
             instructions: None,
@@ -179,6 +180,7 @@ mod tests {
             locks: crate::Locks { no_bypass, ..crate::Locks::default() },
             env: Vec::new(),
             memory: None,
+            own_computer: false,
         };
         let args = |no_bypass| -> Vec<String> {
             let launch = Qudiks.launch(&plan(no_bypass)).expect("launches");
@@ -197,6 +199,7 @@ mod tests {
             start: crate::Start::Resume { id: "s1".into(), prompt: Some("/src/lib is now in your sandbox".into()) },
             cwd: "/w".into(),
             mcp: crate::McpServer { command: "silt".into(), args: vec!["mcp".into()] },
+            computer: None,
             hook_command: String::new(),
             hook_program: "silt".into(),
             instructions: None,
@@ -206,6 +209,7 @@ mod tests {
             locks: crate::Locks::default(),
             env: Vec::new(),
             memory: None,
+            own_computer: false,
         };
         let words =
             |launch: crate::Launch| -> Vec<String> { launch.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect() };

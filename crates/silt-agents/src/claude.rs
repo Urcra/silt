@@ -443,6 +443,16 @@ impl Agent for ClaudeCode {
         )
     }
 
+    /// A research preview: macOS only, and not with `-p`
+    /// (code.claude.com/docs/en/computer-use).
+    fn own_computer(&self, args: &[String]) -> Option<crate::OwnComputer> {
+        crate::flag_in(args, &["-p", "--print"], &[]).is_none().then_some(crate::OwnComputer {
+            name: "the computer-use MCP server",
+            systems: &["macos"],
+            turn_on: "run /mcp, select computer-use and choose Enable",
+        })
+    }
+
     fn sandbox_support(&self) -> crate::SandboxSupport {
         crate::SandboxSupport::Isolate
     }
@@ -466,12 +476,16 @@ impl Agent for ClaudeCode {
                 prompt = Some(text.clone());
             }
         }
-        let mcp = json!({
-            "mcpServers": { "silt": { "command": plan.mcp.command.to_string_lossy(), "args": plan.mcp.args } }
-        });
+        let servers: serde_json::Map<String, Value> = plan
+            .servers()
+            .map(|(name, server)| (name.to_owned(), json!({ "command": server.command.to_string_lossy(), "args": server.args })))
+            .collect();
+        let mcp = json!({ "mcpServers": servers });
         launch.arg("--mcp-config").arg(mcp.to_string());
         let hooks = hook_settings(&plan.hook_command, cfg!(windows).then_some(plan.hook_program.as_path()));
-        launch.arg("--settings").arg(with_memory(&locked_settings(&hooks, &plan.locks), plan.memory.as_deref()));
+        let settings = with_env(&locked_settings(&hooks, &plan.locks), &plan.env);
+        let settings = if plan.own_computer { settings } else { without_own_computer(&settings) };
+        launch.arg("--settings").arg(with_memory(&settings, plan.memory.as_deref()));
         if let Some(instructions) = &plan.instructions {
             launch.arg("--append-system-prompt").arg(instructions);
         }
@@ -768,6 +782,7 @@ fn message_entries(role: &str, content: Option<Value>) -> Vec<Entry> {
                     name: take_string(&mut block, "name"),
                     input: block.remove("input").unwrap_or(Value::Null),
                     kind: None,
+                    paths: Vec::new(),
                 }),
                 "tool_result" => {
                     let content = block.remove("content");
@@ -797,6 +812,18 @@ fn message_entries(role: &str, content: Option<Value>) -> Vec<Entry> {
 /// An image block's picture, when it carries its bytes rather than a link.
 pub(crate) fn image(block: &serde_json::Map<String, Value>) -> Option<Entry> {
     let source = block.get("source")?;
+    if source.get("type")?.as_str()? == crate::screenshot::SOURCE {
+        let kept: crate::screenshot::Kept = serde_json::from_value(source.clone()).ok()?;
+        let stored = silt_proto::view::StoredMedia {
+            blob: kept.blob,
+            size: kept.size,
+            width: kept.width,
+            height: kept.height,
+            kept_on: Some(kept.machine),
+            ..Default::default()
+        };
+        return Some(Entry::Image { media_type: kept.media_type, data: String::new(), stored: Some(stored) });
+    }
     (source.get("type")?.as_str()? == "base64").then_some(())?;
     Some(Entry::Image {
         media_type: source.get("media_type")?.as_str()?.to_owned(),
@@ -862,6 +889,23 @@ pub fn with_memory(settings: &str, memory: Option<&Path>) -> String {
     settings.to_string()
 }
 
+/// Variables Claude Code is also given in its settings' `env`, as some of
+/// its releases read them only from there.
+const SETTINGS_ENV: [&str; 1] = ["CLAUDE_CODE_ATTRIBUTION_HEADER"];
+
+/// `settings` with those of `env`'s variables that must be in its `env`.
+pub fn with_env(settings: &str, env: &[(String, String)]) -> String {
+    let wanted: Vec<&(String, String)> = env.iter().filter(|(name, _)| SETTINGS_ENV.contains(&name.as_str())).collect();
+    if wanted.is_empty() {
+        return settings.to_owned();
+    }
+    let mut settings: Value = serde_json::from_str(settings).unwrap_or_else(|_| json!({}));
+    for (name, value) in wanted {
+        settings["env"][name] = json!(value);
+    }
+    settings.to_string()
+}
+
 /// `settings` with the workspace's locks in Claude Code's own keys, which
 /// it honors from `--settings` (ADR 0065).
 pub fn locked_settings(settings: &str, locks: &crate::Locks) -> String {
@@ -885,6 +929,19 @@ pub fn locked_settings(settings: &str, locks: &crate::Locks) -> String {
             })
             .collect();
         settings["permissions"]["deny"] = json!(rules);
+    }
+    settings.to_string()
+}
+
+/// `settings` denying the built-in `computer-use` server's tools, which a
+/// bare server name matches (code.claude.com/docs/en/permissions), so a run
+/// not given it can't use it though the person enabled it in `/mcp`.
+pub fn without_own_computer(settings: &str) -> String {
+    let mut settings: Value = serde_json::from_str(settings).unwrap_or_else(|_| json!({}));
+    let deny = &mut settings["permissions"]["deny"];
+    match deny.as_array_mut() {
+        Some(rules) => rules.push(json!("mcp__computer-use")),
+        None => *deny = json!(["mcp__computer-use"]),
     }
     settings.to_string()
 }
@@ -913,6 +970,14 @@ pub fn hook_settings(command: &str, program: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_carry_the_variables_some_releases_read_only_there() {
+        let env = [("CLAUDE_CODE_ATTRIBUTION_HEADER".to_owned(), "0".to_owned()), ("OTHER".to_owned(), "1".to_owned())];
+        let settings: Value = serde_json::from_str(&with_env(r#"{"hooks":{}}"#, &env)).expect("JSON");
+        assert_eq!(settings["env"], json!({"CLAUDE_CODE_ATTRIBUTION_HEADER": "0"}));
+        assert_eq!(with_env("{}", &[]), "{}");
+    }
 
     #[test]
     fn slug_replaces_everything_but_ascii_alphanumerics() {
@@ -1166,7 +1231,8 @@ mod tests {
                     id: "toolu_1".into(),
                     name: "Edit".into(),
                     input: json!({"file_path": "src/lexer.rs"}),
-                    kind: None
+                    kind: None,
+                    paths: Vec::new(),
                 },
             ]
         );

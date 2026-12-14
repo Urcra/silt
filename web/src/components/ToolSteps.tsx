@@ -1,5 +1,13 @@
 import { useContext, useEffect, useMemo, useState } from 'react'
-import { api, historyImageUrl, type AutoView, type HistoryEntry, type QuestionAsked, type QuestionView } from '../api'
+import {
+  api,
+  historyImageUrl,
+  type AutoView,
+  type HistoryEntry,
+  type QuestionAsked,
+  type QuestionView,
+  type StoredMedia,
+} from '../api'
 import { ArtifactActions } from '../artifactActions'
 import { entryMedia, formatOf, sizeOf, thumbBox, thumbSrc } from '../mediaInfo'
 import { AudioPlayer } from './Audio'
@@ -33,6 +41,8 @@ export function ImageThumb({ entry, from }: { entry: HistoryEntry; from: string 
   const thread = useContext(ArtifactActions)?.thread
   const image = entry.image
   if (!image) return null
+  if (image.stored?.kept_on)
+    return <KeptElsewhere machine={image.stored.kept_on} facts={keptFacts(image.media_type, image.stored, from)} />
   // A page of history leaves the picture out; the browser reads it by its URL once it's in view, outside the page's
   // memory, rather than the page reading each entry whole as its row is drawn.
   const cut =
@@ -81,6 +91,28 @@ export function ImageThumb({ entry, from }: { entry: HistoryEntry; from: string 
       <figcaption className="text-2xs text-fg-2">{facts}</figcaption>
       <KeptHereOnly state={media.state} />
       {open && <MediaViewer media={media} onClose={() => setOpen(null)} />}
+    </figure>
+  )
+}
+
+/** `PNG · 1280×800 · 41 KB · from the tool` */
+function keptFacts(mediaType: string, stored: StoredMedia, from: string): string {
+  const shape = stored.width && stored.height ? [`${stored.width}×${stored.height}`] : []
+  return [formatOf(mediaType), ...shape, sizeOf(stored.size), from].join(' · ')
+}
+
+/** A computer's screenshot that stayed on the machine that took it (ADR 0161). */
+function KeptElsewhere({ machine, facts }: { machine: string; facts: string }) {
+  return (
+    <figure className="m-0 flex w-fit flex-col gap-1" data-testid="screenshot-kept-elsewhere">
+      <div className="box-border grid h-40 w-64 place-items-center rounded-md border border-line bg-surface-1 p-4">
+        <span className="flex max-w-xs flex-col items-center gap-2 text-center text-xs text-fg-2">
+          <Icon name="laptop" className="h-4 w-4" />
+          <strong className="text-sm font-medium text-fg-1">Only on {machine}</strong>
+          <span>Screenshots of a computer stay on the machine that took them.</span>
+        </span>
+      </div>
+      <figcaption className="text-2xs text-fg-2">{facts}</figcaption>
     </figure>
   )
 }
@@ -194,11 +226,12 @@ function Said({ call, running = false }: { call: HistoryEntry; running?: boolean
   if (call.plan) return <span className="text-fg-2">Updated the plan · {call.plan.length} steps</span>
   if (proposedPlan(call)) return <span className="text-fg-2">Proposed a plan</span>
   if (!tool || tool.kind === 'other' || !tool.subject) {
-    const { name, file } = toolOf(call.text)
+    const { name, file, input } = toolOf(call)
+    const given = file ?? input.slice(0, 160)
     return (
       <span className="min-w-0 font-mono break-all text-fg-1" title={call.text}>
-        <span className="font-medium">{tool?.name ?? name}</span>
-        <span className="text-fg-2"> {file ?? call.text.slice(name.length + 1, 160)}</span>
+        <span className="font-medium">{name}</span>
+        {given && <span className="text-fg-2"> {given}</span>}
       </span>
     )
   }
@@ -358,7 +391,7 @@ export function CommandCard({ step, card = false, running = false }: { step: Too
   // What its page left out counts among the lines a click shows.
   const tail = result?.cut ? { ...shortened, hidden: result.cut.lines - shortened.lines.length } : shortened
   const writing = under && unwritten(step)
-  const command = writing ? '' : (call.tool?.subject ?? toolOf(call.text).name)
+  const command = writing ? '' : (call.tool?.subject ?? toolOf(call).name)
   const action = writing ? 'Writing a command' : call.tool?.detail?.trim()
   const asked = useContext(LiveQuestions)
   const waiting = asked?.awaiting.includes(call.tool?.id ?? '') ?? false

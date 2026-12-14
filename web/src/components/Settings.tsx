@@ -11,6 +11,7 @@ import { Devices } from './Devices'
 import { inDesktop } from '../desktop'
 import { MachinesSettings } from './Machines'
 import { LocalModelsSettings } from './LocalModels'
+import { DictationSettings } from './Dictation'
 import { NotificationBanner, NotificationSettings } from './Inbox'
 import { OrgClaimsPage, OrgMembersPage, OrgPolicyPage, OrgSyncPage, Orgs } from './Orgs'
 import { InSettings, SETTINGS_HEADING } from '../settingsContext'
@@ -20,6 +21,7 @@ import { TextLayoutSettings } from './TextLayout'
 import { ThemeSettings } from './Themes'
 import { AddProjectPage, Projects } from './Projects'
 import { UpdatesSettings } from './Updates'
+import { DaemonsSettings } from './Daemons'
 import { NetworkSettingsSection } from './Network'
 import { MemorySettings } from './Memory'
 import { StorageSettings } from './Storage'
@@ -27,6 +29,7 @@ import { LogsSettings } from './Logs'
 import { WorkspacesSettings } from './Workspaces'
 import { PluginsSettings } from './Plugins'
 import { AutoSettings } from './AutoSettings'
+import { ResearchSettings } from './ResearchSettings'
 
 const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
   {
@@ -35,6 +38,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       ...(hosted() ? [] : [{ id: 'workspaces', label: 'Workspaces' }]),
       ...(hosted() ? [] : [{ id: 'plugins', label: 'Plugins' }]),
       ...(hosted() ? [] : [{ id: 'auto', label: 'Auto' }]),
+      ...(hosted() ? [] : [{ id: 'research', label: 'Research' }]),
       { id: 'projects', label: 'Projects' },
       { id: 'orgs', label: 'Org' },
       ...(hosted() ? [] : [{ id: 'design-systems', label: 'Design systems' }]),
@@ -48,10 +52,12 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       ...(hosted() ? [] : [{ id: 'chats', label: 'Chats' }]),
       ...(hosted() ? [] : [{ id: 'memory', label: 'Memory' }]),
       ...(hosted() ? [] : [{ id: 'models', label: 'Local models' }]),
+      ...(hosted() ? [] : [{ id: 'dictation', label: 'Dictation' }]),
       { id: 'notifications', label: 'Notifications' },
       { id: 'appearance', label: 'Appearance' },
       { id: 'text', label: 'Text and layout' },
       ...(hosted() ? [] : [{ id: 'update', label: 'Updates' }]),
+      ...(hosted() ? [] : [{ id: 'daemons', label: 'Daemons' }]),
       ...(hosted() ? [] : [{ id: 'network', label: 'Network' }]),
       ...(hosted() ? [] : [{ id: 'storage', label: 'Storage' }]),
       ...(hosted() ? [] : [{ id: 'logs', label: 'Logs' }]),
@@ -405,12 +411,15 @@ export function Settings() {
     notifications: <Notifications />,
     chats: <Chats />,
     models: <LocalModelsSettings />,
+    dictation: <DictationSettings />,
     workspaces: <WorkspacesSettings />,
     plugins: <PluginsSettings />,
     auto: <AutoSettings />,
+    research: <ResearchSettings />,
     appearance: <Appearance />,
     text: <TextLayoutSettings />,
     update: <UpdatesSettings />,
+    daemons: <DaemonsSettings />,
     network: <NetworkSettingsSection />,
     storage: <StorageSettings />,
     logs: <LogsSettings />,

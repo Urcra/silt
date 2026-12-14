@@ -97,6 +97,8 @@ import type {
   AccessView,
   ApprovalView,
   GrantScope,
+  HostDesktopView,
+  HostGrant,
   Installed,
   PluginView,
   PluginActivity,
@@ -104,6 +106,10 @@ import type {
   Preview,
   Rule,
   VoiceStatus,
+  VoiceSettings,
+  VoiceSettingsView,
+  VoiceWhere,
+  ScribeTake,
   UpdateView,
   Workspaces,
   WorkspacesView,
@@ -113,6 +119,9 @@ import type {
   WaitingFile,
   FilesBehind,
   HandoffView,
+  ComputerView,
+  ComputerControl,
+  ComputerInput,
   StorageView,
   StorageKept,
   Eviction,
@@ -120,6 +129,11 @@ import type {
   LargeScans,
   LargeScanIgnored,
   IgnorePlace,
+  RelatedReport,
+  ResearchApproveInput,
+  ResearchRunView,
+  ResearchStartInput,
+  DaemonView,
   SyncLowering,
   OrgPeople,
   PeopleChange,
@@ -168,6 +182,8 @@ export async function takeTokenFromUrl(): Promise<void> {
 export class ApiError extends Error {
   /** The code a page reads for a refusal, as the daemon or server said it (ADR 0072). */
   refusal: string | null = null
+  /** The HTTP status it came with; 0 where there was none. */
+  status = 0
 }
 
 export function token(): string {
@@ -226,6 +242,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     const said = data as { error?: string; message?: string; refusal?: string | null }
     const failure = new ApiError(said.error ?? said.message ?? `request failed (${response.status})`)
     failure.refusal = typeof said.refusal === 'string' ? said.refusal : null
+    failure.status = response.status
     throw failure
   }
   return data as T
@@ -390,15 +407,37 @@ const diffParams = (options: DiffSpec) => {
 /** Names which server to ask, on a machine signed in to several (ADR 0032). */
 const onServer = (server?: string | null) => (server ? `?server=${encodeURIComponent(server)}` : '')
 
-/** A socket for one dictation: audio frames out, `VoiceEvent`s back (ADR 0061). */
-export function dictationSocket(): WebSocket {
+/** Where a take is, as the voice routes' query names it (ADR 0168). */
+function whereParams(at: VoiceWhere): URLSearchParams {
+  const params = new URLSearchParams()
+  if (at.thread) params.set('thread', at.thread)
+  if (at.workspace) params.set('workspace', at.workspace)
+  return params
+}
+
+function whereQuery(at: VoiceWhere): string {
+  const params = whereParams(at).toString()
+  return params ? `?${params}` : ''
+}
+
+/** A socket for one dictation on this machine: audio frames out, `VoiceEvent`s back (ADR 0061). */
+export function dictationSocket(at: VoiceWhere): WebSocket {
   const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
-  return new WebSocket(`${scheme}://${window.location.host}${apiUrl('/api/voice/dictate')}?token=${token()}`)
+  const params = whereParams(at)
+  params.set('token', token())
+  return new WebSocket(`${scheme}://${window.location.host}${apiUrl('/api/voice/dictate')}?${params.toString()}`)
 }
 
 export const api = {
-  voiceStatus: () => request<VoiceStatus>('GET', '/api/voice'),
-  voiceModel: () => request<VoiceStatus>('POST', '/api/voice/model'),
+  voiceStatus: (at: VoiceWhere) => request<VoiceStatus>('GET', `/api/voice${whereQuery(at)}`),
+  voiceModel: (at: VoiceWhere) => request<VoiceStatus>('POST', `/api/voice/model${whereQuery(at)}`),
+  /** A take through ElevenLabs Scribe: the URL to open, with a token that works once (ADR 0168). */
+  voiceToken: (at: VoiceWhere) => request<ScribeTake>('POST', '/api/voice/token', at),
+  voiceSettings: () => request<VoiceSettingsView>('GET', '/api/voice/settings'),
+  setVoiceSettings: (settings: VoiceSettings) => request<string>('PUT', '/api/voice/settings', settings),
+  /** Keeps Scribe's key, once ElevenLabs takes it, for the machine or `workspace`; `null` forgets it. */
+  setVoiceKey: (key: string | null, workspace?: string) =>
+    request<string>('PUT', '/api/voice/key', { key, workspace: workspace ?? null }),
   /** The local models here, and the llama-server that runs them (ADR 0092); a daemon's only. */
   models: () => request<LocalModels>('GET', '/api/models'),
   /** Starts a download: `owner/repo:file.gguf`, or a GGUF file's path. Answers with the model's name. */
@@ -417,6 +456,12 @@ export const api = {
   startUpdate: () => request<string>('POST', '/api/update/start'),
   /** Restarts the daemon on the installed update now, ending agents' turns. */
   restartForUpdate: () => request<string>('POST', '/api/update/restart'),
+  /** This daemon, for Settings › Daemons; a daemon's only. */
+  daemon: () => request<DaemonView>('GET', '/api/daemon'),
+  /** Restarts this daemon: at once when `now` or no agent works in it, else once none does. */
+  restartDaemon: (now: boolean) => request<null>('POST', '/api/daemon/restart', { now }),
+  /** Drops a restart that waits for agents to finish. */
+  cancelDaemonRestart: () => request<null>('DELETE', '/api/daemon/restart'),
   /** Erases a Local only thread and its forks (ADR 0092); unconfirmed, says what would go. */
   eraseThread: (id: string, confirm: boolean) => request<string>('POST', `${thread(id)}/erase`, { confirm }),
   threads: () => request<ThreadSummary[]>('GET', '/api/threads'),
@@ -559,6 +604,11 @@ export const api = {
   handoff: (id: string) => fromOpened(id, 'handoff', () => request<HandoffView>('GET', `${thread(id)}/handoff`)),
   handOff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff`),
   stopHandoff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff/stop`),
+  /** The thread's virtual desktop (ADR 0161); a daemon's only. */
+  computer: (id: string) => request<ComputerView>('GET', `${thread(id)}/computer`),
+  computerFrame: (id: string) => requestBlob(`${thread(id)}/computer/frame`),
+  computerControl: (id: string, control: ComputerControl) => request<string>('POST', `${thread(id)}/computer`, { control }),
+  computerInput: (id: string, input: ComputerInput) => request<string>('POST', `${thread(id)}/computer/input`, input),
   fileAt: (id: string, path: string, at?: string) =>
     request<FileAt>('GET', `${thread(id)}/files/at?path=${encodeURIComponent(path)}${at ? `&at=${encodeURIComponent(at)}` : ''}`),
   graph: (query: GraphQuery) => {
@@ -776,6 +826,10 @@ export const api = {
   answerApproval: (id: number, approve: boolean, hash: string, grant: GrantScope | null = null) =>
     request<string>('POST', `/api/approvals/${id}`, { approve, hash, grant }),
   revokeGrant: (id: number) => request<string>('DELETE', `/api/grants/${id}`),
+  hostDesktop: (thread?: string) =>
+    request<HostDesktopView>('GET', thread ? `/api/host-desktop?thread=${encodeURIComponent(thread)}` : '/api/host-desktop'),
+  /** Grants a card's apps to its run, each with the hash the card showed, or refuses with none. */
+  answerHostAsk: (id: number, grant: HostGrant[]) => request<string>('POST', `/api/host-desktop/asks/${id}`, { grant }),
   access: (thread: string) => request<AccessView>('GET', `/api/threads/${encodeURIComponent(thread)}/access`),
   unfolder: (thread: string, path: string) =>
     request<string>('DELETE', `/api/threads/${encodeURIComponent(thread)}/folders`, { path }),
@@ -826,11 +880,25 @@ export const api = {
   signInCode: (id: string, code: string) => request<string>('POST', `${thread(id)}/agent/sign-in/code`, { code }),
   cancelSignIn: (id: string) => request<string>('POST', `${thread(id)}/agent/sign-in/cancel`),
   stopAgent: (id: string) => request<string>('POST', `${thread(id)}/agent/stop`),
+  /**
+   * Stops the thread's agent and starts `agent` in its place once it has stopped, resuming its session: the daemon's
+   * stop only asks the agent to end, and a start while it still runs is refused.
+   */
+  restartAgent: async (id: string, agent: string, options: Partial<StartOptions> = {}) => {
+    await api.stopAgent(id)
+    for (let tries = 0; tries < 100; tries++) {
+      const state = (await api.live(id)).agent?.state
+      if (!state || state === 'stopped' || state === 'error') break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    return api.startAgent(agent, { thread: id }, options)
+  },
   steer: (id: string, text: string, attachments: PromptAttachment[] = []) =>
     request<string>('POST', `${thread(id)}/agent/steer`, { text, attachments: sentFiles(attachments) }),
   setPreset: (id: string, preset: Preset) => request<string>('POST', `${thread(id)}/agent/preset`, { preset }),
   /** The thread's own choice of Silt's sandbox from its agent's next start, or null for its workspace's (ADR 0140). */
   setSandbox: (id: string, sandbox: SandboxChoice | null) => request<string>('POST', `${thread(id)}/agent/sandbox`, { sandbox }),
+  setComputer: (id: string, added: boolean) => request<string>('POST', `${thread(id)}/agent/computer`, { added }),
   queue: (id: string) => fromOpened(id, 'queue', () => request<Queued[]>('GET', `${thread(id)}/queue`)),
   enqueue: (id: string, text: string) => request<number>('POST', `${thread(id)}/queue`, { text }),
   editQueued: (id: string, item: number, text: string) => request<string>('PUT', `${thread(id)}/queue/${item}`, { text }),
@@ -874,6 +942,27 @@ export const api = {
   asks: () => (hosted() ? Promise.resolve([]) : request<AskView[]>('GET', '/api/asks')),
   askStop: (id: string) => request<AskView>('POST', `/api/asks/${encodeURIComponent(id)}/stop`),
   askTake: (id: string) => request<string>('POST', `/api/asks/${encodeURIComponent(id)}/take`),
+  /** Deep research runs on this machine (ADR 0164); hosted app has no live research runner. */
+  research: () => (hosted() ? Promise.resolve([]) : request<ResearchRunView[]>('GET', '/api/research')),
+  researchStart: (input: Partial<ResearchStartInput> & { question: string }) =>
+    request<ResearchRunView>('POST', '/api/research', input),
+  researchApprove: (id: string, input: Partial<ResearchApproveInput> = {}) =>
+    request<ResearchRunView>('POST', `/api/research/${encodeURIComponent(id)}/approve`, input),
+  researchRevise: (id: string, note: string) =>
+    request<ResearchRunView>('POST', `/api/research/${encodeURIComponent(id)}/revise`, { note }),
+  researchSteer: (id: string, note: string) =>
+    request<ResearchRunView>('POST', `/api/research/${encodeURIComponent(id)}/steer`, { note }),
+  researchSynthesize: (id: string) => request<ResearchRunView>('POST', `/api/research/${encodeURIComponent(id)}/synthesize`),
+  researchRetryWorker: (id: string, worker: string, agent?: string | null, model?: string | null) =>
+    request<ResearchRunView>('POST', `/api/research/${encodeURIComponent(id)}/retry`, { worker, agent, model }),
+  researchStop: (id: string) => request<ResearchRunView>('POST', `/api/research/${encodeURIComponent(id)}/stop`),
+  researchSaveToRepo: (id: string, path?: string) =>
+    request<{ path: string; bytes: number }>('POST', `/api/research/${encodeURIComponent(id)}/save`, path ? { path } : {}),
+  researchSearch: (q: string, thread?: string, limit = 8) =>
+    request<RelatedReport[]>(
+      'GET',
+      `/api/research/search?q=${encodeURIComponent(q)}${thread ? `&thread=${encodeURIComponent(thread)}` : ''}&limit=${limit}`,
+    ),
   /** A merge request; `brief` leaves out its diff and the fork's conversation. */
   mergeRequest: (id: string, hidden: Hidden = {}, brief = false) => {
     const params = hiddenParams(new URLSearchParams(), hidden)

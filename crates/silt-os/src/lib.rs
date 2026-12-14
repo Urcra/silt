@@ -14,11 +14,22 @@ mod secrets;
 mod wsl;
 
 #[cfg(target_os = "linux")]
+pub mod atspi;
+// The Mac's desktop; its pure parts build, and are tested, on Linux too.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod quartz;
+#[cfg(target_os = "linux")]
 pub mod sandbox;
 #[cfg(unix)]
 pub mod seatbelt;
 #[cfg(unix)]
 pub mod serial;
+#[cfg(target_os = "linux")]
+pub mod wayland;
+#[cfg(any(windows, test))]
+pub mod win32;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 #[cfg(unix)]
 mod unix;
@@ -115,6 +126,21 @@ pub fn forget_cached(file: &fs::File) -> io::Result<bool> {
     {
         let _ = file;
         Ok(false)
+    }
+}
+
+/// Where this program is installed, to run it again. Linux names a program
+/// replaced since it started `<path> (deleted)`, which no longer exists;
+/// what's at `<path>` now is the build installed over it, and running that
+/// is what installing asked for.
+pub fn current_exe() -> io::Result<PathBuf> {
+    std::env::current_exe().map(installed)
+}
+
+fn installed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|text| text.strip_suffix(" (deleted)")) {
+        Some(path) if cfg!(target_os = "linux") => PathBuf::from(path),
+        _ => exe,
     }
 }
 
@@ -374,16 +400,23 @@ pub fn data_dir() -> PathBuf {
     home.join(".local").join("share").join("silt")
 }
 
-/// The machine's memory in bytes, which a CPU-only model runs in.
 /// This machine's name on its network, as the OS gives it.
 pub fn host_name() -> Option<String> {
     sysinfo::System::host_name().ok().map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
 }
 
+/// The machine's memory in bytes, which a CPU-only model runs in.
 pub fn total_memory() -> io::Result<u64> {
     let mut system = sysinfo::System::new().map_err(io::Error::other)?;
     system.refresh_memory();
     Ok(system.total_memory())
+}
+
+/// The memory a program could have now without anything swapped out.
+pub fn free_memory() -> io::Result<u64> {
+    let mut system = sysinfo::System::new().map_err(io::Error::other)?;
+    system.refresh_memory();
+    Ok(system.available_memory())
 }
 
 /// What this process uses of the machine.
@@ -422,6 +455,14 @@ pub fn needs_polling(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_replaced_since_it_started_runs_again_from_where_it_was_installed() {
+        let replaced = installed(PathBuf::from("/home/me/.cargo/bin/silt (deleted)"));
+        let expected = if cfg!(target_os = "linux") { "/home/me/.cargo/bin/silt" } else { "/home/me/.cargo/bin/silt (deleted)" };
+        assert_eq!(replaced, PathBuf::from(expected));
+        assert_eq!(installed(PathBuf::from("/usr/bin/silt")), PathBuf::from("/usr/bin/silt"));
+    }
 
     #[test]
     fn this_process_says_what_it_uses() {

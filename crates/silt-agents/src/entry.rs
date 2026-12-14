@@ -19,6 +19,10 @@ pub enum Entry {
         /// The kind its agent gave it, where it gives one (ACP agents do).
         #[serde(default)]
         kind: Option<String>,
+        /// The files its agent says it acts on (ACP's locations), for a call
+        /// whose input doesn't name them.
+        #[serde(default)]
+        paths: Vec<String>,
     },
     ToolResult {
         tool_use_id: String,
@@ -302,8 +306,13 @@ mod tests {
         assert!(kept.len() <= INDEXED_BYTES + 8, "{} bytes", kept.len());
         assert!(kept.starts_with("line ✓ 0\n"));
         assert!(kept.ends_with("line ✓ 9999"));
-        let call =
-            Entry::ToolCall { id: "1".into(), name: "Write".into(), input: serde_json::json!({ "content": output }), kind: None };
+        let call = Entry::ToolCall {
+            id: "1".into(),
+            name: "Write".into(),
+            input: serde_json::json!({ "content": output }),
+            kind: None,
+            paths: Vec::new(),
+        };
         assert!(call.indexed_text().expect("a call's text").len() <= INDEXED_BYTES + 8);
     }
 }

@@ -6,6 +6,7 @@
 //! A call the daemon stopped in the middle of reads as outcome unknown.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -158,6 +159,9 @@ pub struct AccessView {
     pub devices: Vec<RelayView>,
     /// The folders granted to its agents (ADR 0102).
     pub folders: Vec<FolderView>,
+    /// The credentials its workspace hands its sandboxed agents, which
+    /// hold them (ADR 0170).
+    pub handed: Vec<crate::handed::HandedView>,
 }
 
 /// A folder granted to a thread's agents, shown from its next restart.
@@ -345,19 +349,29 @@ impl Core {
     /// The tools of the plugins on in the run's workspace, an MCP plugin's
     /// as its server lists them now, which it does outside the core.
     pub(crate) async fn plugin_tools(&self, token: &str, reply: oneshot::Sender<Response>) {
-        let workspace = match self.run_of(token).await {
-            Ok((_, workspace, _)) => workspace,
+        let (thread, workspace) = match self.run_of(token).await {
+            Ok((thread, workspace, _)) => (thread, workspace),
             Err(error) => {
                 let _ = reply.send(to_response::<()>(Err(error)));
                 return;
             }
         };
+        // Public web research workers and Critic verifiers never see private workspace plugins (ADR 0164).
+        let restricted = self.research.plugin_restriction(thread).map(|opt| opt.map(str::to_owned));
+        if matches!(restricted, Some(None)) {
+            let _ = reply.send(Response::ok(Vec::<super::PluginTool>::new()));
+            return;
+        }
         let (data_dir, wasm) = (self.data_dir.clone(), self.approvals.wasm.clone());
         let policy = self.workspace_policy(&workspace);
         tokio::spawn(async move {
             // Listing may run a plugin, as Local MCP's lists its server's tools.
-            let offered =
+            let mut offered =
                 tokio::task::spawn_blocking(move || wasm.tools(&data_dir, &workspace, policy.as_ref())).await.unwrap_or_default();
+            if let Some(Some(allowed_id)) = restricted {
+                let prefix = super::installed::tool_name(&allowed_id, "");
+                offered.retain(|tool| tool.name.starts_with(&prefix));
+            }
             let _ = reply.send(Response::ok(offered));
         });
     }
@@ -398,6 +412,11 @@ impl Core {
             tokio::task::spawn_blocking(move || wasm.find(&data_dir, &workspace, &tool, policy.as_ref())).await.ok().flatten()
         };
         if let Some((installed, plugin_tool)) = found {
+            if let Some(allowed) = self.research.plugin_restriction(thread)
+                && allowed != Some(installed.id.as_str())
+            {
+                return Err(CoreError::Invalid("this isolated research worker cannot call private workspace plugins".into()));
+            }
             return self.start_wasm_call(thread, workspace, run_hash, installed, plugin_tool.name, input).await;
         }
         Err(CoreError::Invalid(format!("no plugin on in this workspace offers {tool}")))
@@ -600,7 +619,14 @@ impl Core {
         let devices = self.devices_view(thread);
         #[cfg(not(unix))]
         let devices = Vec::new();
-        Ok(AccessView { calls, grants, refused, devices, folders })
+        let workspace = self.threads.get(&thread).map(|record| self.family_workspace(record.family));
+        let handed = workspace
+            .map(|workspace| {
+                let reach = silt_workspace::Reach::of(&self.effective_policy(&workspace));
+                crate::handed::shown(&crate::handed::load(&self.data_dir), workspace.id.as_str(), &reach).0
+            })
+            .unwrap_or_default();
+        Ok(AccessView { calls, grants, refused, devices, folders, handed })
     }
 }
 
@@ -794,11 +820,16 @@ impl Core {
                     prepared.action
                 )));
             }
-            let manifest = installed::manifest(&self.data_dir, &prepared.plugin)?;
-            let matching = manifest.environments.as_ref().and_then(|environments| {
-                prepared.fields.get(&environments.field).map(|value| (environments.field.clone(), value.clone()))
-            });
-            installed::set_rule(&self.data_dir, &prepared.plugin, &prepared.action, Some(silt_plugin::Rule::Allow), matching)?;
+            for (matching, environment) in always(&self.data_dir, prepared)? {
+                installed::set_rule(
+                    &self.data_dir,
+                    &prepared.plugin,
+                    &prepared.action,
+                    Some(silt_plugin::Rule::Allow),
+                    matching,
+                    environment,
+                )?;
+            }
         } else if grant == Some(GrantScope::Workspace) {
             if folders.is_empty() {
                 return Err(CoreError::Invalid("only a folder can be granted always in its workspace".into()));
@@ -902,6 +933,41 @@ fn wait_on(outcome: Arc<watch::Sender<Option<Outcome>>>, id: i64, reply: oneshot
     });
 }
 
+/// A rule's `field=value`, if any, and its environment.
+type AlwaysRule = (Option<(String, String)>, Option<String>);
+
+/// The rules "always allow changes like it" sets for `prepared`: one for
+/// each value of a field with a set of them, such as each root field a
+/// GraphQL change runs, in the call's environment; otherwise one for the
+/// field that picks its environment. A call with more than one set, or a
+/// value that would read as a pattern, is approved on its own.
+fn always(data_dir: &Path, prepared: &silt_plugin::Prepared) -> Result<Vec<AlwaysRule>, CoreError> {
+    let alone =
+        || CoreError::Invalid(format!("{} can't be allowed by a rule like this: approve each on its own", prepared.action));
+    let sets: Vec<(&String, &std::collections::BTreeSet<String>)> = prepared
+        .fields
+        .iter()
+        .filter_map(|(field, value)| match value {
+            silt_plugin::FieldValue::Many(values) => Some((field, values)),
+            silt_plugin::FieldValue::One(_) => None,
+        })
+        .collect();
+    match sets.as_slice() {
+        [] => {
+            let manifest = installed::manifest(data_dir, &prepared.plugin)?;
+            let matching = manifest.environments.as_ref().and_then(|environments| {
+                let value = prepared.fields.get(&environments.field)?.as_one()?;
+                Some((environments.field.clone(), value.to_owned()))
+            });
+            Ok(vec![(matching, None)])
+        }
+        [(field, values)] if !values.is_empty() && values.iter().all(|value| !value.contains('*')) => {
+            Ok(values.iter().map(|value| (Some(((*field).clone(), value.clone())), prepared.environment.clone())).collect())
+        }
+        _ => Err(alone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -924,9 +990,12 @@ mod tests {
         };
         store.create_thread(&record).await.expect("thread");
         store.create_thread(&ThreadRecord { id: ThreadId(8), family: FamilyId(10), ..record }).await.expect("thread");
-        store.add_run_token(blake3::hash(b"work-run").as_bytes(), ThreadId(7), "work", None, 1).await.expect("token");
-        store.add_run_token(blake3::hash(b"work-again").as_bytes(), ThreadId(7), "work", None, 1).await.expect("token");
-        store.add_run_token(blake3::hash(b"other-thread").as_bytes(), ThreadId(8), "personal", None, 1).await.expect("token");
+        store.add_run_token(blake3::hash(b"work-run").as_bytes(), ThreadId(7), "work", None, true, 1).await.expect("token");
+        store.add_run_token(blake3::hash(b"work-again").as_bytes(), ThreadId(7), "work", None, true, 1).await.expect("token");
+        store
+            .add_run_token(blake3::hash(b"other-thread").as_bytes(), ThreadId(8), "personal", None, true, 1)
+            .await
+            .expect("token");
         let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
         Core::load(store, ActorId(1), data, events).await.expect("loads")
     }
@@ -1327,6 +1396,7 @@ mod tests {
                 action: "reach".into(),
                 field: None,
                 pattern: None,
+                environment: None,
                 rule: silt_plugin::Rule::Allow,
                 once: false,
                 source: silt_plugin::RuleSource::Yours,
@@ -1555,6 +1625,41 @@ mod tests {
         core.approval_answer(pending[0].id, true, &pending[0].hash, None).await.expect("approves");
         assert!(matches!(outcome(mutated.await.expect("answers")), Outcome::Done { .. }));
 
+        // Always allowing a change allows the root fields it ran there, whatever
+        // the client named it: a name can't let another field through.
+        let mutate = |query: &str| json!({"environment": "prod", "query": query});
+        let named = github(&mut core, "graphql_mutate", mutate("mutation renameIt { rename { ok } }")).await;
+        let pending = core.approvals_view(None, false).await.expect("approvals");
+        core.approval_answer(pending[0].id, true, &pending[0].hash, Some(GrantScope::Always)).await.expect("approves");
+        assert!(matches!(outcome(named.await.expect("answers")), Outcome::Done { .. }));
+        let rules = installed::find(data.path(), "silt.graphql").expect("installed").rules;
+        assert!(
+            rules.iter().any(|rule| rule.field.as_deref() == Some("root_field")
+                && rule.pattern.as_ref().is_some_and(|glob| glob.0 == "rename")
+                && rule.environment.as_deref() == Some("prod")),
+            "{rules:?}"
+        );
+        let aliased = github(&mut core, "graphql_mutate", mutate("mutation { again: rename { ok } }")).await;
+        assert!(matches!(outcome(aliased.await.expect("answers")), Outcome::Done { .. }), "allowed without asking");
+        let spoofed = github(&mut core, "graphql_mutate", mutate("mutation rename { rename { ok } drop { ok } }")).await;
+        let pending = core.approvals_view(None, false).await.expect("approvals");
+        assert_eq!(pending.len(), 1, "a field not allowed asks");
+        core.approval_answer(pending[0].id, false, &pending[0].hash, None).await.expect("declines");
+        assert!(!matches!(outcome(spoofed.await.expect("answers")), Outcome::Done { .. }));
+
+        // Straight from the sandbox, the same rules decide, and what they'd ask about is refused.
+        installed::update(data.path(), "silt.graphql", |installed| {
+            installed.settings.insert("direct@prod".into(), json!(true));
+            Ok(())
+        })
+        .expect("direct");
+        let direct = super::super::direct_graphql(data.path(), "work");
+        let [endpoint] = direct.as_slice() else { panic!("one endpoint: {direct:?}") };
+        let sent = |query: &str| endpoint.request("POST", None, None, json!({"query": query}).to_string().as_bytes());
+        assert!(sent("mutation anything { rename { ok } }").is_ok());
+        let refused = sent("mutation rename { drop { ok } }").unwrap_err();
+        assert!(refused.contains("root_field drop") && refused.contains("mutate tool"), "{refused}");
+
         // A remote MCP server's tools are listed without asking; a call asks.
         let listed = github(&mut core, "remote_mcp_tools", json!({})).await;
         let Outcome::Done { output } = outcome(listed.await.expect("answers")) else { panic!("not listed") };
@@ -1594,6 +1699,7 @@ mod tests {
                 action: "look".into(),
                 field: None,
                 pattern: None,
+                environment: None,
                 rule: silt_plugin::Rule::Never,
                 once: false,
                 source: silt_plugin::RuleSource::Yours,

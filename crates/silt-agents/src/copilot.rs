@@ -199,6 +199,7 @@ pub fn read_line(line: &str) -> Read {
                     name: field("name"),
                     input: request.get("arguments").cloned().unwrap_or(Value::Null),
                     kind: None,
+                    paths: Vec::new(),
                 });
             }
         }
@@ -486,6 +487,16 @@ impl Agent for Copilot {
         crate::flag_in(args, &["--allow-all-tools", "--allow-all", "--yolo", "--allow-all-paths"], &[])
     }
 
+    /// A public preview on macOS and Windows (docs.github.com, Copilot CLI's
+    /// computer use and its command reference).
+    fn own_computer(&self, _args: &[String]) -> Option<crate::OwnComputer> {
+        Some(crate::OwnComputer {
+            name: "its computer-use server",
+            systems: &["macos", "windows"],
+            turn_on: "enter /computer on",
+        })
+    }
+
     fn launch(&self, plan: &LaunchPlan) -> Result<Launch, AgentError> {
         let mut launch = Launch::new(self.command());
         let mut prompt = None;
@@ -504,9 +515,21 @@ impl Agent for Copilot {
                 prompt = Some(text.clone());
             }
         }
-        let mcp = json!({"mcpServers": {"silt": {"type": "local", "command": plan.mcp.command.to_string_lossy(), "args": plan.mcp.args, "tools": ["*"]}}});
+        let servers: serde_json::Map<String, Value> = plan
+            .servers()
+            .map(|(name, server)| {
+                let server =
+                    json!({"type": "local", "command": server.command.to_string_lossy(), "args": server.args, "tools": ["*"]});
+                (name.to_owned(), server)
+            })
+            .collect();
+        let mcp = json!({ "mcpServers": servers });
         launch.arg("--additional-mcp-config").arg(mcp.to_string());
         launch.arg("--plugin-dir").arg(plugin(plan)?);
+        if !plan.own_computer {
+            // `--disable-builtin-mcps` leaves it on, by the command reference.
+            launch.arg("--disable-mcp-server").arg("computer-use");
+        }
         for arg in &plan.args {
             launch.arg(arg);
         }
@@ -784,7 +807,13 @@ mod tests {
         assert_eq!(entries[1], Entry::User { text: "List files".into() });
         assert_eq!(
             entries[2],
-            Entry::ToolCall { id: "call_1".into(), name: "bash".into(), input: json!({"command": "ls"}), kind: None }
+            Entry::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                input: json!({"command": "ls"}),
+                kind: None,
+                paths: Vec::new()
+            }
         );
         assert_eq!(entries[3], Entry::ToolResult { tool_use_id: "call_1".into(), text: "a.txt".into(), is_error: false });
         assert_eq!(entries[4], Entry::Assistant { text: "There is a.txt.".into() });

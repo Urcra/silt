@@ -38,6 +38,7 @@ Claims marked *(unverified)* come from the survey or secondary sources and weren
   - It is a research preview: macOS only, off by default (turned on in `/mcp`), interactive sessions only (not `-p`), claude.ai sign-in only.
   - It downscales Retina captures and keeps one session lock. It hides apps that weren't approved and leaves its own terminal out of screenshots.
   - Claude Code shows MCP image results inline from v2.1.283.
+  - Nothing turns it on from outside: no flag, setting or variable, only `/mcp`, which keeps the choice per project. It can be kept off: a bare `mcp__computer-use` in `permissions.deny` matches all of its tools ([permissions](https://code.claude.com/docs/en/permissions)).
 
 ### OpenAI (checked on developers.openai.com)
 The survey's OpenAI section describes an older shape.
@@ -69,6 +70,7 @@ The survey's Gemini section describes a retired API. `gemini-2.5-computer-use-pr
 
 ### GitHub Copilot CLI (checked on docs.github.com)
 - Computer use is a public preview: a bundled MCP plugin for macOS and Windows, turned on with `/computer on`.
+  - Nothing turns it on from outside either: `/computer on` saves the preference. Its server is `computer-use`, and `--disable-mcp-server computer-use` keeps it off for a run; `--disable-builtin-mcps` doesn't ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference)).
 - MCP image results didn't reach the model in v1.0.80. The maintainers say the fix ships in v1.0.104 (copilot-cli#4536).
 - Images are dropped with BYOK providers (copilot-cli#4600).
 - Copilot runs Claude, GPT and Gemini models, so its format follows the model, not the agent.
@@ -77,7 +79,9 @@ The survey's Gemini section describes a retired API. `gemini-2.5-computer-use-pr
 - **Qwen2.5-VL and UI-TARS-1.5** answer in absolute pixels of the image they were given. **Qwen3-VL** answers on a 0–1000 grid (checked in the Qwen3-VL technical report).
 - **UI-TARS-1.5-7B** is Apache-2.0.
 - **OmniParser v2**'s detector weights are AGPL-3.0. Its VM control API had CVE-2025-55322 (an unauthenticated bind to 0.0.0.0).
-- **No common tool format.** Neither model family has one, so they get Silt's agnostic format. In the `local` agent, whose requests Silt builds, they get their own grid.
+- **No common tool format.** Neither model family has one across providers, so through MCP they get Silt's agnostic format. In the `local` agent, whose requests Silt builds, they get the function their cookbooks declare, Qwen-Agent's `computer_use` (one `action` per call: `key`, `type`, `mouse_move`, the clicks, `left_click_drag` from the cursor, `scroll` in wheel notches with positive up, `wait`, `terminate`), on their own grid, with a screenshot after every call as their loop shows one each turn.
+  - UI-TARS-1.5 answers in a text format of its own (`click(start_box='(x,y)')`); being Qwen2.5-VL underneath, it's given Qwen's function in pixels instead *(unverified with the real model)*.
+  - Qwen2.5-VL's pixels are those of the image as its processor resized it, to multiples of 28. A 1280×800 screenshot is close to that already, so a click should land within about half a percent *(unverified with llama.cpp's resizing)*.
 
 ## What the survey gets right about the harness
 The survey's evidence is benchmarks run by labs and vendors. The numbers are *(unverified)*, but the direction is consistent across all of them, and the reasoning stands on its own:
@@ -129,7 +133,6 @@ In Rust these are `x11rb` (XTest, SHM; no `unsafe` needed), `atspi` (on zbus), `
 ## Open questions
 - Does Codex pass MCP image results to the model? Which Copilot version is the minimum in practice? ([#494](https://github.com/Urcra/silt/issues/494))
 - Gemini's grid: is it divided by 999 or 1000? ([#494](https://github.com/Urcra/silt/issues/494))
-- How each CLI's built-in computer use can be turned on from outside ([#489](https://github.com/Urcra/silt/issues/489)).
 - Copilot and OpenCode run many model families. Silt can choose the profile only when it knows the model; otherwise it falls back to the agnostic one.
 
 ## Sources

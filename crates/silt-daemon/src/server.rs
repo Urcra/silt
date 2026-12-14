@@ -180,6 +180,8 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
     core.defers_files = true;
     core.tell_front();
     core.queue_index_pending();
+    // Before the network listener, which would start the web UI anywhere.
+    front.resume_web().await;
     core.start_lan_if_wanted().await;
     let _ = events.send(Event::Compact);
     let stopping = Arc::new(AtomicBool::new(false));
@@ -240,6 +242,7 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         if let Err(error) = core.store.checkpoint().await {
             warn!(%error, "could not copy the WAL into the database");
         }
+        core.front.keep_web();
         remove_sockets(socket, data_dir);
         Running::stopped(data_dir);
         info!(up_s = started.elapsed().as_secs(), "daemon stopped");
@@ -463,6 +466,10 @@ pub(crate) async fn turn(
         Event::Acp { thread, run, event } => core.acp_event(thread, run, event).await,
         Event::AgentProbed { agent, offered } => core.agent_probed(agent, offered),
         Event::Judged(judged) => core.judged(*judged).await,
+        Event::ResearchFetched { run_id, worker_id, result, reply } => {
+            core.finish_research_fetch(run_id, worker_id, *result, reply).await;
+        }
+        Event::ResearchDoiChecked { run_id, results } => core.apply_research_doi_checks(run_id, results),
         Event::EscalationWaited { thread, id } => core.escalation_waited(thread, id),
         Event::Pushed { family, epoch, sent, generation, outcome, error } => {
             core.pushed(family, epoch, sent, generation, outcome, error).await
@@ -571,6 +578,8 @@ fn label(event: &Event) -> String {
         Event::Acp { .. } => "Acp",
         Event::AgentProbed { .. } => "AgentProbed",
         Event::Judged(_) => "Judged",
+        Event::ResearchFetched { .. } => "ResearchFetched",
+        Event::ResearchDoiChecked { .. } => "ResearchDoiChecked",
         Event::EscalationWaited { .. } => "EscalationWaited",
         Event::Control(_) => "Control",
         Event::RememberClone { .. } => "RememberClone",

@@ -9,7 +9,37 @@ pub use silt_proto::view::{
 };
 pub use silt_proto::{ChoiceAsked, QuestionAsked, QuestionFieldAsked, SignInAsked, SignInChoice, SignInShown};
 
+fn default_research_search_limit() -> u32 {
+    8
+}
+
+fn default_research_read_limit() -> usize {
+    12_000
+}
+
 impl Request {
+    pub(crate) fn is_research(&self) -> bool {
+        matches!(
+            self,
+            Request::ResearchList
+                | Request::ResearchStart { .. }
+                | Request::ResearchMcpStart { .. }
+                | Request::ResearchFetch { .. }
+                | Request::ResearchApprove { .. }
+                | Request::ResearchRevise { .. }
+                | Request::ResearchSteer { .. }
+                | Request::ResearchSynthesize { .. }
+                | Request::ResearchRetryWorker { .. }
+                | Request::ResearchStop { .. }
+                | Request::ResearchSaveToRepo { .. }
+                | Request::ResearchStatus { .. }
+                | Request::ResearchSearch { .. }
+                | Request::ResearchRole { .. }
+                | Request::ResearchReadSource { .. }
+                | Request::ResearchNote { .. }
+        )
+    }
+
     /// Whether it reads nothing of the family of the thread it names, so it
     /// needn't wait for that family to load: what a page opening a long
     /// thread asks besides its history and comments (#843).
@@ -48,10 +78,17 @@ impl Request {
                 | Request::ThreadSeen { .. }
                 | Request::Status
                 | Request::Asks
+                | Request::ResearchList
+                | Request::ResearchStatus { .. }
+                | Request::ResearchSearch { .. }
+                | Request::ResearchRole { .. }
                 | Request::Approvals { .. }
                 | Request::MrList { .. }
                 | Request::Projects
                 | Request::Workspaces
+                | Request::Credentials
+                | Request::VoiceSettings
+                | Request::DictationPlan { take: false, .. }
                 | Request::Graph { .. }
                 | Request::ThreadDesignSystem { .. }
                 | Request::ArtifactListing
@@ -87,6 +124,15 @@ pub enum Request {
     RestartWhenIdle {
         exe: PathBuf,
     },
+    /// What Settings › Daemons shows of this daemon.
+    DaemonView,
+    /// Restarts this daemon on its program as installed now: at once when
+    /// `now` says to or no agent works in it, else once none does.
+    DaemonRestart {
+        now: bool,
+    },
+    /// Drops a restart that waits for agents to finish.
+    DaemonRestartCancel,
     /// Starts recording a new agent session in a new thread. Without a
     /// `session_id` the daemon finds the session once the agent writes it.
     StartSession {
@@ -135,6 +181,15 @@ pub enum Request {
     ModelRemove {
         model: String,
     },
+    /// Sets how a model runs, all of it at once: the context it starts with
+    /// (none lets llama.cpp size it, ADR 0166), its KV cache's type, `q8_0`
+    /// or `f16`, and its sampling. A loaded model restarts with them.
+    ModelSet {
+        model: String,
+        context: Option<u32>,
+        kv_cache: String,
+        sampling: ModelSampling,
+    },
     /// GGUF models on Hugging Face matching `query`, the most downloaded
     /// first; with an empty query, the most downloaded of all.
     ModelSearch {
@@ -161,6 +216,28 @@ pub enum Request {
     /// daemon restarts.
     UpdateWaiting,
     /// This machine's settings for chats (ADR 0059).
+    /// Settings › Dictation (ADR 0168).
+    VoiceSettings,
+    SetVoiceSettings {
+        settings: VoiceSettings,
+    },
+    /// Keeps Scribe's key for the machine, or a workspace, or forgets it.
+    /// The web UI checks it with ElevenLabs first.
+    SetVoiceKey {
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+    },
+    /// How a take would go where it is; `take` when one is starting.
+    DictationPlan {
+        #[serde(default)]
+        thread: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        take: bool,
+    },
     ChatSettings,
     SetChatSettings {
         settings: ChatSettings,
@@ -554,6 +631,91 @@ pub enum Request {
     },
     /// Every ask on this machine, for the web UI.
     Asks,
+    /// Deep research runs on this machine (ADR 0164).
+    ResearchList,
+    ResearchStart {
+        input: silt_research::ResearchStartInput,
+    },
+    ResearchMcpStart {
+        thread: String,
+        question: String,
+        #[serde(default)]
+        effort: silt_research::Effort,
+        #[serde(default)]
+        sources: Vec<silt_research::SourceScope>,
+        #[serde(default)]
+        wait: bool,
+    },
+    ResearchApprove {
+        id: String,
+        #[serde(default)]
+        input: silt_research::ResearchApproveInput,
+    },
+    ResearchRevise {
+        id: String,
+        note: String,
+    },
+    ResearchSteer {
+        id: String,
+        note: String,
+    },
+    ResearchSynthesize {
+        id: String,
+    },
+    ResearchRetryWorker {
+        id: String,
+        worker: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    ResearchStop {
+        id: String,
+    },
+    ResearchSaveToRepo {
+        id: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    ResearchStatus {
+        #[serde(default)]
+        thread: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
+    },
+    ResearchSearch {
+        #[serde(default)]
+        thread: Option<String>,
+        query: String,
+        #[serde(default = "default_research_search_limit")]
+        limit: u32,
+    },
+    ResearchFetch {
+        thread: String,
+        url: String,
+    },
+    ResearchReadSource {
+        thread: String,
+        source_id: String,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_research_read_limit")]
+        limit: usize,
+    },
+    ResearchNote {
+        thread: String,
+        #[serde(default)]
+        source_ids: Vec<String>,
+        finding: String,
+        #[serde(default)]
+        quote: Option<String>,
+    },
+    /// What Deep Research is to a thread, which decides its agent's tools (ADR 0164).
+    ResearchRole {
+        #[serde(default)]
+        thread: Option<String>,
+    },
     /// Who wrote each line of `path`, as seen from `cwd` (ADR 0042).
     Blame {
         cwd: PathBuf,
@@ -1027,6 +1189,44 @@ pub enum Request {
     /// The tools of the plugins on in the run's workspace (ADR 0093); only
     /// inside [`Request::Scoped`].
     PluginTools,
+    /// Runs a computer tool's call on the run's desktop, in `profile`'s
+    /// format, answering with an MCP `tools/call` result (ADR 0161); only
+    /// inside [`Request::Scoped`].
+    ComputerCall {
+        profile: String,
+        tool: String,
+        arguments: serde_json::Value,
+    },
+    /// The thread's virtual desktop, for its Computer panel (ADR 0161).
+    Computer {
+        thread: String,
+    },
+    /// What the thread's desktop shows now, as a PNG.
+    ComputerFrame {
+        thread: String,
+    },
+    /// The person starts the thread's desktop, takes it over, hands it
+    /// back, or stops it.
+    ComputerControl {
+        thread: String,
+        control: ComputerControl,
+    },
+    /// The person's own desktop: the cards asking for it, and who drives it,
+    /// the thread's or every thread's.
+    HostDesktop {
+        thread: Option<String>,
+    },
+    /// The person's answer to a card asking for their desktop: the apps
+    /// they grant, or none to refuse.
+    HostAnswer {
+        id: u64,
+        grant: Vec<HostGrant>,
+    },
+    /// The person's mouse or keys on the thread's desktop, while they have it.
+    ComputerInput {
+        thread: String,
+        input: ComputerInput,
+    },
     /// Calls a plugin's tool for the run; only inside [`Request::Scoped`].
     PluginCall {
         tool: String,
@@ -1057,6 +1257,9 @@ pub enum Request {
         field: Option<String>,
         #[serde(default)]
         pattern: Option<String>,
+        /// Only for calls to this environment.
+        #[serde(default)]
+        environment: Option<String>,
     },
     /// One of a plugin's settings; `null` resets it.
     PluginSet {
@@ -1365,6 +1568,10 @@ pub enum Request {
     },
     /// Every workspace, the projects each holds and its rules (ADR 0065).
     Workspaces,
+    /// The credentials on this machine, without their secrets: the gateway's
+    /// (ADR 0093), those handed to the agent (ADR 0170), and those
+    /// workspaces' rules expect handed that aren't.
+    Credentials,
     /// Whether a terminal may run `agent` (its adapter's id) with `args`,
     /// and the locks, variables and token it runs with: asked before the
     /// session starts, so a refusal leaves nothing behind.
@@ -1431,6 +1638,12 @@ pub enum Request {
     AgentSandbox {
         thread: String,
         sandbox: Option<silt_workspace::SandboxChoice>,
+    },
+    /// Adds computer use to the thread, or removes it, from its agent's
+    /// next start, when its workspace's rules allow it (ADR 0161).
+    AgentComputer {
+        thread: String,
+        added: bool,
     },
     /// Interrupts the agent's turn to tell it `text`, with files.
     AcpSteer {
@@ -1849,6 +2062,156 @@ pub struct MemoryProject {
     pub count: MemoryCount,
 }
 
+/// A thread's virtual desktop (ADR 0161).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ComputerView {
+    /// Whether the thread has computer use: it added it, and its
+    /// workspace allows it (ADR 0161).
+    pub allowed: bool,
+    pub state: DesktopState,
+    /// Why it didn't start, when it [`DesktopState::Failed`].
+    pub error: Option<String>,
+    /// Whether the person has control, so the agent's input is refused.
+    pub taken_over: bool,
+    pub width: u32,
+    pub height: u32,
+    /// The format the workspace's rules choose; none for the agent's own.
+    pub profile: Option<silt_workspace::ComputerProfile>,
+    /// What the desktop's programs reach.
+    pub network: silt_workspace::Network,
+    /// Whether its screenshots sync as other images do, not only kept here.
+    pub sync_screenshots: bool,
+}
+
+/// Where a thread's desktop is: it starts on the agent's first computer
+/// call, or when the person starts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum DesktopState {
+    Off,
+    Starting,
+    Running,
+    Failed,
+}
+
+/// The person's own desktop (ADR 0161): the agents asking for it, and the
+/// run driving it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostDesktopView {
+    pub asks: Vec<HostAskView>,
+    pub driving: Option<HostDrivingView>,
+}
+
+/// An agent asks to drive apps on the person's desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostAskView {
+    pub id: u64,
+    pub thread: String,
+    /// The agent's name, such as Claude.
+    pub agent: String,
+    /// What the agent says it will do.
+    pub why: Option<String>,
+    /// The apps open now, and those it asked for: asked first, then the
+    /// rest, then those never allowed.
+    pub apps: Vec<HostAppChoice>,
+    pub created_ms: i64,
+}
+
+/// An app the person may grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostAppChoice {
+    /// Its window class, such as `Firefox`.
+    pub class: String,
+    /// Its windows' titles now; none when it isn't open.
+    pub windows: Vec<String>,
+    /// The agent asked for it.
+    pub asked: bool,
+    /// A terminal or Silt, which no agent drives.
+    pub never: bool,
+    /// The hash of granting it to this run, which granting sends back.
+    pub hash: Option<String>,
+}
+
+/// One app the person grants, with the hash its card showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostGrant {
+    pub app: String,
+    pub hash: String,
+}
+
+/// The run driving the person's desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HostDrivingView {
+    pub thread: String,
+    pub apps: Vec<String>,
+}
+
+/// What the person does with a thread's desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ComputerControl {
+    /// Starts it before the agent's first call, or again after it failed.
+    Start,
+    /// Takes control: the agent's input waits until it's handed back.
+    TakeOver,
+    ReturnControl,
+    /// Stops the desktop and everything on it; the next call starts it again.
+    Stop,
+}
+
+/// One of the person's inputs on the desktop, at a point of its screen's
+/// pixels as the frame shows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ComputerInput {
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Press {
+        x: f64,
+        y: f64,
+        button: PointerButton,
+    },
+    Release {
+        x: f64,
+        y: f64,
+        button: PointerButton,
+    },
+    /// Wheel notches: positive `dy` down, positive `dx` right.
+    Wheel {
+        x: f64,
+        y: f64,
+        dx: i32,
+        dy: i32,
+    },
+    /// A `+`-joined combination, such as `ctrl+s` or `Enter`.
+    Keys {
+        keys: String,
+    },
+    Text {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
+}
+
 /// What agents remember in one place: a project, or everywhere.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -2237,6 +2600,28 @@ pub struct DaemonBuild {
     pub working: usize,
 }
 
+/// Settings › Daemons: this daemon, and whether restarting it now would end
+/// agents' turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DaemonView {
+    /// Its build, as `silt --version` says it.
+    pub version: String,
+    pub exe: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub started_ms: i64,
+    /// An install replaced its program since it started.
+    pub replaced: bool,
+    /// The build installed over it, as that program's `silt --version`
+    /// says, when it answers.
+    pub installed: Option<String>,
+    pub working: usize,
+    /// It restarts once no agent works in it.
+    pub restart_waiting: bool,
+    /// Where it writes its log, which says why one didn't start.
+    pub log: String,
+}
+
 /// What compacting the store gave back: the database file's size before and
 /// after, and how many chunks it compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2471,7 +2856,7 @@ pub struct UsageLimit {
 }
 
 /// The local models on this machine and what it can run (ADR 0092).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LocalModels {
     /// The `llama-server` models run with, if one was found.
@@ -2495,7 +2880,7 @@ pub struct ModelDevice {
     pub free: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LocalModel {
     pub id: String,
@@ -2503,8 +2888,16 @@ pub struct LocalModel {
     /// Where it came from: `owner/repo:file` or a file here.
     pub source: String,
     pub size: u64,
+    /// The context it runs with, as far as it's known.
     pub context: u32,
+    /// The context the person chose; with none, llama.cpp sizes it.
+    pub chosen_context: Option<u32>,
+    /// Its KV cache's type: `q8_0` or `f16`.
+    pub kv_cache: String,
+    pub sampling: ModelSampling,
     pub fit: ModelFit,
+    /// Where it runs, where llama.cpp said before it loaded.
+    pub placement: Option<ModelPlacement>,
     /// The file `llama-server` loads.
     pub path: PathBuf,
 }
@@ -2557,6 +2950,49 @@ pub enum ModelFit {
     TooBig,
 }
 
+/// The sampling a model starts with; what's unset is llama-server's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ModelSampling {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f64>,
+}
+
+impl From<silt_llm::Sampling> for ModelSampling {
+    fn from(sampling: silt_llm::Sampling) -> Self {
+        Self { temperature: sampling.temperature, top_p: sampling.top_p, top_k: sampling.top_k, min_p: sampling.min_p }
+    }
+}
+
+impl From<ModelSampling> for silt_llm::Sampling {
+    fn from(sampling: ModelSampling) -> Self {
+        Self { temperature: sampling.temperature, top_p: sampling.top_p, top_k: sampling.top_k, min_p: sampling.min_p }
+    }
+}
+
+/// Where a model's weights go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPlacement {
+    Gpu,
+    /// Some of it on the CPU, so it runs more slowly.
+    GpuAndCpu,
+    Cpu,
+}
+
+impl From<silt_llm::Placement> for ModelPlacement {
+    fn from(placement: silt_llm::Placement) -> Self {
+        match placement {
+            silt_llm::Placement::Gpu => Self::Gpu,
+            silt_llm::Placement::GpuAndCpu => Self::GpuAndCpu,
+            silt_llm::Placement::Cpu => Self::Cpu,
+        }
+    }
+}
+
 impl From<silt_llm::Fit> for ModelFit {
     fn from(fit: silt_llm::Fit) -> Self {
         match fit {
@@ -2583,7 +3019,8 @@ pub struct ModelFailure {
     pub reason: String,
 }
 
-/// What the web UI's voice button can do on this machine.
+/// What the web UI's voice button can do on this machine, where a take
+/// would be.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct VoiceStatus {
@@ -2594,6 +3031,104 @@ pub struct VoiceStatus {
     pub download: Option<VoiceDownload>,
     /// Why the last download failed.
     pub failed: Option<String>,
+    pub plan: DictationPlan,
+}
+
+/// How a take in one workspace would go (ADR 0168).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DictationPlan {
+    pub workspace: String,
+    pub workspace_name: String,
+    /// The workspace's own, else the machine's.
+    pub engine: silt_workspace::DictationEngine,
+    /// Why its rules refuse each engine they refuse.
+    pub refused_local: Option<String>,
+    pub refused_elevenlabs: Option<String>,
+    /// Offline stops Scribe (ADR 0134).
+    pub offline: bool,
+    /// Scribe uses the workspace's own key rather than the machine's.
+    pub own_key: bool,
+    /// Whether the key Scribe would use is kept.
+    pub key: bool,
+}
+
+impl DictationPlan {
+    /// Why the rules refuse `engine` here.
+    pub fn refused(&self, engine: silt_workspace::DictationEngine) -> Option<&str> {
+        match engine {
+            silt_workspace::DictationEngine::Local => self.refused_local.as_deref(),
+            silt_workspace::DictationEngine::Elevenlabs => self.refused_elevenlabs.as_deref(),
+        }
+    }
+}
+
+/// This machine's dictation, in Settings › Dictation (ADR 0168).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct VoiceSettings {
+    #[serde(default)]
+    pub engine: silt_workspace::DictationEngine,
+    /// What Scribe listens for, as an ISO 639 code; detected when unset.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// A key kept for Scribe: its last characters, to tell keys apart, and when
+/// ElevenLabs last took it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct KeptKey {
+    pub tail: String,
+    /// Seconds since the Unix epoch.
+    #[cfg_attr(test, ts(type = "number"))]
+    pub checked: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct VoiceSettingsView {
+    pub settings: VoiceSettings,
+    /// The machine's key, when one is kept.
+    pub key: Option<KeptKey>,
+    /// `SILT_ELEVENLABS_KEY` is set, and is the machine's key.
+    pub key_env: bool,
+    pub offline: bool,
+    /// Each workspace's own choices, and what its rules refuse.
+    pub workspaces: Vec<WorkspaceVoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct WorkspaceVoice {
+    pub id: String,
+    pub name: String,
+    pub dictation: silt_workspace::WorkspaceDictation,
+    /// Its own key, when it keeps one.
+    pub key: Option<KeptKey>,
+    pub refused_local: Option<String>,
+    pub refused_elevenlabs: Option<String>,
+}
+
+/// Where a take is: a thread's, or a workspace's composer; the default
+/// workspace with neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct VoiceWhere {
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub thread: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub workspace: Option<String>,
+}
+
+/// What a take through Scribe opens: the whole WebSocket URL, with a token
+/// that works once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ScribeTake {
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2848,6 +3383,9 @@ pub struct LiveState {
     /// workspace's rules when unset (ADR 0140).
     #[serde(default)]
     pub sandbox: Option<silt_workspace::SandboxChoice>,
+    /// Whether the thread added computer use, for its next start (ADR 0161).
+    #[serde(default)]
+    pub computer: bool,
 }
 
 pub use silt_workspace::Preset;
@@ -2899,6 +3437,10 @@ pub struct AgentStatus {
     /// What Silt's sandbox lets it reach, when it runs in one (ADR 0093).
     #[serde(default)]
     pub sandbox: Option<silt_workspace::Reach>,
+    /// Whether its thread had added computer use when it started, which it
+    /// keeps until it starts again (ADR 0161).
+    #[serde(default)]
+    pub computer: bool,
     /// Who checks its commands on Auto, for an agent without an auto mode of
     /// its own (ADR 0132).
     #[serde(default)]
@@ -3003,6 +3545,9 @@ pub struct StartOptions {
     /// what it chose before, else its workspace's rules, when unset
     /// (ADR 0140).
     pub sandbox: Option<silt_workspace::SandboxChoice>,
+    /// Whether the thread has computer use, kept for its later runs; what
+    /// it chose before, else none, when unset (ADR 0161).
+    pub computer: Option<bool>,
 }
 
 /// What an asked agent is to do (ADR 0120).
@@ -3121,6 +3666,33 @@ pub struct WorkspacesView {
     pub workspaces: Vec<WorkspaceView>,
     /// What can make Silt's sandbox, and whether it can on this machine.
     pub backends: Vec<BackendView>,
+}
+
+/// The credentials on this machine, without their secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CredentialsView {
+    /// Added by Silt's gateway on the way out; the agent sees a placeholder.
+    pub gateway: Vec<GatewayCredentialView>,
+    /// Handed to the agent, which holds them.
+    pub handed: Vec<crate::handed::HandedView>,
+    /// Expected handed by workspaces' rules, and missing here.
+    pub expected: Vec<crate::handed::ExpectedView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct GatewayCredentialView {
+    pub name: String,
+    /// The workspace's id.
+    pub workspace: String,
+    pub host: String,
+    pub path: String,
+    pub header: String,
+    /// `the keyring`, or the command that prints it.
+    pub from: String,
+    /// The variable the sandbox gets a placeholder in.
+    pub placeholder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3385,6 +3957,8 @@ pub enum BusEvent {
     Agents,
     /// An agent asked another, or an ask moved on (ADR 0120).
     Asks,
+    /// A deep research run started, updated, or finished (ADR 0164).
+    Research,
     /// An import from the web UI has gone through `done` of its `total`
     /// sessions.
     Importing { done: usize, total: usize },
@@ -3463,6 +4037,7 @@ impl BusEvent {
             // Rare and small: every socket hears it, as any page may show a composer.
             Self::Agents
             | Self::Asks
+            | Self::Research
             | Self::Approvals
             | Self::Status
             | Self::Workspaces
@@ -3604,6 +4179,7 @@ mod tests {
             crate::plugins::PluginActivity::decl(&config),
             crate::plugins::installed::Installed::decl(&config),
             crate::plugins::installed::PluginView::decl(&config),
+            crate::plugins::installed::FieldChoices::decl(&config),
             crate::plugins::updates::GitUpdate::decl(&config),
             crate::plugins::install::Preview::decl(&config),
             silt_plugin::Manifest::decl(&config),
@@ -3700,6 +4276,16 @@ mod tests {
             MemoryCount::decl(&config),
             MemoryProject::decl(&config),
             MemoryView::decl(&config),
+            ComputerView::decl(&config),
+            ComputerControl::decl(&config),
+            HostDesktopView::decl(&config),
+            HostAskView::decl(&config),
+            HostAppChoice::decl(&config),
+            HostGrant::decl(&config),
+            HostDrivingView::decl(&config),
+            DesktopState::decl(&config),
+            ComputerInput::decl(&config),
+            PointerButton::decl(&config),
             MemoryStoreView::decl(&config),
             MemoryEntryView::decl(&config),
             MemoryThread::decl(&config),
@@ -3804,6 +4390,7 @@ mod tests {
             HeldThread::decl(&config),
             StorageKept::decl(&config),
             Eviction::decl(&config),
+            DaemonView::decl(&config),
             LogsView::decl(&config),
             LogRun::decl(&config),
             LogStep::decl(&config),
@@ -3813,12 +4400,49 @@ mod tests {
             ClientLog::decl(&config),
             WorkspacesView::decl(&config),
             WorkspaceView::decl(&config),
+            CredentialsView::decl(&config),
+            GatewayCredentialView::decl(&config),
+            crate::handed::HandedView::decl(&config),
+            crate::handed::ExpectedView::decl(&config),
             BackendView::decl(&config),
             WorkspaceProject::decl(&config),
             silt_workspace::Workspace::decl(&config),
             silt_workspace::FolderRule::decl(&config),
             silt_workspace::PluginPolicy::decl(&config),
             silt_workspace::AskPolicy::decl(&config),
+            silt_workspace::ResearchPolicy::decl(&config),
+            silt_workspace::ResearchDefaults::decl(&config),
+            silt_research::Effort::decl(&config),
+            silt_research::SourceScope::decl(&config),
+            silt_research::WorkerIsolation::decl(&config),
+            silt_research::SubQuestion::decl(&config),
+            silt_research::ResearchPlan::decl(&config),
+            silt_research::RelatedReport::decl(&config),
+            silt_research::SourceKind::decl(&config),
+            silt_research::SourceStatus::decl(&config),
+            silt_research::SourceRecord::decl(&config),
+            silt_research::EvidenceNote::decl(&config),
+            silt_research::WorkerState::decl(&config),
+            silt_research::WorkerView::decl(&config),
+            silt_research::ResearchStage::decl(&config),
+            silt_research::VerificationStats::decl(&config),
+            silt_research::ResearchRunView::decl(&config),
+            silt_research::ResearchStartInput::decl(&config),
+            silt_research::ResearchApproveInput::decl(&config),
+            silt_research::ClaimVerdict::decl(&config),
+            silt_research::CoverageStatus::decl(&config),
+            silt_research::PlanCoverage::decl(&config),
+            silt_research::ReportDiagramFormat::decl(&config),
+            silt_research::ChartLegendItem::decl(&config),
+            silt_research::ChartBar::decl(&config),
+            silt_research::ChartPanel::decl(&config),
+            silt_research::ReportListItem::decl(&config),
+            silt_research::ReportBlock::decl(&config),
+            silt_research::ReportSection::decl(&config),
+            silt_research::ReportSourceUsed::decl(&config),
+            silt_research::ReportSourceReviewed::decl(&config),
+            silt_research::ClaimAudit::decl(&config),
+            silt_research::ReportDocument::decl(&config),
             silt_workspace::Judge::decl(&config),
             silt_workspace::OrgPlugin::decl(&config),
             silt_workspace::OrgPluginRule::decl(&config),
@@ -3832,6 +4456,8 @@ mod tests {
             silt_workspace::AgentDefaults::decl(&config),
             silt_workspace::Policy::decl(&config),
             silt_workspace::Network::decl(&config),
+            silt_workspace::Computer::decl(&config),
+            silt_workspace::ComputerProfile::decl(&config),
             silt_workspace::Backend::decl(&config),
             silt_workspace::Devices::decl(&config),
             silt_workspace::Extra::decl(&config),
@@ -3852,6 +4478,15 @@ mod tests {
             VoiceDownload::decl(&config),
             VoiceEvent::decl(&config),
             VoiceStatus::decl(&config),
+            DictationPlan::decl(&config),
+            VoiceSettings::decl(&config),
+            VoiceSettingsView::decl(&config),
+            KeptKey::decl(&config),
+            WorkspaceVoice::decl(&config),
+            VoiceWhere::decl(&config),
+            ScribeTake::decl(&config),
+            silt_workspace::DictationEngine::decl(&config),
+            silt_workspace::WorkspaceDictation::decl(&config),
             LocalModels::decl(&config),
             AgentUsage::decl(&config),
             UsageLimit::decl(&config),
@@ -3861,6 +4496,8 @@ mod tests {
             ModelFiles::decl(&config),
             ModelQuantization::decl(&config),
             ModelFit::decl(&config),
+            ModelSampling::decl(&config),
+            ModelPlacement::decl(&config),
             ModelPull::decl(&config),
             ModelFailure::decl(&config),
             silt_update::UpdateView::decl(&config),

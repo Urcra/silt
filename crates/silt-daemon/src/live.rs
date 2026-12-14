@@ -108,6 +108,7 @@ impl Core {
             agent: self.shown_status(thread),
             preset: self.shown_preset(thread),
             sandbox: self.sandbox_choice(thread),
+            computer: self.computer_added(thread),
         })
     }
 }

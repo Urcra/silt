@@ -292,6 +292,7 @@ impl Reader for AntigravityReader {
                         name: name.clone(),
                         input: call.get("args").cloned().unwrap_or(Value::Null),
                         kind: None,
+                        paths: Vec::new(),
                     });
                     let recipient = call.pointer("/args/Recipient").and_then(Value::as_str).map(str::to_owned);
                     self.pending.push_back(Pending { id, name, recipient });
@@ -441,7 +442,7 @@ fn task(subagent: &str, call: &str, status: TaskStatus, summary: Option<String>)
 /// the session's instructions, and the global skills, which add the given
 /// ones. Its conversations still land in the real one.
 fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
-    let real = gemini_dir().ok_or(AgentError::NoHome)?;
+    let real = plan.given("HOME").map(|home| home.join(".gemini")).or_else(gemini_dir).ok_or(AgentError::NoHome)?;
     fs::create_dir_all(app_dir(&real))?;
     fs::create_dir_all(real.join("config"))?;
     let overlay = plan.scratch.join("antigravity-gemini");
@@ -458,7 +459,9 @@ fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
         .unwrap_or_else(|| json!({}));
     let listed = servers.as_object_mut().expect("checked above").entry("mcpServers").or_insert_with(|| json!({}));
     if let Some(listed) = listed.as_object_mut() {
-        listed.insert("silt".into(), json!({"command": plan.mcp.command.to_string_lossy(), "args": plan.mcp.args}));
+        for (name, server) in plan.servers() {
+            listed.insert(name.into(), json!({"command": server.command.to_string_lossy(), "args": server.args}));
+        }
     }
     fs::write(overlay.join("config/mcp_config.json"), servers.to_string())?;
     let mut rules = fs::read_to_string(real.join("GEMINI.md")).unwrap_or_default();
@@ -656,13 +659,15 @@ mod tests {
                     id: "step-1-0".into(),
                     name: "edit_file".into(),
                     input: json!({"Path": "/w/a.txt", "Target": "hi", "Replacement": "hello"}),
-                    kind: None
+                    kind: None,
+                    paths: Vec::new(),
                 },
                 Entry::ToolCall {
                     id: "step-1-1".into(),
                     name: "run_command".into(),
                     input: json!({"CommandLine": "ls"}),
-                    kind: None
+                    kind: None,
+                    paths: Vec::new(),
                 },
                 Entry::ToolResult {
                     tool_use_id: "step-1-0".into(),

@@ -56,6 +56,24 @@ enum Command {
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Start a Deep Research investigation producing a citation-verified report artifact
+    Research {
+        /// The research question to investigate
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// Investigation depth: quick, standard, or thorough
+        #[arg(long, default_value = "standard")]
+        effort: String,
+        /// Start in a standalone chat rather than the current git repository
+        #[arg(long)]
+        chat: bool,
+        /// Start parallel workers automatically without pausing to review the research plan
+        #[arg(long)]
+        skip_plan: bool,
+        /// The workspace it's in, by id; the default workspace otherwise
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     /// Run Claude Code with Silt recording the session and every file edit
     Claude(AgentRun),
     /// Run Codex with Silt recording the session and every file edit
@@ -169,7 +187,7 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
-    /// Delete, restore or purge a thread
+    /// Delete, restore, purge or share a thread, or add computer use to it
     Thread {
         #[command(subcommand)]
         command: ThreadCommand,
@@ -215,7 +233,7 @@ enum Command {
         #[command(subcommand)]
         command: access::AccessCommand,
     },
-    /// Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them
+    /// Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them, and those handed to the agent, which holds them
     Credential {
         #[command(subcommand)]
         command: credential::CredentialCommand,
@@ -446,6 +464,13 @@ enum Command {
         /// them images and artifacts
         #[arg(long)]
         ui: bool,
+        /// Serve the computer tools instead, in this format: claude, openai,
+        /// gemini, agnostic, qwen or qwen-pixels
+        #[arg(long, value_name = "PROFILE")]
+        computer: Option<silt_computer::Profile>,
+        /// With --computer: the run may ask for the person's own desktop too
+        #[arg(long, requires = "computer")]
+        host: bool,
     },
     /// Serve the tools a page gave its question to the agent answering it
     #[command(hide = true)]
@@ -500,6 +525,10 @@ enum DaemonCommand {
         /// `just install` and closing the desktop app ask
         #[arg(long)]
         if_replaced: bool,
+        /// At once, ending the turns of the agents working in it; their
+        /// threads keep what they recorded
+        #[arg(long, conflicts_with = "if_replaced")]
+        now: bool,
     },
     /// Show whether the daemon is running
     Status,
@@ -628,7 +657,9 @@ fn local_agent() -> Result<(), Exn<CliError>> {
         .enable_all()
         .build()
         .map_err(|error| commands::fail(format!("could not start a runtime: {error}")))?;
-    runtime.block_on(silt_local::serve(home)).map_err(|error| commands::fail(format!("the local agent stopped: {error}")))
+    runtime
+        .block_on(silt_local::serve(home, mcp::local_computer()))
+        .map_err(|error| commands::fail(format!("the local agent stopped: {error}")))
 }
 
 #[derive(Debug, Subcommand)]
@@ -653,6 +684,12 @@ enum ThreadCommand {
     Share {
         thread: String,
         user: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Give a thread's agent the computer tools from its next start, or take them away with --remove
+    Computer {
+        thread: String,
         #[arg(long)]
         remove: bool,
     },
@@ -813,15 +850,21 @@ enum OrgCommand {
         /// The page connectors its projects' pages may call, comma-separated
         #[arg(long)]
         connectors: Option<String>,
+        /// Where members' dictation in its projects may go: local, elevenlabs, or both comma-separated
+        #[arg(long, value_parser = workspace::parse_dictation)]
+        dictation: Option<workspace::Dictation>,
         /// The most network its sandboxes get: none, gateway, full or host
         #[arg(long)]
         network: Option<String>,
         /// The most devices its sandboxes get: none, relayed, named or all_usb
         #[arg(long)]
         devices: Option<String>,
-        /// What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent
+        /// What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed
         #[arg(long)]
         refuse: Option<String>,
+        /// A credential each member is expected to hand the agent, as `<name>=<what it is and where to get it>`; give it again for each. The secret is never in the policy
+        #[arg(long)]
+        expect_handed: Vec<String>,
         /// Agents' own sandboxes may not run inside Silt's
         #[arg(long)]
         no_nested: bool,
@@ -846,6 +889,18 @@ enum OrgCommand {
         /// No plugin may widen an agent's sandbox, as Folders does
         #[arg(long)]
         refuse_reach: bool,
+        /// The most computer use members may turn on: off, virtual (a sandboxed desktop per thread) or host (their own desktop too)
+        #[arg(long, value_parser = workspace::parse_computer)]
+        computer: Option<silt_workspace::Computer>,
+        /// The computer-use format agents get on members' machines: auto, claude, openai, gemini or agnostic
+        #[arg(long)]
+        computer_profile: Option<String>,
+        /// Members may not let agent CLIs use their own computer use
+        #[arg(long)]
+        refuse_computer_builtin: bool,
+        /// Screenshots always stay on the machine that took them
+        #[arg(long)]
+        refuse_screenshot_sync: bool,
     },
 }
 
@@ -1044,6 +1099,9 @@ struct AgentRun {
     /// Work in a managed checkout instead of the current one
     #[arg(long)]
     isolated: bool,
+    /// Give the new thread computer use, when its workspace's rules allow it
+    #[arg(long)]
+    computer: bool,
     /// Arguments passed on to the agent
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<String>,
@@ -1117,8 +1175,11 @@ fn run() -> Result<(), Exn<CliError>> {
         desktop::refuse_wsl_folder(&cwd).map_err(commands::fail)?;
     }
     match cli.command {
-        Command::Run { agent, run } => commands::run_agent(&agent, run.isolated, &run.args),
+        Command::Run { agent, run } => commands::run_agent(&agent, run.isolated, run.computer, &run.args),
         Command::Chat { agent, about, workspace, args } => commands::chat(&agent, about.as_deref(), workspace.as_deref(), &args),
+        Command::Research { question, effort, chat, skip_plan, workspace } => {
+            commands::research(&question, &effort, chat, skip_plan, workspace)
+        }
         Command::Workspace { command } => workspace::run(command),
         Command::Credential { command } => credential::run(command),
         Command::Plugin { command } => plugin::run(command),
@@ -1129,13 +1190,13 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Design { command } => design::run(command),
         Command::Theme { command } => theme::run(command),
         Command::Model { command } => model::run(command),
-        Command::Claude(run) => commands::run_agent("claude", run.isolated, &run.args),
-        Command::Codex(run) => commands::run_agent("codex", run.isolated, &run.args),
-        Command::Qudiks(run) => commands::run_agent("qudiks", run.isolated, &run.args),
-        Command::Gemini(run) => commands::run_agent("gemini", run.isolated, &run.args),
-        Command::Agy(run) => commands::run_agent("agy", run.isolated, &run.args),
-        Command::Opencode(run) => commands::run_agent("opencode", run.isolated, &run.args),
-        Command::Copilot(run) => commands::run_agent("copilot", run.isolated, &run.args),
+        Command::Claude(run) => commands::run_agent("claude", run.isolated, run.computer, &run.args),
+        Command::Codex(run) => commands::run_agent("codex", run.isolated, run.computer, &run.args),
+        Command::Qudiks(run) => commands::run_agent("qudiks", run.isolated, run.computer, &run.args),
+        Command::Gemini(run) => commands::run_agent("gemini", run.isolated, run.computer, &run.args),
+        Command::Agy(run) => commands::run_agent("agy", run.isolated, run.computer, &run.args),
+        Command::Opencode(run) => commands::run_agent("opencode", run.isolated, run.computer, &run.args),
+        Command::Copilot(run) => commands::run_agent("copilot", run.isolated, run.computer, &run.args),
         Command::Track { agent, session, from_hook } => {
             if from_hook {
                 // A failed hook must not stop the agent's session.
@@ -1185,6 +1246,9 @@ fn run() -> Result<(), Exn<CliError>> {
             ThreadCommand::Share { thread, user, remove } => {
                 commands::thread_change(Request::ThreadShare { thread, user, remove })
             }
+            ThreadCommand::Computer { thread, remove } => {
+                commands::thread_change(Request::AgentComputer { thread, added: !remove })
+            }
             ThreadCommand::Link { thread, days, frozen } => commands::thread_link(thread, days, frozen),
             ThreadCommand::Publish { thread, artifact, version } => commands::publish_artifact(thread, artifact, version),
         },
@@ -1224,9 +1288,11 @@ fn run() -> Result<(), Exn<CliError>> {
                 isolated,
                 home_locked,
                 connectors,
+                dictation,
                 network,
                 devices,
                 refuse,
+                expect_handed,
                 no_nested,
                 ask_folders,
                 plugin_install,
@@ -1235,6 +1301,10 @@ fn run() -> Result<(), Exn<CliError>> {
                 plugin_rule,
                 refuse_opaque,
                 refuse_reach,
+                computer,
+                computer_profile,
+                refuse_computer_builtin,
+                refuse_screenshot_sync,
             } => {
                 let folders = workspace::folder_rules(ask_folders.as_deref())?;
                 let plugins = plugin::org_policy(
@@ -1268,12 +1338,18 @@ fn run() -> Result<(), Exn<CliError>> {
                     home_locked,
                     connectors: connectors
                         .map(|list| list.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect()),
+                    dictation: dictation.and_then(|workspace::Dictation(engines)| engines),
                     network: reach.network,
                     devices: reach.devices,
                     refuse: reach.refuse,
+                    expect_handed: workspace::parse_expected(&expect_handed)?,
                     no_nested,
                     folders,
                     plugins,
+                    max_computer: computer,
+                    computer_profile: computer_profile.as_deref().map(workspace::parse_computer_profile).transpose()?.flatten(),
+                    refuse_computer_builtin,
+                    refuse_screenshot_sync,
                     // A Local only workspace has no server, so no org's policy reaches it.
                     ..silt_workspace::Policy::default()
                 };
@@ -1372,7 +1448,7 @@ fn run() -> Result<(), Exn<CliError>> {
             DaemonCommand::Run => commands::daemon_run(),
             DaemonCommand::Start => commands::ensure_daemon().map(|_| ()),
             DaemonCommand::Stop => commands::daemon_stop(),
-            DaemonCommand::Restart { if_replaced } => commands::daemon_restart(if_replaced),
+            DaemonCommand::Restart { if_replaced, now } => commands::daemon_restart(if_replaced, now),
             DaemonCommand::Status => commands::daemon_status(),
             DaemonCommand::Compact => commands::daemon_compact(),
             DaemonCommand::Evict => commands::daemon_evict(),
@@ -1386,7 +1462,8 @@ fn run() -> Result<(), Exn<CliError>> {
                 commands::daemon_logs(runs, shown)
             }
         },
-        Command::Mcp { thread, checkout, token, ui } => mcp::serve(&thread, checkout, token, ui),
+        Command::Mcp { thread, computer: Some(profile), token, host, .. } => mcp::serve_computer(&thread, profile, token, host),
+        Command::Mcp { thread, checkout, token, ui, computer: None, .. } => mcp::serve(&thread, checkout, token, ui),
         Command::SampleTools { file } => mcp::serve_page_tools(&file),
         Command::SandboxRun { plan, in_network, command } => sandbox::run(&plan, in_network, &command),
         Command::SandboxInit { relay, command } => sandbox::init(&relay, &command),

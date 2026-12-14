@@ -385,6 +385,11 @@ stoppable: Array<string>,
  */
 sandbox: Reach | null, 
 /**
+ * Whether its thread had added computer use when it started, which it
+ * keeps until it starts again (ADR 0161).
+ */
+computer: boolean, 
+/**
  * Who checks its commands on Auto, for an agent without an auto mode of
  * its own (ADR 0132).
  */
@@ -485,7 +490,7 @@ export type BusEvent = { "event": "threads" } | { "event": "thread", thread: str
  * when the words these pieces add to began, as `AgentStatus`'s
  * `said_after`.
  */
-after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
+after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "research" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
 
 export type DataClass = "location";
 
@@ -541,7 +546,11 @@ export type Effect = { "type": "http", method: string, url: string, body_sha256?
 
 export type EffectChannel = "sockets" | "ssh" | "mcp-process";
 
-export type ScopedRule = { action: string, field?: string | null, pattern?: Glob | null, rule: Rule, 
+export type ScopedRule = { action: string, field?: string | null, pattern?: Glob | null, 
+/**
+ * Only calls to this environment, by name.
+ */
+environment?: string | null, rule: Rule, 
 /**
  * Each call approved on its own; no grant covers it.
  */
@@ -591,7 +600,12 @@ devices: Array<RelayView>,
 /**
  * The folders granted to its agents (ADR 0102).
  */
-folders: Array<FolderView>, };
+folders: Array<FolderView>, 
+/**
+ * The credentials its workspace hands its sandboxed agents, which
+ * hold them (ADR 0170).
+ */
+handed: Array<HandedView>, };
 
 export type ThreadCall = { thread: string, call: CallView, };
 
@@ -653,7 +667,13 @@ hosts: Array<string>,
 /**
  * A newer version from its git repository, waiting for the person.
  */
-update: GitUpdate | null, };
+update: GitUpdate | null, 
+/**
+ * Values its rules' fields can take, for the person to pick from.
+ */
+choices: Array<FieldChoices>, };
+
+export type FieldChoices = { action: string, field: string, environment: string, values: Array<string>, };
 
 export type GitUpdate = { id: string, 
 /**
@@ -1287,7 +1307,12 @@ export type StoredMedia = { blob: string, size: number,
 /**
  * The file's name as it was attached.
  */
-name?: string | null, width?: number | null, height?: number | null, previews?: Array<PreviewView>, };
+name?: string | null, width?: number | null, height?: number | null, previews?: Array<PreviewView>, 
+/**
+ * A computer's screenshot kept only on the machine that took it, by
+ * name, while it isn't here to show (ADR 0161).
+ */
+kept_on?: string | null, };
 
 export type PreviewView = { blob: string, media_type: string, width: number, height: number, size: number, };
 
@@ -1661,6 +1686,84 @@ rules: Array<RulesFileView>,
  * Whether the project's memory goes to Copilot Memory too.
  */
 copilot: CopilotMemoryView | null, };
+
+export type ComputerView = { 
+/**
+ * Whether the thread has computer use: it added it, and its
+ * workspace allows it (ADR 0161).
+ */
+allowed: boolean, state: DesktopState, 
+/**
+ * Why it didn't start, when it [`DesktopState::Failed`].
+ */
+error: string | null, 
+/**
+ * Whether the person has control, so the agent's input is refused.
+ */
+taken_over: boolean, width: number, height: number, 
+/**
+ * The format the workspace's rules choose; none for the agent's own.
+ */
+profile: ComputerProfile | null, 
+/**
+ * What the desktop's programs reach.
+ */
+network: Network, 
+/**
+ * Whether its screenshots sync as other images do, not only kept here.
+ */
+sync_screenshots: boolean, };
+
+export type ComputerControl = "start" | "take_over" | "return_control" | "stop";
+
+export type HostDesktopView = { asks: Array<HostAskView>, driving: HostDrivingView | null, };
+
+export type HostAskView = { id: number, thread: string, 
+/**
+ * The agent's name, such as Claude.
+ */
+agent: string, 
+/**
+ * What the agent says it will do.
+ */
+why: string | null, 
+/**
+ * The apps open now, and those it asked for: asked first, then the
+ * rest, then those never allowed.
+ */
+apps: Array<HostAppChoice>, created_ms: number, };
+
+export type HostAppChoice = { 
+/**
+ * Its window class, such as `Firefox`.
+ */
+class: string, 
+/**
+ * Its windows' titles now; none when it isn't open.
+ */
+windows: Array<string>, 
+/**
+ * The agent asked for it.
+ */
+asked: boolean, 
+/**
+ * A terminal or Silt, which no agent drives.
+ */
+never: boolean, 
+/**
+ * The hash of granting it to this run, which granting sends back.
+ */
+hash: string | null, };
+
+export type HostGrant = { app: string, hash: string, };
+
+export type HostDrivingView = { thread: string, apps: Array<string>, };
+
+export type DesktopState = "off" | "starting" | "running" | "failed";
+
+export type ComputerInput = { "kind": "move", x: number, y: number, } | { "kind": "press", x: number, y: number, button: PointerButton, } | { "kind": "release", x: number, y: number, button: PointerButton, } | { "kind": "wheel", x: number, y: number, dx: number, dy: number, } | { "kind": "keys", keys: string, } | { "kind": "text", text: string, };
+
+export type PointerButton = "left" | "middle" | "right";
 
 export type MemoryStoreView = { agent: string, 
 /**
@@ -2098,7 +2201,11 @@ preset: Preset,
  * The thread's own choice of Silt's sandbox for its next start; its
  * workspace's rules when unset (ADR 0140).
  */
-sandbox: SandboxChoice | null, };
+sandbox: SandboxChoice | null, 
+/**
+ * Whether the thread added computer use, for its next start (ADR 0161).
+ */
+computer: boolean, };
 
 export type Mine = { pinned: boolean, snoozed_until: number | null, 
 /**
@@ -2451,7 +2558,12 @@ workspace: string | null,
  * what it chose before, else its workspace's rules, when unset
  * (ADR 0140).
  */
-sandbox: SandboxChoice | null, };
+sandbox: SandboxChoice | null, 
+/**
+ * Whether the thread has computer use, kept for its later runs; what
+ * it chose before, else none, when unset (ADR 0161).
+ */
+computer: boolean | null, };
 
 export type ChatSettings = { 
 /**
@@ -2538,6 +2650,29 @@ adopted_files: number, adopted_bytes: number,
 snapshot_files: number, snapshot_bytes: number, };
 
 export type Eviction = { blobs: number, bytes: number, used: number, budget: number, };
+
+export type DaemonView = { 
+/**
+ * Its build, as `silt --version` says it.
+ */
+version: string, exe: string | null, started_ms: number, 
+/**
+ * An install replaced its program since it started.
+ */
+replaced: boolean, 
+/**
+ * The build installed over it, as that program's `silt --version`
+ * says, when it answers.
+ */
+installed: string | null, working: number, 
+/**
+ * It restarts once no agent works in it.
+ */
+restart_waiting: boolean, 
+/**
+ * Where it writes its log, which says why one didn't start.
+ */
+log: string, };
 
 export type LogsView = { 
 /**
@@ -2645,6 +2780,63 @@ effective: Policy, projects: Array<WorkspaceProject>,
  */
 leave_pending: boolean, };
 
+export type CredentialsView = { 
+/**
+ * Added by Silt's gateway on the way out; the agent sees a placeholder.
+ */
+gateway: Array<GatewayCredentialView>, 
+/**
+ * Handed to the agent, which holds them.
+ */
+handed: Array<HandedView>, 
+/**
+ * Expected handed by workspaces' rules, and missing here.
+ */
+expected: Array<ExpectedView>, };
+
+export type GatewayCredentialView = { name: string, 
+/**
+ * The workspace's id.
+ */
+workspace: string, host: string, path: string, header: string, 
+/**
+ * `the keyring`, or the command that prints it.
+ */
+from: string, 
+/**
+ * The variable the sandbox gets a placeholder in.
+ */
+placeholder: string | null, };
+
+export type HandedView = { name: string, 
+/**
+ * The workspace's id.
+ */
+workspace: string, 
+/**
+ * Where each of its files is in the sandbox.
+ */
+at: Array<string>, 
+/**
+ * Where each file's content comes from: `the keyring`, or the command
+ * that prints it.
+ */
+from: Array<string>, 
+/**
+ * What the workspace's rules say it is, when they expect it.
+ */
+expected: string | null, 
+/**
+ * Why runs don't get it, when they don't.
+ */
+refused: string | null, };
+
+export type ExpectedView = { workspace: string, name: string, 
+/**
+ * What the rules say it is and where to get it.
+ */
+about: string, };
+
 export type BackendView = { backend: Backend, 
 /**
  * Why it can't make one here, if it can't.
@@ -2663,6 +2855,10 @@ server: ServerBinding | null, rules: Array<MatchRule>, defaults: Defaults,
  * `CLAUDE_CONFIG_DIR`.
  */
 env: { [key in string]: string }, policy: Policy, 
+/**
+ * Its own dictation, where it doesn't take the machine's (ADR 0168).
+ */
+dictation?: WorkspaceDictation, 
 /**
  * Set when its server made it for its org: what the server sets here,
  * read-only on this machine (ADR 0172).
@@ -2726,6 +2922,133 @@ at_once?: number | null,
  */
 further?: boolean | null, };
 
+export type ResearchPolicy = { 
+/**
+ * Whether agents may start deep research via MCP (`silt_research`); allowed when unset.
+ */
+mcp_allowed?: boolean | null, 
+/**
+ * Maximum concurrent workers per research run; [`RESEARCH_MAX_PARALLEL`] when unset.
+ */
+max_parallel?: number | null, 
+/**
+ * Never run web workers, the writer or the critic outside Silt's sandbox,
+ * even where a machine has none and the person would allow it for a run.
+ */
+sandbox_web_workers?: boolean | null, 
+/**
+ * Restrict automated research workers and verifiers to these agents (and enables explicit ADR 0156 opt-in).
+ */
+agents?: Array<AgentKey> | null, 
+/**
+ * Org-mandated search plugin id (e.g. `brave-search`, `tavily`, `exa`).
+ */
+search_plugin?: string | null, 
+/**
+ * Org-mandated verifier agent/model (locks the Critic choice).
+ */
+verifier?: Judge | null, };
+
+export type ResearchDefaults = { lead?: Judge | null, worker?: Judge | null, verifier?: Judge | null, 
+/**
+ * `quick`, `standard`, or `thorough`.
+ */
+effort?: string | null, max_parallel?: number | null, search_plugin?: string | null, review_plan?: boolean | null, };
+
+export type Effort = "quick" | "standard" | "thorough";
+
+export type SourceScope = "web" | "repo" | "attachments" | "past_reports" | "plugins";
+
+export type WorkerIsolation = "web_sandboxed" | "web_unsandboxed" | "local_offline";
+
+export type SubQuestion = { id: string, question: string, sources: Array<SourceScope>, counter_check: boolean, enabled: boolean, isolation: WorkerIsolation, };
+
+export type ResearchPlan = { refined_question: string, sub_questions: Array<SubQuestion>, notes?: string | null, related_reports?: Array<RelatedReport>, };
+
+export type RelatedReport = { thread: string, artifact_id: string, title: string, verified_claims: number, total_claims: number, created_ms: number, };
+
+export type SourceKind = "web" | "repo" | "attachment" | "doi" | "past_report" | "plugin";
+
+export type SourceStatus = "ok" | "paywalled" | "blocked" | "broken";
+
+export type SourceRecord = { id: string, url: string, final_url?: string | null, domain: string, title: string, kind: SourceKind, status: SourceStatus, http_status?: number | null, fetched_ms: number, blob_hash?: string | null, bytes: number, excerpt: string, reason?: string | null, worker_id?: string | null, };
+
+export type EvidenceNote = { id: string, worker_id: string, source_ids: Array<string>, finding: string, quote?: string | null, created_ms: number, };
+
+export type WorkerState = "queued" | "running" | "done" | "failed" | "stopped";
+
+export type WorkerView = { id: string, sub_question_id: string, question: string, thread?: string | null, agent: string, agent_name: string, model?: string | null, isolation: WorkerIsolation, counter_check: boolean, state: WorkerState, sources_count: number, blocked_count: number, brief?: string | null, why?: string | null, started_ms?: number | null, ended_ms?: number | null, };
+
+export type ResearchStage = "scoping" | "awaiting_plan" | "investigating" | "synthesizing" | "verifying" | "done" | "failed" | "stopped";
+
+export type VerificationStats = { total_claims: number, verified: number, partial: number, contradicted: number, unverified: number, broken: number, urls_checked: number, urls_ok: number, dois_checked: number, dois_valid: number, quotes_checked: number, quotes_matched: number, questions_covered: number, questions_total: number, };
+
+export type ResearchRunView = { id: string, thread: string, workspace: string, question: string, title: string, effort: Effort, sources_enabled: Array<SourceScope>, review_plan: boolean, max_parallel: number, stage: ResearchStage, lead_agent: string, lead_agent_name: string, lead_model?: string | null, worker_agent: string, worker_agent_name: string, worker_model?: string | null, verifier_agent?: string | null, verifier_agent_name?: string | null, verifier_model?: string | null, 
+/**
+ * The person allowed this run's web workers, writer and critic outside
+ * Silt's sandbox, where it has none (ADR 0164).
+ */
+unisolated_web: boolean, 
+/**
+ * An agent started the run with `silt_research`, so it never runs web workers unsandboxed.
+ */
+started_by_agent: boolean, 
+/**
+ * Nothing of this run may leave Silt's sandbox: the workspace's rules
+ * require it, or an agent started the run.
+ */
+sandbox_required: boolean, sandbox_available: boolean, offline: boolean, plan?: ResearchPlan | null, workers: Array<WorkerView>, sources: Array<SourceRecord>, notes: Array<EvidenceNote>, steers?: Array<string>, report_artifact_id?: string | null, report_version?: number | null, verification?: VerificationStats | null, error?: string | null, sandbox_blocked: boolean, started_ms: number, ended_ms?: number | null, };
+
+export type ResearchStartInput = { question: string, effort: Effort, sources: Array<SourceScope>, review_plan: boolean, max_parallel?: number | null, lead_agent?: string | null, lead_model?: string | null, worker_agent?: string | null, worker_model?: string | null, verifier_agent?: string | null, verifier_model?: string | null, 
+/**
+ * Start inside an existing thread rather than creating a new chat/project thread.
+ */
+thread?: string | null, 
+/**
+ * Create a new project thread in this clone path when `thread` is unset and `chat` is false.
+ */
+clone?: string | null, chat: boolean, workspace?: string | null, branch?: string | null, worktree: boolean, };
+
+export type ResearchApproveInput = { effort?: Effort | null, max_parallel?: number | null, sub_questions?: Array<SubQuestion> | null, local_only_fallback: boolean, 
+/**
+ * Run web workers, the writer and the critic outside Silt's sandbox
+ * where this machine has none. Only the person can choose this, and
+ * never for a run an agent started or a workspace that requires the sandbox.
+ */
+allow_unisolated_web: boolean, };
+
+export type ClaimVerdict = "verified" | "partial" | "contradicted" | "unverified" | "broken";
+
+export type CoverageStatus = "covered" | "partial" | "gap";
+
+export type PlanCoverage = { id: string, question: string, status: CoverageStatus, note?: string | null, };
+
+export type ReportDiagramFormat = "mermaid" | "svg";
+
+export type ChartLegendItem = { label: string, 
+/**
+ * `accent`, `series`, `best`, or `muted` (mapped to Nous tokens by the viewer).
+ */
+tone: string, };
+
+export type ChartBar = { label: string, value: number, display?: string | null, tone: string, };
+
+export type ChartPanel = { title: string, scale?: string | null, max?: number | null, bars: Array<ChartBar>, };
+
+export type ReportListItem = { lead?: string | null, text: string, citations?: Array<string>, };
+
+export type ReportBlock = { "type": "paragraph", text: string, citations?: Array<string>, } | { "type": "list", ordered: boolean, items: Array<ReportListItem>, } | { "type": "diagram", title: string, format: ReportDiagramFormat, source: string, caption?: string | null, sources?: Array<string>, } | { "type": "chart", title: string, legend?: Array<ChartLegendItem>, panels: Array<ChartPanel>, caption?: string | null, sources?: Array<string>, } | { "type": "table", title?: string | null, headers: Array<string>, rows: Array<Array<string>>, caption?: string | null, sources?: Array<string>, } | { "type": "callout", title: string, text: string, tone?: string | null, };
+
+export type ReportSection = { id: string, heading: string, level: number, blocks: Array<ReportBlock>, };
+
+export type ReportSourceUsed = { id: string, title: string, domain: string, url: string, kind: SourceKind, status: SourceStatus, http_status?: number | null, fetched_ms: number, excerpt?: string | null, };
+
+export type ReportSourceReviewed = { id: string, title: string, domain: string, url: string, kind: SourceKind, status: SourceStatus, reason?: string | null, };
+
+export type ClaimAudit = { id: string, claim: string, source_ids: Array<string>, verdict: ClaimVerdict, quote?: string | null, quote_matched: boolean, note?: string | null, };
+
+export type ReportDocument = { title: string, summary?: string | null, effort: Effort, duration_ms: number, lead_model?: string | null, verifier_model?: string | null, run_id?: string | null, plan_coverage?: Array<PlanCoverage>, sections: Array<ReportSection>, sources_used: Array<ReportSourceUsed>, sources_reviewed: Array<ReportSourceReviewed>, claims: Array<ClaimAudit>, };
+
 export type Judge = { "kind": "thread" } | { "kind": "agent", agent: string, model?: string | null, };
 
 export type OrgPlugin = { id: string, git: string, 
@@ -2788,7 +3111,11 @@ auto_judge?: Judge | null,
  * Files over this many MiB are recorded by path and size, never read;
  * 100 when unset (ADR 0146).
  */
-record_limit_mib?: number | null, };
+record_limit_mib?: number | null, 
+/**
+ * Deep research defaults for this workspace (ADR 0164).
+ */
+research?: ResearchDefaults, };
 
 export type AgentDefaults = { mode?: string | null, settings?: { [key in string]: string }, };
 
@@ -2853,6 +3180,11 @@ wide_history?: boolean,
  */
 connectors?: Array<string> | null, 
 /**
+ * The engines dictation may use here; any when unset, and on this
+ * machine only where Local only (ADR 0168).
+ */
+dictation?: Array<DictationEngine> | null, 
+/**
  * The hosts a sandbox reaches "through Silt only"; any public host
  * when unset (ADR 0093).
  */
@@ -2887,6 +3219,12 @@ paths?: { [key in string]: boolean }, gpu?: boolean, docker?: boolean, ssh_agent
  */
 refuse?: Array<Extra>, 
 /**
+ * Credentials each person is expected to hand the agent themselves, by
+ * name, each with what it is and where to get it (ADR 0170). The
+ * secret is never in a policy.
+ */
+expect_handed?: { [key in string]: string }, 
+/**
  * The agent's own sandbox may not run inside Silt's.
  */
 no_nested?: boolean, 
@@ -2911,15 +3249,46 @@ asks?: AskPolicy,
  * Who checks commands on Auto for an agent without an auto mode,
  * whatever a thread or the workspace's defaults choose (ADR 0132).
  */
-auto_judge?: Judge | null, };
+auto_judge?: Judge | null, 
+/**
+ * The desktop agents may drive: the person's choice, off when unset
+ * (ADR 0161). An org's policy caps it with `max_computer` instead.
+ */
+computer?: Computer | null, 
+/**
+ * The most `computer` may be; any when unset.
+ */
+max_computer?: Computer | null, 
+/**
+ * The format the `computer` server mirrors; each model's own when
+ * unset.
+ */
+computer_profile?: ComputerProfile | null, 
+/**
+ * The CLI's own computer use in place of Silt's.
+ */
+computer_builtin?: boolean, refuse_computer_builtin?: boolean, 
+/**
+ * Screenshots sync like other images rather than staying on their
+ * machine.
+ */
+computer_sync_screenshots?: boolean, refuse_screenshot_sync?: boolean, 
+/**
+ * Deep research limits and isolation rules (ADR 0164).
+ */
+research?: ResearchPolicy, };
 
 export type Network = "none" | "gateway" | "full" | "host";
+
+export type Computer = "off" | "virtual" | "host";
+
+export type ComputerProfile = "claude" | "openai" | "gemini" | "agnostic";
 
 export type Backend = "bubblewrap" | "seatbelt";
 
 export type Devices = "none" | "relayed" | "named" | "all_usb";
 
-export type Extra = "ranges" | "ports" | "paths" | "gpu" | "docker" | "ssh_agent";
+export type Extra = "ranges" | "ports" | "paths" | "gpu" | "docker" | "ssh_agent" | "handed";
 
 export type Reach = { 
 /**
@@ -2950,7 +3319,17 @@ paths: { [key in string]: boolean }, gpu: boolean, docker: boolean, ssh_agent: b
 /**
  * The agent's own sandbox may run inside Silt's.
  */
-nested: boolean, };
+nested: boolean, 
+/**
+ * The credentials the person hands the agent go in (ADR 0170); a rule
+ * refusing them leaves them out.
+ */
+handed: boolean, 
+/**
+ * The handed credentials the rules expect, by name, each with what it
+ * is and where to get it.
+ */
+expect_handed?: { [key in string]: string }, };
 
 export type SandboxChoice = { on: boolean, network: Network, devices: Devices, gpu: boolean, docker: boolean, ssh_agent: boolean, };
 
@@ -3049,7 +3428,13 @@ terminal: boolean,
  * The settings the agent the web UI last ran in it here ran with, for
  * it to start again with; none from a server.
  */
-agent_settings: KeptSettings | null, };
+agent_settings: KeptSettings | null, 
+/**
+ * It added computer use, which its agent gets at its next start when
+ * its workspace's rules allow it (ADR 0161); a server never runs
+ * agents, so it says no.
+ */
+computer: boolean, };
 
 export type KeptSettings = { 
 /**
@@ -3119,7 +3504,77 @@ model: boolean, download: VoiceDownload | null,
 /**
  * Why the last download failed.
  */
-failed: string | null, };
+failed: string | null, plan: DictationPlan, };
+
+export type DictationPlan = { workspace: string, workspace_name: string, 
+/**
+ * The workspace's own, else the machine's.
+ */
+engine: DictationEngine, 
+/**
+ * Why its rules refuse each engine they refuse.
+ */
+refused_local: string | null, refused_elevenlabs: string | null, 
+/**
+ * Offline stops Scribe (ADR 0134).
+ */
+offline: boolean, 
+/**
+ * Scribe uses the workspace's own key rather than the machine's.
+ */
+own_key: boolean, 
+/**
+ * Whether the key Scribe would use is kept.
+ */
+key: boolean, };
+
+export type VoiceSettings = { engine: DictationEngine, 
+/**
+ * What Scribe listens for, as an ISO 639 code; detected when unset.
+ */
+language: string | null, };
+
+export type VoiceSettingsView = { settings: VoiceSettings, 
+/**
+ * The machine's key, when one is kept.
+ */
+key: KeptKey | null, 
+/**
+ * `SILT_ELEVENLABS_KEY` is set, and is the machine's key.
+ */
+key_env: boolean, offline: boolean, 
+/**
+ * Each workspace's own choices, and what its rules refuse.
+ */
+workspaces: Array<WorkspaceVoice>, };
+
+export type KeptKey = { tail: string, 
+/**
+ * Seconds since the Unix epoch.
+ */
+checked: number, };
+
+export type WorkspaceVoice = { id: string, name: string, dictation: WorkspaceDictation, 
+/**
+ * Its own key, when it keeps one.
+ */
+key: KeptKey | null, refused_local: string | null, refused_elevenlabs: string | null, };
+
+export type VoiceWhere = { thread?: string, workspace?: string, };
+
+export type ScribeTake = { url: string, };
+
+export type DictationEngine = "local" | "elevenlabs";
+
+export type WorkspaceDictation = { 
+/**
+ * The machine's when unset.
+ */
+engine?: DictationEngine | null, 
+/**
+ * Scribe uses a key kept for this workspace, rather than the machine's.
+ */
+own_key?: boolean, };
 
 export type LocalModels = { 
 /**
@@ -3177,7 +3632,23 @@ export type LocalModel = { id: string, name: string,
 /**
  * Where it came from: `owner/repo:file` or a file here.
  */
-source: string, size: number, context: number, fit: ModelFit, 
+source: string, size: number, 
+/**
+ * The context it runs with, as far as it's known.
+ */
+context: number, 
+/**
+ * The context the person chose; with none, llama.cpp sizes it.
+ */
+chosen_context: number | null, 
+/**
+ * Its KV cache's type: `q8_0` or `f16`.
+ */
+kv_cache: string, sampling: ModelSampling, fit: ModelFit, 
+/**
+ * Where it runs, where llama.cpp said before it loaded.
+ */
+placement: ModelPlacement | null, 
 /**
  * The file `llama-server` loads.
  */
@@ -3222,6 +3693,10 @@ parts: number, fit: ModelFit,
 context: number, };
 
 export type ModelFit = "fits" | "tight" | "too_big";
+
+export type ModelSampling = { temperature: number | null, top_p: number | null, top_k: number | null, min_p: number | null, };
+
+export type ModelPlacement = "gpu" | "gpu_and_cpu" | "cpu";
 
 export type ModelPull = { id: string, done: number, 
 /**

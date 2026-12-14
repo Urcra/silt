@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource, Implementation,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource, ImageContent, Implementation,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
     PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
@@ -22,7 +22,10 @@ use agent_client_protocol::{Agent, Client, Error, Stdio};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
-use crate::conversation::{Call, Conversation, Entry, Message, Role, is_session_id};
+use crate::computer::{self, Computer};
+use crate::conversation::{
+    Call, Conversation, Entry, Image, Measured, Message, Offered, Role, estimate, is_nearly_full, is_session_id, size,
+};
 use crate::model::{Ended, Gateway, Listed};
 use crate::tools::{self, Kind, Leeway, Planned};
 
@@ -46,11 +49,15 @@ struct Session {
     file: PathBuf,
     conversation: Conversation,
     cancel: Option<watch::Sender<bool>>,
+    /// The last request's size, as the model counted it.
+    measured: Option<Measured>,
 }
 
 struct State {
     home: PathBuf,
     gateway: Option<Gateway>,
+    /// The run's computer, when its workspace's rules give it one.
+    computer: Option<Computer>,
     sessions: HashMap<String, Session>,
 }
 
@@ -117,7 +124,19 @@ async fn append(file: &Path, entry: &Entry) -> std::io::Result<()> {
     out.write_all(&line).await
 }
 
-/// A prompt's text, with any files it carries set out after it.
+/// A prompt's text, with any files it carries set out after it, and its
+/// images.
+fn prompt_of(blocks: &[ContentBlock]) -> (String, Vec<Image>) {
+    let images = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image(image) => Some(Image { mime: image.mime_type.clone(), data: image.data.clone() }),
+            _ => None,
+        })
+        .collect();
+    (prompt_text(blocks), images)
+}
+
 fn prompt_text(blocks: &[ContentBlock]) -> String {
     let mut text = String::new();
     let mut files = Vec::new();
@@ -139,8 +158,11 @@ fn internal(error: impl std::fmt::Display) -> Error {
     Error::internal_error().data(error.to_string())
 }
 
-pub async fn serve(home: PathBuf) -> agent_client_protocol::Result<()> {
-    let state: Shared = Arc::new(Mutex::new(State { home, gateway: Gateway::from_env(), sessions: HashMap::new() }));
+/// Serves the agent on stdin and stdout, keeping sessions under `home`,
+/// with `computer` when the run has one.
+pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_protocol::Result<()> {
+    let gateway = Gateway::from_env();
+    let state: Shared = Arc::new(Mutex::new(State { home, gateway: gateway.clone(), computer, sessions: HashMap::new() }));
     let (created, loading, moded, configured, prompted, cancelled) =
         (state.clone(), state.clone(), state.clone(), state.clone(), state.clone(), state.clone());
     Agent
@@ -148,12 +170,14 @@ pub async fn serve(home: PathBuf) -> agent_client_protocol::Result<()> {
         .name("silt-local")
         .on_receive_request(
             async move |_initialize: InitializeRequest, responder, _connection| {
+                // Images are taken when a model here can see them; one that can't is told they were left out.
+                let sees = listed(gateway.as_ref()).await.iter().any(|model| model.vision);
                 responder.respond(
                     InitializeResponse::new(ProtocolVersion::V1)
                         .agent_capabilities(
                             AgentCapabilities::new()
                                 .load_session(true)
-                                .prompt_capabilities(PromptCapabilities::new().embedded_context(true)),
+                                .prompt_capabilities(PromptCapabilities::new().embedded_context(true).image(sees)),
                         )
                         .agent_info(Implementation::new("silt-local", env!("CARGO_PKG_VERSION"))),
                 )
@@ -176,7 +200,7 @@ pub async fn serve(home: PathBuf) -> agent_client_protocol::Result<()> {
                     conversation.apply(entry);
                 }
                 let current = conversation.model.clone().unwrap_or_default();
-                let session = Session { cwd: request.cwd, file, conversation, cancel: None };
+                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None };
                 created.lock().expect("lock").sessions.insert(id.clone(), session);
                 responder.respond(
                     NewSessionResponse::new(SessionId::new(id))
@@ -213,7 +237,7 @@ pub async fn serve(home: PathBuf) -> agent_client_protocol::Result<()> {
                 let models = listed(gateway.as_ref()).await;
                 let current = chosen(&models, conversation.model.as_deref()).map(|model| model.id.clone()).unwrap_or_default();
                 let mode = conversation.mode.clone().unwrap_or_else(|| FIRST_MODE.to_owned());
-                let session = Session { cwd: request.cwd, file, conversation, cancel: None };
+                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None };
                 loading.lock().expect("lock").sessions.insert(id, session);
                 responder.respond(LoadSessionResponse::new().modes(modes(&mode)).config_options(settings(&models, &current)))
             },
@@ -296,32 +320,52 @@ async fn turn(
     request: &PromptRequest,
 ) -> agent_client_protocol::Result<StopReason> {
     let id = request.session_id.to_string();
-    let said = prompt_text(&request.prompt);
-    let (receiver, file, cwd, gateway, conversation) = {
+    let (said, images) = prompt_of(&request.prompt);
+    let said = Message::said(Role::User, said).with_images(images);
+    let (receiver, file, cwd, gateway, computer, conversation, mut measured) = {
         let mut state = state.lock().expect("lock");
-        let gateway = state.gateway.clone();
+        let (gateway, computer) = (state.gateway.clone(), state.computer.clone());
         let Some(session) = state.sessions.get_mut(&id) else {
             return Err(Error::invalid_params().data("no such session"));
         };
         let (sender, receiver) = watch::channel(false);
         session.cancel = Some(sender);
-        session.conversation.apply(Entry::Said(Message::said(Role::User, said.clone())));
-        (receiver, session.file.clone(), session.cwd.clone(), gateway, session.conversation.clone())
+        session.conversation.apply(Entry::Said(said.clone()));
+        (receiver, session.file.clone(), session.cwd.clone(), gateway, computer, session.conversation.clone(), session.measured)
     };
-    append(&file, &Entry::Said(Message::said(Role::User, said))).await.map_err(internal)?;
+    append(&file, &Entry::Said(said)).await.map_err(internal)?;
     let models = listed(gateway.as_ref()).await;
     let (Some(gateway), Some(model)) = (gateway, chosen(&models, conversation.model.as_deref()).cloned()) else {
         notify(connection, &request.session_id, SessionUpdate::AgentMessageChunk(text(NO_MODEL)))?;
         return Ok(StopReason::EndTurn);
     };
     let leeway = Leeway::of_mode(conversation.mode.as_deref().unwrap_or(FIRST_MODE));
-    let offered = (leeway != Leeway::None).then(tools::definitions);
+    // A computer only for a model that can see it, in its family's format for the whole turn.
+    let desktop = computer.filter(|_| leeway != Leeway::None && model.vision).map(|computer| {
+        let profile = computer.profile(&model);
+        (computer, profile)
+    });
+    let offered = (leeway != Leeway::None).then(|| {
+        let mut definitions = tools::definitions();
+        if let (Some(list), Some((computer, profile))) = (definitions.as_array_mut(), &desktop) {
+            list.extend(computer.definitions(*profile));
+        }
+        definitions
+    });
+    let saying = if desktop.is_some() { Offered::Computer } else { Offered::Tools };
     let session = request.session_id.clone();
+    let room = Room { state, id: &id, file: &file, gateway: &gateway, model: &model, offered: offered.as_ref(), saying };
     let mut conversation = conversation;
     let mut stop = StopReason::EndTurn;
+    let mut retried = false;
     for _ in 0..MOST_STEPS {
+        let mut asked = conversation.request(&model.id, offered.as_ref(), saying, model.vision);
+        if is_nearly_full(estimate(size(&asked), measured), model.context) {
+            conversation = room.make(conversation, measured, false).await?;
+            asked = conversation.request(&model.id, offered.as_ref(), saying, model.vision);
+        }
         let streamed = gateway
-            .stream(&conversation.request(&model.id, offered.as_ref()), receiver.clone(), |piece| {
+            .stream(&asked, receiver.clone(), |piece| {
                 if let Some(thought) = &piece.thought {
                     let _ = notify(connection, &session, SessionUpdate::AgentThoughtChunk(text(thought.clone())));
                 }
@@ -330,44 +374,52 @@ async fn turn(
                 }
             })
             .await;
-        let (reply, calls, usage) = match streamed {
-            Ok(Ended::Done { text, calls, usage }) => (text, calls, usage),
-            Ok(Ended::Cancelled { text }) => {
+        let (reply, reasoning, calls, usage) = match streamed {
+            Ok(Ended::Done { text, reasoning, calls, usage }) => (text, reasoning, calls, usage),
+            Ok(Ended::Cancelled { text, reasoning }) => {
                 stop = StopReason::Cancelled;
-                (text, Vec::new(), None)
+                (text, reasoning, Vec::new(), None)
             }
-            Err(why) => {
-                notify(connection, &session, SessionUpdate::AgentMessageChunk(text(format!("The local model failed: {why}"))))?;
+            // The estimate was short: make room, whatever it says, and ask again once.
+            Err(failed) if failed.overflow && !retried => {
+                retried = true;
+                conversation = room.make(conversation, measured, true).await?;
+                continue;
+            }
+            Err(failed) => {
+                notify(
+                    connection,
+                    &session,
+                    SessionUpdate::AgentMessageChunk(text(format!("The local model failed: {failed}"))),
+                )?;
                 break;
             }
         };
-        conversation =
-            keep(state, &id, &file, Message { role: Role::Assistant, text: reply, calls: calls.clone(), answers: None }).await?;
+        retried = false;
+        conversation = record(state, &id, &file, Entry::Said(Message::answer(reply, calls.clone(), reasoning))).await?;
         if let Some(usage) = usage {
             let used = usage.prompt + usage.completion;
             notify(connection, &session, SessionUpdate::UsageUpdate(UsageUpdate::new(used, model.context)))?;
-            if conversation.should_compact(used, model.context)
-                && let Some(ask) = conversation.compaction_request(&model.id)
-                && let Ok(summary) = gateway.complete(&ask).await
-            {
-                let compacted = conversation.compacted(summary);
-                append(&file, &compacted).await.map_err(internal)?;
-                if let Some(kept) = state.lock().expect("lock").sessions.get_mut(&id) {
-                    kept.conversation.apply(compacted.clone());
-                }
-                conversation.apply(compacted);
-            }
+            measured = Some(Measured {
+                tokens: used,
+                bytes: size(&conversation.request(&model.id, offered.as_ref(), saying, model.vision)),
+            });
         }
         if calls.is_empty() || stop == StopReason::Cancelled {
             break;
         }
         for call in &calls {
             let result = if *receiver.borrow() {
-                tools::Outcome::failed("not run: the turn was cancelled")
+                Message::result(&call.id, "not run: the turn was cancelled")
+            } else if let Some((computer, profile)) =
+                desktop.as_ref().filter(|(computer, profile)| computer.offers(*profile, &call.name))
+            {
+                let answer = use_computer(connection, &session, call, computer, *profile, leeway, receiver.clone()).await?;
+                Message::result(&call.id, answer.text).with_images(answer.images)
             } else {
-                use_tool(connection, &session, call, &cwd, leeway, receiver.clone()).await?
+                Message::result(&call.id, use_tool(connection, &session, call, &cwd, leeway, receiver.clone()).await?.text)
             };
-            conversation = keep(state, &id, &file, Message::result(&call.id, result.text)).await?;
+            conversation = record(state, &id, &file, Entry::Said(result)).await?;
         }
         if *receiver.borrow() {
             stop = StopReason::Cancelled;
@@ -376,14 +428,63 @@ async fn turn(
     }
     if let Some(kept) = state.lock().expect("lock").sessions.get_mut(&id) {
         kept.cancel = None;
+        kept.measured = measured;
     }
     Ok(stop)
 }
 
-/// Keeps a message in the session and its file, and answers with the
+/// What making room in a session's context needs.
+struct Room<'a> {
+    state: &'a Shared,
+    id: &'a str,
+    file: &'a Path,
+    gateway: &'a Gateway,
+    model: &'a Listed,
+    offered: Option<&'a serde_json::Value>,
+    saying: Offered,
+}
+
+impl Room<'_> {
+    /// Makes room in the context: first by cutting old tool results short,
+    /// then by summarizing all but the last few messages, and last by
+    /// cutting the last step's results short too, stopping once there's
+    /// room unless `forced`. Answers with the conversation as it then is.
+    async fn make(
+        &self,
+        mut conversation: Conversation,
+        measured: Option<Measured>,
+        forced: bool,
+    ) -> agent_client_protocol::Result<Conversation> {
+        let roomy = |conversation: &Conversation| {
+            let asked = conversation.request(&self.model.id, self.offered, self.saying, self.model.vision);
+            !forced && !is_nearly_full(estimate(size(&asked), measured), self.model.context)
+        };
+        if let Some(shortened) = conversation.shortening(false) {
+            conversation = record(self.state, self.id, self.file, shortened).await?;
+            if roomy(&conversation) {
+                return Ok(conversation);
+            }
+        }
+        // A summary that fails leaves the conversation as it was; the request after says why, if it fails too.
+        if let Some(ask) = conversation.compaction_request(&self.model.id)
+            && let Ok(summary) = self.gateway.complete(&ask).await
+        {
+            let compacted = conversation.compacted(summary);
+            conversation = record(self.state, self.id, self.file, compacted).await?;
+            if roomy(&conversation) {
+                return Ok(conversation);
+            }
+        }
+        if let Some(shortened) = conversation.shortening(true) {
+            conversation = record(self.state, self.id, self.file, shortened).await?;
+        }
+        Ok(conversation)
+    }
+}
+
+/// Keeps an entry in the session and its file, and answers with the
 /// conversation as it now is.
-async fn keep(state: &Shared, id: &str, file: &Path, message: Message) -> agent_client_protocol::Result<Conversation> {
-    let entry = Entry::Said(message);
+async fn record(state: &Shared, id: &str, file: &Path, entry: Entry) -> agent_client_protocol::Result<Conversation> {
     append(file, &entry).await.map_err(internal)?;
     let mut state = state.lock().expect("lock");
     let session = state.sessions.get_mut(id).ok_or_else(|| Error::invalid_params().data("no such session"))?;
@@ -426,24 +527,8 @@ async fn use_tool(
         .locations(planned.paths.iter().map(|path| ToolCallLocation::new(path.clone())).collect())
         .raw_input(planned.input.clone());
     notify(connection, session, SessionUpdate::ToolCall(shown))?;
-    if planned.needs_asking(leeway) {
-        let options = vec![
-            PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
-            PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
-        ];
-        let asked = RequestPermissionRequest::new(
-            session.clone(),
-            ToolCallUpdate::new(call.id.clone(), ToolCallUpdateFields::new().title(planned.title.clone())),
-            options,
-        );
-        let answer = connection.send_request(asked).block_task().await?;
-        let allowed =
-            matches!(&answer.outcome, RequestPermissionOutcome::Selected(selected) if selected.option_id.to_string() == "allow");
-        if !allowed {
-            let refused = ToolCallUpdateFields::new().status(ToolCallStatus::Failed).raw_output(serde_json::json!("declined"));
-            notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), refused)))?;
-            return Ok(tools::Outcome::failed("The person declined this; don't try it again unasked."));
-        }
+    if planned.needs_asking(leeway) && !allowed(connection, session, &call.id, &planned.title).await? {
+        return Ok(tools::Outcome::failed(DECLINED));
     }
     let running = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
     notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), running)))?;
@@ -462,6 +547,84 @@ async fn use_tool(
     Ok(outcome)
 }
 
+const DECLINED: &str = "The person declined this; don't try it again unasked.";
+
+/// Asks the person whether the call may run, and says so when it may not.
+async fn allowed(
+    connection: &ConnectionTo<Client>,
+    session: &SessionId,
+    call: &str,
+    title: &str,
+) -> agent_client_protocol::Result<bool> {
+    let options = vec![
+        PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+        PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
+    ];
+    let asked = RequestPermissionRequest::new(
+        session.clone(),
+        ToolCallUpdate::new(call.to_owned(), ToolCallUpdateFields::new().title(title.to_owned())),
+        options,
+    );
+    let answer = connection.send_request(asked).block_task().await?;
+    let allowed =
+        matches!(&answer.outcome, RequestPermissionOutcome::Selected(selected) if selected.option_id.to_string() == "allow");
+    if !allowed {
+        let refused = ToolCallUpdateFields::new().status(ToolCallStatus::Failed).raw_output(serde_json::json!("declined"));
+        notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.to_owned(), refused)))?;
+    }
+    Ok(allowed)
+}
+
+/// One computer call, run by the daemon on the thread's desktop. Inside a
+/// desktop the workspace allows, actions don't ask one by one (ADR 0161);
+/// starting a program is a command, and asks as `run` does.
+async fn use_computer(
+    connection: &ConnectionTo<Client>,
+    session: &SessionId,
+    call: &Call,
+    computer: &Computer,
+    profile: silt_computer::Profile,
+    leeway: Leeway,
+    cancel: watch::Receiver<bool>,
+) -> agent_client_protocol::Result<computer::Answer> {
+    let failed = |text: String| computer::Answer { text, images: Vec::new(), failed: true };
+    let title = computer::title(&call.name, &call.arguments);
+    let arguments = if call.arguments.trim().is_empty() { "{}" } else { &call.arguments };
+    let arguments: serde_json::Value = match serde_json::from_str(arguments) {
+        Ok(arguments) => arguments,
+        Err(error) => return Ok(failed(format!("the arguments aren't JSON: {error}"))),
+    };
+    let launching = call.name == computer::LAUNCH;
+    let shown = ToolCall::new(call.id.clone(), title.clone())
+        .kind(if launching { ToolKind::Execute } else { ToolKind::Other })
+        .status(ToolCallStatus::Pending)
+        .raw_input(arguments.clone());
+    notify(connection, session, SessionUpdate::ToolCall(shown))?;
+    if launching && leeway < Leeway::Everything && !allowed(connection, session, &call.id, &title).await? {
+        return Ok(failed(DECLINED.to_owned()));
+    }
+    let running = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
+    notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), running)))?;
+    let answer = tokio::select! {
+        result = (computer.run)(profile, call.name.clone(), arguments) => match result {
+            Ok(result) => computer::answer(&result),
+            Err(why) => failed(why),
+        },
+        () = crate::model::cancelled(cancel) => failed("stopped: the turn was cancelled".to_owned()),
+    };
+    let mut content = vec![ToolCallContent::from(text_block(&answer.text))];
+    content.extend(
+        answer
+            .images
+            .iter()
+            .map(|image| ToolCallContent::from(ContentBlock::Image(ImageContent::new(image.data.clone(), image.mime.clone())))),
+    );
+    let status = if answer.failed { ToolCallStatus::Failed } else { ToolCallStatus::Completed };
+    let done = ToolCallUpdateFields::new().status(status).content(content).raw_output(serde_json::json!(answer.text));
+    notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), done)))?;
+    Ok(answer)
+}
+
 fn text_block(said: &str) -> ContentBlock {
     ContentBlock::Text(TextContent::new(said.to_owned()))
 }
@@ -471,7 +634,7 @@ mod tests {
     use super::*;
 
     fn model(id: &str) -> Listed {
-        Listed { id: id.to_owned(), name: String::new(), context: 4096 }
+        Listed { id: id.to_owned(), name: String::new(), context: 4096, vision: false, architecture: None }
     }
 
     #[test]

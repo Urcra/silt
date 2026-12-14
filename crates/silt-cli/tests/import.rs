@@ -235,3 +235,59 @@ fn the_web_ui_s_import_goes_past_a_session_it_cannot_read() {
     let found = laptop.web("GET", "/api/found", None).to_string();
     assert!(found.contains("OpenCode"), "the session that failed is still offered: {found}");
 }
+
+/// A one-pixel PNG, as a computer's screenshot in a transcript.
+const SCREENSHOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// Writes a Claude Code session that took a computer screenshot in
+/// `machine`'s clone, imports it, and gives its screenshot as the web UI
+/// shows it.
+fn imported_screenshot(machine: &Machine, session: &str) -> serde_json::Value {
+    let slug: String =
+        machine.repo.to_string_lossy().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
+    let dir = machine.claude_dir.join("projects").join(slug);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let line = |record: serde_json::Value| {
+        let mut record = record;
+        record["sessionId"] = session.into();
+        record["cwd"] = serde_json::json!(machine.repo);
+        record.to_string()
+    };
+    let image = serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": SCREENSHOT}});
+    let lines = [
+        line(serde_json::json!({"type": "user", "message": {"role": "user", "content": "Look at the screen"}})),
+        line(serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_shot", "name": "mcp__computer__screenshot", "input": {}},
+        ]}})),
+        line(serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_shot", "content": [image]},
+        ]}})),
+    ];
+    fs::write(dir.join(format!("{session}.jsonl")), lines.join("\n") + "\n").expect("writes");
+    machine.silt(&["import"]);
+    let thread = machine.web("GET", "/api/threads", None)[0]["id"].as_str().expect("an id").to_owned();
+    let history = machine.web("GET", &format!("/api/threads/{thread}/history?whole=true"), None);
+    history["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["kind"] == "image")
+        .map(|entry| entry["image"].clone())
+        .unwrap_or_else(|| panic!("the screenshot's entry: {history}"))
+}
+
+/// An imported session's computer screenshots stay on this machine as
+/// recording them does, unless its workspace syncs them (ADR 0161).
+#[test]
+fn an_imported_sessions_screenshot_is_kept_here_unless_its_workspace_syncs_it() {
+    let world = world();
+    let kept = imported_screenshot(&world.laptop, "6f1c2d3e-0000-4000-8000-000000000009");
+    assert_eq!(kept["data"], "", "the line holds a stub: {kept}");
+    assert_eq!(kept["stored"]["kept_on"], serde_json::Value::Null, "kept on this machine: {kept}");
+    assert_eq!(kept["stored"]["width"], 1, "{kept}");
+
+    let desktop = &world.desktop;
+    desktop.silt(&["workspace", "policy", "Default", "--computer-sync-screenshots", "on"]);
+    let synced = imported_screenshot(desktop, "6f1c2d3e-0000-4000-8000-00000000000a");
+    assert_eq!(synced["data"], SCREENSHOT, "the line holds the screenshot itself: {synced}");
+}

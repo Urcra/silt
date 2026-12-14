@@ -24,8 +24,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::Value;
 
 use crate::host::{
-    Changing, Command, Event, HostError, Located, Milestone, Permission, Question, Shared, StopReason, TaskNews, Update,
-    answered, label,
+    Changing, Command, Event, HostError, Located, Milestone, Permission, Question, Shared, StopReason, TaskNews, ToolImage,
+    Update, answered, image_of, label,
 };
 use crate::modes::{Setting, commands_v2, modes_in, settings_v2, with_change};
 use crate::prompt::{Accepts, blocks_v2};
@@ -49,11 +49,10 @@ impl ConnectTo<Agent> for V2 {
         let questioned = events.clone();
         let held = asking.clone();
         let mcp_servers: Vec<McpServer> = start
-            .mcp
-            .iter()
-            .map(|mcp| {
+            .servers()
+            .map(|(name, mcp)| {
                 let env = mcp.env.iter().map(|(name, value)| EnvVariable::new(name, value)).collect();
-                McpServer::Stdio(McpServerStdio::new("silt", mcp.command.clone()).args(mcp.args.clone()).env(env))
+                McpServer::Stdio(McpServerStdio::new(name, mcp.command.clone()).args(mcp.args.clone()).env(env))
             })
             .collect();
 
@@ -626,6 +625,7 @@ impl Reading {
                 title: None,
                 input: None,
                 task: None,
+                images: Vec::new(),
             };
             return inside(place, vec![Event::Update(ended)]);
         }
@@ -654,6 +654,7 @@ impl Reading {
                 title: "Agent".to_owned(),
                 kind: "other".to_owned(),
                 input: Some(input),
+                paths: Vec::new(),
             }),
             news(&call, &recipient, "subagent", "running"),
         ];
@@ -796,20 +797,24 @@ impl Reading {
             self.inputs.insert(id.clone(), input.clone());
         }
         if self.calls.insert(id.clone()) {
+            let paths = call.locations.take().into_iter().flatten().map(|at| at.path.0.display().to_string()).collect();
             events.push(Event::Update(Update::ToolCall {
                 id: id.clone(),
                 title: title.clone().unwrap_or_else(|| "a tool call".to_owned()),
                 kind: call.kind.take().as_ref().map(label).unwrap_or_default(),
                 input: input.clone(),
+                paths,
             }));
         }
         let mut output = None;
+        let mut images = Vec::new();
         if let MaybeUndefined::Value(content) = &call.content {
             for item in content {
                 self.watch(&id, item);
             }
             let text: Vec<String> = content.iter().filter_map(content_text).collect();
             output = (!text.is_empty()).then(|| text.join("\n"));
+            images = content.iter().filter_map(content_image).collect();
         }
         let output = output.or_else(|| {
             call.raw_output.take().map(|output| match output {
@@ -827,8 +832,12 @@ impl Reading {
         let ended = matches!(status.as_deref(), Some("completed" | "failed"));
         let output = if ended { output.or_else(|| self.printed.remove(&id)) } else { output };
         let task = (status.as_deref() == Some("completed")).then(|| self.left_running(&id, output.as_deref())).flatten();
-        if status.is_some() || output.is_some() || (events.is_empty() && (title.is_some() || input.is_some())) {
-            events.push(Event::Update(Update::ToolUpdate { id, status, output, title, input, task }));
+        if status.is_some()
+            || output.is_some()
+            || !images.is_empty()
+            || (events.is_empty() && (title.is_some() || input.is_some()))
+        {
+            events.push(Event::Update(Update::ToolUpdate { id, status, output, title, input, task, images }));
         }
         events
     }
@@ -872,6 +881,7 @@ impl Reading {
             title: None,
             input: None,
             task: None,
+            images: Vec::new(),
         })]
     }
 }
@@ -899,6 +909,7 @@ fn news(call: &str, task: &str, kind: &str, status: &str) -> Event {
         title: None,
         input: None,
         task: Some(Box::new(news)),
+        images: Vec::new(),
     })
 }
 
@@ -931,6 +942,17 @@ fn text_of(block: &ContentBlock) -> String {
 
 fn all_text(blocks: &[ContentBlock]) -> String {
     blocks.iter().map(text_of).collect()
+}
+
+/// An image among a tool's content.
+fn content_image(content: &ToolCallContent) -> Option<ToolImage> {
+    match content {
+        ToolCallContent::Content(content) => match &content.content {
+            ContentBlock::Image(image) => image_of(image.mime_type.as_ref(), &image.data),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// What a tool's content says: its text, or which files it edited.
@@ -1038,6 +1060,23 @@ mod tests {
     }
 
     #[test]
+    fn a_tools_image_comes_with_its_result() {
+        let (mut reading, s) = reading();
+        let ended = read(
+            &mut reading,
+            &s,
+            serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "shot", "name": "screenshot", "status": "completed", "content": [
+                {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "iVBORw0K"}}
+            ]}),
+        );
+        assert!(matches!(
+            &ended[..],
+            [Event::Update(Update::ToolCall { .. }), Event::Update(Update::ToolUpdate { output: None, images, .. })]
+                if images == &[ToolImage { mime: "image/png".into(), data: b"\x89PNG\r\n".to_vec() }]
+        ));
+    }
+
+    #[test]
     fn a_command_is_announced_by_its_first_update_and_ends_with_its_terminal_s_output() {
         let (mut reading, s) = reading();
         let announced = read(
@@ -1071,6 +1110,21 @@ mod tests {
         );
         assert!(
             matches!(&done[..], [Event::Update(Update::ToolUpdate { status: Some(status), output: Some(output), .. })] if status == "completed" && output == "FOREGROUND")
+        );
+    }
+
+    #[test]
+    fn a_call_with_no_input_keeps_the_files_it_names() {
+        // As Codex announces a read: a title and locations, never an input.
+        let (mut reading, s) = reading();
+        let started = read(
+            &mut reading,
+            &s,
+            serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress", "title": "Read file 'src/main.rs'", "kind": "read", "locations": [{"path": "/w/src/main.rs"}]}),
+        );
+        assert!(
+            matches!(&started[0], Event::Update(Update::ToolCall { input: None, paths, .. }) if paths == &["/w/src/main.rs"]),
+            "{started:?}"
         );
     }
 

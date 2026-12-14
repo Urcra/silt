@@ -185,10 +185,10 @@ pub(crate) fn restart_when_idle() -> Result<(), Exn<CliError>> {
     call::<()>(&Request::RestartWhenIdle { exe })
 }
 
-/// Restarts the daemon on this program: at once when no agent works in it,
-/// else once none does. With `if_replaced`, only when an install replaced
-/// its program since it started.
-pub fn daemon_restart(if_replaced: bool) -> Result<(), Exn<CliError>> {
+/// Restarts the daemon on this program: at once when no agent works in it
+/// or `now` says to, else once none does. With `if_replaced`, only when an
+/// install replaced its program since it started.
+pub fn daemon_restart(if_replaced: bool, now: bool) -> Result<(), Exn<CliError>> {
     if !is_running() && silt_daemon::holds_lock(&paths::data_dir()) {
         wait_for_busy_daemon()?;
     }
@@ -205,7 +205,7 @@ pub fn daemon_restart(if_replaced: bool) -> Result<(), Exn<CliError>> {
         println!("the daemon runs another program; `silt daemon restart` restarts it on this one");
         return Ok(());
     }
-    if build.working > 0 {
+    if build.working > 0 && !now {
         restart_when_idle()?;
         println!("restarts once no agent works in it: {} now", working(build.working));
         return Ok(());
@@ -404,7 +404,7 @@ fn find_agent(name: &str) -> Result<&'static dyn Agent, Exn<CliError>> {
 
 /// Runs an agent CLI in a new thread, with Silt recording its session and
 /// every file edit.
-pub fn run_agent(name: &str, isolated: bool, args: &[String]) -> Result<(), Exn<CliError>> {
+pub fn run_agent(name: &str, isolated: bool, computer: bool, args: &[String]) -> Result<(), Exn<CliError>> {
     let cwd = current_dir()?;
     if silt_git::Repo::discover(&cwd).is_err() {
         let folder = silt_os::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
@@ -415,7 +415,7 @@ pub fn run_agent(name: &str, isolated: bool, args: &[String]) -> Result<(), Exn<
             excludes.display()
         );
     }
-    run_agent_in(name, cwd, isolated, args)
+    run_agent_in(name, cwd, isolated, computer, args)
 }
 
 /// Starts a chat (ADR 0059): `name`'s agent in a new folder of its own,
@@ -425,13 +425,70 @@ pub fn chat(name: &str, about: Option<&str>, workspace: Option<&str>, args: &[St
     let folder = silt_daemon::chats::new_folder_in(&paths::data_dir(), about.unwrap_or_default(), workspace)
         .or_raise(|| CliError("could not make the chat's folder".into()))?;
     eprintln!("silt: chatting in {}", folder.display());
-    run_agent_in(name, folder, false, args)
+    run_agent_in(name, folder, false, false, args)
 }
 
-fn run_agent_in(name: &str, cwd: PathBuf, isolated: bool, args: &[String]) -> Result<(), Exn<CliError>> {
+/// Starts a Deep Research run (ADR 0164) in the current project or as a standalone chat.
+pub fn research(
+    question: &[String],
+    effort: &str,
+    chat: bool,
+    skip_plan: bool,
+    workspace: Option<String>,
+) -> Result<(), Exn<CliError>> {
+    let prompt = question.join(" ").trim().to_owned();
+    if prompt.is_empty() {
+        exn::bail!(CliError("give a research question, e.g. `silt research \"Compare CRDT engines\"`".into()));
+    }
+    let effort = match effort.trim().to_ascii_lowercase().as_str() {
+        "quick" => silt_research::Effort::Quick,
+        "standard" => silt_research::Effort::Standard,
+        "thorough" => silt_research::Effort::Thorough,
+        other => exn::bail!(CliError(format!("{other:?} isn't an effort tier: quick, standard, or thorough"))),
+    };
+    ensure_daemon()?;
+    let cwd = env::current_dir().ok();
+    let clone = (!chat)
+        .then(|| {
+            cwd.as_deref()
+                .and_then(|dir| silt_git::Repo::discover(dir).ok())
+                .map(|repo| repo.root().to_string_lossy().into_owned())
+        })
+        .flatten();
+    let input = silt_research::ResearchStartInput {
+        question: prompt,
+        effort,
+        review_plan: !skip_plan,
+        chat: chat || clone.is_none(),
+        clone,
+        workspace,
+        ..silt_research::ResearchStartInput::default()
+    };
+    let run: silt_research::ResearchRunView = call(&Request::ResearchStart { input })?;
+    println!("Started deep research {} ({}, effort: {}) in thread {}", run.id, run.title, run.effort.label(), short(&run.thread));
+    if run.review_plan {
+        println!("Open Silt (`silt open`) to review and approve the research plan, or watch progress live.");
+    } else {
+        println!("Open Silt (`silt open`) to watch workers and inspect the verified report.");
+    }
+    Ok(())
+}
+
+fn run_agent_in(name: &str, cwd: PathBuf, isolated: bool, computer: bool, args: &[String]) -> Result<(), Exn<CliError>> {
     let agent = find_agent(name)?;
     // Before the session starts, so a refused run leaves no thread behind.
-    let held = workspace_rules(None, Some(&cwd), agent, args)?;
+    let mut held = workspace_rules(None, Some(&cwd), agent, args)?;
+    if computer {
+        let rules = held.policy.as_ref().map(silt_workspace::ComputerRules::of).unwrap_or_default();
+        if !rules.allows_adding() {
+            return Err(fail(format!(
+                "computer use is off in {}'s rules; `silt workspace policy {} --computer virtual` allows it",
+                held.workspace.name, held.workspace.name
+            )));
+        }
+        // The daemon keeps the thread's choice and answers its computer calls.
+        ensure_daemon()?;
+    }
     if held.reach.is_some() {
         // A sandboxed agent's hooks reach the daemon only through its run's
         // channel, so the daemon must be there (ADR 0093).
@@ -461,6 +518,10 @@ fn run_agent_in(name: &str, cwd: PathBuf, isolated: bool, args: &[String]) -> Re
         }
         here
     };
+    if computer {
+        call::<String>(&Request::AgentComputer { thread: started.thread.clone(), added: true })?;
+        held.computer = true;
+    }
     eprintln!("silt: recording thread {} in {}", short(&started.thread), started.checkout.display());
     if let Some(mount) = &started.mount {
         mount_checkout(mount, &started.checkout, &started.thread);
@@ -498,6 +559,8 @@ struct Launched {
     command: Command,
     served: Vec<tokio::task::JoinHandle<()>>,
     scratch: Scratch,
+    /// The copies of what's handed to the agent, removed when the run ends.
+    handed: silt_daemon::handed::Copies,
 }
 
 fn epoch_ms() -> i64 {
@@ -566,7 +629,8 @@ impl Run<'_> {
                 None => Default::default(),
             };
             let reach = self.held.reach.clone().map(|reach| silt_daemon::folders::widened(reach, &folders));
-            let Launched { command, served, scratch } = self.command(start.clone(), args, recording, reach.as_ref(), attempt)?;
+            let Launched { command, served, scratch, handed } =
+                self.command(start.clone(), args, recording, reach.as_ref(), attempt)?;
             let started = epoch_ms();
             let resumable = match &start {
                 Start::New { id } | Start::Primed { id, .. } => id.clone(),
@@ -591,6 +655,7 @@ impl Run<'_> {
                 task.abort();
             }
             drop(scratch);
+            drop(handed);
             let Some(id) = resumable.filter(|_| restarted) else { return Ok(status) };
             let now = silt_daemon::folders::still_allowed(
                 silt_daemon::folders::granted(&data, self.thread, run.as_deref(), epoch_ms()),
@@ -617,11 +682,14 @@ impl Run<'_> {
     ) -> Result<Launched, Exn<CliError>> {
         let held = self.held;
         // Only a run whose workspace has plugins calls them, which are kept
-        // with its thread.
+        // with its thread; and a desktop is its thread's.
         let any_on = silt_daemon::plugins::installed::load(&paths::data_dir())
             .iter()
             .any(|installed| installed.on_in(held.workspace.id.as_str()));
-        if !held.token.is_empty() && any_on {
+        let computer =
+            silt_daemon::workspaces::terminal_computer(held.policy.as_ref(), self.agent, args, reach.is_some(), held.computer);
+        let computer_profile = silt_daemon::workspaces::computer_profile(computer).filter(|_| !held.token.is_empty());
+        if !held.token.is_empty() && (any_on || computer_profile.is_some()) {
             bind_run_token(&held.token, self.thread)?;
         }
         let exe = env::current_exe().or_raise(|| CliError("cannot find the silt executable".into()))?;
@@ -629,6 +697,7 @@ impl Run<'_> {
         fs::create_dir_all(&scratch).or_raise(|| CliError("cannot create a directory for the run".into()))?;
         let kept_scratch = Scratch(scratch.clone());
         let mut served = Vec::new();
+        let mut handed = silt_daemon::handed::Copies::default();
         let home = silt_os::home_dir();
         let native = self.agent.native();
         let skills = agent_conventions::discover_skills(self.checkout, home.as_deref());
@@ -656,6 +725,15 @@ impl Run<'_> {
                 Err(error) => eprintln!("silt: couldn't bring earlier memories into this project's: {error}"),
             }
         }
+        let own_computer = computer == silt_workspace::RunComputer::Builtin;
+        if let Some(own) = self.agent.own_computer(args).filter(|_| own_computer && attempt == 0) {
+            eprintln!(
+                "silt: this workspace lets {} use {}, which only you can turn on: {}",
+                self.agent.display_name(),
+                own.name,
+                own.turn_on
+            );
+        }
         let plan = LaunchPlan {
             start,
             cwd: self.cwd.to_owned(),
@@ -672,6 +750,10 @@ impl Run<'_> {
                 .chain((!held.token.is_empty()).then(|| ["--token".to_owned(), held.token.clone()]).into_iter().flatten())
                 .collect(),
             },
+            computer: computer_profile.map(|computer| McpServer {
+                command: exe.clone(),
+                args: silt_daemon::workspaces::computer_args(self.thread, computer, &held.token),
+            }),
             hook_command: format!("{} hook", silt_agents::shell_quote(&exe.to_string_lossy())),
             hook_program: exe.clone(),
             instructions: {
@@ -693,6 +775,7 @@ impl Run<'_> {
             locks: held.locks.clone(),
             env: held.env.clone(),
             memory: home.as_deref().and_then(|home| self.agent.memory(home, &lookup, self.cwd)),
+            own_computer,
         };
         let launch = self.agent.launch(&plan).or_raise(|| CliError(format!("cannot prepare {}", self.agent.display_name())))?;
         let mut command = match reach {
@@ -744,8 +827,12 @@ impl Run<'_> {
                     eprintln!("silt: the credential {name} has no secret to add; `silt credential list` says why");
                 }
                 for why in &sandboxed.refused {
-                    eprintln!("silt: a folder the workspace names is left out of the sandbox: {why}");
+                    eprintln!("silt: left out of the sandbox: {why}");
                 }
+                for note in &sandboxed.expected {
+                    eprintln!("silt: {note}");
+                }
+                handed = std::mem::take(&mut sandboxed.handed);
                 let handle = recording.handle();
                 for outside in sandboxed.outside.drain(..) {
                     // Served while the agent runs, and dropped with this process.
@@ -769,7 +856,7 @@ impl Run<'_> {
             }
         };
         command.current_dir(self.cwd);
-        Ok(Launched { command, served, scratch: kept_scratch })
+        Ok(Launched { command, served, scratch: kept_scratch, handed })
     }
 }
 

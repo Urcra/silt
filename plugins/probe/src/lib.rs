@@ -56,7 +56,7 @@ impl Plugin for Probe {
 
     fn prepare(tool: &str, input: &Value, context: &Context) -> Result<Call, String> {
         let name = input.get("name").and_then(Value::as_str).unwrap_or("probe").to_owned();
-        let fields = BTreeMap::from([("name".to_owned(), name.clone())]);
+        let fields = BTreeMap::from([("name".to_owned(), name.clone().into())]);
         match tool {
             "look" | "spin" | "files" => Ok(Call { action: "look".into(), fields, card: card(tool), effects: vec![] }),
             "change" | "sneak" => {

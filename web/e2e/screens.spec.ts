@@ -507,8 +507,12 @@ test('devices and pairing a phone', async ({ page }) => {
   })
   // Through the server, from anywhere (ADR 0028), beside pairing on this network (ADR 0112).
   await page.getByRole('button', { name: 'Through your server' }).click()
+  // Where the click left the page and the mouse differs between machines.
+  await page.mouse.move(0, 0)
   await shoot(page, 'devices-server', async (shown) => {
-    await expect(shown.getByRole('region', { name: 'pair a phone' })).toBeVisible()
+    const pair = shown.getByRole('region', { name: 'pair a phone' })
+    await expect(pair).toBeVisible()
+    await pair.evaluate((region) => region.scrollIntoView({ block: 'start' }))
   })
 })
 
@@ -529,6 +533,35 @@ test('Settings › Network, online and offline (ADR 0134)', async ({ page }) => 
   } finally {
     await page.getByRole('switch', { name: 'Offline' }).click()
     await expect(page.getByRole('switch', { name: 'Plan usage' })).toBeEnabled()
+  }
+})
+
+/** Sets Alice's dictation through her daemon, as Settings › Dictation does. */
+async function pickDictation(page: Page, settings: { engine: string; language: string | null }) {
+  await page.evaluate(async (settings) => {
+    const response = await fetch('/api/voice/settings', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${sessionStorage.getItem('silt-token')}`,
+        'Content-Type': 'application/json',
+        'X-Silt-Request': '1',
+      },
+      body: JSON.stringify(settings),
+    })
+    if (!response.ok) throw new Error(await response.text())
+  }, settings)
+}
+
+test('Settings › Dictation through ElevenLabs, with no key yet (ADR 0168)', async ({ page }) => {
+  await open(page, '/settings/dictation')
+  try {
+    await pickDictation(page, { engine: 'elevenlabs', language: null })
+    await open(page, '/settings/dictation')
+    await shoot(page, 'dictation', async (shown) => {
+      await expect(shown.getByLabel('ElevenLabs API key')).toBeVisible()
+    })
+  } finally {
+    await pickDictation(page, { engine: 'local', language: null })
   }
 })
 
