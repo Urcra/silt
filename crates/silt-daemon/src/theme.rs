@@ -214,15 +214,25 @@ pub fn detail(data_dir: &Path, id: &str) -> Option<ThemeDetail> {
     entries(data_dir).0.iter().find(|entry| entry.theme.id.as_str() == id).map(ThemeEntry::detail)
 }
 
-/// The CSS for what's picked, or for `light`, `dark` and `text` in its place,
-/// as a preview or a page changing them asks.
-pub fn css(data_dir: &Path, light: Option<String>, dark: Option<String>, text: Option<silt_theme::TextSettings>) -> String {
+/// The CSS and icon settings for what's picked, or for `light`, `dark` and
+/// `text` in its place.
+pub fn bundle(
+    data_dir: &Path,
+    light: Option<String>,
+    dark: Option<String>,
+    text: Option<silt_theme::TextSettings>,
+) -> silt_proto::view::ThemeCss {
     let (entries, _) = entries(data_dir);
     let mut settings = appearance(data_dir);
     settings.light = light.unwrap_or(settings.light);
     settings.dark = dark.unwrap_or(settings.dark);
     settings.text = text.unwrap_or(settings.text);
-    views::css(&entries, &settings)
+    views::bundle(&entries, &settings)
+}
+
+/// The CSS for the pick, or for `light`, `dark` and `text` in its place.
+pub fn css(data_dir: &Path, light: Option<String>, dark: Option<String>, text: Option<silt_theme::TextSettings>) -> String {
+    bundle(data_dir, light, dark, text).css
 }
 
 /// Writes `family` as `<stem>.json` in the themes folder; with `replace`

@@ -6,6 +6,7 @@ import {
   Banner,
   ContextMenu,
   DiffBlock,
+  Icon,
   IconButton,
   type MenuAt,
   Menu,
@@ -15,6 +16,7 @@ import {
   toast,
   useMenuAt,
 } from '.'
+import { setThemeIcons } from './iconTheme'
 
 function TwoTabs() {
   const [tab, setTab] = useState<'diff' | 'chat'>('chat')
@@ -208,4 +210,27 @@ test('a diff block keeps its file header sticky without creating an inner scroll
   expect(section).toHaveClass('overflow-clip')
   expect(section).not.toHaveClass('overflow-hidden')
   expect(header).toHaveClass('sticky', 'top-[var(--sticky-top,0px)]')
+})
+
+test('Icon switches between nous, hud and per-icon SVG path overrides', () => {
+  document.documentElement.dataset.theme = 'dark'
+  const { container, rerender } = render(<Icon name="agent" />)
+  const nousHtml = container.innerHTML
+
+  act(() => {
+    setThemeIcons(undefined, { style: 'hud', stroke: 'bold', overrides: {} })
+  })
+  rerender(<Icon name="agent" />)
+  expect(container.innerHTML).not.toBe(nousHtml)
+
+  act(() => {
+    setThemeIcons(undefined, { style: 'hud', stroke: 'bold', overrides: { agent: ['M2 2h12v12H2z'] } })
+  })
+  rerender(<Icon name="agent" />)
+  expect(container.querySelector('path')?.getAttribute('d')).toBe('M2 2h12v12H2z')
+
+  act(() => {
+    setThemeIcons(undefined, undefined)
+    delete document.documentElement.dataset.theme
+  })
 })

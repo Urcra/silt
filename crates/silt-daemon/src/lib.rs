@@ -44,6 +44,7 @@ mod history;
 mod homes;
 mod import;
 mod judges;
+mod kept_sign_ins;
 pub mod lan;
 mod large_change;
 mod large_scan;
