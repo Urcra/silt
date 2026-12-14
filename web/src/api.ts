@@ -709,7 +709,8 @@ export const api = {
   /** Makes a chat's folder a project of its own; answers with the project. */
   makeProject: (id: string) => request<string>('POST', `${thread(id)}/make-project`),
   // Claude Code cloud sessions, through the person's own `claude` (ADR 0040).
-  cloudStart: (clone: string, task: string) => request<CloudLaunch>('POST', '/api/cloud', { clone, task }),
+  cloudStart: (clone: string, task: string, agent?: string, environment?: string) =>
+    request<CloudLaunch>('POST', '/api/cloud', { clone, task, agent, environment }),
   cloudLaunches: () => request<CloudLaunch[]>('GET', '/api/cloud'),
   cloudSend: (thread: string, text: string) => request<null>('POST', `/api/threads/${thread}/cloud/send`, { text }),
   branches: (clone: string) => request<string[]>('GET', `/api/clones/branches?path=${encodeURIComponent(clone)}`),

@@ -30,7 +30,8 @@ import {
   type WaitingFile,
 } from '../api'
 import { isChat } from '../chats'
-import { CloudSession } from './Cloud'
+import { codexCloudHere } from '../cloud'
+import { CloudSession, CodexCloudComposer } from './Cloud'
 import { useTopic, useWarm, warm } from '../bus'
 import { readWhole } from '../diffParse'
 import { useDiffStats } from '../diffStats'
@@ -2776,18 +2777,24 @@ function ThreadBody({
                                     onOpenArtifact={(artifactId, version) => openArtifact(artifactId, version ?? null)}
                                   />
                                 </div>
-                                <ThreadComposer
-                                  thread={thread}
-                                  status={agent}
-                                  heard={heard}
-                                  preset={preset}
-                                  onPreset={setPreset}
-                                  lastPrompt={lastPrompt}
-                                  onPeople={setPeople}
-                                  onSent={() => list.current?.follow()}
-                                  onSending={(text, files) => addSending(thread, text, files, total)}
-                                  onOpenComputer={openComputer}
-                                />
+                                {summary?.cloud_agent === 'codex' ? (
+                                  codexCloudHere(summary) && (
+                                    <CodexCloudComposer thread={summary} onSent={() => list.current?.follow()} />
+                                  )
+                                ) : (
+                                  <ThreadComposer
+                                    thread={thread}
+                                    status={agent}
+                                    heard={heard}
+                                    preset={preset}
+                                    onPreset={setPreset}
+                                    lastPrompt={lastPrompt}
+                                    onPeople={setPeople}
+                                    onSent={() => list.current?.follow()}
+                                    onSending={(text, files) => addSending(thread, text, files, total)}
+                                    onOpenComputer={openComputer}
+                                  />
+                                )}
                               </div>
                             </div>
                           </Page>

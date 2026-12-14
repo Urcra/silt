@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 
@@ -100,6 +100,16 @@ impl fmt::Display for EnvironmentId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Whether `codex` is there to run, as the daemon finds programs.
+pub fn installed() -> bool {
+    let program = PathBuf::from(Launch::new(COMMAND).program);
+    if program.components().count() > 1 {
+        return program.is_file();
+    }
+    let name = format!("{}{}", program.display(), std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).is_file()))
 }
 
 /// The arguments starting a thread: the task goes on stdin as `-`, so

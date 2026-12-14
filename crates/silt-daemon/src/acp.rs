@@ -710,6 +710,7 @@ impl Core {
                 })
                 .collect(),
             clones,
+            cloud_agents: crate::cloud::cloud_agents(),
         }
     }
 

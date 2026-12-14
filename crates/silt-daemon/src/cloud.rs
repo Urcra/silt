@@ -34,6 +34,19 @@ impl CloudTurns {
     fn end(&self, thread: &str) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(thread);
     }
+
+    fn streaming(&self, thread: &str) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).contains(thread)
+    }
+}
+
+/// The agents whose own cloud a new thread can start in from here.
+pub(crate) fn cloud_agents() -> Vec<String> {
+    let mut agents = vec!["claude".to_owned()];
+    if codex_cloud::installed() {
+        agents.push(codex::AGENT.to_owned());
+    }
+    agents
 }
 
 fn invalid(error: impl std::fmt::Display) -> CoreError {
@@ -106,6 +119,7 @@ impl Core {
                 started_ms: now_ms(),
                 warnings: started.warnings,
                 thread: None,
+                running: false,
             };
             launched(&events, launch.clone()).await;
             Ok(launch)
@@ -178,6 +192,7 @@ impl Core {
                 started_ms: now_ms(),
                 warnings: Vec::new(),
                 thread: Some(started.thread),
+                running: true,
             };
             launched(&events, launch.clone()).await;
             Ok(launch)
@@ -233,13 +248,14 @@ impl Core {
         self.cloud_launches
             .iter()
             .map(|launch| {
+                let running = self.cloud_turns.streaming(&launch.id);
                 if launch.thread.is_some() {
-                    return launch.clone();
+                    return CloudLaunch { running, ..launch.clone() };
                 }
                 let id = launch.id.parse::<CloudSessionId>().ok();
                 let thread =
                     recorded.iter().find(|(recorded, _)| Some(recorded) == id.as_ref()).map(|(_, thread)| thread.clone());
-                CloudLaunch { thread, ..launch.clone() }
+                CloudLaunch { thread, running, ..launch.clone() }
             })
             .collect()
     }

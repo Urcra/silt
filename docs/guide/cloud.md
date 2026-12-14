@@ -1,4 +1,4 @@
-# Record Claude Code cloud sessions
+# Record cloud sessions
 
 > **Experimental.** This works, but its design is still a proposal ([ADR 0038](../adr/0038-cloud-sessions.md)), and it depends on how Claude Code on the web starts sessions, which can change.
 
@@ -32,9 +32,19 @@ On a machine where `claude` is signed in to your claude.ai account, Silt's web U
 
 The server's hosted app shows cloud threads and their links, but can't start or steer them: only a machine with `claude` signed in can.
 
+## Codex Cloud threads
+On a machine with `codex` 0.174 or later, signed in with ChatGPT, the web UI also starts and steers Codex Cloud threads ([ADR 0218](../adr/0218-codex-cloud-threads-from-the-web-ui.md)). It runs your own `codex`, and never reads its sign-in.
+- **Start one.** On a new thread, pick **Cloud**, then **Codex**, and describe the task. Silt runs `codex exec --cloud --json` in the project's clone. Without an environment, Codex starts from the clone's GitHub `origin`, so the clone needs one; to use one of your saved Codex Cloud environments instead, give its id under **environment**.
+- **Watch it.** The thread opens as soon as Codex names it, and records what Codex prints as it works. Unlike a Claude Code cloud session, it needs no setup in the repository.
+- **Send it a follow-up.** The thread's composer sends `codex exec --cloud resume`, recorded as the next turn. It waits while a turn is running, and the thread keeps its model and environment. Only the machine that started the thread sends follow-ups, as only it records the thread.
+- **Bring the work here.** Codex Cloud doesn't send back a diff. The agent pushes a branch, so fetch that branch to work on its changes. The thread's own files stay where it started.
+
+When a thread stops to wait for approval or input, its turn ends with a note saying so. Continue it in an interactive client with `codex resume --cloud <id>`; Silt never answers for you. A usage limit or any other failure ends the turn with Codex's message, and Silt doesn't retry.
+
 ## Limits
 - **Unpushed work is lost with the container.** A thread is pushed when each turn stops, and by the daemon while the session runs. Whatever the container still held when it was reclaimed is gone, but so is the session itself.
 - **A resumed cloud session becomes a new thread.** A container that starts again for the same session begins with an empty store, so Silt doesn't know the session's thread and records it from the start as another one.
 - **Resuming into a cloud session isn't possible.** Claude Code chooses the session there, so `silt resume` can't hand it a recorded one. Threads go from the cloud to your machines, not back.
+- **A Codex Cloud thread records only the turns Silt sends.** Turns sent from ChatGPT or Slack, and what the agent does after an approval given elsewhere, aren't in it.
 - **Starting reads what `claude --cloud` shows.** It only runs in a terminal, so Silt gives it one and waits up to a minute for it to name the session. If a Claude Code release changes what it shows, starting fails with the terminal's last lines as the error.
 - **The setup script builds `silt` from source,** without the web UI, which takes a few minutes in each new container. The environment's network policy must allow `github.com`, and crates.io's hosts unless the package registries are allowed.

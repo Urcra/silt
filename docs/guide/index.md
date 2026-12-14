@@ -47,7 +47,7 @@ To share threads between machines and people, set up a server: see [Self-hosting
 - [Silt's sandbox: what it protects, and what it doesn't](sandbox.md)
 - [Computer use: agents that see and drive a desktop](computer-use.md)
 - [Local models: agents on a model this machine runs](local-models.md)
-- [Record Claude Code cloud sessions](cloud.md)
+- [Record cloud sessions](cloud.md)
 - [Git notes, blame, pull requests and the Agent SDK](git-and-forges.md)
 - [Self-hosting a server](../self-hosting.md)
 - [Command-line reference](../reference/cli.md)

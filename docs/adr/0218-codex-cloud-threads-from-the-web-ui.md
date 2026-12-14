@@ -51,10 +51,10 @@ The terms ("What the terms allow" in the research) let Silt run the person's unm
 - The id is checked like any peer content (ADR 0016): `session` is a `SessionRef`, whose id is checked before it becomes an argument. A Codex thread id must also parse as a UUID before it is passed to `codex`.
 - This changes the wire format, so it bumps `PROTOCOL` to 33.
 
-**Watching: the thread is the view.** The thread page shows a Codex cloud thread's panel: what it runs on, its id, and that its changes come back as a pushed branch. It has no link, since Codex prints none.
+**Watching: the thread is the view.** The thread page shows a Codex cloud thread's panel: what it runs on, its id, that its changes come back as a pushed branch, and how to continue it in an interactive client. It has no link, since Codex prints none. The cloud sessions list names each launch's agent.
 
-**Steering: the same reply box.** `codex exec --cloud --json resume <uuid> -`, with the message on stdin and no `--model` or `--env`, recorded into the same transcript as the next turn.
-- **One turn at a time:** the box waits while a turn streams, and a send while one runs is refused.
+**Steering: the thread's composer.** On a Codex cloud thread, the composer sends a follow-up rather than starting a local agent: `codex exec --cloud --json resume <uuid> -`, with the message on stdin and no `--model` or `--env`, recorded into the same transcript as the next turn. It has no agent, model or permission pickers, as the thread keeps its own.
+- **One turn at a time:** the composer waits while a turn streams, and a send while one runs is refused.
 - **Only the machine recording the session sends,** as only it holds the transcript the turn is written to. Elsewhere the box says which machine to send from.
 
 **Stopping, never retrying.**

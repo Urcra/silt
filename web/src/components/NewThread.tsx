@@ -24,7 +24,7 @@ import type { NewThreadSearch } from '../router'
 import { formatKeys } from '../shortcuts'
 import { store, stored } from '../stored'
 import { ago } from '../time'
-import { Button, Icon, Input, Kbd, Popover, Skeleton, Tabs, cx, toast } from '../ui'
+import { Button, Icon, Input, Kbd, Popover, Skeleton, Spinner, Tabs, cx, toast } from '../ui'
 import { AgentSettings } from './AgentSettings'
 import { AgentChip, PermissionChip } from './AgentPickers'
 import { SandboxChip } from './SandboxChip'
@@ -72,14 +72,22 @@ type Where = 'local' | 'worktree' | 'cloud'
 const WHERE: { id: Where; label: string; says: string }[] = [
   { id: 'local', label: 'Local', says: 'In your clone, on this machine' },
   { id: 'worktree', label: 'Worktree', says: 'A checkout of its own; your clone stays as it is' },
-  { id: 'cloud', label: 'Cloud', says: 'A Claude Code cloud session, picked up from anywhere' },
+  { id: 'cloud', label: 'Cloud', says: "In your own agent's cloud, picked up from anywhere" },
 ]
 
-function whereSays(where: Where, clone: string, base: string, device: string | null): string {
+/** The agents whose own cloud a new thread can start in (ADR 0040, ADR 0218). */
+const CLOUD_AGENTS: { id: string; label: string; says: string }[] = [
+  { id: 'claude', label: 'Claude Code', says: 'Your own claude --cloud' },
+  { id: 'codex', label: 'Codex', says: 'Your own codex exec --cloud' },
+]
+
+function whereSays(where: Where, clone: string, base: string, device: string | null, cloudAgent = 'claude'): string {
   if (where === 'local')
     return `Works in your clone at ${shortPath(clone)}${device ? ` on ${device}` : ''}; edits land in your working tree.`
   if (where === 'worktree')
     return `Gets its own checkout under .silt/checkouts${base ? ` from ${base}` : ''}; your clone stays as it is. Bring it back with a merge request.`
+  if (cloudAgent === 'codex')
+    return "Runs codex exec --cloud from the project's GitHub remote, or the environment you name, with your own ChatGPT sign-in. It records into a thread here; its changes come back as the branch it pushes."
   return "Runs claude --cloud from the project's GitHub remote with your own sign-in; it records into a thread here."
 }
 
@@ -756,6 +764,12 @@ export function NewThread() {
   const [error, setError] = useState<string>()
   const [starting, setStarting] = useState(false)
   const agents = choices.data?.agents ?? []
+  const cloudAgents = choices.data?.cloud_agents ?? ['claude']
+  const [chosenCloudAgent, setCloudAgent] = useState<string>()
+  const cloudAgent = chosenCloudAgent && cloudAgents.includes(chosenCloudAgent) ? chosenCloudAgent : 'claude'
+  const [environment, setEnvironment] = useState('')
+  // A second ⏎ before the first start's answer would start a second cloud thread.
+  const cloudStarting = useRef(false)
   // The project's workspace, whose rules grey out what the daemon would refuse (ADR 0065).
   const workspacesQuery = useQuery({ queryKey: keys.workspaces, queryFn: api.workspaces, enabled: !hosted() })
   const workspace = workspaceOf(workspacesQuery.data, repo, defaults?.workspace)
@@ -847,9 +861,12 @@ export function NewThread() {
     }
     if (chosenWhere === 'cloud') {
       if (!prompt.trim()) return setError('Describe the task for the cloud session.')
+      if (cloudStarting.current) return
+      cloudStarting.current = true
       setStarting(true)
+      setError(undefined)
       api
-        .cloudStart(project, prompt.trim())
+        .cloudStart(project, prompt.trim(), cloudAgent, cloudAgent === 'codex' ? environment.trim() || undefined : undefined)
         .then(
           (launch) => {
             toast(
@@ -857,10 +874,14 @@ export function NewThread() {
               'ok',
             )
             setPrompt('')
+            if (launch.thread) void navigate({ to: '/t/$id', params: { id: launch.thread } })
           },
           (failure: unknown) => setError(message(failure)),
         )
-        .finally(() => setStarting(false))
+        .finally(() => {
+          cloudStarting.current = false
+          setStarting(false)
+        })
       return
     }
     if (!agent || !project) return
@@ -1151,6 +1172,54 @@ export function NewThread() {
                 </button>
               ))}
             </div>
+            {chosenWhere === 'cloud' && (
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span className="text-xs text-fg-3">on</span>
+                <div
+                  role="radiogroup"
+                  aria-label="cloud agent"
+                  className="inline-flex overflow-hidden rounded-sm border border-line"
+                >
+                  {CLOUD_AGENTS.map((choice) => {
+                    const missing = !cloudAgents.includes(choice.id)
+                    return (
+                      <button
+                        key={choice.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={cloudAgent === choice.id}
+                        title={missing ? `${choice.id} isn't on the daemon's PATH` : choice.says}
+                        disabled={missing}
+                        onClick={() => setCloudAgent(choice.id)}
+                        className={cx(
+                          'inline-flex h-7 items-center gap-1.5 px-3 text-xs max-md:min-h-11',
+                          cloudAgent === choice.id
+                            ? 'bg-accent-tint text-accent-fg'
+                            : 'text-fg-2 hover:bg-surface-2 disabled:cursor-not-allowed disabled:text-fg-3 disabled:hover:bg-transparent',
+                        )}
+                      >
+                        {choice.label}
+                      </button>
+                    )
+                  })}
+                </div>
+                {cloudAgent === 'codex' && (
+                  <label
+                    className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line px-2 text-xs text-fg-2 max-md:min-h-11"
+                    title="A saved Codex Cloud environment's id; without one, Codex uses the clone's GitHub origin"
+                  >
+                    environment
+                    <input
+                      value={environment}
+                      onChange={(event) => setEnvironment(event.target.value)}
+                      placeholder="optional"
+                      aria-label="Codex Cloud environment"
+                      className="w-28 bg-transparent font-mono text-xs text-fg-1 placeholder:text-fg-3 focus:outline-none"
+                    />
+                  </label>
+                )}
+              </span>
+            )}
             {chosenWhere === 'worktree' && (
               <ChipSelect
                 label="base branch"
@@ -1167,8 +1236,21 @@ export function NewThread() {
             )}
           </div>
           <p className="mt-2 px-0.5 text-xs text-fg-2">
-            {whereSays(chosenWhere, clone?.path ?? '', base, chosenWhere !== 'cloud' && devices > 0 ? device : null)}
+            {starting && chosenWhere === 'cloud' && cloudAgent === 'codex' ? (
+              <span className="inline-flex items-center gap-1.5">
+                <Spinner />
+                Starting in Codex Cloud; the thread opens once Codex names it…
+              </span>
+            ) : (
+              whereSays(chosenWhere, clone?.path ?? '', base, chosenWhere !== 'cloud' && devices > 0 ? device : null, cloudAgent)
+            )}
           </p>
+          {chosenWhere === 'cloud' && choices.isSuccess && !cloudAgents.includes('codex') && (
+            <p className="mt-1 px-0.5 text-xs text-fg-2">
+              Codex Cloud needs <code className="font-mono">codex</code> 0.174 or later on the daemon's{' '}
+              <code className="font-mono">PATH</code>, signed in with ChatGPT.
+            </p>
+          )}
           {noGit && <p className="mt-1 px-0.5 text-xs text-fg-2">No git here, so threads work in the folder itself.</p>}
           {workspace && (workspacesQuery.data?.saved || rulesLine(workspace.effective)) && <WorkspaceLine view={workspace} />}
           {choices.isSuccess && agents.length === 0 && chosenWhere !== 'cloud' && (

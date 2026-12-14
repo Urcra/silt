@@ -3878,6 +3878,10 @@ pub struct ContextUse {
 pub struct AgentChoices {
     pub agents: Vec<AgentChoice>,
     pub clones: Vec<CloneInfo>,
+    /// The agents whose own cloud a new thread can start in from here:
+    /// `claude` (ADR 0040), and `codex` when it's installed (ADR 0218).
+    #[serde(default)]
+    pub cloud_agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3930,6 +3934,9 @@ pub struct CloudLaunch {
     pub warnings: Vec<String>,
     /// The thread recording it, once one does.
     pub thread: Option<String>,
+    /// A turn of it streams through a `codex` this daemon runs.
+    #[serde(default)]
+    pub running: bool,
 }
 
 fn claude() -> String {
