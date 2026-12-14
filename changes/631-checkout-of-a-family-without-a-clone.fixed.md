@@ -1,0 +1,1 @@
+- The daemon no longer stops when it records a checkout whose thread's clone it didn't find as it started, such as a folder made a git repository since: the checkout's own repository is used.

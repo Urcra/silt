@@ -259,7 +259,7 @@ async fn write(server: &Server, caller: Caller, family: FamilyId, thread: Thread
     let actor = crate::writes::actor_of(server, caller.user).await?;
     let redactor = silt_redact::Redactor::new(server.shared.redaction_key.clone(), Vec::new());
     let deltas = {
-        let slot = server.room_or_new(family).await;
+        let slot = server.room_or_new(family).await?;
         let mut parents = silt_log::thread_head_in(slot.room.deltas(), slot.room.graph(), thread);
         let mut lamport = slot.room.graph().next_lamport();
         let mut deltas = Vec::with_capacity(ops.len());

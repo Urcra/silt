@@ -3,6 +3,7 @@ import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-route
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { useBusConnected } from '../bus'
+import { useOpenAsked } from '../desktop'
 import { useDragWidth } from '../dragWidth'
 import { useNotifier } from '../notifier'
 import { keys } from '../query'
@@ -64,7 +65,7 @@ function useGlobalActions() {
     { id: 'artifacts', label: 'Artifacts', run: () => void navigate({ to: '/artifacts' }) },
     { id: 'settings', label: 'Settings', run: () => void navigate({ to: '/settings' }) },
     { id: 'projects', label: 'Projects', keys: 'p', run: () => void navigate({ to: '/settings/projects' }) },
-    { id: 'orgs', label: 'Orgs', run: () => void navigate({ to: '/settings/orgs' }) },
+    { id: 'orgs', label: 'Org', run: () => void navigate({ to: '/settings/orgs' }) },
     { id: 'devices', label: 'Devices and sync', run: () => void navigate({ to: '/settings/devices' }) },
     { id: 'graph', label: 'Graph', keys: 'g', run: () => void navigate({ to: '/graph' }) },
     { id: 'search', label: 'Search everything', keys: 'mod+shift+f', run: () => void navigate({ to: '/search' }) },
@@ -152,6 +153,7 @@ export function Layout() {
   useGlobalActions()
   useThemeActions()
   useNotifier()
+  useOpenAsked()
   const unpaired = useLanUnpaired()
   const aside = useRef<HTMLElement>(null)
   const sidebar = useDragWidth('silt-sidebar-width', SIDEBAR, 'right', '--sidebar', aside)
@@ -162,7 +164,11 @@ export function Layout() {
   const sidebarShown = drawerOn === path
   // Each page opens at its top, not where the one before was scrolled to; a thread then goes to its end, or
   // where a link names, itself. Before the page's own effects run, so it never undoes theirs.
+  // Writing the scroll forces a layout of all that was just drawn; on the first page there's nothing to undo.
+  const firstPath = useRef(path)
   useLayoutEffect(() => {
+    if (path === firstPath.current) return
+    firstPath.current = ''
     if (scroll.current) scroll.current.scrollTop = 0
   }, [path])
   const setSidebarShown = (shown: boolean) => setDrawerOn(shown ? path : null)

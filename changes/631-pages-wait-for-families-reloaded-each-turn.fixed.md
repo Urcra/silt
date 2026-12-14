@@ -1,0 +1,1 @@
+- The daemon no longer loads the family of every session it knows at the end of each turn, only to let them go again at the next tick. With many threads, the web UI's pages showed loading skeletons for minutes after Silt started, and stayed slow after, most of all on Windows.

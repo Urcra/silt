@@ -1,0 +1,1 @@
+- A server serves pulls with less work: a machine pulling a family it may read whole is no longer checked delta by delta at each page, and its deltas are written from the room rather than copied first. Four machines pulling a whole store cost the server a fifth less CPU.

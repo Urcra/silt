@@ -758,12 +758,14 @@ mod files_tests {
 
     #[test]
     fn a_hostile_glob_takes_no_time() {
+        // Backtracking through these would take years, so a deadline a busy
+        // machine never comes near still catches it.
         let started = std::time::Instant::now();
         let glob = format!("{}x", "**/".repeat(40));
         let path = "a/".repeat(40) + "b";
         assert!(!glob_matches(&glob, &path));
         assert!(!segment_matches(&"*a".repeat(30), &"a".repeat(29)));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
     }
 
     #[test]

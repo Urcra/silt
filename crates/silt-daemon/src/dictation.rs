@@ -212,7 +212,7 @@ mod tests {
             server: "https://silt.acme.dev".into(),
             policy: Policy { dictation: Some(BTreeSet::from([DictationEngine::Local])), ..Policy::default() },
         };
-        let rules = Rules { workspace: "Work", local: &workspace.policy, org: Some(Ok(&org)) };
+        let rules = Rules { workspace: "Work", local: &workspace.policy, orgs: vec![Ok(&org)] };
         let plan = plan(&workspace, &rules, &stored, false);
         assert_eq!(plan.engine, DictationEngine::Elevenlabs, "the machine's, as Work sets none");
         assert!(plan.key && !plan.own_key);
@@ -220,7 +220,7 @@ mod tests {
         assert!(plan.refused(DictationEngine::Elevenlabs).is_some_and(|why| why.contains("acme's policy")));
 
         let own = work(WorkspaceDictation { engine: Some(DictationEngine::Elevenlabs), own_key: true });
-        let open = Rules { workspace: "Work", local: &own.policy, org: None };
+        let open = Rules { workspace: "Work", local: &own.policy, orgs: vec![] };
         let plan = super::plan(&own, &open, &stored, true);
         assert!(plan.own_key && !plan.key, "Work keeps no key of its own yet");
         assert!(plan.offline && plan.refused_elevenlabs.is_none());

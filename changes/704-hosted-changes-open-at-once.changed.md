@@ -1,0 +1,1 @@
+- In the hosted app, a large thread's Changes panel opens at once: the server no longer replays the whole family to find files whose content it's still waiting for when it's waiting for none.

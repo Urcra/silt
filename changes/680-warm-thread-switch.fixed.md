@@ -1,0 +1,1 @@
+- Switching to a thread already read is quicker: a message's Markdown is parsed once and kept, and a thread's rows open at the sizes they were last drawn at.

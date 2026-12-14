@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT pattern FROM org_claims ORDER BY pattern",
+  "describe": {
+    "columns": [
+      {
+        "name": "pattern",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org_claims",
+            "name": "pattern"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "97e55d0731705a5ec0e6bcdf5fde6c3390b54594a703916b76c41aaa1b7e7f8d"
+}

@@ -1,0 +1,1 @@
+- A thread's Changes of hundreds of thousands of files shows its totals about twice as soon: its files are counted on several threads. On a store shaped like a heavy real one, a thread that removed 191,000 files had its counts 9 s after its first page rather than 17 s.

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use silt_agents::{Entry, Transcripts};
 use silt_crdt::{InodeId, InodeKind, VersionVector};
 use silt_log::{
-    Author, Base, BaseText, ConvOp, Delta, Family, FileView, GitOp, Hidden, Hide, HistoryItem, HistorySource, Op, TurnMark,
+    Author, Base, BaseText, ConvOp, Delta, Family, FileView, Hidden, Hide, HistoryItem, HistorySource, Op, ThreadMarks, TurnMark,
 };
 use silt_store::ThreadRecord;
 use silt_types::{BlobHash, DeltaId, FamilyId, Frontier, GitOid, ThreadId};
@@ -12,9 +12,7 @@ use similar::TextDiff;
 use crate::core::{Core, CoreError, RepoBases, based_chars, touched_inode};
 use silt_proto::view::{DiffStat, FileAt, SharedEdits, UnrecordedFile};
 
-use crate::homes::Home;
-
-use crate::protocol::{FileEdit, FilePage, SearchFilters, SearchResult, ShowLine, ThreadSummary};
+use crate::protocol::{FileEdit, FilePage, ShowLine, ThreadSummary};
 use crate::transcripts::native_entries;
 
 /// A family's log as folded for the views across families: each thread's
@@ -29,11 +27,13 @@ pub(crate) struct FamilyFold {
 }
 
 impl FamilyFold {
-    fn push(&mut self, delta: &Delta) {
+    /// Folds the next delta of the family's log.
+    pub(crate) fn push(&mut self, delta: &Delta) {
         if let Op::Mr(_) = delta.op {
             self.requests.push(delta.clone());
         }
         self.threads.entry(delta.thread).or_default().push(delta);
+        self.version += 1;
     }
 }
 
@@ -56,6 +56,8 @@ pub(crate) struct ThreadFold {
     cloud: Option<String>,
     /// When the thread last recorded anything.
     pub(crate) moved_ms: Option<i64>,
+    /// Where its turns start and its agent compacted, to place search hits.
+    pub(crate) placing: crate::search::Placing,
 }
 
 impl ThreadFold {
@@ -77,6 +79,9 @@ impl ThreadFold {
     }
 
     fn push_conversation(&mut self, delta: &Delta, conv: &ConvOp) {
+        if !matches!(conv, ConvOp::Native { .. }) {
+            self.placing.push(delta, &[]);
+        }
         match conv {
             ConvOp::Title(title) => self.named = Some(title.clone()),
             ConvOp::CloudSession { id, .. } => {
@@ -92,8 +97,12 @@ impl ThreadFold {
                 if let Some(title) = ai_title(line) {
                     self.named = Some(title);
                 }
-                let mut transcripts = self.transcripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                for entry in native_entries(&mut transcripts, delta) {
+                let entries = {
+                    let mut transcripts = self.transcripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    native_entries(&mut transcripts, delta)
+                };
+                self.placing.push(delta, &entries);
+                for entry in entries {
                     match entry {
                         Entry::User { text } => {
                             self.messages += 1;
@@ -180,7 +189,7 @@ impl Core {
                     location: location.into(),
                     forked_from: logged.forked_from,
                     owner: record.owner.clone(),
-                    collaborators: self.collaborators.get(&record.id).cloned().unwrap_or_default(),
+                    collaborators: self.collaborators.of(record.id),
                     writable: self.may_write(record.id),
                     agent_state: self.shown_state(record.id),
                     background: self.shown_background(record.id),
@@ -432,8 +441,47 @@ impl Core {
         Ok(match diff_range(family, thread, turns, base)? {
             DiffRange::Git { head, rev } => self.diff_against_git(family_id, &head, rev, only)?,
             DiffRange::Versions { from, to } => {
-                let hidden = Hidden::of(family.log(), hide);
+                let hidden = family.hidden(hide);
                 self.changes_in(family_id, &from, &to, only, hidden.as_ref())
+            }
+        })
+    }
+
+    /// [`Self::diff_changes`] with the texts still to read, and the family
+    /// they're of; `None` against a branch, whose files are git's.
+    pub(crate) fn diff_changes_to_read(
+        &self,
+        thread: ThreadId,
+        turns: TurnRange,
+        base: Option<&str>,
+        hide: Hide,
+    ) -> Result<Option<(FamilyId, Vec<ChangeToRead>)>, CoreError> {
+        let (family_id, family) = self.diff_family(thread)?;
+        Ok(match diff_range(family, thread, turns, base)? {
+            DiffRange::Git { .. } => None,
+            DiffRange::Versions { from, to } => {
+                let hidden = family.hidden(hide);
+                Some((family_id, self.changes_to_read(family_id, &from, &to, Only::default(), hidden.as_ref())))
+            }
+        })
+    }
+
+    /// [`Self::changes_to_count`] of a thread's diff, and the family it's of;
+    /// `None` against a branch, whose files are git's.
+    pub(crate) fn diff_changes_to_count(
+        &self,
+        thread: ThreadId,
+        turns: TurnRange,
+        base: Option<&str>,
+        hide: Hide,
+        first: usize,
+    ) -> Result<Option<(FamilyId, ToCount)>, CoreError> {
+        let (family_id, family) = self.diff_family(thread)?;
+        Ok(match diff_range(family, thread, turns, base)? {
+            DiffRange::Git { .. } => None,
+            DiffRange::Versions { from, to } => {
+                let hidden = family.hidden(hide);
+                Some((family_id, self.changes_to_count(family_id, &from, &to, hidden.as_ref(), first)))
             }
         })
     }
@@ -466,9 +514,12 @@ impl Core {
             .filter(|file| file.mode != silt_git::FileMode::Symlink)
             .map(|file| (file.path, file.oid))
             .collect();
-        let tree = family.tree().at(|id| head.contains(id));
-        let ours: BTreeMap<String, InodeId> =
-            tree.paths().into_iter().filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File)).collect();
+        let ours: BTreeMap<String, InodeId> = family
+            .tree()
+            .paths_at(head)
+            .into_iter()
+            .filter(|(_, inode)| family.tree().kind(*inode) == Some(InodeKind::File))
+            .collect();
         let text = |base: Base| repos.iter().find_map(|repo| RepoBases::new(repo, self.store.blobs()).text(base));
         let paths: BTreeSet<&String> = in_git.keys().chain(ours.keys()).filter(|path| only.has(path)).collect();
         let mut changes = Vec::new();
@@ -600,8 +651,7 @@ impl Core {
 
     /// What's known of the first of `blobs` no one has (ADR 0146).
     pub(crate) fn not_kept_file<const N: usize>(&self, blobs: [Option<BlobHash>; N]) -> Option<silt_proto::view::NotKeptFile> {
-        let note = blobs.into_iter().flatten().find_map(|hash| self.store.blobs().not_kept(hash))?;
-        Some(silt_proto::view::NotKeptFile { size: note.size, from: note.from, here: note.here })
+        not_kept_file(self.store.blobs(), blobs)
     }
 
     /// Whether this machine can record the unrecorded file at `path` as `at`
@@ -612,7 +662,7 @@ impl Core {
         let has_checkout = self.checkouts.values().any(|checkout| checkout.record.thread == thread);
         let (then, now) = (family.graph().version_vector(at), family.graph().version_vector(&family.thread_head(thread)));
         let source = |vv: &VersionVector| {
-            let inode = *family.tree().at(|id| vv.contains(id)).paths().get(path)?;
+            let inode = *family.tree().paths_at(vv).get(path)?;
             Some((inode, family.content_source_where(inode, |id| vv.contains(id))?))
         };
         has_checkout && source(&then).is_some_and(|then| Some(then) == source(&now))
@@ -638,19 +688,6 @@ impl Core {
         self.changes_in(family_id, before, after, Only::default(), None)
     }
 
-    /// [`Self::changes`] with what `hide` names left out on both sides
-    /// (ADR 0069, ADR 0089).
-    pub(crate) fn changes_hiding(
-        &self,
-        family_id: FamilyId,
-        before: &VersionVector,
-        after: &VersionVector,
-        hide: Hide,
-    ) -> Vec<FileChange> {
-        let hidden = self.families().get(&family_id).and_then(|family| Hidden::of(family.log(), hide));
-        self.changes_in(family_id, before, after, Only::default(), hidden.as_ref())
-    }
-
     /// [`Self::changes`], in path order, only those `only` names, without
     /// the edits in `hidden`.
     fn changes_in(
@@ -661,307 +698,384 @@ impl Core {
         only: Only<'_>,
         hidden: Option<&Hidden>,
     ) -> Vec<FileChange> {
+        let to_read = self.changes_to_read(family_id, before, after, only, hidden);
+        let repo = self.family_repo(family_id).ok();
+        let mut bases = RepoBases::maybe(repo.as_ref(), self.store.blobs());
+        to_read.into_iter().map(|change| change.read(&mut bases)).collect()
+    }
+
+    /// [`Self::changes_in`] with the texts still to read: those of git's
+    /// and of blobs are read from disk, which for a change of thousands of
+    /// files takes a while and needs nothing of the family.
+    pub(crate) fn changes_to_read(
+        &self,
+        family_id: FamilyId,
+        before: &VersionVector,
+        after: &VersionVector,
+        only: Only<'_>,
+        hidden: Option<&Hidden>,
+    ) -> Vec<ChangeToRead> {
         let Some(family) = self.families().get(&family_id) else {
             return Vec::new();
         };
-        let repo = self.family_repo(family_id).ok();
-        let mut bases = RepoBases::maybe(repo.as_ref(), self.store.blobs());
         let hidden = hidden.filter(|hidden| !hidden.is_empty());
-        let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.is_some_and(|hidden| hidden.contains(id));
-        let file_at = |inode: InodeId, vv: &VersionVector| match hidden {
-            Some(_) => family.file_where(inode, |id| seen(vv, id)),
-            None => family.file_at(inode, vv),
+        let compared = self.files_compared(family_id, family, before, after, only, hidden);
+        self.changes_compared(family, before, after, only.files, hidden, compared)
+    }
+
+    /// [`Self::changes_to_read`] of a whole diff, for its stats. A diff of
+    /// thousands of files whose paths changed, as files written, has its
+    /// first `first` read now and the rest left to read off the turn: their
+    /// paths alone make them changes, and reading their states was seconds
+    /// of the turn (ADR 0204).
+    pub(crate) fn changes_to_count(
+        &self,
+        family_id: FamilyId,
+        before: &VersionVector,
+        after: &VersionVector,
+        hidden: Option<&Hidden>,
+        first: usize,
+    ) -> ToCount {
+        let Some(family) = self.families().get(&family_id) else {
+            return ToCount::Ready(Vec::new());
         };
-        let source_at = |inode: InodeId, vv: &VersionVector| family.content_source_where(inode, |id| seen(vv, id));
-        let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
-            let tree = family.tree().at(|id| seen(vv, id));
-            tree.paths()
-                .into_iter()
-                .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
-                .map(|(path, inode)| (inode, path))
-                .collect()
-        };
-        let (before_files, after_files) = (files_at(before), files_at(after));
-        let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
-        let mut base_texts: HashMap<Base, String> = HashMap::new();
-        let mut text_of = |view: &Option<FileView>| -> String {
-            match view {
-                Some(FileView::Text(text)) => text.clone(),
-                Some(view @ (FileView::GitText(_) | FileView::TextBlob(_))) => {
-                    let base = view.base().expect("a text base");
-                    base_texts.entry(base).or_insert_with(|| bases.text(base).unwrap_or_default()).clone()
+        let hidden = hidden.filter(|hidden| !hidden.is_empty());
+        let mut compared = self.files_compared(family_id, family, before, after, Only::default(), hidden);
+        // A turn's files whose paths stayed were read off the turn with its
+        // comparison (#852).
+        let read_apart = hidden.is_none().then(|| self.turn_compared.changes(family_id, before, after)).flatten();
+        let mut changed = match read_apart {
+            Some(changes) => {
+                compared.retain(|compared| compared.old_path != compared.new_path);
+                let mut changed = changes.to_vec();
+                if compared.len() + changed.len() <= crate::diff_kept::COUNTED_IN_TURN {
+                    changed.extend(self.changes_compared(family, before, after, None, hidden, compared));
+                    changed.sort_by(|a, b| a.path().cmp(b.path()));
+                    return ToCount::Ready(changed);
                 }
-                Some(FileView::Blob(_) | FileView::Unrecorded { .. }) | None => String::new(),
+                changed
+            }
+            None => {
+                let kept_paths = compared.iter().filter(|compared| compared.old_path == compared.new_path).count();
+                if compared.len() <= crate::diff_kept::COUNTED_IN_TURN || kept_paths > VIEWED_IN_TURN {
+                    return ToCount::Ready(self.changes_compared(family, before, after, None, hidden, compared));
+                }
+                // Those whose paths stayed are changes only if their content did.
+                let kept: Vec<Compared> = compared.extract_if(.., |compared| compared.old_path == compared.new_path).collect();
+                self.changes_compared(family, before, after, None, hidden, kept)
             }
         };
-        let mut changed = Vec::new();
-        for inode in inodes {
-            let (old_path, new_path) = (before_files.get(&inode).cloned(), after_files.get(&inode).cloned());
-            let old = old_path.as_ref().and_then(|_| file_at(inode, before));
-            let new = new_path.as_ref().and_then(|_| file_at(inode, after));
-            // Two versions never read are told apart by the deltas that set them (ADR 0146).
-            let unread_changed =
-                matches!(old, Some(FileView::Unrecorded { .. })) && source_at(inode, before) != source_at(inode, after);
-            if old == new && old_path == new_path && !unread_changed {
-                continue;
+        changed.sort_by(|a, b| a.path().cmp(b.path()));
+        compared.sort_by(|a, b| a.path().cmp(b.path()));
+        let mut changed = changed.into_iter().peekable();
+        let mut entries = Vec::with_capacity(compared.len() + changed.len());
+        for compared in compared {
+            while let Some(read) = changed.next_if(|read| read.path() < compared.path()) {
+                entries.push(Later::Read(Box::new(read)));
             }
-            if !(old_path.as_deref().is_some_and(|path| only.has(path)) || new_path.as_deref().is_some_and(|path| only.has(path)))
-            {
-                continue;
-            }
-            changed.push((inode, old_path, new_path, old, new));
+            entries.push(Later::ToRead(compared));
         }
+        entries.extend(changed.map(|read| Later::Read(Box::new(read))));
+        let listed = &entries[..first.min(entries.len())];
+        let now =
+            listed.iter().filter_map(|entry| if let Later::ToRead(compared) = entry { Some(compared.clone()) } else { None });
+        let mut read_now = self.changes_compared(family, before, after, None, hidden, now.collect()).into_iter();
+        let first: Vec<ChangeToRead> = listed
+            .iter()
+            .filter_map(|entry| match entry {
+                Later::Read(read) => Some(read.as_ref().clone()),
+                Later::ToRead(_) => read_now.next(),
+            })
+            .collect();
+        let inodes: Vec<InodeId> = entries
+            .iter()
+            .filter_map(|entry| if let Later::ToRead(compared) = entry { Some(compared.inode) } else { None })
+            .collect();
+        ToCount::Later {
+            first,
+            later: Box::new(LaterChanges {
+                files: family.files_apart(&inodes),
+                entries,
+                before: before.clone(),
+                after: after.clone(),
+                hidden: hidden.cloned(),
+                blobs: self.store.blobs().clone(),
+            }),
+        }
+    }
+
+    /// The files whose paths or content may differ between `before` and
+    /// `after`, as their trees and the deltas between them tell. A turn's,
+    /// with nothing hidden, come from those compared off the turn (#850).
+    fn files_compared(
+        &self,
+        family_id: FamilyId,
+        family: &Family,
+        before: &VersionVector,
+        after: &VersionVector,
+        only: Only<'_>,
+        hidden: Option<&Hidden>,
+    ) -> Vec<Compared> {
+        let only_these = |compared: &Compared| {
+            compared.old_path.as_deref().is_some_and(|path| only.has(path))
+                || compared.new_path.as_deref().is_some_and(|path| only.has(path))
+        };
+        if hidden.is_none()
+            && let Some(kept) = self.turn_compared.kept(family_id, before, after)
+        {
+            return kept.iter().filter(|compared| only_these(compared)).cloned().collect();
+        }
+        let started = std::time::Instant::now();
+        let compared = match hidden {
+            None => {
+                let now = family.graph().version_vector(family.graph().frontier());
+                compare_trees(family.tree(), &now, before, after, &family.touched_between(before, after))
+            }
+            Some(hidden) => {
+                let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.contains(id);
+                let files = |tree: &silt_crdt::FileTree| -> BTreeMap<InodeId, String> {
+                    tree.paths()
+                        .into_iter()
+                        .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+                        .map(|(path, inode)| (inode, path))
+                        .collect()
+                };
+                let before_files = files(&family.tree().at(|id| seen(before, id)));
+                let after_files = files(&family.tree().at(|id| seen(after, id)));
+                compared_of(before_files, after_files, &family.touched_between(before, after))
+            }
+        };
+        self.pulse.note_since("trees_ms", started);
+        self.pulse.note("files_compared", compared.len() as u64);
+        compared.into_iter().filter(only_these).collect()
+    }
+
+    /// Those of `compared` that changed, their states read now, in their
+    /// paths' order and paged.
+    pub(crate) fn changes_compared(
+        &self,
+        family: &Family,
+        before: &VersionVector,
+        after: &VersionVector,
+        files: Option<FilePage>,
+        hidden: Option<&Hidden>,
+        compared: Vec<Compared>,
+    ) -> Vec<ChangeToRead> {
+        let started = std::time::Instant::now();
+        let inodes: Vec<InodeId> = compared.iter().map(|compared| compared.inode).collect();
+        let viewed = family.files_apart(&inodes).read_with(|state| Viewed::of(state, before, after, hidden));
+        let mut changed: Vec<_> =
+            compared.into_iter().zip(viewed).filter_map(|(compared, viewed)| change_of(compared, viewed)).collect();
+        self.pulse.note_since("compared_ms", started);
         changed.sort_by(|(_, old_a, new_a, ..), (_, old_b, new_b, ..)| {
             new_a.as_ref().or(old_a.as_ref()).cmp(&new_b.as_ref().or(old_b.as_ref()))
         });
         // Texts are read only for the page asked for: a change touching
         // thousands of files shows them a page at a time.
-        page_of(changed, only.files)
+        page_of(changed, files)
             .into_iter()
-            .map(|(inode, old_path, new_path, old, new)| FileChange {
-                inode: Some(inode),
-                binary: [&old, &new].iter().any(|view| matches!(view, Some(FileView::Blob(_) | FileView::Unrecorded { .. }))),
-                old_blob: blob_of(old.as_ref()),
-                new_blob: blob_of(new.as_ref()),
-                old_unrecorded: unread(old.as_ref(), || source_at(inode, before)),
-                new_unrecorded: unread(new.as_ref(), || source_at(inode, after)),
-                not_kept: self.not_kept_file([blob_of(new.as_ref()), blob_of(old.as_ref())]),
-                old_text: text_of(&old),
-                new_text: text_of(&new),
-                old_path,
-                new_path,
+            .map(|(inode, old_path, new_path, old, new, sources)| {
+                change_to_read(self.store.blobs(), inode, old_path, new_path, old, new, sources)
             })
             .collect()
     }
+}
 
-    /// Searches every server signed in to, and this machine for the threads
-    /// it keeps to itself (ADR 0032). Without a server answering, it
-    /// searches this machine alone.
-    pub(crate) async fn search(&self, query: &str, limit: u32, filters: &SearchFilters) -> Result<Vec<SearchResult>, CoreError> {
-        let mut found = self.search_every_thread(query, limit, filters).await?;
-        // A person's memory is a thread only to sync it (ADR 0137).
-        found.retain(|hit| {
-            let repo = hit.repo.clone().or_else(|| {
-                let thread = self.find_thread(&hit.thread).ok()?;
-                self.threads.get(&thread).map(|record| record.repo.clone())
-            });
-            !repo.as_deref().is_some_and(silt_types::is_memory)
-        });
-        Ok(found)
-    }
+/// How many files whose paths stayed a large diff's stats read on the turn
+/// at most, to tell whether their content changed; past it, all its files
+/// are read there.
+const VIEWED_IN_TURN: usize = 2000;
 
-    async fn search_every_thread(
-        &self,
-        query: &str,
-        limit: u32,
-        filters: &SearchFilters,
-    ) -> Result<Vec<SearchResult>, CoreError> {
-        let remotes = self.asked_remotes().unwrap_or_default();
-        if remotes.is_empty() && !filters.is_empty() {
-            return self.filtered_here(query, limit, filters).await;
-        }
-        let request = silt_proto::SearchQuery {
-            q: query.to_owned(),
-            repo: filters.repo.clone(),
-            author: filters.author.clone(),
-            status: filters.status,
-            branch: filters.branch.clone(),
-            file: filters.file.clone(),
-            since: filters.since,
-            until: filters.until,
-            limit: Some(limit),
-        };
-        let mut found = Vec::new();
-        let mut answered = false;
-        for remote in &remotes {
-            match remote.search(&request).await {
-                Ok(reply) => {
-                    answered = true;
-                    found.extend(reply.hits.into_iter().map(|hit| SearchResult {
-                        thread: hit.thread.to_string(),
-                        kind: hit.kind,
-                        snippet: hit.snippet,
-                        owner: Some(hit.owner),
-                        status: Some(hit.status),
-                        repo: Some(hit.repo),
-                        time_ms: Some(hit.time_ms),
-                        turn: None,
-                        before_compaction: false,
-                        artifact: hit.artifact,
-                    }));
-                }
-                Err(error) if !filters.is_empty() => {
-                    return Err(CoreError::Invalid(format!("{} could not search: {error}", remote.config.url)));
-                }
-                Err(error) => tracing::warn!(%error, server = remote.config.url, "server search failed"),
-            }
-        }
-        if answered {
-            let mut deltas = vec![None; found.len()];
-            if filters.is_empty() {
-                let kept_here = |thread: ThreadId| {
-                    self.threads.get(&thread).is_some_and(|record| self.homes.get(&record.family) == Some(&Home::Local))
-                };
-                let (here, here_deltas) = self.local_hits(query, limit, kept_here).await?;
-                found.extend(here);
-                deltas.extend(here_deltas);
-            }
-            return Ok(self.placed(found, &deltas));
-        }
-        let (hits, deltas) = self.local_hits(query, limit, |_| true).await?;
-        Ok(self.placed(hits, &deltas))
-    }
+/// A file in both or either of a diff's versions, by its path in each.
+#[derive(Clone)]
+pub(crate) struct Compared {
+    pub(crate) inode: InodeId,
+    pub(crate) old_path: Option<String>,
+    pub(crate) new_path: Option<String>,
+}
 
-    /// This machine's hits that `filters` keep, worked out from what it has
-    /// as a server works them out from what it has: no server needed
-    /// (ADR 0046).
-    async fn filtered_here(&self, query: &str, limit: u32, filters: &SearchFilters) -> Result<Vec<SearchResult>, CoreError> {
-        let summaries: HashMap<String, ThreadSummary> =
-            self.thread_summaries().into_iter().map(|summary| (summary.id.clone(), summary)).collect();
-        let now = crate::core::now_ms();
-        let status_of = |summary: &ThreadSummary| {
-            if summary.merged {
-                silt_proto::ThreadStatus::Merged
-            } else if now - summary.last_ms < silt_proto::ACTIVE_MS {
-                silt_proto::ThreadStatus::Active
-            } else {
-                silt_proto::ThreadStatus::Idle
-            }
-        };
-        let keep = |thread: ThreadId| {
-            let Some(summary) = summaries.get(&thread.to_string()) else {
-                return false;
-            };
-            filters.repo.as_ref().is_none_or(|repo| summary.repo == *repo)
-                && filters.author.as_ref().is_none_or(|author| summary.owner == *author)
-                && filters.status.is_none_or(|status| status_of(summary) == status)
-                && filters.branch.as_ref().is_none_or(|branch| {
-                    self.commits(thread).iter().any(|commit| commit.branch.as_deref() == Some(branch.as_str()))
-                })
-                && filters.file.as_ref().is_none_or(|file| !self.changed_under(thread, file).0.is_empty())
-        };
-        let (hits, deltas) = self.local_hits(query, limit, keep).await?;
-        let (hits, deltas): (Vec<_>, Vec<_>) = hits
+/// A counted file: which it is, and its path where the diff starts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Listed {
+    pub(crate) inode: InodeId,
+    pub(crate) old_path: Option<String>,
+}
+
+/// The files whose paths or content may differ between `before` and
+/// `after` in `tree`, `now` being its own version: one no delta between
+/// the two touched is the same on both sides. Needs nothing of the core,
+/// so a large family's is worked out off its turn (#850).
+pub(crate) fn compare_trees(
+    tree: &silt_crdt::FileTree,
+    now: &VersionVector,
+    before: &VersionVector,
+    after: &VersionVector,
+    touched: &HashSet<InodeId>,
+) -> Vec<Compared> {
+    let files_at = |vv: &VersionVector| -> BTreeMap<InodeId, String> {
+        // The tree as it is now needs no rewinding.
+        let paths = if vv == now { tree.paths() } else { tree.paths_at(vv) };
+        paths
             .into_iter()
-            .zip(deltas)
-            .filter(|(hit, _)| {
-                let at = hit.time_ms.unwrap_or(0);
-                filters.since.is_none_or(|since| at >= since) && filters.until.is_none_or(|until| at <= until)
-            })
-            .unzip();
-        Ok(self.placed(hits, &deltas))
+            .filter(|(_, inode)| tree.kind(*inode) == Some(InodeKind::File))
+            .map(|(path, inode)| (inode, path))
+            .collect()
+    };
+    compared_of(files_at(before), files_at(after), touched)
+}
+
+fn compared_of(
+    mut before_files: BTreeMap<InodeId, String>,
+    mut after_files: BTreeMap<InodeId, String>,
+    touched: &HashSet<InodeId>,
+) -> Vec<Compared> {
+    let inodes: BTreeSet<InodeId> = before_files.keys().chain(after_files.keys()).copied().collect();
+    inodes
+        .into_iter()
+        .map(|inode| Compared { inode, old_path: before_files.remove(&inode), new_path: after_files.remove(&inode) })
+        .filter(|compared| compared.old_path != compared.new_path || touched.contains(&compared.inode))
+        .collect()
+}
+
+impl Compared {
+    fn path(&self) -> &str {
+        self.new_path.as_deref().or(self.old_path.as_deref()).unwrap_or_default()
+    }
+}
+
+/// A whole diff's changes to count.
+pub(crate) enum ToCount {
+    Ready(Vec<ChangeToRead>),
+    /// Its first page read, and the whole of it to read off the turn.
+    Later {
+        first: Vec<ChangeToRead>,
+        later: Box<LaterChanges>,
+    },
+}
+
+enum Later {
+    Read(Box<ChangeToRead>),
+    ToRead(Compared),
+}
+
+/// A diff's changes, in their paths' order, with the states of those
+/// whose paths changed to read: needing nothing of the core, it's read off
+/// its turn.
+pub(crate) struct LaterChanges {
+    files: silt_log::FilesApart,
+    entries: Vec<Later>,
+    before: VersionVector,
+    after: VersionVector,
+    hidden: Option<Hidden>,
+    blobs: silt_store::BlobStore,
+}
+
+impl LaterChanges {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    /// This machine's search hits in the threads `keep` keeps, with the
-    /// deltas they're in.
-    async fn local_hits(
-        &self,
-        query: &str,
-        limit: u32,
-        keep: impl Fn(ThreadId) -> bool,
-    ) -> Result<(Vec<SearchResult>, Vec<Option<DeltaId>>), CoreError> {
-        let hits: Vec<_> = self.store().search(query, limit).await?.into_iter().filter(|hit| keep(hit.thread)).collect();
-        let times = self.delta_times(hits.iter().map(|hit| (hit.thread, hit.delta)));
-        let deltas: Vec<Option<DeltaId>> = hits.iter().map(|hit| Some(hit.delta)).collect();
-        let hits = hits
+    pub(crate) fn read(self) -> Vec<ChangeToRead> {
+        let Self { files, entries, before, after, hidden, blobs } = self;
+        let mut viewed = files.read_with(|state| Viewed::of(state, &before, &after, hidden.as_ref())).into_iter();
+        entries
             .into_iter()
-            .map(|hit| SearchResult {
-                time_ms: times.get(&hit.delta).copied(),
-                thread: hit.thread.to_string(),
-                kind: hit.kind,
-                snippet: hit.snippet,
-                owner: None,
-                status: None,
-                repo: None,
-                turn: None,
-                before_compaction: false,
-                artifact: None,
+            .map(|entry| match entry {
+                Later::Read(read) => *read,
+                Later::ToRead(Compared { inode, old_path, new_path }) => {
+                    let viewed = viewed.next().unwrap_or_default();
+                    let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
+                    let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
+                    change_to_read(&blobs, inode, old_path, new_path, old, new, sources)
+                }
             })
-            .collect::<Vec<_>>();
-        // A doc's or a sheet's hit comes first: it's the text as it stands.
-        let edited = self.edited_hits(query, limit, &keep);
-        let deltas = std::iter::repeat_n(None, edited.len()).chain(deltas).collect();
-        Ok((edited.into_iter().chain(hits).collect(), deltas))
+            .collect()
     }
+}
 
-    /// Hits in the current text of the docs and sheets of the threads
-    /// `keep` keeps, newest first; their text isn't in the index, as it's
-    /// the sum of every edit rather than any one delta.
-    fn edited_hits(&self, query: &str, limit: u32, keep: impl Fn(ThreadId) -> bool) -> Vec<SearchResult> {
-        let mut found = Vec::new();
-        for summary in self.thread_summaries() {
-            let Ok(thread) = self.find_thread(&summary.id) else { continue };
-            if !keep(thread) {
-                continue;
-            }
-            let entries = self.history_entries(thread);
-            for (artifact, time_ms) in silt_proto::view::latest_artifacts(entries.iter().map(|(_, entry)| entry)) {
-                let Ok(id) = artifact.id.parse::<silt_types::ArtifactId>() else { continue };
-                let text = match artifact.kind.as_str() {
-                    "doc" => self.doc_text(thread, id),
-                    "sheet" => (0..self.sheet_count(thread, id))
-                        .map(|sheet| silt_proto::edited::sheet_text(&self.sheet_cells(thread, id, sheet)))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    _ => continue,
-                };
-                if let Some(snippet) = silt_proto::edited::text_hit(&text, query) {
-                    found.push(SearchResult {
-                        thread: summary.id.clone(),
-                        kind: artifact.kind.clone(),
-                        snippet,
-                        owner: None,
-                        status: None,
-                        repo: None,
-                        time_ms: Some(time_ms),
-                        turn: None,
-                        before_compaction: false,
-                        artifact: Some(artifact.id.clone()),
-                    });
-                }
-            }
-        }
-        found.sort_by_key(|hit| std::cmp::Reverse(hit.time_ms));
-        found.truncate(limit as usize);
-        found
+/// The files of `kept`, whose paths stayed, whose content changed, read
+/// from `files`, taken of the same files in the same order: needing
+/// nothing of the core, a large turn's are read off its turn (#852).
+pub(crate) fn kept_changes(
+    files: silt_log::FilesApart,
+    kept: Vec<Compared>,
+    before: &VersionVector,
+    after: &VersionVector,
+    blobs: &silt_store::BlobStore,
+) -> Vec<ChangeToRead> {
+    let viewed = files.read_with(|state| Viewed::of(state, before, after, None));
+    kept.into_iter()
+        .zip(viewed)
+        .filter_map(|(compared, viewed)| change_of(compared, viewed))
+        .map(|(inode, old_path, new_path, old, new, sources)| change_to_read(blobs, inode, old_path, new_path, old, new, sources))
+        .collect()
+}
+
+type Change = (InodeId, Option<String>, Option<String>, Option<FileView>, Option<FileView>, (Option<DeltaId>, Option<DeltaId>));
+
+/// `compared` as it was viewed, unless it's the same on both sides.
+fn change_of(Compared { inode, old_path, new_path }: Compared, viewed: Viewed) -> Option<Change> {
+    let (old, new) = (old_path.as_ref().and(viewed.old), new_path.as_ref().and(viewed.new));
+    // Two versions never read are told apart by the deltas that set them (ADR 0146).
+    let unread_changed = matches!(old, Some(FileView::Unrecorded { .. })) && viewed.old_source != viewed.new_source;
+    if old == new && old_path == new_path && !unread_changed {
+        return None;
     }
+    let sources = (old.is_some().then_some(viewed.old_source).flatten(), viewed.new_source);
+    Some((inode, old_path, new_path, old, new, sources))
+}
 
-    /// When each of these deltas was made, from the families here.
-    fn delta_times(&self, wanted: impl Iterator<Item = (ThreadId, DeltaId)>) -> HashMap<DeltaId, i64> {
-        let mut by_family: HashMap<FamilyId, HashSet<DeltaId>> = HashMap::new();
-        for (thread, delta) in wanted {
-            if let Some(record) = self.threads.get(&thread) {
-                by_family.entry(record.family).or_default().insert(delta);
-            }
+/// A file as of a diff's two versions, and the deltas that set each.
+#[derive(Default)]
+struct Viewed {
+    old: Option<FileView>,
+    new: Option<FileView>,
+    old_source: Option<DeltaId>,
+    new_source: Option<DeltaId>,
+}
+
+impl Viewed {
+    fn of(state: Option<&silt_log::FileApart>, before: &VersionVector, after: &VersionVector, hidden: Option<&Hidden>) -> Self {
+        let Some(state) = state else {
+            return Self::default();
+        };
+        let seen = |vv: &VersionVector, id: DeltaId| vv.contains(id) && !hidden.is_some_and(|hidden| hidden.contains(id));
+        Self {
+            old: state.view_where(|id| seen(before, id)),
+            new: state.view_where(|id| seen(after, id)),
+            old_source: state.source_where(|id| seen(before, id)),
+            new_source: state.source_where(|id| seen(after, id)),
         }
-        let mut times = HashMap::new();
-        for (family, ids) in by_family {
-            for delta in self.local_log(family) {
-                if ids.contains(&delta.span.first()) {
-                    times.insert(delta.span.first(), delta.time_ms);
-                }
-            }
-        }
-        times
     }
+}
 
-    /// Search hits with their turn and whether a compaction came after,
-    /// for threads whose history is here; `deltas` are the hits' own, when
-    /// known.
-    fn placed(&self, mut hits: Vec<SearchResult>, deltas: &[Option<DeltaId>]) -> Vec<SearchResult> {
-        let mut timelines: HashMap<String, Option<crate::history::Timeline>> = HashMap::new();
-        for (hit, delta) in hits.iter_mut().zip(deltas) {
-            let Some(at) = hit.time_ms else {
-                continue;
-            };
-            let timeline = timelines
-                .entry(hit.thread.clone())
-                .or_insert_with(|| self.find_thread(&hit.thread).ok().and_then(|thread| self.timeline(thread)));
-            if let Some(timeline) = timeline {
-                (hit.turn, hit.before_compaction) = timeline.place(*delta, at, silt_proto::view::opens_turn(&hit.kind));
-            }
-        }
-        hits
+/// A changed file to read, from its two versions and the deltas that set
+/// each.
+fn change_to_read(
+    blobs: &silt_store::BlobStore,
+    inode: InodeId,
+    old_path: Option<String>,
+    new_path: Option<String>,
+    old: Option<FileView>,
+    new: Option<FileView>,
+    (old_source, new_source): (Option<DeltaId>, Option<DeltaId>),
+) -> ChangeToRead {
+    ChangeToRead {
+        change: FileChange {
+            inode: Some(inode),
+            binary: [&old, &new].iter().any(|view| matches!(view, Some(FileView::Blob(_) | FileView::Unrecorded { .. }))),
+            old_blob: blob_of(old.as_ref()),
+            new_blob: blob_of(new.as_ref()),
+            old_unrecorded: unread(old.as_ref(), || old_source),
+            new_unrecorded: unread(new.as_ref(), || new_source),
+            not_kept: not_kept_file(blobs, [blob_of(new.as_ref()), blob_of(old.as_ref())]),
+            old_text: String::new(),
+            new_text: String::new(),
+            old_path,
+            new_path,
+        },
+        old,
+        new,
     }
 }
 
@@ -1084,6 +1198,247 @@ pub(crate) struct FileChange {
     pub(crate) not_kept: Option<silt_proto::view::NotKeptFile>,
 }
 
+/// A changed file whose texts aren't read yet.
+#[derive(Clone)]
+pub(crate) struct ChangeToRead {
+    change: FileChange,
+    old: Option<FileView>,
+    new: Option<FileView>,
+}
+
+impl ChangeToRead {
+    /// Which file it is, and where the diff starts it, for patching what's
+    /// counted by what a turn touched; `None` for a file Silt doesn't hold.
+    pub(crate) fn listed(&self) -> Option<Listed> {
+        Some(Listed { inode: self.change.inode?, old_path: self.change.old_path.clone() })
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        self.change.path()
+    }
+
+    /// The change, its texts not read yet.
+    pub(crate) fn change(&self) -> &FileChange {
+        &self.change
+    }
+
+    /// The change with its texts, each base read once.
+    pub(crate) fn read(self, bases: &mut dyn BaseText) -> FileChange {
+        let Self { mut change, old, new } = self;
+        let (old_base, new_base) = (old.as_ref().and_then(FileView::base), new.as_ref().and_then(FileView::base));
+        change.old_text = text_of(old, bases);
+        change.new_text = match new_base {
+            // Moved, not changed.
+            Some(_) if new_base == old_base => change.old_text.clone(),
+            _ => text_of(new, bases),
+        };
+        change
+    }
+}
+
+impl ChangeToRead {
+    /// What its sides' texts are read from, when each is a base or no file:
+    /// the same two read the same, whatever the paths.
+    fn bases(&self) -> Option<Sides> {
+        let change = &self.change;
+        if change.binary || change.unrecorded().is_some() || change.not_kept.is_some() {
+            return None;
+        }
+        let side = |view: &Option<FileView>| match view {
+            None => Some(None),
+            Some(view) => view.base().map(Some),
+        };
+        Some((side(&self.old)?, side(&self.new)?))
+    }
+}
+
+/// What a change between two bases counts, its paths aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    added: u32,
+    removed: u32,
+    /// The length of its diff past the `---` and `+++` lines, if the texts
+    /// differ.
+    hunks: Option<u64>,
+}
+
+/// Counts by the bases changed, so a file counted once isn't read again:
+/// a diff of 190,000 files reads as many blobs from git. Bounded: a few
+/// such diffs, about 20 MB.
+static COUNTED: std::sync::LazyLock<std::sync::Mutex<HashMap<Sides, Counts>>> = std::sync::LazyLock::new(Default::default);
+
+/// A change's sides by what their texts are read from.
+type Sides = (Option<Base>, Option<Base>);
+const COUNTED_AT_MOST: usize = 256 * 1024;
+
+/// The `---` and `+++` lines of a change's diff.
+fn names_len(change: &FileChange) -> u64 {
+    let name = |path: Option<&String>, side: &str| path.map_or(9, |path| side.len() + path.len()) as u64;
+    // "--- " and "+++ " with their newlines; "/dev/null" is 9.
+    10 + name(change.old_path.as_ref(), "a/") + name(change.new_path.as_ref(), "b/")
+}
+
+/// [`diff_stat`] of each change once its texts are read, or as counted
+/// before for the same bases. What's known is looked up, and what's new
+/// kept, under one lock each: threads counting a diff's shares between
+/// them otherwise wait on each other for every file.
+///
+/// Those not in memory are looked up in `kept`, the store's, and what's
+/// counted is kept there too, so a diff counted again after a restart, or
+/// another diff holding the same changes, reads only what's new (ADR 0206).
+pub(crate) fn counted_stats(
+    changes: Vec<ChangeToRead>,
+    bases: &mut dyn BaseText,
+    kept: Option<&silt_store::DiffCounts>,
+) -> Vec<DiffStat> {
+    let keys: Vec<Option<Sides>> = changes.iter().map(ChangeToRead::bases).collect();
+    let mut known: Vec<Option<Counts>> = {
+        let counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        keys.iter().map(|key| key.and_then(|key| counted.get(&key).copied())).collect()
+    };
+    let mut fresh = Vec::new();
+    if let Some(kept) = kept {
+        let missing: Vec<(usize, Sides)> = keys
+            .iter()
+            .zip(&known)
+            .enumerate()
+            .filter_map(|(at, (key, known))| if known.is_none() { Some((at, (*key)?)) } else { None })
+            .collect();
+        let read = kept.read_many(&missing.iter().map(|(_, sides)| sides_key(sides)).collect::<Vec<_>>());
+        for ((at, sides), read) in missing.into_iter().zip(read) {
+            if let Some(read) = read {
+                let counts = Counts { added: read.added, removed: read.removed, hunks: read.hunks };
+                known[at] = Some(counts);
+                fresh.push((sides, counts, false));
+            }
+        }
+    }
+    let stats = changes
+        .into_iter()
+        .zip(keys)
+        .zip(known)
+        .map(|((change, key), known)| match (key, known) {
+            (Some(_), Some(counts)) => {
+                // Its texts unread, so the same as either side's: only its header.
+                let mut stat = diff_stat(&change.change);
+                stat.added = counts.added;
+                stat.removed = counts.removed;
+                stat.size += counts.hunks.map_or(0, |hunks| names_len(&change.change) + hunks);
+                stat
+            }
+            (Some(key), None) => {
+                let (stat, counts) = count_one(change.read(bases));
+                fresh.push((key, counts, true));
+                stat
+            }
+            (None, _) => diff_stat(&change.read(bases)),
+        })
+        .collect();
+    if let Some(kept) = kept {
+        let counted: Vec<([u8; 32], silt_store::KeptCount)> = fresh
+            .iter()
+            .filter(|(.., counted)| *counted)
+            .map(|(sides, counts, _)| {
+                (sides_key(sides), silt_store::KeptCount { added: counts.added, removed: counts.removed, hunks: counts.hunks })
+            })
+            .collect();
+        keep_behind(kept, counted);
+    }
+    if !fresh.is_empty() {
+        let mut counted = COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counted.len() + fresh.len() > COUNTED_AT_MOST {
+            counted.clear();
+        }
+        counted.extend(fresh.into_iter().map(|(sides, counts, _)| (sides, counts)));
+    }
+    stats
+}
+
+/// What the writer of diffs' counts is asked.
+enum Keep {
+    Counts(silt_store::DiffCounts, Vec<([u8; 32], silt_store::KeptCount)>),
+    #[cfg(test)]
+    Written(std::sync::mpsc::Sender<()>),
+}
+
+/// Writes diffs' counts to the store on a thread of its own, in the order
+/// they were counted. A count is made on a side's own thread too, and that
+/// thread waiting on SQLite's write lock waited out the busy timeout
+/// whenever a write of the side's own loop held it, and every writer with
+/// it: a hook held 10 s (#839).
+static KEEPER: std::sync::LazyLock<std::sync::mpsc::Sender<Keep>> = std::sync::LazyLock::new(|| {
+    let (sender, asked) = std::sync::mpsc::channel::<Keep>();
+    std::thread::Builder::new()
+        .name("silt-diff-counts".into())
+        .spawn(move || {
+            for keep in asked {
+                match keep {
+                    Keep::Counts(kept, counted) => {
+                        if let Err(error) = kept.keep(&counted) {
+                            tracing::warn!(%error, "could not keep a diff's counts");
+                        }
+                    }
+                    #[cfg(test)]
+                    Keep::Written(written) => {
+                        let _ = written.send(());
+                    }
+                }
+            }
+        })
+        .expect("a thread to keep diffs' counts");
+    sender
+});
+
+fn keep_behind(kept: &silt_store::DiffCounts, counted: Vec<([u8; 32], silt_store::KeptCount)>) {
+    if !counted.is_empty() {
+        let _ = KEEPER.send(Keep::Counts(kept.clone(), counted));
+    }
+}
+
+/// Waits for every count kept so far to be written.
+#[cfg(test)]
+pub(crate) fn counts_written() {
+    let (written, wait) = std::sync::mpsc::channel();
+    let _ = KEEPER.send(Keep::Written(written));
+    let _ = wait.recv();
+}
+
+/// The key a pair of texts' counts are kept under in the store.
+fn sides_key((old, new): &Sides) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for side in [old, new] {
+        match side {
+            None => hasher.update(&[0]),
+            Some(Base::Git(oid)) => hasher.update(&[1]).update(&oid.0),
+            Some(Base::Blob(hash)) => hasher.update(&[2]).update(&hash.0),
+        };
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// A change's stat, and what it counts paths aside.
+fn count_one(mut change: FileChange) -> (DiffStat, Counts) {
+    let stat = diff_stat(&change);
+    let differ = change.old_text != change.new_text;
+    // Its header alone, without copying its texts.
+    let texts = (std::mem::take(&mut change.old_text), std::mem::take(&mut change.new_text));
+    let header = diff_stat(&change).size;
+    drop(texts);
+    let hunks = differ.then(|| stat.size.saturating_sub(header).saturating_sub(names_len(&change)));
+    let counts = Counts { added: stat.added, removed: stat.removed, hunks };
+    (stat, counts)
+}
+
+fn text_of(view: Option<FileView>, bases: &mut dyn BaseText) -> String {
+    match view {
+        Some(FileView::Text(text)) => text,
+        Some(view @ (FileView::GitText(_) | FileView::TextBlob(_))) => {
+            view.base().and_then(|base| bases.text(base)).unwrap_or_default()
+        }
+        Some(FileView::Blob(_) | FileView::Unrecorded { .. }) | None => String::new(),
+    }
+}
+
 /// A side of a change that's over the record limit: its size, and the delta
 /// that set it, which tells two such contents apart (ADR 0146).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1107,6 +1462,15 @@ fn unread(view: Option<&FileView>, source: impl FnOnce() -> Option<DeltaId>) -> 
         Some(FileView::Unrecorded { size }) => Some(Unread { size: *size, source: source() }),
         _ => None,
     }
+}
+
+/// What's noted of the first of `hashes` this machine didn't keep.
+fn not_kept_file<const N: usize>(
+    blobs: &silt_store::BlobStore,
+    hashes: [Option<BlobHash>; N],
+) -> Option<silt_proto::view::NotKeptFile> {
+    let note = hashes.into_iter().flatten().find_map(|hash| blobs.not_kept(hash))?;
+    Some(silt_proto::view::NotKeptFile { size: note.size, from: note.from, here: note.here })
 }
 
 fn blob_of(view: Option<&FileView>) -> Option<silt_types::BlobHash> {
@@ -1137,7 +1501,12 @@ impl Only<'_> {
 }
 
 /// A file's counts and size, as its part of the diff has them.
-fn diff_stat(change: &FileChange) -> DiffStat {
+pub(crate) fn diff_stat(change: &FileChange) -> DiffStat {
+    one_sided_stat(change).unwrap_or_else(|| rendered_stat(change))
+}
+
+/// [`diff_stat`] counted from the change's rendered diff.
+fn rendered_stat(change: &FileChange) -> DiffStat {
     let rendered = render_diff(std::slice::from_ref(change));
     let (mut added, mut removed) = (0, 0);
     // Past the headers, a line's first character says what it is.
@@ -1160,7 +1529,62 @@ fn diff_stat(change: &FileChange) -> DiffStat {
         size: rendered.len() as u64,
         unrecorded: change.unrecorded(),
         not_kept: change.not_kept.clone(),
+        seen: None,
     }
+}
+
+/// What [`similar`] writes after a last line without one's end.
+const NO_NEWLINE: &str = "\n\\ No newline at end of file\n";
+
+/// [`diff_stat`] of a file added or removed whole, counted as its diff
+/// would render without rendering it: every line of one side, signed. A
+/// diff of 190,000 files written rendered 1.3 GB to count them.
+fn one_sided_stat(change: &FileChange) -> Option<DiffStat> {
+    if change.binary || change.unrecorded().is_some() || change.not_kept.is_some() {
+        return None;
+    }
+    let (text, added) = match (change.old_text.is_empty(), change.new_text.is_empty()) {
+        (true, false) => (&change.new_text, true),
+        (false, true) => (&change.old_text, false),
+        _ => return None,
+    };
+    let mut header = String::new();
+    let (old_name, new_name) = render_header(change, &mut header);
+    let (mut lines, mut counted, mut at_start, mut body) = (0_usize, 0_u32, true, 0_usize);
+    // Lines end at `\n`, `\r` or `\r\n`, as `similar` splits them; a stat
+    // counts those of the rendered diff that start with a sign, so a line
+    // after one ending at a lone `\r` doesn't count.
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = match memchr::memchr2(b'\n', b'\r', &bytes[start..]) {
+            Some(at) if bytes[start + at] == b'\r' && bytes.get(start + at + 1) == Some(&b'\n') => start + at + 2,
+            Some(at) => start + at + 1,
+            None => bytes.len(),
+        };
+        lines += 1;
+        counted += u32::from(at_start);
+        at_start = bytes[end - 1] == b'\n';
+        body += 1 + end - start;
+        if !matches!(bytes[end - 1], b'\n' | b'\r') {
+            body += NO_NEWLINE.len();
+        }
+        start = end;
+    }
+    let range = if lines == 1 { "1".to_owned() } else { format!("1,{lines}") };
+    let hunk = if added { format!("@@ -0,0 +{range} @@\n") } else { format!("@@ -{range} +0,0 @@\n") };
+    let files = format!("--- {old_name}\n+++ {new_name}\n");
+    Some(DiffStat {
+        path: change.path().to_owned(),
+        old_path: change.new_path.as_ref().and(change.old_path.clone()).filter(|old| Some(old) != change.new_path.as_ref()),
+        added: if added { counted } else { 0 },
+        removed: if added { 0 } else { counted },
+        binary: false,
+        size: (header.len() + files.len() + hunk.len() + body) as u64,
+        unrecorded: None,
+        not_kept: None,
+        seen: None,
+    })
 }
 
 /// The page of `items` that `files` asks for, or all of them.
@@ -1175,16 +1599,7 @@ fn page_of<T>(items: Vec<T>, files: Option<FilePage>) -> Vec<T> {
 pub(crate) fn render_diff(changes: &[FileChange]) -> String {
     let mut out = String::new();
     for change in changes {
-        let shown = change.path();
-        let (old, new) = (change.old_path.as_deref().unwrap_or(shown), change.new_path.as_deref().unwrap_or(shown));
-        out.push_str(&format!("diff --git a/{old} b/{new}\n"));
-        if let (Some(old), Some(new)) = (&change.old_path, &change.new_path)
-            && old != new
-        {
-            out.push_str(&format!("rename from {old}\nrename to {new}\n"));
-        }
-        let old_name = change.old_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("a/{path}"));
-        let new_name = change.new_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("b/{path}"));
+        let (old_name, new_name) = render_header(change, &mut out);
         let named = if change.new_path.is_some() { &new_name } else { &old_name };
         if let Some(sizes) = change.unrecorded() {
             out.push_str(&format!("Unrecorded file {named}: {}\n", sizes.shown()));
@@ -1198,6 +1613,22 @@ pub(crate) fn render_diff(changes: &[FileChange]) -> String {
         }
     }
     out
+}
+
+/// Writes a change's `diff --git` line, and its rename's, and returns the
+/// names its two sides are shown by.
+fn render_header(change: &FileChange, out: &mut String) -> (String, String) {
+    let shown = change.path();
+    let (old, new) = (change.old_path.as_deref().unwrap_or(shown), change.new_path.as_deref().unwrap_or(shown));
+    out.push_str(&format!("diff --git a/{old} b/{new}\n"));
+    if let (Some(old), Some(new)) = (&change.old_path, &change.new_path)
+        && old != new
+    {
+        out.push_str(&format!("rename from {old}\nrename to {new}\n"));
+    }
+    let old_name = change.old_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("a/{path}"));
+    let new_name = change.new_path.as_ref().map_or_else(|| "/dev/null".to_owned(), |path| format!("b/{path}"));
+    (old_name, new_name)
 }
 
 /// A diff base that is a commit in the clone rather than a version of the
@@ -1272,6 +1703,8 @@ pub(crate) fn diff_range<'a>(
     let (start, last_start) = (at(first)?, at(last)?);
     let next = marks.get(last).cloned().unwrap_or_else(|| head.clone());
     let end = turn_end(family, thread, last_start, &next).unwrap_or(next);
+    // Never short of where it starts, which may hold more than the mark.
+    let end = graph.minimize(end.ids().iter().chain(start.ids()).copied());
     Ok(DiffRange::Versions { from: graph.version_vector(start), to: graph.version_vector(&end) })
 }
 
@@ -1289,10 +1722,9 @@ pub(crate) fn diff_base(family: &Family, thread: ThreadId, base: Option<&str>) -
     let in_thread = graph.version_vector(&head);
     // The version at each commit; the files are imported after genesis.
     let commits = || {
-        family.log().iter().filter(|delta| in_thread.contains(delta.span.first())).filter_map(|delta| match &delta.op {
-            Op::Git(GitOp::Genesis { commit, .. }) => Some((imported_version(family, delta.thread), *commit)),
-            Op::Git(GitOp::Committed { commit, .. }) => Some((Frontier::single(delta.span.last()), *commit)),
-            _ => None,
+        family.commit_marks().iter().filter(|mark| in_thread.contains(mark.delta)).map(|mark| {
+            let version = if mark.genesis { imported_version(family, mark.thread) } else { Frontier::single(mark.last) };
+            (version, mark.commit)
         })
     };
     let version = match base {
@@ -1331,43 +1763,37 @@ fn start_version(family: &Family, thread: ThreadId) -> Frontier {
 
 /// The version right after the thread's files were imported.
 fn imported_version(family: &Family, thread: ThreadId) -> Frontier {
-    family
-        .log()
-        .iter()
-        .rev()
-        .find(|delta| {
-            delta.thread == thread
-                && delta.author == Author::Import
-                && matches!(
-                    delta.op,
-                    Op::Create { .. } | Op::SetContent { .. } | Op::Text { .. } | Op::Move { .. } | Op::Delete { .. }
-                )
-        })
-        .map_or_else(Frontier::root, |delta| Frontier::single(delta.span.last()))
+    family.thread_marks(thread).and_then(ThreadMarks::imported).map_or_else(Frontier::root, Frontier::single)
 }
 
-/// The version at the start of each prompt.
 /// Where the turn from `start` ended, before `next`: at its agent's stop,
 /// with the agent's edits recorded just after it, as transcripts trail them.
 /// What the person did in the clone between turns isn't the turn's (ADR
 /// 0047). None when the agent didn't stop before `next`.
+/// Read from the thread's marks, which keep its stops and its agents'
+/// deltas in the log's order: reading the log decoded a long family's
+/// every delta (#852).
 fn turn_end(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier) -> Option<Frontier> {
     let graph = family.graph();
     let (from, to) = (graph.version_vector(start), graph.version_vector(next));
-    let within = |delta: &&Delta| delta.thread == thread && !from.contains(delta.span.first()) && to.contains(delta.span.first());
-    let in_turn: Vec<&Delta> = family.log().iter().filter(within).collect();
-    let stop = in_turn.iter().position(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. })))?;
-    let late =
-        in_turn[stop + 1..].iter().copied().filter(|delta| matches!(delta.author, Author::Agent { .. } | Author::Agents { .. }));
-    Some(graph.minimize(std::iter::once(in_turn[stop]).chain(late).map(|delta| delta.span.last())))
+    let mut in_turn =
+        family.thread_marks(thread)?.ends().iter().filter(|end| !from.contains(end.first) && to.contains(end.first));
+    let stop = in_turn.by_ref().find(|end| end.stop)?;
+    let late = in_turn.filter(|end| end.agent);
+    Some(graph.minimize(std::iter::once(stop).chain(late).map(silt_log::EndMark::last)))
 }
 
+/// The version at the start of each prompt: its mark, and with it what the
+/// thread's first scan imported where that was recorded after the mark. A
+/// prompt doesn't wait out a first scan that takes long (ADR 0169), and the
+/// files a thread started from are no turn's change.
 pub(crate) fn prompt_marks(family: &Family, thread: ThreadId) -> Vec<Frontier> {
-    family
-        .conversation(thread)
-        .filter(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. })))
-        .map(|delta| Frontier::single(delta.span.first()))
-        .collect()
+    let graph = family.graph();
+    let Some(marks) = family.thread_marks(thread) else {
+        return Vec::new();
+    };
+    let scanned = marks.first_scan_end();
+    marks.prompts().iter().map(|prompt| graph.minimize(std::iter::once(*prompt).chain(scanned))).collect()
 }
 
 /// An image's, a video's or a sound's media type by its file's extension.
@@ -1397,6 +1823,213 @@ fn media_type_by_name(path: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads no base: whatever's asked of it is a failure.
+    struct Unreadable;
+
+    impl BaseText for Unreadable {
+        fn text(&mut self, base: Base) -> Option<String> {
+            panic!("{base} was read again")
+        }
+    }
+
+    /// Where a turn ended as it was found before the marks kept it, from the log.
+    fn turn_end_in_log(family: &Family, thread: ThreadId, start: &Frontier, next: &Frontier) -> Option<Frontier> {
+        let graph = family.graph();
+        let (from, to) = (graph.version_vector(start), graph.version_vector(next));
+        let within =
+            |delta: &&Delta| delta.thread == thread && !from.contains(delta.span.first()) && to.contains(delta.span.first());
+        let in_turn: Vec<&Delta> = family.log().iter().filter(within).collect();
+        let stop =
+            in_turn.iter().position(|delta| matches!(&delta.op, Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. })))?;
+        let late = in_turn[stop + 1..]
+            .iter()
+            .copied()
+            .filter(|delta| matches!(delta.author, Author::Agent { .. } | Author::Agents { .. }));
+        Some(graph.minimize(std::iter::once(in_turn[stop]).chain(late).map(|delta| delta.span.last())))
+    }
+
+    #[test]
+    fn a_turns_end_read_from_the_marks_is_where_the_log_says_it_ended_with_a_delta_concurrent_with_the_next_prompt() {
+        use silt_log::SessionRef;
+        use silt_types::ActorId;
+        let (mine, theirs, thread) = (ActorId(1), ActorId(2), ThreadId(1));
+        let session = SessionRef { agent: "claude".into(), id: "s".into() };
+        let agent = Author::Agent { agent: "claude".into(), session: "s".into(), tool_use_id: None };
+        let mut family = Family::new();
+        let mut add = |actor: ActorId, author: Author, parents: Frontier, op: Op| {
+            let delta = family.delta(actor, thread, author, 0, parents, op);
+            family.apply(delta.clone(), &mut Unreadable).expect("applies");
+            Frontier::single(delta.span.last())
+        };
+        let mark = |mark: TurnMark| Op::Conv(ConvOp::Turn { session: session.clone(), mark });
+        let said = |text: &str| Op::Conv(ConvOp::Title(text.into()));
+        let prompt = add(mine, Author::User, Frontier::root(), mark(TurnMark::PromptSubmitted));
+        let worked = add(mine, agent.clone(), prompt.clone(), said("working"));
+        let stopped = add(mine, Author::User, worked, mark(TurnMark::Stopped));
+        let late = add(mine, agent.clone(), stopped.clone(), said("late"));
+        // Another device's agent, after the stop and concurrent with the next prompt.
+        let concurrent = add(theirs, agent.clone(), stopped.clone(), said("elsewhere"));
+        let again = add(mine, Author::User, late.clone(), mark(TurnMark::PromptSubmitted));
+        let stopped_again = add(mine, Author::User, again.clone(), mark(TurnMark::Stopped));
+        let mut both = stopped_again.clone();
+        both.insert(concurrent.ids()[0]);
+        let after_both = add(mine, agent.clone(), both, said("after"));
+        let head = family.thread_head(thread);
+        for (start, next) in [(&prompt, &again), (&again, &head), (&prompt, &head), (&stopped, &after_both)] {
+            assert_eq!(turn_end(&family, thread, start, next), turn_end_in_log(&family, thread, start, next));
+        }
+        assert_eq!(turn_end(&family, thread, &prompt, &again), Some(late), "the concurrent delta is no part of it");
+        assert!(!family.thread_marks(thread).expect("marked").ends().is_empty());
+    }
+
+    #[tokio::test]
+    async fn counts_kept_in_the_store_are_read_rather_than_the_texts_after_a_restart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = silt_store::Store::open(dir.path()).await.expect("opens");
+        let base = |byte: u8| Base::Git(GitOid([byte; 20]));
+        let mut texts: HashMap<Base, String> = HashMap::new();
+        texts.insert(base(1), "one\ntwo\nthree\n".into());
+        texts.insert(base(2), "one\n2\nthree\nfour".into());
+        let change = |old: u8, new: u8| ChangeToRead {
+            change: FileChange {
+                inode: None,
+                old_path: Some("src/a.rs".to_owned()),
+                new_path: Some("src/a.rs".to_owned()),
+                old_text: String::new(),
+                new_text: String::new(),
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            },
+            old: Some(FileView::GitText(GitOid([old; 20]))),
+            new: Some(FileView::GitText(GitOid([new; 20]))),
+        };
+        let counted = counted_stats(vec![change(1, 2)], &mut texts, Some(store.diff_counts()));
+        counts_written();
+        // A restart: nothing held in memory.
+        COUNTED.lock().expect("not poisoned").clear();
+        let again = counted_stats(vec![change(1, 2)], &mut Unreadable, Some(store.diff_counts()));
+        assert_eq!(again, counted);
+        assert_eq!((again[0].added, again[0].removed), (2, 1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_count_never_waits_on_a_write_the_counting_thread_holds_open() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = silt_store::Store::open(dir.path()).await.expect("opens");
+        let mut texts: HashMap<Base, String> = HashMap::new();
+        texts.insert(Base::Git(GitOid([1; 20])), "one\n".into());
+        texts.insert(Base::Git(GitOid([2; 20])), "one\ntwo\n".into());
+        let change = ChangeToRead {
+            change: FileChange {
+                inode: None,
+                old_path: Some("a.rs".to_owned()),
+                new_path: Some("a.rs".to_owned()),
+                old_text: String::new(),
+                new_text: String::new(),
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            },
+            old: Some(FileView::GitText(GitOid([1; 20]))),
+            new: Some(FileView::GitText(GitOid([2; 20]))),
+        };
+        let sides = change.bases().expect("both are bases");
+        // Held until this thread lets go of it, as a write of a side's own
+        // loop is.
+        let held = rusqlite::Connection::open(dir.path().join("silt.sqlite")).expect("opens");
+        held.execute_batch("BEGIN IMMEDIATE").expect("takes the write lock");
+        let started = std::time::Instant::now();
+        let counted = counted_stats(vec![change], &mut texts, Some(store.diff_counts()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "waited {:?} for the write lock", started.elapsed());
+        assert_eq!((counted[0].added, counted[0].removed), (1, 0));
+        held.execute_batch("COMMIT").expect("lets go");
+        counts_written();
+        let kept = store.diff_counts().read_many(&[sides_key(&sides)]);
+        assert_eq!(kept, [Some(silt_store::KeptCount { added: 1, removed: 0, hunks: kept[0].and_then(|kept| kept.hunks) })]);
+        assert!(kept[0].is_some_and(|kept| kept.hunks.is_some()), "written once the lock was let go of");
+    }
+
+    #[test]
+    fn a_file_counted_once_is_counted_the_same_from_its_bases_without_reading_them() {
+        let base = |byte: u8| Base::Git(GitOid([byte; 20]));
+        let mut texts: HashMap<Base, String> = HashMap::new();
+        texts.insert(base(1), "one\ntwo\nthree\n".into());
+        texts.insert(base(2), "one\n2\nthree\nfour".into());
+        texts.insert(base(3), "x".into());
+        let change = |old: Option<u8>, new: Option<u8>, paths: (&str, &str)| ChangeToRead {
+            change: FileChange {
+                inode: None,
+                old_path: old.map(|_| paths.0.to_owned()),
+                new_path: new.map(|_| paths.1.to_owned()),
+                old_text: String::new(),
+                new_text: String::new(),
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            },
+            old: old.map(|byte| FileView::GitText(GitOid([byte; 20]))),
+            new: new.map(|byte| FileView::GitText(GitOid([byte; 20]))),
+        };
+        // Added, removed, changed, and moved unchanged.
+        for (old, new) in [(None, Some(3)), (Some(1), None), (Some(1), Some(2)), (Some(2), Some(2))] {
+            let first = counted_stats(vec![change(old, new, ("src/a.rs", "src/a.rs"))], &mut texts, None).remove(0);
+            assert_eq!(first, diff_stat(&change(old, new, ("src/a.rs", "src/a.rs")).read(&mut texts)));
+            // The same bases under other paths: their header differs, nothing else.
+            let paths = ("lib/old/name.rs", "lib/new.rs");
+            let again = counted_stats(vec![change(old, new, paths)], &mut Unreadable, None).remove(0);
+            assert_eq!(again, diff_stat(&change(old, new, paths).read(&mut texts)), "{old:?} to {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_added_or_removed_whole_counts_as_its_rendered_diff_does() {
+        let pieces = ["a", "bc", "\n", "\r", "\r\n", "é", " ", "+", "@@ x"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..5000 {
+            let len = next() % 14;
+            let text: String = (0..len).map(|_| pieces[(next() % pieces.len() as u64) as usize]).collect();
+            if text.is_empty() {
+                continue;
+            }
+            let (old_path, new_path) = match case % 3 {
+                0 => (None, Some("src/new.rs".to_owned())),
+                1 => (Some("src/old.rs".to_owned()), None),
+                _ => (Some("src/old.rs".to_owned()), Some("lib/moved.rs".to_owned())),
+            };
+            let removed = case % 3 == 1 || (case % 3 == 2 && case % 2 == 0);
+            let change = FileChange {
+                inode: None,
+                old_path,
+                new_path,
+                old_text: if removed { text.clone() } else { String::new() },
+                new_text: if removed { String::new() } else { text.clone() },
+                binary: false,
+                old_blob: None,
+                new_blob: None,
+                old_unrecorded: None,
+                new_unrecorded: None,
+                not_kept: None,
+            };
+            assert_eq!(one_sided_stat(&change), Some(rendered_stat(&change)), "{text:?}, removed: {removed}");
+        }
+    }
 
     #[test]
     fn a_changed_binary_file_is_listed_as_such() {
@@ -1441,6 +2074,50 @@ mod tests {
         assert_eq!(diff_stat(&change).not_kept, Some(lost));
         let here = silt_proto::view::NotKeptFile { size: None, from: None, here: true };
         assert_eq!(here.shown(), "(changed on this machine before it was uploaded)");
+    }
+
+    /// With two sides (ADR 0169), a prompt is marked without waiting out a
+    /// first scan that takes long, so what the thread started from can be
+    /// recorded after its first prompt.
+    #[test]
+    fn what_the_first_scan_imported_after_the_first_prompt_is_no_change_of_its_turn() {
+        let (thread, actor) = (ThreadId(7), silt_types::ActorId(1));
+        let session = silt_log::SessionRef { agent: "claude-code".into(), id: "s1".into() };
+        let agent = Author::Agent { agent: session.agent.clone(), session: session.id.clone(), tool_use_id: Some("t1".into()) };
+        let mark = |mark| Op::Conv(ConvOp::Turn { session: session.clone(), mark });
+        let file = |name: &str, hash| Op::Create {
+            kind: InodeKind::File,
+            parent: silt_crdt::Parent::Root,
+            name: name.into(),
+            content: silt_log::Content::Blob(silt_types::BlobHash([hash; 32])),
+            executable: false,
+        };
+        let mut family = Family::new();
+        let add = |family: &mut Family, author: Author, op: Op| {
+            let delta = family.delta(actor, thread, author, 0, family.thread_head(thread), op);
+            let id = delta.span.last();
+            family.apply(delta, &mut HashMap::new()).expect("applies");
+            id
+        };
+        add(&mut family, Author::User, mark(TurnMark::PromptSubmitted));
+        let draft = add(&mut family, Author::Import, file("DRAFT.md", 1));
+        let made = add(&mut family, agent.clone(), file("made.txt", 2));
+        add(&mut family, Author::User, mark(TurnMark::Stopped));
+        add(&mut family, Author::User, mark(TurnMark::PromptSubmitted));
+        // Read only now, as it was when the thread started (#385).
+        let late = add(&mut family, Author::Import, file("large.bin", 3));
+        let noted = add(&mut family, agent, file("NOTES.md", 4));
+
+        let range = |turn| match diff_range(&family, thread, TurnRange { turn: Some(turn), to_turn: None }, None) {
+            Ok(DiffRange::Versions { from, to }) => (from, to),
+            _ => panic!("a turn's diff runs between versions"),
+        };
+        let (from, to) = range(1);
+        assert!(from.contains(draft), "the first turn starts from the files the thread started with");
+        assert!(!from.contains(made) && to.contains(made), "and holds what its tool made");
+        assert!(!to.contains(late), "a file read later isn't part of that scan");
+        let (from, to) = range(2);
+        assert!(from.contains(made) && !from.contains(noted) && to.contains(noted));
     }
 
     #[tokio::test]
