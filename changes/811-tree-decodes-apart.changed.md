@@ -1,0 +1,1 @@
+- A large family loads faster: its file tree's parts decode at once, and its move log is checked without allocating each entry's names. The heaviest family at `full` scale decodes its tree in ~100 ms rather than ~210 ms.

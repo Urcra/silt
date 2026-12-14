@@ -62,6 +62,7 @@ impl Request {
             | Self::Turns { .. }
             | Self::Unwritten { .. }
             | Self::Waiting { .. }
+            | Self::FilesBehind { .. }
             | Self::Handoff { .. }
             | Self::Commits { .. }
             | Self::Graph { .. }
@@ -129,7 +130,7 @@ impl Request {
             | Self::CloudLaunches { .. }
             | Self::Projects { .. }
             | Self::ThreadState { .. }
-            | Self::Orgs { .. }
+            | Self::Org { .. }
             | Self::NotificationSettings { .. }
             | Self::NotificationSetting { .. }
             | Self::Devices { .. }
@@ -196,6 +197,7 @@ impl Request {
             Self::PageMcp { .. } | Self::ConnectorTools { .. } => PageTools,
             Self::AgentHomes { .. }
             | Self::DaemonBuild { .. }
+            | Self::LongestEvents { .. }
             | Self::RestartWhenIdle { .. }
             | Self::StartSession { .. }
             | Self::Hook { .. }
@@ -285,6 +287,11 @@ impl Request {
             | Self::DeviceChange { .. }
             | Self::DeviceRevoke { .. }
             | Self::OrgChange { .. }
+            | Self::SyncLowering { .. }
+            | Self::People
+            | Self::LeaveOrg { .. }
+            | Self::PublishToServer { .. }
+            | Self::PeopleChange { .. }
             | Self::AddClone { .. }
             | Self::CloneProject { .. }
             | Self::NewProject { .. }
@@ -309,7 +316,9 @@ impl Request {
             | Self::LanAnswer { .. }
             | Self::LanPhoneChange { .. }
             | Self::LanPhoneRevoke { .. }
-            | Self::LanForget { .. } => Machine,
+            | Self::LanForget { .. }
+            // A stream of events only the daemon's socket carries.
+            | Self::Events { .. } => Machine,
         }
     }
 }

@@ -107,12 +107,20 @@ pub fn key(line: &str) -> Option<String> {
 }
 
 /// Reads records, remembering each message's role for its parts.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct OpenCodeReader {
     roles: HashMap<String, String>,
 }
 
 impl Reader for OpenCodeReader {
+    fn saved(&self) -> Option<serde_json::Value> {
+        crate::saved_as(self)
+    }
+
+    fn restore(&mut self, saved: serde_json::Value) -> bool {
+        crate::restore_as(self, saved)
+    }
+
     fn push(&mut self, line: &str) -> Read {
         let mut read = Read::default();
         let Ok(value) = serde_json::from_str::<Value>(line) else {

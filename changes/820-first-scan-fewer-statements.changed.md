@@ -1,0 +1,1 @@
+- Adding a large folder records its files faster: a capture's records of the files it read are written several hundred to a statement. `silt track` of a session in a folder of 191,000 files returns in 22.5 s rather than 28.6 s, and a `git checkout` of thousands of files settles about 10% sooner.

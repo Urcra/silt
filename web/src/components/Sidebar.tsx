@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
+import { Fragment, type ReactNode, memo, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useAgentStatus } from '../agentStatus'
 import { api, type ThreadSummary } from '../api'
 import type { AskView } from '../api.generated'
@@ -29,29 +29,17 @@ import { keys } from '../query'
 import { type Section, inListOrder, needsYou, old, section, sections, unread } from '../sections'
 import { hosted, serverName } from '../served'
 import { formatKeys } from '../shortcuts'
+import { InVirtualList, SidebarScroll, useSidebarScroll } from '../sidebarScroll'
 import { WAIT_KINDS, inProgress, threadDoing, waitKind } from '../threadLook'
 import { ago, agoWithSuffix } from '../time'
-import {
-  Button,
-  ContextMenu,
-  Dot,
-  type DotTone,
-  Icon,
-  type IconName,
-  Kbd,
-  Menu,
-  useMenuAt,
-  Popover,
-  SectionLabel,
-  Skeleton,
-  Spinner,
-  cx,
-} from '../ui'
+import { Button, Dot, type DotTone, Icon, type IconName, Kbd, Popover, SectionLabel, Skeleton, Spinner, cx } from '../ui'
 import { pillOf, useUpdate } from '../updates'
 import { useInWorkspace } from '../workspaceFilter'
 import { AgentMark } from './AgentMark'
 import { MachineChip, MachineInitial, MachineStripe } from './MachineMark'
-import { useThreadMenu } from './ThreadMenu'
+import { ThreadActions } from './RowActions'
+import { useRowActions } from './rowActions'
+import { type Measure, SidebarRows } from './SidebarRows'
 import { ThreadMark } from './ThreadMark'
 import { WorkspaceSwitcher } from './WorkspaceSwitcher'
 import { SnowDrift } from './Seasonal'
@@ -103,8 +91,7 @@ function openThere(thread: ThreadSummary) {
 function AskFold({ caller }: { caller: Caller }) {
   const [open, setOpen] = useAsksOpen(caller.thread.id)
   const [all, setAll] = useState(false)
-  const path = useRouterState({ select: (state) => state.location.pathname })
-  const current = path.startsWith('/t/') ? path.slice(3) : null
+  const current = useRouterState({ select: (state) => openThread(state.location.pathname) })
   const { rows, more } = foldListed(caller.asked, open, all, current)
   const said = foldSaid(caller.asked)
   const agents = [...new Map(caller.asked.map(({ ask }) => [ask.agent, ask.agent_name])).entries()]
@@ -168,36 +155,58 @@ function FoldSaidLine({ said }: { said: NonNullable<FoldSaid> }) {
   )
 }
 
-/** One thread in the sidebar (ADR 0044): its state's mark and its title, then what it's at in words, so the title keeps the row's width. */
-function ThreadItem({
+/** The thread a path opens, if it opens one. */
+function openThread(path: string): string | null {
+  return path.startsWith('/t/') ? path.slice(3) : null
+}
+
+/**
+ * One thread in the sidebar (ADR 0044): its state's mark and its title, then what it's at in words, so the title keeps the row's width.
+ * Memoized, and subscribed to whether it is the one open rather than to the path, so a navigation draws only the rows it opens and closes.
+ */
+const ThreadItem = memo(function ThreadItem({
   thread,
   nested = false,
   current = true,
   asked,
+  index,
+  measure,
 }: {
   thread: ThreadSummary
   nested?: boolean
   current?: boolean
   /** The ask this thread answers, which nests it under the thread that asked (ADR 0120). */
   asked?: AskView
+  /** Its place in a list drawing only what's in view, which measures it. */
+  index?: number
+  measure?: Measure
 }) {
   const now = useNow()
   const title = thread.title ?? 'Untitled thread'
-  const { items: actions, dialogs } = useThreadMenu(thread)
-  const menu = useMenuAt()
+  const actions = useRowActions()
   const item = useRef<HTMLLIElement>(null)
+  const kept = useCallback(
+    (row: HTMLLIElement | null) => {
+      item.current = row
+      measure?.(row)
+    },
+    [measure],
+  )
   const marked = useMachineMark(thread)
   const elsewhere = backendOf(thread) !== undefined
-  const open = useRouterState({ select: (state) => state.location.pathname }) === `/t/${thread.id}` && !elsewhere
-  // The thread open shows in the list however far down its project is.
+  const open = useRouterState({ select: (state) => state.location.pathname === `/t/${thread.id}` }) && !elsewhere
+  // The thread open shows in the list however far down its project is. A list drawing only what's in view does that
+  // itself: there a row mounts each time it's scrolled near, and would pull the list back to it.
+  const virtual = useContext(InVirtualList)
   useEffect(() => {
-    if (open && current) item.current?.scrollIntoView?.({ block: 'nearest' })
-  }, [open, current])
+    if (open && current && !virtual) item.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, current, virtual])
   return (
     <li
-      ref={item}
+      ref={kept}
+      data-index={index}
       className="group relative flex items-center [-webkit-touch-callout:none] pointer-coarse:select-none"
-      {...menu.handlers}
+      {...actions.handlers}
     >
       <Link
         to="/t/$id"
@@ -238,14 +247,15 @@ function ThreadItem({
         {unread(thread) && <span aria-label="unread" role="img" className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-info" />}
         {marked?.mark === 'initial' && <MachineInitial marked={marked} />}
       </Link>
-      <span className="absolute right-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
-        <Menu label={`actions for ${title}`} trigger={<Icon name="more" />} items={actions} />
-      </span>
-      {menu.at && <ContextMenu label={`actions for ${title}`} items={actions} at={menu.at} onClose={menu.close} />}
-      {dialogs}
+      <ThreadActions
+        thread={thread}
+        title={title}
+        actions={actions}
+        dots="absolute right-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+      />
     </li>
   )
-}
+})
 
 /**
  * A thread waiting on the person, one row of one height whatever it waits for: the kind's
@@ -311,6 +321,9 @@ function NeedsYouItem({ thread }: { thread: ThreadSummary }) {
   )
 }
 
+const callerThread = (caller: Caller) => caller.thread
+const itself = (thread: ThreadSummary) => thread
+
 /**
  * One project's threads, those busy in the last few minutes by title and then newest first, folded away
  * by its name, with what's old, settled or snoozed behind a count. An older project is one row until opened, and then has nothing to hold back.
@@ -371,14 +384,35 @@ function ProjectGroup({
       </div>
       {open && (
         <>
-          <ul>
-            {(showRest || older ? [...shown, ...rest] : shown).map((caller) => (
-              <Fragment key={caller.thread.id}>
-                <ThreadItem thread={caller.thread} nested asked={askedIn(asks, caller.thread.id)} />
-                {caller.asked.length > 0 && <AskFold caller={caller} />}
-              </Fragment>
-            ))}
-          </ul>
+          <SidebarRows
+            rows={showRest || older ? [...shown, ...rest] : shown}
+            threadOf={callerThread}
+            render={(caller, index, measure) =>
+              caller.asked.length === 0 ? (
+                <ThreadItem
+                  key={caller.thread.id}
+                  thread={caller.thread}
+                  nested
+                  asked={askedIn(asks, caller.thread.id)}
+                  index={index}
+                  measure={measure}
+                />
+              ) : measure ? (
+                // A thread and its asks, measured together.
+                <li key={caller.thread.id} data-index={index} ref={measure}>
+                  <ul>
+                    <ThreadItem thread={caller.thread} nested asked={askedIn(asks, caller.thread.id)} />
+                    <AskFold caller={caller} />
+                  </ul>
+                </li>
+              ) : (
+                <Fragment key={caller.thread.id}>
+                  <ThreadItem thread={caller.thread} nested asked={askedIn(asks, caller.thread.id)} />
+                  <AskFold caller={caller} />
+                </Fragment>
+              )
+            }
+          />
           {rest.length > 0 && !older && (
             <button
               type="button"
@@ -435,11 +469,11 @@ function ChatGroup({ threads, now }: { threads: ThreadSummary[]; now: number }) 
       </div>
       {open && (
         <>
-          <ul>
-            {(showRest ? [...shown, ...rest] : shown).map((thread) => (
-              <ThreadItem key={thread.id} thread={thread} />
-            ))}
-          </ul>
+          <SidebarRows
+            rows={showRest ? [...shown, ...rest] : shown}
+            threadOf={itself}
+            render={(thread, index, measure) => <ThreadItem key={thread.id} thread={thread} index={index} measure={measure} />}
+          />
           {rest.length > 0 && (
             <button
               type="button"
@@ -906,8 +940,16 @@ function MachineFooter({
 
 const LISTED: Section[] = ['working', 'active', 'snoozed', 'settled']
 
-/** The sidebar every page shares (ADR 0044): starting, finding and going, then what needs the person, then each project's threads. */
-export function Sidebar() {
+/** Whether the path passes `test`; only a change in that draws again, not every navigation. */
+function usePathIs(test: (path: string) => boolean): boolean {
+  return useRouterState({ select: (state) => test(state.location.pathname) })
+}
+
+/**
+ * The sidebar every page shares (ADR 0044): starting, finding and going, then what needs the person, then each project's threads.
+ * Memoized, as the layout around it draws on every navigation.
+ */
+export const Sidebar = memo(function Sidebar() {
   useTopic('threads')
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
   const named = useQuery({ queryKey: keys.projects, queryFn: api.projects })
@@ -929,14 +971,20 @@ export function Sidebar() {
   const isOlder = ([, inRepo]: [string, ThreadSummary[]]) => inRepo.every((thread) => old(thread, now))
   const recentProjects = byProject.filter((project) => !isOlder(project))
   const olderProjects = byProject.filter(isOlder)
-  const path = useRouterState({ select: (state) => state.location.pathname })
+  const newOpen = usePathIs((path) => path === '/' || path === '/new')
+  const mrOpen = usePathIs((path) => path.startsWith('/mr/'))
+  const queueOpen = usePathIs((path) => path === '/needs-you')
   const reviews = mine.filter((thread) => thread.review).length
   const unreadInbox = (inbox.data ?? []).filter((entry) => !entry.read).length
+  const scroll = useSidebarScroll()
+  // No scroll anchoring: a long list's rows and spacers change as it's scrolled, and the browser kept the anchor it
+  // picked in place by moving the list far from where it was scrolled.
   return (
-    <>
+    <SidebarScroll.Provider value={scroll}>
       <nav
+        ref={scroll.scroll}
         aria-label="projects"
-        className="flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-2.5 pb-2 text-ui [&>*]:shrink-0"
+        className="flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pt-2.5 pb-2 text-ui [overflow-anchor:none] [&>*]:shrink-0"
       >
         {/* The workspace is the sidebar's title: everything under it is in it (ADR 0115). */}
         <div className="flex items-center pb-2">
@@ -949,7 +997,7 @@ export function Sidebar() {
           )}
         </div>
         {!hosted() && (
-          <Link to="/new" className={cx(ROW, 'h-(--row)', (path === '/' || path === '/new') && ACTIVE)}>
+          <Link to="/new" className={cx(ROW, 'h-(--row)', newOpen && ACTIVE)}>
             <Icon name="plus" className="h-[15px] w-[15px] shrink-0" />
             <span className="flex-1">New thread</span>
             <Kbd>{formatKeys('n')}</Kbd>
@@ -973,7 +1021,7 @@ export function Sidebar() {
         <NavItem to="/artifacts" icon="image">
           Artifacts
         </NavItem>
-        <NavItem to="/mrs" icon="merge" count={reviews || undefined} also={path.startsWith('/mr/')}>
+        <NavItem to="/mrs" icon="merge" count={reviews || undefined} also={mrOpen}>
           Merge requests
         </NavItem>
         <NavItem to="/inbox" icon="inbox" count={unreadInbox || undefined} accent>
@@ -1002,7 +1050,7 @@ export function Sidebar() {
               to="/needs-you"
               className={cx(
                 'flex items-center justify-between rounded-sm px-2 py-1.5 text-xs text-accent-fg hover:bg-elevated max-md:min-h-11',
-                path === '/needs-you' && 'bg-elevated',
+                queueOpen && 'bg-elevated',
               )}
             >
               Open the queue
@@ -1066,6 +1114,6 @@ export function Sidebar() {
       <div className="shrink-0 px-2 pb-2">
         <MachineFooter threads={mine} all={machines.all} loading={machines.loading} lost={machines.lost} />
       </div>
-    </>
+    </SidebarScroll.Provider>
   )
-}
+})

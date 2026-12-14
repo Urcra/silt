@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, artifact_id, version AS \"version: u32\", title, created_ms FROM published_artifacts\n           WHERE owner_id = ? AND removed_ms IS NULL ORDER BY created_ms DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "published_artifacts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "artifact_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "published_artifacts",
+            "name": "artifact_id"
+          }
+        }
+      },
+      {
+        "name": "version: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "published_artifacts",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "name": "title",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "published_artifacts",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "name": "created_ms",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "published_artifacts",
+            "name": "created_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "779b3fbe81d21bbf0f3539e9ba1c962b13e7a47949133257de0becc166654cd5"
+}

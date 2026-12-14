@@ -1,7 +1,7 @@
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { type ReactNode, useState } from 'react'
-import { api, type OrgInfo } from '../api'
+import { api } from '../api'
 import { KNOWN_AGENTS, PRESET_LABELS, serverLine } from '../rules'
 import { presetOf } from '../agentState'
 import { AgentMark } from './AgentMark'
@@ -11,7 +11,7 @@ import { sections } from '../sections'
 import { hosted, serverName } from '../served'
 import { formatKeys, useActions } from '../shortcuts'
 import { Avatar, Button, Dialog, Dot, Icon, Kbd, Popover, cx } from '../ui'
-import { type Workspace, inWorkspace, orgsOf, setWorkspace, useWorkspace, workspaceValue } from '../workspace'
+import { type Workspace, inWorkspace, setWorkspace, useWorkspace, workspaceValue } from '../workspace'
 import { SeasonalHat } from './Seasonal'
 
 interface Choice {
@@ -89,30 +89,20 @@ function useWorkspaces(): {
   const servers = status.data?.servers ?? []
   const orgs = useQueries({
     queries: servers.map((server) => ({
-      queryKey: [...keys.orgs, 'of', server.url],
-      queryFn: () => api.orgs(server.url),
+      queryKey: [...keys.org, 'of', server.url],
+      queryFn: () => api.org(server.url),
       retry: false,
     })),
   })
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
   const projects = useQuery({ queryKey: keys.projects, queryFn: api.projects })
-  const owned = orgsOf(projects.data ?? [])
   const waiting = (shown: Workspace) =>
     sections(
-      (threads.data ?? []).filter((thread) => inWorkspace(thread, shown, owned)),
+      (threads.data ?? []).filter((thread) => inWorkspace(thread, shown)),
       now,
     ).needs_you.length
-  const projectCount = (server: string | null, org: string | null) =>
-    (projects.data ?? []).filter((project) =>
-      server === null ? !project.server : project.server === server && (org === null || project.org === org),
-    ).length
-  const orgChoice = (url: string, host: string, org: OrgInfo, offline: boolean): Choice => ({
-    name: org.name,
-    sub: `${counted(projectCount(url, org.name), 'project', 'projects')} · ${org.role}`,
-    long: `${org.name} on ${host}`,
-    workspace: { kind: 'server', server: url, org: org.name },
-    offline,
-  })
+  const projectCount = (server: string | null) =>
+    (projects.data ?? []).filter((project) => (server === null ? !project.server : project.server === server)).length
   const groups: Group[] = [
     {
       label: 'Everywhere',
@@ -129,18 +119,19 @@ function useWorkspaces(): {
     ...servers.map((server, index) => {
       const host = serverName(server.url)
       const offline = server.sync_error !== null
+      // A server is one org (ADR 0172), shown by its name once known.
+      const name = orgs[index]?.data?.name ?? host
       return {
         label: `On ${host}`,
         choices: [
           {
-            name: `All of ${host}`,
-            sub: `${counted(projectCount(server.url, null), 'project', 'projects')} · signed in as ${server.user}`,
+            name,
+            sub: `${counted(projectCount(server.url), 'project', 'projects')} · signed in as ${server.user}`,
             brief: host,
-            long: `all of ${host}`,
-            workspace: { kind: 'server', server: server.url, org: null } as Workspace,
+            long: name === host ? host : `${name} on ${host}`,
+            workspace: { kind: 'server', server: server.url } as Workspace,
             offline,
           },
-          ...(orgs[index]?.data ?? []).map((org) => orgChoice(server.url, host, org, offline)),
         ],
       }
     }),
@@ -153,7 +144,7 @@ function useWorkspaces(): {
             choices: [
               {
                 name: 'This machine',
-                sub: `${counted(projectCount(null, null), 'project', 'projects')} · history stays here`,
+                sub: `${counted(projectCount(null), 'project', 'projects')} · history stays here`,
                 brief: 'not synced',
                 long: 'this machine',
                 workspace: { kind: 'local' } as Workspace,
@@ -252,7 +243,7 @@ export function WorkspaceSwitcher() {
   const { groups, waiting, current, servers } = useWorkspaces()
   const choose = (shown: Workspace) => {
     setWorkspace(shown)
-    for (const key of [keys.orgs, keys.devices, keys.notificationSettings]) void queries.invalidateQueries({ queryKey: key })
+    for (const key of [keys.org, keys.devices, keys.notificationSettings]) void queries.invalidateQueries({ queryKey: key })
   }
   const choices = groups.flatMap((group) => group.choices)
   useActions(
@@ -378,17 +369,19 @@ export function WorkspaceSwitcher() {
                   New or manage workspaces
                 </Button>
               )}
-              <Button
-                variant="ghost"
-                icon="plus"
-                className="justify-start px-2.5 py-1.5"
-                onClick={() => {
-                  close()
-                  void navigate({ to: '/orgs' })
-                }}
-              >
-                {orgServer ? `Create an org on ${orgServer}` : 'Create an org'}
-              </Button>
+              {orgServer && (
+                <Button
+                  variant="ghost"
+                  icon="settings"
+                  className="justify-start px-2.5 py-1.5"
+                  onClick={() => {
+                    close()
+                    void navigate({ to: '/orgs' })
+                  }}
+                >
+                  {`The org on ${orgServer}`}
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 icon="link"

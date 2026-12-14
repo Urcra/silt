@@ -307,8 +307,7 @@ impl Core {
 
     /// The most the thread's workspace lets an agent do without asking.
     fn thread_cap(&self, thread: ThreadId) -> Option<Preset> {
-        let family = self.threads.get(&thread)?.family;
-        self.effective_policy(&self.family_workspace(family)).max_preset
+        self.thread_policy(thread)?.run_cap()
     }
 
     /// Acts on a judge's verdict: the call goes through, or is refused and
@@ -343,7 +342,7 @@ impl Core {
             Err(why) => {
                 let reason = format!("Auto couldn't check this: {why}. It's yours to answer.");
                 current.auto.unchecked.insert(permission, reason.clone());
-                current.asking.push(judging.permission);
+                current.ask_person(judging.permission);
                 ("unchecked", reason)
             }
         };

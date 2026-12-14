@@ -100,6 +100,13 @@ if $has_desktop; then (cd crates/silt-desktop && cargo fmt -- --check); fi
 (cd plugins && cargo fmt --all -- --check)
 if $has_web; then pnpm -C web fmt:check; fi
 
+# Resolving is cheap where building isn't: a dependency pinned apart per
+# target in a workspace the gate can't build here still breaks its install.
+step "lockfiles"
+for manifest in crates/silt-voice/Cargo.toml crates/silt-desktop/Cargo.toml; do
+    cargo metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null
+done
+
 # Every dependency's licence is one deny.toml allows, in each workspace;
 # the web UI's build checks its own.
 if command -v cargo-deny >/dev/null; then
@@ -218,12 +225,15 @@ fi
 # Performance budgets (ADR 0034), timed on an optimized build. Their limits
 # are set for the machines Silt is developed on, with looser ones for a
 # cloud session's (ADR 0037) and a GitHub Actions runner's (ADR 0126). Any
-# other slower machine reports them with SILT_BENCH_ENFORCE=0.
+# other slower machine reports them with SILT_BENCH_ENFORCE=0. The `real.*`
+# budgets generate a store shaped like real use at the `ci` scale, the
+# default (ADR 0175); the busy machine's and the CLI's drive Claude Code's and
+# an ACP agent's stand-ins (ADR 0178).
 enforce_budgets=true
 [ "${SILT_BENCH_ENFORCE:-1}" = 0 ] && enforce_budgets=false
 if in_part perf; then
 step "perf build"
-cargo build --profile perf -p silt-cli -p silt-bench
+cargo build --profile perf -p silt-cli -p silt-bench -p silt-fake-agent
 step "performance budgets"
 # On a runner, keep bench fixtures outside target/ so rust-cache doesn't
 # spend time stripping their files and archiving empty directories.
@@ -243,6 +253,23 @@ fi
 if $has_web; then
     step "end-to-end performance budgets"
     SILT="$PWD/target/perf/silt" pnpm -C web exec playwright test --project=perf --no-deps
+    # What a person sees in the browser on the real-shaped store, reported
+    # and never failed (ADR 0179); it takes the store silt-bench cached above.
+    step "browser on the real-shaped store (reported)"
+    if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
+        pnpm -C web exec playwright test --project=real --no-deps; then
+        echo "gate: the web.real.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+    fi
+    step "hosted app on the real-shaped store (reported)"
+    if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
+        pnpm -C web exec playwright test --project=hosted --no-deps; then
+        echo "gate: the web.hosted.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+    fi
+    step "switching machines in the UI (reported)"
+    if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
+        pnpm -C web exec playwright test --project=machines --no-deps; then
+        echo "gate: the web.machines.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+    fi
 fi
 fi
 
