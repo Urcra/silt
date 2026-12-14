@@ -222,15 +222,7 @@ mod tests {
     use super::*;
 
     fn caller<'a>(agent: &'a AgentKey, cloud: &'a AgentKey) -> CloudCaller<'a> {
-        CloudCaller {
-            agent,
-            cloud,
-            cloud_vendor: Vendor::Anthropic,
-            asked: false,
-            running: 0,
-            last_hour: 0,
-            starts: true,
-        }
+        CloudCaller { agent, cloud, cloud_vendor: Vendor::Anthropic, asked: false, running: 0, last_hour: 0, starts: true }
     }
 
     #[test]
@@ -275,7 +267,8 @@ mod tests {
         assert!(!both.unattended());
         assert_eq!((both.at_once(), both.per_hour()), (4, 3));
 
-        let pushy = CloudPolicy { unattended: Some(true), other_vendors: Some(true), asked: Some(true), ..CloudPolicy::default() };
+        let pushy =
+            CloudPolicy { unattended: Some(true), other_vendors: Some(true), asked: Some(true), ..CloudPolicy::default() };
         let members = CloudPolicy::default().stricter(&pushy.as_org());
         assert!(!members.unattended());
         assert_eq!((members.other_vendors, members.asked), (None, None));

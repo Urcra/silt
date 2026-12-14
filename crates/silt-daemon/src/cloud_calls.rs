@@ -173,18 +173,16 @@ fn news_of(call: &CloudCallView) -> String {
                 call.id,
                 call.id
             ),
-            CloudCallKind::Send => format!(
-                "{named} was sent to the session. Read its next turn with silt_cloud_wait to=\"{}\".",
-                call.id
-            ),
+            CloudCallKind::Send => {
+                format!("{named} was sent to the session. Read its next turn with silt_cloud_wait to=\"{}\".", call.id)
+            }
         },
         CloudCallState::Refused => {
             let said = call.words.as_deref().map(|words| format!(" They said: {words}")).unwrap_or_default();
             format!("{named} was refused: {}.{said}", call.why.as_deref().unwrap_or("the person said no"))
         }
         CloudCallState::Failed => {
-            let held =
-                if call.usage_limit { " Silt holds calls to that cloud for an hour; don't retry." } else { "" };
+            let held = if call.usage_limit { " Silt holds calls to that cloud for an hour; don't retry." } else { "" };
             format!("{named} failed: {}.{held}", call.why.as_deref().unwrap_or("no reason given"))
         }
         CloudCallState::Asking | CloudCallState::Starting => format!("{named} is still waiting."),
@@ -289,7 +287,9 @@ impl Core {
             let backend = backend_named(input.agent.as_deref())?;
             let calling = self.calling(caller)?;
             if self.is_chat(caller) {
-                return Err(CoreError::Invalid("a cloud session takes a whole task in a repository; this thread has none".into()));
+                return Err(CoreError::Invalid(
+                    "a cloud session takes a whole task in a repository; this thread has none".into(),
+                ));
             }
             let checkout = self
                 .checkout_of(caller)
@@ -342,10 +342,8 @@ impl Core {
         let made = (|| {
             checked_text(text, "follow-up")?;
             let start = self.cloud_start_of(caller, to)?;
-            let session = start
-                .session
-                .clone()
-                .ok_or_else(|| CoreError::Invalid(format!("cloud call {} started no session", start.id)))?;
+            let session =
+                start.session.clone().ok_or_else(|| CoreError::Invalid(format!("cloud call {} started no session", start.id)))?;
             let backend = backend_named(Some(&start.cloud))?;
             let calling = self.calling(caller)?;
             let call = CloudCallView {
@@ -498,7 +496,11 @@ impl Core {
         let Ok(backend) = backend_named(Some(&call.cloud)) else {
             return;
         };
-        let place = call.caller.parse::<ThreadId>().ok().and_then(|caller| self.checkout_of(caller).or_else(|| self.clone_of(caller).ok()));
+        let place = call
+            .caller
+            .parse::<ThreadId>()
+            .ok()
+            .and_then(|caller| self.checkout_of(caller).or_else(|| self.clone_of(caller).ok()));
         let agents = crate::sides::Reach::new(self.events.clone());
         let id = id.to_owned();
         tokio::spawn(async move {
@@ -507,9 +509,7 @@ impl Core {
                     let place = place.ok_or_else(|| "the thread's clone is gone from this machine".to_owned())?;
                     backend.start(&place, &first_prompt(&call)).map(Some)
                 }
-                CloudCallKind::Send => {
-                    backend.send(call.session.as_deref().unwrap_or_default(), &call.text).map(|()| None)
-                }
+                CloudCallKind::Send => backend.send(call.session.as_deref().unwrap_or_default(), &call.text).map(|()| None),
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
@@ -627,8 +627,11 @@ impl Core {
         let mut call = self.cloud_calls.get(id)?.clone();
         let session = call.session.as_deref().and_then(|session| session.parse::<CloudSessionId>().ok());
         if let Some(session) = session {
-            let thread =
-                self.threads.values().find(|record| self.cloud_session_of(record).as_ref() == Some(&session)).map(|record| record.id);
+            let thread = self
+                .threads
+                .values()
+                .find(|record| self.cloud_session_of(record).as_ref() == Some(&session))
+                .map(|record| record.id);
             call.thread = thread.map(|thread| thread.to_string());
             if call.state == CloudCallState::Running
                 && let (Some(thread), Some(since)) = (thread, call.answered_ms)
@@ -680,8 +683,8 @@ impl Core {
         if !self.cloud_calls.news_waiting.contains(&caller) {
             return Ok(());
         }
-        let idle =
-            self.acp.get(&caller).is_some_and(|run| !run.working()) && self.agent_state(caller) == Some(silt_proto::AgentState::Idle);
+        let idle = self.acp.get(&caller).is_some_and(|run| !run.working())
+            && self.agent_state(caller) == Some(silt_proto::AgentState::Idle);
         if !idle {
             // A terminal's agent takes it after its next tool call, or with its next prompt.
             if !self.acp.contains_key(&caller) {

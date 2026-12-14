@@ -1620,7 +1620,8 @@ impl Core {
             }
             return;
         }
-        if let Request::Cloud { thread, .. } | Request::CloudFollow { thread, .. } | Request::CloudWait { thread, .. } = &request {
+        if let Request::Cloud { thread, .. } | Request::CloudFollow { thread, .. } | Request::CloudWait { thread, .. } = &request
+        {
             match self.find_thread(thread) {
                 Ok(thread) => self.cloud_request(thread, request, reply).await,
                 Err(error) => {
