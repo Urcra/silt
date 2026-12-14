@@ -42,8 +42,11 @@ silt workspace policy Work --agents copilot --max-preset ask_before_commands --s
     - Codex, Gemini CLI and the other agents have none, and get Silt's as the rules above allow. So do Claude Code and Copilot where theirs doesn't run, and runs in Silt's sandbox.
     - With it off, Silt keeps theirs off too, even where you turned it on: Claude Code is denied the `computer-use` server's tools and Copilot runs with `--disable-mcp-server computer-use`.
   - `--computer-sync-screenshots on`: screenshots sync with the thread like other images. Off, they stay on the machine that took them, since Silt can't redact what's on screen: other machines and the hosted app show "Only on laptop" in their place, and an agent resumed elsewhere reads a line of text saying where it is. The rule applies to screenshots taken while it's on.
+- `--dictation local`: where dictation may go: `local` (this machine's speech model), `elevenlabs` (ElevenLabs Scribe), both, or `any`. A take through an engine it leaves out is refused, saying which rule, and nothing falls back to the other engine. An org without an agreement with ElevenLabs sets `silt org policy <org> --dictation local`, and its projects' voices stay on members' machines. A Local only workspace allows `local` alone.
 
 A workspace's defaults only preselect. In Settings › Workspaces, under **New threads start with**, choose the agent and permissions new threads and chats start with, and for each agent its model, effort and mode. Silt offers the choices an agent listed when it last ran on this machine, so run an agent once before setting its defaults.
+
+Under **Dictation**, a workspace can choose its own engine rather than this machine's, and for ElevenLabs Scribe a key of its own, such as your employer's ElevenLabs account, kept in this machine's keyring ([Web UI](web-ui.md)).
 
 Rules refuse; they don't just preselect. `silt claude` in a workspace that doesn't allow Claude stops and says which rule, and `silt claude --dangerously-skip-permissions` under a cap does too. So does the web UI, which also greys out what the rules refuse. Silt also passes each agent its own locks: Claude Code gets settings with bypass permissions turned off and its sandbox on, Codex its sandbox and approval modes.
 
@@ -139,6 +142,24 @@ The agent's own model key, such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEM
 
 The sandbox's tools reach the gateway as their proxy (`HTTPS_PROXY`), and trust its own certificate authority, whose key never leaves Silt's data. It reads only requests to hosts it holds a credential for, and passes the rest through unread.
 
+### Credentials handed to the agent
+Some credentials aren't yours and can't go through the gateway, such as a lab's shared SSH key that everyone on the team already has. You can hand one to a workspace's agents yourself; then the agent holds it:
+```bash
+silt workspace policy cc --silt-sandbox on --ranges 10.110.20.0/24
+silt credential hand lab-ssh --workspace cc --file '~/.ssh/id_ed25519=./lab-key' --file '~/.ssh/config=./lab-ssh-config'
+```
+- Each `--file` is `<path in the sandbox>=<file here>`, read now and kept in the keyring; `--command <path in the sandbox>=<command>` prints it instead, outside the sandbox, as each run starts. `~/` is the home folder.
+- As each sandboxed run starts, Silt writes its own copy of each file, readable by you alone, outside the checkout and your home folder, and shows it read-only at its path. The copy is removed when the run ends. The rest of `~/.ssh` stays hidden, and a path inside a folder handed in from this machine, such as the checkout, is refused.
+- Every sandboxed agent in the workspace can read it, use it and send it anywhere its network reaches, so hand over only what's meant to be shared and can be changed, never your own keys. It reaches only what the workspace's network rules reach; handing it opens nothing.
+- `silt credential list` marks it "the agent holds this", the thread's Access lists it, and `silt credential remove` removes it. On macOS it isn't handed to runs yet.
+
+A workspace's rules, or its org's policy, can expect one, so everyone on the team is told when theirs is missing and how to add it, or refuse them altogether:
+```bash
+silt org policy connectedcars --expect-handed lab-ssh="the shared labgrid key, from the labgrid client image" --refuse docker,ssh_agent
+silt org policy acme --refuse handed
+```
+A refusal wins over an expectation. The secret itself is never in a policy.
+
 ### Plugins: production through Silt
 A sandboxed agent holds no production keys, so it reaches production, test fleets and other systems only through a plugin: a WebAssembly component Silt runs on this machine, outside the sandbox, for the workspaces it's on in. [Plugins](plugins.md) says how they work, are added and updated, and [Writing a plugin](writing-plugins.md) how to make one. `silt plugin list` shows them; Silt ships these, and `silt plugin add <git-url>#<tag>` adds others:
 
@@ -159,7 +180,8 @@ silt plugin secret silt.graphql token --environment prod --command "fleet token"
 silt plugin enable silt.graphql --workspace work
 ```
 - GraphQL API reads each document itself, so a mutation sent as `graphql_query` is refused. `data: ["location"]` keeps location out of what reaches the agent: a request selecting fields such as `lastPosition` or `lat` is refused before it's sent, and a result carrying coordinates, NMEA, GeoJSON, GPX or KML is kept, whoever approved the call. `graphql_schema` keeps the API's schema from introspection, so a field whose type carries location, a `GeoPoint` or a type of `lat` and `lng`, is refused whatever it's called.
-- `silt plugin set silt.graphql direct true --environment prod` lets the workspace's sandboxes query it straight through Silt's gateway too, which reads each request: queries go, a mutation only where your rule allows `mutate` there, the data rules hold both ways, and what it can't read, a persisted query's hash, an upload or a subscription's socket, is refused.
+- Rules for GraphQL API match the root fields a document runs, never the name the client gave its operation: `silt plugin rule silt.graphql mutate allow --where root_field=addUnitDebugCommand --environment staging` lets that mutation go there however it's named or aliased, and a change goes only when every root field it runs is allowed. With the schema kept, a change to a root field it lacks is refused.
+- `silt plugin set silt.graphql direct true --environment prod` lets the workspace's sandboxes query it straight through Silt's gateway too, which reads each request: queries go, a mutation only when your rules for `mutate` allow every root field it runs, others are refused, the data rules hold both ways, and what it can't read, a persisted query's hash, an upload or a subscription's socket, is refused.
 - SSH commands runs `ssh_commands_run` on the hosts its `targets` name, through your own `ssh` in batch mode; Local MCP runs the server its `command` names; Remote MCP talks to the server its `url` names. Silt can't check what a command or a local server does, so their cards say so.
 - A plugin's credential is added by Silt to its requests, and the plugin never sees it: one of `silt credential`'s (`silt plugin credential`) or its own (`silt plugin secret`).
 - A plugin is on only in the workspaces you turn it on in, so your personal projects never get your work's.
@@ -172,14 +194,14 @@ silt approve 3
 - Only that copy runs, once, after you approve it; the agent can't change it afterwards or reuse it for another call. An approval answers what you were shown: an answer naming another request is refused. It expires after 15 minutes.
 - `silt approve` asks on a terminal, which an agent doesn't have; `--reject` refuses the call. In the web UI it's a card in the thread and in Needs you.
 - Approving can also grant calls like it, the same action of the same plugin, for the rest of the run (`--grant run`) or for the thread a while (`--grant thread --minutes 60`). A fork starts with none. An action its plugin marks `once`, as GitHub's pushes to the default branch, allows no grant: each is approved on its own. `silt revoke <grant>` ends one.
-- Rules are yours to set per action: `silt plugin rule <id> <action> allow|ask|never`, with `--where field=pattern` for some calls only. A never from any rule wins.
+- Rules are yours to set per action: `silt plugin rule <id> <action> allow|ask|never`, with `--where field=pattern` for some calls only and `--environment <name>` for one environment's. A never from any rule wins. A field can hold several values, as each root field a GraphQL change runs: the call is allowed only when every value is.
 - A call that was sent but whose end Silt didn't see, the daemon stopping included, reads as *outcome unknown*, and isn't sent again by itself.
 - The agent waits on a call it was told is pending with `silt_plugin_wait`.
 - `silt access show <thread>`, or the thread's Details, lists every call, how it ended, the grants in force and what the gateway refused.
 
 An agent outside Silt's sandbox runs as you, and could answer its own approvals through Silt's socket: approvals hold only for sandboxed runs.
 
-An org caps these with `silt org policy --network`, `--devices`, `--refuse docker,ssh_agent` and `--no-nested`.
+An org caps these with `silt org policy --network`, `--devices`, `--refuse docker,ssh_agent,handed` and `--no-nested`.
 
 Silt's sandbox needs bubblewrap, and pasta for full internet: Silt uses the system's (the `bubblewrap` and `passt` packages), or `silt-bwrap` and `silt-pasta` beside `silt`, which `scripts/build-sandbox-tools.sh` builds statically. On Ubuntu 24.04 and later, bubblewrap needs its AppArmor profile, installed once with root. `silt access doctor` checks all of this, and says how to fix what's missing.
 

@@ -18,6 +18,8 @@ export const HUD_PATHS = {
   inbox: <path d="M2 9.5 4 3h8l2 6.5V13H2zM2 9.5h3.5l1 1.5h3l1-1.5H14" />,
   // Targeting reticle + diagonal handle
   search: <path d="M7 2.5 10.5 4.5v4L7 10.5 3.5 8.5v-4zM7 5.5v2M6 6.5h2M10 10l4 4" />,
+  // Octagonal bezel with an angular bearing needle
+  compass: <path d="M5.5 2h5L14 5.5v5L10.5 14h-5L2 10.5v-5zM10.5 5.5 9 9 5.5 10.5 7 7z" />,
   // Hexagonal MAGI core unit with visor slit
   agent: <path d="M8 1.5 13.5 4.75v6.5L8 14.5 2.5 11.25v-6.5zM5 7h6M6.5 10h3" />,
   // Sharp console monitor with prompt

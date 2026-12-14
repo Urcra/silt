@@ -20,6 +20,16 @@ Start a chat: an agent CLI in a new folder of its own rather than a project, rec
 - `--workspace <WORKSPACE>`: The workspace it's in, by id; the default workspace otherwise
 - `<ARGS>`: Arguments passed on to the agent, after `--`
 
+## `silt research`
+
+Start a Deep Research investigation producing a citation-verified report artifact
+
+- `<QUESTION>`: The research question to investigate
+- `--effort <EFFORT>`: Investigation depth: quick, standard, or thorough
+- `--chat`: Start in a standalone chat rather than the current git repository
+- `--skip-plan`: Start parallel workers automatically without pausing to review the research plan
+- `--workspace <WORKSPACE>`: The workspace it's in, by id; the default workspace otherwise
+
 ## `silt claude`
 
 Run Claude Code with Silt recording the session and every file edit
@@ -425,9 +435,11 @@ Set the org's policy for agents started on members' machines (admins); rules not
 - `--hide-other-workspaces`: The sandbox also keeps agents out of Silt's data and other workspaces' folders
 - `--home-locked`: Projects keep this server: no other, and not one machine only
 - `--connectors <CONNECTORS>`: The page connectors its projects' pages may call, comma-separated
+- `--dictation <DICTATION>`: Where members' dictation in its projects may go: local, elevenlabs, or both comma-separated
 - `--network <NETWORK>`: The most network its sandboxes get: none, gateway, full or host
 - `--devices <DEVICES>`: The most devices its sandboxes get: none, relayed, named or all_usb
-- `--refuse <REFUSE>`: What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent
+- `--refuse <REFUSE>`: What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed
+- `--expect-handed <EXPECT_HANDED>`: A credential each member is expected to hand the agent, as `<name>=<what it is and where to get it>`; give it again for each. The secret is never in the policy
 - `--no-nested`: Agents' own sandboxes may not run inside Silt's
 - `--ask-folders <ASK_FOLDERS>`: The folders agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; members' own rules only tighten these
 - `--plugin-install <PLUGIN_INSTALL>`: A plugin the org installs and keeps on in its workspaces, as `<id>=<git-url>#<commit>`; give it again for each
@@ -492,6 +504,18 @@ Download a model: `owner/repo:file.gguf` from Hugging Face, or a GGUF file you h
 Remove a model; a GGUF file of your own stays where it is
 
 - `<MODEL>`
+
+### `silt model set`
+
+Set how a model runs; what isn't given stays as it is, and a loaded model restarts with it
+
+- `<MODEL>`
+- `--context <CONTEXT>`: Tokens of context to start it with, or `auto` for llama.cpp to size it to the memory free when it loads
+- `--kv-cache <KV_CACHE>`: The KV cache's type: `q8_0`, the default, takes about half the memory of `f16`
+- `--temperature <TEMPERATURE>`: Sampling temperature, or `default` for llama-server's own
+- `--top-p <TOP_P>`: Top-p sampling, or `default`
+- `--top-k <TOP_K>`: Top-k sampling, or `default`
+- `--min-p <MIN_P>`: Min-p sampling, or `default`
 
 ### `silt model runtime`
 
@@ -564,6 +588,7 @@ Change a workspace's rules; those its org sets apply as well
 - `--local-only <LOCAL_ONLY>`: Nothing Silt holds of its threads leaves this machine, and only local models answer: on or off
 - `--wide-history <WIDE_HISTORY>`: In a Local only workspace, agents' history tools read every project in it, not only their own: on or off
 - `--connectors <CONNECTORS>`: The page connectors its pages may call, comma-separated, or `any`
+- `--dictation <DICTATION>`: Where dictation may go: local, elevenlabs, both comma-separated, or `any`
 - `--network <NETWORK>`: What its sandboxes connect to: none, gateway, full (the default) or host
 - `--hosts <HOSTS>`: The hosts "through Silt only" reaches, comma-separated, such as `*.github.com`, or `any`
 - `--devices <DEVICES>`: Which devices its sandboxes get: none, relayed, named or all_usb
@@ -575,7 +600,8 @@ Change a workspace's rules; those its org sets apply as well
 - `--gpu <GPU>`: Its sandboxes get the GPU: on or off
 - `--docker <DOCKER>`: Its sandboxes get the Docker socket, which is root on this machine: on or off
 - `--ssh-agent <SSH_AGENT>`: Its sandboxes get your SSH agent, which signs as you anywhere: on or off
-- `--refuse <REFUSE>`: What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent; or `none`
+- `--refuse <REFUSE>`: What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed; or `none`
+- `--expect-handed <EXPECT_HANDED>`: A credential each person is expected to hand its agents, as `<name>=<what it is and where to get it>`; give it again for each, or `none`
 - `--nested <NESTED>`: Agents' own sandboxes may run inside Silt's: on or off
 - `--computer <COMPUTER>`: The desktop its agents may drive: off, virtual (one per thread, sandboxed) or host (your own too, app by app)
 - `--computer-profile <COMPUTER_PROFILE>`: The computer-use format agents get: auto (each model's own), claude, openai, gemini or agnostic
@@ -632,7 +658,7 @@ Take a folder back from a thread's agents; they lose it when their turn ends
 
 ## `silt credential`
 
-Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them
+Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them, and those handed to the agent, which holds them
 
 ### `silt credential add`
 
@@ -647,9 +673,18 @@ Add one; the secret is read from stdin, unless `--command` prints it
 - `--command <COMMAND>`: A command run on this machine, outside the sandbox, that prints the secret when a run starts, such as `gh auth token`
 - `--placeholder <PLACEHOLDER>`: A variable the sandbox gets a placeholder in, for tools that want one before they send anything, such as `GH_TOKEN`
 
+### `silt credential hand`
+
+Hand the agent files it holds itself, such as a lab's shared SSH key: every sandboxed run in the workspace can read them, and use them wherever its network reaches
+
+- `<NAME>`: Its name, such as `lab-ssh`
+- `--workspace <WORKSPACE>`: The workspace whose agents hold it, by id
+- `--file <FILE>`: `<path in the sandbox>=<file>`, such as `~/.ssh/id_ed25519=./lab-key`; read now and kept in the keyring. Give it again for each file
+- `--command <COMMAND>`: `<path in the sandbox>=<command>`, a command run on this machine, outside the sandbox, that prints the file as each run starts. Give it again for each file
+
 ### `silt credential list`
 
-List them, without their secrets
+List them, without their secrets, and those a workspace's rules expect handed to the agent that aren't
 
 ### `silt credential remove`
 
@@ -716,6 +751,7 @@ Allow, ask or never one of a plugin's actions; with `--where field=pattern`, onl
 - `<ACTION>`
 - `<RULE>`: allow, ask or never; `reset` removes your rule
 - `--where <MATCHING>`
+- `--environment <ENVIRONMENT>`: Only for calls to this environment
 
 ### `silt plugin set`
 
@@ -1080,6 +1116,7 @@ Stop the daemon
 Restart the daemon on this build: at once when no agent works in it, else once none does
 
 - `--if-replaced`: Only when an install replaced its program since it started, as `just install` and closing the desktop app ask
+- `--now`: At once, ending the turns of the agents working in it; their threads keep what they recorded
 
 ### `silt daemon status`
 

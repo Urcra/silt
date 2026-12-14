@@ -13,7 +13,7 @@ mod rules;
 mod settings;
 mod sha256;
 
-pub use api::{Call, Context, Output, Tool};
+pub use api::{Call, Context, FieldValue, Output, Tool};
 pub use card::{Block, Card, FileChange, Item, Tone};
 pub use effect::{Channel, Effect, Ledger, Observed, Refused};
 pub use glob::{Glob, specificity};

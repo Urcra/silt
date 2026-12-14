@@ -3,8 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Preset;
 use crate::reach::{Backend, Devices, Extra, Network, both, lower};
+use crate::{DictationEngine, Preset};
 
 /// An agent as rules name it: the same for its CLI and its ACP adapter
 /// (`claude`, `codex`, `copilot`, …).
@@ -133,6 +133,10 @@ pub struct Policy {
     /// when unset (ADR 0080).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<BTreeSet<String>>,
+    /// The engines dictation may use here; any when unset, and on this
+    /// machine only where Local only (ADR 0168).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictation: Option<BTreeSet<DictationEngine>>,
     /// The hosts a sandbox reaches "through Silt only"; any public host
     /// when unset (ADR 0093).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +169,11 @@ pub struct Policy {
     /// What of the machine may never be handed to the sandbox.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub refuse: BTreeSet<Extra>,
+    /// Credentials each person is expected to hand the agent themselves, by
+    /// name, each with what it is and where to get it (ADR 0170). The
+    /// secret is never in a policy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect_handed: BTreeMap<String, String>,
     /// The agent's own sandbox may not run inside Silt's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_nested: bool,
@@ -207,6 +216,9 @@ pub struct Policy {
     pub computer_sync_screenshots: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refuse_screenshot_sync: bool,
+    /// Deep research limits and isolation rules (ADR 0164).
+    #[serde(default, skip_serializing_if = "crate::ResearchPolicy::is_empty")]
+    pub research: crate::ResearchPolicy,
 }
 
 /// Which of a workspace's sandbox rules Silt can hold an agent to.
@@ -282,6 +294,10 @@ impl Policy {
                 (Some(mine), Some(theirs)) => Some(mine.intersection(theirs).cloned().collect()),
                 (one, other) => one.clone().or_else(|| other.clone()),
             },
+            dictation: match (&self.dictation, &other.dictation) {
+                (Some(mine), Some(theirs)) => Some(mine.intersection(theirs).copied().collect()),
+                (one, other) => one.clone().or_else(|| other.clone()),
+            },
             hosts: match (&self.hosts, &other.hosts) {
                 (Some(mine), Some(theirs)) => Some(mine.intersection(theirs).cloned().collect()),
                 (one, other) => one.clone().or_else(|| other.clone()),
@@ -298,6 +314,13 @@ impl Policy {
             docker: self.docker || other.docker,
             ssh_agent: self.ssh_agent || other.ssh_agent,
             refuse: both(&self.refuse, &other.refuse),
+            // Both expect theirs; an org's description holds.
+            expect_handed: self
+                .expect_handed
+                .iter()
+                .chain(&other.expect_handed)
+                .map(|(name, about)| (name.clone(), about.clone()))
+                .collect(),
             no_nested: self.no_nested || other.no_nested,
             folders,
             folder_layers,
@@ -313,6 +336,7 @@ impl Policy {
             refuse_computer_builtin: self.refuse_computer_builtin || other.refuse_computer_builtin,
             computer_sync_screenshots: self.computer_sync_screenshots || other.computer_sync_screenshots,
             refuse_screenshot_sync: self.refuse_screenshot_sync || other.refuse_screenshot_sync,
+            research: self.research.stricter(&other.research),
         }
     }
 
@@ -331,6 +355,13 @@ impl Policy {
     /// Whether agents' history tools read only their own project.
     pub fn history_by_project(&self) -> bool {
         self.local_only && !self.wide_history
+    }
+
+    /// Whether dictation may use `engine` here: Local only keeps it on this
+    /// machine, whatever else is set.
+    pub fn allows_dictation(&self, engine: DictationEngine) -> bool {
+        (!self.local_only || engine == DictationEngine::Local)
+            && self.dictation.as_ref().is_none_or(|allowed| allowed.contains(&engine))
     }
 
     /// Whether projects keep the workspace's home, a Local only one's being
@@ -449,6 +480,15 @@ pub enum Broken {
         asked: crate::Computer,
         cap: crate::Computer,
     },
+    /// Dictation through an engine the rules leave out.
+    Dictation {
+        engine: DictationEngine,
+        allowed: Vec<DictationEngine>,
+    },
+    /// Dictation leaving this machine, in a Local only workspace.
+    DictationNotLocal {
+        engine: DictationEngine,
+    },
 }
 
 /// A start or a change the rules refuse, saying which rule and whose.
@@ -526,6 +566,14 @@ impl Refusal {
                 asked.label(),
                 cap.label().to_lowercase()
             ),
+            Broken::Dictation { engine, allowed } => {
+                let allowed: Vec<&str> = allowed.iter().map(|engine| engine.label()).collect();
+                let allowed = if allowed.is_empty() { "no dictation".to_owned() } else { allowed.join(" and ") };
+                format!("{workspace}'s rules refuse {}: {source} {allows} {allowed} only", engine.label())
+            }
+            Broken::DictationNotLocal { engine } => {
+                format!("{workspace} is local only, so its rules refuse {}: dictation stays on this machine", engine.label())
+            }
         }
     }
 }
@@ -678,6 +726,20 @@ impl Rules<'_> {
         self.check(|policy| policy.max_computer.filter(|cap| asked > *cap).map(|cap| Broken::Computer { asked, cap }))
     }
 
+    /// Whether a take here may go through `engine` (ADR 0168).
+    pub fn check_dictation(&self, engine: DictationEngine) -> Result<(), Refusal> {
+        self.check(|policy| {
+            (policy.local_only && engine != DictationEngine::Local).then_some(Broken::DictationNotLocal { engine })
+        })?;
+        self.check(|policy| {
+            policy
+                .dictation
+                .as_ref()
+                .filter(|allowed| !allowed.contains(&engine))
+                .map(|allowed| Broken::Dictation { engine, allowed: allowed.iter().copied().collect() })
+        })
+    }
+
     /// Whether a project's home may be set apart from the workspace's server.
     pub fn check_home(&self) -> Result<(), Refusal> {
         self.check(|policy| policy.keeps_home().then_some(Broken::Home))
@@ -731,6 +793,42 @@ mod tests {
         assert_eq!(rules.effective().connectors, Some(BTreeSet::from(["tracker".to_owned()])));
         let open = Rules { workspace: "Personal", local: &Policy::default(), orgs: vec![] };
         assert!(open.check_connector("anything").is_ok(), "unset allows any");
+    }
+
+    #[test]
+    fn an_org_can_keep_its_projects_dictation_on_the_machine() {
+        let local = Policy::default();
+        let org = acme(Policy { dictation: Some(BTreeSet::from([DictationEngine::Local])), ..Policy::default() });
+        let rules = Rules { workspace: "Work", local: &local, orgs: vec![Ok(&org)] };
+        assert!(rules.check_dictation(DictationEngine::Local).is_ok());
+        let refused = rules.check_dictation(DictationEngine::Elevenlabs).expect_err("acme allows the machine only");
+        assert_eq!(refused.origin, Source::Org { org: "acme".into(), server: "https://silt.acme.dev".into() });
+        assert_eq!(
+            refused.message(),
+            "Work's rules refuse ElevenLabs Scribe: acme's policy on silt.acme.dev allows dictation on this machine only"
+        );
+        assert!(!rules.effective().allows_dictation(DictationEngine::Elevenlabs));
+        let both = Policy { dictation: Some(BTreeSet::from(DictationEngine::ALL)), ..Policy::default() };
+        let mine = Rules { workspace: "Work", local: &both, orgs: vec![Ok(&org)] };
+        assert!(mine.check_dictation(DictationEngine::Elevenlabs).is_err(), "the person can't loosen the org's rule");
+        assert_eq!(mine.effective().dictation, Some(BTreeSet::from([DictationEngine::Local])));
+        let open = Rules { workspace: "Personal", local: &local, orgs: vec![] };
+        assert!(open.check_dictation(DictationEngine::Elevenlabs).is_ok(), "unset allows any");
+    }
+
+    #[test]
+    fn a_local_only_workspace_dictates_on_the_machine_only() {
+        let policy = Policy { local_only: true, ..Policy::default() };
+        let rules = Rules { workspace: "Logs", local: &policy, orgs: vec![] };
+        assert!(rules.check_dictation(DictationEngine::Local).is_ok());
+        let refused = rules.check_dictation(DictationEngine::Elevenlabs).expect_err("refused");
+        assert!(refused.message().contains("Logs is local only"), "{refused}");
+        assert!(!policy.allows_dictation(DictationEngine::Elevenlabs));
+        let none = Policy { dictation: Some(BTreeSet::new()), ..Policy::default() };
+        let silent = Rules { workspace: "Quiet", local: &none, orgs: vec![] };
+        assert!(
+            silent.check_dictation(DictationEngine::Local).expect_err("none allowed").message().contains("allow no dictation")
+        );
     }
 
     #[test]

@@ -20,7 +20,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::protocol::{BusEvent, BusSubscription, CommentOn, Request, Response, SearchFilters};
+use crate::protocol::{
+    BusEvent, BusSubscription, CommentOn, DictationPlan, Request, Response, ScribeTake, SearchFilters, VoiceSettings, VoiceWhere,
+};
 use crate::voice::{self, Voice};
 
 #[derive(Clone)]
@@ -72,6 +74,35 @@ const PAGE_FILE_BODY_BYTES: usize = 28 << 20;
 /// How long a one-time code may wait for its browser.
 const CODE_TTL: Duration = Duration::from_secs(60);
 
+/// The web UI's address and token as a stopping daemon left them, for the
+/// next to serve on, so pages open on it follow a restart. Kept in a file
+/// of the data dir, never in the environment, which agents would inherit.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub(crate) struct KeptWeb {
+    port: u16,
+    token: String,
+}
+
+const KEPT_WEB_FILE: &str = "web-kept.json";
+
+/// A daemon that starts long after one stopped has no pages to follow it.
+const KEPT_WEB_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Leaves `web`'s address for the next daemon.
+pub(crate) fn keep(data_dir: &std::path::Path, web: &WebInfo) -> std::io::Result<()> {
+    let kept = KeptWeb { port: web.port, token: web.token.clone() };
+    silt_os::write_private(&data_dir.join(KEPT_WEB_FILE), &serde_json::to_vec(&kept).map_err(std::io::Error::other)?)
+}
+
+/// What the daemon before this one left, once: the file goes either way.
+pub(crate) fn take_kept(data_dir: &std::path::Path) -> Option<KeptWeb> {
+    let path = data_dir.join(KEPT_WEB_FILE);
+    let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    let bytes = std::fs::read(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    bytes.filter(|_| age < KEPT_WEB_FOR).and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
 /// A running web UI.
 #[derive(Clone)]
 pub(crate) struct WebInfo {
@@ -119,17 +150,25 @@ fn project_query(project: Option<&std::path::Path>) -> String {
     format!("?project={encoded}")
 }
 
-/// Starts the web server on 127.0.0.1 (`SILT_WEB_PORT`, or any free port).
+/// Starts the web server on 127.0.0.1: where the daemon before this one
+/// served when it `kept` that, else on `SILT_WEB_PORT` or any free port.
 pub(crate) async fn start(
     doors: crate::route::Doors,
     bus: broadcast::Sender<BusEvent>,
     listing: Arc<crate::listing::Listing>,
     themes: Arc<crate::front::Themes>,
+    kept: Option<KeptWeb>,
 ) -> std::io::Result<WebInfo> {
     let port = std::env::var("SILT_WEB_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(0);
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let listener = match &kept {
+        Some(kept) => match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], kept.port))).await {
+            Ok(listener) => listener,
+            Err(_) => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?,
+        },
+        None => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?,
+    };
     let port = listener.local_addr()?.port();
-    let token = uuid::Uuid::new_v4().simple().to_string();
+    let token = kept.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), |kept| kept.token);
     let codes = OneTimeCodes::default();
     let web = Web {
         doors,
@@ -314,9 +353,12 @@ fn api_routes() -> Router<Web> {
         .route("/api/update/check", post(update_check))
         .route("/api/update/start", post(update_start))
         .route("/api/update/restart", post(update_restart))
+        .route("/api/daemon", get(daemon_view))
+        .route("/api/daemon/restart", post(daemon_restart).delete(daemon_restart_cancel))
         .route("/api/models/{id}", delete(model_remove))
         .route("/api/threads/{id}/erase", post(thread_erase))
         .route("/api/workspaces", get(workspaces).put(set_workspaces))
+        .route("/api/credentials", get(credentials))
         .route("/api/design-systems", get(design_systems))
         .route("/api/design-systems/catalog", get(design_catalog))
         .route("/api/design-systems/system", get(design_system))
@@ -393,6 +435,15 @@ fn api_routes() -> Router<Web> {
         .route("/api/asks", get(asks))
         .route("/api/asks/{ask}/stop", post(ask_stop))
         .route("/api/asks/{ask}/take", post(ask_take))
+        .route("/api/research", get(research_list).post(research_start))
+        .route("/api/research/search", get(research_search))
+        .route("/api/research/{id}/approve", post(research_approve))
+        .route("/api/research/{id}/revise", post(research_revise))
+        .route("/api/research/{id}/steer", post(research_steer))
+        .route("/api/research/{id}/synthesize", post(research_synthesize))
+        .route("/api/research/{id}/retry", post(research_retry_worker))
+        .route("/api/research/{id}/stop", post(research_stop))
+        .route("/api/research/{id}/save", post(research_save_to_repo))
         .route("/api/mrs/{id}", get(merge_request))
         .route("/api/mrs/{id}/diff", get(mr_diff_file))
         .route("/api/mrs/{id}/diff/stats", get(mr_diff_stats))
@@ -423,6 +474,9 @@ fn api_routes() -> Router<Web> {
         .route("/api/voice", get(voice_status))
         .route("/api/voice/model", post(voice_model))
         .route("/api/voice/dictate", get(voice_dictate))
+        .route("/api/voice/token", post(voice_token))
+        .route("/api/voice/settings", get(voice_settings).put(set_voice_settings))
+        .route("/api/voice/key", put(set_voice_key))
         .route("/api/lan", get(lan_status).put(lan_turn))
         .route("/api/lan/pair", post(lan_pair))
         .route("/api/lan/asks/{id}", post(lan_answer))
@@ -677,6 +731,94 @@ async fn ask_stop(State(web): State<Web>, Path(id): Path<String>) -> HttpRespons
 
 async fn ask_take(State(web): State<Web>, Path(id): Path<String>) -> HttpResponse {
     ask(&web, Request::AskTake { thread: None, ask: id }).await
+}
+
+async fn research_list(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::ResearchList).await
+}
+
+async fn research_start(State(web): State<Web>, Json(input): Json<silt_research::ResearchStartInput>) -> HttpResponse {
+    ask(&web, Request::ResearchStart { input }).await
+}
+
+#[derive(Deserialize)]
+struct ResearchSearchQuery {
+    #[serde(default)]
+    thread: Option<String>,
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_research_limit")]
+    limit: u32,
+}
+
+fn default_research_limit() -> u32 {
+    8
+}
+
+async fn research_search(State(web): State<Web>, Query(query): Query<ResearchSearchQuery>) -> HttpResponse {
+    ask(&web, Request::ResearchSearch { thread: query.thread, query: query.q, limit: query.limit }).await
+}
+
+async fn research_approve(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    input: Option<Json<silt_research::ResearchApproveInput>>,
+) -> HttpResponse {
+    let input = input.map(|Json(v)| v).unwrap_or_default();
+    ask(&web, Request::ResearchApprove { id, input }).await
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    note: String,
+}
+
+async fn research_revise(State(web): State<Web>, Path(id): Path<String>, Json(body): Json<NoteBody>) -> HttpResponse {
+    ask(&web, Request::ResearchRevise { id, note: body.note }).await
+}
+
+async fn research_steer(State(web): State<Web>, Path(id): Path<String>, Json(body): Json<NoteBody>) -> HttpResponse {
+    ask(&web, Request::ResearchSteer { id, note: body.note }).await
+}
+
+async fn research_synthesize(State(web): State<Web>, Path(id): Path<String>) -> HttpResponse {
+    ask(&web, Request::ResearchSynthesize { id }).await
+}
+
+#[derive(Deserialize)]
+struct RetryWorkerBody {
+    worker: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn research_retry_worker(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    Json(body): Json<RetryWorkerBody>,
+) -> HttpResponse {
+    ask(&web, Request::ResearchRetryWorker { id, worker: body.worker, agent: body.agent, model: body.model }).await
+}
+
+async fn research_stop(State(web): State<Web>, Path(id): Path<String>) -> HttpResponse {
+    ask(&web, Request::ResearchStop { id }).await
+}
+
+#[derive(Deserialize, Default)]
+struct SaveToRepoBody {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn research_save_to_repo(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    body: Option<Json<SaveToRepoBody>>,
+) -> HttpResponse {
+    let path = body.and_then(|Json(b)| b.path);
+    ask(&web, Request::ResearchSaveToRepo { id, path }).await
 }
 
 async fn ask(web: &Web, request: Request) -> HttpResponse {
@@ -1019,18 +1161,112 @@ async fn status(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::Status).await
 }
 
-// The voice routes don't become socket `Request`s: streamed audio has no CLI
-// caller (ADR 0061).
-async fn voice_status(State(web): State<Web>) -> HttpResponse {
-    Json(web.voice.status()).into_response()
+// Audio never becomes a socket `Request`: streamed audio has no CLI caller
+// (ADR 0061). What a take may do is asked of the core, under the rules of
+// its workspace (ADR 0168).
+async fn dictation_plan(web: &Web, at: VoiceWhere, take: bool) -> Result<DictationPlan, Failed> {
+    let plan = answer(web, Request::DictationPlan { thread: at.thread, workspace: at.workspace, take }).await?;
+    serde_json::from_value(plan).map_err(|error| Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() })
 }
 
-async fn voice_model(State(web): State<Web>) -> HttpResponse {
-    Json(web.voice.start_download()).into_response()
+async fn voice_status(State(web): State<Web>, Query(at): Query<VoiceWhere>) -> HttpResponse {
+    match dictation_plan(&web, at, false).await {
+        Ok(plan) => Json(web.voice.status(plan)).into_response(),
+        Err(failed) => failed.into_response(),
+    }
 }
 
-async fn voice_dictate(State(web): State<Web>, upgrade: WebSocketUpgrade) -> HttpResponse {
+async fn voice_model(State(web): State<Web>, Query(at): Query<VoiceWhere>) -> HttpResponse {
+    web.voice.start_download();
+    voice_status(State(web), Query(at)).await
+}
+
+async fn voice_dictate(State(web): State<Web>, Query(at): Query<VoiceWhere>, upgrade: WebSocketUpgrade) -> HttpResponse {
+    let plan = match dictation_plan(&web, at, true).await {
+        Ok(plan) => plan,
+        Err(failed) => return failed.into_response(),
+    };
+    if let Some(why) = plan.refused_local {
+        return Failed { status: StatusCode::FORBIDDEN, message: why }.into_response();
+    }
     upgrade.max_message_size(voice::MOST_FRAME_BYTES).on_upgrade(move |socket| voice::dictate(socket, web.voice))
+}
+
+/// A take through Scribe: a token that works once, minted with the key that
+/// applies where the take is, in the URL the browser opens.
+async fn voice_token(State(web): State<Web>, Json(at): Json<VoiceWhere>) -> HttpResponse {
+    match scribe_take(&web, at).await {
+        Ok(take) => Json(take).into_response(),
+        Err(failed) => failed.into_response(),
+    }
+}
+
+async fn scribe_take(web: &Web, at: VoiceWhere) -> Result<ScribeTake, Failed> {
+    let plan = dictation_plan(web, at, true).await?;
+    let conflict = |message: &str| Failed { status: StatusCode::CONFLICT, message: message.to_owned() };
+    if let Some(why) = plan.refused_elevenlabs {
+        return Err(Failed { status: StatusCode::FORBIDDEN, message: why });
+    }
+    if plan.offline {
+        return Err(conflict("offline: dictation through ElevenLabs is off while this machine is offline"));
+    }
+    let workspace = plan.own_key.then(|| silt_workspace::WorkspaceId::new(&plan.workspace).ok()).flatten();
+    let key = tokio::task::spawn_blocking(move || crate::dictation::key(workspace.as_ref())).await.ok().flatten();
+    let Some(key) = key else {
+        return Err(conflict(if plan.own_key {
+            "no key: add one for this workspace in Settings › Workspaces"
+        } else {
+            "no key: add your ElevenLabs key in Settings › Dictation"
+        }));
+    };
+    let api = crate::scribe::api();
+    let token = crate::scribe::mint(&api, &key).await.map_err(minting_failed)?;
+    let language = crate::dictation::settings(&crate::paths::data_dir()).language;
+    let url = crate::scribe::realtime_url(&api, &token, language.as_deref())
+        .map_err(|message| Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message })?;
+    Ok(ScribeTake { url })
+}
+
+fn minting_failed(error: crate::scribe::MintError) -> Failed {
+    let status = match error {
+        crate::scribe::MintError::Refused => StatusCode::UNPROCESSABLE_ENTITY,
+        crate::scribe::MintError::Unreachable(_) | crate::scribe::MintError::Other { .. } => StatusCode::BAD_GATEWAY,
+    };
+    Failed { status, message: error.to_string() }
+}
+
+async fn voice_settings(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::VoiceSettings).await
+}
+
+async fn set_voice_settings(State(web): State<Web>, Json(settings): Json<VoiceSettings>) -> HttpResponse {
+    ask(&web, Request::SetVoiceSettings { settings }).await
+}
+
+#[derive(Deserialize)]
+struct VoiceKeyBody {
+    #[serde(default)]
+    workspace: Option<String>,
+    /// Forgets the key when unset.
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// Keeps a key once ElevenLabs takes it, or forgets one.
+async fn set_voice_key(State(web): State<Web>, Json(body): Json<VoiceKeyBody>) -> HttpResponse {
+    let key = body.key.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty());
+    let request = Request::SetVoiceKey { workspace: body.workspace, key: key.clone() };
+    if let Some(lan) = &web.lan
+        && let Err(failed) = allowed_for_phone(lan, &request)
+    {
+        return failed.into_response();
+    }
+    if let Some(key) = &key
+        && let Err(error) = crate::scribe::mint(&crate::scribe::api(), key).await
+    {
+        return minting_failed(error).into_response();
+    }
+    ask(&web, request).await
 }
 
 /// The thread listing, sent again only when it may have changed: an
@@ -2420,6 +2656,25 @@ async fn update_restart(State(web): State<Web>) -> HttpResponse {
     }
 }
 
+async fn daemon_view(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::DaemonView).await
+}
+
+#[derive(Deserialize)]
+struct DaemonRestartBody {
+    /// Ends the turns of agents working in it rather than waiting for them.
+    #[serde(default)]
+    now: bool,
+}
+
+async fn daemon_restart(State(web): State<Web>, Json(body): Json<DaemonRestartBody>) -> HttpResponse {
+    ask(&web, Request::DaemonRestart { now: body.now }).await
+}
+
+async fn daemon_restart_cancel(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::DaemonRestartCancel).await
+}
+
 async fn model_remove(State(web): State<Web>, Path(id): Path<String>) -> HttpResponse {
     ask(&web, Request::ModelRemove { model: id }).await
 }
@@ -2434,6 +2689,10 @@ async fn set_chat_settings(State(web): State<Web>, Json(settings): Json<crate::p
 
 async fn workspaces(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::Workspaces).await
+}
+
+async fn credentials(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::Credentials).await
 }
 
 #[derive(Deserialize)]
@@ -3082,10 +3341,13 @@ struct PluginRuleBody {
     field: Option<String>,
     #[serde(default)]
     pattern: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 async fn plugin_rule(State(web): State<Web>, Path(id): Path<String>, Json(body): Json<PluginRuleBody>) -> HttpResponse {
-    ask(&web, Request::PluginRule { id, action: body.action, rule: body.rule, field: body.field, pattern: body.pattern }).await
+    let PluginRuleBody { action, rule, field, pattern, environment } = body;
+    ask(&web, Request::PluginRule { id, action, rule, field, pattern, environment }).await
 }
 
 #[derive(Deserialize)]
@@ -3628,6 +3890,16 @@ mod tests {
         assert_eq!(project_query(None), "");
         assert_eq!(project_query(Some(std::path::Path::new("/home/me/my code/app"))), "?project=/home/me/my%20code/app");
         assert_eq!(project_query(Some(std::path::Path::new("/a&b=c#d"))), "?project=/a%26b%3Dc%23d");
+    }
+
+    #[test]
+    fn the_next_daemon_serves_where_the_last_left_it_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert_eq!(take_kept(dir.path()), None);
+        let kept = KeptWeb { port: 41_843, token: "71c0a86dc2864e0d".to_owned() };
+        silt_os::write_private(&dir.path().join(KEPT_WEB_FILE), &serde_json::to_vec(&kept).expect("encodes")).expect("writes");
+        assert_eq!(take_kept(dir.path()), Some(kept));
+        assert_eq!(take_kept(dir.path()), None);
     }
 
     #[test]

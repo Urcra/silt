@@ -536,7 +536,7 @@ fn own_answer(question: &Question, text: &str) -> String {
 }
 
 pub(crate) fn silt_exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("silt"))
+    silt_os::current_exe().unwrap_or_else(|_| PathBuf::from("silt"))
 }
 
 impl AcpRun {
@@ -820,6 +820,11 @@ impl Core {
         {
             return Err(CoreError::Invalid(computer_off(&workspace.name)));
         }
+        let isolated = thread
+            .and_then(|selector| self.find_thread(selector).ok())
+            .is_some_and(|thread| self.research.role(thread).isolated());
+        // A Deep Research run's own thread reaches only what its part needs (ADR 0164).
+        let reach = if isolated { reach.map(crate::research::isolated_reach) } else { reach };
         if allowed != asked {
             options.preset = allowed;
         }
@@ -906,6 +911,7 @@ impl Core {
     pub(crate) async fn acp_start_placed(&mut self, plan: StartPlan, placed: AgentPlaced) -> Result<String, CoreError> {
         let StartPlan { info, mut options, workspace, attachments, continues, copy_to, reach, place } = plan;
         let AgentPlaced { thread, checkout_id, checkout } = placed;
+        let isolated = self.research.role(thread).isolated();
         if let (Place::Clone { clone, .. }, Some(visibility)) = (&place, options.visibility.clone()) {
             self.register_thread_now(thread).await?;
             self.set_visibility(clone, Some(&thread.to_string()), visibility).await?;
@@ -963,8 +969,14 @@ impl Core {
             reach.is_some(),
             added,
         ));
-        let started_as =
-            RunStart { agent: &info.id, token: &token, workspace: &workspace, local_model: local_model.as_ref(), computer };
+        let started_as = RunStart {
+            agent: &info.id,
+            token: &token,
+            workspace: &workspace,
+            local_model: local_model.as_ref(),
+            computer,
+            isolated,
+        };
         let start = self.agent_start(thread, &checkout, load.as_ref().map(|(_, native)| native.clone()), started_as).await?;
         let presents_plans =
             silt_acp::presents_plans(&info.id) || read_seen(&self.data_dir).get(&info.id).is_some_and(|seen| seen.presents_plans);
@@ -973,7 +985,8 @@ impl Core {
             Some(reach) => self.relayed_for(thread, reach).await?,
             None => Vec::new(),
         };
-        let folders = self.folders_for(thread, &token, workspace.id.as_str());
+        let folders =
+            if isolated { std::collections::BTreeMap::new() } else { self.folders_for(thread, &token, workspace.id.as_str()) };
         let sandbox = reach.map(|reach| AcpSandbox {
             reach: crate::folders::widened(reach, &folders),
             token,
@@ -981,8 +994,9 @@ impl Core {
             workspace: workspace.id.as_str().to_owned(),
             thread: thread.to_string(),
             relayed,
+            isolated,
         });
-        spawn_agent(self.events.clone(), thread, run, info.clone(), self.data_dir.clone(), start, sandbox);
+        spawn_agent(self.events.clone(), thread, run, info.clone(), self.data_dir.clone(), start, Confined { sandbox, isolated });
         self.acp.insert(
             thread,
             AcpRun {
@@ -1073,8 +1087,12 @@ impl Core {
         load: Option<String>,
         run: RunStart<'_>,
     ) -> Result<Start, CoreError> {
-        let mut env: Vec<(String, String)> =
-            run.workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+        // The workspace's variables may hold what a run's isolated thread mustn't see.
+        let mut env: Vec<(String, String)> = if run.isolated {
+            Vec::new()
+        } else {
+            run.workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect()
+        };
         if let Some(model) = run.local_model {
             env.extend(crate::models::claude_env(&self.models.gateway().await?, run.token, model));
         }
@@ -1642,7 +1660,8 @@ impl Core {
     async fn question_asked(&mut self, thread: ThreadId, question: Question) -> Result<(), CoreError> {
         self.flush_acp(thread).await?;
         let input = question_input(&question);
-        self.record_acp(thread, &acp::tool_call(&question_call(question.id), "AskUserQuestion", "other", Some(&input))).await?;
+        self.record_acp(thread, &acp::tool_call(&question_call(question.id), "AskUserQuestion", "other", Some(&input), &[]))
+            .await?;
         self.acp.get_mut(&thread).expect("caller checked").ask_question(question);
         Ok(())
     }
@@ -2064,7 +2083,9 @@ impl Core {
             AcpEvent::Started(Err(error)) => {
                 run.error = Some(error.clone());
                 run.state = AgentState::Error;
-                self.ask_ended_early(thread, format!("it couldn't start: {error}")).await;
+                let why = format!("it couldn't start: {error}");
+                self.ask_ended_early(thread, why.clone()).await;
+                self.research_ended_early(thread, why).await;
             }
             AcpEvent::Login { .. } => unreachable!("handled by acp_event"),
             AcpEvent::Agent(silt_acp::Event::Ready {
@@ -2182,7 +2203,9 @@ impl Core {
             AcpEvent::Agent(silt_acp::Event::SignIn(methods)) => {
                 let name = run.info.name.clone();
                 self.sign_in_needed(thread, methods).await?;
-                self.ask_ended_early(thread, format!("{name} needs you to sign in to it on this machine")).await;
+                let why = format!("{name} needs you to sign in to it on this machine");
+                self.ask_ended_early(thread, why.clone()).await;
+                self.research_ended_early(thread, why).await;
             }
             AcpEvent::Agent(silt_acp::Event::Context { used, size }) => run.context = Some(ContextUse { used, size }),
             AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output }) => {
@@ -2229,7 +2252,8 @@ impl Core {
                 let said = std::mem::take(&mut run.last_said);
                 let stopped = run.stopped;
                 self.questions_dropped(thread).await?;
-                self.ask_turn_ended(thread, &reason, stopped, said).await;
+                self.ask_turn_ended(thread, &reason, stopped, said.clone()).await;
+                self.research_turn_ended(thread, &reason, stopped, said).await;
                 if !signing_in && self.restart_for_folders(thread).await {
                     return Ok(());
                 }
@@ -2252,7 +2276,8 @@ impl Core {
                 }
                 let why = run.error.clone().unwrap_or_else(|| "its agent stopped".to_owned());
                 self.close_agent_session(thread).await?;
-                self.ask_ended_early(thread, why).await;
+                self.ask_ended_early(thread, why.clone()).await;
+                self.research_ended_early(thread, why).await;
             }
         }
         Ok(())
@@ -2301,7 +2326,11 @@ impl Core {
             return Ok(());
         }
         // An asked agent starts with only what it was asked (ADR 0120).
-        let primer = if self.asks.asked_in(thread).is_some() { None } else { self.primer(thread) };
+        let primer = if self.asks.asked_in(thread).is_some() || self.research.is_isolated_thread(thread) {
+            None
+        } else {
+            self.primer(thread)
+        };
         let id = uuid::Uuid::now_v7().simple().to_string();
         self.register_session(NewSession {
             agent: &acp::Acp,
@@ -2369,14 +2398,14 @@ impl Core {
                 run.thought.push_str(&text);
             }
             Update::UserText(_) => {}
-            Update::ToolCall { id, title, kind, input } => {
+            Update::ToolCall { id, title, kind, input, paths } => {
                 run.last_said.clear();
                 run.calls_running.insert(id.clone());
                 run.labels.insert(id.clone(), label_of(&title, &kind, input.as_ref()));
                 run.tool_kinds.insert(id.clone(), kind.clone());
                 run.tool_said.insert(id.clone(), (title.clone(), input.clone()));
                 self.flush_acp(thread).await?;
-                self.record_acp(thread, &acp::tool_call(&id, &title, &kind, input.as_ref())).await?;
+                self.record_acp(thread, &acp::tool_call(&id, &title, &kind, input.as_ref(), &paths)).await?;
             }
             Update::ToolUpdate { id, status, output, title, input, task, images } => {
                 let images = run.images_of(&id, images, matches!(status.as_deref(), Some("completed" | "failed")));
@@ -2674,13 +2703,14 @@ impl Core {
                 self.flush_within(thread).await?;
                 self.acp.get_mut(&thread).expect("caller checked").within = Some((parent, text));
             }
-            Update::ToolCall { id, title, kind, input } => {
+            Update::ToolCall { id, title, kind, input, paths } => {
                 let run = self.acp.get_mut(&thread).expect("caller checked");
                 run.tool_kinds.insert(id.clone(), kind.clone());
                 run.labels.insert(id.clone(), label_of(&title, &kind, input.as_ref()));
                 run.tool_said.insert(id.clone(), (title.clone(), input.clone()));
                 self.flush_within(thread).await?;
-                self.record_acp(thread, &acp::within(&acp::tool_call(&id, &title, &kind, input.as_ref()), &parent)).await?;
+                self.record_acp(thread, &acp::within(&acp::tool_call(&id, &title, &kind, input.as_ref(), &paths), &parent))
+                    .await?;
             }
             Update::ToolUpdate { id, status, output, title, input, task, images } => {
                 let ended = matches!(status.as_deref(), Some("completed" | "failed"));
@@ -2870,9 +2900,12 @@ pub(crate) fn sandboxed(
     let attachments = attachments_dir(data_dir, thread);
     std::fs::create_dir_all(&attachments)?;
     // So is the memory everywhere, which agents read (ADR 0137).
-    let everywhere = silt_agents::memory::everywhere_dir(data_dir);
-    std::fs::create_dir_all(&everywhere)?;
-    read_only.extend([data_dir.join("agents"), data_dir.join("skills"), attachments, everywhere]);
+    read_only.extend([data_dir.join("agents"), data_dir.join("skills"), attachments]);
+    if !sandbox.isolated {
+        let everywhere = silt_agents::memory::everywhere_dir(data_dir);
+        std::fs::create_dir_all(&everywhere)?;
+        read_only.push(everywhere);
+    }
     let prepared = crate::sandbox::prepare(&crate::sandbox::Run {
         data_dir,
         thread: &sandbox.thread,
@@ -2885,7 +2918,8 @@ pub(crate) fn sandboxed(
         env: std::mem::take(&mut start.env),
         given,
         read_only,
-        gateway_credentials: None,
+        // The gateway adds none of the workspace's credentials for a run's isolated thread.
+        gateway_credentials: sandbox.isolated.then(Vec::new),
         relayed: sandbox.relayed.clone(),
     })?;
     let all = prepared.command(&start.program, &start.args);
@@ -2899,13 +2933,22 @@ pub(crate) fn sandboxed(
         tracing::warn!(missing = ?prepared.missing, "credentials the workspace names had no secret to add");
     }
     if !prepared.refused.is_empty() {
-        tracing::warn!(refused = ?prepared.refused, "folders the workspace names were left out of the sandbox");
+        tracing::warn!(refused = ?prepared.refused, "what the workspace names was left out of the sandbox");
+    }
+    if !prepared.expected.is_empty() {
+        tracing::warn!(expected = ?prepared.expected, "credentials the rules expect handed to the agent are missing");
     }
     let handle = tokio::runtime::Handle::current();
     let mut tasks = Vec::new();
     for outside in prepared.outside {
         tasks.push(outside.spawn(&handle)?);
     }
+    // Held until the run's tasks are aborted, as it ends.
+    let copies = prepared.handed;
+    tasks.push(handle.spawn(async move {
+        let _copies = copies;
+        std::future::pending::<()>().await;
+    }));
     Ok(tasks)
 }
 
@@ -3528,6 +3571,16 @@ struct RunStart<'a> {
     /// The computer tools' format, when its rules give it them, and the
     /// most it may reach (ADR 0161).
     computer: Option<(silt_workspace::ComputerProfile, silt_workspace::Desktop)>,
+    /// A Deep Research run's own thread (ADR 0164).
+    isolated: bool,
+}
+
+/// What holds an ACP agent's run in: Silt's sandbox, if it runs in one, and
+/// whether it is a Deep Research run's own thread (ADR 0164), which gets
+/// none of the person's memory either way.
+pub(crate) struct Confined {
+    pub(crate) sandbox: Option<AcpSandbox>,
+    pub(crate) isolated: bool,
 }
 
 /// Silt's sandbox for an ACP agent's run (ADR 0093).
@@ -3539,6 +3592,8 @@ pub(crate) struct AcpSandbox {
     pub(crate) thread: String,
     /// The devices Silt relays to its sandbox.
     pub(crate) relayed: Vec<crate::sandbox::Relayed>,
+    /// A Deep Research run's own thread: no memory, no workspace credentials (ADR 0164).
+    pub(crate) isolated: bool,
 }
 
 /// Where the agent `id` keeps what it remembers of the project at `cwd`,
@@ -3584,8 +3639,9 @@ pub(crate) fn spawn_agent(
     info: AgentInfo,
     data_dir: PathBuf,
     mut start: Start,
-    sandbox: Option<AcpSandbox>,
+    confined: Confined,
 ) {
+    let Confined { sandbox, isolated } = confined;
     tokio::spawn(async move {
         let registry::AgentCommand { program, args, env } = match registry::command(&info, &data_dir).await {
             Ok(command) => command,
@@ -3604,8 +3660,11 @@ pub(crate) fn spawn_agent(
         let mut log = lifecycle::RunLog::new(&info.id, thread, run_secrets(&given, start.mcp.as_ref()), data_dir.clone());
         let inherited = registry::agent_environment(&info.id, &data_dir);
         start.env = inherited.iter().chain(&given).cloned().collect();
-        start.memory = memory_folder(&info.id, &start.env, &start.cwd, &data_dir);
-        start.instructions = everywhere_instructions(&info.id, &data_dir);
+        // What the person's agents remember stays out of a run's isolated thread.
+        if !isolated {
+            start.memory = memory_folder(&info.id, &start.env, &start.cwd, &data_dir);
+            start.instructions = everywhere_instructions(&info.id, &data_dir);
+        }
         // What answers the sandbox's relays, such as its gateway, for as
         // long as the agent runs.
         let mut outside = Vec::new();
@@ -3814,6 +3873,11 @@ mod tests {
             files: Vec::new(),
             size: 1,
             context: 4096,
+            chosen_context: None,
+            kv_cache: silt_llm::KvCache::default(),
+            sampling: silt_llm::Sampling::default(),
+            fit: None,
+            placement: None,
             flags: Vec::new(),
             meta: silt_llm::Meta::default(),
         };

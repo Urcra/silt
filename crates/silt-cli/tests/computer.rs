@@ -783,7 +783,8 @@ fn the_local_agent_sees_and_drives_the_desktop_in_its_models_own_format() {
 
     let log = laptop.agents.join("logs/model-requests.jsonl");
     let requests = || -> Vec<Value> {
-        fs::read_to_string(&log).unwrap_or_default().lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        let lines = fs::read_to_string(&log).unwrap_or_default();
+        lines.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(|line| line["path"] != "start").collect()
     };
     let replied = |thread: &str, start: &str| {
         common::eventually(|| {

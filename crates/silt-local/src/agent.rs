@@ -23,7 +23,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::computer::{self, Computer};
-use crate::conversation::{Call, Conversation, Entry, Image, Message, Offered, Role, is_session_id};
+use crate::conversation::{
+    Call, Conversation, Entry, Image, Measured, Message, Offered, Role, estimate, is_nearly_full, is_session_id, size,
+};
 use crate::model::{Ended, Gateway, Listed};
 use crate::tools::{self, Kind, Leeway, Planned};
 
@@ -47,6 +49,8 @@ struct Session {
     file: PathBuf,
     conversation: Conversation,
     cancel: Option<watch::Sender<bool>>,
+    /// The last request's size, as the model counted it.
+    measured: Option<Measured>,
 }
 
 struct State {
@@ -196,7 +200,7 @@ pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_pr
                     conversation.apply(entry);
                 }
                 let current = conversation.model.clone().unwrap_or_default();
-                let session = Session { cwd: request.cwd, file, conversation, cancel: None };
+                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None };
                 created.lock().expect("lock").sessions.insert(id.clone(), session);
                 responder.respond(
                     NewSessionResponse::new(SessionId::new(id))
@@ -233,7 +237,7 @@ pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_pr
                 let models = listed(gateway.as_ref()).await;
                 let current = chosen(&models, conversation.model.as_deref()).map(|model| model.id.clone()).unwrap_or_default();
                 let mode = conversation.mode.clone().unwrap_or_else(|| FIRST_MODE.to_owned());
-                let session = Session { cwd: request.cwd, file, conversation, cancel: None };
+                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None };
                 loading.lock().expect("lock").sessions.insert(id, session);
                 responder.respond(LoadSessionResponse::new().modes(modes(&mode)).config_options(settings(&models, &current)))
             },
@@ -318,7 +322,7 @@ async fn turn(
     let id = request.session_id.to_string();
     let (said, images) = prompt_of(&request.prompt);
     let said = Message::said(Role::User, said).with_images(images);
-    let (receiver, file, cwd, gateway, computer, conversation) = {
+    let (receiver, file, cwd, gateway, computer, conversation, mut measured) = {
         let mut state = state.lock().expect("lock");
         let (gateway, computer) = (state.gateway.clone(), state.computer.clone());
         let Some(session) = state.sessions.get_mut(&id) else {
@@ -327,7 +331,7 @@ async fn turn(
         let (sender, receiver) = watch::channel(false);
         session.cancel = Some(sender);
         session.conversation.apply(Entry::Said(said.clone()));
-        (receiver, session.file.clone(), session.cwd.clone(), gateway, computer, session.conversation.clone())
+        (receiver, session.file.clone(), session.cwd.clone(), gateway, computer, session.conversation.clone(), session.measured)
     };
     append(&file, &Entry::Said(said)).await.map_err(internal)?;
     let models = listed(gateway.as_ref()).await;
@@ -350,11 +354,18 @@ async fn turn(
     });
     let saying = if desktop.is_some() { Offered::Computer } else { Offered::Tools };
     let session = request.session_id.clone();
+    let room = Room { state, id: &id, file: &file, gateway: &gateway, model: &model, offered: offered.as_ref(), saying };
     let mut conversation = conversation;
     let mut stop = StopReason::EndTurn;
+    let mut retried = false;
     for _ in 0..MOST_STEPS {
+        let mut asked = conversation.request(&model.id, offered.as_ref(), saying, model.vision);
+        if is_nearly_full(estimate(size(&asked), measured), model.context) {
+            conversation = room.make(conversation, measured, false).await?;
+            asked = conversation.request(&model.id, offered.as_ref(), saying, model.vision);
+        }
         let streamed = gateway
-            .stream(&conversation.request(&model.id, offered.as_ref(), saying, model.vision), receiver.clone(), |piece| {
+            .stream(&asked, receiver.clone(), |piece| {
                 if let Some(thought) = &piece.thought {
                     let _ = notify(connection, &session, SessionUpdate::AgentThoughtChunk(text(thought.clone())));
                 }
@@ -363,32 +374,36 @@ async fn turn(
                 }
             })
             .await;
-        let (reply, calls, usage) = match streamed {
-            Ok(Ended::Done { text, calls, usage }) => (text, calls, usage),
-            Ok(Ended::Cancelled { text }) => {
+        let (reply, reasoning, calls, usage) = match streamed {
+            Ok(Ended::Done { text, reasoning, calls, usage }) => (text, reasoning, calls, usage),
+            Ok(Ended::Cancelled { text, reasoning }) => {
                 stop = StopReason::Cancelled;
-                (text, Vec::new(), None)
+                (text, reasoning, Vec::new(), None)
             }
-            Err(why) => {
-                notify(connection, &session, SessionUpdate::AgentMessageChunk(text(format!("The local model failed: {why}"))))?;
+            // The estimate was short: make room, whatever it says, and ask again once.
+            Err(failed) if failed.overflow && !retried => {
+                retried = true;
+                conversation = room.make(conversation, measured, true).await?;
+                continue;
+            }
+            Err(failed) => {
+                notify(
+                    connection,
+                    &session,
+                    SessionUpdate::AgentMessageChunk(text(format!("The local model failed: {failed}"))),
+                )?;
                 break;
             }
         };
-        conversation = keep(state, &id, &file, Message { calls: calls.clone(), ..Message::said(Role::Assistant, reply) }).await?;
+        retried = false;
+        conversation = record(state, &id, &file, Entry::Said(Message::answer(reply, calls.clone(), reasoning))).await?;
         if let Some(usage) = usage {
             let used = usage.prompt + usage.completion;
             notify(connection, &session, SessionUpdate::UsageUpdate(UsageUpdate::new(used, model.context)))?;
-            if conversation.should_compact(used, model.context)
-                && let Some(ask) = conversation.compaction_request(&model.id)
-                && let Ok(summary) = gateway.complete(&ask).await
-            {
-                let compacted = conversation.compacted(summary);
-                append(&file, &compacted).await.map_err(internal)?;
-                if let Some(kept) = state.lock().expect("lock").sessions.get_mut(&id) {
-                    kept.conversation.apply(compacted.clone());
-                }
-                conversation.apply(compacted);
-            }
+            measured = Some(Measured {
+                tokens: used,
+                bytes: size(&conversation.request(&model.id, offered.as_ref(), saying, model.vision)),
+            });
         }
         if calls.is_empty() || stop == StopReason::Cancelled {
             break;
@@ -404,7 +419,7 @@ async fn turn(
             } else {
                 Message::result(&call.id, use_tool(connection, &session, call, &cwd, leeway, receiver.clone()).await?.text)
             };
-            conversation = keep(state, &id, &file, result).await?;
+            conversation = record(state, &id, &file, Entry::Said(result)).await?;
         }
         if *receiver.borrow() {
             stop = StopReason::Cancelled;
@@ -413,14 +428,63 @@ async fn turn(
     }
     if let Some(kept) = state.lock().expect("lock").sessions.get_mut(&id) {
         kept.cancel = None;
+        kept.measured = measured;
     }
     Ok(stop)
 }
 
-/// Keeps a message in the session and its file, and answers with the
+/// What making room in a session's context needs.
+struct Room<'a> {
+    state: &'a Shared,
+    id: &'a str,
+    file: &'a Path,
+    gateway: &'a Gateway,
+    model: &'a Listed,
+    offered: Option<&'a serde_json::Value>,
+    saying: Offered,
+}
+
+impl Room<'_> {
+    /// Makes room in the context: first by cutting old tool results short,
+    /// then by summarizing all but the last few messages, and last by
+    /// cutting the last step's results short too, stopping once there's
+    /// room unless `forced`. Answers with the conversation as it then is.
+    async fn make(
+        &self,
+        mut conversation: Conversation,
+        measured: Option<Measured>,
+        forced: bool,
+    ) -> agent_client_protocol::Result<Conversation> {
+        let roomy = |conversation: &Conversation| {
+            let asked = conversation.request(&self.model.id, self.offered, self.saying, self.model.vision);
+            !forced && !is_nearly_full(estimate(size(&asked), measured), self.model.context)
+        };
+        if let Some(shortened) = conversation.shortening(false) {
+            conversation = record(self.state, self.id, self.file, shortened).await?;
+            if roomy(&conversation) {
+                return Ok(conversation);
+            }
+        }
+        // A summary that fails leaves the conversation as it was; the request after says why, if it fails too.
+        if let Some(ask) = conversation.compaction_request(&self.model.id)
+            && let Ok(summary) = self.gateway.complete(&ask).await
+        {
+            let compacted = conversation.compacted(summary);
+            conversation = record(self.state, self.id, self.file, compacted).await?;
+            if roomy(&conversation) {
+                return Ok(conversation);
+            }
+        }
+        if let Some(shortened) = conversation.shortening(true) {
+            conversation = record(self.state, self.id, self.file, shortened).await?;
+        }
+        Ok(conversation)
+    }
+}
+
+/// Keeps an entry in the session and its file, and answers with the
 /// conversation as it now is.
-async fn keep(state: &Shared, id: &str, file: &Path, message: Message) -> agent_client_protocol::Result<Conversation> {
-    let entry = Entry::Said(message);
+async fn record(state: &Shared, id: &str, file: &Path, entry: Entry) -> agent_client_protocol::Result<Conversation> {
     append(file, &entry).await.map_err(internal)?;
     let mut state = state.lock().expect("lock");
     let session = state.sessions.get_mut(id).ok_or_else(|| Error::invalid_params().data("no such session"))?;

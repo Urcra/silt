@@ -8,7 +8,7 @@ use clap::Subcommand;
 use exn::{Exn, ResultExt};
 use silt_daemon::protocol::{Request, WorkspacesView};
 use silt_proto::view::{RecordLimitView, SetRecordLimit};
-use silt_workspace::{AgentKey, MatchRule, Preset, ServerBinding, Why, Workspace, WorkspaceId, Workspaces};
+use silt_workspace::{AgentKey, DictationEngine, MatchRule, Preset, ServerBinding, Why, Workspace, WorkspaceId, Workspaces};
 
 use crate::CliError;
 use crate::commands::{call, ensure_daemon, fail};
@@ -118,6 +118,9 @@ pub enum WorkspaceCommand {
         /// The page connectors its pages may call, comma-separated, or `any`
         #[arg(long)]
         connectors: Option<String>,
+        /// Where dictation may go: local, elevenlabs, both comma-separated, or `any`
+        #[arg(long, value_parser = parse_dictation)]
+        dictation: Option<Dictation>,
         /// What its sandboxes connect to: none, gateway, full (the default) or host
         #[arg(long)]
         network: Option<String>,
@@ -151,9 +154,12 @@ pub enum WorkspaceCommand {
         /// Its sandboxes get your SSH agent, which signs as you anywhere: on or off
         #[arg(long, value_parser = crate::admin::parse_on_off)]
         ssh_agent: Option<bool>,
-        /// What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent; or `none`
+        /// What may never be handed its sandboxes, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed; or `none`
         #[arg(long)]
         refuse: Option<String>,
+        /// A credential each person is expected to hand its agents, as `<name>=<what it is and where to get it>`; give it again for each, or `none`
+        #[arg(long)]
+        expect_handed: Vec<String>,
         /// Agents' own sandboxes may run inside Silt's: on or off
         #[arg(long, value_parser = crate::admin::parse_on_off)]
         nested: Option<bool>,
@@ -343,6 +349,7 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             isolated,
             home_locked,
             connectors,
+            dictation,
             local_only,
             wide_history,
             network,
@@ -357,6 +364,7 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             docker,
             ssh_agent,
             refuse,
+            expect_handed,
             nested,
             computer,
             computer_profile,
@@ -377,7 +385,9 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             if let Some(sync) = computer_sync_screenshots {
                 policy.computer_sync_screenshots = sync;
             }
-            let policy = &mut workspace.policy;
+            if !expect_handed.is_empty() {
+                policy.expect_handed = parse_expected(&expect_handed)?;
+            }
             let reach = parse_reach(network.as_deref(), devices.as_deref(), refuse.as_deref())?;
             if network.is_some() {
                 policy.network = reach.network;
@@ -486,6 +496,9 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
                     list => Some(list.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect()),
                 };
             }
+            if let Some(Dictation(engines)) = dictation {
+                policy.dictation = engines;
+            }
             Ok(format!("{}'s rules: {}", workspace.name, policy_text(policy)))
         }
         WorkspaceCommand::Env { workspace, variable, unset } => {
@@ -555,6 +568,19 @@ fn expand_home(path: &str) -> String {
     }
 }
 
+/// The engines dictation may use, `None` for any.
+#[derive(Debug, Clone)]
+pub(crate) struct Dictation(pub(crate) Option<BTreeSet<DictationEngine>>);
+
+pub(crate) fn parse_dictation(list: &str) -> Result<Dictation, String> {
+    if matches!(list.trim(), "any" | "") {
+        return Ok(Dictation(None));
+    }
+    let engines =
+        list.split(',').map(str::parse::<DictationEngine>).collect::<Result<_, _>>().map_err(|error| error.to_string())?;
+    Ok(Dictation(Some(engines)))
+}
+
 pub(crate) fn parse_backend(name: &str) -> Result<silt_workspace::Backend, String> {
     silt_workspace::Backend::parse(name).ok_or_else(|| format!("no backend {name:?}: bubblewrap is the only one so far"))
 }
@@ -602,11 +628,28 @@ pub(crate) fn parse_reach(
     };
     let refuse = entries(refuse.unwrap_or_default())
         .map(|name| {
-            silt_workspace::Extra::parse(&name)
-                .ok_or_else(|| fail(format!("nothing called {name} to refuse: ranges, ports, paths, gpu, docker or ssh_agent")))
+            silt_workspace::Extra::parse(&name).ok_or_else(|| {
+                fail(format!("nothing called {name} to refuse: ranges, ports, paths, gpu, docker, ssh_agent or handed"))
+            })
         })
         .collect::<Result<_, _>>()?;
     Ok(ParsedReach { network, devices, refuse })
+}
+
+/// Each `<name>=<about>` a policy expects handed to the agent; `none` for none.
+pub(crate) fn parse_expected(given: &[String]) -> Result<std::collections::BTreeMap<String, String>, Exn<CliError>> {
+    if given.iter().any(|one| one.trim() == "none") {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    given
+        .iter()
+        .map(|one| match one.split_once('=') {
+            Some((name, about)) if !name.trim().is_empty() && !about.trim().is_empty() => {
+                Ok((name.trim().to_owned(), about.trim().to_owned()))
+            }
+            _ => Err(fail(format!("give --expect-handed as <name>=<what it is and where to get it>, not {one:?}"))),
+        })
+        .collect()
 }
 
 fn server_text(workspace: &Workspace) -> String {
@@ -678,6 +721,16 @@ fn policy_text(policy: &silt_workspace::Policy) -> String {
     }
     if policy.refuse_screenshot_sync {
         parts.push("screenshots never synced".into());
+    }
+    for (name, about) in &policy.expect_handed {
+        parts.push(format!("expects {name} handed to the agent ({about})"));
+    }
+    if let Some(engines) = &policy.dictation {
+        parts.push(if engines.is_empty() {
+            "no dictation".to_owned()
+        } else {
+            format!("dictation {} only", engines.iter().map(|engine| engine.key()).collect::<Vec<_>>().join(", "))
+        });
     }
     if let Some(connectors) = &policy.connectors {
         parts.push(if connectors.is_empty() {

@@ -1,13 +1,16 @@
 //! GraphQL API, shipped with Silt (ADR 0104): queries and mutations to an
 //! API the person sets up per environment. Silt reads each document, so a
-//! mutation can't pass as a query, and a data rule refuses what selects or
-//! carries location.
+//! mutation can't pass as a query, rules match the root fields the server
+//! runs rather than the name the client gave the operation, and a data rule
+//! refuses what selects or carries location.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use silt_access::DataClass;
+use silt_access::{DataClass, OperationKind};
 use silt_plugin_api::http::{Request, send};
-use silt_plugin_api::{Block, Call, Card, Context, Effect, Output, Plugin, Tone, Tool, Value, host, json, serde_json};
+use silt_plugin_api::{
+    Block, Call, Card, Context, Effect, FieldValue, Output, Plugin, Tone, Tool, Value, host, json, serde_json,
+};
 
 struct Graphql;
 
@@ -99,7 +102,7 @@ impl Plugin for Graphql {
                 action: "query".into(),
                 fields: BTreeMap::from([
                     ("environment".into(), environment.into()),
-                    ("operation".into(), "introspection".into()),
+                    ("root_field".into(), FieldValue::from(BTreeSet::from(["__schema".to_owned()]))),
                 ]),
                 card: Card {
                     title: format!("Fetch {environment}'s schema"),
@@ -121,6 +124,16 @@ impl Plugin for Graphql {
             (other, _) => return Err(format!("no tool {other}")),
         };
         let kept_schema = schema(environment);
+        if let Some(schema) = &kept_schema {
+            schema.check_changes(&classified).map_err(|why| format!("{environment}: {why}"))?;
+        }
+        // What the server runs: rules match these, never the operation's name,
+        // which the client chooses.
+        let roots = if action == "mutate" {
+            classified.changed()
+        } else {
+            classified.roots.get(&OperationKind::Query).cloned().unwrap_or_default()
+        };
         for class in kept() {
             let by_schema = match &kept_schema {
                 Some(schema) => schema.finding(class, query)?,
@@ -132,8 +145,14 @@ impl Plugin for Graphql {
         }
         let url = endpoint(environment)?;
         let body = body(input)?;
-        let mut blocks =
-            vec![Block::Fields { pairs: vec![("Environment".into(), environment.into()), ("Endpoint".into(), url.clone())] }];
+        let mut pairs = vec![("Environment".into(), environment.into()), ("Endpoint".into(), url.clone())];
+        let runs = roots.iter().cloned().collect::<Vec<_>>().join(", ");
+        pairs.push((if action == "mutate" { "Changes" } else { "Reads" }.into(), runs));
+        let operation = input.get("operation").and_then(Value::as_str).filter(|operation| !operation.is_empty());
+        if let Some(operation) = operation {
+            pairs.push(("Operation name".into(), operation.into()));
+        }
+        let mut blocks = vec![Block::Fields { pairs }];
         blocks.push(Block::Code { label: "Document".into(), text: query.into() });
         if let Some(variables) = input.get("variables").filter(|variables| !variables.is_null()) {
             blocks.push(Block::Code {
@@ -144,10 +163,9 @@ impl Plugin for Graphql {
         if action == "mutate" {
             blocks.push(Block::Note { tone: Tone::Warn, text: "Sent once, exactly as shown.".into() });
         }
-        let operation = input.get("operation").and_then(Value::as_str).unwrap_or("").to_owned();
         Ok(Call {
             action: action.into(),
-            fields: BTreeMap::from([("environment".into(), environment.into()), ("operation".into(), operation)]),
+            fields: BTreeMap::from([("environment".into(), environment.into()), ("root_field".into(), roots.into())]),
             card: Card { title: format!("{} {environment}", if action == "mutate" { "Mutate" } else { "Query" }), blocks },
             effects: vec![Effect::Http {
                 method: "POST".into(),

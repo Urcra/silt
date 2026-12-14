@@ -19,7 +19,7 @@ import { Button, Dialog, Icon, Input, Menu, Select, Skeleton, Tag, toast } from 
 import { Link } from '@tanstack/react-router'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { Page } from './Page'
-import { AgentToggles, PresetSteps, SandboxedCap } from './PolicyControls'
+import { AgentToggles, EngineToggles, PresetSteps, SandboxedCap } from './PolicyControls'
 
 /** Sends an org change and refreshes what depends on it. */
 function useOrgChange() {
@@ -120,6 +120,18 @@ function OrgPolicyForm({ org }: { org: OrgInfo }) {
           }}
           placeholder="any"
           className="h-8 self-start rounded-sm border border-line bg-surface-1 px-2 text-xs text-fg-1"
+        />
+        <span className="flex flex-col">
+          <span>Dictation</span>
+          <span className="text-2xs text-fg-2">
+            Where members' voices may go when they dictate in {org.name}'s projects; none chosen allows any
+          </span>
+        </span>
+        <EngineToggles
+          label={`${org.name} allows`}
+          value={policy.dictation ?? []}
+          onChange={(engines) => set({ dictation: engines.length > 0 ? engines : null })}
+          disabled={!owns}
         />
         {(
           [
