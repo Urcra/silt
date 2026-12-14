@@ -322,23 +322,32 @@ impl Core {
         }
         let root = self.families.root(&family).map(ToOwned::to_owned);
         let (early, mut read_early) = tokio::sync::mpsc::unbounded_channel();
-        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits, Some(early));
+        let mut answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits, Some(early));
         let events = self.events.clone();
-        let early_events = self.events.clone();
+        let send_early = move |read: crate::history::EarlyRead| {
+            let event = match read {
+                crate::history::EarlyRead::Histories(histories) if histories.is_empty() => return,
+                crate::history::EarlyRead::Histories(histories) => Event::EarlyHistories { family, histories },
+                crate::history::EarlyRead::Comments { comments, version } => Event::EarlyComments { family, comments, version },
+            };
+            let _ = events.send(event);
+        };
+        let events = self.events.clone();
+        // One task, so what was read early always reaches the core before the
+        // family it was read from: the loader sends it all before answering,
+        // and a family held first had the early reads dropped (#873).
         tokio::spawn(async move {
-            while let Some(read) = read_early.recv().await {
-                let event = match read {
-                    crate::history::EarlyRead::Histories(histories) if histories.is_empty() => continue,
-                    crate::history::EarlyRead::Histories(histories) => Event::EarlyHistories { family, histories },
-                    crate::history::EarlyRead::Comments { comments, version } => {
-                        Event::EarlyComments { family, comments, version }
-                    }
-                };
-                let _ = early_events.send(event);
+            let answered = loop {
+                tokio::select! {
+                    biased;
+                    Some(read) = read_early.recv() => send_early(read),
+                    answered = &mut answer => break answered,
+                }
+            };
+            while let Ok(read) = read_early.try_recv() {
+                send_early(read);
             }
-        });
-        tokio::spawn(async move {
-            let loaded = answer.await.unwrap_or_else(|_| Fetched {
+            let loaded = answered.unwrap_or_else(|_| Fetched {
                 result: Err(CoreError::Invalid("the loader stopped".into())),
                 histories: Vec::new(),
             });
