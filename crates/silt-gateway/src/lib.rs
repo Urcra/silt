@@ -141,12 +141,13 @@ impl Gateway {
         addresses: Arc<[SocketAddr]>,
     ) {
         let Ok(leaf) = self.ca.leaf(&host) else { return };
-        let mut config = match rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-        {
-            Ok(builder) => builder.with_no_client_auth().with_cert_resolver(Arc::new(Fixed(leaf))),
-            Err(_) => return,
-        };
+        let mut config =
+            match rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+            {
+                Ok(builder) => builder.with_no_client_auth().with_cert_resolver(Arc::new(Fixed(leaf))),
+                Err(_) => return,
+            };
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let Ok(tls) = tokio_rustls::TlsAcceptor::from(Arc::new(config)).accept(client).await else { return };
         let gateway = self.clone();
@@ -344,10 +345,10 @@ fn upstream_config(root: Option<rustls::pki_types::CertificateDer<'static>>) -> 
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
     }
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap_or_else(|_| {
-            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .expect("TLS 1.3")
         });
