@@ -180,6 +180,8 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
     core.defers_files = true;
     core.tell_front();
     core.queue_index_pending();
+    // Before the network listener, which would start the web UI anywhere.
+    front.resume_web().await;
     core.start_lan_if_wanted().await;
     let _ = events.send(Event::Compact);
     let stopping = Arc::new(AtomicBool::new(false));
@@ -240,6 +242,7 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         if let Err(error) = core.store.checkpoint().await {
             warn!(%error, "could not copy the WAL into the database");
         }
+        core.front.keep_web();
         remove_sockets(socket, data_dir);
         Running::stopped(data_dir);
         info!(up_s = started.elapsed().as_secs(), "daemon stopped");

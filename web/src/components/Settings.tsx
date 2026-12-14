@@ -21,6 +21,7 @@ import { TextLayoutSettings } from './TextLayout'
 import { ThemeSettings } from './Themes'
 import { AddProjectPage, Projects } from './Projects'
 import { UpdatesSettings } from './Updates'
+import { DaemonsSettings } from './Daemons'
 import { NetworkSettingsSection } from './Network'
 import { MemorySettings } from './Memory'
 import { StorageSettings } from './Storage'
@@ -56,6 +57,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       { id: 'appearance', label: 'Appearance' },
       { id: 'text', label: 'Text and layout' },
       ...(hosted() ? [] : [{ id: 'update', label: 'Updates' }]),
+      ...(hosted() ? [] : [{ id: 'daemons', label: 'Daemons' }]),
       ...(hosted() ? [] : [{ id: 'network', label: 'Network' }]),
       ...(hosted() ? [] : [{ id: 'storage', label: 'Storage' }]),
       ...(hosted() ? [] : [{ id: 'logs', label: 'Logs' }]),
@@ -417,6 +419,7 @@ export function Settings() {
     appearance: <Appearance />,
     text: <TextLayoutSettings />,
     update: <UpdatesSettings />,
+    daemons: <DaemonsSettings />,
     network: <NetworkSettingsSection />,
     storage: <StorageSettings />,
     logs: <LogsSettings />,

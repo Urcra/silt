@@ -118,6 +118,21 @@ pub fn forget_cached(file: &fs::File) -> io::Result<bool> {
     }
 }
 
+/// Where this program is installed, to run it again. Linux names a program
+/// replaced since it started `<path> (deleted)`, which no longer exists;
+/// what's at `<path>` now is the build installed over it, and running that
+/// is what installing asked for.
+pub fn current_exe() -> io::Result<PathBuf> {
+    std::env::current_exe().map(installed)
+}
+
+fn installed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|text| text.strip_suffix(" (deleted)")) {
+        Some(path) if cfg!(target_os = "linux") => PathBuf::from(path),
+        _ => exe,
+    }
+}
+
 /// Makes a rename into `dir` durable, as a directory's fsync does on Unix.
 /// Windows can't open a directory as a file, and NTFS journals renames
 /// itself, so there it does nothing.
@@ -429,6 +444,14 @@ pub fn needs_polling(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_replaced_since_it_started_runs_again_from_where_it_was_installed() {
+        let replaced = installed(PathBuf::from("/home/me/.cargo/bin/silt (deleted)"));
+        let expected = if cfg!(target_os = "linux") { "/home/me/.cargo/bin/silt" } else { "/home/me/.cargo/bin/silt (deleted)" };
+        assert_eq!(replaced, PathBuf::from(expected));
+        assert_eq!(installed(PathBuf::from("/usr/bin/silt")), PathBuf::from("/usr/bin/silt"));
+    }
 
     #[test]
     fn this_process_says_what_it_uses() {

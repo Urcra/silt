@@ -2554,6 +2554,29 @@ snapshot_files: number, snapshot_bytes: number, };
 
 export type Eviction = { blobs: number, bytes: number, used: number, budget: number, };
 
+export type DaemonView = { 
+/**
+ * Its build, as `silt --version` says it.
+ */
+version: string, exe: string | null, started_ms: number, 
+/**
+ * An install replaced its program since it started.
+ */
+replaced: boolean, 
+/**
+ * The build installed over it, as that program's `silt --version`
+ * says, when it answers.
+ */
+installed: string | null, working: number, 
+/**
+ * It restarts once no agent works in it.
+ */
+restart_waiting: boolean, 
+/**
+ * Where it writes its log, which says why one didn't start.
+ */
+log: string, };
+
 export type LogsView = { 
 /**
  * The runs the kept files hold.

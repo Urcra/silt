@@ -507,8 +507,12 @@ test('devices and pairing a phone', async ({ page }) => {
   })
   // Through the server, from anywhere (ADR 0028), beside pairing on this network (ADR 0112).
   await page.getByRole('button', { name: 'Through your server' }).click()
+  // Where the click left the page and the mouse differs between machines.
+  await page.mouse.move(0, 0)
   await shoot(page, 'devices-server', async (shown) => {
-    await expect(shown.getByRole('region', { name: 'pair a phone' })).toBeVisible()
+    const pair = shown.getByRole('region', { name: 'pair a phone' })
+    await expect(pair).toBeVisible()
+    await pair.evaluate((region) => region.scrollIntoView({ block: 'start' }))
   })
 })
 

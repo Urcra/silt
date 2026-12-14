@@ -147,6 +147,7 @@ impl Request {
             | Self::Models { .. }
             | Self::ChatSettings { .. }
             | Self::Update { .. }
+            | Self::DaemonView { .. }
             | Self::Plugins { .. }
             | Self::PluginActivity { .. }
             | Self::LanPush { .. } => Read,
@@ -331,6 +332,8 @@ impl Request {
             | Self::DismissLargeScan { .. }
             | Self::WarnAgain { .. }
             | Self::Shutdown { .. }
+            | Self::DaemonRestart { .. }
+            | Self::DaemonRestartCancel { .. }
             | Self::LanStatus { .. }
             | Self::LanTurn { .. }
             | Self::LanPair { .. }

@@ -1937,6 +1937,19 @@ impl Core {
                 self.front.restart_when_idle(exe);
                 Response::ok(())
             }
+            Request::DaemonView => {
+                self.tell_front();
+                let front = self.front.clone();
+                return answer_later(reply, Ok(async move { Ok::<_, CoreError>(front.daemon_view().await) }));
+            }
+            Request::DaemonRestart { now } => {
+                self.tell_front();
+                to_response(self.front.daemon_restart(now))
+            }
+            Request::DaemonRestartCancel => {
+                self.front.cancel_restart();
+                Response::ok(())
+            }
             Request::AgentHomes => Response::ok(crate::front::agent_homes()),
             Request::LongestEvents { reset } => Response::ok(self.front.longest_events(reset)),
             Request::StartSession { cwd, agent, session_id, isolated, existing, cloud } => {
