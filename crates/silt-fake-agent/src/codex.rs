@@ -1,5 +1,7 @@
 //! A stand-in for Codex and its forks: picks its own id and writes a
-//! rollout under its home's `sessions`. `-c` settings go to the home's
+//! rollout under its home's `sessions`, in the paginated history Codex
+//! writes since 0.175: each record numbered by its `ordinal`, the prompt as
+//! an `item_completed` `UserMessage` item. `-c` settings go to the home's
 //! `last-config`; `resume <id>` finds that rollout again.
 //!
 //! `exec --cloud --json` stands in for a Codex Cloud thread (ADR 0218): it
@@ -74,7 +76,7 @@ pub fn run(fork: &Fork) -> Step {
         &rollout,
         now,
         "session_meta",
-        &json!({"id": id, "timestamp": now.rfc3339(), "cwd": cwd, "originator": "codex_cli_rs", "cli_version": "0.163.0", "source": "cli"}),
+        &json!({"id": id, "timestamp": now.rfc3339(), "cwd": cwd, "originator": "codex_cli_rs", "cli_version": "0.177.4", "source": "cli", "history_mode": "paginated"}),
     )?;
     line(
         &rollout,
@@ -86,7 +88,8 @@ pub fn run(fork: &Fork) -> Step {
 }
 
 fn line(rollout: &Path, now: Utc, kind: &str, payload: &Value) -> Step {
-    append(rollout, &format!("{}\n", json!({"timestamp": now.rfc3339(), "type": kind, "payload": payload})))
+    let ordinal = read(rollout).lines().count();
+    append(rollout, &format!("{}\n", json!({"timestamp": now.rfc3339(), "ordinal": ordinal, "type": kind, "payload": payload})))
 }
 
 fn turn(rollout: &Path, now: Utc, cwd: &Path, said: &str, call: &str, added: &str, fork: &Fork) -> Step {
@@ -99,7 +102,12 @@ fn turn(rollout: &Path, now: Utc, cwd: &Path, said: &str, call: &str, added: &st
         "response_item",
         &json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": said}]}),
     )?;
-    line(rollout, now, "event_msg", &json!({"type": "user_message", "message": said}))?;
+    line(
+        rollout,
+        now,
+        "event_msg",
+        &json!({"type": "item_completed", "turn_id": "t", "item": {"type": "UserMessage", "id": format!("item-{call}"), "content": [{"type": "text", "text": said, "text_elements": []}]}}),
+    )?;
     line(
         rollout,
         now,
@@ -114,6 +122,12 @@ fn turn(rollout: &Path, now: Utc, cwd: &Path, said: &str, call: &str, added: &st
         now,
         "response_item",
         &json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": done}]}),
+    )?;
+    line(
+        rollout,
+        now,
+        "event_msg",
+        &json!({"type": "item_completed", "turn_id": "t", "item": {"type": "AgentMessage", "id": format!("item-{call}-done"), "content": [{"type": "Text", "text": done}]}}),
     )?;
     line(rollout, now, "event_msg", &json!({"type": "task_complete", "turn_id": "t", "last_agent_message": done}))
 }
