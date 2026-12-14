@@ -1158,6 +1158,12 @@ Called by agent hooks; reads the hook input on stdin
 - `--agent <AGENT>`: The agent whose hook format the input and output use
 - `<EVENT>`
 
+### `silt agy-status`
+
+Antigravity's status line for a remote conversation Silt starts: keeps the conversation's id and state from agy's JSON on stdin
+
+- `<FILE>`
+
 ### `silt reference`
 
 Print the command-line reference in Markdown, for the docs site

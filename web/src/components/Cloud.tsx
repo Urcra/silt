@@ -1,21 +1,130 @@
-// Claude Code cloud sessions, started and steered through the person's own
-// `claude` on the machine serving the app (ADR 0040).
+// Cloud sessions, started through the person's own CLI on the machine
+// serving the app: Claude Code's, which Silt also steers (ADR 0040), and
+// Antigravity's Remote Agents (ADR 0216).
 
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useState } from 'react'
-import { api, type ThreadSummary } from '../api'
+import { api, type CloudLaunch, type ThreadSummary } from '../api'
+import { AGENT_NAME, type CloudChoice } from '../cloud'
 import { useNow } from '../now'
 import { projectName } from '../projects'
 import { keys, message } from '../query'
 import { hosted } from '../served'
 import { ago } from '../time'
 import { Button, Dot, Icon, toast } from '../ui'
+import { CHIP, ChipSelect } from './ChipSelect'
+
+/** The chips beside Cloud: whose cloud, and for Antigravity, the remote project. */
+export function CloudPicker({ value, onChange }: { value: CloudChoice; onChange: (next: CloudChoice) => void }) {
+  return (
+    <>
+      <ChipSelect
+        label="cloud"
+        prefix="on"
+        value={value.on}
+        onChange={(on) =>
+          onChange({
+            ...value,
+            on: on === 'antigravity' ? 'antigravity' : 'claude',
+          })
+        }
+        options={[
+          { id: 'claude', name: 'Claude Code' },
+          { id: 'antigravity', name: 'Antigravity' },
+        ]}
+      />
+      {value.on === 'antigravity' && (
+        <ChipSelect
+          label="remote project"
+          prefix="in"
+          value={value.project}
+          onChange={(project) =>
+            onChange({
+              ...value,
+              project: project === 'new' || project === 'named' ? project : 'default',
+            })
+          }
+          options={[
+            { id: 'default', name: "this machine's project" },
+            { id: 'new', name: 'a new project' },
+            { id: 'named', name: 'a project I name…' },
+          ]}
+        />
+      )}
+      {value.on === 'antigravity' && value.project === 'named' && (
+        <label className={CHIP}>
+          <span className="sr-only">remote project name or id</span>
+          <input
+            value={value.name}
+            onChange={(event) => onChange({ ...value, name: event.target.value })}
+            placeholder="project name or id"
+            className="w-36 bg-transparent font-mono text-xs text-fg-1 placeholder:text-fg-3 focus:outline-none"
+          />
+        </label>
+      )}
+    </>
+  )
+}
+
+/** What a start that takes a while says while it runs. */
+export function CloudStarting({ choice }: { choice: CloudChoice }) {
+  if (choice.on !== 'antigravity') return null
+  return (
+    <p className="mt-1 px-0.5 text-xs text-fg-2">
+      Starting <code className="font-mono">agy --remote-agent</code> in a terminal Silt keeps for it, up to a minute and a half.
+      Silt never types into it, so it never answers agy's prompts for you.
+    </p>
+  )
+}
+
+/** A launch Silt can't record: how to continue it, and why it isn't a thread. */
+function RemoteConversation({ launch }: { launch: CloudLaunch }) {
+  const command = launch.resume ?? ''
+  return (
+    <>
+      {command && (
+        <span className="flex min-w-0 basis-full flex-wrap items-center gap-2 text-xs">
+          <span className="text-fg-2">Continue in your terminal</span>
+          <code className="max-w-full min-w-0 truncate rounded-sm border border-line bg-bg px-2 py-0.5 font-mono text-2xs text-fg-1 select-all md:max-w-[420px]">
+            {command}
+          </code>
+          <button
+            type="button"
+            className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-xs text-fg-2 hover:bg-surface-2 max-md:min-h-11"
+            onClick={() => {
+              void navigator.clipboard?.writeText(command).then(
+                () => toast('Command copied', 'ok'),
+                () => undefined,
+              )
+            }}
+          >
+            <Icon name="copy" className="h-3 w-3" />
+            Copy
+          </button>
+        </span>
+      )}
+      {launch.warnings.map((warning) => (
+        <span key={warning} className="flex basis-full items-start gap-1.5 text-xs text-warn-fg">
+          <Icon name="alert" className="mt-px h-3.5 w-3.5 shrink-0" />
+          {warning}
+        </span>
+      ))}
+      <span className="basis-full text-xs text-fg-2">
+        Not recorded: Antigravity keeps a remote conversation's transcript in its cloud, out of Silt's reach for now.
+      </span>
+    </>
+  )
+}
 
 /** The cloud sessions started from this machine, each linked to its thread once one records it. */
 export function CloudLaunches() {
   const now = useNow()
-  const launches = useQuery({ queryKey: keys.cloudLaunches, queryFn: api.cloudLaunches, enabled: !hosted() })
+  const launches = useQuery({
+    queryKey: keys.cloudLaunches,
+    queryFn: api.cloudLaunches,
+    enabled: !hosted(),
+  })
   if (!launches.data?.length) return null
   return (
     <section aria-labelledby="cloud-sessions" className="flex flex-col gap-1.5">
@@ -23,28 +132,46 @@ export function CloudLaunches() {
         Cloud sessions
       </h2>
       <ul className="flex flex-col gap-1.5">
-        {[...launches.data].reverse().map((launch) => (
-          <li
-            key={launch.id}
-            className="flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded-md border border-line bg-elevated px-3 py-2 text-sm"
-          >
-            <Dot tone={launch.thread ? 'ok' : 'warn'} />
-            {launch.thread ? (
-              <Link to="/t/$id" params={{ id: launch.thread }} className="min-w-0 flex-1 truncate text-fg-1 hover:text-accent-fg">
-                {launch.task}
-              </Link>
-            ) : (
-              <span className="min-w-0 flex-1 truncate">{launch.task}</span>
-            )}
-            <span className="font-mono text-2xs text-fg-2">
-              {projectName(launch.repo)} · {launch.thread ? 'recording' : 'waiting for its thread'} ·{' '}
-              <span data-volatile>{ago(launch.started_ms, now)}</span>
-            </span>
-            <a href={launch.url} target="_blank" rel="noreferrer" className="text-2xs text-accent-fg">
-              claude.ai
-            </a>
-          </li>
-        ))}
+        {[...launches.data].reverse().map((launch) => {
+          const remote = launch.agent === 'antigravity'
+          const state = remote ? null : launch.thread ? 'recording' : 'waiting for its thread'
+          return (
+            <li
+              key={launch.id}
+              className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md border border-line bg-elevated px-3 py-2 text-sm"
+            >
+              <Dot tone={launch.thread || (remote && launch.warnings.length === 0) ? 'ok' : 'warn'} />
+              {launch.thread ? (
+                <Link
+                  to="/t/$id"
+                  params={{ id: launch.thread }}
+                  className="min-w-0 flex-1 truncate text-fg-1 hover:text-accent-fg"
+                >
+                  {launch.task}
+                </Link>
+              ) : (
+                <span className="min-w-0 flex-1 truncate">{launch.task}</span>
+              )}
+              <span className="font-mono text-2xs text-fg-2 max-md:basis-full">
+                {[
+                  projectName(launch.repo),
+                  AGENT_NAME[launch.agent],
+                  launch.project ?? (remote ? "this machine's project" : null),
+                  state,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}{' '}
+                · <span data-volatile>{ago(launch.started_ms, now)}</span>
+              </span>
+              {launch.url && (
+                <a href={launch.url} target="_blank" rel="noreferrer" className="text-2xs text-accent-fg">
+                  {new URL(launch.url).host}
+                </a>
+              )}
+              {remote && <RemoteConversation launch={launch} />}
+            </li>
+          )
+        })}
       </ul>
     </section>
   )
