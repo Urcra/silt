@@ -5366,8 +5366,11 @@ mod tests {
     }
 
     /// The most memory this process held at once since `reset_peak`, where
-    /// the system says.
+    /// the system says, and only when the test has the process to itself, as
+    /// nextest runs each: under `cargo test` it counts every test running
+    /// beside it.
     fn peak_memory() -> Option<u64> {
+        std::env::var_os("NEXTEST")?;
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
         Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)

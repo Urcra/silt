@@ -1893,10 +1893,12 @@ mod tests {
     async fn counts_kept_in_the_store_are_read_rather_than_the_texts_after_a_restart() {
         let dir = tempfile::tempdir().expect("dir");
         let store = silt_store::Store::open(dir.path()).await.expect("opens");
+        // Ids of its own: the counts held in memory are the process's, and
+        // other tests count other texts at the same time.
         let base = |byte: u8| Base::Git(GitOid([byte; 20]));
         let mut texts: HashMap<Base, String> = HashMap::new();
-        texts.insert(base(1), "one\ntwo\nthree\n".into());
-        texts.insert(base(2), "one\n2\nthree\nfour".into());
+        texts.insert(base(11), "one\ntwo\nthree\n".into());
+        texts.insert(base(12), "one\n2\nthree\nfour".into());
         let change = |old: u8, new: u8| ChangeToRead {
             change: FileChange {
                 inode: None,
@@ -1914,11 +1916,12 @@ mod tests {
             old: Some(FileView::GitText(GitOid([old; 20]))),
             new: Some(FileView::GitText(GitOid([new; 20]))),
         };
-        let counted = counted_stats(vec![change(1, 2)], &mut texts, Some(store.diff_counts()));
+        let counted = counted_stats(vec![change(11, 12)], &mut texts, Some(store.diff_counts()));
         counts_written();
-        // A restart: nothing held in memory.
-        COUNTED.lock().expect("not poisoned").clear();
-        let again = counted_stats(vec![change(1, 2)], &mut Unreadable, Some(store.diff_counts()));
+        // A restart: none of its counts held in memory.
+        let ours = [Some(base(11)), Some(base(12))];
+        COUNTED.lock().expect("not poisoned").retain(|(old, new), _| !ours.contains(old) && !ours.contains(new));
+        let again = counted_stats(vec![change(11, 12)], &mut Unreadable, Some(store.diff_counts()));
         assert_eq!(again, counted);
         assert_eq!((again[0].added, again[0].removed), (2, 1));
     }
@@ -1928,8 +1931,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = silt_store::Store::open(dir.path()).await.expect("opens");
         let mut texts: HashMap<Base, String> = HashMap::new();
-        texts.insert(Base::Git(GitOid([1; 20])), "one\n".into());
-        texts.insert(Base::Git(GitOid([2; 20])), "one\ntwo\n".into());
+        texts.insert(Base::Git(GitOid([21; 20])), "one\n".into());
+        texts.insert(Base::Git(GitOid([22; 20])), "one\ntwo\n".into());
         let change = ChangeToRead {
             change: FileChange {
                 inode: None,
@@ -1944,8 +1947,8 @@ mod tests {
                 new_unrecorded: None,
                 not_kept: None,
             },
-            old: Some(FileView::GitText(GitOid([1; 20]))),
-            new: Some(FileView::GitText(GitOid([2; 20]))),
+            old: Some(FileView::GitText(GitOid([21; 20]))),
+            new: Some(FileView::GitText(GitOid([22; 20]))),
         };
         let sides = change.bases().expect("both are bases");
         // Held until this thread lets go of it, as a write of a side's own
@@ -1967,9 +1970,9 @@ mod tests {
     fn a_file_counted_once_is_counted_the_same_from_its_bases_without_reading_them() {
         let base = |byte: u8| Base::Git(GitOid([byte; 20]));
         let mut texts: HashMap<Base, String> = HashMap::new();
-        texts.insert(base(1), "one\ntwo\nthree\n".into());
-        texts.insert(base(2), "one\n2\nthree\nfour".into());
-        texts.insert(base(3), "x".into());
+        texts.insert(base(31), "one\ntwo\nthree\n".into());
+        texts.insert(base(32), "one\n2\nthree\nfour".into());
+        texts.insert(base(33), "x".into());
         let change = |old: Option<u8>, new: Option<u8>, paths: (&str, &str)| ChangeToRead {
             change: FileChange {
                 inode: None,
@@ -1988,7 +1991,7 @@ mod tests {
             new: new.map(|byte| FileView::GitText(GitOid([byte; 20]))),
         };
         // Added, removed, changed, and moved unchanged.
-        for (old, new) in [(None, Some(3)), (Some(1), None), (Some(1), Some(2)), (Some(2), Some(2))] {
+        for (old, new) in [(None, Some(33)), (Some(31), None), (Some(31), Some(32)), (Some(32), Some(32))] {
             let first = counted_stats(vec![change(old, new, ("src/a.rs", "src/a.rs"))], &mut texts, None).remove(0);
             assert_eq!(first, diff_stat(&change(old, new, ("src/a.rs", "src/a.rs")).read(&mut texts)));
             // The same bases under other paths: their header differs, nothing else.
