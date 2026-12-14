@@ -1,0 +1,1 @@
+- `silt tui` answers an agent's permission asks (`1`–`9` for its options, `tab` for the next waiting ask, `esc` to leave it for later), shows how many threads need you in the top bar and list, starts new threads (`ctrl+n`), and forks threads from the latest state or a chosen turn (`F`).
