@@ -22,7 +22,7 @@ Live multiplayer comes last.
 - **M21: Desktop app.** A Tauri 2 app around the web UI, with a tray and native notifications ([ADR 0041](docs/adr/0041-the-desktop-app.md)).
 - **M22: Capture you can rely on.** An agent CLI's format change shows up in CI before anyone hits it, and never costs a session.
 - **M28: Windows,** natively and in WSL, then **M25: macOS** ([ADR 0045](docs/adr/0045-windows-natively-and-in-wsl.md)). Releases come once every platform can be built.
-- **M26: Claude Code cloud sessions** reach your machines like any other ([ADR 0038](docs/adr/0038-cloud-sessions.md)).
+- **M26: Cloud sessions.** Sessions in Claude Code's, Codex's and Antigravity's own clouds start from Silt and reach your machines like any other, through each person's own CLI ([ADR 0038](docs/adr/0038-cloud-sessions.md), [docs/research/cloud-sessions.md](docs/research/cloud-sessions.md)).
 - **M32: Sandboxed agents and plugins:** what's left of Silt's sandbox, such as Landlock, Seatbelt on a real Mac and heavier backends ([ADR 0093](docs/adr/0093-silt-sandboxes-the-agents-it-starts.md)).
 - **M35: Plugin marketplace** ([ADR 0105](docs/adr/0105-the-plugin-marketplace.md)).
 - **M37: Computer use.** Agents see and drive a computer: a sandboxed virtual desktop per thread first, then the person's own. Each model family gets its native format mirrored through MCP, and other models get an agnostic one ([#478](https://github.com/Urcra/silt/issues/478)).
