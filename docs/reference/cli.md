@@ -865,6 +865,10 @@ Open the web UI, in the desktop app when it's installed: threads, search, histor
 
 - `--no-browser`: Print the address instead of opening the app or a browser
 
+## `silt tui`
+
+Threads and chat in the terminal: follow and answer agents without a browser
+
 ## `silt history`
 
 A thread's full history as numbered entries, across compactions and forks
