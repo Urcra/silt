@@ -1,0 +1,1 @@
+- After a machine catches up on threads from a server, what it pulled is written into search in the background, rather than between the requests it answers. Opening a thread, resuming one and a line arriving from another machine no longer wait behind it; resuming a thread on a machine that was a day behind took 0.47–0.99 s and now takes 0.13–0.36 s.

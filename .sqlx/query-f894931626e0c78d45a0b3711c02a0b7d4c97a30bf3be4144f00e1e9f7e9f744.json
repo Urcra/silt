@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM family_digests",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "f894931626e0c78d45a0b3711c02a0b7d4c97a30bf3be4144f00e1e9f7e9f744"
+}

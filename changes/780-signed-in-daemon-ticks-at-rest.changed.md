@@ -1,0 +1,1 @@
+- A daemon signed in to a server no longer ticks every 300 ms just for being signed in: at rest it ticks every 2 s, as one signed out does, and ticks fast again while a push, a catch-up or its first listing is under way. A line an agent writes also reaches other machines sooner, since its push now starts as soon as it's recorded, not at the next tick.

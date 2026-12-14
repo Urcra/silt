@@ -1,0 +1,1 @@
+- Opening a thread's Changes no longer reads and keeps its family's whole log unless git's or other agents' edits are hidden: on the longest families that was hundreds of megabytes held for five minutes after.

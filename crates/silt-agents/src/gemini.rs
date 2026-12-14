@@ -210,7 +210,7 @@ fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
     Some(transcript.parent()?.join(id))
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Seen {
     kind: String,
     text: bool,
@@ -220,7 +220,7 @@ struct Seen {
 }
 
 /// Folds a session file's records.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct GeminiReader {
     messages: HashMap<String, Seen>,
     results: HashSet<String>,
@@ -238,6 +238,14 @@ impl GeminiReader {
 }
 
 impl Reader for GeminiReader {
+    fn saved(&self) -> Option<serde_json::Value> {
+        crate::saved_as(self)
+    }
+
+    fn restore(&mut self, saved: serde_json::Value) -> bool {
+        crate::restore_as(self, saved)
+    }
+
     fn push(&mut self, line: &str) -> Read {
         let mut read = Read::default();
         let Ok(value) = serde_json::from_str::<Value>(line) else {

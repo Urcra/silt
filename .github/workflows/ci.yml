@@ -92,3 +92,11 @@ jobs:
           pnpm -C web exec playwright install --with-deps chromium
       - name: Gate
         run: scripts/gate.sh --part "${{ matrix.part }}"
+      - name: The browser tests' screenshots and traces
+        if: failure() && (matrix.part == 'perf' || matrix.part == 'e2e')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.part }}
+          path: web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7

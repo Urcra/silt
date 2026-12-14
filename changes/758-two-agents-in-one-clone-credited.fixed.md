@@ -1,0 +1,1 @@
+- Two agents in one clone, each in a tool call, no longer leave one's edit "by one of these agents" when its hook runs late: the edit waits a moment for the hook that names it.

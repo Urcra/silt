@@ -1,0 +1,1 @@
+- Opening a long thread whose family isn't loaded, the page's answer beside its history comes about as soon as the history does: what it says that reads nothing of the family no longer waits for it, and the thread's comments are read from its snapshot while the family loads.

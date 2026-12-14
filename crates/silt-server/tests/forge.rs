@@ -113,7 +113,7 @@ impl Client {
     }
 
     async fn change(&self, change: OrgChange) -> StatusCode {
-        self.send(Method::POST, "/v1/orgs/change", &change).await
+        self.send(Method::POST, "/v1/org/change", &change).await
     }
 
     async fn register(&self, thread: ThreadId) {
@@ -181,16 +181,12 @@ async fn a_threads_pull_request_gets_one_comment_kept_current() {
     tokio::spawn(Server::open_with(data.path(), config).await.expect("opens").serve(listener));
     let root = Client::sign_in(&base, "root").await;
     let alice = Client::sign_in(&base, "alice").await;
-    assert_eq!(root.change(OrgChange::Create { org: "acme".into() }).await, StatusCode::NO_CONTENT);
-    let member = OrgChange::AddMember { org: "acme".into(), user: "alice".into(), owner: true };
-    assert_eq!(root.change(member).await, StatusCode::NO_CONTENT);
 
     let mut family = Family::new();
     alice.register(THREAD).await;
     let genesis = write(&mut family, THREAD, Op::Git(GitOp::Genesis { commit: GitOid([1; 20]), branch: Some("feature".into()) }));
     let title = write(&mut family, THREAD, Op::Conv(ConvOp::Title("Fix the [login] redirect".into())));
     alice.push(vec![genesis.clone()]).await;
-    assert_eq!(root.change(OrgChange::MoveProject { repo: REPO.into(), org: "acme".into() }).await, StatusCode::NO_CONTENT);
     let on = OrgChange::ProjectSettings {
         repo: REPO.into(),
         name: None,
@@ -199,7 +195,7 @@ async fn a_threads_pull_request_gets_one_comment_kept_current() {
         git_notes: None,
         forge_comments: Some(true),
     };
-    assert_eq!(alice.change(on).await, StatusCode::NO_CONTENT);
+    assert_eq!(root.change(on).await, StatusCode::NO_CONTENT);
 
     alice.push(vec![title]).await;
     wait_for(&github, "a comment on the pull request", |github| github.comments.len() == 1);

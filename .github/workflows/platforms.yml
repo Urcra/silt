@@ -100,6 +100,17 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      # Whether child webviews work here, as the window keeps the pages of
+      # machines shown lately (ADR 0198); where they don't, it keeps one page.
+      # A runner may have no desktop to show a window on, so it only reports.
+      - name: Desktop app's pages
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: crates/silt-desktop
+        env:
+          SILT_DESKTOP_SMOKE_PAGES: "1"
+        run: cargo run --locked
 
   # Whether an arm64 runner took the macOS job within ARM64_WAIT_MINUTES of
   # its queueing. Only reads the run's jobs, as a fork's token can.
