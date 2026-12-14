@@ -2258,8 +2258,8 @@ mod tests {
         };
         store.create_thread(&record).await.expect("thread");
         store.create_thread(&silt_store::ThreadRecord { id: ThreadId(8), ..record }).await.expect("thread");
-        store.add_run_token(blake3::hash(b"worker").as_bytes(), ThreadId(7), "default", None, 1).await.expect("token");
-        store.add_run_token(blake3::hash(b"person").as_bytes(), ThreadId(8), "default", None, 1).await.expect("token");
+        store.add_run_token(blake3::hash(b"worker").as_bytes(), ThreadId(7), "default", None, false, 1).await.expect("token");
+        store.add_run_token(blake3::hash(b"person").as_bytes(), ThreadId(8), "default", None, false, 1).await.expect("token");
         let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
         let mut core = Core::load(store, silt_types::ActorId(1), data.path(), events).await.expect("loads");
         core.research.isolate(data.path(), ThreadId(7), "r1", ResearchRole::WebWorker);

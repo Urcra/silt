@@ -36,6 +36,8 @@ const LEAST_FITTED_CONTEXT: u32 = 8192;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Launch {
     pub weights: PathBuf,
+    /// A vision model's projector, so it sees images.
+    pub projector: Option<PathBuf>,
     /// The context the person chose; else llama.cpp's `--fit` sizes it to
     /// the memory free when it loads (ADR 0166).
     pub context: Option<u32>,
@@ -50,10 +52,18 @@ pub struct Launch {
 }
 
 impl Launch {
-    /// `model`'s start, from `weights`, on `port` with `key`.
-    pub fn of(weights: PathBuf, model: &Installed, port: u16, key: String, key_file: PathBuf) -> Self {
+    /// `model`'s start, from `weights` and its vision `projector`, on `port` with `key`.
+    pub fn of(
+        weights: PathBuf,
+        projector: Option<PathBuf>,
+        model: &Installed,
+        port: u16,
+        key: String,
+        key_file: PathBuf,
+    ) -> Self {
         Self {
             weights,
+            projector,
             context: model.chosen_context,
             kv_cache: model.kv_cache,
             sampling: model.sampling,
@@ -68,6 +78,9 @@ impl Launch {
     /// No `-ngl`, which would turn `--fit` off.
     pub fn fitting_args(&self) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["-m".into(), self.weights.clone().into()];
+        if let Some(projector) = &self.projector {
+            args.extend(["--mmproj".into(), projector.clone().into()]);
+        }
         if let Some(context) = self.context {
             args.extend(["-c".into(), context.to_string().into()]);
         }
@@ -246,6 +259,7 @@ mod tests {
     fn a_launch_binds_loopback_with_its_key() {
         let mut launch = Launch {
             weights: "/m/model.gguf".into(),
+            projector: None,
             context: None,
             kv_cache: KvCache::Q8_0,
             sampling: Sampling { temperature: Some(0.6), top_k: Some(20), ..Sampling::default() },
@@ -267,5 +281,8 @@ mod tests {
             args(&launch).join(" ").starts_with("-m /m/model.gguf -c 16384 --fit-ctx 8192 --jinja"),
             "a chosen context is kept"
         );
+        let seeing = Launch { projector: Some("/m/mmproj-F16.gguf".into()), ..launch };
+        let args: Vec<String> = seeing.args().into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..4], ["-m", "/m/model.gguf", "--mmproj", "/m/mmproj-F16.gguf"]);
     }
 }

@@ -296,7 +296,8 @@ pub struct SandboxPlan {
 }
 
 /// The system's own folders, read-only.
-const SYSTEM: [&str; 11] = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix", "/snap"];
+pub(crate) const SYSTEM: [&str; 11] =
+    ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix", "/snap"];
 
 /// Toolchains under the home folder, read-only.
 const TOOLCHAINS: [&str; 18] = [
@@ -563,7 +564,7 @@ fn handed(mounts: &mut Mounts, paths: &RunPaths, reach: &Reach) -> Vec<String> {
 }
 
 #[derive(Default)]
-struct Mounts(Vec<Mount>);
+pub(crate) struct Mounts(pub(crate) Vec<Mount>);
 
 impl Mounts {
     /// Why nothing of the sandbox's own can go at `path`, when it can't.
@@ -578,11 +579,11 @@ impl Mounts {
         }
     }
 
-    fn at(&mut self, kind: MountKind, path: PathBuf) {
+    pub(crate) fn at(&mut self, kind: MountKind, path: PathBuf) {
         self.add(Mount { kind, path, source: None });
     }
 
-    fn add(&mut self, mount: Mount) {
+    pub(crate) fn add(&mut self, mount: Mount) {
         // Read-only inside something read-only already adds nothing, and
         // mounting it again can fail where it's a link.
         let covered = mount.kind == MountKind::ReadOnly

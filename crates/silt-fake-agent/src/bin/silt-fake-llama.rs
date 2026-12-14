@@ -15,10 +15,14 @@
 //!   those calls in n steps running, whatever the last message is, before
 //!   it answers. Each step that calls a tool thinks first, as
 //!   `reasoning_content`.
+//! - Images in a chat need `--mmproj`, as llama.cpp's do; a reply after
+//!   results that brought one says `(saw a <W>x<H> image)`, read from the
+//!   PNG.
 //!
-//! A request's tokens are its bytes over four, and one past the context
-//! (`-c`, else 16384, what `silt-fake-fit-params` says `--fit` gives) is
-//! refused as llama-server refuses it.
+//! A request's tokens are its bytes over four, an image counting as 256
+//! whatever its size, and one past the context (`-c`, else 16384, what
+//! `silt-fake-fit-params` says `--fit` gives) is refused as llama-server
+//! refuses it.
 
 use std::convert::Infallible;
 use std::env;
@@ -44,6 +48,8 @@ struct Served {
     key: String,
     model: String,
     context: u64,
+    /// The projector's file name, which images need.
+    projector: Option<String>,
     ready: AtomicBool,
     /// Steps a repeating script has made.
     steps: AtomicU64,
@@ -79,6 +85,9 @@ async fn main() -> ExitCode {
             .unwrap_or_default(),
         model: Path::new(&model).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
         context: flag(&args, "-c").and_then(|context| context.parse().ok()).unwrap_or(16_384),
+        projector: flag(&args, "--mmproj").filter(|projector| Path::new(projector).is_file()).map(|projector| {
+            Path::new(&projector).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+        }),
         ready: AtomicBool::new(false),
         steps: AtomicU64::new(0),
     });
@@ -149,7 +158,7 @@ async fn read(served: &Served, request: Request) -> Result<Value, StatusCode> {
     if let Some(log) = env::var_os("FAKE_MODEL_LOG")
         && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log)
     {
-        let _ = writeln!(file, "{}", json!({"model": served.model, "path": path, "body": body}));
+        let _ = writeln!(file, "{}", json!({"model": served.model, "projector": served.projector, "path": path, "body": body}));
     }
     Ok(body)
 }
@@ -165,10 +174,46 @@ fn last_prompt(body: &Value) -> String {
     }
 }
 
+/// The images a message carries, as their `data:` URLs.
+fn images(message: &Value) -> Vec<&str> {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .filter_map(|part| part["image_url"]["url"].as_str())
+        .collect()
+}
+
+/// A PNG's size from its `data:` URL.
+fn png_size(url: &str) -> Option<(u32, u32)> {
+    use base64::Engine as _;
+    let data = url.strip_prefix("data:image/png;base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let at = |offset: usize| Some(u32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?));
+    (bytes.get(1..4)? == b"PNG").then_some((at(16)?, at(20)?))
+}
+
+/// Whether the last message is a person's prompt, rather than the images
+/// of the results before it.
+fn is_prompt(messages: &[Value]) -> bool {
+    match messages {
+        [.., before, last] => last["role"] == "user" && before["role"] != "tool",
+        [last] => last["role"] == "user",
+        [] => false,
+    }
+}
+
 fn reply_to(body: &Value) -> String {
-    let last = body["messages"].as_array().and_then(|messages| messages.last());
-    if let Some(result) = last.filter(|message| message["role"] == "tool") {
-        return format!("Done: {}", result["content"].as_str().unwrap_or_default());
+    let messages = body["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if let Some(result) = messages.iter().rev().take(2).find(|message| message["role"] == "tool")
+        && !is_prompt(messages)
+    {
+        let mut reply = format!("Done: {}", result["content"].as_str().unwrap_or_default());
+        if let Some((width, height)) = messages.last().and_then(|last| images(last).last().copied()).and_then(png_size) {
+            reply.push_str(&format!(" (saw a {width}x{height} image)"));
+        }
+        return reply;
     }
     env::var("FAKE_MODEL_REPLY").unwrap_or_else(|_| format!("Heard: {}", last_prompt(body)))
 }
@@ -187,8 +232,7 @@ fn scripted_calls(served: &Served, body: &Value) -> Vec<Value> {
         }
         script["calls"].as_array().cloned().unwrap_or_default()
     } else {
-        let last_is_prompt =
-            body["messages"].as_array().and_then(|messages| messages.last()).is_some_and(|message| message["role"] == "user");
+        let last_is_prompt = body["messages"].as_array().is_some_and(|messages| is_prompt(messages));
         if !last_is_prompt {
             return Vec::new();
         }
@@ -207,8 +251,17 @@ fn scripted_calls(served: &Served, body: &Value) -> Vec<Value> {
 
 /// A request's tokens, as this server counts them.
 fn tokens(body: &Value) -> u64 {
-    let sent = json!({"messages": body["messages"], "tools": body["tools"]});
-    serde_json::to_vec(&sent).map_or(0, |bytes| bytes.len() as u64 / 4)
+    const IMAGE: u64 = 256;
+    let mut messages = body["messages"].clone();
+    let mut images = 0;
+    for part in messages.as_array_mut().into_iter().flatten().filter_map(|message| message["content"].as_array_mut()).flatten() {
+        if part["type"] == "image_url" {
+            part["image_url"]["url"] = Value::String(String::new());
+            images += 1;
+        }
+    }
+    let sent = json!({"messages": messages, "tools": body["tools"]});
+    serde_json::to_vec(&sent).map_or(0, |bytes| bytes.len() as u64 / 4) + images * IMAGE
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -232,6 +285,11 @@ async fn chat(State(served): State<Arc<Served>>, request: Request) -> Response {
         Ok(body) => body,
         Err(status) => return status.into_response(),
     };
+    let seen = body["messages"].as_array().into_iter().flatten().any(|message| !images(message).is_empty());
+    if seen && served.projector.is_none() {
+        let message = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
+        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": {"code": 400, "message": message}}))).into_response();
+    }
     let prompt = tokens(&body);
     if prompt > served.context {
         let refused = json!({"error": {"code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": prompt,

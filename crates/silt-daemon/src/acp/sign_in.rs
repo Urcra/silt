@@ -393,12 +393,19 @@ impl Core {
             Some(model) => Some(self.models.installed(model).await?),
             None => None,
         };
+        let computer = crate::workspaces::computer_profile(crate::workspaces::acp_computer(
+            self.workspace_policy(workspace.id.as_str()).as_ref(),
+            &run.info.id,
+            run.sandbox.is_some(),
+            run.computer,
+        ));
         let isolated = self.research.role(thread).isolated();
         let started_as = RunStart {
             agent: &run.info.id,
             token: &run.token,
             workspace: &workspace,
             local_model: local_model.as_ref(),
+            computer,
             isolated,
         };
         self.agent_start(thread, &run.checkout, load, started_as).await

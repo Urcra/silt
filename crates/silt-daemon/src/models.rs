@@ -206,7 +206,7 @@ impl LocalModelsHere {
                     source: format!("{repo}:{}", quantization.file),
                     label: quantization.label.clone(),
                     size,
-                    parts: u32::try_from(quantization.files.len()).unwrap_or(u32::MAX),
+                    parts: u32::try_from(quantization.parts()).unwrap_or(u32::MAX),
                     fit: ModelFit::from(silt_llm::fit(silt_llm::need(size, None, context), &budget)),
                     context,
                 }
@@ -285,7 +285,8 @@ impl LocalModelsHere {
         let program = server
             .as_deref()
             .and_then(|server| silt_llm::find_fit_params(env::var_os("SILT_LLAMA_FIT_PARAMS"), server, Path::is_file));
-        let launch = Launch::of(self.models.weights(&model), &model, 0, String::new(), PathBuf::new());
+        let launch =
+            Launch::of(self.models.weights(&model), self.models.projector(&model), &model, 0, String::new(), PathBuf::new());
         let fitted = match &program {
             Some(program) => silt_llm::fit_params(program, &launch).await.inspect_err(|error| tracing::warn!("{error}")).ok(),
             None => None,
