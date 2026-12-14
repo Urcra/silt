@@ -26,6 +26,8 @@
 //! any tool call, as a person would; `folder`, one turn asking Silt's
 //! Folders for `FAKE_FOLDER`, then waiting to be restarted, and once
 //! resumed, `folder-seen` written in the checkout with what's there;
+//! `read`, reading each of `FAKE_READ`'s paths, comma-separated, and writing
+//! `read-seen` in the checkout with what each holds or `unreadable`;
 //! `load`, started or resumed, a long session for the performance bench: `FAKE_TURNS` turns
 //! (10) of `FAKE_TOOLS` tools (6) each, edits spread over `FAKE_EDIT_FILES`
 //! files (40) and commands answering `FAKE_RESULT_BYTES` bytes (64 KiB),
@@ -131,6 +133,7 @@ fn run() -> Step {
         (false, Ok("beside")) => beside(&run),
         (false, Ok("git")) => with_git(&run),
         (false, Ok("git-by-hand")) => with_git_by_hand(&run),
+        (false, Ok("read")) => read(&run),
         (false, _) => first(&run),
     }
 }
@@ -387,6 +390,20 @@ fn folder(run: &Run, config: &Path) -> Step {
     run.hook("Stop", &run.about("Stop", "", "", &Value::Null), None)?;
     std::thread::sleep(Duration::from_secs(30));
     write(&run.cwd.join("folder-not-restarted"), b"")
+}
+
+/// One session reading `FAKE_READ`'s paths as the agent's tools would.
+fn read(run: &Run) -> Step {
+    fs::create_dir_all(&run.dir).map_err(io)?;
+    run.session_hook("SessionStart", json!({"source": "startup"}))?;
+    let paths = env::var("FAKE_READ").unwrap_or_default();
+    let seen: Vec<String> = paths
+        .split(',')
+        .filter(|path| !path.is_empty())
+        .map(|path| fs::read_to_string(path).map_or_else(|_| "unreadable".to_owned(), |text| text.trim_end().to_owned()))
+        .collect();
+    write(&run.cwd.join("read-seen"), seen.join("\n").as_bytes())?;
+    run.session_hook("SessionEnd", json!({"reason": "prompt_input_exit"}))
 }
 
 /// Resumed after asking for `FAKE_FOLDER`: writes what it sees there to

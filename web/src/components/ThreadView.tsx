@@ -89,6 +89,8 @@ import {
 import { RunningStrip, TaskCard } from './Tasks'
 import { AskCard, AskStrip, AskedNote } from './Asks'
 import { askFor, askOfCall, askedIn, useAsks } from '../asks'
+import { ResearchRunCard, ResearchStrip } from './ResearchCards'
+import { runsOfThread, useResearchRuns } from '../research'
 import { Avatar, Button, Counts, Dot, Icon, Input, Kbd, KeyValue, Popover, Skeleton, Tabs, buttonClass, cx, toast } from '../ui'
 import { AgentDock, AgentTail, EscalationCard, PermissionCard, PlanCard, SignInCard } from './Agent'
 import { AccessPanel, Approvals } from './Sandbox'
@@ -461,15 +463,12 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
   }
   if (entry.kind === 'thinking') return <p className="text-xs text-fg-2 italic whitespace-pre-wrap">{entry.text}</p>
   if (entry.kind === 'tool_call') {
-    const call = toolOf(entry.text)
+    const call = toolOf(entry)
+    const given = call.file ?? call.input.slice(0, 160)
     return (
       <p className="font-mono text-xs break-all text-fg-1" title={entry.text}>
         <span className="font-medium">{call.name}</span>
-        {call.file ? (
-          <span className="text-fg-2"> {call.file}</span>
-        ) : (
-          <span className="text-fg-2"> {entry.text.slice(call.name.length + 1, 160)}</span>
-        )}
+        {given && <span className="text-fg-2"> {given}</span>}
       </p>
     )
   }
@@ -773,7 +772,7 @@ function ActivityCard({ entries, wrote, ...props }: EntryProps & { entries: Hist
 function stepLabel(step: ToolStep): string {
   const call = step.call
   if (!call) return "A tool's output"
-  if (kindOf(call) === 'execute') return call.tool?.detail?.trim() || shortCommand(call.tool?.subject ?? toolOf(call.text).name)
+  if (kindOf(call) === 'execute') return call.tool?.detail?.trim() || shortCommand(call.tool?.subject ?? toolOf(call).name)
   return toolSummary(entriesOfStep(step))
 }
 
@@ -2160,6 +2159,7 @@ function ThreadBody({
   const reloadComments = useCallback(() => queries.invalidateQueries({ queryKey: keys.comments(id) }), [queries, id])
   const summary = threads.data?.find((candidate) => candidate.id === thread)
   const askedHere = askedIn(useAsks(), thread)
+  const researchRuns = runsOfThread(useResearchRuns(), thread)
   const [tab, setTab] = useState<InspectorTab>('changes')
   // A thread started to make or change a design system shows it beside the conversation first (ADR 0088).
   const design = useQuery({
@@ -2702,6 +2702,13 @@ function ThreadBody({
                                 {agent?.state === 'awaiting_input' && (
                                   <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
                                 )}
+                                {researchRuns.map((run) => (
+                                  <ResearchRunCard
+                                    key={run.id}
+                                    run={run}
+                                    onOpenArtifact={(artifactId, version) => openArtifact(artifactId, version ?? null)}
+                                  />
+                                ))}
                                 {agent && (
                                   <AgentTail
                                     status={agent}
@@ -2724,6 +2731,10 @@ function ThreadBody({
                                 <div className="mb-2 flex flex-col gap-2 empty:hidden">
                                   <RunningStrip labels={taskLabels} />
                                   <AskStrip thread={thread} />
+                                  <ResearchStrip
+                                    runs={researchRuns}
+                                    onOpenArtifact={(artifactId, version) => openArtifact(artifactId, version ?? null)}
+                                  />
                                 </div>
                                 <ThreadComposer
                                   thread={thread}

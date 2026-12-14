@@ -125,6 +125,31 @@ impl ExtraRepo {
     }
 }
 
+/// A file of a credential the person hands the agent (ADR 0170), shown
+/// read-only at `at` from `source`, a copy of the run's own outside the
+/// sandbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandedFile {
+    /// The credential it's part of, for what's said when it's left out.
+    pub credential: String,
+    pub at: PathBuf,
+    pub source: PathBuf,
+}
+
+/// Where in the sandbox a handed file named `at` goes, `~/` being the home
+/// folder: a full path without `.` or `..`, outside the system's own.
+pub fn handed_at(at: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let path = expand_home(at, home);
+    let plain = path.components().all(|part| matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_)));
+    if !path.has_root() || !plain {
+        return Err(format!("{at} isn't a full path; give one such as ~/.ssh/id_ed25519"));
+    }
+    if ["/proc", "/sys", "/dev"].iter().any(|system| path.starts_with(system)) || path.parent().is_none() {
+        return Err(format!("{at} is the system's own"));
+    }
+    Ok(path)
+}
+
 /// `path` with a leading `~/` made the home folder.
 pub fn expand_home(path: &str, home: Option<&Path>) -> PathBuf {
     match (path.strip_prefix("~/"), home) {
@@ -189,6 +214,8 @@ pub struct RunPaths {
     /// The folders the workspace's rules hand over, as [`Reach::paths`]
     /// names them.
     pub extra: Vec<ExtraDir>,
+    /// The files of the credentials the person handed the agent.
+    pub handed: Vec<HandedFile>,
 }
 
 impl RunPaths {
@@ -263,6 +290,9 @@ pub struct SandboxPlan {
     /// no network of its own to relay it into, as on macOS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_port: Option<u16>,
+    /// Why each handed credential the sandbox doesn't get was left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_refused: Vec<String>,
 }
 
 /// The system's own folders, read-only.
@@ -477,6 +507,7 @@ pub fn plan(paths: &RunPaths, reach: &Reach) -> SandboxPlan {
     if let Some(socket) = &paths.run_socket {
         mounts.at(MountKind::ReadWrite, socket.clone());
     }
+    let handed_refused = handed(&mut mounts, paths, reach);
     let allowed: Vec<String> = reach.ranges.clone();
     SandboxPlan {
         mounts: mounts.0,
@@ -489,13 +520,64 @@ pub fn plan(paths: &RunPaths, reach: &Reach) -> SandboxPlan {
         relays: Vec::new(),
         sockets: paths.run_socket.iter().cloned().collect(),
         gateway_port: None,
+        handed_refused,
     }
+}
+
+/// Why no credential handed to the agent goes into a sandbox reaching
+/// `reach`, when none does.
+pub fn handed_refusal(reach: &Reach) -> Option<&'static str> {
+    if !reach.handed {
+        Some("the workspace's rules refuse credentials handed to the agent")
+    } else if reach.backend == crate::Backend::Seatbelt {
+        Some("macOS's sandbox can't show a file under another name, so handed credentials wait for the VM backends")
+    } else {
+        None
+    }
+}
+
+/// The handed credentials' files, last, each only where the sandbox has
+/// ground of its own: where nothing of the machine's is mounted, or what's
+/// hidden or a folder of its own. A file put inside one of the machine's
+/// folders would leave a copy of its name there, and would show the key
+/// beside what the folder holds. A credential goes in whole or not at all.
+fn handed(mounts: &mut Mounts, paths: &RunPaths, reach: &Reach) -> Vec<String> {
+    let mut refused = Vec::new();
+    let mut credentials: Vec<&str> = paths.handed.iter().map(|file| file.credential.as_str()).collect();
+    credentials.dedup();
+    for credential in credentials {
+        let files: Vec<&HandedFile> = paths.handed.iter().filter(|file| file.credential == credential).collect();
+        let why = handed_refusal(reach)
+            .map(str::to_owned)
+            .or_else(|| files.iter().find_map(|file| mounts.taken(&file.at).map(|why| format!("{}: {why}", file.at.display()))));
+        match why {
+            Some(why) => refused.push(format!("{credential} isn't handed to the agent: {why}")),
+            None => {
+                for file in files {
+                    mounts.add(Mount { kind: MountKind::ReadOnly, path: file.at.clone(), source: Some(file.source.clone()) });
+                }
+            }
+        }
+    }
+    refused
 }
 
 #[derive(Default)]
 struct Mounts(Vec<Mount>);
 
 impl Mounts {
+    /// Why nothing of the sandbox's own can go at `path`, when it can't.
+    fn taken(&self, path: &Path) -> Option<String> {
+        if self.0.iter().any(|mount| mount.path.starts_with(path) && mount.path != path) {
+            return Some("something the sandbox shows is inside it".to_owned());
+        }
+        match self.0.iter().rev().find(|mount| path.starts_with(&mount.path)) {
+            None => None,
+            Some(mount) if matches!(mount.kind, MountKind::Tmpfs | MountKind::Hide) => None,
+            Some(mount) => Some(format!("it's inside {}, which the sandbox shows from this machine", mount.path.display())),
+        }
+    }
+
     fn at(&mut self, kind: MountKind, path: PathBuf) {
         self.add(Mount { kind, path, source: None });
     }
@@ -566,7 +648,13 @@ mod tests {
             run_socket: Some("/home/ana/.local/share/silt/agents.sock".into()),
             ssh_agent_socket: Some("/run/user/1000/ssh-agent.sock".into()),
             extra: Vec::new(),
+            handed: Vec::new(),
         }
+    }
+
+    fn handed(credential: &str, at: &str) -> HandedFile {
+        let source = format!("/run/user/1000/silt-handed/t1-1/{}", at.rsplit('/').next().unwrap_or_default());
+        HandedFile { credential: credential.into(), at: at.into(), source: source.into() }
     }
 
     fn folder(path: &str, writable: bool, repos: Vec<ExtraRepo>) -> ExtraDir {
@@ -853,6 +941,74 @@ mod tests {
         assert_eq!(plan.sees(Path::new("/run/user/1000/ssh-agent.sock")), Some(true));
         assert_eq!(plan.sees(Path::new("/home/ana/notes/todo.md")), Some(false));
         assert_eq!(plan.sees(Path::new("/dev/ttyUSB1")), None);
+    }
+
+    #[test]
+    fn a_handed_key_is_read_only_at_its_path_and_the_rest_of_ssh_stays_hidden() {
+        let paths = RunPaths {
+            handed: vec![handed("cc-lab-ssh", "/home/ana/.ssh/id_ed25519"), handed("cc-lab-ssh", "/home/ana/.ssh/config")],
+            ..paths()
+        };
+        let plan = plan(&paths, &Reach::of(&Policy::default()));
+        assert!(plan.handed_refused.is_empty(), "{:?}", plan.handed_refused);
+        let key = plan.mounts.iter().find(|mount| mount.path == Path::new("/home/ana/.ssh/id_ed25519")).expect("the key");
+        assert_eq!(key.kind, MountKind::ReadOnly);
+        assert_eq!(key.source.as_deref(), Some(Path::new("/run/user/1000/silt-handed/t1-1/id_ed25519")));
+        let hidden = plan.mounts.iter().position(|mount| mount.path == Path::new("/home/ana/.ssh")).expect("hidden");
+        let shown = plan.mounts.iter().position(|mount| mount == key).expect("shown");
+        assert!(hidden < shown, "placed over what's hidden, never under it");
+        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_ed25519")), Some(false));
+        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/config")), Some(false));
+        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_rsa")), None, "the person's own keys stay out");
+        assert_eq!(plan.sees(Path::new("/home/ana/.ssh/known_hosts")), None);
+    }
+
+    #[test]
+    fn a_refused_handed_credential_is_not_mounted() {
+        let paths = RunPaths { handed: vec![handed("cc-lab-ssh", "/home/ana/.ssh/id_ed25519")], ..paths() };
+        let refusing = Policy { refuse: [crate::Extra::Handed].into(), ..Policy::default() };
+        for reach in [Reach::of(&refusing), Reach { backend: crate::Backend::Seatbelt, ..Reach::of(&Policy::default()) }] {
+            let plan = plan(&paths, &reach);
+            assert!(!plan.mounts.iter().any(|mount| mount.path.starts_with("/home/ana/.ssh/id_ed25519")));
+            assert_eq!(plan.sees(Path::new("/home/ana/.ssh/id_ed25519")), None);
+            assert!(
+                plan.handed_refused.iter().all(|why| why.starts_with("cc-lab-ssh isn't handed")),
+                "{:?}",
+                plan.handed_refused
+            );
+            assert_eq!(plan.handed_refused.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_handed_file_goes_only_where_the_sandbox_has_ground_of_its_own() {
+        for at in [
+            "/home/ana/work/api/.silt/checkouts/t1/key",
+            "/home/ana/work/api/.git/silt/clones/t1/key",
+            "/home/ana/.claude/key",
+            "/home/ana/.cache/key",
+            "/home/ana/.gitconfig",
+            "/home/ana/.local/share/silt/runs/t1-1/key",
+            "/etc/ssh/key",
+            "/home/ana/.claude",
+        ] {
+            let paths = RunPaths { handed: vec![handed("lab", "/tmp/fine"), handed("lab", at)], ..paths() };
+            let plan = plan(&paths, &Reach::of(&Policy::default()));
+            assert!(
+                !plan.mounts.iter().any(|mount| mount.source.as_deref().is_some_and(|source| source.starts_with("/run/user"))),
+                "{at}: in whole or not at all"
+            );
+            assert_eq!(plan.handed_refused.len(), 1, "{at}");
+        }
+        for at in ["/home/ana/.labgrid/key", "/tmp/lab/key", "/home/ana/.netrc", "/silt/handed/key"] {
+            let plan = plan(&RunPaths { handed: vec![handed("lab", at)], ..paths() }, &Reach::of(&Policy::default()));
+            assert!(plan.handed_refused.is_empty(), "{at}: {:?}", plan.handed_refused);
+            assert_eq!(plan.sees(Path::new(at)), Some(false), "{at}");
+        }
+        assert_eq!(handed_at("~/.ssh/id_ed25519", Some(Path::new("/home/ana"))), Ok("/home/ana/.ssh/id_ed25519".into()));
+        for at in ["id_ed25519", "~/.ssh/../.aws/key", "/proc/self/key", "/", "/dev/key"] {
+            assert!(handed_at(at, Some(Path::new("/home/ana"))).is_err(), "{at}");
+        }
     }
 }
 

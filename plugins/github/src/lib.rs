@@ -18,7 +18,7 @@ const GIT: &str = "https://github.com";
 const MIRRORS: &str = "/silt/github";
 const WORK: &str = "/silt/work";
 
-type Fields = BTreeMap<String, String>;
+type Fields = BTreeMap<String, silt_plugin_api::FieldValue>;
 
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
@@ -144,7 +144,7 @@ fn body(value: Value) -> Option<String> {
 }
 
 fn fields(pairs: &[(&str, &str)]) -> Fields {
-    pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+    pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).into())).collect()
 }
 
 fn pairs(pairs: &[(&str, String)]) -> Block {
@@ -747,7 +747,7 @@ mod tests {
         let (_, one, card, fields) = change("pr_create", &input, "acme/api").unwrap();
         let (_, two, _, _) = change("pr_create", &input, "acme/api").unwrap();
         assert_eq!(one.body, two.body);
-        assert_eq!(fields.get("branch").map(String::as_str), Some("ada/fix"));
+        assert_eq!(fields.get("branch").and_then(silt_plugin_api::FieldValue::as_one), Some("ada/fix"));
         assert!(card.title.contains("acme/api"));
         assert!(matches!(one.effect(), Effect::Http { ref method, .. } if method == "POST"));
     }

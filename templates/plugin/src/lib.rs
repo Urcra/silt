@@ -53,7 +53,7 @@ impl Plugin for Notes {
 
     fn prepare(tool: &str, input: &Value, _context: &Context) -> Result<Call, String> {
         let notebook = notebook(input)?;
-        let fields = BTreeMap::from([("notebook".to_owned(), notebook.clone())]);
+        let fields = BTreeMap::from([("notebook".to_owned(), notebook.clone().into())]);
         match tool {
             "list" => Ok(Call {
                 action: "list".into(),

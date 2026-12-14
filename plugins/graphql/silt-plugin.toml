@@ -31,7 +31,7 @@ default = []
 [[settings]]
 key = "direct"
 label = "Straight from the sandbox"
-description = "Lets the sandbox's own tools send requests to the endpoint through Silt's gateway, read the same way: queries go, mutations only where your rule allows them, and what's kept from agents stays kept."
+description = "Lets the sandbox's own tools send requests to the endpoint through Silt's gateway, read the same way: queries go, a mutation only when your rules for Mutate allow every root field it changes, others are refused, and what's kept from agents stays kept."
 type = "boolean"
 scope = "environment"
 default = false
@@ -47,18 +47,18 @@ per_environment = true
 [[actions]]
 id = "query"
 label = "Query"
-description = "Reads: a document with queries only."
+description = "Reads: a document with queries only. Its `root_field` is each field the queries select at their root."
 kind = "read"
 default = "allow"
-fields = ["environment", "operation"]
+fields = ["environment", "root_field"]
 
 [[actions]]
 id = "mutate"
 label = "Mutate"
-description = "Changes: a document with a mutation or a subscription."
+description = "Changes: a document with a mutation or a subscription. Its `root_field` is each field the server runs at their root, such as `addUnitDebugCommand`, whatever the document names the operation; a rule allows the change only when it allows every one."
 kind = "change"
 default = "ask"
-fields = ["environment", "operation"]
+fields = ["environment", "root_field"]
 
 [docs]
 readme = "README.md"

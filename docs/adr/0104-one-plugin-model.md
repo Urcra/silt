@@ -4,6 +4,7 @@
 - Date: 2026-11-18
 - Amends: [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md) (plugins), [ADR 0102](0102-agents-ask-for-folders.md) (Folders), [ADR 0103](0103-the-github-plugin.md) (GitHub)
 - Amended by: [ADR 0122](0122-the-plugin-sdk-is-mit.md): the SDK, the crates under it and the template are MIT
+- Amended by: [ADR 0170](0170-a-person-may-hand-a-credential-to-the-agent.md): A person may hand a credential to the agent, the one secret a sandbox holds
 
 ## Context
 Folders and GitHub are Silt's first plugins. A marketplace of other people's comes soon, and teams will want private plugins of their own that never go near a marketplace.
@@ -150,6 +151,7 @@ The agent gets the plugin's skills and its tools' descriptions, never its settin
 - `plugins.json` becomes the list of installed plugins, their grants and settings.
 
 ## Consequences
+- **A field can hold a set of values, and rules can be for one environment** (amended 2026-12-10). GraphQL API's rules matched the operation's name, which the client chooses, so "always allow `addDebugCommands`" let `mutation addDebugCommands { deleteUnit }` through. A call's field is now one value or a set, such as each root field a GraphQL document runs on the server, aliases and fragments seen through and every operation counted. A set is decided as one call per value, and the strictest holds: it's allowed only when every value is. A rule may name the environment it's for. The gateway's `direct` mode decides with the same rules, refusing what they'd ask about. The operation's name is only shown: rules on it were never really used, so they're gone, with no migration.
 - **Plugins come from git until the marketplace lands** (amended 2026-11-18, before release). The first release has plugins shipped with Silt, from a git URL, from a dev folder and from an org's policy, which names them by git URL and commit. The marketplace (ADR 0105) is a milestone of its own; its install, updates and blocklist build on the same install dialog and consent.
 - **A capability's hosts, and a local MCP server's command, can come from a setting** (amended 2026-11-18, before release): `hosts_from` and `command_from` name one of the plugin's own settings, whose values the person sets, as an API's endpoint or a fleet's hosts are theirs to know. Setting it is the consent; the plugin can't change it. A credential can name the same setting for the hosts it's sent to. This is how GraphQL API, SSH commands, Local MCP and Remote MCP reach what the person names.
 - **SSH runs as the person's own `ssh` would** (amended 2026-11-18, before release). Silt doesn't carry its own client: `ssh -T` in batch mode, with forwarding, agent forwarding, X11, local commands and terminals off on its command line, so the person's keys, agent and `known_hosts` apply as they set them, and an unknown host key fails rather than asks. Their `~/.ssh/config` applies too, as it would at their terminal; the host is one the manifest names, which the person consented to.

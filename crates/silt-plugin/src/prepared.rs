@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::api::FieldValue;
 use crate::card::Card;
 use crate::effect::Effect;
 
@@ -20,7 +21,7 @@ pub struct Prepared {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
     /// The fields rules match on, as the action declares them.
-    pub fields: BTreeMap<String, String>,
+    pub fields: BTreeMap<String, FieldValue>,
     /// The agent's input, as the plugin took it.
     #[cfg_attr(feature = "ts", ts(type = "unknown"))]
     pub input: Value,

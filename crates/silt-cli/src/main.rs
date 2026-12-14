@@ -56,6 +56,24 @@ enum Command {
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Start a Deep Research investigation producing a citation-verified report artifact
+    Research {
+        /// The research question to investigate
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// Investigation depth: quick, standard, or thorough
+        #[arg(long, default_value = "standard")]
+        effort: String,
+        /// Start in a standalone chat rather than the current git repository
+        #[arg(long)]
+        chat: bool,
+        /// Start parallel workers automatically without pausing to review the research plan
+        #[arg(long)]
+        skip_plan: bool,
+        /// The workspace it's in, by id; the default workspace otherwise
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     /// Run Claude Code with Silt recording the session and every file edit
     Claude(AgentRun),
     /// Run Codex with Silt recording the session and every file edit
@@ -215,7 +233,7 @@ enum Command {
         #[command(subcommand)]
         command: access::AccessCommand,
     },
-    /// Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them
+    /// Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them, and those handed to the agent, which holds them
     Credential {
         #[command(subcommand)]
         command: credential::CredentialCommand,
@@ -500,6 +518,10 @@ enum DaemonCommand {
         /// `just install` and closing the desktop app ask
         #[arg(long)]
         if_replaced: bool,
+        /// At once, ending the turns of the agents working in it; their
+        /// threads keep what they recorded
+        #[arg(long, conflicts_with = "if_replaced")]
+        now: bool,
     },
     /// Show whether the daemon is running
     Status,
@@ -813,15 +835,21 @@ enum OrgCommand {
         /// The page connectors its projects' pages may call, comma-separated
         #[arg(long)]
         connectors: Option<String>,
+        /// Where members' dictation in its projects may go: local, elevenlabs, or both comma-separated
+        #[arg(long, value_parser = workspace::parse_dictation)]
+        dictation: Option<workspace::Dictation>,
         /// The most network its sandboxes get: none, gateway, full or host
         #[arg(long)]
         network: Option<String>,
         /// The most devices its sandboxes get: none, relayed, named or all_usb
         #[arg(long)]
         devices: Option<String>,
-        /// What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent
+        /// What members may never hand a sandbox, comma-separated: ranges, ports, paths, gpu, docker, ssh_agent, handed
         #[arg(long)]
         refuse: Option<String>,
+        /// A credential each member is expected to hand the agent, as `<name>=<what it is and where to get it>`; give it again for each. The secret is never in the policy
+        #[arg(long)]
+        expect_handed: Vec<String>,
         /// Agents' own sandboxes may not run inside Silt's
         #[arg(long)]
         no_nested: bool,
@@ -1119,6 +1147,9 @@ fn run() -> Result<(), Exn<CliError>> {
     match cli.command {
         Command::Run { agent, run } => commands::run_agent(&agent, run.isolated, &run.args),
         Command::Chat { agent, about, workspace, args } => commands::chat(&agent, about.as_deref(), workspace.as_deref(), &args),
+        Command::Research { question, effort, chat, skip_plan, workspace } => {
+            commands::research(&question, &effort, chat, skip_plan, workspace)
+        }
         Command::Workspace { command } => workspace::run(command),
         Command::Credential { command } => credential::run(command),
         Command::Plugin { command } => plugin::run(command),
@@ -1224,9 +1255,11 @@ fn run() -> Result<(), Exn<CliError>> {
                 isolated,
                 home_locked,
                 connectors,
+                dictation,
                 network,
                 devices,
                 refuse,
+                expect_handed,
                 no_nested,
                 ask_folders,
                 plugin_install,
@@ -1268,9 +1301,11 @@ fn run() -> Result<(), Exn<CliError>> {
                     home_locked,
                     connectors: connectors
                         .map(|list| list.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect()),
+                    dictation: dictation.and_then(|workspace::Dictation(engines)| engines),
                     network: reach.network,
                     devices: reach.devices,
                     refuse: reach.refuse,
+                    expect_handed: workspace::parse_expected(&expect_handed)?,
                     no_nested,
                     folders,
                     plugins,
@@ -1372,7 +1407,7 @@ fn run() -> Result<(), Exn<CliError>> {
             DaemonCommand::Run => commands::daemon_run(),
             DaemonCommand::Start => commands::ensure_daemon().map(|_| ()),
             DaemonCommand::Stop => commands::daemon_stop(),
-            DaemonCommand::Restart { if_replaced } => commands::daemon_restart(if_replaced),
+            DaemonCommand::Restart { if_replaced, now } => commands::daemon_restart(if_replaced, now),
             DaemonCommand::Status => commands::daemon_status(),
             DaemonCommand::Compact => commands::daemon_compact(),
             DaemonCommand::Evict => commands::daemon_evict(),

@@ -6490,6 +6490,7 @@ dependencies = [
  "silt-plugin",
  "silt-proto",
  "silt-redact",
+ "silt-research",
  "silt-server",
  "silt-sheet",
  "silt-theme",
@@ -6567,6 +6568,7 @@ dependencies = [
  "silt-plugin-host",
  "silt-proto",
  "silt-redact",
+ "silt-research",
  "silt-sheet",
  "silt-shipped",
  "silt-store",
@@ -6643,6 +6645,7 @@ dependencies = [
  "serde_json",
  "silt-access",
  "silt-os",
+ "silt-plugin",
  "silt-workspace",
  "tempfile",
  "thiserror 2.0.21",
@@ -6826,6 +6829,7 @@ dependencies = [
  "serde_json",
  "silt-crdt",
  "silt-log",
+ "silt-research",
  "silt-sheet",
  "silt-theme",
  "silt-types",
@@ -6848,6 +6852,16 @@ dependencies = [
  "silt-os",
  "silt-types",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "silt-research"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ts-rs",
 ]
 
 [[package]]

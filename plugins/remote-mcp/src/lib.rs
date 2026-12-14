@@ -92,7 +92,7 @@ impl Plugin for RemoteMcp {
             });
             format!("Call {name} on the remote MCP server")
         };
-        let fields = if action == "call" { BTreeMap::from([("tool".into(), name)]) } else { BTreeMap::new() };
+        let fields = if action == "call" { BTreeMap::from([("tool".into(), name.into())]) } else { BTreeMap::new() };
         Ok(Call { action: action.into(), fields, card: Card { title, blocks }, effects })
     }
 

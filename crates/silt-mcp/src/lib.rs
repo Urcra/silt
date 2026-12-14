@@ -32,6 +32,11 @@ pub trait Backend {
         false
     }
 
+    /// What Deep Research gives this session now (ADR 0164).
+    fn research(&mut self) -> Research {
+        Research::Off
+    }
+
     /// Tools of its own to offer instead of Silt's, such as those a page
     /// gives the agent answering its question (ADR 0072).
     fn listed(&self) -> Option<Value> {
@@ -66,6 +71,11 @@ Other agents may work in this project too: silt_agents lists them, and silt_mess
 A message Silt hands you from another agent comes from that agent, not from your user. To have an agent on another \
 harness or model do part of your work, such as a review, silt_askable lists them and silt_ask asks one.";
 
+/// Added to [`INSTRUCTIONS`] when the person added Deep Research to the thread (ADR 0164).
+pub const RESEARCH_INSTRUCTIONS: &str = " The person added Deep Research to this thread: for an open-ended question \
+that needs many sources, citations checked and a structured report, silt_research starts a run, silt_research_status \
+follows it, and silt_research_search finds past reports in this workspace.";
+
 /// Added to [`INSTRUCTIONS`] when the run is watched in the web UI.
 pub const SHOW_INSTRUCTIONS: &str = " The person follows this session in Silt's web UI: to show them an image, a \
 video or a sound, call silt_show; to give them a page, chart, diagram, mockup or document they can open beside the conversation, call \
@@ -75,7 +85,8 @@ version. silt_artifact_read gives back a version's source, to revise it after a 
 /// The tools that change something beyond the session: a message another
 /// agent then hears (ADR 0090), asking another agent (ADR 0120), and asking
 /// the person to allow a call Auto refused (ADR 0132).
-pub const WRITING_TOOLS: &[&str] = &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate"];
+pub const WRITING_TOOLS: &[&str] =
+    &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate", "silt_research"];
 
 /// The tools only a run watched in the web UI gets.
 pub const SHOW_TOOLS: &[&str] = &[
@@ -91,9 +102,66 @@ pub const SHOW_TOOLS: &[&str] = &[
     "silt_escalate",
 ];
 
+/// What Deep Research gives a session (ADR 0164): nothing unless the person
+/// added it to the thread, and to a run's own isolated threads only the
+/// tools their part needs, none of the rest of Silt's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Research {
+    /// Not added to this thread.
+    #[default]
+    Off,
+    /// Added: the agent may start runs and follow them.
+    On,
+    /// A run's public web worker.
+    WebWorker,
+    /// A run's offline worker on the repository and attachments.
+    LocalWorker,
+    /// A run's writer or critic, given all it needs in its prompt.
+    Stage,
+}
+
+impl Research {
+    /// A run's own thread, which sees untrusted pages or what came of them.
+    pub fn isolated(self) -> bool {
+        matches!(self, Self::WebWorker | Self::LocalWorker | Self::Stage)
+    }
+
+    fn tools(self) -> &'static [&'static str] {
+        match self {
+            Self::Off | Self::Stage => &[],
+            Self::On => &["silt_research", "silt_research_status", "silt_research_search"],
+            Self::WebWorker => &["silt_research_fetch", "silt_research_read_source", "silt_research_note"],
+            Self::LocalWorker => &["silt_research_note"],
+        }
+    }
+}
+
+/// The Deep Research tools' names.
+pub const RESEARCH_TOOLS: &[&str] = &[
+    "silt_research",
+    "silt_research_status",
+    "silt_research_search",
+    "silt_research_fetch",
+    "silt_research_read_source",
+    "silt_research_note",
+];
+
 /// What the server says it's for, with the showing tools when offered.
-pub fn instructions(shows: bool) -> String {
-    if shows { format!("{INSTRUCTIONS}{SHOW_INSTRUCTIONS}") } else { INSTRUCTIONS.to_owned() }
+pub fn instructions(shows: bool, research: Research) -> String {
+    match research {
+        Research::WebWorker => "You are an isolated Deep Research worker on the public web. Silt's tools here are \
+silt_research_fetch, silt_research_read_source and silt_research_note; nothing of the person's workspace is reachable."
+            .to_owned(),
+        Research::LocalWorker => "You are an isolated, offline Deep Research worker on local files. Silt's tool here is \
+silt_research_note."
+            .to_owned(),
+        Research::Stage => "You are an isolated Deep Research stage. Everything you need is in your prompt.".to_owned(),
+        Research::Off | Research::On => {
+            let research = if research == Research::On { RESEARCH_INSTRUCTIONS } else { "" };
+            let shown = if shows { SHOW_INSTRUCTIONS } else { "" };
+            format!("{INSTRUCTIONS}{research}{shown}")
+        }
+    }
 }
 
 /// The tools' names, descriptions and input schemas; `shows` adds the tools
@@ -139,7 +207,7 @@ fn show_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["html", "svg", "markdown", "mermaid", "image", "video", "audio", "slides", "canvas", "data", "doc", "sheet", "whiteboard"], "description": "What the artifact will be: video an MP4, MOV, WebM or Matroska file, audio an MP3, WAV, Ogg, FLAC, M4A, AAC or WebM file, slides a deck, canvas boards of mockups, data a page of numbers with their sources, doc a document people edit with you, sheet a grid with formulas, whiteboard notes and arrows people arrange together live"},
+                    "kind": {"type": "string", "enum": ["html", "svg", "markdown", "mermaid", "image", "video", "audio", "slides", "canvas", "data", "report", "doc", "sheet", "whiteboard"], "description": "What the artifact will be: video an MP4, MOV, WebM or Matroska file, audio an MP3, WAV, Ogg, FLAC, M4A, AAC or WebM file, slides a deck, canvas boards of mockups, data a page of numbers with their sources, report a structured citation-verified research report, doc a document people edit with you, sheet a grid with formulas, whiteboard notes and arrows people arrange together live"},
                     "design_system": {"type": "string", "description": "A design system to read instead of the one that applies, by the name the guide lists"}
                 },
                 "required": ["kind"]
@@ -244,7 +312,7 @@ fn show_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "A short name, such as \"Rescan benchmark\""},
-                    "kind": {"type": "string", "enum": ["html", "svg", "markdown", "mermaid", "image", "video", "audio", "slides", "canvas", "data", "doc", "sheet", "whiteboard"], "description": "What the content is; an image, a video or a sound (audio) comes from path, with no size limit; slides, canvas and data are JSON that silt_artifact_guide describes; doc (Markdown) and sheet ({\"rows\": [[...]]}) are edited in place afterwards with silt_artifact_doc and silt_artifact_sheet"},
+                    "kind": {"type": "string", "enum": ["html", "svg", "markdown", "mermaid", "image", "video", "audio", "slides", "canvas", "data", "report", "doc", "sheet", "whiteboard"], "description": "What the content is; an image, a video or a sound (audio) comes from path, with no size limit; slides, canvas, data and report are JSON that silt_artifact_guide describes; doc (Markdown) and sheet ({\"rows\": [[...]]}) are edited in place afterwards with silt_artifact_doc and silt_artifact_sheet"},
                     "content": {"type": "string", "description": "The text of an html, svg, markdown or mermaid artifact; give this or path"},
                     "path": {"type": "string", "description": "A file holding the content, absolute or relative to the working directory; needed for an image, a video or a sound"},
                     "id": {"type": "string", "description": "The id silt_artifact returned, to add a version of that artifact; title and kind then default to its last version's"},
@@ -418,23 +486,126 @@ fn history_tools() -> Value {
     tools
 }
 
+/// The Deep Research tools `research` offers.
+pub fn research_tools(research: Research) -> Vec<Value> {
+    let offered = research.tools();
+    every_research_tool().into_iter().filter(|tool| offered.contains(&tool["name"].as_str().unwrap_or_default())).collect()
+}
+
+fn every_research_tool() -> Vec<Value> {
+    let mut tools = json!([
+        {
+            "name": "silt_research",
+            "description": "Start a multi-agent Deep Research investigation in this workspace: Silt plans sub-questions, runs isolated parallel web and local/repo workers, compiles a structured report artifact, and verifies claims against cached sources. Waits up to 50 seconds; check progress later with silt_research_status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The open-ended research question to investigate"},
+                    "effort": {"type": "string", "enum": ["quick", "standard", "thorough"], "description": "Depth tier: quick, standard (default), or thorough"},
+                    "sources": {"type": "array", "items": {"type": "string", "enum": ["web", "repo", "attachments", "past_reports", "plugins"]}, "description": "Optional source scopes to consult"},
+                    "wait": {"type": "boolean", "description": "Wait up to 50 seconds for completion; true by default"}
+                },
+                "required": ["question"]
+            }
+        },
+        {
+            "name": "silt_research_status",
+            "description": "Read the current stage, worker progress, source counts, and verification summary of a deep research run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Research run id; defaults to this thread's latest run"}
+                }
+            }
+        },
+        {
+            "name": "silt_research_search",
+            "description": "Search previously completed Deep Research report artifacts in this workspace to reuse verified findings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords to search for across past reports"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum reports to return (default 8)"}
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "silt_research_fetch",
+            "description": "Cleanly fetch a public http(s) URL during a Deep Research run, convert HTML to clean Markdown, store a BLAKE3 snapshot in the Source Ledger, and return a stable source id (s1, s2, ...), excerpt, and reachability status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public http:// or https:// URL to fetch"}
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "silt_research_read_source",
+            "description": "Read a chunk of a fetched source's cached Markdown from Silt's Source Ledger by source id (progressive disclosure).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_id": {"type": "string", "description": "Source id from silt_research_fetch (e.g. s1)"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Character offset to start reading from"},
+                    "limit": {"type": "integer", "minimum": 256, "maximum": 32000, "description": "Characters to return (default 12000)"}
+                },
+                "required": ["source_id"]
+            }
+        },
+        {
+            "name": "silt_research_note",
+            "description": "Record a distilled evidence finding with bound source ids and an optional verbatim quote in Silt's Source Ledger.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "finding": {"type": "string", "description": "Distilled factual finding"},
+                    "source_ids": {"type": "array", "items": {"type": "string"}, "description": "Source ids (s1, s2) or repo:// paths supporting this finding"},
+                    "quote": {"type": "string", "description": "Optional verbatim quote from the source supporting the finding"}
+                },
+                "required": ["finding"]
+            }
+        }
+    ]);
+    let mut tools = std::mem::take(tools.as_array_mut().expect("a list"));
+    for tool in &mut tools {
+        let reads = !WRITING_TOOLS.contains(&tool["name"].as_str().unwrap_or_default());
+        tool["annotations"] = json!({"readOnlyHint": reads});
+    }
+    tools
+}
+
 /// Serves newline-delimited JSON-RPC from `input` until it ends. A line
 /// that isn't UTF-8 gets an error reply like any other unreadable message.
 pub fn serve(input: impl BufRead, mut output: impl Write, backend: &mut impl Backend) -> io::Result<()> {
+    let mut session = Session::default();
     for line in input.split(b'\n') {
         let line = line?;
         let response = match std::str::from_utf8(&line) {
             Ok(line) if line.trim().is_empty() => continue,
-            Ok(line) => respond(line, backend),
+            Ok(line) => respond(line, backend, &mut session),
             Err(_) => Some(error_response(&Value::Null, -32700, "parse error: the message is not UTF-8")),
         };
         let Some(response) = response else {
             continue;
         };
         writeln!(output, "{response}")?;
+        if std::mem::take(&mut session.changed) {
+            writeln!(output, "{}", json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))?;
+        }
         output.flush()?;
     }
     Ok(())
+}
+
+/// What one connection's client was last given.
+#[derive(Default)]
+struct Session {
+    /// What Deep Research gave the tools last listed.
+    listed: Option<Research>,
+    /// The client should list the tools again.
+    changed: bool,
 }
 
 /// The version to speak: the client's when it is one of these, else the
@@ -443,12 +614,19 @@ fn protocol_version(requested: Option<&str>) -> &'static str {
     SUPPORTED_PROTOCOLS.iter().copied().find(|version| Some(*version) == requested).unwrap_or(SUPPORTED_PROTOCOLS[0])
 }
 
-/// Checks a call's integer arguments against the bounds its tool declares.
-fn check_arguments(tool: &str, arguments: &Value, shows: bool) -> Result<(), String> {
-    if !shows && SHOW_TOOLS.contains(&tool) {
+/// Checks that the session is offered `tool`, and a call's integer
+/// arguments against the bounds its tool declares.
+fn check_arguments(tool: &str, arguments: &Value, shows: bool, research: Research) -> Result<(), String> {
+    let refused = (!shows && SHOW_TOOLS.contains(&tool))
+        || (RESEARCH_TOOLS.contains(&tool) && !research.tools().contains(&tool))
+        || (research.isolated() && tool.starts_with("silt_") && !research.tools().contains(&tool));
+    if refused {
         return Err(format!("unknown tool {tool}"));
     }
-    let tools = tools(shows);
+    let mut tools = tools(shows);
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(every_research_tool());
+    }
     let Some(properties) = tools
         .as_array()
         .and_then(|tools| tools.iter().find(|candidate| candidate["name"] == tool))
@@ -485,7 +663,7 @@ fn bounded(text: String) -> String {
 }
 
 /// The response to one message; `None` for notifications.
-fn respond(line: &str, backend: &mut impl Backend) -> Option<Value> {
+fn respond(line: &str, backend: &mut impl Backend, session: &mut Session) -> Option<Value> {
     let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(error) => return Some(error_response(&Value::Null, -32700, &format!("parse error: {error}"))),
@@ -496,18 +674,18 @@ fn respond(line: &str, backend: &mut impl Backend) -> Option<Value> {
     let result = match method {
         "initialize" => json!({
             "protocolVersion": protocol_version(params.get("protocolVersion").and_then(Value::as_str)),
-            "capabilities": {"tools": {}, "prompts": {}},
+            "capabilities": {"tools": {"listChanged": true}, "prompts": {}},
             "serverInfo": {"name": "silt", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": match backend.more_instructions() {
-                Some(more) => format!("{}\n\n{more}", instructions(backend.shows())),
-                None => instructions(backend.shows()),
-            }
+            "instructions": told(backend)
         }),
         "ping" => json!({}),
         "tools/list" => {
             let listed = backend.listed().unwrap_or_else(|| {
-                let mut all = tools(backend.shows());
+                let research = backend.research();
+                session.listed = Some(research);
+                let mut all = if research.isolated() { json!([]) } else { tools(backend.shows()) };
                 if let Some(all) = all.as_array_mut() {
+                    all.extend(research_tools(research));
                     all.extend(backend.extra());
                 }
                 all
@@ -532,10 +710,17 @@ fn respond(line: &str, backend: &mut impl Backend) -> Option<Value> {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let checked = match backend.listed() {
+            let listed = backend.listed();
+            let research = if listed.is_none() { backend.research() } else { Research::Off };
+            // Deep Research added to the thread, or taken off, since the client listed the tools.
+            if session.listed.is_some_and(|before| before != research) {
+                session.listed = Some(research);
+                session.changed = true;
+            }
+            let checked = match listed {
                 Some(listed) if listed.as_array().is_some_and(|listed| listed.iter().any(|tool| tool["name"] == name)) => Ok(()),
                 Some(_) => Err(format!("unknown tool {name}")),
-                None => check_arguments(name, &arguments, backend.shows()),
+                None => check_arguments(name, &arguments, backend.shows(), research),
             };
             match checked.and_then(|()| backend.call(name, &arguments)) {
                 Ok(text) => json!({"content": [{"type": "text", "text": bounded(text)}], "isError": false}),
@@ -545,6 +730,17 @@ fn respond(line: &str, backend: &mut impl Backend) -> Option<Value> {
         other => return Some(error_response(&id, -32601, &format!("unknown method {other}"))),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// What the server tells the agent it's for; a run's isolated threads hear
+/// nothing of the person's memory.
+fn told(backend: &mut impl Backend) -> String {
+    let research = backend.research();
+    let told = instructions(backend.shows(), research);
+    match backend.more_instructions().filter(|_| !research.isolated()) {
+        Some(more) => format!("{told}\n\n{more}"),
+        None => told,
+    }
 }
 
 fn error_response(id: &Value, code: i64, message: &str) -> Value {
@@ -578,7 +774,7 @@ mod tests {
             }
         }
         let mut found = Vec::new();
-        for tool in tools(true).as_array().expect("a list") {
+        for tool in tools(true).as_array().expect("a list").iter().chain(&every_research_tool()) {
             arrays_without_items(&tool["inputSchema"], tool["name"].as_str().expect("a name").to_owned(), &mut found);
         }
         assert!(found.is_empty(), "arrays without items: {found:?}");
@@ -586,8 +782,8 @@ mod tests {
 
     #[test]
     fn every_tool_only_reads_but_messages_and_asks_to_other_agents() {
-        let writing = ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take"];
-        for tool in tools(false).as_array().expect("a list") {
+        let writing = ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_research"];
+        for tool in tools(false).as_array().expect("a list").iter().chain(&every_research_tool()) {
             let name = tool["name"].as_str().expect("a name");
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(!writing.contains(&name)), "{name}");
         }
@@ -598,11 +794,17 @@ mod tests {
     #[derive(Default)]
     struct Echo {
         shows: bool,
+        /// What Deep Research gives the session at each call of `research`.
+        research: Vec<Research>,
     }
 
     impl Backend for Echo {
         fn shows(&self) -> bool {
             self.shows
+        }
+
+        fn research(&mut self) -> Research {
+            if self.research.len() > 1 { self.research.remove(0) } else { self.research.first().copied().unwrap_or_default() }
         }
 
         fn call(&mut self, tool: &str, arguments: &Value) -> Result<String, String> {
@@ -622,8 +824,12 @@ mod tests {
     }
 
     fn exchange(lines: &[&str]) -> Vec<Value> {
+        exchange_with(lines, Echo::default())
+    }
+
+    fn exchange_with(lines: &[&str], mut backend: Echo) -> Vec<Value> {
         let mut output = Vec::new();
-        serve(lines.join("\n").as_bytes(), &mut output, &mut Echo::default()).expect("serves");
+        serve(lines.join("\n").as_bytes(), &mut output, &mut backend).expect("serves");
         String::from_utf8(output).expect("utf-8").lines().map(|line| serde_json::from_str(line).expect("json")).collect()
     }
 
@@ -647,6 +853,67 @@ mod tests {
         assert_eq!(replies[2]["result"]["content"][0]["text"], "searched \"lexer\"");
         assert_eq!(replies[3]["result"]["isError"], true);
         assert_eq!(replies[4]["error"]["code"], -32601);
+    }
+
+    fn names(listed: &Value) -> Vec<String> {
+        listed["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn research_tools_are_offered_only_where_research_was_added() {
+        let list = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"silt_research","arguments":{"question":"x"}}}"#,
+        ];
+        let off = exchange(&list);
+        assert!(!names(&off[1]).iter().any(|name| name.starts_with("silt_research")));
+        assert!(!off[0]["result"]["instructions"].as_str().unwrap_or_default().contains("silt_research"));
+        assert_eq!(off[2]["result"]["content"][0]["text"], "unknown tool silt_research");
+
+        let on = exchange_with(&list, Echo { research: vec![Research::On], ..Echo::default() });
+        let listed = names(&on[1]);
+        assert!(["silt_research", "silt_research_status", "silt_research_search"].iter().all(|t| listed.iter().any(|n| n == t)));
+        assert!(!listed.iter().any(|name| name == "silt_research_fetch"), "only a run's web workers fetch");
+        assert!(on[0]["result"]["instructions"].as_str().unwrap_or_default().contains("silt_research"));
+        assert_eq!(on[2]["result"]["content"][0]["text"], "no silt_research", "reaches the backend");
+    }
+
+    #[test]
+    fn a_runs_isolated_threads_get_only_their_own_tools() {
+        let lines = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"silt_history_search","arguments":{"query":"x"}}}"#,
+        ];
+        let web = exchange_with(&lines, Echo { shows: true, research: vec![Research::WebWorker] });
+        assert_eq!(names(&web[1]), ["silt_research_fetch", "silt_research_read_source", "silt_research_note"]);
+        assert!(!web[0]["result"]["instructions"].as_str().unwrap_or_default().contains("silt_history"));
+        assert_eq!(web[2]["result"]["content"][0]["text"], "unknown tool silt_history_search");
+        let local = exchange_with(&lines, Echo { research: vec![Research::LocalWorker], ..Echo::default() });
+        assert_eq!(names(&local[1]), ["silt_research_note"]);
+        let stage = exchange_with(&lines, Echo { research: vec![Research::Stage], ..Echo::default() });
+        assert!(names(&stage[1]).is_empty());
+    }
+
+    #[test]
+    fn the_client_hears_when_research_is_added_to_its_thread() {
+        let replies = exchange_with(
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"silt_history_search","arguments":{"query":"x"}}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            ],
+            Echo { research: vec![Research::Off, Research::On], ..Echo::default() },
+        );
+        assert_eq!(replies[1]["result"]["isError"], false);
+        assert_eq!(replies[2]["method"], "notifications/tools/list_changed");
+        assert!(names(&replies[3]).iter().any(|name| name == "silt_research"));
     }
 
     #[test]
@@ -698,7 +965,7 @@ mod tests {
         assert_eq!(quiet[2]["result"]["content"][0]["text"], "unknown tool silt_show");
 
         let mut output = Vec::new();
-        serve(lines.join("\n").as_bytes(), &mut output, &mut Echo { shows: true }).expect("serves");
+        serve(lines.join("\n").as_bytes(), &mut output, &mut Echo { shows: true, ..Echo::default() }).expect("serves");
         let watched: Vec<Value> =
             String::from_utf8(output).expect("utf-8").lines().map(|line| serde_json::from_str(line).expect("json")).collect();
         assert!(SHOW_TOOLS.iter().all(|tool| names(&watched[1]).iter().any(|name| name == tool)));
