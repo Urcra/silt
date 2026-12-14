@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE org SET links = ?, links_off_ms = CASE WHEN ? THEN links_off_ms ELSE ? END WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "1684a945f45c59a16c89f26b1d8ae946cb5f6b44a7f939a258d0876b01d6b879"
+}

@@ -342,7 +342,7 @@ fn an_update_restarts_the_daemon_once_the_agent_mid_turn_finishes() {
     assert!(runner.wait().expect("the update ends").success());
     assert_ne!(setup.daemon_pid(), before, "the daemon runs the new build");
     // The daemon restarted itself, so the update never stopped it beside that restart.
-    let log = fs::read_to_string(setup.home.join("silt/daemon.log")).unwrap_or_default();
+    let log = fs::read_to_string(setup.home.join("silt/logs/daemon.jsonl")).unwrap_or_default();
     assert!(log.contains("no agent works now; restarting on the build asked for"), "{log}");
     let shown = setup.run(&["show", &thread], &[]);
     assert!(String::from_utf8_lossy(&shown.stdout).contains("Done: add acp"), "the turn was recorded: {}", text(&shown));

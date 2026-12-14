@@ -2,6 +2,10 @@ const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 
+// Building a formatter is what costs, not formatting with one: a long list asked for a new one on every row.
+let shortDate: Intl.DateTimeFormat | undefined
+const dateOf = (ms: number) => (shortDate ??= new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })).format(ms)
+
 /** How long ago `ms` was, as dense lists say it: `just now`, `4m`, `2h`, `yesterday`, `3d`, `3w`, or a date. */
 export function ago(ms: number, now: number): string {
   const since = Math.max(0, now - ms)
@@ -11,7 +15,7 @@ export function ago(ms: number, now: number): string {
   if (since < 2 * DAY) return 'yesterday'
   if (since < 7 * DAY) return `${Math.floor(since / DAY)}d`
   if (since < 30 * DAY) return `${Math.floor(since / (7 * DAY))}w`
-  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  return dateOf(ms)
 }
 
 /** Adds the sidebar's suffix to relative durations, never to localized dates. */
@@ -26,5 +30,5 @@ export function resetsAt(ms: number, now: number): string {
   const time = at.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
   if (at.toDateString() === new Date(now).toDateString()) return `Resets at ${time}`
   if (ms - now < 6 * DAY) return `Resets ${at.toLocaleDateString(undefined, { weekday: 'short' })} ${time}`
-  return `Resets ${at.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`
+  return `Resets ${dateOf(ms)}`
 }

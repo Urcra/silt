@@ -1,0 +1,1 @@
+- `silt` waits for a daemon it started that is still opening its store, rather than saying the daemon did not start after ten seconds on a slow or busy disk.

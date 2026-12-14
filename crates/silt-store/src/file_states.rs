@@ -13,6 +13,9 @@ use crate::{BlobStore, Store, StoreError};
 /// Rows in each insert: three parameters each, well within SQLite's limit.
 const ROWS_PER_INSERT: usize = 1000;
 
+/// Hashes looked for in one query, well within SQLite's limit on parameters.
+const HASHES_PER_QUERY: usize = 1000;
+
 /// Reads files' states where a family uses a file, which may be on a
 /// runtime's thread, so through a connection of its own that doesn't wait
 /// on the pool's.
@@ -38,6 +41,37 @@ impl FileStates {
         }
     }
 
+    /// [`Self::read`] for each of `hashes`, `None` for one not read. Looked
+    /// up [`HASHES_PER_QUERY`] at a time in the order of the table's key: a
+    /// large diff's states, read one by one, were a random read each.
+    pub fn read_many(&self, hashes: &[BlobHash]) -> Vec<Option<Vec<u8>>> {
+        let mut order: Vec<usize> = (0..hashes.len()).collect();
+        order.sort_unstable_by_key(|&index| hashes[index]);
+        let mut read: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+        for batch in order.chunks(HASHES_PER_QUERY) {
+            let found = self.with(|connection| {
+                let places = vec!["?"; batch.len()].join(",");
+                let mut statement =
+                    connection.prepare_cached(&format!("SELECT hash, data FROM file_states WHERE hash IN ({places})"))?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(batch.iter().map(|&index| hashes[index].0.as_slice())), |row| {
+                        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?;
+                rows.collect::<rusqlite::Result<std::collections::HashMap<Vec<u8>, Vec<u8>>>>()
+            });
+            let found = found.unwrap_or_default();
+            for &index in batch {
+                let hash = hashes[index];
+                read[index] = match found.get(hash.0.as_slice()) {
+                    Some(bytes) if BlobStore::hash(bytes) == hash => Some(bytes.clone()),
+                    Some(_) => None,
+                    None => self.legacy.read(hash).ok(),
+                };
+            }
+        }
+        read
+    }
+
     pub fn contains(&self, hash: BlobHash) -> bool {
         self.with(|connection| {
             let mut statement = connection.prepare_cached("SELECT 1 FROM file_states WHERE hash = ?1")?;
@@ -45,6 +79,28 @@ impl FileStates {
         })
         .unwrap_or(false)
             || self.legacy.contains(hash)
+    }
+
+    /// Whether every one of `hashes` is stored, asked for
+    /// [`HASHES_PER_QUERY`] at a time.
+    pub fn contains_all(&self, hashes: &[BlobHash]) -> bool {
+        let mut wanted: Vec<&[u8]> = hashes.iter().map(|hash| hash.0.as_slice()).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut missing: Vec<&[u8]> = Vec::new();
+        for batch in wanted.chunks(HASHES_PER_QUERY) {
+            let found = self.with(|connection| {
+                let places = vec!["?"; batch.len()].join(",");
+                let mut statement = connection.prepare(&format!("SELECT hash FROM file_states WHERE hash IN ({places})"))?;
+                let rows = statement.query_map(rusqlite::params_from_iter(batch.iter()), |row| row.get::<_, Vec<u8>>(0))?;
+                rows.collect::<rusqlite::Result<std::collections::HashSet<Vec<u8>>>>()
+            });
+            let Ok(found) = found else {
+                return false;
+            };
+            missing.extend(batch.iter().filter(|hash| !found.contains(**hash)).copied());
+        }
+        missing.iter().all(|hash| hash_of(hash).is_ok_and(|hash| self.legacy.contains(hash)))
     }
 
     fn row(&self, hash: BlobHash) -> io::Result<Option<Vec<u8>>> {
@@ -62,7 +118,7 @@ impl FileStates {
 
 use crate::rows::millis;
 
-fn hash_of(bytes: &[u8]) -> Result<BlobHash, StoreError> {
+pub(crate) fn hash_of(bytes: &[u8]) -> Result<BlobHash, StoreError> {
     Ok(BlobHash(bytes.try_into().map_err(|_| StoreError::Corrupt { what: "file state hash" })?))
 }
 
@@ -98,12 +154,14 @@ impl Store {
         snapshot: &crate::Snapshot,
         states: &[&[u8]],
     ) -> Result<(), StoreError> {
+        let files = self.write_snapshot_files(family, snapshot).await?;
         let now = millis(SystemTime::now());
         let rows: Vec<(BlobHash, &[u8], i64)> = states.iter().map(|data| (BlobStore::hash(data), *data, now)).collect();
         let mut tx = self.write_transaction().await?;
         insert(&mut tx, &rows, false).await?;
-        crate::put_snapshot_in(&mut tx, family, snapshot).await?;
+        let replaced = crate::put_snapshot_in(&mut tx, family, snapshot, &files).await?;
         tx.commit().await?;
+        self.remove_replaced(family, replaced, &files);
         Ok(())
     }
 
@@ -179,7 +237,7 @@ mod tests {
     use crate::Snapshot;
 
     fn snapshot() -> Snapshot {
-        Snapshot { format: 7, covers: 3, data: b"snapshot".to_vec() }
+        Snapshot { format: 7, covers: 3, data: b"snapshot".to_vec(), parts: Vec::new() }
     }
 
     async fn store(dir: &Path) -> Store {
@@ -210,6 +268,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn many_states_are_looked_up_a_batch_at_a_time() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path()).await;
+        let states: Vec<Vec<u8>> = (0..2500_u32).map(|n| format!("state {n}").into_bytes()).collect();
+        let stored: Vec<&[u8]> = states.iter().map(Vec::as_slice).collect();
+        store.put_snapshot_with_states(FamilyId(1), &snapshot(), &stored).await.expect("stores");
+        let mut hashes: Vec<BlobHash> = stored.iter().map(|state| BlobStore::hash(state)).collect();
+        assert!(store.file_states().contains_all(&hashes), "over several batches");
+        hashes.push(hashes[0]);
+        assert!(store.file_states().contains_all(&hashes), "one named twice");
+        hashes.push(BlobStore::hash(b"another"));
+        assert!(!store.file_states().contains_all(&hashes));
+        assert!(store.file_states().contains_all(&[]));
+    }
+
+    #[tokio::test]
+    async fn many_states_are_read_together_each_answered_where_it_was_asked() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path()).await;
+        let states: Vec<Vec<u8>> = (0..2500_u32).map(|n| format!("state {n}").into_bytes()).collect();
+        let stored: Vec<&[u8]> = states.iter().map(Vec::as_slice).collect();
+        store.put_snapshot_with_states(FamilyId(1), &snapshot(), &stored).await.expect("stores");
+        let mut hashes: Vec<BlobHash> = stored.iter().map(|state| BlobStore::hash(state)).collect();
+        hashes.push(BlobStore::hash(b"another"));
+        hashes.push(hashes[7]);
+        let mut wanted: Vec<Option<Vec<u8>>> = states.iter().cloned().map(Some).collect();
+        wanted.extend([None, Some(states[7].clone())]);
+        assert_eq!(store.file_states().read_many(&hashes), wanted, "over several batches, one missing and one named twice");
+        assert!(store.file_states().read_many(&[]).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_damaged_state_counts_as_missing_until_stored_again() {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path()).await;
@@ -218,6 +308,7 @@ mod tests {
         store.put_snapshot_with_states(FamilyId(1), &snapshot(), &[state]).await.expect("stores");
         sqlx::query("UPDATE file_states SET data = ?").bind(b"other".as_slice()).execute(&store.pool).await.expect("damages");
         assert!(store.file_states().read(hash).is_err());
+        assert_eq!(store.file_states().read_many(&[hash]), vec![None]);
         store.put_snapshot_with_states(FamilyId(1), &snapshot(), &[state]).await.expect("stores again");
         assert_eq!(store.file_states().read(hash).expect("mended"), state);
     }

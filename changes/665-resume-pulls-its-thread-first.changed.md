@@ -1,0 +1,1 @@
+- On a machine still taking in its first sync, a thread opened or resumed is pulled ahead of the rest, and the rest a few families at a time rather than all at once: resuming a small thread there takes well under a second rather than several, and its page shows at once. A resume or a fork no longer holds the daemon's files' side while its thread comes in from the server.

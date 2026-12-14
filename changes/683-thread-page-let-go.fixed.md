@@ -1,0 +1,1 @@
+- The web UI lets go of a thread's page once you leave it: each thread visited kept its last page in memory, thousands of elements after a long one, for as long as its data stayed cached.

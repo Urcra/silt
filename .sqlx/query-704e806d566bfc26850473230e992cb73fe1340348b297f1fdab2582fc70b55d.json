@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT server, sync AS \"sync!\" FROM org_policies WHERE sync IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "server",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org_policies",
+            "name": "server"
+          }
+        }
+      },
+      {
+        "name": "sync!",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "org_policies",
+            "name": "sync"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "704e806d566bfc26850473230e992cb73fe1340348b297f1fdab2582fc70b55d"
+}

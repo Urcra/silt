@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT family_id, version, indexed_seq, digest FROM family_digests",
+  "describe": {
+    "columns": [
+      {
+        "name": "family_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "family_digests",
+            "name": "family_id"
+          }
+        }
+      },
+      {
+        "name": "version",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "family_digests",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "name": "indexed_seq",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "family_digests",
+            "name": "indexed_seq"
+          }
+        }
+      },
+      {
+        "name": "digest",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "family_digests",
+            "name": "digest"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "402b17575bfdeda8975e53331cae8dc078f22663d7ffabd811f2c0f7ee8925d1"
+}

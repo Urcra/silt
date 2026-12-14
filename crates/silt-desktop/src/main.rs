@@ -13,9 +13,11 @@ mod backends;
 mod daemon;
 mod elsewhere;
 mod local_files;
+mod logging;
 mod machines;
 #[cfg(target_os = "linux")]
 mod microphone;
+mod pages;
 mod remembered;
 mod ssh;
 mod theme;
@@ -34,17 +36,25 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use exn::Exn;
+use tauri::webview::WebviewBuilder;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, LogicalPosition, Manager, Theme, Url, Webview, WebviewUrl, Window};
 
 use crate::backends::{Backend, Target};
 use crate::daemon::{Answer, DesktopError};
 use crate::elsewhere::{List, Listing, View};
 use crate::local_files::{Ask, Handed, LocalFiles, Way};
+use crate::logging::{Failing, took};
 use crate::machines::Edit;
+use crate::pages::{Pages, Switch};
 
 const MAIN: &str = "main";
+/// The page the window starts with, its starting page then the first UI it shows.
+const FIRST_PAGE: &str = "page-0";
+
+/// As `silt --version` says it.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SILT_BUILD_LABEL"), ")");
 
 /// The backends the window can show: this computer's and WSL's, found at
 /// launch, and the machines the person added.
@@ -103,6 +113,28 @@ struct State {
     /// The window shows this computer only because the backend last shown
     /// wasn't up at launch, which stays the one the next launch tries first.
     fell_back: AtomicBool,
+    /// What's failing as it's tried again, logged once until it changes.
+    failing: Arc<Failing>,
+    /// The window's pages: the one shown, and those of machines shown lately (ADR 0198).
+    pages: Mutex<Pages>,
+    /// What each page is built with, once the window is.
+    setup: OnceLock<PageSetup>,
+    /// Whether the loop that keeps the window's UI was started.
+    keeping: AtomicBool,
+    /// How far pages are zoomed, as text and layout last set it (ADR 0107).
+    zoom: Mutex<Option<f64>>,
+    /// Pages couldn't be kept on this platform or this run: the window has
+    /// one page, and goes to another machine by loading it there, as it did
+    /// before ADR 0198.
+    one_page: AtomicBool,
+}
+
+/// What every page of the window is built with.
+struct PageSetup {
+    silts: Arc<Silts>,
+    dir: Option<PathBuf>,
+    theme_file: Option<PathBuf>,
+    zoom_file: Option<PathBuf>,
 }
 
 impl State {
@@ -126,7 +158,58 @@ impl State {
             wsl: wsl::Distributions::default(),
             launch_check: Mutex::default(),
             fell_back: AtomicBool::new(false),
+            failing: Arc::default(),
+            pages: Mutex::new(Pages::start(FIRST_PAGE)),
+            setup: OnceLock::new(),
+            keeping: AtomicBool::new(false),
+            zoom: Mutex::default(),
+            // Where kept pages misbehave without failing, `SILT_DESKTOP_ONE_PAGE=1` keeps one (ADR 0198).
+            one_page: AtomicBool::new(env::var_os("SILT_DESKTOP_ONE_PAGE").is_some_and(|value| value != "0")),
         }
+    }
+
+    /// The page the window shows.
+    fn page(&self) -> Option<Webview> {
+        let label = self.pages.lock().expect("lock").shown()?.label.clone();
+        self.app.get()?.get_webview(&label)
+    }
+
+    /// Closes the page kept for `backend`, which shouldn't be shown again
+    /// as it was (ADR 0198).
+    fn let_go_of(&self, backend: &Backend) {
+        let label = self.pages.lock().expect("lock").let_go(&backend.id());
+        if let Some(page) = label.and_then(|label| self.app.get()?.get_webview(&label)) {
+            let _ = page.close();
+        }
+    }
+
+    fn window(&self) -> Option<Window> {
+        self.app.get()?.get_window(MAIN)
+    }
+
+    /// Whether `label` is the page the window shows: a kept page's links,
+    /// behind it, do nothing but move within it.
+    fn is_shown(&self, label: &str) -> bool {
+        self.pages.lock().expect("lock").shown().is_some_and(|page| page.label == label)
+    }
+
+    /// The UI a page shows: the window's own for the page shown, which
+    /// follows its daemon, else the one the kept page was showing.
+    fn ui_of_page(&self, label: &str) -> Option<Url> {
+        if self.is_shown(label) {
+            return self.ui.lock().expect("lock").clone();
+        }
+        let pages = self.pages.lock().expect("lock");
+        pages.page(label).and_then(|page| Url::parse(&page.origin).ok())
+    }
+
+    /// The backend a page shows, or the one the window is to show for the
+    /// starting page.
+    fn backend_of_page(&self, label: &str) -> Backend {
+        let id = self.pages.lock().expect("lock").page(label).map(|page| page.backend.clone()).unwrap_or_default();
+        self.known().into_iter().find(|backend| backend.id() == id).unwrap_or_else(|| {
+            self.shown.lock().expect("lock").clone().unwrap_or_else(|| self.target.lock().expect("lock").backend.clone())
+        })
     }
 
     fn known(&self) -> Vec<Backend> {
@@ -186,7 +269,7 @@ impl State {
 
     /// Tells the page what changed in the backends.
     fn tell(&self) {
-        if let Some(window) = self.app.get().and_then(|app| app.get_webview_window(MAIN)) {
+        if let Some(window) = self.page() {
             let _ = window.eval(format!(
                 "window.__siltBackends = {}; window.dispatchEvent(new CustomEvent('silt-backends'));",
                 self.list()
@@ -198,7 +281,7 @@ impl State {
         match event {
             ssh::Event::Changed => self.tell(),
             ssh::Event::Tested(report) => {
-                if let Some(window) = self.app.get().and_then(|app| app.get_webview_window(MAIN)) {
+                if let Some(window) = self.page() {
                     let _ = window
                         .eval(format!("window.dispatchEvent(new CustomEvent('silt-machine-test', {{ detail: {report} }}));"));
                 }
@@ -239,10 +322,10 @@ impl State {
         if let Some(file) = self.view_file.get() {
             let written = file.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(file, kept.remember()));
             if let Err(error) = written {
-                eprintln!("silt-desktop: could not keep how threads are listed: {error}");
+                tracing::warn!(%error, "could not keep how threads are listed");
             }
         }
-        if let Some(window) = self.app.get().and_then(|app| app.get_webview_window(MAIN)) {
+        if let Some(window) = self.page() {
             let _ = window.eval(elsewhere::view_script(&kept));
         }
         self.tell();
@@ -268,14 +351,22 @@ impl State {
     fn change_elsewhere(&self, change: &elsewhere::StateChange) {
         let done = self.ui_found(&change.backend).is_some_and(|ui| elsewhere::change_state(&ui, change));
         if !done {
-            eprintln!("silt-desktop: could not change thread {} on {}", change.thread, change.backend.label());
+            let (kind, name) = (change.backend.kind(), change.backend.name());
+            tracing::warn!(thread = %change.thread, kind, name, "could not change a thread on another machine");
         }
         self.poke.store(true, Ordering::SeqCst);
     }
 }
 
 fn main() {
+    // Made once: on macOS each `generate_context!` embeds the app's Info.plist, which may be only once.
+    let context = tauri::generate_context!();
+    if env::var_os("SILT_DESKTOP_SMOKE_PAGES").is_some() {
+        smoke_pages(context);
+    }
     timeline::begin();
+    logging::init(&logging::data_dir(|name| env::var_os(name), cfg!(windows)));
+    tracing::info!(version = VERSION, os = env::consts::OS, arch = env::consts::ARCH, "desktop app starting");
     // WSL's distributions are listed while the window's own start goes on:
     // `wsl.exe` can take a second, before anything showed.
     let finding = std::thread::spawn(known_backends);
@@ -346,19 +437,21 @@ fn main() {
             std::thread::spawn(move || gather(&gathering, &finding));
             look_early(&state, &silts);
             timeline::mark(format_args!("building the window, to show {}", shown_label));
+            app.manage(state.clone());
             open_window(app.handle(), state, silts, dir)?;
             timeline::mark("the window is built");
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("the desktop app could not start")
         .run(move |app, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(backends) = closing.backends.get()
-            {
-                backends.machines.disconnect_all();
-                if let Some(silts) = app.try_state::<Arc<Silts>>() {
-                    restart_replaced(&backends.fixed, &native_silt(), &silts);
+            if let tauri::RunEvent::Exit = event {
+                tracing::info!("desktop app quitting");
+                if let Some(backends) = closing.backends.get() {
+                    backends.machines.disconnect_all();
+                    if let Some(silts) = app.try_state::<Arc<Silts>>() {
+                        restart_replaced(&backends.fixed, &native_silt(), &silts);
+                    }
                 }
             }
         });
@@ -398,6 +491,8 @@ fn restart_replaced(known: &[Backend], program: &Path, silts: &Silts) {
             },
         };
         if let Some(command) = backends::restart_replaced_daemon(backend, program, &wsl_silt) {
+            let (kind, name) = (backend.kind(), backend.name());
+            tracing::info!(kind, name, "asking the daemon to restart if an install replaced it");
             daemon::spawn(command);
         }
     }
@@ -467,57 +562,80 @@ fn window_title(channel: &str) -> String {
     }
 }
 
-fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Option<PathBuf>) -> tauri::Result<WebviewWindow> {
-    let started = AtomicBool::new(false);
-    let (navigating, loading, listening, watched) = (state.clone(), state.clone(), state.clone(), state.local_files.clone());
-    let asked = app.clone();
-    let relaunching = app.clone();
+fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Option<PathBuf>) -> tauri::Result<()> {
     let theme_file = dir.as_ref().map(|dir| dir.join(theme::LAST_THEME));
     let last_theme = theme_file.as_deref().and_then(theme::last);
-    let themed = app.clone();
     let zoom_file = dir.as_ref().map(|dir| dir.join(zoom::LAST_ZOOM));
-    let last_zoom = zoom_file.as_deref().and_then(zoom::last);
-    let zoomed = app.clone();
-    let mut builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
+    *state.zoom.lock().expect("lock") = zoom_file.as_deref().and_then(zoom::last).map(zoom::Level::factor);
+    let _ = state.setup.set(PageSetup { silts, dir, theme_file, zoom_file });
+    let mut builder = Window::builder(app, MAIN)
         .title(window_title(env!("SILT_BUILD_CHANNEL")))
         .inner_size(1440.0, 900.0)
-        .min_inner_size(390.0, 600.0)
-        .initialization_script(desktop_script(&state))
+        .min_inner_size(390.0, 600.0);
+    if let Some(last) = &last_theme {
+        builder = builder.theme(Some(window_theme(last))).background_color(window_color(last));
+    }
+    let window = builder.build()?;
+    add_page(&window, &state, FIRST_PAGE, WebviewUrl::App("index.html".into()))?;
+    Ok(())
+}
+
+/// Makes a page of the window, filling it and showing it: the window's
+/// starting page, or a backend's UI (ADR 0198). Each page is held to what
+/// the window always held its page to: it stays on its UI's origin, gets no
+/// IPC, and only the page shown may ask the app for anything.
+fn add_page(window: &Window, state: &Arc<State>, label: &str, url: WebviewUrl) -> tauri::Result<Webview> {
+    let setup = state.setup.get().expect("the window is set up");
+    let last_theme = setup.theme_file.as_deref().and_then(theme::last);
+    let (navigating, loading, listening) = (state.clone(), state.clone(), state.clone());
+    let (named, loaded, heard) = (label.to_owned(), label.to_owned(), label.to_owned());
+    let app = window.app_handle().clone();
+    let (asked, relaunching, themed, zoomed) = (app.clone(), app.clone(), state.clone(), state.clone());
+    let mut builder = WebviewBuilder::new(label, url)
+        .initialization_script(desktop_script(state))
         .initialization_script(theme::WindowTheme::script(last_theme.as_ref()))
         // Tauri's own handler takes files dropped on the window, and the page
         // would never hear of them.
-        .disable_drag_drop_handler();
-    if let Some(last) = last_theme {
-        builder = builder.theme(Some(window_theme(&last))).background_color(window_color(&last));
+        .disable_drag_drop_handler()
+        .auto_resize();
+    if let Some(last) = &last_theme {
+        builder = builder.background_color(window_color(last));
     }
-    let window = builder
+    let builder = builder
         .on_navigation(move |to| {
             if let Some(shown) = timeline::shown_of(to) {
                 timeline::mark(shown);
                 return false;
             }
+            // A page kept behind the one shown asks nothing of the app.
+            let shown = navigating.is_shown(&named);
             // The page's way to finish an update that changed this app (ADR 0100).
             if backends::is_relaunch(to) {
-                relaunching.request_restart();
+                if shown {
+                    tracing::info!("relaunching, as an update of the app asked");
+                    relaunching.request_restart();
+                }
                 return false;
             }
             // The page's own way to switch backends: the window goes there itself.
             if let Some(wanted) = backends::target_of(to, &navigating.known()) {
-                *navigating.target.lock().expect("lock") = wanted;
-                let state = navigating.clone();
-                std::thread::spawn(move || state.tell());
+                if shown {
+                    *navigating.target.lock().expect("lock") = wanted;
+                    let state = navigating.clone();
+                    std::thread::spawn(move || state.tell());
+                }
                 return false;
             }
             // And for the files pasted or dropped from a file manager (ADR 0141).
             if let Some(ask) = local_files::ask_of(to) {
-                if navigating.keyed(to) {
+                if shown && navigating.keyed(to) {
                     answer_ask(&asked, &navigating, ask);
                 }
                 return false;
             }
             // And how threads are listed and marked (ADR 0136), from any machine's page.
             if let Some(edit) = elsewhere::view_edit_of(to) {
-                if navigating.keyed(to) {
+                if shown && navigating.keyed(to) {
                     let state = navigating.clone();
                     std::thread::spawn(move || state.change_view(edit));
                 }
@@ -525,7 +643,7 @@ fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Optio
             }
             // And to pin, snooze or settle a thread on another machine.
             if let Some(change) = elsewhere::state_change_of(to, &navigating.known()) {
-                if navigating.keyed(to) {
+                if shown && navigating.keyed(to) {
                     let state = navigating.clone();
                     std::thread::spawn(move || state.change_elsewhere(&change));
                 }
@@ -533,41 +651,45 @@ fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Optio
             }
             // And to edit the machines (ADR 0108), which can take a while.
             if let Some(edit) = machines::edit_of(to) {
-                if navigating.may_edit_machines(to) {
+                if shown && navigating.may_edit_machines(to) {
                     let state = navigating.clone();
                     std::thread::spawn(move || edit_machines(&state, edit));
                 }
                 return false;
             }
             // And to say which theme it shows, which the window and its next start take (ADR 0099).
-            if let Some(shown) = theme::of_link(to) {
-                let (app, file) = (themed.clone(), theme_file.clone());
-                std::thread::spawn(move || {
-                    if let Some(window) = app.get_webview_window(MAIN) {
-                        let _ = window.set_theme(Some(window_theme(&shown)));
-                        let _ = window.set_background_color(Some(window_color(&shown)));
-                    }
-                    if let Some(file) = file {
-                        theme::keep(&file, &shown);
-                    }
-                });
+            if let Some(theme) = theme::of_link(to) {
+                if shown {
+                    let state = themed.clone();
+                    std::thread::spawn(move || {
+                        if let Some(window) = state.window() {
+                            let _ = window.set_theme(Some(window_theme(&theme)));
+                            let _ = window.set_background_color(Some(window_color(&theme)));
+                        }
+                        if let Some(file) = state.setup.get().and_then(|setup| setup.theme_file.as_deref()) {
+                            theme::keep(file, &theme);
+                        }
+                    });
+                }
                 return false;
             }
-            // And how far to zoom, as text and layout set it (ADR 0107).
+            // And how far to zoom, as text and layout set it (ADR 0107): every page alike.
             if let Some(level) = zoom::of_link(to) {
-                let (app, file) = (zoomed.clone(), zoom_file.clone());
-                std::thread::spawn(move || {
-                    if let Some(window) = app.get_webview_window(MAIN) {
-                        let _ = window.set_zoom(level.factor());
-                    }
-                    if let Some(file) = file {
-                        zoom::keep(&file, level);
-                    }
-                });
+                if shown {
+                    let state = zoomed.clone();
+                    std::thread::spawn(move || {
+                        *state.zoom.lock().expect("lock") = Some(level.factor());
+                        for page in state.window().map(|window| window.webviews()).unwrap_or_default() {
+                            let _ = page.set_zoom(level.factor());
+                        }
+                        if let Some(file) = state.setup.get().and_then(|setup| setup.zoom_file.as_deref()) {
+                            zoom::keep(file, level);
+                        }
+                    });
+                }
                 return false;
             }
-            let ui = navigating.ui.lock().expect("lock");
-            daemon::stays_in_app(ui.as_ref(), to) || {
+            daemon::stays_in_app(navigating.ui_of_page(&named).as_ref(), to) || {
                 open_in_browser(to);
                 false
             }
@@ -578,8 +700,8 @@ fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Optio
         })
         .on_permission_request(move |webview, kind| match kind {
             PermissionKind::Microphone => {
-                let ui = listening.ui.lock().expect("lock");
-                if webview.url().is_ok_and(|page| daemon::may_listen(ui.as_ref(), &page)) {
+                let ui = listening.ui_of_page(&heard);
+                if listening.is_shown(&heard) && webview.url().is_ok_and(|page| daemon::may_listen(ui.as_ref(), &page)) {
                     PermissionResponse::Allow
                 } else {
                     PermissionResponse::Deny
@@ -589,42 +711,147 @@ fn open_window(app: &AppHandle, state: Arc<State>, silts: Arc<Silts>, dir: Optio
             _ => PermissionResponse::Default,
         })
         // Once the starting page has loaded, so it can show what went wrong.
-        .on_page_load(move |window, payload| {
-            let page = payload.url().origin().ascii_serialization();
+        .on_page_load(move |page, payload| {
+            let origin = payload.url().origin().ascii_serialization();
             if payload.event() != PageLoadEvent::Finished {
-                timeline::mark(format_args!("the page at {page} starts loading"));
+                timeline::mark(format_args!("the page at {origin} starts loading"));
                 return;
             }
-            timeline::mark(format_args!("the page at {page} has loaded"));
-            if daemon::may_listen(loading.ui.lock().expect("lock").as_ref(), payload.url())
+            timeline::mark(format_args!("the page at {origin} has loaded"));
+            let shown = loading.backend_of_page(&loaded);
+            if daemon::may_listen(loading.ui_of_page(&loaded).as_ref(), payload.url())
                 && !loading.timed.swap(true, Ordering::SeqCst)
             {
-                let _ = window.eval(timeline::SHOWN_SCRIPT);
+                let _ = page.eval(timeline::SHOWN_SCRIPT);
+                took!(timeline::since_start(), kind = shown.kind(), name = shown.name(), "the window shows the UI");
             }
-            let shown = loading.shown.lock().expect("lock").clone();
-            let shown = shown.unwrap_or_else(|| loading.target.lock().expect("lock").backend.clone());
-            let _ = window.eval(current_script(&shown));
-            // A page that loads after a listing or the view changed hears them again (ADR 0136).
-            let _ = window.eval(elsewhere::view_script(&loading.view.lock().expect("lock")));
-            let _ = window.eval(elsewhere::script(&loading.listings.lock().expect("lock")));
-            let state = loading.clone();
-            std::thread::spawn(move || state.tell());
-            if !started.swap(true, Ordering::SeqCst) {
-                let (state, silts, dir) = (loading.clone(), silts.clone(), dir.clone());
-                std::thread::spawn(move || keep_ui(&window, &state, &silts, dir.as_deref()));
+            prime(&loading, &page, &shown);
+            if !loading.keeping.swap(true, Ordering::SeqCst) {
+                let state = loading.clone();
+                std::thread::spawn(move || {
+                    let setup = state.setup.get().expect("the window is set up");
+                    keep_ui(&state, &setup.silts, setup.dir.as_deref());
+                });
             }
-        })
-        .build()?;
+        });
+    let size = window.inner_size()?.to_logical::<f64>(window.scale_factor()?);
+    let page = window.add_child(builder, LogicalPosition::new(0.0, 0.0), size)?;
     #[cfg(target_os = "linux")]
-    microphone::enable(&window)?;
+    microphone::enable(&page)?;
     #[cfg(target_os = "linux")]
-    local_files::native::watch(&window, watched)?;
-    #[cfg(not(target_os = "linux"))]
-    drop(watched);
-    if let Some(level) = last_zoom {
-        window.set_zoom(level.factor())?;
+    local_files::native::watch(&page, state.local_files.clone())?;
+    if let Some(factor) = *state.zoom.lock().expect("lock") {
+        page.set_zoom(factor)?;
     }
-    Ok(window)
+    Ok(page)
+}
+
+/// Tells a page what the window knows that it may have missed: the backend
+/// it shows, how threads are listed and the other backends' (ADR 0136), as
+/// when it loads or is shown again from behind.
+fn prime(state: &Arc<State>, page: &Webview, backend: &Backend) {
+    let _ = page.eval(current_script(backend));
+    let _ = page.eval(elsewhere::view_script(&state.view.lock().expect("lock")));
+    let _ = page.eval(elsewhere::script(&state.listings.lock().expect("lock")));
+    let state = state.clone();
+    std::thread::spawn(move || state.tell());
+}
+
+/// The script that has a page kept behind the window go to `to`'s path, as
+/// a link in it would, without loading it again (ADR 0198).
+fn open_script(to: &Url) -> String {
+    let mut path = to.path().to_owned();
+    if let Some(query) = to.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    format!("window.dispatchEvent(new CustomEvent('silt-open', {{ detail: {} }}));", serde_json::Value::String(path))
+}
+
+/// Shows `wanted`'s UI at `ui`, from the page kept for it if there is one,
+/// at `moved` when a page was asked for; else in a page made for it. The
+/// page shown before is kept behind, and one past what's kept is closed
+/// (ADR 0198).
+fn show_page(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> tauri::Result<()> {
+    if state.one_page.load(Ordering::SeqCst) {
+        return load_in_one_page(state, wanted, ui, moved);
+    }
+    match keep_pages(state, wanted, ui, moved) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Child webviews are Tauri's unstable side: where they fail, the
+            // window goes on as it did before, with one page it loads anew.
+            tracing::warn!(%error, "pages can't be kept here; the window loads each machine in one page");
+            state.one_page.store(true, Ordering::SeqCst);
+            load_in_one_page(state, wanted, ui, moved)
+        }
+    }
+}
+
+/// Shows `wanted`'s UI from the page kept for it, or a page made for it.
+fn keep_pages(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> tauri::Result<()> {
+    let (Some(app), Some(window)) = (state.app.get(), state.window()) else {
+        return Ok(());
+    };
+    let switch = state.pages.lock().expect("lock").switch_to(&wanted.backend.id(), &ui.origin().ascii_serialization());
+    let hide = |label: Option<String>| {
+        if let Some(page) = label.and_then(|label| app.get_webview(&label)) {
+            let _ = page.hide();
+        }
+    };
+    match switch {
+        Switch::Show { label, hide: was } => {
+            let Some(page) = app.get_webview(&label) else {
+                // Closed under it: made again.
+                state.pages.lock().expect("lock").forget(&label);
+                return keep_pages(state, wanted, ui, moved);
+            };
+            // The page shown goes first: on Linux, pages shown at once share the window's height.
+            hide(was);
+            page.show()?;
+            let _ = page.set_focus();
+            prime(state, &page, &wanted.backend);
+            if wanted.page.is_some() {
+                page.eval(open_script(moved))?;
+            }
+            timeline::mark(format_args!("showing the page kept for {}", wanted.backend.label()));
+        }
+        Switch::New { label, hide: was, close } => {
+            hide(was);
+            let page = add_page(&window, state, &label, WebviewUrl::External(moved.clone()))?;
+            let _ = page.set_focus();
+            for label in close {
+                if let Some(page) = app.get_webview(&label) {
+                    let _ = page.close();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Goes to `moved` in one page, closing any others: the window as it was
+/// before it kept pages, which it falls back to where they fail.
+fn load_in_one_page(state: &Arc<State>, wanted: &Target, ui: &Url, moved: &Url) -> tauri::Result<()> {
+    let Some(app) = state.app.get() else {
+        return Ok(());
+    };
+    // The page made last, if it was made, else any page there is.
+    let shown = state.pages.lock().expect("lock").shown().map(|page| page.label.clone());
+    let page = shown
+        .and_then(|label| app.get_webview(&label))
+        .or_else(|| state.window().and_then(|window| window.webviews().into_iter().next()));
+    let Some(page) = page else {
+        return Ok(());
+    };
+    let closing = state.pages.lock().expect("lock").only(page.label(), &wanted.backend.id(), &ui.origin().ascii_serialization());
+    for label in closing {
+        if let Some(other) = app.get_webview(&label) {
+            let _ = other.close();
+        }
+    }
+    let _ = page.show();
+    page.navigate(moved.clone())
 }
 
 /// Answers the page's ask for the files pasted or dropped, but only just
@@ -651,7 +878,7 @@ fn answer_ask(app: &AppHandle, state: &State, ask: Ask) {
 }
 
 fn tell_page(app: &AppHandle, script: &str) {
-    if let Some(window) = app.get_webview_window(MAIN) {
+    if let Some(window) = app.try_state::<Arc<State>>().and_then(|state| state.page()) {
         let _ = window.eval(script);
     }
 }
@@ -675,10 +902,12 @@ fn edit_machines(state: &State, edit: Edit) {
         }
         Edit::Remove(name) => {
             state.retarget(&name, Backend::Native);
+            state.let_go_of(&Backend::Ssh(name.clone()));
             machines.remove(&name);
         }
         Edit::Disconnect(name) => {
             state.retarget(&name, Backend::Native);
+            state.let_go_of(&Backend::Ssh(name.clone()));
             machines.disconnect(&name);
         }
         Edit::Test { machine, add } => machines.test(&machine, add),
@@ -696,6 +925,9 @@ fn window_color(shown: &theme::WindowTheme) -> Color {
     Color(r, g, b, 255)
 }
 
+/// What the window failing to find its UI is noted as, in `State::failing`.
+const WINDOW: &str = "the window";
+
 /// How often to look at the UI the window shows, and how long a look waits.
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 const CHECK_WAIT: Duration = Duration::from_secs(3);
@@ -705,7 +937,7 @@ const CHECK_WAIT: Duration = Duration::from_secs(3);
 /// again and the window follows it to the same page. When another backend
 /// or project is asked for, the window goes there, or stays and says why it
 /// can't. Until the UI first loads, the starting page says why it hasn't.
-fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Path>) {
+fn keep_ui(state: &Arc<State>, silts: &Silts, dir: Option<&Path>) {
     let program = native_silt();
     let mut showing: Option<Target> = None;
     let mut lost = true;
@@ -717,13 +949,16 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
         let check = if showing.is_none() { state.launch_check.lock().expect("lock").take() } else { None };
         if let Some(check) = check {
             let last = state.target.lock().expect("lock").clone();
+            let (kind, name) = (last.backend.kind(), last.backend.name());
             match check.join().ok().flatten() {
                 Some(ui) => {
                     timeline::mark(format_args!("{}'s UI answers where it last was", last.backend.label()));
+                    tracing::info!(kind, name, "the backend last shown answers where it last was");
                     answered_at_launch = Some((last, ui));
                 }
                 None => {
                     timeline::mark(format_args!("{} isn't up yet: showing This computer meanwhile", last.backend.label()));
+                    tracing::info!(kind, name, "the backend last shown isn't up yet; showing this computer meanwhile");
                     fall_back(state);
                     state.tell();
                 }
@@ -738,12 +973,17 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
             match daemon::check(known, CHECK_WAIT) {
                 Answer::Up => wait_unless_retargeted(state, &wanted, CHECK_EVERY),
                 answer => {
-                    eprintln!("silt-desktop: the daemon's web UI is {answer:?}; finding it again");
+                    let (kind, name) = (wanted.backend.kind(), wanted.backend.name());
+                    tracing::warn!(kind, name, ?answer, "the UI the window shows stopped answering; finding it again");
                     lost = true;
                 }
             }
             continue;
         }
+        let Some(window) = state.page() else {
+            std::thread::sleep(CHECK_EVERY);
+            continue;
+        };
         let Ok(shown) = window.url() else {
             return;
         };
@@ -775,8 +1015,16 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
                 moved.set_query(query.as_deref());
             }
             timeline::mark(format_args!("showing {}{}", new.origin().ascii_serialization(), moved.path()));
-            *state.ui.lock().expect("lock") = Some(new);
+            let origin = new.origin().ascii_serialization();
+            *state.ui.lock().expect("lock") = Some(new.clone());
             *state.shown.lock().expect("lock") = Some(wanted.backend.clone());
+            // Another machine's UI shows in a page of its own, kept behind
+            // the window once shown (ADR 0198).
+            if showing.as_ref().is_some_and(|was| was.backend != wanted.backend) {
+                return show_page(state, &wanted, &new, &moved)
+                    .map_err(|error| Exn::from(error).raise(DesktopError::Run("the window".into())));
+            }
+            state.pages.lock().expect("lock").showing(&wanted.backend.id(), &origin);
             let reload = daemon::only_the_fragment_moves(&shown, &moved);
             window
                 .navigate(moved)
@@ -790,12 +1038,22 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
         {
             silts.forget(distribution);
         }
+        let (kind, name) = (wanted.backend.kind(), wanted.backend.name());
+        let switched = showing.as_ref().is_none_or(|shown| shown.backend != wanted.backend);
         match opened {
             Ok(()) => {
+                state.failing.recovered(WINDOW);
+                if showing.is_none() {
+                    took!(finding.elapsed(), kind, name, failures, "found the UI the window shows first");
+                } else if switched {
+                    took!(finding.elapsed(), kind, name, failures, "the window switched machines");
+                } else if showing.as_ref() == Some(&wanted) {
+                    took!(finding.elapsed(), kind, name, failures, "the window found its UI again");
+                }
                 // This computer shown because the backend last shown wasn't up isn't
                 // kept: the next launch tries that one first again.
                 let fallback = showing.is_none() && state.fell_back.load(Ordering::SeqCst);
-                if showing.as_ref().is_none_or(|shown| shown.backend != wanted.backend)
+                if switched
                     && !fallback
                     && let Some(dir) = dir
                 {
@@ -809,18 +1067,20 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
                 failures = 0;
             }
             Err(error) => {
-                timeline::mark(format_args!(
-                    "could not find the UI after {} ms: {}",
-                    finding.elapsed().as_millis(),
-                    explain(&error)
-                ));
+                let (ms, reason) = (finding.elapsed().as_millis(), explain(&error));
+                timeline::mark(format_args!("could not find the UI after {ms} ms: {reason}"));
+                let news = state.failing.is_news(WINDOW, &format!("{}: {reason}", wanted.backend.id()));
                 if known.is_none() {
-                    let message = serde_json::Value::String(explain(&error));
+                    if news {
+                        tracing::error!(kind, name, ms, %reason, "the window has no UI to show; trying again");
+                    }
+                    let message = serde_json::Value::String(reason.clone());
                     let elsewhere = wanted.backend != Backend::Native;
                     if window.eval(format!("showError({message}, {elsewhere})")).is_err() {
                         return;
                     }
                 } else if let Some(was) = showing.as_ref().filter(|was| **was != wanted) {
+                    tracing::warn!(kind, name, ms, %reason, "could not switch; the window stays where it was");
                     // A switch that failed leaves the window where it was, and says why.
                     {
                         let mut target = state.target.lock().expect("lock");
@@ -837,6 +1097,8 @@ fn keep_ui(window: &WebviewWindow, state: &State, silts: &Silts, dir: Option<&Pa
                         .eval(format!("window.dispatchEvent(new CustomEvent('silt-backend-failed', {{ detail: {failed} }}));"));
                     state.tell();
                     continue;
+                } else if news {
+                    tracing::warn!(kind, name, ms, %reason, "could not find the UI the window shows again; trying again");
                 }
                 wait_unless_retargeted(state, &wanted, daemon::backoff(failures));
                 failures = failures.saturating_add(1);
@@ -859,6 +1121,8 @@ fn gather(state: &State, silts: &Silts) {
     let mut told = String::new();
     // When each backend may next be looked for again, and how many times it failed.
     let mut again: HashMap<String, (Instant, u32)> = HashMap::new();
+    // Each backend's listing as it last answered, which it then needn't send again.
+    let mut held: HashMap<String, elsewhere::Listed> = HashMap::new();
     loop {
         notice_stopped_distributions(state);
         let all = state.view.lock().expect("lock").list == List::All;
@@ -896,12 +1160,15 @@ fn gather(state: &State, silts: &Silts) {
                     loading.insert(id.clone(), Listing::Loading);
                     tell_threads(state, &loading, &mut told);
                 }
-                let listing = match elsewhere::threads_of(&ui) {
-                    Some(threads) => {
+                let listing = match elsewhere::threads_of(&ui, held.get(&id)) {
+                    Some(listed) => {
                         again.remove(&id);
+                        let threads = listed.threads.clone();
+                        held.insert(id.clone(), listed);
                         Listing::Ready(threads)
                     }
                     None => {
+                        held.remove(&id);
                         state.uis.lock().expect("lock").remove(&id);
                         if let Backend::Wsl(distribution) = &backend {
                             stand(state, distribution, wsl::Standing::Idle);
@@ -939,6 +1206,7 @@ fn notice_stopped_distributions(state: &State) {
         }
         let ui = state.uis.lock().expect("lock").get(&backend.id()).cloned();
         if ui.is_some_and(|ui| !daemon::answers(&ui, UP_WAIT)) {
+            tracing::warn!(distribution, "a WSL distribution's daemon stopped answering");
             state.uis.lock().expect("lock").remove(&backend.id());
             stand(state, distribution, wsl::Standing::Idle);
         }
@@ -956,7 +1224,7 @@ fn tell_threads(state: &State, listings: &BTreeMap<String, Listing>, told: &mut 
     if script == *told {
         return;
     }
-    if let Some(window) = state.app.get().and_then(|app| app.get_webview_window(MAIN))
+    if let Some(window) = state.page()
         && window.eval(&script).is_ok()
     {
         *told = script;
@@ -977,13 +1245,14 @@ fn ui_to_ask(state: &State, backend: &Backend, program: &Path, silts: &Silts, du
         return bring_up(state, silts, distribution).ok();
     }
     let target = Target { backend: backend.clone(), ..Target::default() };
-    match command_for(&target, program, silts).and_then(daemon::open_web) {
+    match command_for(&target, program, silts).and_then(|command| daemon::open_web(command, backend)) {
         Ok(found) => {
             state.uis.lock().expect("lock").insert(backend.id(), found.clone());
             Some(found)
         }
         Err(error) => {
-            eprintln!("silt-desktop: could not reach {} for its threads: {}", backend.label(), explain(&error));
+            let (kind, name) = (backend.kind(), backend.name());
+            tracing::debug!(kind, name, reason = %explain(&error), "could not reach a backend for its threads");
             None
         }
     }
@@ -995,11 +1264,17 @@ fn reconnect(state: &State, backend: &Backend) {
     let (Backend::Ssh(name), Some(backends)) = (backend, state.backends.get()) else {
         return;
     };
-    let (machines, name) = (backends.machines.clone(), name.clone());
-    std::thread::spawn(move || {
-        if let Err(reason) = machines.connect(&name) {
-            eprintln!("silt-desktop: could not reconnect {name}: {reason}");
+    let (machines, name, id, failing) = (backends.machines.clone(), name.clone(), backend.id(), state.failing.clone());
+    std::thread::spawn(move || match machines.connect(&name) {
+        Ok(_) => {
+            if failing.recovered(&id) {
+                tracing::info!(machine = %name, "reconnected a machine over ssh");
+            }
         }
+        Err(reason) if failing.is_news(&id, &reason) => {
+            tracing::warn!(machine = %name, %reason, "could not reconnect a machine over ssh; trying again");
+        }
+        Err(_) => {}
     });
 }
 
@@ -1029,7 +1304,7 @@ fn open_ui(target: &Target, program: &Path, silts: &Silts, state: &State) -> Res
             return Ok(ui);
         }
     }
-    command_for(target, program, silts).and_then(daemon::open_web)
+    command_for(target, program, silts).and_then(|command| daemon::open_web(command, &target.backend))
 }
 
 /// How long a backend's UI may take to answer at launch before it counts as
@@ -1051,12 +1326,13 @@ fn launch_on_what_answers(state: &Arc<State>) {
         }
         Backend::Ssh(name) => {
             timeline::mark(format_args!("{name} isn't connected yet: showing This computer meanwhile"));
+            tracing::info!(machine = %name, "the machine last shown isn't connected yet; showing this computer meanwhile");
             fall_back(state);
             if let Some(backends) = state.backends.get() {
                 let (machines, name) = (backends.machines.clone(), name.clone());
                 std::thread::spawn(move || {
                     if let Err(reason) = machines.connect(&name) {
-                        eprintln!("silt-desktop: could not connect {name}: {reason}");
+                        tracing::warn!(machine = %name, %reason, "could not connect the machine last shown");
                     }
                 });
             }
@@ -1084,6 +1360,8 @@ fn bring_up(state: &State, silts: &Silts, distribution: &str) -> Result<Url, Exn
         .filter(|ui| daemon::answers(ui, UP_WAIT))
         .or_else(|| state.remembered.get().and_then(|remembered| remembered.answering(&target)));
     if let Some(ui) = up {
+        state.failing.recovered(&id);
+        tracing::info!(distribution, "a WSL distribution's daemon answers already");
         state.uis.lock().expect("lock").insert(id, ui.clone());
         stand(state, distribution, wsl::Standing::Connected);
         return Ok(ui);
@@ -1094,12 +1372,19 @@ fn bring_up(state: &State, silts: &Silts, distribution: &str) -> Result<Url, Exn
         .ok_or_else(|| Exn::new(DesktopError::NoDistribution(distribution.to_owned())))
         .and_then(|_| {
             timeline::mark(format_args!("{label} booted in {} ms", starting.elapsed().as_millis()));
+            took!(starting.elapsed(), distribution, "WSL started the distribution");
             stand(state, distribution, wsl::Standing::Starting(wsl::Step::Silt));
-            command_for(&target, &native_silt(), silts).and_then(daemon::open_web)
+            command_for(&target, &native_silt(), silts).and_then(|command| daemon::open_web(command, &target.backend))
         });
     match started {
         Ok(ui) => {
             timeline::mark(format_args!("started {label} in {} ms", starting.elapsed().as_millis()));
+            took!(
+                starting.elapsed(),
+                distribution,
+                recovered = state.failing.recovered(&id),
+                "started a WSL distribution's daemon"
+            );
             if let Some(remembered) = state.remembered.get() {
                 remembered.keep(&target, &ui);
             }
@@ -1108,10 +1393,14 @@ fn bring_up(state: &State, silts: &Silts, distribution: &str) -> Result<Url, Exn
             Ok(ui)
         }
         Err(error) => {
-            eprintln!("silt-desktop: could not start {label}: {}", explain(&error));
+            let reason = explain(&error);
+            if state.failing.is_news(&id, &reason) {
+                let ms = starting.elapsed().as_millis();
+                tracing::warn!(distribution, ms, %reason, "could not start a WSL distribution's daemon");
+            }
             // A `silt` moved or uninstalled since it was found is looked for again next time.
             silts.forget(distribution);
-            stand(state, distribution, wsl::Standing::Failed(explain(&error)));
+            stand(state, distribution, wsl::Standing::Failed(reason));
             Err(error)
         }
     }
@@ -1182,12 +1471,18 @@ fn start_the_others(known: &[Backend], shown: &Backend, program: &Path, bring_up
                         };
                         let starting = Instant::now();
                         match daemon::run(command) {
-                            Ok(()) => timeline::mark(format_args!(
-                                "started {} in {} ms",
-                                backend.label(),
-                                starting.elapsed().as_millis()
-                            )),
-                            Err(error) => eprintln!("silt-desktop: could not start {}: {}", backend.label(), explain(&error)),
+                            Ok(()) => {
+                                timeline::mark(format_args!(
+                                    "started {} in {} ms",
+                                    backend.label(),
+                                    starting.elapsed().as_millis()
+                                ));
+                                took!(starting.elapsed(), "started this computer's daemon");
+                            }
+                            Err(error) => {
+                                let (ms, reason) = (starting.elapsed().as_millis(), explain(&error));
+                                tracing::warn!(ms, %reason, "could not start this computer's daemon");
+                            }
                         }
                     });
                 }
@@ -1221,9 +1516,11 @@ impl Silts {
         if let Some(found) = self.paths.lock().expect("lock").get(distribution) {
             return Ok(found.clone());
         }
+        let looking = Instant::now();
         let found = daemon::output_of(backends::find_silt(distribution))
             .and_then(|stdout| backends::found_silt(&String::from_utf8_lossy(&stdout)))
             .ok_or_else(|| Exn::new(DesktopError::NoSiltIn(distribution.to_owned())))?;
+        took!(looking.elapsed(), distribution, path = %found, "found silt in a WSL distribution");
         let mut paths = self.paths.lock().expect("lock");
         paths.insert(distribution.to_owned(), found.clone());
         self.save(&paths);
@@ -1244,19 +1541,19 @@ impl Silts {
         let written =
             file.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(file, backends::remember_silts(paths)));
         if let Err(error) = written {
-            eprintln!("silt-desktop: could not remember where silt is in each distribution: {error}");
+            tracing::warn!(%error, "could not remember where silt is in each distribution");
         }
     }
 }
 
 fn remember_backend(dir: &Path, backend: &Backend) {
     if let Err(error) = fs::create_dir_all(dir).and_then(|()| fs::write(dir.join(LAST_BACKEND), backend.id())) {
-        eprintln!("silt-desktop: could not remember the backend shown: {error}");
+        tracing::warn!(%error, "could not remember the backend shown");
     }
 }
 
 fn show(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(MAIN) {
+    if let Some(window) = app.get_window(MAIN) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
@@ -1302,6 +1599,55 @@ fn explain(error: &Exn<DesktopError>) -> String {
     causes.join(": ")
 }
 
+/// Whether child webviews work on this platform, as the window keeps pages
+/// (ADR 0198): a window with two pages of the app's starting page, the first
+/// hidden for the second as a switch does, a path sent to the second as to a
+/// kept page, and both loaded. Exits 0 if all went, else 1 saying what
+/// didn't; the platform runs call it with `SILT_DESKTOP_SMOKE_PAGES=1`.
+fn smoke_pages(context: tauri::Context) -> ! {
+    use std::sync::atomic::AtomicUsize;
+    const WAIT: Duration = Duration::from_secs(60);
+    let counted = Arc::new(AtomicUsize::new(0));
+    let result = tauri::Builder::default()
+        .setup(move |app| {
+            let window = Window::builder(app, MAIN).title("Silt pages").inner_size(800.0, 600.0).build()?;
+            let size = window.inner_size()?.to_logical::<f64>(window.scale_factor()?);
+            let page = |label: &str, counted: Arc<AtomicUsize>| {
+                WebviewBuilder::new(label, WebviewUrl::App("index.html".into())).auto_resize().on_page_load(move |_, payload| {
+                    if payload.event() == PageLoadEvent::Finished {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            let first = window.add_child(page("page-0", counted.clone()), LogicalPosition::new(0.0, 0.0), size)?;
+            first.hide()?;
+            let second = window.add_child(page("page-1", counted.clone()), LogicalPosition::new(0.0, 0.0), size)?;
+            second.show()?;
+            second.eval(open_script(&Url::parse("http://127.0.0.1/t/0123456789abcdef").expect("a URL")))?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + WAIT;
+                while Instant::now() < deadline && counted.load(Ordering::SeqCst) < 2 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let pages = handle.get_window(MAIN).map_or(0, |window| window.webviews().len());
+                let done = counted.load(Ordering::SeqCst);
+                println!("silt-desktop: smoke pages: {pages} pages made, {done} loaded");
+                handle.exit(if pages == 2 && done >= 2 { 0 } else { 1 });
+            });
+            Ok(())
+        })
+        .build(context);
+    match result {
+        Ok(app) => app.run(|_, _| {}),
+        Err(error) => {
+            eprintln!("silt-desktop: smoke pages: the app didn't start: {error}");
+            std::process::exit(1);
+        }
+    }
+    std::process::exit(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,7 +1679,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{backend:?} starts: {}", explain(&error)));
             let target = Target { backend, ..Target::default() };
             let ui = command_for(&target, &program, &silts)
-                .and_then(daemon::open_web)
+                .and_then(|command| daemon::open_web(command, &target.backend))
                 .unwrap_or_else(|error| panic!("{target:?}: {}", explain(&error)));
             assert_eq!(daemon::check(&ui, CHECK_WAIT), Answer::Up, "{target:?} answers at {}", ui.origin().ascii_serialization());
         }

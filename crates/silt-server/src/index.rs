@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use silt_agents::Entry;
 use silt_agents::history::HistoryReader;
 use silt_crdt::{InodeId, InodeKind, Parent};
@@ -20,30 +21,111 @@ struct Placement {
     dir: bool,
 }
 
+/// What a family's room holds of the index while it's loaded, worked out
+/// from its deltas as it loads (ADR 0183).
+#[derive(Debug, Default)]
+pub(crate) struct FamilyIndex {
+    placements: HashMap<InodeId, Placement>,
+    transcripts: HistoryReader,
+    /// Each fork's source.
+    forks: HashMap<ThreadId, ThreadId>,
+    /// Each thread's own history, as the hosted app pages through it.
+    histories: HashMap<ThreadId, History>,
+}
+
+/// What is answered of a family without its room: kept in the database
+/// beside the search index, and read at a start instead of the deltas
+/// (ADR 0183). Changing what it holds bumps [`DIGEST_VERSION`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Digest {
+    /// The room's `seq`.
+    pub(crate) seq: u64,
+    /// Every thread with deltas in the family.
+    pub(crate) threads: BTreeMap<ThreadId, ThreadDigest>,
+    /// The family's merge requests' deltas, as [`silt_log::merge_requests_in`] reads them.
+    pub(crate) requests: Vec<Delta>,
+    /// Who took part in each comment, its author first, by the comment's id.
+    comments: BTreeMap<DeltaId, Vec<String>>,
+    /// Each reply's comment.
+    reply_roots: BTreeMap<DeltaId, DeltaId>,
+    /// One of its threads showed a doc or a sheet, whose text a search reads.
+    pub(crate) edited: bool,
+    /// One of its threads showed an artifact.
+    pub(crate) artifacts: bool,
+}
+
+/// What the hosted app's thread list shows of a thread, from its own deltas.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ThreadDigest {
+    /// The latest title it was given.
+    pub(crate) title: Option<String>,
+    /// The first line of its first prompt, as a title shows it.
+    pub(crate) first_line: Option<String>,
+    pub(crate) forked_from: Option<ThreadId>,
+    /// The agent of its latest transcript line, as recorded.
+    pub(crate) agent: Option<String>,
+    /// Prompts and replies.
+    pub(crate) messages: usize,
+    pub(crate) edits: usize,
+    /// Someone else wrote to it.
+    pub(crate) shared: bool,
+    /// Its latest activity.
+    pub(crate) active_ms: Option<i64>,
+    /// Its latest delta of any kind.
+    pub(crate) moved_ms: Option<i64>,
+    pub(crate) cloud: Option<String>,
+    /// It pulled from another thread.
+    pub(crate) pulled: bool,
+    /// Its turns so far.
+    pub(crate) turns: usize,
+    /// Counts changes to its own history: entries added, or rewound.
+    pub(crate) history_version: usize,
+    /// Its deltas told in a number, as a device's
+    /// [`silt_log::ThreadMarks::digest`] tells those it holds (ADR 0192).
+    pub(crate) marks: u64,
+}
+
+/// The version of what [`Digest`] holds; a digest of another is worked out
+/// again from its family's deltas.
+pub(crate) const DIGEST_VERSION: i64 = 5;
+
+/// What a title shows of a first prompt.
+pub(crate) fn first_line(prompt: &str) -> String {
+    prompt.lines().next().unwrap_or_default().chars().take(80).collect()
+}
+
+impl ThreadDigest {
+    /// As [`crate::browse::title`] works it out from the thread's deltas.
+    pub(crate) fn title(&self) -> Option<String> {
+        self.title
+            .clone()
+            .or_else(|| self.first_line.clone())
+            .or_else(|| self.forked_from.map(|from| format!("Fork of {}", from.short())))
+    }
+}
+
+/// What the server derives from every family's digest, for what's asked
+/// across families.
 #[derive(Debug, Default)]
 pub(crate) struct Index {
-    placements: HashMap<FamilyId, HashMap<InodeId, Placement>>,
+    families: HashMap<FamilyId, Digest>,
     /// Each merge request's fork, by the request's id.
     requests: HashMap<DeltaId, ThreadId>,
     /// Each merge request's target, by the request's id.
     targets: HashMap<DeltaId, ThreadId>,
     /// Each fork's source.
     forks: HashMap<ThreadId, ThreadId>,
-    /// Counts changes to `forks`, which visibility is worked out from;
-    /// carried over when the index is rebuilt.
+    /// Counts changes to `forks`, which visibility is worked out from.
     pub(crate) forks_version: u64,
-    /// The deltas that refer to each blob: whoever may read one of them
-    /// may fetch the blob.
-    blobs: HashMap<BlobHash, Vec<(FamilyId, DeltaId)>>,
-    transcripts: HistoryReader,
     /// Who took part in each comment, its author first, by the comment's id.
     comment_people: HashMap<DeltaId, Vec<String>>,
     /// Each reply's comment.
     reply_roots: HashMap<DeltaId, DeltaId>,
-    /// What a thread listing shows of each thread's own conversation.
-    conversations: HashMap<ThreadId, Conversation>,
-    /// Each thread's own history, as the hosted app pages through it.
-    histories: HashMap<ThreadId, History>,
+    /// Through which stored `seq` each family's deltas are indexed, written
+    /// or on their way.
+    through: HashMap<FamilyId, i64>,
+    /// Families with deltas the index has nothing of yet.
+    pending: HashSet<FamilyId>,
 }
 
 /// A thread's own history entries, its turns and what reverts rewound,
@@ -67,7 +149,9 @@ pub(crate) struct History {
 }
 
 impl History {
-    fn take(&mut self, delta: &Delta, conv: &ConvOp) {
+    /// Takes in one of the thread's conversation deltas, returning those of
+    /// its deltas a revert rewound.
+    fn take(&mut self, delta: &Delta, conv: &ConvOp) -> Vec<DeltaId> {
         let id = delta.span.first();
         self.positions.insert(id, self.conversation.len());
         self.conversation.push(id);
@@ -81,66 +165,114 @@ impl History {
             ConvOp::Rewound { to } => {
                 if let Some(from) = self.positions.get(to).copied() {
                     let at = self.conversation.len() - 1;
-                    self.rewound.extend(self.conversation[from + 1..at].iter().copied());
+                    let rewound = &self.conversation[from + 1..at];
+                    self.rewound.extend(rewound.iter().copied());
+                    return rewound.to_vec();
                 }
             }
             _ => {}
         }
-    }
-}
-
-/// What a thread listing shows of a thread's conversation, kept as its
-/// lines come in rather than read from them for each listing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Conversation {
-    /// Prompts and replies.
-    pub(crate) messages: usize,
-    /// The text of the first prompt.
-    pub(crate) first_prompt: Option<String>,
-}
-
-impl Conversation {
-    fn take(&mut self, entry: &Entry) {
-        match entry {
-            Entry::User { .. } => {
-                self.messages += 1;
-                if self.first_prompt.is_none() {
-                    self.first_prompt = Some(entry.searchable_text().unwrap_or_default());
-                }
-            }
-            Entry::Assistant { .. } => self.messages += 1,
-            _ => {}
-        }
+        Vec::new()
     }
 }
 
 /// A row to write for a delta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Row {
-    Text { thread: ThreadId, kind: String, body: String, time_ms: i64 },
-    Touch { thread: ThreadId, path: String, time_ms: i64 },
-    Activity { thread: ThreadId, time_ms: i64, branch: Option<String> },
-    Merged { thread: ThreadId },
+    Text {
+        thread: ThreadId,
+        kind: String,
+        body: String,
+        time_ms: i64,
+    },
+    Touch {
+        thread: ThreadId,
+        path: String,
+        time_ms: i64,
+    },
+    Activity {
+        thread: ThreadId,
+        time_ms: i64,
+        branch: Option<String>,
+    },
+    Merged {
+        thread: ThreadId,
+    },
+    /// A delta that references a blob: whoever may read it may fetch the blob.
+    Blob {
+        blob: BlobHash,
+        family: FamilyId,
+        delta: DeltaId,
+    },
+    /// An entry of a thread's own history, at `index` (ADR 0183).
+    Entry {
+        thread: ThreadId,
+        index: usize,
+        delta: DeltaId,
+        entry: Box<silt_proto::view::HistoryEntry>,
+        /// The thread's history version it was added at.
+        changed: usize,
+    },
+    /// Those of a thread's deltas a revert rewound.
+    Rewound {
+        thread: ThreadId,
+        deltas: Vec<DeltaId>,
+        changed: usize,
+    },
+    /// A turn, commit, fork, merge request or merge, as the graph shows it.
+    Graph(Box<GraphEvent>),
 }
 
-impl Index {
-    /// Takes in a delta and returns the rows it adds to the index.
-    pub(crate) fn observe(&mut self, family: FamilyId, delta: &Delta) -> Vec<Row> {
-        if let Some(blob) = delta.blob() {
-            self.blobs.entry(blob).or_default().push((family, delta.span.first()));
-        }
+/// One event of the history graph (ADR 0029), as `silt_log::graph_of` finds
+/// it and the hosted app shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GraphEvent {
+    pub(crate) family: FamilyId,
+    pub(crate) thread: ThreadId,
+    pub(crate) delta: DeltaId,
+    pub(crate) time_ms: i64,
+    pub(crate) kind: &'static str,
+    pub(crate) turn: Option<usize>,
+    pub(crate) text: String,
+    pub(crate) other: Option<String>,
+    /// A request's id, whose status is read as the graph is.
+    pub(crate) mr: Option<DeltaId>,
+}
+
+impl Digest {
+    /// Takes in a delta of the family, as its room takes it, and returns
+    /// the rows it adds to the index, when `emit`: a delta indexed before
+    /// is taken in again only to work out what the room holds.
+    pub(crate) fn observe(&mut self, held: &mut FamilyIndex, family: FamilyId, delta: &Delta, emit: bool) -> Vec<Row> {
+        self.seq += 1;
         let thread = delta.thread;
-        if let Op::Conv(conv) = &delta.op {
-            self.histories.entry(thread).or_default().take(delta, conv);
-        }
-        if let Op::Merge { mr: None, .. } = delta.op {
-            self.histories.entry(thread).or_default().pulled = true;
-        }
         let time_ms = delta.time_ms;
+        let mut rows = Vec::new();
+        let own = self.threads.entry(thread).or_default();
+        own.moved_ms = own.moved_ms.max(Some(time_ms));
+        if delta.op.is_activity() {
+            own.active_ms = own.active_ms.max(Some(time_ms));
+        }
+        if matches!(delta.author, silt_log::Author::Others { .. }) {
+            own.shared = true;
+        }
+        own.marks = own.marks.wrapping_add(silt_log::thread_digest(delta.span.first()));
+        if emit && let Some(blob) = delta.blob() {
+            rows.push(Row::Blob { blob, family, delta: delta.span.first() });
+        }
+        let entries_before = held.histories.get(&thread).map_or(0, |history| history.entries.len());
+        let rewound = match &delta.op {
+            Op::Conv(conv) => held.histories.entry(thread).or_default().take(delta, conv),
+            _ => Vec::new(),
+        };
+        if let Op::Merge { mr: None, .. } = delta.op {
+            held.histories.entry(thread).or_default().pulled = true;
+            own.pulled = true;
+        }
         let active_ms = if delta.op.is_activity() { time_ms } else { 0 };
-        let mut rows = vec![Row::Activity { thread, time_ms: active_ms, branch: None }];
+        let mut activity = Row::Activity { thread, time_ms: active_ms, branch: None };
         let stamp = (delta.span.first().lamport, delta.span.actor);
-        let placements = self.placements.entry(family).or_default();
+        let placements = &mut held.placements;
         let touched = match &delta.op {
             Op::Create { kind, parent, name, .. } => {
                 let inode = InodeId(delta.span.first());
@@ -156,6 +288,9 @@ impl Index {
                 Some(*inode)
             }
             Op::Delete { inode } | Op::Text { inode, .. } | Op::SetContent { inode, .. } | Op::SetExecutable { inode, .. } => {
+                if let Op::Text { .. } = delta.op {
+                    own.edits += 1;
+                }
                 Some(*inode)
             }
             Op::Conv(ConvOp::Native { session, file, line }) => {
@@ -163,76 +298,160 @@ impl Index {
                     silt_log::SessionFile::Main => None,
                     silt_log::SessionFile::Subagent(name) => Some(name.as_str()),
                 };
-                let conversation = self.conversations.entry(thread).or_default();
-                let shown = self.transcripts.line_with(&session.agent, &session.id, side, line, |entry| {
+                own.agent = Some(session.agent.clone());
+                let shown = held.transcripts.line_with(&session.agent, &session.id, side, line, |entry| {
                     // A subagent's prompts and replies aren't the thread's own.
                     if side.is_none() {
-                        conversation.take(entry);
+                        match entry {
+                            Entry::User { .. } => {
+                                own.messages += 1;
+                                if own.first_line.is_none() {
+                                    own.first_line = Some(first_line(&entry.searchable_text().unwrap_or_default()));
+                                }
+                            }
+                            Entry::Assistant { .. } => own.messages += 1,
+                            _ => {}
+                        }
                     }
-                    if let Some(body) = entry.searchable_text().filter(|body| !body.trim().is_empty()) {
+                    if emit && let Some(body) = entry.indexed_text().filter(|body| !body.trim().is_empty()) {
                         rows.push(Row::Text { thread, kind: entry.kind().to_owned(), body, time_ms });
                     }
                 });
-                let history = self.histories.entry(thread).or_default();
+                let history = held.histories.entry(thread).or_default();
                 for shown in shown {
-                    history.entries.push((delta.span.first(), crate::browse::history_entry(shown, thread, time_ms)));
+                    let entry = crate::browse::history_entry(shown, thread, time_ms);
+                    if let Some(artifact) = entry.artifact.as_ref().filter(|artifact| !artifact.inline) {
+                        self.artifacts = true;
+                        self.edited |= matches!(artifact.kind.as_str(), "doc" | "sheet");
+                    }
+                    history.entries.push((delta.span.first(), entry));
                 }
                 None
             }
-            Op::Conv(ConvOp::Merged { title, summary, .. }) | Op::Mr(MrOp::Opened { title, summary, .. }) => {
-                rows.push(Row::Text { thread, kind: "merge".into(), body: format!("{title}\n{summary}"), time_ms });
-                if let Op::Mr(MrOp::Opened { target, .. }) = &delta.op {
-                    self.requests.insert(delta.span.first(), thread);
-                    self.targets.insert(delta.span.first(), *target);
+            Op::Conv(ConvOp::Title(title)) => {
+                own.title = Some(title.clone());
+                None
+            }
+            Op::Conv(ConvOp::CloudSession { id, .. }) => {
+                own.cloud.get_or_insert_with(|| id.to_string());
+                None
+            }
+            Op::Conv(ConvOp::Merged { title, summary, .. }) => {
+                if emit {
+                    rows.push(Row::Text { thread, kind: "merge".into(), body: format!("{title}\n{summary}"), time_ms });
                 }
+                None
+            }
+            Op::Mr(op) => {
+                match op {
+                    MrOp::Opened { title, summary, .. } if emit => {
+                        rows.push(Row::Text { thread, kind: "merge".into(), body: format!("{title}\n{summary}"), time_ms });
+                    }
+                    MrOp::Approved { mr } if emit => {
+                        if let Some(fork) =
+                            self.requests.iter().find(|opened| opened.span.first() == *mr).map(|opened| opened.thread)
+                        {
+                            rows.push(Row::Merged { thread: fork });
+                        }
+                    }
+                    _ => {}
+                }
+                self.requests.push(delta.clone());
                 None
             }
             Op::Fork { from } => {
-                if self.forks.insert(thread, *from) != Some(*from) {
-                    self.forks_version += 1;
-                }
+                own.forked_from.get_or_insert(*from);
+                held.forks.insert(thread, *from);
                 None
             }
             Op::Comment(CommentOp::Added { by, .. }) => {
-                self.comment_people.entry(delta.span.first()).or_default().insert(0, by.clone());
+                self.comments.entry(delta.span.first()).or_default().insert(0, by.clone());
                 None
             }
             Op::Comment(CommentOp::Replied { parent, by, .. }) => {
                 let root = self.reply_roots.get(parent).copied().unwrap_or(*parent);
                 self.reply_roots.insert(delta.span.first(), root);
-                let people = self.comment_people.entry(root).or_default();
+                let people = self.comments.entry(root).or_default();
                 if !people.contains(by) {
                     people.push(by.clone());
                 }
                 None
             }
-            Op::Mr(MrOp::Approved { mr }) => {
-                if let Some(fork) = self.requests.get(mr) {
-                    rows.push(Row::Merged { thread: *fork });
-                }
-                None
-            }
             Op::Git(GitOp::Genesis { branch, .. } | GitOp::Committed { branch, .. }) => {
-                rows[0] = Row::Activity { thread, time_ms: active_ms, branch: branch.clone() };
+                activity = Row::Activity { thread, time_ms: active_ms, branch: branch.clone() };
                 None
             }
             _ => None,
         };
-        let file = touched.filter(|inode| {
-            self.placements.get(&family).and_then(|placements| placements.get(inode)).is_some_and(|placement| !placement.dir)
-        });
-        if let Some(path) = file.and_then(|inode| self.path(family, inode)) {
+        let graph = |kind, turn, text, other, mr| {
+            Row::Graph(Box::new(GraphEvent { family, thread, delta: delta.span.first(), time_ms, kind, turn, text, other, mr }))
+        };
+        let event = match &delta.op {
+            Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) => {
+                let own = self.threads.entry(thread).or_default();
+                own.turns += 1;
+                // The latest prompt said at or before the mark, as `/turns` finds it.
+                let prompt = held.histories.get(&thread).and_then(|history| {
+                    history.entries.iter().rev().find(|(_, entry)| {
+                        silt_proto::view::opens_turn(&entry.kind) && entry.side.is_none() && entry.time_ms <= time_ms
+                    })
+                });
+                let text = prompt.map(|(_, entry)| entry.text.lines().next().unwrap_or_default().chars().take(120).collect());
+                Some(graph("turn", Some(own.turns), text.unwrap_or_default(), None, None))
+            }
+            Op::Git(GitOp::Committed { commit, .. }) => {
+                let turns = self.threads.get(&thread).map_or(0, |own| own.turns);
+                Some(graph("commit", (turns > 0).then_some(turns), commit.to_string(), None, None))
+            }
+            Op::Fork { from } => Some(graph("fork", None, format!("forked from {}", from.short()), Some(from.to_string()), None)),
+            Op::Mr(MrOp::Opened { target, title, .. }) => {
+                Some(graph("request", None, title.clone(), Some(target.to_string()), Some(delta.span.first())))
+            }
+            Op::Conv(ConvOp::Merged { from, title, .. }) => {
+                Some(graph("merge", None, title.clone(), Some(from.to_string()), None))
+            }
+            _ => None,
+        };
+        let entries_after = held.histories.get(&thread).map_or(0, |history| history.entries.len());
+        let mut changed = 0;
+        if entries_after > entries_before || !rewound.is_empty() {
+            let own = self.threads.entry(thread).or_default();
+            own.history_version += 1;
+            changed = own.history_version;
+        }
+        if !emit {
+            return rows;
+        }
+        rows.extend(event);
+        if !rewound.is_empty() {
+            rows.push(Row::Rewound { thread, deltas: rewound, changed });
+        }
+        if let Some(history) = held.histories.get(&thread) {
+            for (index, (id, entry)) in history.entries.iter().enumerate().skip(entries_before) {
+                rows.push(Row::Entry { thread, index, delta: *id, entry: Box::new(entry.clone()), changed });
+            }
+        }
+        rows.insert(0, activity);
+        let file = touched.filter(|inode| held.placements.get(inode).is_some_and(|placement| !placement.dir));
+        if let Some(path) = file.and_then(|inode| held.path(inode)) {
             rows.push(Row::Touch { thread, path, time_ms });
         }
         rows
     }
 
-    /// Who took part in the comment a reply to `parent` joins, by name.
-    pub(crate) fn comment_people(&self, parent: DeltaId) -> Vec<String> {
-        let root = self.reply_roots.get(&parent).copied().unwrap_or(parent);
-        self.comment_people.get(&root).cloned().unwrap_or_default()
+    /// The family's merge requests, as its deltas tell them.
+    pub(crate) fn merge_requests(&self) -> Vec<silt_log::MergeRequest> {
+        silt_log::merge_requests_in(&self.requests)
     }
 
+    /// Whether `viewer` may read every delta of the family, so the digest
+    /// answers for them as the room would.
+    pub(crate) fn whole_for(&self, family: FamilyId, viewer: &crate::visibility::Viewer) -> bool {
+        viewer.reads_whole(family.0, self.threads.keys().copied())
+    }
+}
+
+impl FamilyIndex {
     pub(crate) fn history(&self, thread: ThreadId) -> Option<&History> {
         self.histories.get(&thread)
     }
@@ -258,43 +477,13 @@ impl Index {
         None
     }
 
-    /// Whether `thread`'s history reaches past its own deltas: it's a fork,
-    /// or it pulled.
-    pub(crate) fn has_lineage(&self, thread: ThreadId) -> bool {
-        self.forks.contains_key(&thread) || self.histories.get(&thread).is_some_and(|history| history.pulled)
-    }
-
-    pub(crate) fn conversation(&self, thread: ThreadId) -> Conversation {
-        self.conversations.get(&thread).cloned().unwrap_or_default()
-    }
-
-    /// The fork a merge request came from.
-    pub(crate) fn request_fork(&self, mr: DeltaId) -> Option<ThreadId> {
-        self.requests.get(&mr).copied()
-    }
-
-    /// The thread a merge request offers its fork's work to.
-    pub(crate) fn request_target(&self, mr: DeltaId) -> Option<ThreadId> {
-        self.targets.get(&mr).copied()
-    }
-
-    pub(crate) fn forks(&self) -> &HashMap<ThreadId, ThreadId> {
-        &self.forks
-    }
-
-    /// The deltas that refer to `blob`.
-    pub(crate) fn blob_references(&self, blob: BlobHash) -> Vec<(FamilyId, DeltaId)> {
-        self.blobs.get(&blob).cloned().unwrap_or_default()
-    }
-
-    fn path(&self, family: FamilyId, inode: InodeId) -> Option<String> {
-        let placements = self.placements.get(&family)?;
+    fn path(&self, inode: InodeId) -> Option<String> {
         let mut names = Vec::new();
         let mut at = inode;
         // A move cycle can't happen in the real tree, but the server only
         // keeps the latest placement of each inode, so bound the walk.
         for _ in 0..256 {
-            let placement = placements.get(&at)?;
+            let placement = self.placements.get(&at)?;
             names.push(placement.name.as_str());
             match placement.parent {
                 Parent::Root => {
@@ -309,6 +498,128 @@ impl Index {
     }
 }
 
+impl Index {
+    /// Takes a family's digest as it now stands, after a push or a load.
+    pub(crate) fn absorb(&mut self, family: FamilyId, digest: Digest) {
+        for (thread, own) in &digest.threads {
+            if let Some(from) = own.forked_from
+                && self.forks.insert(*thread, from) != Some(from)
+            {
+                self.forks_version += 1;
+            }
+        }
+        for opened in &digest.requests {
+            if let Op::Mr(MrOp::Opened { target, .. }) = &opened.op {
+                self.requests.insert(opened.span.first(), opened.thread);
+                self.targets.insert(opened.span.first(), *target);
+            }
+        }
+        self.comment_people.extend(digest.comments.iter().map(|(id, people)| (*id, people.clone())));
+        self.reply_roots.extend(digest.reply_roots.iter().map(|(reply, root)| (*reply, *root)));
+        self.pending.remove(&family);
+        self.families.insert(family, digest);
+    }
+
+    /// Notes families with deltas the index has nothing of yet.
+    pub(crate) fn pend(&mut self, families: impl IntoIterator<Item = FamilyId>) {
+        self.pending.extend(families);
+    }
+
+    pub(crate) fn is_pending(&self, family: FamilyId) -> bool {
+        self.pending.contains(&family)
+    }
+
+    pub(crate) fn pending(&self) -> Vec<FamilyId> {
+        let mut pending: Vec<FamilyId> = self.pending.iter().copied().collect();
+        pending.sort();
+        pending
+    }
+
+    /// Whether the server has deltas of `family`, indexed or not yet.
+    pub(crate) fn knows(&self, family: FamilyId) -> bool {
+        self.families.contains_key(&family) || self.pending.contains(&family)
+    }
+
+    /// Forgets the families a purge dropped, and works out again what is
+    /// derived across families from those left.
+    pub(crate) fn rebuild(&mut self, dropped: &[FamilyId]) {
+        let mut families = std::mem::take(&mut self.families);
+        let mut through = std::mem::take(&mut self.through);
+        let mut pending = std::mem::take(&mut self.pending);
+        for family in dropped {
+            families.remove(family);
+            through.remove(family);
+            pending.remove(family);
+        }
+        let version = self.forks_version + 1;
+        *self = Self::default();
+        for (family, digest) in families {
+            self.absorb(family, digest);
+        }
+        self.through = through;
+        self.pending = pending;
+        self.forks_version = version;
+    }
+
+    pub(crate) fn through(&self, family: FamilyId) -> i64 {
+        self.through.get(&family).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn set_through(&mut self, family: FamilyId, through: i64) {
+        self.through.insert(family, through);
+    }
+
+    pub(crate) fn digest(&self, family: FamilyId) -> Option<&Digest> {
+        self.families.get(&family)
+    }
+
+    pub(crate) fn digest_mut(&mut self, family: FamilyId) -> &mut Digest {
+        self.families.entry(family).or_default()
+    }
+
+    pub(crate) fn families(&self) -> impl Iterator<Item = (FamilyId, &Digest)> {
+        self.families.iter().map(|(family, digest)| (*family, digest))
+    }
+
+    /// Who took part in the comment a reply to `parent` joins, by name.
+    pub(crate) fn comment_people(&self, parent: DeltaId) -> Vec<String> {
+        let root = self.reply_roots.get(&parent).copied().unwrap_or(parent);
+        self.comment_people.get(&root).cloned().unwrap_or_default()
+    }
+
+    /// Whether `thread`'s history reaches past its own deltas: it's a fork,
+    /// or it pulled.
+    pub(crate) fn has_lineage(&self, family: FamilyId, thread: ThreadId) -> bool {
+        self.forks.contains_key(&thread)
+            || self.families.get(&family).and_then(|digest| digest.threads.get(&thread)).is_some_and(|own| own.pulled)
+    }
+
+    /// The fork a merge request came from.
+    pub(crate) fn request_fork(&self, mr: DeltaId) -> Option<ThreadId> {
+        self.requests.get(&mr).copied()
+    }
+
+    /// The thread a merge request offers its fork's work to.
+    pub(crate) fn request_target(&self, mr: DeltaId) -> Option<ThreadId> {
+        self.targets.get(&mr).copied()
+    }
+
+    /// The merge request a page names by its short id, with its target.
+    pub(crate) fn request_named(&self, short: &str) -> Option<(DeltaId, ThreadId)> {
+        self.targets.iter().find(|(mr, _)| crate::browse::short(**mr) == short).map(|(mr, target)| (*mr, *target))
+    }
+
+    /// The thread's deltas told in a number, as a device's
+    /// [`silt_log::ThreadMarks::digest`] tells those it holds.
+    pub(crate) fn thread_digest(&self, thread: ThreadId) -> u64 {
+        self.families.values().find_map(|digest| digest.threads.get(&thread)).map_or(0, |own| own.marks)
+    }
+
+    pub(crate) fn forks(&self) -> &HashMap<ThreadId, ThreadId> {
+        &self.forks
+    }
+}
+
 /// Rows written in one statement, well under SQLite's bound on variables.
 const ROWS_PER_INSERT: usize = 500;
 
@@ -319,6 +630,10 @@ struct Folded<'a> {
     texts: Vec<(ThreadId, &'a str, &'a str, i64)>,
     touches: BTreeMap<(ThreadId, &'a str), i64>,
     activity: BTreeMap<ThreadId, Activity<'a>>,
+    blobs: Vec<(BlobHash, FamilyId, DeltaId)>,
+    entries: Vec<(ThreadId, usize, DeltaId, &'a silt_proto::view::HistoryEntry, usize)>,
+    rewound: Vec<(ThreadId, DeltaId, usize)>,
+    graph: Vec<&'a GraphEvent>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -343,6 +658,14 @@ fn fold(rows: &[Row]) -> Folded<'_> {
                 activity.branch = branch.as_deref().or(activity.branch);
             }
             Row::Merged { thread } => folded.activity.entry(*thread).or_default().merged = true,
+            Row::Blob { blob, family, delta } => folded.blobs.push((*blob, *family, *delta)),
+            Row::Entry { thread, index, delta, entry, changed } => {
+                folded.entries.push((*thread, *index, *delta, entry, *changed));
+            }
+            Row::Rewound { thread, deltas, changed } => {
+                folded.rewound.extend(deltas.iter().map(|delta| (*thread, *delta, *changed)));
+            }
+            Row::Graph(event) => folded.graph.push(event),
         }
     }
     folded
@@ -383,15 +706,178 @@ pub(crate) async fn write(tx: &mut Transaction<'_, Sqlite>, rows: &[Row]) -> Res
         );
         insert.build().execute(&mut **tx).await?;
     }
+    for blobs in folded.blobs.chunks(ROWS_PER_INSERT) {
+        let mut insert = QueryBuilder::<Sqlite>::new("INSERT OR IGNORE INTO blob_refs (blob, family_id, delta) ");
+        insert.push_values(blobs, |mut row, (blob, family, delta)| {
+            row.push_bind(blob.0.to_vec()).push_bind(crate::id_bytes(family.0)).push_bind(delta.to_string());
+        });
+        insert.build().execute(&mut **tx).await?;
+    }
+    for entries in folded.entries.chunks(ROWS_PER_INSERT / 2) {
+        let mut insert = QueryBuilder::<Sqlite>::new(
+            "INSERT OR REPLACE INTO history_entries (thread_id, idx, delta, opens, task, rewound, entry, changed) ",
+        );
+        insert.push_values(entries, |mut row, (thread, index, delta, entry, changed)| {
+            row.push_bind(crate::id_bytes(thread.0))
+                .push_bind(i64::try_from(*index).unwrap_or(i64::MAX))
+                .push_bind(delta.to_string())
+                .push_bind(silt_proto::view::opens_turn(&entry.kind) && entry.side.is_none())
+                .push_bind(entry.task.is_some())
+                .push_bind(false)
+                // As a page shows it: an entry asked for whole is read from the
+                // room, and long outputs and images would double what's stored.
+                .push_bind(serde_json::to_vec(&silt_proto::view::cut_for_page(entry)).unwrap_or_default())
+                .push_bind(i64::try_from(*changed).unwrap_or(i64::MAX));
+        });
+        insert.build().execute(&mut **tx).await?;
+    }
+    for graph in folded.graph.chunks(ROWS_PER_INSERT / 2) {
+        let mut insert = QueryBuilder::<Sqlite>::new(
+            "INSERT OR REPLACE INTO graph_events (family_id, delta, thread_id, time_ms, kind, turn, text, other, mr) ",
+        );
+        insert.push_values(graph, |mut row, event| {
+            row.push_bind(crate::id_bytes(event.family.0))
+                .push_bind(event.delta.to_string())
+                .push_bind(crate::id_bytes(event.thread.0))
+                .push_bind(event.time_ms)
+                .push_bind(event.kind)
+                .push_bind(event.turn.map(|turn| i64::try_from(turn).unwrap_or(i64::MAX)))
+                .push_bind(&event.text)
+                .push_bind(&event.other)
+                .push_bind(event.mr.map(|mr| mr.to_string()));
+        });
+        insert.build().execute(&mut **tx).await?;
+    }
+    for (thread, delta, changed) in &folded.rewound {
+        let (thread, delta, changed) =
+            (crate::id_bytes(thread.0), delta.to_string(), i64::try_from(*changed).unwrap_or(i64::MAX));
+        sqlx::query!(
+            "UPDATE history_entries SET rewound = 1, changed = ? WHERE thread_id = ? AND delta = ?",
+            changed,
+            thread,
+            delta
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
-/// Empties the derived tables before they are rebuilt from the deltas.
+/// What a push, a load or a purge writes of a family's index together: its
+/// rows, its digest, and through which stored `seq` its deltas are indexed.
+#[derive(Debug)]
+pub(crate) struct Indexed {
+    pub(crate) family: FamilyId,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) digest: Vec<u8>,
+    pub(crate) through: i64,
+}
+
+impl Indexed {
+    pub(crate) fn new(family: FamilyId, rows: Vec<Row>, digest: &Digest, through: i64) -> Self {
+        let digest = postcard::to_allocvec(digest).unwrap_or_default();
+        Self { family, rows, digest, through }
+    }
+}
+
+pub(crate) async fn keep(tx: &mut Transaction<'_, Sqlite>, indexed: &Indexed) -> Result<(), sqlx::Error> {
+    write(tx, &indexed.rows).await?;
+    let family_id = crate::id_bytes(indexed.family.0);
+    sqlx::query!(
+        "INSERT INTO family_digests (family_id, version, indexed_seq, digest) VALUES (?, ?, ?, ?)
+         ON CONFLICT (family_id) DO UPDATE SET
+             version = excluded.version, indexed_seq = MAX(indexed_seq, excluded.indexed_seq), digest = excluded.digest",
+        family_id,
+        DIGEST_VERSION,
+        indexed.through,
+        indexed.digest,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes several families' index together, in the order given: their
+/// rows, and each family's latest digest.
+pub(crate) async fn keep_all(tx: &mut Transaction<'_, Sqlite>, batch: &mut [Indexed]) -> Result<(), sqlx::Error> {
+    let rows: Vec<Row> = batch.iter_mut().flat_map(|indexed| std::mem::take(&mut indexed.rows)).collect();
+    write(tx, &rows).await?;
+    let mut latest: HashMap<FamilyId, &Indexed> = HashMap::new();
+    for indexed in batch.iter() {
+        latest.insert(indexed.family, indexed);
+    }
+    for indexed in latest.into_values() {
+        keep(tx, indexed).await?;
+    }
+    Ok(())
+}
+
+/// Removes what the index holds of a family and its threads, before it's
+/// worked out again from the start or the family is gone.
+pub(crate) async fn forget(
+    tx: &mut Transaction<'_, Sqlite>,
+    family: FamilyId,
+    threads: impl IntoIterator<Item = ThreadId>,
+) -> Result<(), sqlx::Error> {
+    for thread in threads {
+        let thread = crate::id_bytes(thread.0);
+        sqlx::query!("DELETE FROM search WHERE thread_id = ?", thread).execute(&mut **tx).await?;
+        sqlx::query!("DELETE FROM touches WHERE thread_id = ?", thread).execute(&mut **tx).await?;
+        sqlx::query!("DELETE FROM thread_activity WHERE thread_id = ?", thread).execute(&mut **tx).await?;
+        sqlx::query!("DELETE FROM history_entries WHERE thread_id = ?", thread).execute(&mut **tx).await?;
+    }
+    let family = crate::id_bytes(family.0);
+    sqlx::query!("DELETE FROM blob_refs WHERE family_id = ?", family).execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM graph_events WHERE family_id = ?", family).execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM family_digests WHERE family_id = ?", family).execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM room_snapshots WHERE family_id = ?", family).execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Empties the derived tables before every family is indexed again.
 pub(crate) async fn clear(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::Error> {
     sqlx::query!("DELETE FROM search").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM touches").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM thread_activity").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM blob_refs").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM family_digests").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM room_snapshots").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM history_entries").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM graph_events").execute(&mut **tx).await?;
     Ok(())
+}
+
+/// A family's digest as kept, if this version wrote it, with through
+/// which stored `seq` its deltas are indexed.
+pub(crate) struct Kept {
+    pub(crate) family: FamilyId,
+    pub(crate) digest: Option<Digest>,
+    pub(crate) through: i64,
+}
+
+pub(crate) async fn kept(db: &sqlx::SqlitePool) -> Result<Vec<Kept>, sqlx::Error> {
+    let rows = sqlx::query!("SELECT family_id, version, indexed_seq, digest FROM family_digests").fetch_all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Kept {
+            family: FamilyId(crate::id_from(&row.family_id)),
+            digest: (row.version == DIGEST_VERSION).then(|| postcard::from_bytes(&row.digest).ok()).flatten(),
+            through: row.indexed_seq,
+        })
+        .collect())
+}
+
+/// The deltas that reference `blob`.
+pub(crate) async fn blob_references(db: &sqlx::SqlitePool, blob: BlobHash) -> Result<Vec<(FamilyId, DeltaId)>, sqlx::Error> {
+    let hash = blob.0.to_vec();
+    let rows = sqlx::query!("SELECT family_id, delta FROM blob_refs WHERE blob = ?", hash).fetch_all(db).await?;
+    Ok(rows.into_iter().filter_map(|row| Some((FamilyId(crate::id_from(&row.family_id)), row.delta.parse().ok()?))).collect())
+}
+
+/// Every blob a delta references.
+pub(crate) async fn referenced_blobs(db: &sqlx::SqlitePool) -> Result<HashSet<BlobHash>, sqlx::Error> {
+    let rows = sqlx::query_scalar!("SELECT DISTINCT blob FROM blob_refs").fetch_all(db).await?;
+    Ok(rows.into_iter().filter_map(|blob| Some(BlobHash(blob.try_into().ok()?))).collect())
 }
 
 #[cfg(test)]
@@ -427,7 +913,7 @@ mod tests {
     #[test]
     fn a_threads_conversation_is_counted_as_its_lines_come_in() {
         let family = Family::new();
-        let mut index = Index::default();
+        let (mut digest, mut index) = (Digest::default(), FamilyIndex::default());
         let session = silt_log::SessionRef { agent: "claude".into(), id: "s".into() };
         let lines = [
             r#"{"type":"user","message":{"role":"user","content":"fix the parser\nthen test it"}}"#,
@@ -438,18 +924,19 @@ mod tests {
         for line in lines {
             let op = Op::Conv(ConvOp::Native { session: session.clone(), file: silt_log::SessionFile::Main, line: line.into() });
             let delta = family.delta(ActorId(1), ThreadId(1), Author::User, 5, family.thread_head(ThreadId(1)), op);
-            index.observe(FamilyId(1), &delta);
+            digest.observe(&mut index, FamilyId(1), &delta, true);
         }
-        let conversation = index.conversation(ThreadId(1));
-        assert_eq!(conversation.messages, 3, "two prompts and a reply; the tool call isn't a message");
-        assert_eq!(conversation.first_prompt.as_deref(), Some("fix the parser\nthen test it"));
-        assert_eq!(index.conversation(ThreadId(2)), Conversation::default());
+        let own = &digest.threads[&ThreadId(1)];
+        assert_eq!(own.messages, 3, "two prompts and a reply; the tool call isn't a message");
+        assert_eq!(own.first_line.as_deref(), Some("fix the parser"));
+        assert_eq!(own.title().as_deref(), Some("fix the parser"));
+        assert!(!digest.threads.contains_key(&ThreadId(2)));
     }
 
     #[test]
     fn a_commit_or_a_lease_names_the_branch_but_isnt_activity() {
         let family = Family::new();
-        let mut index = Index::default();
+        let (mut digest, mut index) = (Digest::default(), FamilyIndex::default());
         let mut rows = Vec::new();
         let ops = [
             (5, Op::Comment(CommentOp::Sent { comments: Vec::new() })),
@@ -458,7 +945,7 @@ mod tests {
         ];
         for (time_ms, op) in ops {
             let delta = family.delta(ActorId(1), ThreadId(1), Author::User, time_ms, family.thread_head(ThreadId(1)), op);
-            rows.extend(index.observe(FamilyId(1), &delta));
+            rows.extend(digest.observe(&mut index, FamilyId(1), &delta, true));
         }
         assert_eq!(
             fold(&rows).activity,
@@ -469,11 +956,11 @@ mod tests {
     #[test]
     fn paths_follow_creates_and_moves() {
         let mut family = Family::new();
-        let mut index = Index::default();
+        let (mut digest, mut index) = (Digest::default(), FamilyIndex::default());
         let mut add = |family: &mut Family, op: Op| {
             let delta = family.delta(ActorId(1), ThreadId(1), Author::User, 5, family.thread_head(ThreadId(1)), op);
             family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
-            (delta.span.first(), index.observe(FamilyId(1), &delta))
+            (delta.span.first(), digest.observe(&mut index, FamilyId(1), &delta, true))
         };
         let (src, _) = add(
             &mut family,

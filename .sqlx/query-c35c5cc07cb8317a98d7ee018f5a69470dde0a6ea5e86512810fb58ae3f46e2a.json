@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM org_policies WHERE server = ? AND org != ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c35c5cc07cb8317a98d7ee018f5a69470dde0a6ea5e86512810fb58ae3f46e2a"
+}
