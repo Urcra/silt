@@ -639,7 +639,14 @@ struct Api {
 
 impl Api {
     fn open(env: &Env) -> Self {
-        let url = env.stdout(&["open", "--no-browser"]);
+        Self::open_with(env, &[])
+    }
+
+    /// With `envs` set on the daemon it starts.
+    fn open_with(env: &Env, envs: &[(&str, &str)]) -> Self {
+        let opened = env.run_with(&["open", "--no-browser"], envs);
+        assert!(opened.status.success(), "silt open failed: {}", String::from_utf8_lossy(&opened.stderr));
+        let url = String::from_utf8_lossy(&opened.stdout).into_owned();
         let (base, token) = web_ui(&url);
         Self { base: base.to_owned(), token: token.to_owned(), log: env.silt_home.join("logs").join("daemon.jsonl") }
     }
@@ -1893,6 +1900,69 @@ fn the_web_ui_starts_and_steers_a_cloud_session_through_claude() {
     api.ok("POST", &format!("/api/threads/{thread}/cloud/send"), Some(serde_json::json!({ "text": "--and the docs" })));
     let sent = fs::read_to_string(env.claude_dir.join("cloud-sent")).expect("claude -p --cloud ran");
     assert_eq!(sent, "-p --output-format json --cloud session_01FakeCloud\n--and the docs", "the message on stdin");
+}
+
+/// A daemon whose `agy` is the stand-in playing Remote Agents as `mode`
+/// says, logging to `logs`.
+fn open_with_remote_agy(env: &Env, logs: &Path, mode: &str) -> Api {
+    let agy = common::fake_agent("agy");
+    let (agy, logs) = (agy.to_string_lossy(), logs.to_string_lossy());
+    Api::open_with(env, &[("SILT_AGY_BIN", &agy), ("FAKE_LOG_DIR", &logs), ("FAKE_AGY_REMOTE", mode)])
+}
+
+/// The web UI starts an Antigravity Remote Agents conversation through the
+/// person's own `agy --remote-agent`, in a terminal, and knows its id from
+/// the status line agy runs, not from the screen (ADR 0216).
+#[test]
+fn the_web_ui_starts_a_remote_antigravity_conversation_through_agy() {
+    let env = Env::new();
+    let logs = tempfile::tempdir().expect("temp dir");
+    let api = open_with_remote_agy(&env, logs.path(), "asking");
+    let started = std::time::Instant::now();
+    let body = serde_json::json!({ "clone": env.repo, "task": "-p fix the tests", "project": "My project" });
+    let launch = api.ok("POST", "/api/cloud/antigravity", Some(body));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "agy was let go once the conversation was named");
+    let conversation = fs::read_to_string(logs.path().join("agy-remote-conversation")).expect("agy started one");
+    assert_eq!(launch["agent"], "antigravity", "{launch}");
+    assert_eq!(launch["id"], conversation.as_str());
+    assert_eq!(launch["url"], serde_json::Value::Null);
+    assert_eq!(launch["project"], "My project");
+    assert_eq!(launch["resume"], format!("agy --remote-agent --conversation={conversation}").as_str());
+    assert!(launch["warnings"][0].as_str().is_some_and(|said| said.contains("asking you to allow a tool")), "{launch}");
+
+    let ran = fs::read_to_string(logs.path().join("agy-remote")).expect("agy --remote-agent ran");
+    let ran: Vec<&str> = ran.lines().collect();
+    assert_eq!(ran[..3], ["--remote-agent", "--project=My project", "--settings"], "{ran:?}");
+    let settings: serde_json::Value = serde_json::from_str(ran[3]).expect("the settings as JSON");
+    let command = settings["statusLine"]["command"].as_str().expect("a status line");
+    assert!(command.contains(" agy-status "), "{command}");
+    assert_eq!(ran[4..], ["--prompt-interactive=-p fix the tests", "tty"], "the task as one argument, in a terminal");
+
+    let both = serde_json::json!({ "clone": env.repo, "task": "x", "project": "p", "new_project": true });
+    let (ok, refused) = api.call("POST", "/api/cloud/antigravity", Some(both));
+    assert!(!ok, "a project or a new one: {refused}");
+    let elsewhere = tempfile::tempdir().expect("temp dir");
+    let (ok, refused) =
+        api.call("POST", "/api/cloud/antigravity", Some(serde_json::json!({ "clone": elsewhere.path(), "task": "x" })));
+    assert!(!ok, "only a known clone: {refused}");
+    let launches = api.ok("GET", "/api/cloud", None);
+    assert_eq!(launches[0]["id"], conversation.as_str(), "{launches}");
+    assert_eq!(launches[0]["thread"], serde_json::Value::Null);
+}
+
+/// When agy can't start a remote conversation, the start fails with what
+/// agy last showed, rather than waiting out its time.
+#[test]
+fn a_remote_antigravity_start_agy_refuses_says_why() {
+    let env = Env::new();
+    let logs = tempfile::tempdir().expect("temp dir");
+    let api = open_with_remote_agy(&env, logs.path(), "ineligible");
+    let started = std::time::Instant::now();
+    let (ok, answer) =
+        api.call("POST", "/api/cloud/antigravity", Some(serde_json::json!({ "clone": env.repo, "task": "fix it" })));
+    assert!(!ok && answer.to_string().contains("aren't available for this account"), "{answer}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "it didn't wait out the timeout");
+    assert_eq!(api.ok("GET", "/api/cloud", None), serde_json::json!([]));
 }
 
 /// A session longer than one read is taken in whole, each line once.

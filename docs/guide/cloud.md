@@ -32,6 +32,26 @@ On a machine where `claude` is signed in to your claude.ai account, Silt's web U
 
 The server's hosted app shows cloud threads and their links, but can't start or steer them: only a machine with `claude` signed in can.
 
+## Start Antigravity Remote Agents from the web UI
+> **Experimental, and untried on a real account.** Silt follows Antigravity's documented flags, but nobody has yet run it against an account with Remote Agents (#888). The parts marked *unverified* below are what that run would settle.
+
+Antigravity's Remote Agents run `agy` conversations in Google's cloud. They need Antigravity CLI 1.4.12 or later, and a personal Google AI Pro or Ultra account; Google is rolling them out gradually. Silt runs your own `agy`, signed in as you signed it in, and never reads its sign-in ([ADR 0216](../adr/0216-antigravity-remote-agents-started-through-agy.md)).
+- **Start one.** On a new thread, pick **Cloud**, then **on Antigravity**. Pick its remote project:
+  - **this machine's project**, the `CLI Project (<hostname>)` agy makes on its first remote run;
+  - **a new project**, named after the folder;
+  - a project you name, by its name or id.
+
+  Describe the task and start it. Silt runs `agy --remote-agent --prompt-interactive=<task>` in the project's clone, in a terminal of its own, for up to a minute and a half.
+- **How Silt knows the conversation.** For that run alone, Silt gives agy a `statusLine` command through `--settings`, and agy hands it the conversation's id. Your own `settings.json` isn't touched, and nothing is read off agy's screen except the last lines shown when a start fails. Whether agy runs the status line in a remote session is *unverified*.
+- **Once the conversation is named,** Silt ends its `agy`, and the conversation runs on in the cloud. Antigravity documents that remote agents keep working without your device, but that they outlive the `agy` that started them is *unverified*.
+- **Continue it in your terminal.** The launch is listed under **Cloud sessions** with `agy --remote-agent --conversation=<id>` and a button to copy it. Run that, or open the conversation in the Antigravity app or on the web.
+- **Silt never answers agy's prompts.** It never types into agy's terminal. If agy was asking you to allow a tool when Silt let go, the launch says so: continue in your terminal to answer it.
+- **It isn't recorded.** Antigravity keeps a remote conversation's transcript in its cloud, with no way for Silt to read it yet, so the launch doesn't become a thread.
+
+If agy exits, reports an error or names no conversation in time, the start fails with agy's last lines. That happens to an account without Remote Agents, and to an `agy` older than 1.4.12.
+
+Only the machine where you click **Start** runs it, with your own sign-in. The hosted app can't start one, and nor can anyone else on a shared server.
+
 ## Limits
 - **Unpushed work is lost with the container.** A thread is pushed when each turn stops, and by the daemon while the session runs. Whatever the container still held when it was reclaimed is gone, but so is the session itself.
 - **A resumed cloud session becomes a new thread.** A container that starts again for the same session begins with an empty store, so Silt doesn't know the session's thread and records it from the start as another one.

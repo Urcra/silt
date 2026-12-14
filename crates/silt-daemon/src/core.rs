@@ -2261,6 +2261,9 @@ impl Core {
             Request::DesignStart(start) => to_response(self.design_start(start).await),
             Request::Branches { clone } => to_response(self.branches(&clone)),
             Request::CloudStart { clone, task } => return answer_later(reply, self.cloud_start(&clone, &task)),
+            Request::AntigravityRemoteStart { clone, task, project, new_project } => {
+                return answer_later(reply, self.antigravity_remote_start(&clone, &task, project.as_deref(), new_project));
+            }
             Request::CloudLaunched { launch } => {
                 self.cloud_launched(launch);
                 Response::ok(())
