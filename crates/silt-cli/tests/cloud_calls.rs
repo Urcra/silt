@@ -105,7 +105,7 @@ fn the_person_allows_each_call_and_the_session_starts_through_their_claude() {
     );
     assert!(cloud_log(laptop).is_empty(), "nothing starts before the person allows it");
     let id = calls(laptop)[0]["id"].as_str().expect("an id").to_owned();
-    assert_eq!(calls(laptop)[0]["repo"].as_str().is_some_and(|repo| !repo.is_empty()), true);
+    assert!(calls(laptop)[0]["repo"].as_str().is_some_and(|repo| !repo.is_empty()), "it names the project");
 
     let (status, body) = laptop.web_answer(
         "POST",

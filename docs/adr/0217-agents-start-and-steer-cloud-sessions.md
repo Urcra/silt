@@ -29,12 +29,12 @@ Codex Cloud (#889) and Antigravity Remote Agents (#890) are being added beside C
 
 **Each cloud is a backend behind one small interface** in the daemon's `cloud.rs`: its rules key (`claude`), its name ("Claude Code on the web"), its vendor, the plan it spends, a blocking `start(clone, task)` and `send(session, text)`, and whether an error is a usage limit. Claude's runs `claude --cloud` in a pty and `claude -p --cloud`, as ADR 0040 does. Codex's and Antigravity's join it as more backends; nothing else changes. No backend reads, keeps or passes on the CLI's sign-in.
 
-**The person approves each call, whatever the caller's preset.** The daemon holds the call and asks the person itself, with a card in the caller's thread and in Needs you:
+**The person approves each call, whatever the caller's preset.** The daemon holds the call and asks the person itself, with a card in the caller's thread, under its last turn:
 - it names the agent asking, the cloud and its vendor, the repository and branch, that it spends the person's plan, and the task or follow-up whole;
 - **Allow once** starts or sends it; **Refuse** tells the agent no, with the person's words if any;
 - for an agent Silt runs, the card replaces the agent's own permission request for these two tools, which Silt answers itself, except on Plan. An agent in a terminal still asks as its CLI is set to, then Silt asks.
 
-Only the daemon's own web UI answers the card: remote control, the server and the hosted app never do.
+Only the daemon's own web UI answers the card, on the machine or a phone paired with it (ADR 0112): remote control, the server and the hosted app never do, and the daemon's socket refuses the answer, so an agent reaching it can't allow its own call.
 
 **Unattended is an explicit opt-in per workspace.** With it, the calls of agents the rules allow go through without the card, still capped and recorded. It's off when unset, and an org's "no" holds on its members' machines.
 
@@ -69,5 +69,6 @@ A refused call fails at once with the rule's reason, and nothing is started or a
 - Not done yet:
   - Codex and Antigravity backends, once #889 and #890 land;
   - turns handed to the caller by themselves, without `silt_cloud_wait`;
-  - answering the card from the hosted app or a phone through remote control;
+  - the card in Needs you, beside the agents' permission requests;
+  - answering the card from the hosted app or another machine through remote control;
   - lifting a usage-limit hold early.
