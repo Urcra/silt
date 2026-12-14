@@ -11,6 +11,7 @@ import { Devices } from './Devices'
 import { inDesktop } from '../desktop'
 import { MachinesSettings } from './Machines'
 import { LocalModelsSettings } from './LocalModels'
+import { DictationSettings } from './Dictation'
 import { NotificationBanner, NotificationSettings } from './Inbox'
 import { OrgClaimsPage, OrgMembersPage, OrgPolicyPage, OrgSyncPage, Orgs } from './Orgs'
 import { InSettings, SETTINGS_HEADING } from '../settingsContext'
@@ -48,6 +49,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       ...(hosted() ? [] : [{ id: 'chats', label: 'Chats' }]),
       ...(hosted() ? [] : [{ id: 'memory', label: 'Memory' }]),
       ...(hosted() ? [] : [{ id: 'models', label: 'Local models' }]),
+      ...(hosted() ? [] : [{ id: 'dictation', label: 'Dictation' }]),
       { id: 'notifications', label: 'Notifications' },
       { id: 'appearance', label: 'Appearance' },
       { id: 'text', label: 'Text and layout' },
@@ -405,6 +407,7 @@ export function Settings() {
     notifications: <Notifications />,
     chats: <Chats />,
     models: <LocalModelsSettings />,
+    dictation: <DictationSettings />,
     workspaces: <WorkspacesSettings />,
     plugins: <PluginsSettings />,
     auto: <AutoSettings />,

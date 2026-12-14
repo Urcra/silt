@@ -3,8 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Preset;
 use crate::policy::Policy;
+use crate::{Preset, WorkspaceDictation};
 
 /// A workspace's id: a slug, as it's used in file and URL paths.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -227,6 +227,9 @@ pub struct Workspace {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub policy: Policy,
+    /// Its own dictation, where it doesn't take the machine's (ADR 0168).
+    #[serde(default, skip_serializing_if = "WorkspaceDictation::is_empty")]
+    pub dictation: WorkspaceDictation,
     /// Set when its server made it for its org: what the server sets here,
     /// read-only on this machine (ADR 0172).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +304,7 @@ impl Workspace {
             defaults: Defaults::default(),
             env: BTreeMap::new(),
             policy: Policy::default(),
+            dictation: WorkspaceDictation::default(),
             org: None,
             left: None,
             also_claimed_by: Vec::new(),

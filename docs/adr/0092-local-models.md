@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-11-14
 - Amends: [ADR 0017](0017-acp-agents-only.md) (Silt has its own agent again, for local models only), [ADR 0065](0065-workspaces.md) (a Local only rule, and a model among a workspace's defaults)
-- Amended by: [ADR 0166](0166-llama-cpp-fits-local-models.md): llama.cpp's `--fit` places models and sizes their context, a q8_0 KV cache, and sampling from the model's makers
+- Amended by: [ADR 0166](0166-llama-cpp-fits-local-models.md): llama.cpp's `--fit` places models and sizes their context, a q8_0 KV cache, and sampling from the model's makers; [ADR 0168](0168-dictation-through-elevenlabs-scribe.md): Local only keeps dictation on the machine
 
 ## Context
 People want two things an online model can't give them:

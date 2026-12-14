@@ -222,7 +222,7 @@ export function NewChat() {
                 {agent && <UsageRing agent={agent} />}
               </>
             }
-            voice={!hosted()}
+            voice={!hosted() && { workspace: workspaceId ?? undefined }}
             attach={ATTACH}
             enter="start"
             send={{ label: 'Start', title: 'Start and open it', disabled: !ready, busy: starting, submit: true }}
