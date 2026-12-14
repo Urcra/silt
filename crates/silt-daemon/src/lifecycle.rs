@@ -158,6 +158,7 @@ impl Core {
             let kept: Vec<_> = log.into_iter().zip(keep).filter(|(_, kept)| *kept).map(|(delta, _)| delta).collect();
             self.store.replace_deltas(family, &kept).await?;
             self.log.replaced(self.side, family).await?;
+            self.kept_stats.forget(family);
             self.replace_sync(family, ClientSync::default());
             if self.families.contains_key(&family) {
                 let repo = self

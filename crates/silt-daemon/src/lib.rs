@@ -49,6 +49,7 @@ mod gateway;
 pub mod handed;
 mod handoff;
 mod history;
+mod history_rows;
 mod homes;
 mod import;
 mod judges;

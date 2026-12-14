@@ -108,6 +108,17 @@ struct State {
     /// Whether any family's log grew since [`LogHub::grew`] was last asked:
     /// what syncs it has something to push (#780).
     grew: bool,
+    /// Told of each family a commit grew or replaced: the history rows,
+    /// which take it in (ADR 0214).
+    grown_to: Option<mpsc::UnboundedSender<FamilyId>>,
+}
+
+impl State {
+    fn tell_grown(&self, family: FamilyId) {
+        if let Some(grown_to) = &self.grown_to {
+            let _ = grown_to.send(family);
+        }
+    }
 }
 
 impl State {
@@ -126,6 +137,10 @@ impl State {
 impl LogHub {
     pub(crate) fn new(store: Store) -> Self {
         Self(Arc::new(Hub { store, state: Mutex::default(), order: Arc::default() }))
+    }
+
+    pub(crate) async fn tell_grown(&self, to: mpsc::UnboundedSender<FamilyId>) {
+        self.0.state.lock().await.grown_to = Some(to);
     }
 
     /// Starts from what the store holds now: whoever loads a family after
@@ -197,6 +212,7 @@ impl LogHub {
             return Ok(());
         }
         state.grew = true;
+        state.tell_grown(family);
         for (side, waiting) in &mut state.waiting {
             if *side != by {
                 waiting.push(Grown { family, deltas: deltas.to_vec(), first, projected, after: None, elsewhere: false });
@@ -230,6 +246,7 @@ impl LogHub {
             return Ok(());
         }
         state.grew = true;
+        state.tell_grown(family);
         for (side, waiting) in &mut state.waiting {
             if *side != by.side {
                 let grown =
@@ -258,6 +275,7 @@ impl LogHub {
                 replaced.entry(*side).or_default().insert(family);
             }
         }
+        state.tell_grown(family);
         state.wake_others(by);
         Ok(())
     }

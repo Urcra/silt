@@ -112,6 +112,7 @@ impl Core {
     /// when it purges a thread: the copy here holds what's gone. One with
     /// no thread left is forgotten.
     async fn read_again(&mut self, family: FamilyId) -> Result<(), CoreError> {
+        self.kept_stats.forget(family);
         if !self.threads.values().any(|record| record.family == family) {
             self.families.remove(&family);
             return Ok(());

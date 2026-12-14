@@ -528,6 +528,13 @@ mod deferred {
         std::fs::write(root.join("edited.txt"), "edited by hand\n").expect("writes");
         std::fs::write(root.join("new.txt"), "new\n").expect("writes");
         std::fs::write(root.join("racing.txt"), "as listed\n").expect("writes");
+        // Stamped ahead of the clock, so the rescan finds them just written
+        // however long a busy machine takes to get there (`SETTLE_MS`).
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        for path in ["same.txt", "new.txt"] {
+            let file = std::fs::File::options().write(true).open(root.join(path)).expect("opens");
+            file.set_modified(ahead).expect("stamps");
+        }
 
         let store = Store::open(data.path()).await.expect("opens");
         let (events, mut inbox) = mpsc::unbounded_channel();
