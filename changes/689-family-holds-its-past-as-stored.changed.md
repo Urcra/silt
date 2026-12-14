@@ -1,0 +1,1 @@
+- A long thread's family holds less once loaded: its files' history of moves is kept as stored, and its files not yet read cost a few bytes each rather than hundreds ([ADR 0188](docs/adr/0188-a-loaded-family-holds-its-past-as-stored.md)).

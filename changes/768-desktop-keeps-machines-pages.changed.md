@@ -1,0 +1,1 @@
+- In the desktop app, switching back to the machine you showed before shows its page as you left it, without loading it again: the app keeps the page of the last other machine shown (ADR 0198).

@@ -71,6 +71,18 @@ pub fn ensure_daemon() -> Result<bool, Exn<CliError>> {
         if is_running() {
             return Ok(true);
         }
+        // Started, and opening its store: a loaded disk can stall that for
+        // seconds, so it's waited for while it holds its lock, as a busy one.
+        if silt_daemon::holds_lock(&paths::data_dir()) {
+            let deadline = Instant::now() + BUSY_DAEMON_WAIT;
+            while Instant::now() < deadline && silt_daemon::holds_lock(&paths::data_dir()) {
+                if is_running() {
+                    return Ok(true);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     Err(fail(format!("the Silt daemon did not start; see {}", paths::log_path().display())))
@@ -1403,6 +1415,15 @@ pub fn thread_erase(thread: String, yes: bool) -> Result<(), Exn<CliError>> {
     if !yes {
         println!("Run `silt thread erase {thread} --yes` to erase it.");
     }
+    Ok(())
+}
+
+/// Publishes an artifact version to its thread's server, printing its
+/// page's link (ADR 0172).
+pub fn publish_artifact(thread: String, artifact: String, version: Option<u32>) -> Result<(), Exn<CliError>> {
+    ensure_daemon()?;
+    let published: silt_proto::Published = call(&Request::PublishToServer { thread, artifact, version })?;
+    println!("{}", published.url.unwrap_or_else(|| format!("published version {}", published.version)));
     Ok(())
 }
 

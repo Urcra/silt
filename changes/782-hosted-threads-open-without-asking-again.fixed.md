@@ -1,0 +1,1 @@
+- On the hosted app, a thread opens and settles in about 150 ms at a 50 ms round trip, where it took about a second: the page no longer asks the server for a thread's changes, which it doesn't hold (the Changes tab now says so) and which every refresh asked for again. The agent's state comes with the rest of what a thread's opening reads, rather than after it.

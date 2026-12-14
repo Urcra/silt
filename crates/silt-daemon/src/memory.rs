@@ -17,8 +17,10 @@ pub(crate) const UNUSED: Duration = Duration::from_secs(5 * 60);
 /// switching back to its thread would wait for (ADR 0117).
 const FAMILY_UNUSED: Duration = Duration::from_secs(30 * 60);
 
-/// How much the families held may take, as the store holds them, before
-/// the least recently used are let go of sooner (`SILT_FAMILY_BUDGET_MB`).
+/// How much the families held may take in memory, as each estimates it,
+/// before the least recently used are let go of sooner
+/// (`SILT_FAMILY_BUDGET_MB`). Weighed by what the store holds of them, it
+/// let a daemon hold 7 GB against it (#638).
 const BUDGET_MB: u64 = 1024;
 
 /// Deltas recorded since a family's last snapshot that make letting it go
@@ -29,6 +31,11 @@ const SNAPSHOT_ON_UNLOAD: usize = 50;
 /// a daemon ended without `Shutdown`, as Windows ends it at every shutdown
 /// and logoff, starts with at most this much of them stale.
 const KEEP_DIGESTS_EVERY: Duration = Duration::from_secs(3 * 60);
+
+/// How often the daemon looks at whether to hand memory back, so what a
+/// request's large reads freed goes back within seconds, not at the next
+/// unload (ADR 0187).
+const RELEASE_FREED_EVERY: Duration = Duration::from_secs(1);
 
 /// How often files' states no snapshot names are looked for.
 const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -43,6 +50,7 @@ const SWEEP_GRACE: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug)]
 pub(crate) struct Kept {
     released: Instant,
+    freed_released: Instant,
     digests_at: Instant,
     sweep_at: Instant,
     pub(crate) budget: u64,
@@ -54,7 +62,13 @@ impl Default for Kept {
     /// start writes are kept that long anyway.
     fn default() -> Self {
         let now = Instant::now();
-        Self { released: now, digests_at: now + KEEP_DIGESTS_EVERY, sweep_at: now + SWEEP_GRACE, budget: budget() }
+        Self {
+            released: now,
+            freed_released: now,
+            digests_at: now + KEEP_DIGESTS_EVERY,
+            sweep_at: now + SWEEP_GRACE,
+            budget: budget(),
+        }
     }
 }
 
@@ -88,9 +102,11 @@ impl Core {
     /// stored files can't be read, and sweeps the files' states now and then.
     pub(crate) async fn keep_memory(&mut self) {
         if self.resident {
+            let since = Instant::now();
             self.unload_unused().await;
+            self.pulse.note_since("unload_ms", since);
             let held = self.families.loaded_ids();
-            let bytes = held.iter().map(|family| self.families.size(family).unwrap_or_default()).sum();
+            let bytes = held.iter().map(|family| self.families.weight(family)).sum();
             self.pulse.memory(held.len(), bytes, self.kept.budget);
         }
         let unreadable: Vec<FamilyId> =
@@ -107,11 +123,15 @@ impl Core {
             .into_iter()
             .filter(|family| self.families.snapshotted(family).is_some_and(|(_, outdated)| outdated))
             .collect();
+        let since = Instant::now();
+        self.pulse.note("outdated_snapshots", outdated.len() as u64);
         for family in outdated {
             self.snapshot_if_due(family).await;
         }
+        self.pulse.note_since("snapshots_ms", since);
         if self.kept.released.elapsed() >= UNUSED {
-            self.kept.released = Instant::now();
+            let since = Instant::now();
+            self.kept.released = since;
             let released: usize = self.families.loaded_values_mut().map(Family::release_files).sum();
             if released > 0 {
                 debug!(released, "let go of files unused for a while");
@@ -122,13 +142,22 @@ impl Core {
                 }
             }
             silt_os::return_freed_memory();
+            self.pulse.note_since("release_ms", since);
+        }
+        if self.kept.freed_released.elapsed() >= RELEASE_FREED_EVERY {
+            self.kept.freed_released = Instant::now();
+            silt_os::memory::release_freed();
         }
         if self.resident && self.kept.digests_due(Instant::now()) {
+            let since = Instant::now();
             self.keep_digests().await;
+            self.pulse.note_since("digests_ms", since);
         }
         if self.resident && self.kept.sweep_due(Instant::now()) {
+            let since = Instant::now();
             self.sweep_file_states().await;
             self.start_blob_sweep();
+            self.pulse.note_since("sweep_ms", since);
         }
     }
 
@@ -136,42 +165,42 @@ impl Core {
     /// if the store holds just the deltas the log does: it keeps those that
     /// no longer applied when the family was loaded, which the log doesn't.
     async fn release_log(&mut self, family: FamilyId) {
-        let Ok(stored) = self.store.stored_deltas(family).await else {
+        let Some(len) = self.families.loaded(&family).map(Family::log_len).filter(|len| *len > 0) else {
+            return;
+        };
+        let Ok(last_seq) = i64::try_from(len - 1) else {
+            return;
+        };
+        // The last it holds, and one after it if the store holds more.
+        let Ok(stored) = self.store.deltas_in(family, last_seq..last_seq + 2).await else {
             return;
         };
         let Some(held) = self.families.loaded_mut(&family) else {
             return;
         };
-        let len = held.log_len();
-        if len == 0 || stored.len() != len {
+        if stored.len() != 1 || held.log_len() != len {
             return;
         }
-        let last = held.log().last().map(|delta| delta.span.first());
-        let stored_last = stored.decode(len - 1..len).ok().and_then(|deltas| deltas.first().map(|delta| delta.span.first()));
-        if last != stored_last {
+        let Some(last) = held.log().last().map(|delta| delta.span.first()) else {
+            return;
+        };
+        if stored.first().map(|delta| delta.span.first()) != Some(last) {
             return;
         }
-        let stored = std::sync::Arc::new(stored);
-        held.release_log(Box::new(move || stored.decode(0..len).expect("deltas that were read from the store decode again")));
+        held.release_log(crate::load::read_covered(self.store.delta_reader().clone(), family, len, last));
     }
 
     /// Lets go of the families unused for a while, and while those held
     /// take more than the budget, of the least recently used.
     async fn unload_unused(&mut self) {
         let held = self.families.loaded_ids();
-        for family in &held {
-            if self.families.size(family).is_none() {
-                let size = self.store.family_size(*family).await.unwrap_or_default();
-                self.families.set_size(family, size);
-            }
-        }
         let mut free: Vec<(FamilyId, Duration)> = held
             .iter()
             .filter(|family| !self.pinned(**family))
             .map(|family| (*family, self.families.unused_for(family)))
             .collect();
         free.sort_by_key(|(_, unused)| std::cmp::Reverse(*unused));
-        let size = |family: &FamilyId| self.families.size(family).unwrap_or_default();
+        let size = |family: &FamilyId| self.families.weight(family);
         let mut total: u64 = held.iter().map(size).sum();
         let budget = self.kept.budget;
         let mut going = Vec::new();
@@ -225,6 +254,9 @@ impl Core {
         if let Some((covered, outdated)) = self.families.snapshotted(&family)
             && let Some(held) = self.families.loaded_mut(&family)
             && (outdated || held.log_len() >= covered + SNAPSHOT_ON_UNLOAD)
+            // Its marks would be found in the turn; it's taken again the
+            // next time it's held long enough to find them off it (#710).
+            && held.marks_known()
         {
             match crate::load::save_snapshot(&self.store, family, held).await {
                 Ok(covers) => self.families.set_snapshotted(&family, covers),
@@ -248,6 +280,7 @@ impl Core {
     /// family takes a while to free.
     pub(crate) fn let_go(&mut self, family: FamilyId) {
         self.kept_stats.forget(family);
+        self.turn_compared.forget(family);
         if let Some(held) = self.families.unload(family) {
             std::thread::spawn(move || {
                 drop(held);
@@ -271,11 +304,9 @@ impl Core {
     }
 
     fn unpushed(&self, family: FamilyId) -> bool {
-        self.remote_of(family).is_some()
-            && self
-                .syncs
-                .get(&family)
-                .is_some_and(|sync| sync.diverged().is_none() && sync.pushed() < self.local_log_len(family) as u64)
+        // Where it syncs is asked last: that reads every thread.
+        self.syncs.get(&family).is_some_and(|sync| sync.diverged().is_none() && sync.pushed() < self.local_log_len(family) as u64)
+            && self.remote_of(family).is_some()
     }
 
     /// Removes the files' states that no snapshot and no family here names.
@@ -320,6 +351,11 @@ impl Core {
         };
         if removed > 0 {
             debug!(removed, "removed files' states no snapshot names");
+        }
+        match self.store.sweep_snapshot_files(SWEEP_GRACE).await {
+            Ok(0) => {}
+            Ok(removed) => debug!(removed, "removed snapshot parts' files no snapshot names"),
+            Err(error) => warn!(%error, "could not sweep snapshot parts' files"),
         }
     }
 }
@@ -509,7 +545,15 @@ impl Core {
             let blobs = store.blobs().clone();
             let (adopted_files, adopted_bytes) =
                 tokio::task::spawn_blocking(move || blobs.adopted_totals()).await.map_err(std::io::Error::other)??;
-            Ok(crate::protocol::StorageKept { parts: kept.parts, held, adopted_files, adopted_bytes })
+            let (snapshot_files, snapshot_bytes) = store.snapshot_files_kept().await?;
+            Ok(crate::protocol::StorageKept {
+                parts: kept.parts,
+                held,
+                adopted_files,
+                adopted_bytes,
+                snapshot_files,
+                snapshot_bytes,
+            })
         }
     }
 
@@ -1372,8 +1416,7 @@ mod tests {
         let digested = views(&core);
         assert!(!core.families.is_loaded(&FAMILY), "reading the views across families loads none");
         assert!(core.families.get(&FAMILY).is_some(), "anything else reading it loads it");
-        let stored = store.family_size(FAMILY).await.expect("sized");
-        assert_eq!(core.families.size(&FAMILY), Some(stored), "with its size, for the tick not to ask");
+        assert!(core.families.weight(&FAMILY) > 0, "weighed as it's held");
         assert!(core.families.is_loaded(&FAMILY));
         assert_eq!(digested, views(&core));
         assert!(digested.contains("still the same"));
@@ -1537,20 +1580,264 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_reads_no_family_is_answered_while_its_family_is_unheld_and_what_does_waits() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        assert!(!core.families.is_loaded(&FAMILY));
+        let thread = THREAD.to_string();
+        let none_read = [
+            Request::Live { thread: thread.clone() },
+            Request::Queue { thread: thread.clone() },
+            Request::FilesBehind { thread: thread.clone() },
+            Request::Approvals { thread: Some(thread.clone()), all: false },
+            Request::ThreadDesignSystem { thread: thread.clone() },
+        ];
+        for request in none_read {
+            let name = format!("{request:?}");
+            let (reply, answer) = oneshot::channel();
+            let Some(Event::Request(request, reply)) = core.unless_loading(Event::Request(request, reply)) else {
+                panic!("{name} waits for the family");
+            };
+            core.request(request, reply).await;
+            assert!(matches!(answer.await, Ok(crate::protocol::Response::Ok { .. })), "{name} is answered");
+            assert!(!core.families.is_loaded(&FAMILY), "{name} loads nothing");
+        }
+        let (reply, _answer) = oneshot::channel();
+        let comments =
+            Request::Comments { thread, base: None, hide_git: false, hide_others: false, cwd: std::path::PathBuf::new() };
+        assert!(core.unless_loading(Event::Request(comments, reply)).is_none(), "comments wait for it");
+    }
+
+    #[tokio::test]
     async fn a_history_whose_family_isnt_held_is_read_by_the_loader_with_it() {
         let (data, _repo, store) = store_with_thread().await;
         let (mut core, mut inbox) = loaded_core(store, data.path()).await;
         while inbox.try_recv().is_ok() {}
         let (reply, _answer) = oneshot::channel();
         assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the load");
-        let Some(Event::Loaded { family, result, size, histories }) = inbox.recv().await else {
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
             panic!("the loader answers");
         };
         assert_eq!(histories.len(), 1, "with the history asked for");
-        core.loaded(family, *result, size, histories);
+        core.loaded(family, *result, histories);
         assert!(core.history_kept_now(THREAD), "kept without the core reading it");
         let next = core.views.receiver.try_recv();
         assert!(matches!(next, Ok(Event::Request(Request::HistoryRead { .. }, _))), "the page goes on, ahead of other events");
+    }
+
+    /// A store with one thread whose family's snapshot covers a message and
+    /// a commit, and `after` stored after it.
+    async fn store_snapshotted(after: impl FnOnce(&dyn Fn(&str) -> Op) -> Op) -> (tempfile::TempDir, tempfile::TempDir, Store) {
+        store_snapshotted_with(Vec::new(), after).await
+    }
+
+    /// [`store_snapshotted`] with `before` written ahead of the snapshot.
+    async fn store_snapshotted_with(
+        before: Vec<Op>,
+        after: impl FnOnce(&dyn Fn(&str) -> Op) -> Op,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Store) {
+        let (data, repo) = (tempfile::tempdir().expect("temp dir"), tempfile::tempdir().expect("temp dir"));
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().expect("git").success());
+        let store = Store::open(data.path()).await.expect("opens");
+        let thread = ThreadRecord {
+            id: THREAD,
+            family: FAMILY,
+            repo_root: repo.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let mut family = Family::new();
+        let write = async |family: &mut Family, op: Op| {
+            let delta = family.delta(ActorId(2), THREAD, Author::User, 5, family.thread_head(THREAD), op);
+            family.apply(delta.clone(), &mut std::collections::HashMap::new()).expect("applies");
+            store.append_deltas(FAMILY, std::slice::from_ref(&delta)).await.expect("appends");
+        };
+        let session = silt_log::SessionRef { agent: "claude-code".into(), id: "s".into() };
+        let said = |text: &str| {
+            let line = format!(r#"{{"type":"user","message":{{"role":"user","content":"{text}"}}}}"#);
+            Op::Conv(ConvOp::Native { session: session.clone(), file: silt_log::SessionFile::Main, line })
+        };
+        write(&mut family, said("one")).await;
+        write(&mut family, Op::Git(GitOp::Committed { commit: COMMIT, branch: None })).await;
+        for op in before {
+            write(&mut family, op).await;
+        }
+        crate::load::save_snapshot(&store, FAMILY, &mut family).await.expect("saves");
+        write(&mut family, after(&said)).await;
+        (data, repo, store)
+    }
+
+    /// A comment on the thread's first message, or on `target`.
+    fn commented(target: Option<silt_log::CommentTarget>, text: &str) -> Op {
+        let first = silt_log::CommentTarget::Message { delta: silt_types::DeltaId::new(ActorId(2), silt_types::Lamport(0)) };
+        let target = Box::new(target.unwrap_or(first));
+        Op::Comment(silt_log::CommentOp::Added { target, text: text.into(), by: "ann".into() })
+    }
+
+    fn comments_asked() -> Request {
+        Request::Comments {
+            thread: THREAD.to_string(),
+            base: None,
+            hide_git: false,
+            hide_others: false,
+            cwd: std::path::PathBuf::from("/"),
+        }
+    }
+
+    async fn answered(core: &mut Core, request: Request) -> serde_json::Value {
+        let (reply, answer) = oneshot::channel();
+        core.request(request, reply).await;
+        match answer.await.expect("answers") {
+            crate::protocol::Response::Ok { data } => data,
+            crate::protocol::Response::Error { message } => panic!("{message}"),
+        }
+    }
+
+    fn texts(comments: &serde_json::Value) -> Vec<String> {
+        comments.as_array().expect("a list").iter().map(|comment| comment["text"].as_str().expect("text").to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn comments_on_messages_are_answered_from_the_snapshot_while_the_family_loads() {
+        let (data, _repo, store) = store_snapshotted_with(vec![commented(None, "why?")], |said| said("two")).await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none());
+        let (reply, comments) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(comments_asked(), reply)).is_none(), "nothing is read of it yet");
+        let Some(Event::EarlyHistories { family, histories }) = inbox.recv().await else {
+            panic!("the history comes first");
+        };
+        core.early_histories(family, histories);
+        let Some(Event::EarlyComments { family, comments: early, version }) = inbox.recv().await else {
+            panic!("then the comments");
+        };
+        core.early_comments_read(family, early, version);
+        let mut went_on = Vec::new();
+        while let Ok(event) = core.views.receiver.try_recv() {
+            went_on.push(event);
+        }
+        let Some(Event::Request(asked, reply)) =
+            went_on.into_iter().find(|event| matches!(event, Event::Request(Request::Comments { .. }, _)))
+        else {
+            panic!("the comments go on");
+        };
+        core.request(asked, reply).await;
+        let early = match comments.await.expect("answers") {
+            crate::protocol::Response::Ok { data } => data,
+            crate::protocol::Response::Error { message } => panic!("{message}"),
+        };
+        assert_eq!(texts(&early), ["why?"]);
+        assert_eq!(early[0]["location"]["at"], "entry", "placed on its message: {early}");
+        assert!(!core.families.is_loaded(&FAMILY), "before the family is held");
+
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
+            panic!("the loader answers");
+        };
+        core.loaded(family, *result, histories);
+        assert!(core.early_comments.is_empty(), "let go of once it's held");
+        assert_eq!(answered(&mut core, comments_asked()).await, early, "as the family says them");
+    }
+
+    #[tokio::test]
+    async fn a_comment_on_code_waits_for_its_family_and_one_added_while_it_loads_is_listed_once_held() {
+        let file = Op::Create {
+            kind: silt_crdt::InodeKind::File,
+            parent: silt_crdt::Parent::Root,
+            name: "main.rs".into(),
+            content: silt_log::Content::Empty,
+            executable: false,
+        };
+        let code = silt_log::CommentTarget::Code {
+            inode: silt_crdt::InodeId(silt_types::DeltaId::new(ActorId(2), silt_types::Lamport(2))),
+            start: silt_crdt::Anchor { char_id: None, bias: silt_crdt::Bias::Left },
+            end: silt_crdt::Anchor { char_id: None, bias: silt_crdt::Bias::Right },
+        };
+        let (data, _repo, store) = store_snapshotted_with(vec![file, commented(Some(code), "here")], |said| said("two")).await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none());
+        let Some(Event::EarlyHistories { family, histories }) = inbox.recv().await else {
+            panic!("the history comes first");
+        };
+        core.early_histories(family, histories);
+        let Some(Event::EarlyComments { family, comments, version }) = inbox.recv().await else {
+            panic!("then the comments");
+        };
+        core.early_comments_read(family, comments, version);
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(comments_asked(), reply)).is_none(), "one on code waits for the tree");
+        let add = Request::Comment {
+            thread: THREAD.to_string(),
+            on: silt_proto::view::CommentOn::Entry { index: 0 },
+            text: "and this".into(),
+            cwd: std::path::PathBuf::from("/"),
+        };
+        let (reply, _added) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(add.clone(), reply)).is_none(), "adding one waits for the family");
+
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
+            panic!("the loader answers");
+        };
+        core.loaded(family, *result, histories);
+        answered(&mut core, add).await;
+        assert_eq!(texts(&answered(&mut core, comments_asked()).await), ["here", "and this"], "none missed");
+    }
+
+    #[tokio::test]
+    async fn a_history_is_read_from_its_familys_snapshot_before_the_family_is_decoded() {
+        let (data, _repo, store) = store_snapshotted(|said| said("two")).await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        assert!(!core.families.is_loaded(&FAMILY));
+
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the load");
+        let Some(Event::EarlyHistories { family: early, histories }) = inbox.recv().await else {
+            panic!("the history comes first");
+        };
+        assert_eq!(histories.len(), 1);
+        core.early_histories(early, histories);
+        assert!(core.history_kept_now(THREAD), "kept at the log's length, the delta after the snapshot read too");
+        assert!(!core.families.is_loaded(&FAMILY), "before the family is");
+        let next = core.views.receiver.try_recv();
+        assert!(matches!(next, Ok(Event::Request(Request::HistoryRead { .. }, _))), "the page goes on");
+        let early = core.history_entries(THREAD);
+        assert_eq!(early.len(), 2);
+        assert!(matches!(inbox.recv().await, Some(Event::EarlyComments { .. })), "then its comments");
+
+        let Some(Event::Loaded { family: loaded, result, histories }) = inbox.recv().await else {
+            panic!("the loader answers");
+        };
+        assert!(histories.is_empty(), "not read again");
+        core.loaded(loaded, *result, histories);
+        core.history_cache.lock().expect("lock").clear();
+        assert_eq!(*core.history_entries(THREAD), *early, "as read in the family loaded");
+    }
+
+    #[tokio::test]
+    async fn a_history_a_revert_after_the_snapshot_rewinds_is_read_with_the_family() {
+        let first = silt_types::DeltaId::new(ActorId(2), silt_types::Lamport(0));
+        let (data, _repo, store) = store_snapshotted(|_| Op::Conv(ConvOp::Rewound { to: first })).await;
+        let (mut core, mut inbox) = loaded_core(store, data.path()).await;
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the load");
+        let loaded = loop {
+            match inbox.recv().await {
+                Some(Event::EarlyComments { .. }) => {}
+                other => break other,
+            }
+        };
+        let Some(Event::Loaded { histories, .. }) = loaded else {
+            panic!("nothing is read early");
+        };
+        assert_eq!(histories.len(), 1, "it's read in the family loaded");
     }
 
     #[tokio::test]
@@ -1565,6 +1852,10 @@ mod tests {
         let (reply, _answer) = oneshot::channel();
         let turns = Event::Request(Request::Turns { thread: THREAD.to_string() }, reply);
         assert!(core.unless_loading(turns).is_none(), "and so do its turns, read with it");
+        let Some(Event::HistoryNotKept { thread }) = inbox.recv().await else {
+            panic!("the store is asked first for a history to read on from");
+        };
+        core.history_not_kept(thread);
         let Some(Event::HistoryRead { thread, whole, copy }) = inbox.recv().await else {
             panic!("the history is read off the core");
         };
@@ -1596,6 +1887,29 @@ mod tests {
         assert!(!core.families.loaded(&FAMILY).expect("held").log_decoded(), "the log stays let go of");
         let next = core.views.receiver.try_recv();
         assert!(matches!(next, Ok(Event::Request(Request::HistoryRead { .. }, _))), "the page goes on, ahead of other events");
+    }
+
+    #[tokio::test]
+    async fn a_history_the_store_kept_at_a_let_go_of_logs_length_is_read_without_a_copy() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, mut inbox) = loaded_core(store.clone(), data.path()).await;
+        core.families.get_mut(&FAMILY).expect("loads").log();
+        core.release_log(FAMILY).await;
+        let version = core.families.loaded(&FAMILY).expect("held").log_len() as u64;
+        // Unlike the thread's own, so it shows where the page came from.
+        let kept = br#"{"entries":[],"turns":[]}"#.to_vec();
+        let format = crate::history::STORED_FORMAT;
+        store.put_history(FAMILY, THREAD, &silt_store::StoredHistory { version, format, data: kept }).await.expect("keeps");
+        while inbox.try_recv().is_ok() {}
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(page_asked(true), reply)).is_none(), "it waits for the read");
+        let Some(Event::HistoryRead { thread, whole, copy }) = inbox.recv().await else {
+            panic!("the history is read off the core");
+        };
+        assert!(copy, "checked against the family as it is when taken");
+        core.history_read(thread, whole.map(|whole| *whole), copy);
+        assert!(core.history_kept_now(THREAD));
+        assert!(core.history_entries(THREAD).is_empty(), "as the store kept it, not read in a copy of the family");
     }
 
     #[tokio::test]
@@ -1637,13 +1951,11 @@ mod tests {
         let again = Event::Request(Request::Show { thread: THREAD.to_string()[..12].to_owned() }, reply);
         assert!(core.unless_loading(again).is_none(), "and so does what comes after for the family");
         assert!(!core.families.is_loaded(&FAMILY));
-        let Some(Event::Loaded { family, result, size, histories }) = inbox.recv().await else {
+        let Some(Event::Loaded { family, result, histories }) = inbox.recv().await else {
             panic!("the loader answers");
         };
-        core.loaded(family, *result, size, histories);
+        core.loaded(family, *result, histories);
         assert!(core.families.is_loaded(&FAMILY));
-        let stored = core.store.family_size(FAMILY).await.expect("sized");
-        assert_eq!(core.families.size(&FAMILY), Some(stored), "its size came with it, for the tick not to ask");
         let shown: Vec<String> = std::iter::from_fn(|| match core.views.receiver.try_recv() {
             Ok(Event::Request(Request::Show { thread }, _)) => Some(thread),
             _ => None,
@@ -1761,6 +2073,72 @@ mod tests {
         core.tell_files();
         assert!(!core.families.is_loaded(&FAMILY), "told at the end of every turn, it would load every session's family");
         assert_eq!(core.told.now().sessions.len(), 1, "the session is told of all the same");
+    }
+
+    /// A daemon's files' side over `store`, loaded as the daemon loads it.
+    async fn files_side(store: Store, data: &std::path::Path) -> Core {
+        use crate::log_hub::{LogHub, Side};
+        use crate::route::{Door, Doors};
+        let ((agent_events, _agent_inbox), (files_events, _files_inbox)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let doors = Doors::two(
+            Door::new(agent_events.clone(), agent_events.clone()),
+            Door::new(files_events.clone(), files_events.clone()),
+        );
+        let front = crate::front::FrontDoor::new(data, store.clone(), doors, false);
+        let log = LogHub::new(store.clone());
+        log.start().await.expect("starts");
+        log.join(Side::Agent).await;
+        log.join(Side::Files).await;
+        let (_, files_role) = crate::sides::Role::pair(&log, &agent_events, &files_events);
+        Core::load_behind(front, store, ActorId(1), data, files_events, Some(files_role)).await.expect("loads")
+    }
+
+    #[tokio::test]
+    async fn the_files_side_reads_a_checkouts_last_commit_from_the_familys_digest() {
+        let dir = || tempfile::tempdir().expect("temp dir");
+        let (data, clone) = (dir(), dir());
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(clone.path())
+                .status()
+                .expect("git");
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        let head = silt_git::Repo::discover(clone.path()).expect("a clone").head_commit().expect("reads").expect("a commit");
+        let store = Store::open(data.path()).await.expect("opens");
+        let thread = ThreadRecord {
+            id: THREAD,
+            family: FAMILY,
+            repo_root: clone.path().to_owned(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let mut family = Family::new();
+        let mut log = Vec::new();
+        for op in [Op::Conv(ConvOp::Title("t".into())), Op::Git(GitOp::Committed { commit: head, branch: None })] {
+            let delta = family.delta(ActorId(2), THREAD, Author::User, 5, family.thread_head(THREAD), op);
+            family.apply(delta.clone(), &mut std::collections::HashMap::new()).expect("applies");
+            log.push(delta);
+        }
+        store.append_deltas(FAMILY, &log).await.expect("appends");
+        store.add_checkout(THREAD, clone.path(), ActorId(5), false, 1).await.expect("checkout");
+        // As a daemon that ran before left it: the family's digest kept.
+        drop(loaded_core(store.clone(), data.path()).await);
+        assert!(store.digests().await.expect("reads").contains_key(&FAMILY));
+
+        let mut files = files_side(store, data.path()).await;
+        assert!(!files.families.is_loaded(&FAMILY));
+        files.check_commits().await.expect("checks");
+        assert!(
+            !files.families.is_loaded(&FAMILY),
+            "its HEAD is the commit the digest says the thread has: no need to load a family that takes minutes on Windows"
+        );
     }
 
     #[tokio::test]

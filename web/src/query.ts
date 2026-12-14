@@ -1,11 +1,35 @@
 import { QueryClient } from '@tanstack/react-query'
 import type { DiffSpec, Hidden } from './api'
 
+/**
+ * The keys whose queries the event bus fetches again when they change (`bus.ts`, ADR 0021), and a hosted page every
+ * few seconds. Read again on each view that mounts them, a switch of thread sent dozens of requests for what no
+ * event said had changed (#682).
+ */
+const KEPT_BY_EVENTS = new Set([
+  'threads',
+  'thread',
+  'projects',
+  'inbox',
+  'mrs',
+  'agents',
+  'asks',
+  'approvals',
+  'graph',
+  'status',
+  'plugins',
+  'large-scans',
+])
+
 export const queryClient = new QueryClient({
   defaultOptions: {
     // The daemon is local: a failure is worth showing, not retrying, and
     // changes arrive over the event bus rather than on window focus.
-    queries: { retry: false, refetchOnWindowFocus: false },
+    queries: {
+      retry: false,
+      refetchOnWindowFocus: false,
+      staleTime: (query) => (KEPT_BY_EVENTS.has(String(query.queryKey[0])) ? Infinity : 0),
+    },
   },
 })
 
@@ -32,12 +56,14 @@ export const keys = {
   queue: (id: string) => ['thread', id, 'queue'] as const,
   diff: (id: string, options: DiffSpec) => ['thread', id, 'diff', options] as const,
   diffPages: (id: string, spec: DiffSpec) => ['thread', id, 'diff-pages', spec] as const,
-  diffStats: (id: string, options: DiffSpec) => ['thread', id, 'diff-stats', options] as const,
+  diffStats: (id: string, options: DiffSpec, filter = '', page = 0) =>
+    ['thread', id, 'diff-stats', options, filter, page] as const,
   diffFile: (id: string, options: DiffSpec, path: string) => ['thread', id, 'diff-file', options, path] as const,
   diffTurns: (id: string, spec: DiffSpec) => ['thread', id, 'diff-turns', spec] as const,
   // Not under the thread: what a turn changed stays as it was once a later one began, so a thread event needn't fetch
   // it again for each turn shown.
-  settledTurnStats: (id: string, options: DiffSpec) => ['settled-turn', id, 'stats', options] as const,
+  settledTurnStats: (id: string, options: DiffSpec, filter = '', page = 0) =>
+    ['settled-turn', id, 'stats', options, filter, page] as const,
   settledTurnDiff: (id: string, options: DiffSpec) => ['settled-turn', id, 'diff', options] as const,
   threadSeen: (id: string, spec: DiffSpec) => ['thread', id, 'seen', spec] as const,
   mrs: ['mrs'] as const,
@@ -54,6 +80,8 @@ export const keys = {
   mr: (id: string) => ['mrs', id] as const,
   mrBrief: (id: string) => ['mrs', id, 'brief'] as const,
   mrShown: (id: string, hidden: Hidden) => ['mrs', id, hidden] as const,
+  mrStats: (id: string, hidden: Hidden, filter = '', page = 0) => ['mrs', id, 'stats', hidden, filter, page] as const,
+  mrFile: (id: string, hidden: Hidden, path: string) => ['mrs', id, 'file', hidden, path] as const,
   inbox: (all: boolean) => ['inbox', all] as const,
   agents: ['agents'] as const,
   designSystems: ['design-systems'] as const,
@@ -86,7 +114,8 @@ export const keys = {
   projects: ['projects'] as const,
   found: ['projects', 'found'] as const,
   subfolders: (dir: string) => ['subfolders', dir] as const,
-  orgs: ['orgs'] as const,
+  org: ['org'] as const,
+  people: ['org', 'people'] as const,
   devices: ['devices'] as const,
   lan: ['lan'] as const,
   links: (thread: string) => ['links', thread] as const,

@@ -85,6 +85,13 @@ impl Room {
         self.generation
     }
 
+    /// Makes room for `additional` more deltas, as a replay of a family's
+    /// stored deltas knows how many it pushes.
+    pub fn reserve(&mut self, additional: usize) {
+        self.deltas.reserve(additional);
+        self.by_first.reserve(additional);
+    }
+
     /// The same room after a server restart.
     pub fn restarted(&self, generation: u64) -> Self {
         Self { generation, ..self.clone() }
@@ -113,7 +120,9 @@ impl Room {
     /// will number them. A rejected batch changes nothing.
     pub fn prepare(&mut self, batch: Vec<Delta>) -> Result<Prepared<'_>, PushError> {
         self.graph.begin();
-        let mut prepared = Prepared { room: self, fresh: Vec::new() };
+        // A batch of one, as a replay pushes, can't repeat itself.
+        let single = batch.len() == 1;
+        let mut prepared = Prepared { room: self, fresh: Vec::with_capacity(batch.len()) };
         let mut fresh_ids = HashSet::new();
         for delta in batch {
             let id = delta.span.first();
@@ -123,7 +132,7 @@ impl Room {
                 }
                 continue;
             }
-            if !fresh_ids.insert(id) {
+            if !single && !fresh_ids.insert(id) {
                 continue;
             }
             // Every replica would refuse a malformed delta, so storing it

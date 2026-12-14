@@ -1,0 +1,1 @@
+- A plugin turned on in a workspace no longer drops out of it now and then: the record of installed plugins is written whole, so the daemon reading it meanwhile never takes it for empty and saves over it.

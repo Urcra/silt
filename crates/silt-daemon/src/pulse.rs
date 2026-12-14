@@ -100,8 +100,8 @@ pub(crate) struct Loads {
     waited_us: AtomicU64,
     ahead: AtomicU64,
     let_go: AtomicU64,
-    /// The family the loader is on, and since when.
-    loading: Mutex<Option<(FamilyId, Instant)>>,
+    /// The families the loader's lanes are on, and since when.
+    loading: Mutex<Vec<(FamilyId, Instant)>>,
 }
 
 /// [`Loads`] at one moment, to take one from another.
@@ -138,13 +138,17 @@ impl Loads {
         }
     }
 
-    /// The loader starts on `family`.
+    /// One of the loader's lanes starts on `family`.
     pub(crate) fn loading(&self, family: FamilyId) {
-        *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = Some((family, Instant::now()));
+        self.loading.lock().unwrap_or_else(PoisonError::into_inner).push((family, Instant::now()));
     }
 
-    pub(crate) fn idle(&self) {
-        *self.loading.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    /// The lane that was on `family` is done with it.
+    pub(crate) fn idle(&self, family: FamilyId) {
+        let mut loading = self.loading.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = loading.iter().position(|(on, _)| *on == family) {
+            loading.remove(at);
+        }
     }
 
     /// A side waited `waited` for a family to load.
@@ -163,7 +167,8 @@ impl Loads {
     }
 
     fn on(&self) -> Option<(FamilyId, Duration)> {
-        self.loading.lock().unwrap_or_else(PoisonError::into_inner).map(|(family, since)| (family, since.elapsed()))
+        let loading = self.loading.lock().unwrap_or_else(PoisonError::into_inner);
+        loading.iter().min_by_key(|(_, since)| *since).map(|(family, since)| (*family, since.elapsed()))
     }
 }
 
@@ -284,6 +289,12 @@ impl Pulse {
         if let Some(doing) = self.0.doing.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
             *doing.notes.entry(name).or_default() += value;
         }
+    }
+
+    /// Notes the milliseconds since `since` as `name`, for a part of a turn
+    /// that isn't a step of its own.
+    pub(crate) fn note_since(&self, name: &'static str, since: Instant) {
+        self.note(name, u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
     }
 
     /// Counts toward the side's minute, for its health line: `watch_events`,
@@ -750,6 +761,19 @@ mod tests {
         assert!(busy.worth_telling(minute));
         let waited = Health { over: minute, loads: LoadCount { waited: 1, ..LoadCount::default() }, ..Health::default() };
         assert!(waited.worth_telling(minute), "a family waited for is worth a line");
+    }
+
+    #[test]
+    fn the_load_on_longest_is_told_while_both_lanes_load() {
+        let loads = Loads::default();
+        assert_eq!(loads.on(), None);
+        loads.loading(FamilyId(1));
+        loads.loading(FamilyId(2));
+        assert_eq!(loads.on().map(|(family, _)| family), Some(FamilyId(1)), "the one on longest");
+        loads.idle(FamilyId(2));
+        assert_eq!(loads.on().map(|(family, _)| family), Some(FamilyId(1)), "a lane done leaves the other's");
+        loads.idle(FamilyId(1));
+        assert_eq!(loads.on(), None);
     }
 
     #[test]

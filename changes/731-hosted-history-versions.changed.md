@@ -1,0 +1,1 @@
+- A thread the hosted app shows again reads only what changed in its history since, as the web UI does from a machine: the server's history pages carry a version, and a page asked for since one starts where the history changed ([ADR 0183](docs/adr/0183-the-server-holds-the-rooms-in-use.md)).

@@ -1340,11 +1340,24 @@ mod tests {
         }
         let shown = on_small_stack(rows);
         assert_eq!(shown[29][0], "#VALUE!");
-        // A range past the sheet reads only the sheet, quickly.
-        let started = std::time::Instant::now();
+        // A range past the sheet reads only the sheet: as quick as one that
+        // ends with it, rather than millions of cells slower. Timed against
+        // that, the fastest of a few, as a busy machine slows a clock.
         let huge = values(&[&["=SUM(A2:GS10000)+SUM(A2:GS10000)", "=VLOOKUP(2,B2:C100000000,1,FALSE)"], &["1", "2"]]);
         assert_eq!((huge[0][0].as_str(), huge[0][1].as_str()), ("6", "2"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let fastest = |row: &[&str]| {
+            (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    values(&[row, &["1", "2"]]);
+                    started.elapsed()
+                })
+                .min()
+                .expect("timed")
+        };
+        let past = fastest(&["=SUM(A2:GS10000)+SUM(A2:GS10000)", "=VLOOKUP(2,B2:C100000000,1,FALSE)"]);
+        let within = fastest(&["=SUM(A2:B2)+SUM(A2:B2)", "=VLOOKUP(2,B2:C2,1,FALSE)"]);
+        assert!(past < within * 1_000 + std::time::Duration::from_millis(5), "{past:?} past the sheet, {within:?} within it");
     }
 
     #[test]

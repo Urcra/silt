@@ -1,0 +1,1 @@
+- The hosted app opens a long thread's history quickly again: a page no longer reads every entry of the thread to find its version or the task news before it.

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE history_entries SET rewound = 1, changed = ? WHERE thread_id = ? AND delta = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "97c348d221d8a845ca6cfe7310e557bcb11f0e3caaee0e60d808ed03c62b41db"
+}

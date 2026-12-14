@@ -27,6 +27,10 @@ use crate::log_hub::Side;
 pub(crate) enum Work {
     /// Compare the whole checkout: what changed was made by `author`.
     Scan { author: Author },
+    /// Compare the whole checkout: what changed was made by whoever the
+    /// sessions say was at work when its newest file changed, rather than
+    /// now, however late a busy machine gets to it.
+    ScanDated,
     /// Compare these paths: what changed in them was made by `author`.
     Named { paths: Vec<PathBuf>, author: Author },
     /// A tool is about to edit these files: they're read first. With two
@@ -36,6 +40,9 @@ pub(crate) enum Work {
     /// A tool of `session` ended: whether git rewrote the worktree during
     /// it, now that what it changed is recorded.
     ToolGit(ToolEnded),
+    /// `thread`'s agent ended its turn: count its Changes ahead of a page,
+    /// now what the turn changed is recorded (ADR 0206).
+    CountAhead { thread: ThreadId },
     /// Everything asked before this is done: tell whoever waits on it.
     Reached(Waited),
 }
@@ -147,7 +154,7 @@ impl Core {
         self.files.push(checkout, work);
         if self.side == Some(Side::Agent) {
             // Its turn works through the queues.
-            self.send_files(|_| Box::pin(async {})).await;
+            self.send_files("files queue: wake", |_| Box::pin(async {})).await;
             return Ok(());
         }
         if self.defers_files { Ok(()) } else { Box::pin(self.work_through_files()).await }
@@ -190,10 +197,20 @@ impl Core {
     async fn do_work(&mut self, checkout: CheckoutId, work: Work) -> Result<(), CoreError> {
         match work {
             // A checkout let go of since has nothing left to compare.
-            Work::Scan { .. } | Work::Named { .. } | Work::Ahead { .. } | Work::ToolGit(_) if !self.holds_checkout(checkout) => {
+            Work::Scan { .. } | Work::ScanDated | Work::Named { .. } | Work::Ahead { .. } | Work::ToolGit(_)
+                if !self.holds_checkout(checkout) =>
+            {
                 Ok(())
             }
             Work::Scan { author } => {
+                let before = self.recording_as.replace(author);
+                let scanned = self.rescan_ended(checkout).await;
+                self.recording_as = before;
+                scanned
+            }
+            Work::ScanDated => {
+                let noticed = self.newest_change(checkout).unwrap_or_else(Instant::now);
+                let author = self.author_noticed(checkout, noticed);
                 let before = self.recording_as.replace(author);
                 let scanned = self.rescan_ended(checkout).await;
                 self.recording_as = before;
@@ -214,9 +231,13 @@ impl Core {
                 read
             }
             Work::ToolGit(ended) => self.tool_ended_git(checkout, ended).await,
+            Work::CountAhead { thread } => {
+                self.count_ahead(thread);
+                Ok(())
+            }
             // Whoever waits is on the agent's side.
             Work::Reached(waited) => {
-                self.send_agent(move |agents| Box::pin(agents.reached(waited))).await;
+                self.send_agent("files queue: reached", move |agents| Box::pin(agents.reached(waited))).await;
                 Ok(())
             }
         }

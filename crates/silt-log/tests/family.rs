@@ -598,11 +598,19 @@ fn concurrent_decisions_titles_and_comments_read_alike_in_any_order() {
         concurrent(23, Op::Conv(ConvOp::Title("two".into()))),
         concurrent(
             24,
-            Op::Comment(CommentOp::Added { target: CommentTarget::Message { delta: mr }, text: "first".into(), by: "a".into() }),
+            Op::Comment(CommentOp::Added {
+                target: Box::new(CommentTarget::Message { delta: mr }),
+                text: "first".into(),
+                by: "a".into(),
+            }),
         ),
         concurrent(
             25,
-            Op::Comment(CommentOp::Added { target: CommentTarget::Message { delta: mr }, text: "second".into(), by: "b".into() }),
+            Op::Comment(CommentOp::Added {
+                target: Box::new(CommentTarget::Message { delta: mr }),
+                text: "second".into(),
+                by: "b".into(),
+            }),
         ),
     ];
     let read = |order: &mut dyn Iterator<Item = &Delta>| {

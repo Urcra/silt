@@ -3,6 +3,8 @@
 // arrives once in the URL fragment from `silt open`, or is traded for the
 // one-time code a browser opened by `silt open` carries, and is kept for the tab.
 
+import { takeEarly } from './firstReads'
+import { fromOpened, hold, holding } from './opened'
 import { apiUrl, hosted } from './served'
 import { askedServer } from './workspace'
 import type {
@@ -37,6 +39,7 @@ import type {
   DesignStart,
   DesignSummary,
   ThreadDesign,
+  ThreadOpened,
   CommentLocation,
   CommentOn,
   CommentView,
@@ -44,7 +47,7 @@ import type {
   DaemonStatus,
   DeviceChange,
   DeviceView,
-  DiffStat,
+  DiffStatsPage,
   FileAt,
   FileTurns,
   FoundFolder,
@@ -66,6 +69,7 @@ import type {
   MrSummary,
   NewLink,
   OrgChange,
+  OrgSync,
   OrgInfo,
   PendingAnchor,
   PhonePairing,
@@ -115,6 +119,11 @@ import type {
   LargeScans,
   LargeScanIgnored,
   IgnorePlace,
+  SyncLowering,
+  OrgPeople,
+  PeopleChange,
+  PeopleReply,
+  Published,
 } from './api.generated'
 
 /** Who views a thread's pages: their id in page data, their level, and the names of the people the thread knows. */
@@ -193,6 +202,12 @@ function either(signals: (AbortSignal | undefined)[]): AbortSignal {
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  // Read as the page was parsed (`early.ts`); a refusal is asked again, for the error a page shows.
+  const early = method === 'GET' ? takeEarly(path) : undefined
+  if (early) {
+    const answer = await early
+    if (answer.ok) return answer.data as T
+  }
   const response = await fetch(apiUrl(path), {
     method,
     // A change isn't given up with the reads: it may have been made, and sending it again could make it twice.
@@ -276,6 +291,14 @@ export function blobUrl(id: string, blob: string, options: { preview?: number; d
   if (given) query.set('token', given)
   const search = query.toString()
   return apiUrl(`${thread(id)}/blobs/${blob}`) + (search ? `?${search}` : '')
+}
+
+/** The picture history entry `index`, recorded at `time`, carried: a page of history leaves it out (#682). */
+export function historyImageUrl(id: string, index: number, time: number): string {
+  const query = new URLSearchParams({ time: String(time) })
+  const given = token()
+  if (given) query.set('token', given)
+  return `${apiUrl(`${thread(id)}/history/${index}/image`)}?${query}`
 }
 
 /** What the daemon reads of each file a prompt carries, and nothing the page keeps beside it. */
@@ -522,14 +545,17 @@ export const api = {
     const asked = query.toString()
     return request<HistoryPage>('GET', `${thread(id)}/history${asked ? `?${asked}` : ''}`, undefined, options.signal)
   },
-  turns: (id: string) => request<TurnInfo[]>('GET', `${thread(id)}/turns`),
+  turns: (id: string) => fromOpened(id, 'turns', () => request<TurnInfo[]>('GET', `${thread(id)}/turns`)),
+  /** What a thread's page reads as it opens, from the daemon's agent's side and its files', each in one answer (ADR 0195). */
+  opened: (id: string) => request<ThreadOpened>('GET', `${thread(id)}/opened`),
+  openedFiles: (id: string) => request<ThreadOpened>('GET', `${thread(id)}/opened/files`),
   commits: (id: string) => request<CommitView[]>('GET', `${thread(id)}/commits`),
   /** The thread's files this machine's checkouts don't write (ADR 0045); a daemon's only. */
-  unwritten: (id: string) => request<string[]>('GET', `${thread(id)}/unwritten`),
-  waiting: (id: string) => request<WaitingFile[]>('GET', `${thread(id)}/waiting`),
+  unwritten: (id: string) => fromOpened(id, 'unwritten', () => request<string[]>('GET', `${thread(id)}/unwritten`)),
+  waiting: (id: string) => fromOpened(id, 'waiting', () => request<WaitingFile[]>('GET', `${thread(id)}/waiting`)),
   /** How far behind this machine is in recording the thread's files (ADR 0169); answered without waiting for them. */
-  filesBehind: (id: string) => request<FilesBehind>('GET', `${thread(id)}/behind`),
-  handoff: (id: string) => request<HandoffView>('GET', `${thread(id)}/handoff`),
+  filesBehind: (id: string) => fromOpened(id, 'behind', () => request<FilesBehind>('GET', `${thread(id)}/behind`)),
+  handoff: (id: string) => fromOpened(id, 'handoff', () => request<HandoffView>('GET', `${thread(id)}/handoff`)),
   handOff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff`),
   stopHandoff: (id: string) => request<HandoffView>('POST', `${thread(id)}/handoff/stop`),
   fileAt: (id: string, path: string, at?: string) =>
@@ -551,9 +577,20 @@ export const api = {
     if (options.path) params.set('path', options.path)
     return request<string>('GET', `${thread(id)}/diff?${params}`)
   },
-  /** The diff's files with their counts and sizes but not their lines, in the diff's order. */
-  diffStats: (id: string, options: DiffSpec = {}) =>
-    request<DiffStat[]>('GET', `${thread(id)}/diff/stats?${diffParams(options)}`),
+  /** A page of the diff's files with their counts and sizes but not their lines, in the diff's order, and what every
+   * file adds up to (ADR 0193). `filter` keeps the files whose path holds it. */
+  diffStats: (
+    id: string,
+    options: DiffSpec = {},
+    page: { offset?: number; limit?: number; filter?: string } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = diffParams(options)
+    if (page.offset) params.set('offset', String(page.offset))
+    if (page.limit !== undefined) params.set('limit', String(page.limit))
+    if (page.filter) params.set('filter', page.filter)
+    return request<DiffStatsPage>('GET', `${thread(id)}/diff/stats?${params}`, undefined, signal)
+  },
   /** The diff's files this person marked seen: each as they saw it, or changed since, with the lines new since (ADR 0067). */
   threadSeen: (id: string, options: DiffSpec = {}) => request<ThreadSeenView>('GET', `${thread(id)}/seen?${diffParams(options)}`),
   markThreadSeen: (id: string, mark: MarkSeen) => request<string>('PUT', `${thread(id)}/seen`, mark),
@@ -565,7 +602,8 @@ export const api = {
     const params = new URLSearchParams()
     if (base) params.set('base', base)
     const query = hiddenParams(params, hidden).toString()
-    return request<CommentView[]>('GET', `${thread(id)}/comments${query ? `?${query}` : ''}`)
+    const read = () => request<CommentView[]>('GET', `${thread(id)}/comments${query ? `?${query}` : ''}`)
+    return query ? read() : fromOpened(id, 'comments', read)
   },
   commentsSent: (id: string, comments: string[]) => request<CommentView[]>('POST', `${thread(id)}/comments/sent`, { comments }),
   addComment: (id: string, on: CommentOn, text: string) => request<CommentView>('POST', `${thread(id)}/comments`, { on, text }),
@@ -593,7 +631,7 @@ export const api = {
   presence: (id: string, state: { file: string | null; line: number | null; draft: string; leaving?: boolean }) =>
     // The heartbeat sends again every few seconds, so one that hangs is given up rather than holding a connection.
     request<PresenceReply>('POST', `${thread(id)}/presence`, state, AbortSignal.timeout(PRESENCE_MS)),
-  live: (id: string) => request<LiveState>('GET', `${thread(id)}/live`),
+  live: (id: string) => fromOpened(id, 'live', () => request<LiveState>('GET', `${thread(id)}/live`)),
   agents: () => request<AgentChoices>('GET', '/api/agents'),
   /** How much of its plan `agent` has used, with the sign-in it runs with in `thread` (ADR 0095); a daemon's only. */
   usage: (agent: string, thread?: string, options?: { refresh?: boolean }) => {
@@ -627,8 +665,14 @@ export const api = {
   projects: () => request<Project[]>('GET', '/api/projects'),
   // Orgs, devices and notification settings are each server's own: the
   // chosen workspace's server answers (ADR 0032).
-  orgs: (server: string | null = askedServer()) => request<OrgInfo[]>('GET', `/api/orgs${onServer(server)}`),
-  orgChange: (change: OrgChange) => request<string>('POST', `/api/orgs/change${onServer(askedServer())}`, change),
+  org: (server: string | null = askedServer()) => request<OrgInfo>('GET', `/api/org${onServer(server)}`),
+  orgChange: (change: OrgChange) => request<string>('POST', `/api/org/change${onServer(askedServer())}`, change),
+  people: () => request<OrgPeople>('GET', `/api/org/people${onServer(askedServer())}`),
+  leaveOrg: (server: string) => request<string>('POST', '/api/org/leave', { server }),
+  publishToServer: (id: string, artifact: string, version: number | null) =>
+    request<Published>('POST', `${thread(id)}/artifacts/${encodeURIComponent(artifact)}/publish-to-server`, { version }),
+  peopleChange: (change: PeopleChange) => request<PeopleReply>('POST', `/api/org/people${onServer(askedServer())}`, change),
+  syncLowering: (sync: OrgSync) => request<SyncLowering>('POST', `/api/org/sync/preview${onServer(askedServer())}`, sync),
   devices: () => request<DeviceView[]>('GET', `/api/devices${onServer(askedServer())}`),
   pairPhone: () => request<PhonePairing>('POST', `/api/pair${onServer(askedServer())}`),
   links: (id: string) => request<ThreadLink[]>('GET', `${thread(id)}/links`),
@@ -657,7 +701,8 @@ export const api = {
   designAsset: (where: DesignWhere, path: string) =>
     request<DesignAssetData>('GET', `/api/design-systems/asset?${designQuery(where)}&path=${encodeURIComponent(path)}`),
   designStart: (start: DesignStart) => request<string>('POST', '/api/design-systems/start', start),
-  threadDesign: (id: string) => request<ThreadDesign | null>('GET', `${thread(id)}/design-system`),
+  threadDesign: (id: string) =>
+    fromOpened(id, 'design', () => request<ThreadDesign | null>('GET', `${thread(id)}/design-system`)),
   designKeep: (thread: string, name: string) => request<DesignSummary>('POST', '/api/design-systems/keep', { thread, name }),
   themes: () => request<ThemeCatalog>('GET', '/api/themes'),
   themeDetail: (id: string) => request<ThemeDetail>('GET', `/api/themes/detail?id=${encodeURIComponent(id)}`),
@@ -716,8 +761,11 @@ export const api = {
   assignProject: (repo: string, workspace: string | null) =>
     request<string>('POST', '/api/workspaces/assign', { repo, workspace }),
   // Plugin calls waiting for the person, and this machine's plugins (ADR 0093).
-  approvals: (thread?: string) =>
-    request<ApprovalView[]>('GET', thread ? `/api/approvals?thread=${encodeURIComponent(thread)}` : '/api/approvals'),
+  approvals: (thread?: string) => {
+    const read = () =>
+      request<ApprovalView[]>('GET', thread ? `/api/approvals?thread=${encodeURIComponent(thread)}` : '/api/approvals')
+    return thread ? fromOpened(thread, 'approvals', read) : read()
+  },
   /** Answers an approval, naming the hash of the request shown, so it answers only that. */
   answerApproval: (id: number, approve: boolean, hash: string, grant: GrantScope | null = null) =>
     request<string>('POST', `/api/approvals/${id}`, { approve, hash, grant }),
@@ -777,7 +825,7 @@ export const api = {
   setPreset: (id: string, preset: Preset) => request<string>('POST', `${thread(id)}/agent/preset`, { preset }),
   /** The thread's own choice of Silt's sandbox from its agent's next start, or null for its workspace's (ADR 0140). */
   setSandbox: (id: string, sandbox: SandboxChoice | null) => request<string>('POST', `${thread(id)}/agent/sandbox`, { sandbox }),
-  queue: (id: string) => request<Queued[]>('GET', `${thread(id)}/queue`),
+  queue: (id: string) => fromOpened(id, 'queue', () => request<Queued[]>('GET', `${thread(id)}/queue`)),
   enqueue: (id: string, text: string) => request<number>('POST', `${thread(id)}/queue`, { text }),
   editQueued: (id: string, item: number, text: string) => request<string>('PUT', `${thread(id)}/queue/${item}`, { text }),
   moveQueued: (id: string, item: number, to: number) => request<string>('POST', `${thread(id)}/queue/${item}/move`, { to }),
@@ -827,6 +875,25 @@ export const api = {
     const query = params.toString()
     return request<MrDetails>('GET', `/api/mrs/${encodeURIComponent(id)}${query ? `?${query}` : ''}`)
   },
+  /** A page of a merge request's files with their counts, and what they all add up to (ADR 0193). */
+  mrDiffStats: (
+    id: string,
+    hidden: Hidden = {},
+    page: { offset?: number; limit?: number; filter?: string } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = hiddenParams(new URLSearchParams(), hidden)
+    if (page.offset) params.set('offset', String(page.offset))
+    if (page.limit !== undefined) params.set('limit', String(page.limit))
+    if (page.filter) params.set('filter', page.filter)
+    return request<DiffStatsPage>('GET', `/api/mrs/${encodeURIComponent(id)}/diff/stats?${params}`, undefined, signal)
+  },
+  /** One file of a merge request's diff. */
+  mrDiff: (id: string, hidden: Hidden, path: string) => {
+    const params = hiddenParams(new URLSearchParams(), hidden)
+    params.set('path', path)
+    return request<string>('GET', `/api/mrs/${encodeURIComponent(id)}/diff?${params}`)
+  },
   approve: (id: string, keep: Record<string, MrSide> = {}) =>
     request<MrSummary>('POST', `/api/mrs/${encodeURIComponent(id)}/approve`, { keep }),
   writeGuide: (id: string, text?: string) =>
@@ -844,3 +911,10 @@ export function short(id: string): string {
 
 /** Agent CLIs Silt can continue a thread with. */
 export const AGENTS = ['claude', 'codex', 'qudiks', 'gemini', 'agy', 'opencode', 'copilot'] as const
+
+/** Asks for what thread `id`'s page reads as it opens, one answer per side of the daemon, for those reads to take
+ * their parts from (ADR 0195). */
+export function openThread(id: string) {
+  if (!holding(id, 'agent')) hold(id, 'agent', api.opened(id))
+  if (!holding(id, 'files')) hold(id, 'files', api.openedFiles(id))
+}

@@ -36,6 +36,10 @@ impl Lazy {
         Self { database, writes: true, connection: Arc::default() }
     }
 
+    pub(crate) fn database(&self) -> &Path {
+        &self.database
+    }
+
     pub(crate) fn with<T>(&self, use_it: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>) -> io::Result<T> {
         let mut held = self.connection.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if held.is_none() {
@@ -73,6 +77,12 @@ pub(crate) struct Rows {
 impl Rows {
     pub(crate) fn new(database: PathBuf) -> Self {
         Self { reader: Lazy::reading(database.clone()), writer: Lazy::writing(database.clone()), database }
+    }
+
+    /// The same rows read through a connection of its own, sharing the
+    /// writer: one reader is held by one thread at a time.
+    pub(crate) fn reading_apart(&self) -> Self {
+        Self { reader: Lazy::reading(self.database.clone()), ..self.clone() }
     }
 
     pub(crate) fn database(&self) -> &Path {

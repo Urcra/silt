@@ -1,0 +1,1 @@
+- The daemon no longer drops work that one of its sides sends ahead to the other while that side is busy answering pages. A resume's pull-ahead could lose a page that way and fall back to catching up later, and work sent ahead could fail with "the daemon is stopping".
