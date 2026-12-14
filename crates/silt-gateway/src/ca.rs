@@ -76,7 +76,7 @@ impl Ca {
         let key = KeyPair::generate().map_err(invalid)?;
         let certificate = params.signed_by(&key, &self.issuer).map_err(invalid)?;
         let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let signing = rustls::crypto::ring::default_provider().key_provider.load_private_key(private).map_err(invalid)?;
+        let signing = rustls::crypto::aws_lc_rs::default_provider().key_provider.load_private_key(private).map_err(invalid)?;
         let leaf = Arc::new(rustls::sign::CertifiedKey::new(vec![certificate.der().clone(), self.certificate.clone()], signing));
         leaves.insert(host.to_owned(), leaf.clone());
         Ok(leaf)
