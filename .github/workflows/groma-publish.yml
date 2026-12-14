@@ -1,8 +1,8 @@
 # The second half of groma: once groma-analyze.yml finished, it sets the
 # pull request's labels (size/*, crate:*, needs-tests, ...) and its one
 # summary comment. It runs from main, with a write token and main's
-# .groma.toml, and takes only facts from the analysis: it recomputes the
-# rest and refuses an analysis of another commit than the run's.
+# .github/groma.toml, and takes only facts from the analysis: it recomputes
+# the rest and refuses an analysis of another commit than the run's.
 # `workflow_run` runs only the copy of this file on main.
 name: groma publish
 
@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            .groma.toml
+            .github/groma.toml
           sparse-checkout-cone-mode: false
       # Outside the checkout, so an artifact can't replace the trusted config.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
