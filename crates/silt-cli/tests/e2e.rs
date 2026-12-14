@@ -30,7 +30,6 @@ struct Env {
     /// The stand-in's `FAKE_SCRIPT`.
     script: &'static str,
     /// For a test's own stand-in.
-    #[cfg_attr(not(unix), expect(dead_code, reason = "only the cloud test, which needs a Unix terminal, writes one"))]
     bin: PathBuf,
 }
 
@@ -1900,6 +1899,67 @@ fn the_web_ui_starts_and_steers_a_cloud_session_through_claude() {
     api.ok("POST", &format!("/api/threads/{thread}/cloud/send"), Some(serde_json::json!({ "text": "--and the docs" })));
     let sent = fs::read_to_string(env.claude_dir.join("cloud-sent")).expect("claude -p --cloud ran");
     assert_eq!(sent, "-p --output-format json --cloud session_01FakeCloud\n--and the docs", "the message on stdin");
+}
+
+/// The web UI starts a Codex Cloud thread through the person's own
+/// `codex`, records it from what `codex exec --cloud --json` prints, and
+/// sends it follow-ups as its next turns (ADR 0218).
+#[test]
+fn the_web_ui_starts_and_steers_a_codex_cloud_thread() {
+    let env = Env::new();
+    let codex_home = env.bin.join("codex-home");
+    fs::create_dir_all(&codex_home).expect("mkdir");
+    let codex = env.fake.with_file_name(format!("silt-fake-codex{}", std::env::consts::EXE_SUFFIX));
+    let opened = env.run_with(
+        &["open", "--no-browser"],
+        &[("SILT_CODEX_BIN", &codex.to_string_lossy()), ("CODEX_HOME", &codex_home.to_string_lossy())],
+    );
+    assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
+    let (base, token) = web_ui(std::str::from_utf8(&opened.stdout).expect("a URL"));
+    let api = Api { base: base.to_owned(), token: token.to_owned(), log: env.silt_home.join("logs").join("daemon.jsonl") };
+    let start = serde_json::json!({ "clone": env.repo, "task": "-p fix the tests", "agent": "codex" });
+
+    let (ok, refused) = api.call("POST", "/api/cloud", Some(start.clone()));
+    assert!(!ok && refused.to_string().contains("GitHub"), "Codex Cloud starts from a GitHub repository: {refused}");
+    git(&env.repo, &["remote", "add", "origin", "git@github.com:example/app.git"]);
+    fs::write(codex_home.join("fake-cloud-error"), "Sign in with ChatGPT and reopen Codex to use Cloud.").expect("write");
+    let (ok, refused) = api.call("POST", "/api/cloud", Some(start.clone()));
+    assert!(!ok && refused.to_string().contains("Sign in with ChatGPT"), "codex's own reason: {refused}");
+    fs::remove_file(codex_home.join("fake-cloud-error")).expect("remove");
+
+    let launch = api.ok("POST", "/api/cloud", Some(start));
+    assert_eq!(launch["agent"], "codex", "{launch}");
+    assert_eq!(launch["url"], serde_json::Value::Null, "Codex prints no link");
+    let id = launch["id"].as_str().expect("the thread's id").to_owned();
+    let thread = launch["thread"].as_str().expect("recorded from the start").to_owned();
+    let args = fs::read_to_string(codex_home.join("last-cloud-args")).expect("codex ran");
+    assert_eq!(args.lines().last(), Some("exec --cloud --json -"), "the task on stdin");
+    assert!(
+        eventually(|| env.stdout(&["show", &thread]).contains("Codex Cloud did: -p fix the tests")),
+        "{}",
+        env.stdout(&["show", &thread])
+    );
+    let shown = env.stdout(&["show", &thread]);
+    assert!(shown.contains("-p fix the tests") && shown.contains("cargo test"), "the prompt and the command: {shown}");
+    let threads = api.ok("GET", "/api/threads", None);
+    let summary = threads.as_array().into_iter().flatten().find(|summary| summary["id"].as_str() == Some(thread.as_str()));
+    let summary = summary.expect("the thread is listed");
+    assert_eq!((summary["cloud_agent"].as_str(), summary["cloud"].as_str()), (Some("codex"), Some(id.as_str())), "{summary}");
+
+    let send =
+        |text: &str| api.call("POST", &format!("/api/threads/{thread}/cloud/send"), Some(serde_json::json!({ "text": text })));
+    assert!(eventually(|| send("--and the docs").0), "sent once the first turn ended");
+    assert!(eventually(|| env.stdout(&["show", &thread]).contains("Codex Cloud did: --and the docs")));
+    let args = fs::read_to_string(codex_home.join("last-cloud-args")).expect("codex ran");
+    assert_eq!(args.lines().last(), Some(format!("exec --cloud --json resume {id} -").as_str()), "no model or environment");
+
+    fs::write(codex_home.join("fake-cloud-wait"), "1").expect("write");
+    assert!(eventually(|| send("and deploy it").0));
+    assert!(
+        eventually(|| env.stdout(&["show", &thread]).contains(&format!("codex resume --cloud {id}"))),
+        "a thread waiting for approval says how to go on: {}",
+        env.stdout(&["show", &thread])
+    );
 }
 
 /// A daemon whose `agy` is the stand-in playing Remote Agents as `mode`

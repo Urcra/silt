@@ -323,6 +323,7 @@ impl Request {
             | Self::BrowserDeltas { .. }
             | Self::ThreadShare { .. }
             | Self::CloudLaunched { .. }
+            | Self::CloudThreadStarted { .. }
             | Self::PairPhone { .. }
             | Self::ThreadLink { .. }
             | Self::ThreadLinkRevoke { .. }

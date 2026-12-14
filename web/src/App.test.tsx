@@ -151,6 +151,7 @@ test('threads are grouped by project, newest first', () => {
     local_only: false,
     workspace: null,
     cloud: null,
+    cloud_agent: null,
     machine: null,
     terminal: false,
     agent_settings: null,

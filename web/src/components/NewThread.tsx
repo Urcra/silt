@@ -80,7 +80,7 @@ const WHERE: { id: Where; label: string; says: string }[] = [
   {
     id: 'cloud',
     label: 'Cloud',
-    says: "A session in Claude Code's or Antigravity's cloud, picked up from anywhere",
+    says: "A session in Claude Code's, Antigravity's or Codex's cloud, picked up from anywhere",
   },
 ]
 
@@ -779,7 +779,10 @@ export function NewThread() {
   const [error, setError] = useState<string>()
   const [starting, setStarting] = useState(false)
   const [cloud, setCloud] = useState<CloudChoice>(NO_CLOUD_CHOICE)
+  // A second ⏎ before the first start's answer would start a second cloud session.
+  const cloudStarting = useRef(false)
   const agents = choices.data?.agents ?? []
+  const codexInstalled = (choices.data?.cloud_agents ?? []).includes('codex')
   // The project's workspace, whose rules grey out what the daemon would refuse (ADR 0065).
   const workspacesQuery = useQuery({
     queryKey: keys.workspaces,
@@ -880,6 +883,8 @@ export function NewThread() {
       if (!prompt.trim()) return setError('Describe the task for the cloud session.')
       if (cloud.on === 'antigravity' && cloud.project === 'named' && !cloud.name.trim())
         return setError('Name the remote project, or pick another.')
+      if (cloudStarting.current) return
+      cloudStarting.current = true
       setError(undefined)
       setStarting(true)
       cloudStart(cloud, project, prompt.trim())
@@ -890,10 +895,14 @@ export function NewThread() {
               'ok',
             )
             setPrompt('')
+            if (launch.thread) void navigate({ to: '/t/$id', params: { id: launch.thread } })
           },
           (failure: unknown) => setError(message(failure)),
         )
-        .finally(() => setStarting(false))
+        .finally(() => {
+          cloudStarting.current = false
+          setStarting(false)
+        })
       return
     }
     if (!agent || !project) return
@@ -1202,7 +1211,7 @@ export function NewThread() {
                 </button>
               ))}
             </div>
-            {chosenWhere === 'cloud' && <CloudPicker value={cloud} onChange={setCloud} />}
+            {chosenWhere === 'cloud' && <CloudPicker value={cloud} onChange={setCloud} codex={codexInstalled} />}
             {chosenWhere === 'worktree' && (
               <ChipSelect
                 label="base branch"
@@ -1225,6 +1234,12 @@ export function NewThread() {
             {whereSays(chosenWhere, clone?.path ?? '', base, chosenWhere !== 'cloud' && devices > 0 ? device : null, cloud)}
           </p>
           {chosenWhere === 'cloud' && starting && <CloudStarting choice={cloud} />}
+          {chosenWhere === 'cloud' && choices.isSuccess && !codexInstalled && (
+            <p className="mt-1 px-0.5 text-xs text-fg-2">
+              Codex Cloud needs <code className="font-mono">codex</code> 0.174 or later on the daemon's{' '}
+              <code className="font-mono">PATH</code>, signed in with ChatGPT.
+            </p>
+          )}
           {noGit && <p className="mt-1 px-0.5 text-xs text-fg-2">No git here, so threads work in the folder itself.</p>}
           {workspace && (workspacesQuery.data?.saved || rulesLine(workspace.effective)) && <WorkspaceLine view={workspace} />}
           {choices.isSuccess && agents.length === 0 && chosenWhere !== 'cloud' && (

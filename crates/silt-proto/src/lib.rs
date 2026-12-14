@@ -44,7 +44,9 @@ pub mod view;
 /// until Hand off, told the server after the push naming them (ADR 0146).
 /// 32: a computer's screenshot synced as a stub naming the machine that
 /// keeps it, which every machine must read back as words (ADR 0161).
-pub const PROTOCOL: u32 = 32;
+/// 33: a thread that runs in its agent's own cloud, as a Codex Cloud thread
+/// does (`ConvOp::CloudThread`, ADR 0218).
+pub const PROTOCOL: u32 = 33;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 /// The server's version of its threads, sent with each listing: a listing

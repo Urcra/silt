@@ -15,6 +15,8 @@ use crate::{
     SessionIds, Start, Task, TaskKind, TaskStatus, Write, translated_text,
 };
 
+mod exec;
+
 pub const AGENT: &str = "codex";
 
 /// Written as the version of translated sessions, so Codex reads them as
@@ -219,6 +221,10 @@ pub struct CodexReader {
     /// `wait` calls, whose output says how each subagent stands.
     waits: HashSet<String>,
     ended: HashSet<String>,
+    /// The `exec --json` items whose call was read from `item.started`, so
+    /// `item.completed` adds only their result (ADR 0218).
+    #[serde(default)]
+    exec_started: HashSet<String>,
 }
 
 impl Reader for CodexReader {
@@ -231,7 +237,15 @@ impl Reader for CodexReader {
     }
 
     fn push(&mut self, line: &str) -> Read {
-        let mut read = read_line(line);
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Read::unparseable();
+        };
+        if value.get("payload").is_none()
+            && let Some(read) = exec::read(&value, &mut self.exec_started)
+        {
+            return read;
+        }
+        let mut read = read_record(&value);
         let mut news = Vec::new();
         for entry in &read.entries {
             match entry {
@@ -413,11 +427,22 @@ fn subagent(agent: &str, call: Option<String>, status: TaskStatus) -> Task {
     Task { id: agent.to_owned(), call, kind: Some(TaskKind::Subagent), status, side: Some(agent.to_owned()), summary: None }
 }
 
-/// The conversation steps and turn marks in one rollout line.
+/// The conversation steps and turn marks in one rollout line, or one line
+/// of a Codex Cloud thread's transcript.
 pub fn read_line(line: &str) -> Read {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Read::unparseable();
     };
+    if value.get("payload").is_none()
+        && let Some(read) = exec::read(&value, &mut HashSet::new())
+    {
+        return read;
+    }
+    read_record(&value)
+}
+
+/// What one parsed rollout record says.
+fn read_record(value: &Value) -> Read {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("unknown");
     let payload = value.get("payload").cloned().unwrap_or(Value::Null);
     let field = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();

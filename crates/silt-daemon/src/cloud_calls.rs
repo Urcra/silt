@@ -537,6 +537,7 @@ impl Core {
                         started_ms: now,
                         warnings: started.warnings.clone(),
                         thread: None,
+                        running: false,
                     });
                 }
                 self.cloud_calls.changed(&id, |call| {

@@ -1409,6 +1409,7 @@ mod tests {
                     commands: Vec::new(),
                 }],
                 clones: vec![CloneInfo { path: PathBuf::from("/work/silt"), repo: "github.com/Urcra/silt".to_owned() }],
+                cloud_agents: Vec::new(),
             }))),
         ));
         let new_screen = screen(&app);

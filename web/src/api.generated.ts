@@ -380,7 +380,12 @@ per_hour?: number | null, };
 
 export type AgentChoiceItem = { id: string, name: string, description: string | null, };
 
-export type AgentChoices = { agents: Array<AgentChoice>, clones: Array<CloneInfo>, };
+export type AgentChoices = { agents: Array<AgentChoice>, clones: Array<CloneInfo>, 
+/**
+ * The agents whose own cloud a new thread can start in from here:
+ * `claude` (ADR 0040), and `codex` when it's installed (ADR 0218).
+ */
+cloud_agents: Array<string>, };
 
 export type AgentModes = { current: string, available: Array<AgentChoiceItem>, 
 /**
@@ -912,11 +917,12 @@ export type BusSubscription = { subscribe: Array<string>, unsubscribe: Array<str
 
 export type CloneInfo = { repo: string, path: string, };
 
-export type CloudAgent = "claude" | "antigravity";
+export type CloudAgent = "claude" | "antigravity" | "codex";
 
 export type CloudLaunch = { agent: CloudAgent, 
 /**
- * As the vendor names it: a claude.ai session, an agy conversation.
+ * As the vendor names it: a claude.ai session, an agy conversation, a
+ * Codex Cloud thread.
  */
 id: string, 
 /**
@@ -938,7 +944,11 @@ warnings: Array<string>,
 /**
  * The thread recording it, once one does.
  */
-thread: string | null, };
+thread: string | null, 
+/**
+ * A turn of it streams through a `codex` this daemon runs.
+ */
+running: boolean, };
 
 export type CommentLocation = { "at": "entry", index: number, excerpt: string, } | { "at": "lines", path: string, start: number, end: number, outdated: boolean, 
 /**
@@ -3520,6 +3530,12 @@ workspace: string | null,
  * (ADR 0040). A fork doesn't inherit it.
  */
 cloud: string | null, 
+/**
+ * The agent whose own cloud it runs in: `claude` with `cloud` as
+ * claude.ai names the session (ADR 0040), or `codex` with `cloud` as
+ * the Codex Cloud thread's id (ADR 0218).
+ */
+cloud_agent: string | null, 
 /**
  * Which of the person's own machines holds it, by name, when it isn't
  * the one answering: the device of its lease.

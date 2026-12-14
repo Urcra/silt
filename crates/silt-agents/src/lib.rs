@@ -11,6 +11,7 @@ pub mod builtin;
 pub mod claude;
 pub mod cloud;
 pub mod codex;
+pub mod codex_cloud;
 pub mod conventions;
 pub mod copilot;
 mod entry;

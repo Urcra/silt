@@ -1463,11 +1463,23 @@ pub enum Request {
     Branches {
         clone: PathBuf,
     },
-    /// Starts a Claude Code cloud session for `clone` with `task` as its
-    /// first message (ADR 0040).
+    /// Starts a cloud session for `clone` with `task` as its first
+    /// message: Claude Code's (ADR 0040), or with `agent` `codex`, a Codex
+    /// Cloud thread, in the saved `environment` if given (ADR 0218).
     CloudStart {
         clone: PathBuf,
         task: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        environment: Option<String>,
+    },
+    /// Records a Codex Cloud thread the daemon started, as a session whose
+    /// transcript the daemon writes; sent by the start itself (ADR 0218).
+    CloudThreadStarted {
+        clone: PathBuf,
+        session_id: String,
+        transcript: PathBuf,
     },
     /// Starts an Antigravity Remote Agents conversation for `clone` with
     /// `task` as its first prompt, in the remote `project` named, a new one,
@@ -3998,6 +4010,10 @@ pub struct ContextUse {
 pub struct AgentChoices {
     pub agents: Vec<AgentChoice>,
     pub clones: Vec<CloneInfo>,
+    /// The agents whose own cloud a new thread can start in from here:
+    /// `claude` (ADR 0040), and `codex` when it's installed (ADR 0218).
+    #[serde(default)]
+    pub cloud_agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4042,15 +4058,18 @@ pub enum CloudAgent {
     Claude,
     /// Antigravity Remote Agents (ADR 0216).
     Antigravity,
+    /// Codex Cloud (ADR 0218).
+    Codex,
 }
 
-/// A cloud session this daemon started (ADR 0040, ADR 0216).
+/// A cloud session this daemon started (ADR 0040, ADR 0216, ADR 0218).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct CloudLaunch {
     #[serde(default)]
     pub agent: CloudAgent,
-    /// As the vendor names it: a claude.ai session, an agy conversation.
+    /// As the vendor names it: a claude.ai session, an agy conversation, a
+    /// Codex Cloud thread.
     pub id: String,
     /// Where it's seen on the web, when Silt knows.
     pub url: Option<String>,
@@ -4067,6 +4086,9 @@ pub struct CloudLaunch {
     pub warnings: Vec<String>,
     /// The thread recording it, once one does.
     pub thread: Option<String>,
+    /// A turn of it streams through a `codex` this daemon runs.
+    #[serde(default)]
+    pub running: bool,
 }
 
 /// What changed, for the browsers listening on `/api/events` (ADR 0021).

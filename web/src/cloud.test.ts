@@ -13,6 +13,17 @@ describe('cloudStart', () => {
     expect(claude).toHaveBeenCalledWith('/w/silt', 'tidy')
   })
 
+  it('starts Codex with codex exec --cloud, in the environment named if any', async () => {
+    const start = vi.spyOn(api, 'cloudStart').mockResolvedValue(launch)
+    const on = { ...NO_CLOUD_CHOICE, on: 'codex' as const }
+    await cloudStart(on, '/w', 't')
+    await cloudStart({ ...on, environment: ' env_1 ' }, '/w', 't')
+    expect(start.mock.calls).toEqual([
+      ['/w', 't', 'codex', undefined],
+      ['/w', 't', 'codex', 'env_1'],
+    ])
+  })
+
   it("starts Antigravity in the project chosen, and the machine's own when a name is left empty", async () => {
     const agy = vi.spyOn(api, 'antigravityRemoteStart').mockResolvedValue(launch)
     const on = { ...NO_CLOUD_CHOICE, on: 'antigravity' as const }
@@ -30,4 +41,5 @@ describe('cloudStart', () => {
 it('says that Antigravity runs are not recorded', () => {
   expect(cloudSays({ ...NO_CLOUD_CHOICE, on: 'antigravity' })).toContain("can't record it yet")
   expect(cloudSays(NO_CLOUD_CHOICE)).toContain('records into a thread')
+  expect(cloudSays({ ...NO_CLOUD_CHOICE, on: 'codex' })).toContain('the branch it pushes')
 })

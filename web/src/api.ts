@@ -778,7 +778,8 @@ export const api = {
   /** Makes a chat's folder a project of its own; answers with the project. */
   makeProject: (id: string) => request<string>('POST', `${thread(id)}/make-project`),
   // Claude Code cloud sessions, through the person's own `claude` (ADR 0040).
-  cloudStart: (clone: string, task: string) => request<CloudLaunch>('POST', '/api/cloud', { clone, task }),
+  cloudStart: (clone: string, task: string, agent?: string, environment?: string) =>
+    request<CloudLaunch>('POST', '/api/cloud', { clone, task, agent, environment }),
   cloudLaunches: () => request<CloudLaunch[]>('GET', '/api/cloud'),
   // Antigravity Remote Agents, through the person's own `agy --remote-agent` (ADR 0216).
   antigravityRemoteStart: (clone: string, task: string, project: string | null, newProject: boolean) =>
