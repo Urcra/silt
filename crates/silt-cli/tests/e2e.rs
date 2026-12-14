@@ -3128,8 +3128,21 @@ fn a_diff_covers_a_range_of_turns_and_says_which_turn_wrote_each_line() {
     // The first line came from git, so no turn wrote it.
     assert_eq!(runs("src/main.rs"), Some(serde_json::json!([{"start": 2, "end": 2, "turn": 1}])));
     assert_eq!(runs("NOTES.md"), Some(serde_json::json!([{"start": 1, "end": 1, "turn": 2}])));
+    // The line the person added to src/helper.rs between the turns is turn 1's
+    // when it's recorded before turn 2's prompt, and turn 2's when the prompt
+    // went ahead of its scan after half a second (ADR 0196), as it can on a
+    // loaded machine. So only the agent's lines are held to their turns.
+    let before_prompt = serde_json::json!([{"start": 1, "end": 2, "turn": 1}]);
+    let after_prompt = serde_json::json!([{"start": 1, "end": 1, "turn": 1}, {"start": 2, "end": 2, "turn": 2}]);
+    let helper = runs("src/helper.rs").expect("the helper is in the diff");
+    assert!(helper == before_prompt || helper == after_prompt, "{turns}");
     let (_, second) = api.call("GET", &format!("/api/threads/{thread}/diff/turns?turn=2"), None);
-    assert_eq!(second.as_array().map(Vec::len), Some(1), "{second}");
+    let files = second.as_array().expect("files");
+    let in_second = |path: &str| files.iter().find(|file| file["path"] == path).map(|file| file["runs"].clone());
+    assert!(in_second("NOTES.md").is_some() && in_second("src/main.rs").is_none(), "{second}");
+    let expected = if helper == before_prompt { None } else { Some(after_prompt) };
+    assert_eq!(in_second("src/helper.rs"), expected, "{second}");
+    assert_eq!(files.len(), 1 + usize::from(expected.is_some()), "{second}");
 }
 
 #[test]
