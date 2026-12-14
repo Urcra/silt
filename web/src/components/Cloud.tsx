@@ -145,14 +145,14 @@ export function CloudLaunches() {
                 <Link
                   to="/t/$id"
                   params={{ id: launch.thread }}
-                  className="min-w-0 flex-1 truncate text-fg-1 hover:text-accent-fg max-md:basis-full"
+                  className="min-w-0 flex-1 truncate text-fg-1 hover:text-accent-fg"
                 >
                   {launch.task}
                 </Link>
               ) : (
-                <span className="min-w-0 flex-1 truncate max-md:basis-full">{launch.task}</span>
+                <span className="min-w-0 flex-1 truncate">{launch.task}</span>
               )}
-              <span className="font-mono text-2xs text-fg-2">
+              <span className="font-mono text-2xs text-fg-2 max-md:basis-full">
                 {[
                   projectName(launch.repo),
                   AGENT_NAME[launch.agent],
