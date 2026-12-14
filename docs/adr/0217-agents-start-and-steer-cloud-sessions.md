@@ -7,7 +7,7 @@
 ## Context
 Only the web UI reaches the daemon's `cloud_start` and `cloud_send` (ADR 0040), and only a Claude that is itself in a cloud session can start more, with its own `create_session`. Agents Silt runs locally have no way to hand a whole task to a vendor's cloud, as `silt_ask` hands one to a local agent.
 
-The research note `docs/research/cloud-sessions.md` (#894) read the vendors' terms for this ("What the terms allow"). An agent starting or steering cloud sessions is grey: low risk when the person approves each call, higher when it runs unattended or is driven by another vendor's agent. Its "conditions Silt should meet" are:
+[docs/research/cloud-sessions.md](../research/cloud-sessions.md) read the vendors' terms for this ("What the terms allow"). An agent starting or steering cloud sessions is grey: low risk when the person approves each call, higher when it runs unattended or is driven by another vendor's agent. Its "conditions Silt should meet" are:
 - the account's owner starts it, on their own machine and sign-in, never another person on a shared server;
 - the person approves each call by default, whatever the caller's preset; unattended use is an explicit opt-in per workspace, and an org can turn the tool off;
 - caps on how many at once and how often, stopping on the vendor's usage-limit errors rather than retrying, and a record of which agent asked;
