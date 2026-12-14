@@ -141,7 +141,6 @@
     color: var(--ch-header-fg);
     box-shadow: inset 0 -1px 0 0 var(--ch-header-border);
     border-left: var(--ch-header-rail) solid var(--accent);
-    padding: var(--ch-header-pad);
     margin: var(--ch-header-margin);
     font-weight: var(--ch-header-weight);
     letter-spacing: var(--ch-label-tracking);
@@ -373,4 +372,10 @@
 .silt-tag[data-tone='info'] {
   background: var(--ch-tag-bg-info);
   color: var(--ch-tag-fg-info);
+}
+
+/* Outside the layer as SectionLabel's padding always won over a caller's
+   padding classes, which Tailwind sorts before it. */
+.silt-section-label {
+  padding: var(--ch-header-pad);
 }
