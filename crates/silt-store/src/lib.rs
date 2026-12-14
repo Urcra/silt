@@ -8,6 +8,7 @@ mod file_states;
 mod folder_dirs;
 mod folder_files;
 mod histories;
+mod history_rows;
 mod named;
 mod not_kept;
 mod packed;
@@ -38,6 +39,9 @@ pub use diff_counts::{DiffCounts, KeptCount};
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
 pub use histories::StoredHistory;
+pub use history_rows::{
+    HistoryBatch, HistoryRewind, HistoryRow, HistoryRowsAsked, HistoryRowsPage, HistoryThreadRow, HistoryTurnRow,
+};
 pub use named::Naming;
 pub use not_kept::NotKeptNote;
 pub use plugin_calls::{GrantRecord, PluginCallRecord};
@@ -1226,6 +1230,7 @@ impl Store {
         sqlx::query!("DELETE FROM search_threads WHERE thread_id = ?1", id).execute(&mut *tx).await?;
         sqlx::query!("DELETE FROM thread_state WHERE thread_id = ?1", id).execute(&mut *tx).await?;
         histories::forget_thread_in(&mut tx, thread).await?;
+        history_rows::forget_thread_in(&mut tx, thread).await?;
         sqlx::query!("DELETE FROM threads WHERE id = ?1", id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -2592,6 +2597,7 @@ async fn set_session_offset_in(
 /// indexed again when they come back.
 async fn clear_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId) -> Result<(), StoreError> {
     histories::forget_in(tx, family).await?;
+    history_rows::forget_family_in(tx, family).await?;
     let family = id_bytes(family.0);
     sqlx::query!(
         "DELETE FROM search WHERE rowid IN (SELECT row_id FROM search_threads
