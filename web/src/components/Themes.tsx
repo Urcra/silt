@@ -475,6 +475,67 @@ export function ThemePage() {
                   </div>
                 ))}
               </section>
+              {detail.effects && (
+                <section aria-label="effects" className="flex flex-col gap-1">
+                  <p className={LABEL}>Effects</p>
+                  {(['texture', 'glow', 'hazard'] as const).map((field) => (
+                    <div key={field} className="flex gap-3 border-b border-line-subtle py-1 text-xs">
+                      <span className="w-20 font-mono text-fg-2">{field}</span>
+                      <span className="font-mono text-fg-1">{detail.effects[field]}</span>
+                    </div>
+                  ))}
+                </section>
+              )}
+              {detail.chrome && (
+                <section aria-label="chrome" className="flex flex-col gap-1">
+                  <p className={LABEL}>Chrome</p>
+                  {(['headers', 'corners', 'borders', 'badges', 'indicators', 'casing', 'selection', 'caret'] as const).map(
+                    (field) => (
+                      <div key={field} className="flex gap-3 border-b border-line-subtle py-1 text-xs">
+                        <span className="w-20 font-mono text-fg-2">{field}</span>
+                        <span className="font-mono text-fg-1">{detail.chrome[field]}</span>
+                      </div>
+                    ),
+                  )}
+                </section>
+              )}
+              {detail.icons && (
+                <section aria-label="icons" className="flex flex-col gap-2">
+                  <p className={LABEL}>Icons</p>
+                  <div className="flex gap-3 border-b border-line-subtle py-1 text-xs">
+                    <span className="w-20 font-mono text-fg-2">style</span>
+                    <span className="font-mono text-fg-1">
+                      {detail.icons.style} · {detail.icons.stroke}
+                      {Object.keys(detail.icons.overrides ?? {}).length > 0 &&
+                        ` · ${Object.keys(detail.icons.overrides ?? {}).length} custom`}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2 pt-1 text-fg-1">
+                    {(
+                      [
+                        'agent',
+                        'thread',
+                        'merge',
+                        'branch',
+                        'terminal',
+                        'search',
+                        'alert',
+                        'shield',
+                        'settings',
+                        'inbox',
+                      ] as const
+                    ).map((iconName) => (
+                      <span
+                        key={iconName}
+                        title={iconName}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-sm border border-line-subtle bg-elevated"
+                      >
+                        <Icon name={iconName} themeIcons={detail.icons} />
+                      </span>
+                    ))}
+                  </div>
+                </section>
+              )}
             </div>
           </div>
         )}
