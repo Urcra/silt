@@ -30,7 +30,7 @@ Silt reaches these clouds only through the vendor's own CLI, signed in by the pe
 
 | | Claude Code on the web | Codex Cloud | Antigravity Remote Agents |
 | --- | --- | --- | --- |
-| **Start, from Silt** | Only through a pty: `claude --cloud "<task>"` is interactive only (ADR 0040). Alternatively, a scheduled task's API trigger, one per repository. | `codex exec --cloud --json "<task>"` (0.174+) streams JSONL from `thread.started` and blocks until the turn ends. | Only through a pty: `agy --remote-agent` is interactive, and `--print` is unsupported in remote sessions. |
+| **Start, from Silt** | Only through a pty: `claude --cloud "<task>"` is interactive only (ADR 0040). Alternatively, a scheduled task's API trigger, one per repository. | `codex exec --cloud --json "<task>"` (0.174+) streams JSONL from `thread.started` and blocks until the turn ends. | In a pty, with documented flags: `agy --remote-agent --project=<p> -i "<task>"`, with the id from a `statusLine` command. `--print` is unsupported in remote sessions. |
 | **Follow-up** | `claude -p --cloud <id> --output-format json` queues the message and returns at once. | `codex exec --cloud resume <thread> --json "<msg>"` streams that turn. | Only in the interactive session (`--conversation=<id>`). |
 | **Transcript, live** | From inside, by repo hooks that push to Silt's server (ADR 0038). | The `--json` stream of each turn Silt started. | Nothing documented. Possibly from inside, by a setup step *(unverified)*. |
 | **Transcript, after the fact** | `claude --teleport <id>`, if it writes the transcript locally *(unverified)*. Inside a cloud session, `list_events`. | None supported. History lives behind an internal gRPC `ThreadService`. | None documented. |
@@ -62,7 +62,7 @@ Silt reaches these clouds only through the vendor's own CLI, signed in by the pe
    - **Silt's agents, local or in the web UI,** through a `silt_cloud` MCP tool.
      - The daemon runs the person's own `claude --cloud` or `codex exec --cloud`, as it does for the web UI.
      - The tool answers with the session's id and link, then its thread.
-     - It is ruled like `silt_ask` (ADR 0120): it counts as a command under the caller's preset; Never or Allowed; how many at once; no further spawning by default.
+     - It is ruled like `silt_ask` (ADR 0120), with Never or Allowed, how many at once, and no further spawning by default. Unlike an ask, it asks the person for each call by default whatever the caller's preset, because the terms favour it ([conditions](#the-conditions-silt-should-meet)).
      - It is ADR 0120's "ask an agent on another machine" (#55), with the vendor's cloud as the machine.
    - **Claude that is itself in a cloud session** can already start sessions with `create_session` and read them with `list_events`.
      - In a repository set up for ADR 0038, each child records itself.
@@ -70,10 +70,86 @@ Silt reaches these clouds only through the vendor's own CLI, signed in by the pe
 4. **Follow-ups go through the vendor's user-message path, never peer messaging.** Claude's cross-session messages arrive as `<cross-session-message>`, marked as from another session. The probe's child refused to act on one. So:
    - put the whole task in the first prompt;
    - steer with `claude -p --cloud` or `codex exec --cloud resume`.
-5. **Antigravity Remote Agents can't be driven or read programmatically today.**
-   - **Starting from a pty is possible, but don't.** Silt could run `agy --remote-agent` in one, as it does `claude --cloud`. But nothing prints a conversation id to scrape *(unverified)*, and its terms name ACP and headless mode as the supported ways to wrap it.
+5. **Antigravity Remote Agents can be started, but not read, today.**
+   - **Starting is possible with documented flags.** `agy --remote-agent --project=<p> -i "<task>"` starts a remote session with a first prompt (the CLI reference, and a changelog fix for `-i` with `--remote-agent`). A `statusLine` command gets the conversation's id. It still needs a terminal, so it's a pty as for `claude --cloud`, but nothing is scraped. The terms' "such as" list of supported interfaces isn't exhaustive, so this leans allowed (see [What the terms allow](#what-the-terms-allow)).
    - **Recording from inside** could use a repository's `.agents/environment.json` `install` step to install `silt`. That depends on whether the remote VM writes `brain/<id>/…/transcript_full.jsonl`, and whether something there can run `silt track` (probe 7).
    - **Revisit** when `agy acp` or `-p` gain `--remote-agent`. Watch the CLI reference.
+
+## What the terms allow
+Checked on 2026-12-14 against each vendor's primary texts, quoted below. This is a reading of the texts, not legal advice. No text names a wrapper like Silt, so each verdict is an inference from general clauses and from what each vendor documents.
+
+### The verdicts
+| Action | Claude | Codex | Antigravity |
+| --- | --- | --- | --- |
+| **The person starts a cloud session from Silt's UI, through their own CLI** | Allowed with caveats (`claude --cloud` in a pty) | Allowed with caveats (`codex exec --cloud --json`) | Allowed with caveats, leaning allowed: `agy --remote-agent -i "<task>"` rather than screen-scraping |
+| **A follow-up the person typed** | Clearly allowed: `claude -p --cloud` is documented for exactly this, "from a CI script" too | Allowed with caveats: `exec --cloud resume`, with no model or environment overrides | Allowed: `--conversation=<id>` |
+| **An agent starts or steers sessions through a `silt_cloud` tool** | Grey: low risk with per-call approval, higher unattended or when driven by another vendor's agent | Grey, leaning allowed with per-call approval | Allowed with caveats: "calling it as a tool or subagent from another harness" is named |
+| **Silt installed in the vendor's VM, pushing the transcript to the person's server** | Allowed with caveats: repo hooks are documented in cloud sessions | Allowed, but probably doesn't work: cloud runs only admin MCP hooks | Allowed with caveats: `.agents/environment.json` is documented, but the transcript's place in the VM isn't |
+| **Importing a transcript the CLI wrote locally** | Clearly allowed (`--teleport`) | Allowed (local rollouts) | Allowed, but probably moot: remote conversations don't seem to be written locally |
+| **A token made for one purpose** | Allowed with caveats: a scheduled task's trigger token, kept like a secret | n/a | n/a |
+| **Calling the cloud's internal API with the person's tokens** | Prohibited | Prohibited | Prohibited |
+
+### The clauses that decide them
+- **Anthropic:**
+  - **The carve-out:** the legal page allows "an end user … signing in to the unmodified Claude Code binary with their own Claude subscription".
+  - **Credentials:** it also says third-party developers "may not collect, store, or intermediate Claude.ai credentials or session tokens".
+  - **Automation:** the Consumer Terms (§3) forbid access "through automated or non-human means … Except … where we otherwise explicitly permit it". The docs permit scripted `claude -p --cloud`, `setup-token` for scripts, and routine triggers.
+  - **Ordinary use:** "Advertised usage limits … assume ordinary, individual usage". The support article adds that third-party tools may be billed "from usage credits rather than subscription limits", and forbids tools that "route third-party traffic against subscription limits".
+  - **Proxying:** the Usage Policy of 2026-12-08 adds "Resell, proxy, or otherwise provide access to Claude … including services that route requests through consumer subscriptions". It also makes the person responsible for what their agents do.
+- **OpenAI:**
+  - **Extraction and reverse engineering:** the Terms of Use forbid "Automatically or programmatically extract data or Output" and reverse engineering.
+  - **What's documented:** "Codex SDK, `codex exec`, and scriptable workflows" are listed for Plus, Pro, Business and Enterprise, and `--json` exists "so you can capture every event Codex emits". The Business Agreement's §3.3(f) excludes what is "permitted through the Services".
+  - **Hosted use:** "App-server authentication has never been permitted for commercial or hosted services."
+  - **Third-party apps:** Sign in with ChatGPT's terms don't bind Silt, which uses Codex's own login. But they are OpenAI's clearest rules for third-party apps on a plan:
+    - "express consent before background use";
+    - "Another user's activity must not trigger requests to the authenticated user's account";
+    - "Do not provide general-purpose API access for other tools".
+  - **Training:** the Usage Policies forbid using Output to train models, explicitly including "trajectories".
+- **Google:** the Antigravity Additional Terms' acceptable-use paragraph.
+  - **Forbids:**
+    - (a) using its OAuth tokens "within third-party software … outside the official Antigravity runtime";
+    - (b) "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop";
+    - (c) "sharing, pooling, or reselling individual entitlements across multiple users".
+  - **Permits:** "running the unmodified Antigravity harness through its supported interfaces—such as wrapping it with a third-party user interface (e.g., via agent client protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode, or configuring it through supported customization and extension mechanisms (such as … hooks …)". The list starts with "such as", so it isn't exhaustive.
+  - **Enforcement:** "suspension of your Antigravity access with an appeal path", with "no impact on your broader Google account".
+
+### The conditions Silt should meet
+These come from those clauses.
+1. **The person starts it, on their own machine and sign-in.**
+   - A cloud session starts on a click by the account's owner, or by an agent the owner runs.
+   - Another person on a shared Silt server must never start one on someone else's daemon or plan. That is account sharing (Anthropic §2, OpenAI's accounts clause) and pooling (Antigravity (c)).
+2. **`silt_cloud` asks the person for each call by default, whatever the caller's preset.** Unattended use is an explicit opt-in per workspace, and an org can turn the tool off. The tool also needs:
+   - a concurrency and rate cap;
+   - stopping on the vendor's usage-limit errors rather than retrying;
+   - a record of which agent asked.
+
+   Default it off for callers from another vendor, which is the closest fit to Anthropic's "third-party traffic".
+3. **Whole tasks only.** `silt_cloud` hands over a task in a repository, never single completions for another agent's loop (Antigravity (b), OpenAI's "general-purpose API access").
+4. **Silt never touches the CLI's credentials:**
+   - no reading, copying or syncing `~/.claude/.credentials.json`, `~/.codex/auth.json` or agy's tokens;
+   - none of the session ingress token inside a cloud container;
+   - no handoff that moves a sign-in between machines.
+5. **Credentials Silt keeps in a vendor's VM are its own.** Store them as the environment's network secret, which the vendor's proxy adds, rather than as a plain variable. Allow only the Silt server's host.
+6. **No training on captured transcripts,** including by Silt's own local models.
+   - Keep reasoning summaries as given, and encrypted reasoning as opaque bytes.
+7. **Prefer documented output to screens.**
+   - For Antigravity: `agy --remote-agent --project=<p> -i "<task>"`, with the conversation's id from a `statusLine` command, whose JSON has `conversation_id` (to check for remote sessions). Never answer agy's permission prompts for the person.
+   - For Claude: switch away from scraping as soon as `claude --cloud` gains a machine-readable start.
+8. **No feature named after a vendor:** Anthropic's legal page forbids "the Claude Code or Anthropic names … as part of your own product, feature, or company name". "Runs your Claude Code in the cloud" is fine; "Claude Cloud" isn't.
+
+### An existing feature this puts at risk: ADR 0167
+For a sandboxed run, Silt runs `claude setup-token`, keeps the printed token in its data folder, and its gateway adds it to the sandboxed `claude`'s requests. Read literally, that is a developer's software that "collect[s], store[s], or intermediate[s] Claude.ai credentials". The text has no exception for local, open-source or user-controlled software, and the Usage Policy's "proxy … through consumer subscriptions" adds to it.
+
+In its favour:
+- sign-in completes through Anthropic's own flow;
+- the token never leaves the machine;
+- Claude Code's own sandbox masks credentials the same way.
+
+It is still the most exposed thing found here, more than anything about cloud sessions. Safer, best first:
+1. The sandboxed `claude` keeps its own sign-in in a `CLAUDE_CONFIG_DIR` of its own, made by `/login` inside it. Claude Code's sandbox hides "its sign-in token files" from the commands it runs, and a `Read` deny rule hides them from the agent.
+2. If the gateway stays, it passes the `Authorization` header through rather than adding one it holds, as Claude Code's LLM gateway docs describe.
+3. Default to an API key for sandboxed runs.
+4. Ask Anthropic to confirm the design in writing.
 
 ## Claude Code
 
@@ -364,3 +440,14 @@ Docs: `self-hosted-environments*.md` on code.claude.com.
 - **Antigravity** on antigravity.google: `docs/remote-agents`, `docs/cli/reference`, `docs/cli/headless`, `docs/ide/extensions/acp`, `terms`.
 - **The Gemini API** on aistudio.google.com: `docs/antigravity-agent`, `docs/managed-agents-quickstart`, `docs/agent-environment`, `docs/agent-hooks`.
 - **Jules:** developers.google.com/jules/api, jules.google/docs/changelog and jules.google/docs/cli/reference.
+- **Terms**, all read on 2026-12-14:
+  - **Anthropic:** code.claude.com's `legal-and-compliance`; anthropic.com/legal's `consumer-terms` (effective 2025-10-08), `commercial-terms` (2025-06-17) and `aup` (2026-12-08); support.claude.com article 13189465.
+  - **OpenAI:**
+    - openai.com/policies' `terms-of-use` (2026-01-01), `service-terms` (2026-11-13), `usage-policies` (2026-11-20), `business-terms` (2026-01-01) and `sign-in-with-chatgpt-terms` (2026-11-04);
+    - learn.chatgpt.com's `docs/pricing`, `docs/non-interactive-mode`, `docs/auth`, `docs/auth/ci-cd-auth`, `docs/app-server` and `docs/hooks`;
+    - help.openai.com articles 11369540, 20001542 and 20001625.
+  - **Google:**
+    - antigravity.google's `terms` (undated; served as modified on 2026-12-14), `docs/faq`, `docs/plans` and `docs/remote-agents`;
+    - policies.google.com's `terms` (2026-07-30) and `terms/generative-ai/use-policy` (2024-12-17; replaced on 2027-01-05);
+    - ai.google.dev's `gemini-api/terms` (2026-03-23);
+    - developers.google.com's `terms`.
