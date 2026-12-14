@@ -95,7 +95,7 @@ impl axum::serve::Listener for Handshaken {
 
 /// Serves `app` over TLS with the current certificate.
 pub(crate) fn secure(listener: TcpListener, current: Arc<Current>, app: Router) -> tokio::task::AbortHandle {
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .map(|builder| builder.with_no_client_auth().with_cert_resolver(current));
     let mut config = match config {
