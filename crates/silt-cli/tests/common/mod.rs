@@ -64,7 +64,11 @@ fn short_temp_dir() -> PathBuf {
     if temp.as_os_str().len() <= 40 { temp } else { PathBuf::from("/tmp") }
 }
 
-pub const WAIT: Duration = Duration::from_secs(30);
+/// How long a test waits for what it's waiting on at most: only a hang
+/// takes this long. A check returns as soon as it holds, so this costs a
+/// passing test nothing, while a loaded runner with tests side by side
+/// takes many times its usual time over a sync round or an agent's turn.
+pub const WAIT: Duration = Duration::from_secs(120);
 
 /// Whether `check` holds within [`WAIT`]. A check that panics, as a command
 /// that fails while the daemon catches up does, counts as not yet.

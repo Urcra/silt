@@ -485,7 +485,7 @@ export type BusEvent = { "event": "threads" } | { "event": "thread", thread: str
  * when the words these pieces add to began, as `AgentStatus`'s
  * `said_after`.
  */
-after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
+after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
 
 export type DataClass = "location";
 
@@ -875,7 +875,37 @@ unrecorded?: UnrecordedSizes | null,
 /**
  * The version no one has, on either side (ADR 0146); `binary` too then.
  */
-not_kept?: NotKeptFile | null, };
+not_kept?: NotKeptFile | null, 
+/**
+ * Whether this person has looked at it as it is now, on a merge
+ * request's page (ADR 0024).
+ */
+seen?: boolean | null, };
+
+export type DiffTotals = { files: number, added: number, removed: number, 
+/**
+ * How long the whole diff is, in bytes.
+ */
+size: number, };
+
+export type DiffStatsPage = { 
+/**
+ * Every file's, whatever the page's filter.
+ */
+totals: DiffTotals, 
+/**
+ * How many files the filter matched: all of them without one.
+ */
+matched: number, 
+/**
+ * Where in those `stats` starts.
+ */
+offset: number, stats: Array<DiffStat>, 
+/**
+ * The diff's files are still being counted: `totals` has only how many
+ * there are, and asking again waits for the rest.
+ */
+counting: boolean, };
 
 export type UnrecordedSizes = { old: number | null, new: number | null, };
 
@@ -1494,6 +1524,12 @@ export type HandoffView = {
  */
 only_on: Array<OnlyOn>, run: HandoffRun | null, };
 
+export type ThreadOpened = { live?: LiveState, turns?: Array<TurnInfo>, comments?: Array<CommentView>, queue?: Array<Queued>, behind?: FilesBehind, 
+/**
+ * The thread's design system; `null` when it has none.
+ */
+design?: ThreadDesign | null, approvals?: Array<ApprovalView>, unwritten?: Array<string>, waiting?: Array<WaitingFile>, handoff?: HandoffView, };
+
 export type SetRecordLimit = { repo: string | null, workspace: string | null, mib: number | null, };
 
 export type ArtifactFile = { blob: string, size: number, media_type: string, };
@@ -2097,9 +2133,14 @@ conflicts: Array<string>,
 conversation: Array<ShowLine>, 
 /**
  * The files it changes, and whether this person has looked at each as
- * it is now (ADR 0024).
+ * it is now (ADR 0024). Empty when the diff is too large to read whole:
+ * each file's mark is then on its row of the stats pages (ADR 0193).
  */
 files: Array<MrFile>, 
+/**
+ * How many of its files this person has looked at as they are now.
+ */
+seen_files: number, 
 /**
  * A walk-through for reviewers, and who wrote it (ADR 0025).
  */
@@ -2108,7 +2149,13 @@ guide: MrGuide | null,
  * Files stored whole that both sides changed to different content:
  * they can't be merged, so approving keeps the side the reviewer picks.
  */
-binary_conflicts: Array<BinaryConflict>, };
+binary_conflicts: Array<BinaryConflict>, 
+/**
+ * What the diff adds up to, when it's too large to read whole: `diff`
+ * is then empty, and its files are asked for a page at a time
+ * (ADR 0193).
+ */
+totals?: DiffTotals | null, };
 
 export type MrFile = { path: string, seen: boolean, };
 
@@ -2477,7 +2524,12 @@ parts: Array<KeptPart>, held: Array<HeldThread>,
 /**
  * Blobs adopted from working files, which aren't counted.
  */
-adopted_files: number, adopted_bytes: number, };
+adopted_files: number, adopted_bytes: number, 
+/**
+ * Families' snapshots' parts, kept as files to load them quickly
+ * (ADR 0210), which aren't counted either: a family replays without.
+ */
+snapshot_files: number, snapshot_bytes: number, };
 
 export type Eviction = { blobs: number, bytes: number, used: number, budget: number, };
 

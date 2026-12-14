@@ -1,0 +1,1 @@
+- A project with hundreds of threads in the sidebar unfolds at once: a list of 80 or more draws only the rows in view.

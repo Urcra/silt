@@ -126,7 +126,13 @@ impl Core {
         if self.records_seen == written {
             return Ok(());
         }
-        self.kept_stats.clear();
+        // What's counted of a diff stands unless its thread's family or the
+        // clones its texts are read from changed: the other side writes a
+        // thread's row at every turn, and a count of 190,000 files thrown
+        // away for it was counted again in full.
+        let families_before: HashMap<ThreadId, FamilyId> =
+            self.threads.iter().map(|(thread, record)| (*thread, record.family)).collect();
+        let clones_before = std::mem::take(&mut self.clones);
         self.clones = self
             .store
             .clones()
@@ -159,6 +165,16 @@ impl Core {
                 }
             }
             self.threads.insert(thread, record);
+        }
+        if self.clones != clones_before {
+            self.kept_stats.clear();
+        } else {
+            let moved: HashSet<ThreadId> = families_before
+                .into_iter()
+                .filter(|(thread, family)| self.threads.get(thread).map(|record| record.family) != Some(*family))
+                .map(|(thread, _)| thread)
+                .collect();
+            self.kept_stats.forget_threads(&moved);
         }
         // A thread purged on the agent's side takes its checkouts with it.
         if self.side == Some(Side::Files) {
@@ -222,8 +238,12 @@ impl Core {
             return Ok(());
         }
         // A family made with no clone, as an imported session's, has none
-        // to read git's texts from, and none it needs them for.
-        let repo = self.family_repo(family_id).ok();
+        // to read git's texts from, and none it needs them for. A checkout
+        // holds its repository open already: opening one for each batch
+        // took most of taking it in.
+        let held = self.checkouts.values().find(|checkout| checkout.family == family_id).map(|checkout| &checkout.repo);
+        let opened = if held.is_none() { self.family_repo(family_id).ok() } else { None };
+        let repo = held.or(opened.as_ref());
         let mut heads_before = HashMap::new();
         for checkout in self.checkouts.values().filter(|checkout| checkout.family == family_id) {
             heads_before.insert(checkout.record.thread, self.families[&family_id].thread_head(checkout.record.thread));
@@ -231,7 +251,7 @@ impl Core {
         let family = self.families.get_mut(&family_id).expect("checked above");
         let mut fresh = Vec::new();
         for delta in deltas {
-            match family.apply(delta.clone(), &mut RepoBases::maybe(repo.as_ref(), self.store.blobs())) {
+            match family.apply(delta.clone(), &mut RepoBases::maybe(repo, self.store.blobs())) {
                 Ok(Applied::New) => fresh.push(delta),
                 Ok(Applied::AlreadyKnown) => {}
                 Err(error) => {
@@ -244,7 +264,7 @@ impl Core {
         }
         if self.side == Some(Side::Files) {
             self.lease_changes(&fresh, &heads_before).await?;
-            self.update_checkouts(family_id, &fresh).await?;
+            self.update_checkouts(family_id, &fresh, &heads_before).await?;
         } else {
             self.announce_family(family_id, &fresh);
         }
@@ -274,6 +294,9 @@ impl Core {
     /// Remembers what the store holds at the end of this daemon's turn, so
     /// what it wrote itself isn't taken in again.
     pub(crate) async fn end_turn(&mut self) -> Result<(), CoreError> {
+        for (checkout, thread) in std::mem::take(&mut self.counts_ahead) {
+            self.ask_files(checkout, crate::files_queue::Work::CountAhead { thread }).await?;
+        }
         // With two sides the store changes all the time; each is handed
         // what the other committed instead.
         if self.side.is_none() {

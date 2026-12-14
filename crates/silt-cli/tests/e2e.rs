@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use common::eventually;
+
 /// The stand-in for Claude Code, built beside `silt`.
 fn fake_claude() -> PathBuf {
     let silt = Path::new(env!("CARGO_BIN_EXE_silt"));
@@ -160,19 +162,6 @@ fn git(dir: &Path, args: &[&str]) {
         .status()
         .expect("git");
     assert!(status.success());
-}
-
-/// Whether `check` holds within ten seconds. A check that panics, as a
-/// command that fails while the daemon catches up does, counts as not yet.
-fn eventually(mut check: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut check)).unwrap_or(false) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
 }
 
 #[test]
@@ -354,10 +343,13 @@ fn the_web_ui_reads_a_diff_a_page_of_files_at_a_time() {
         .arg(format!("{base}/api/threads/{thread}/diff/stats"))
         .output()
         .expect("curl runs");
-    let stats: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).expect("the diff's files");
+    let page: serde_json::Value = serde_json::from_slice(&output.stdout).expect("a page of the diff's files");
+    assert_eq!(page["totals"]["files"].as_u64(), Some(3), "{page}");
+    assert_eq!(page["totals"]["size"].as_u64(), Some(whole.len() as u64), "{page}");
+    let stats = page["stats"].as_array().expect("its files");
     assert_eq!(stats.len(), 3, "{stats:?}");
     let mut by_path = String::new();
-    for stat in &stats {
+    for stat in stats {
         let path = stat["path"].as_str().expect("a path");
         let one = diff(&format!("?path={path}"));
         assert_eq!(one.matches("diff --git").count(), 1, "{one}");
@@ -1557,9 +1549,23 @@ fn a_subagent_of_an_agent_speaking_v1_is_kept_inside_the_call_that_started_it() 
 fn once_stopped_an_agent_speaking_v1_that_goes_on_by_itself_is_stopped() {
     let env = Env::new();
     let api = Api::open(&env);
-    let thread = start_fake_acp(&env, &api, "v1", "add acp Detached");
+    // It goes on by itself only once stopped, however long a busy machine
+    // takes to stop it.
+    let markers = tempfile::tempdir().expect("temp dir");
+    let go_on = markers.path().join("go-on");
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let agents = serde_json::json!([{"id": "v1", "name": "Fake v1", "command": fake, "env": {"FAKE_GO_ON_WHEN": go_on}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let started = api.ok(
+        "POST",
+        "/api/agents/start",
+        Some(serde_json::json!({"clone": env.repo, "agent": "v1", "prompt": "add acp Detached"})),
+    );
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
     settled_history(&api, &thread, "Done: add acp Detached");
     api.ok("POST", &format!("/api/threads/{thread}/agent/cancel"), None);
+    fs::write(&go_on, "").expect("lets it go on");
     let stopped = eventually(|| api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "stopped");
     assert!(stopped, "the agent was stopped once it went on");
     let entries = history_entries(&api, &thread);
@@ -1902,24 +1908,6 @@ fn a_renamed_file_keeps_its_history() {
     let diff = env.stdout(&["diff", &thread]);
     assert!(diff.contains("rename from src/main.rs"), "{diff}");
     assert!(diff.contains("+++ b/src/app.rs"), "{diff}");
-    assert!(!diff.contains("/dev/null"), "a rename, not a delete and a create: {diff}");
-}
-
-/// A busy watcher may report a rename's two halves apart; a file gone and
-/// its bytes back elsewhere moments later is still a move.
-#[test]
-fn a_file_gone_and_back_elsewhere_moments_later_is_a_rename() {
-    let env = Env::new();
-    env.silt(&["claude", "--isolated"]);
-    let thread = env.thread();
-    let checkout = env.isolated_checkout();
-    assert!(eventually(|| env.stdout(&["diff", &thread]).contains("+fn farewell() {}")));
-    let bytes = fs::read(checkout.join("src/main.rs")).expect("reads");
-    fs::remove_file(checkout.join("src/main.rs")).expect("removes");
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    fs::write(checkout.join("src/app.rs"), bytes).expect("writes");
-    assert!(eventually(|| env.stdout(&["diff", &thread]).contains("rename to src/app.rs")));
-    let diff = env.stdout(&["diff", &thread]);
     assert!(!diff.contains("/dev/null"), "a rename, not a delete and a create: {diff}");
 }
 

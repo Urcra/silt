@@ -1,0 +1,1 @@
+- The first time a long thread's turn bar shows its Changes, the files whose paths stayed are read away from the daemon's other work too, so the page's other requests wait less behind it.

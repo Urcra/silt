@@ -71,6 +71,18 @@ pub fn ensure_daemon() -> Result<bool, Exn<CliError>> {
         if is_running() {
             return Ok(true);
         }
+        // Started, and opening its store: a loaded disk can stall that for
+        // seconds, so it's waited for while it holds its lock, as a busy one.
+        if silt_daemon::holds_lock(&paths::data_dir()) {
+            let deadline = Instant::now() + BUSY_DAEMON_WAIT;
+            while Instant::now() < deadline && silt_daemon::holds_lock(&paths::data_dir()) {
+                if is_running() {
+                    return Ok(true);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     Err(fail(format!("the Silt daemon did not start; see {}", paths::log_path().display())))

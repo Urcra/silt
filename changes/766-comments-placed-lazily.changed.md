@@ -1,0 +1,1 @@
+- Opening a long thread's Changes or review no longer holds the daemon for half a second to place its comments when none of them is on code.

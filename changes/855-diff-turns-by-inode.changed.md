@@ -1,0 +1,1 @@
+- In a long thread's review, which turn wrote each line of a turn's diff comes in a fraction of a second rather than about four; the daemon no longer stops answering everything else while it works that out.

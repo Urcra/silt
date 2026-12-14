@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT length(data) AS \"len!: i64\" FROM deltas WHERE family_id = ? AND seq > ? ORDER BY seq",
+  "describe": {
+    "columns": [
+      {
+        "name": "len!: i64",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dbc4fcf1e4f1783d89eb4b50b86215aa5b81c71b26d1475388edfb538e497801"
+}

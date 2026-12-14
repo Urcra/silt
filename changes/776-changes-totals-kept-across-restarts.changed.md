@@ -1,0 +1,1 @@
+- A thread's Changes shows its totals at once after the daemon restarts, rather than counting every file again: a diff's counts are kept on disk with the log they're of, and counted again behind the answer once they're a while old. On a store shaped like a heavy real one, the heaviest thread's totals came 1.8 s after a restart rather than 20 s.

@@ -1,0 +1,1 @@
+- `silt fork` starts the agent sooner on a large project. Writing a fork's checkout recorded each file in its own transaction, so 10,000 files took about 2 s; they're now recorded a thousand at a time, and `silt fork` of a typical thread on a 10,000-file project went from about 3.1 s to 1.9 s.

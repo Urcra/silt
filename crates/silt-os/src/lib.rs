@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 mod clone;
+pub mod memory;
 mod secrets;
 mod wsl;
 
@@ -99,15 +100,21 @@ fn windows_name(part: &str) -> bool {
     !part.ends_with(['.', ' ']) && !device
 }
 
-/// Hands memory freed since back to the system. glibc keeps what a long
-/// process frees in its arenas, and a family the daemon lets go of can be
-/// hundreds of MB it would otherwise hold for good (ADR 0116).
-pub fn return_freed_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[expect(unsafe_code, reason = "glibc's malloc_trim has no safe wrapper")]
-    // SAFETY: malloc_trim only releases free memory and is thread-safe.
-    unsafe {
-        libc::malloc_trim(0);
+pub use memory::return_freed_memory;
+
+/// Drops the file's pages from the page cache where the OS lets a process
+/// ask, as Linux does, so the next read is from disk, as after a reboot.
+/// Elsewhere it does nothing and says so.
+pub fn forget_cached(file: &fs::File) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(false)
     }
 }
 

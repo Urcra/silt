@@ -243,8 +243,22 @@ impl Remote {
     }
 
     pub async fn listing(&self) -> Result<Listing, RemoteError> {
-        let response = self.request(reqwest::Method::GET, "/v1/listing").send().await?;
-        Ok(checked(response).await?.json().await?)
+        Ok(self.listing_versioned().await?.0)
+    }
+
+    /// The listing, and the server's version of its threads if it sends one.
+    pub async fn listing_versioned(&self) -> Result<(Listing, Option<u64>), RemoteError> {
+        let response = checked(self.request(reqwest::Method::GET, "/v1/listing").send().await?).await?;
+        let version = listed_version(&response);
+        Ok((response.json().await?, version))
+    }
+
+    /// Waits up to `wait` for the server's threads to move past `after`,
+    /// returning their version then: `None` from a server that keeps none.
+    pub async fn threads_moved(&self, after: u64, wait: Duration) -> Result<Option<u64>, RemoteError> {
+        let path = format!("/v1/listing?after={after}&wait={}", wait.as_secs());
+        let request = self.request(reqwest::Method::GET, &path).timeout(wait + Duration::from_secs(15));
+        Ok(listed_version(&checked(request.send().await?).await?))
     }
 
     pub async fn register_thread(
@@ -293,6 +307,14 @@ impl Remote {
 
     pub async fn mark_seen(&self, mr: &str, mark: &silt_proto::SeenMark) -> Result<(), RemoteError> {
         let response = self.request(reqwest::Method::PUT, &format!("/v1/me/seen/{mr}")).json(mark).send().await?;
+        checked(response).await?;
+        Ok(())
+    }
+
+    /// Hands the server what this device computed of a merge request, for
+    /// the hosted app to show without asking a device (ADR 0192).
+    pub async fn keep_mr_view(&self, mr: &str, view: &silt_proto::KeptMrView) -> Result<(), RemoteError> {
+        let response = self.request(reqwest::Method::PUT, &format!("/v1/mrs/{mr}/view")).json(view).send().await?;
         checked(response).await?;
         Ok(())
     }
@@ -790,6 +812,11 @@ async fn checked(response: reqwest::Response) -> Result<reqwest::Response, Remot
         ErrorReply::Invalid { message } if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE => RemoteError::TooLarge(message),
         other => RemoteError::Refused(other),
     })
+}
+
+/// The server's version of its threads, from a listing's answer.
+fn listed_version(response: &reqwest::Response) -> Option<u64> {
+    response.headers().get(silt_proto::LISTED_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 #[cfg(test)]
