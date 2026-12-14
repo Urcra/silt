@@ -67,7 +67,7 @@ impl Start {
     /// them in `session/new`: Copilot, by its registry id, takes only HTTP
     /// servers from an ACP client and drops a stdio one with a warning.
     pub fn for_agent(mut self, agent: &str) -> Self {
-        if agent != "github-copilot-cli" || self.servers().next().is_none() {
+        if agent != crate::registry::COPILOT_AGENT || self.servers().next().is_none() {
             return self;
         }
         let servers: serde_json::Map<String, Value> = self

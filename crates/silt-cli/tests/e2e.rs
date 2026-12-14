@@ -1356,6 +1356,32 @@ fn a_command_left_running_that_ended_unheard_is_marked_stopped_when_stopped() {
     assert_eq!(listed_background(&api, &thread), 0, "{live}");
 }
 
+/// ACP has no update for a compaction: Silt reads it in Claude Code's
+/// transcript and records it, with its summary, so the thread shows it.
+#[test]
+fn a_compaction_claude_s_transcript_tells_reaches_the_thread() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let agents = serde_json::json!([{"id": "claude-acp", "name": "Fake Claude", "command": fake, "env": {"FAKE_ACP_V2": "1"}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let start = serde_json::json!({"clone": env.repo, "agent": "claude-acp", "prompt": "add acp Compacted"});
+    let started = api.ok("POST", "/api/agents/start", Some(start));
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
+    let compactions = || -> Vec<String> {
+        history_entries(&api, &thread)
+            .iter()
+            .filter(|entry| entry["kind"] == "compaction")
+            .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert!(eventually(|| compactions().len() == 2), "{:?}", compactions());
+    let told = compactions();
+    assert!(told[0].starts_with("(context compacted"), "the boundary first: {told:?}");
+    assert_eq!(told[1], "We were adding acp.");
+}
+
 /// Claude's adapter never says when a command Claude's PowerShell tool left
 /// running ends, only Claude Code's transcript does: Silt reads it there,
 /// rather than showing the command running for good.
