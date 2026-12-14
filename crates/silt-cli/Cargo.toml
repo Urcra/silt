@@ -39,6 +39,7 @@ silt-redact = { path = "../silt-redact" }
 silt-server = { path = "../silt-server" }
 silt-sheet = { path = "../silt-sheet" }
 silt-theme = { path = "../silt-theme" }
+silt-tui = { path = "../silt-tui" }
 silt-types = { path = "../silt-types" }
 silt-update = { path = "../silt-update" }
 silt-workspace = { path = "../silt-workspace" }
