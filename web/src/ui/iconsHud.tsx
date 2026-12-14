@@ -105,4 +105,6 @@ export const HUD_PATHS = {
   fullscreen: <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />,
   minus: <path d="M3 8h10" />,
   keyboard: <path d="M1.5 3.5h13v9h-13zM4 6.5h1M7 6.5h1M10 6.5h1M12.5 6.5h.5M4.5 9.5h7" />,
+  // Mitered arrow pointer, as computer use's chip shows it
+  pointer: <path d="M3.5 2v11l3-3 2 4.5 2-1-2-4.5h4z" />,
 } satisfies Record<IconName, ReactNode>

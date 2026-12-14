@@ -85,6 +85,7 @@ pub const ICON_NAMES: &[&str] = &[
     "fullscreen",
     "minus",
     "keyboard",
+    "pointer",
 ];
 
 macro_rules! style_enum {
