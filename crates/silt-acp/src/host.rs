@@ -55,6 +55,9 @@ pub struct Start {
     /// What Claude Code is told beside its own prompt, such as the memory
     /// everywhere's index.
     pub instructions: Option<String>,
+    /// Files Claude Code's tools are denied, such as the sign-in it keeps in
+    /// Silt's sandbox (ADR 0215).
+    pub deny_read: Vec<PathBuf>,
 }
 
 impl Start {
@@ -759,6 +762,7 @@ mod tests {
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         }
     }
 

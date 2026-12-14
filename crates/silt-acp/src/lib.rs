@@ -22,11 +22,20 @@ pub const CLAUDE_TOOLS_OFF: &[&str] = &["Artifact", "ArtifactData", "ArtifactCom
 /// `claudeCode.options` as Claude Code's own options; other agents ignore it.
 /// Its `settings` are Claude Code's flag settings, which keep its memory in
 /// `memory` when given (ADR 0137), and `systemPrompt.append` adds
-/// `instructions` to Claude Code's own prompt.
-fn session_meta(memory: Option<&std::path::Path>, instructions: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+/// `instructions` to Claude Code's own prompt. `start.deny_read` goes in
+/// as deny rules for its tools, and for its own sandbox when that runs.
+fn session_meta(start: &Start) -> serde_json::Map<String, serde_json::Value> {
+    let (memory, instructions) = (start.memory.as_deref(), start.instructions.as_deref());
     let mut meta = serde_json::json!({"claudeCode": {"options": {"disallowedTools": CLAUDE_TOOLS_OFF}}});
     if let Some(memory) = memory {
-        meta["claudeCode"]["options"]["settings"] = serde_json::json!({"autoMemoryDirectory": memory.to_string_lossy()});
+        meta["claudeCode"]["options"]["settings"]["autoMemoryDirectory"] = serde_json::json!(memory.to_string_lossy());
+    }
+    if !start.deny_read.is_empty() {
+        let paths: Vec<String> = start.deny_read.iter().map(|path| path.to_string_lossy().replace('\\', "/")).collect();
+        let rules: Vec<String> = paths.iter().flat_map(|path| ["Read", "Edit"].map(|tool| format!("{tool}(/{path})"))).collect();
+        let settings = &mut meta["claudeCode"]["options"]["settings"];
+        settings["permissions"]["deny"] = serde_json::json!(rules);
+        settings["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(paths);
     }
     if let Some(instructions) = instructions {
         meta["systemPrompt"] = serde_json::json!({"append": instructions});
@@ -45,9 +54,43 @@ pub use steering::Steered;
 
 #[cfg(test)]
 mod meta_tests {
+    fn start(memory: Option<&str>, instructions: Option<&str>) -> super::Start {
+        super::Start {
+            program: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: "/c".into(),
+            mcp: None,
+            computer: None,
+            load: None,
+            sign_in_first: None,
+            memory: memory.map(Into::into),
+            instructions: instructions.map(str::to_owned),
+            deny_read: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_session_denies_claude_codes_tools_its_sign_in_in_the_sandbox() {
+        let mut denying = start(None, None);
+        denying.deny_read = vec!["/data/sandbox-sign-ins/claude/.credentials.json".into()];
+        let settings = &super::session_meta(&denying)["claudeCode"]["options"]["settings"];
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!([
+                "Read(//data/sandbox-sign-ins/claude/.credentials.json)",
+                "Edit(//data/sandbox-sign-ins/claude/.credentials.json)"
+            ])
+        );
+        assert_eq!(
+            settings["sandbox"]["filesystem"]["denyRead"],
+            serde_json::json!(["/data/sandbox-sign-ins/claude/.credentials.json"])
+        );
+    }
+
     #[test]
     fn a_session_turns_claude_codes_own_artifact_tools_off() {
-        let meta = super::session_meta(None, None);
+        let meta = super::session_meta(&start(None, None));
         let off = &meta["claudeCode"]["options"]["disallowedTools"];
         assert_eq!(off, &serde_json::json!(["Artifact", "ArtifactData", "ArtifactComments"]));
         assert_eq!(meta["claudeCode"]["options"].get("settings"), None);
@@ -56,7 +99,7 @@ mod meta_tests {
 
     #[test]
     fn a_session_keeps_claude_codes_memory_where_silt_says() {
-        let meta = super::session_meta(Some(std::path::Path::new("/c/projects/-repo/memory")), Some("# Memory everywhere"));
+        let meta = super::session_meta(&start(Some("/c/projects/-repo/memory"), Some("# Memory everywhere")));
         assert_eq!(meta["systemPrompt"], serde_json::json!({"append": "# Memory everywhere"}));
         let settings = &meta["claudeCode"]["options"]["settings"];
         assert_eq!(settings, &serde_json::json!({"autoMemoryDirectory": "/c/projects/-repo/memory"}));

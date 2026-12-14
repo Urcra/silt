@@ -1132,6 +1132,7 @@ impl Core {
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         })
     }
 
@@ -2929,6 +2930,7 @@ pub(crate) fn sandboxed(
         mcp.env.extend(prepared.env.iter().filter(|(name, _)| name.starts_with("SILT_RUN_")).cloned());
     }
     start.env = prepared.env;
+    start.deny_read = prepared.own_sign_in;
     if !prepared.missing.is_empty() {
         tracing::warn!(missing = ?prepared.missing, "credentials the workspace names had no secret to add");
     }
@@ -3289,6 +3291,7 @@ async fn ask_agent(
         sign_in_first: None,
         memory: None,
         instructions: None,
+        deny_read: Vec::new(),
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let handle = silt_acp::start(start, sender);
