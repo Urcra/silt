@@ -182,6 +182,18 @@ pub enum Event {
     },
     /// What a judge of Auto's check answered (ADR 0132).
     Judged(Box<crate::judges::Judged>),
+    /// Clean HTTP fetch completed off-core for a Deep Research run (ADR 0164).
+    ResearchFetched {
+        run_id: String,
+        worker_id: Option<String>,
+        result: Box<crate::fetch::FetchResult>,
+        reply: oneshot::Sender<Response>,
+    },
+    /// Background DOI/arXiv existence checks finished for a Deep Research run.
+    ResearchDoiChecked {
+        run_id: String,
+        results: Vec<(String, bool)>,
+    },
     /// An agent's `silt_escalate` waited as long as it may.
     EscalationWaited {
         thread: ThreadId,
@@ -554,6 +566,8 @@ pub struct Core {
     pub(crate) agent_runs: HashMap<ThreadId, silt_store::AgentRunRecord>,
     /// Agents asking other agents (ADR 0120).
     pub(crate) asks: crate::asks::Asks,
+    /// Deep research runs on this machine (ADR 0164).
+    pub(crate) research: crate::research::ResearchState,
     /// The judges threads chose for Auto's check (ADR 0132).
     pub(crate) judges: crate::judges::Judges,
     /// What each thread's summary reads from its log, with the family's log
@@ -1191,6 +1205,7 @@ impl Core {
             listing,
             agent_runs: HashMap::new(),
             asks: crate::asks::Asks::load(data_dir),
+            research: crate::research::ResearchState::load(data_dir),
             judges: crate::judges::Judges::load(data_dir),
             summary_folds: Mutex::new(HashMap::new()),
             personal: crate::personal::Personal::default(),
@@ -1298,6 +1313,21 @@ impl Core {
             return;
         }
         if let Request::Scoped { token, asking } = request {
+            // A Deep Research run's own threads read untrusted pages or what came of
+            // them, so they reach nothing of the workspace but their own tools (ADR 0164).
+            if self.research.any_isolated()
+                && !crate::research::isolated_may(&asking)
+                && let Ok(thread) = self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread))
+                && self.research.role(thread).isolated()
+            {
+                let _ = reply.send(Response::error("an isolated deep research thread reaches only its own research tools"));
+                return;
+            }
+            if let Request::ResearchRole { .. } = &*asking {
+                let answer = self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread));
+                let _ = reply.send(to_response(answer.map(|thread| self.research.role(thread))));
+                return;
+            }
             // A sandboxed run's hooks capture as anyone's do, once its token
             // shows it's a run Silt started (ADR 0093).
             if let Request::Hook { event, input } = *asking {
@@ -1369,6 +1399,17 @@ impl Core {
                         let _ = reply.send(to_response::<()>(Err(error)));
                     }
                 }
+                return;
+            }
+            if let Request::ResearchMcpStart { .. }
+            | Request::ResearchFetch { .. }
+            | Request::ResearchReadSource { .. }
+            | Request::ResearchNote { .. }
+            | Request::ResearchStatus { .. }
+            | Request::ResearchSearch { .. } = &*asking
+            {
+                // Boxed, as a research future would otherwise grow every request's.
+                Box::pin(self.research_scoped(&token, *asking, reply)).await;
                 return;
             }
             if let Request::Agents { .. } | Request::Message { .. } = &*asking {
@@ -1520,6 +1561,11 @@ impl Core {
             }
             return;
         }
+        if request.is_research() {
+            // Boxed, as a research future would otherwise grow every request's.
+            Box::pin(self.research_request(request, reply)).await;
+            return;
+        }
         let response = match request {
             Request::OnServer { .. } => Response::error("a request names one server at a time"),
             Request::Escalate { .. } => Response::error("an escalation is answered above"),
@@ -1533,6 +1579,22 @@ impl Core {
                 Err(error) => Response::error(error),
             },
             Request::Asks => Response::ok(self.asks_view()),
+            Request::ResearchList
+            | Request::ResearchStart { .. }
+            | Request::ResearchMcpStart { .. }
+            | Request::ResearchFetch { .. }
+            | Request::ResearchApprove { .. }
+            | Request::ResearchRevise { .. }
+            | Request::ResearchSteer { .. }
+            | Request::ResearchSynthesize { .. }
+            | Request::ResearchRetryWorker { .. }
+            | Request::ResearchStop { .. }
+            | Request::ResearchSaveToRepo { .. }
+            | Request::ResearchStatus { .. }
+            | Request::ResearchSearch { .. }
+            | Request::ResearchRole { .. }
+            | Request::ResearchReadSource { .. }
+            | Request::ResearchNote { .. } => Response::error("research is answered above"),
             Request::Askable { .. }
             | Request::Ask { .. }
             | Request::AskWait { .. }

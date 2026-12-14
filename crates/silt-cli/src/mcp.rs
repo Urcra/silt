@@ -37,13 +37,24 @@ struct DaemonTools {
     token: Option<String>,
     /// A person watches the run in the web UI (ADR 0068).
     shows: bool,
+    /// What Deep Research was to the thread when last asked, and when (ADR 0164).
+    research: Option<(std::time::Instant, silt_mcp::Research)>,
 }
+
+/// How long what Deep Research is to a thread is taken as known.
+const RESEARCH_ROLE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn serve(thread: &str, checkout: Option<PathBuf>, token: Option<String>, shows: bool) -> Result<(), Exn<CliError>> {
     let cwd = env::current_dir().or_raise(|| CliError("cannot read the current directory".into()))?;
     let token = token.or_else(|| env::var("SILT_RUN_TOKEN").ok()).filter(|token| !token.is_empty());
-    let mut tools =
-        DaemonTools { thread: thread.to_owned(), checkout: checkout.unwrap_or_else(|| cwd.clone()), cwd, token, shows };
+    let mut tools = DaemonTools {
+        thread: thread.to_owned(),
+        checkout: checkout.unwrap_or_else(|| cwd.clone()),
+        cwd,
+        token,
+        shows,
+        research: None,
+    };
     silt_mcp::serve(io::stdin().lock(), io::stdout().lock(), &mut tools).or_raise(|| CliError("the MCP connection failed".into()))
 }
 
@@ -303,6 +314,32 @@ impl silt_mcp::Backend for DaemonTools {
         Ok(format!("Use the {name} skill (its files are in {}):\n\n{body}", skill.dir.display()))
     }
 
+    fn research(&mut self) -> silt_mcp::Research {
+        if let Some((asked, research)) = self.research
+            && asked.elapsed() < RESEARCH_ROLE_FOR
+        {
+            return research;
+        }
+        // Without a daemon, what this machine kept says, so capture goes on (ADR 0018) and a
+        // research run's own thread stays isolated.
+        let role = self
+            .ask::<silt_research::ResearchRole>(Request::ResearchRole { thread: Some(self.thread.clone()) })
+            .unwrap_or_else(|_| {
+                self.thread.parse().map_or(silt_research::ResearchRole::Off, |thread| {
+                    silt_daemon::research::role_on_disk(&paths::data_dir(), thread)
+                })
+            });
+        let research = match role {
+            silt_research::ResearchRole::Off => silt_mcp::Research::Off,
+            silt_research::ResearchRole::On => silt_mcp::Research::On,
+            silt_research::ResearchRole::WebWorker => silt_mcp::Research::WebWorker,
+            silt_research::ResearchRole::LocalWorker => silt_mcp::Research::LocalWorker,
+            silt_research::ResearchRole::Stage => silt_mcp::Research::Stage,
+        };
+        self.research = Some((std::time::Instant::now(), research));
+        research
+    }
+
     fn more_instructions(&mut self) -> Option<String> {
         // Claude Code keeps the project's memory natively and is told the
         // memory everywhere at launch; it sets CLAUDECODE for what it runs.
@@ -313,7 +350,8 @@ impl silt_mcp::Backend for DaemonTools {
     }
 
     fn extra(&mut self) -> Vec<Value> {
-        let memory = if silt_agents::memory::sharing(&paths::data_dir()) { memory_tools() } else { Vec::new() };
+        let isolated = silt_mcp::Backend::research(self).isolated();
+        let memory = if silt_agents::memory::sharing(&paths::data_dir()) && !isolated { memory_tools() } else { Vec::new() };
         let tools = self.plugin_tools();
         if tools.is_empty() {
             return memory;
@@ -735,6 +773,109 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 let ask = text_arg(arguments, "ask")?;
                 self.ask_within(Request::AskTake { thread: Some(self.thread.clone()), ask }, REQUEST_TIMEOUT)
             }
+            "silt_research" => {
+                let question = text_arg(arguments, "question")?;
+                let effort: silt_research::Effort =
+                    arguments.get("effort").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let sources: Vec<silt_research::SourceScope> =
+                    arguments.get("sources").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let wait = arguments.get("wait").and_then(Value::as_bool).unwrap_or(true);
+                let run: silt_research::ResearchRunView = self.ask_within(
+                    Request::ResearchMcpStart { thread: self.thread.clone(), question, effort, sources, wait },
+                    ASK_TIMEOUT,
+                )?;
+                Ok(research_run_text(&run))
+            }
+            "silt_research_status" => {
+                let id = arguments.get("id").and_then(Value::as_str).map(str::to_owned);
+                let val: Value = self.ask(Request::ResearchStatus { thread: Some(self.thread.clone()), id })?;
+                if let Ok(run) = serde_json::from_value::<silt_research::ResearchRunView>(val.clone()) {
+                    Ok(research_run_text(&run))
+                } else {
+                    Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
+                }
+            }
+            "silt_research_search" => {
+                let query = text_arg(arguments, "query")?;
+                let limit = number_arg(arguments, "limit").unwrap_or(8).min(20) as u32;
+                let hits: Vec<silt_research::RelatedReport> =
+                    self.ask(Request::ResearchSearch { thread: Some(self.thread.clone()), query, limit })?;
+                if hits.is_empty() {
+                    return Ok("No past deep research reports matched that query in this workspace.".into());
+                }
+                let mut out = String::from("Past deep research reports in this workspace:\n");
+                for hit in hits {
+                    let _ = writeln!(
+                        out,
+                        "- {} (artifact {}, thread {}, {}/{} claims verified)",
+                        hit.title,
+                        hit.artifact_id,
+                        short(&hit.thread),
+                        hit.verified_claims,
+                        hit.total_claims
+                    );
+                }
+                Ok(out)
+            }
+            "silt_research_fetch" => {
+                let url = text_arg(arguments, "url")?;
+                let rec: silt_research::SourceRecord =
+                    self.ask_within(Request::ResearchFetch { thread: self.thread.clone(), url }, REQUEST_TIMEOUT)?;
+                let mut out = format!(
+                    "Source {} — {} ({})\nURL: {}\nStatus: {:?}{}\nBytes: {}",
+                    rec.id,
+                    rec.title,
+                    rec.domain,
+                    rec.url,
+                    rec.status,
+                    rec.http_status.map(|c| format!(" (HTTP {c})")).unwrap_or_default(),
+                    rec.bytes
+                );
+                if let Some(reason) = &rec.reason {
+                    let _ = write!(out, "\nNote: {reason}");
+                }
+                if !rec.excerpt.is_empty() {
+                    let _ = write!(out, "\nExcerpt: {}", rec.excerpt);
+                }
+                if rec.bytes > 0 {
+                    let _ = write!(out, "\nUse silt_research_read_source source_id=\"{}\" to read full text.", rec.id);
+                }
+                Ok(out)
+            }
+            "silt_research_read_source" => {
+                let source_id = text_arg(arguments, "source_id")?;
+                let offset = number_arg(arguments, "offset").unwrap_or(0);
+                let limit = number_arg(arguments, "limit").unwrap_or(12_000);
+                let chunk: Value =
+                    self.ask(Request::ResearchReadSource { thread: self.thread.clone(), source_id, offset, limit })?;
+                let text = chunk["text"].as_str().unwrap_or_default();
+                let total = chunk["total_chars"].as_u64().unwrap_or(0);
+                let has_more = chunk["has_more"].as_bool().unwrap_or(false);
+                let mut out = format!(
+                    "Source {} ({}, offset {}, {}/{total} chars):\n\n{text}",
+                    chunk["id"].as_str().unwrap_or_default(),
+                    chunk["domain"].as_str().unwrap_or_default(),
+                    offset,
+                    offset + text.chars().count()
+                );
+                if has_more {
+                    let _ = write!(
+                        out,
+                        "\n\n… more available; call silt_research_read_source with offset={}",
+                        offset + text.chars().count()
+                    );
+                }
+                Ok(out)
+            }
+            "silt_research_note" => {
+                let finding = text_arg(arguments, "finding")?;
+                let source_ids: Vec<String> =
+                    arguments.get("source_ids").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let quote = arguments.get("quote").and_then(Value::as_str).map(str::to_owned);
+                let note: silt_research::EvidenceNote =
+                    self.ask(Request::ResearchNote { thread: self.thread.clone(), source_ids, finding, quote })?;
+                Ok(format!("Recorded evidence note {} citing [{}].", note.id, note.source_ids.join(", ")))
+            }
             "silt_in_flight" => {
                 let path = text_arg(arguments, "path")?;
                 let found: Vec<InFlight> =
@@ -822,6 +963,43 @@ fn ask_text(ask: &AskView) -> Result<String, String> {
             ask.why.as_deref().unwrap_or("it ended without a report")
         )),
     }
+}
+
+fn research_run_text(run: &silt_research::ResearchRunView) -> String {
+    let mut out = format!(
+        "Deep research {} ({:?}, effort: {}): {}\nThread: {} · Sources: {} · Notes: {} · Workers: {}",
+        run.id,
+        run.stage,
+        run.effort.label(),
+        run.title,
+        short(&run.thread),
+        run.sources.len(),
+        run.notes.len(),
+        run.workers.len(),
+    );
+    if let Some(artifact) = &run.report_artifact_id {
+        let _ = write!(
+            out,
+            "\nReport artifact: {} (v{}) — read with silt_artifact_read id=\"{}\"",
+            artifact,
+            run.report_version.unwrap_or(1),
+            artifact
+        );
+    }
+    if let Some(v) = &run.verification {
+        let _ = write!(
+            out,
+            "\nVerification: {}/{} claims verified ({} partial, {} broken, {} unverified); {}/{} plan questions covered.",
+            v.verified, v.total_claims, v.partial, v.broken, v.unverified, v.questions_covered, v.questions_total
+        );
+    }
+    if let Some(err) = &run.error {
+        let _ = write!(out, "\nNote: {err}");
+    }
+    if run.stage.is_active() {
+        let _ = write!(out, "\nStill running; check progress with silt_research_status id=\"{}\".", run.id);
+    }
+    out
 }
 
 /// The longest source `silt_artifact_read` returns whole, beside its file.
