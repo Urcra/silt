@@ -5,6 +5,7 @@
 @import '@fontsource/ibm-plex-mono/400.css';
 @import '@fontsource/ibm-plex-mono/500.css';
 @import './nous.css';
+@import './theme-chrome.css';
 
 /* Panels' dragged widths (dragWidth.ts). Not inherited: changing an inherited
    variable styles again everything inside, a large diff's every line. */
