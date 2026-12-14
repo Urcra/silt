@@ -571,6 +571,8 @@ pub struct Core {
     pub(crate) agent_runs: HashMap<ThreadId, silt_store::AgentRunRecord>,
     /// Agents asking other agents (ADR 0120).
     pub(crate) asks: crate::asks::Asks,
+    /// Agents' calls to vendors' clouds (ADR 0217).
+    pub(crate) cloud_calls: crate::cloud_calls::CloudCalls,
     /// Deep research runs on this machine (ADR 0164).
     pub(crate) research: crate::research::ResearchState,
     /// The judges threads chose for Auto's check (ADR 0132).
@@ -1216,6 +1218,7 @@ impl Core {
             listing,
             agent_runs: HashMap::new(),
             asks: crate::asks::Asks::load(data_dir),
+            cloud_calls: crate::cloud_calls::CloudCalls::load(data_dir),
             research: crate::research::ResearchState::load(data_dir),
             judges: crate::judges::Judges::load(data_dir),
             summary_folds: Mutex::new(HashMap::new()),
@@ -1430,6 +1433,16 @@ impl Core {
                 }
                 return;
             }
+            if let Request::Cloud { .. } | Request::CloudFollow { .. } | Request::CloudWait { .. } = &*asking {
+                // An agent the web UI runs calls for its own thread only.
+                match self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread)) {
+                    Ok(thread) => self.cloud_request(thread, *asking, reply).await,
+                    Err(error) => {
+                        let _ = reply.send(to_response::<()>(Err(error)));
+                    }
+                }
+                return;
+            }
             if let Request::Escalate { call, why, .. } = &*asking {
                 // An agent asks for its own thread only.
                 match self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread)) {
@@ -1607,6 +1620,16 @@ impl Core {
             }
             return;
         }
+        if let Request::Cloud { thread, .. } | Request::CloudFollow { thread, .. } | Request::CloudWait { thread, .. } = &request
+        {
+            match self.find_thread(thread) {
+                Ok(thread) => self.cloud_request(thread, request, reply).await,
+                Err(error) => {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
+            }
+            return;
+        }
         if let Request::Escalate { thread, call, why } = &request {
             match self.find_thread(thread) {
                 Ok(thread) => self.escalate(thread, call, why, reply).await,
@@ -1634,6 +1657,11 @@ impl Core {
                 Err(error) => Response::error(error),
             },
             Request::Asks => Response::ok(self.asks_view()),
+            Request::Cloud { .. } | Request::CloudFollow { .. } | Request::CloudWait { .. } => {
+                Response::error("a cloud call is answered above")
+            }
+            Request::CloudAnswer { id, allow, words } => to_response(self.cloud_answer(&id, allow, words.as_deref()).await),
+            Request::CloudCalls => Response::ok(self.cloud_calls_view()),
             Request::ResearchList
             | Request::ResearchStart { .. }
             | Request::ResearchMcpStart { .. }

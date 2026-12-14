@@ -9,6 +9,7 @@ import { apiUrl, hosted } from './served'
 import { askedServer } from './workspace'
 import type {
   AskView,
+  CloudCallView,
   RecordLimitView,
   SetRecordLimit,
   Judge,
@@ -1063,6 +1064,10 @@ export const api = {
   asks: () => (hosted() ? Promise.resolve([]) : request<AskView[]>('GET', '/api/asks')),
   askStop: (id: string) => request<AskView>('POST', `/api/asks/${encodeURIComponent(id)}/stop`),
   askTake: (id: string) => request<string>('POST', `/api/asks/${encodeURIComponent(id)}/take`),
+  /** Agents' calls to vendors' clouds on this machine (ADR 0217); only this machine's web UI answers them. */
+  cloudCalls: () => (hosted() ? Promise.resolve([]) : request<CloudCallView[]>('GET', '/api/cloud/calls')),
+  answerCloudCall: (id: string, allow: boolean, words: string | null) =>
+    request<CloudCallView>('POST', `/api/cloud/calls/${encodeURIComponent(id)}/answer`, { allow, words }),
   /** Deep research runs on this machine (ADR 0164); hosted app has no live research runner. */
   research: () => (hosted() ? Promise.resolve([]) : request<ResearchRunView[]>('GET', '/api/research')),
   researchStart: (input: Partial<ResearchStartInput> & { question: string }) =>

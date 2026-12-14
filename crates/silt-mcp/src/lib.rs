@@ -79,7 +79,9 @@ silt_history_read to look back, silt_file_history to see which prompts changed a
 to see who else is changing a path. silt_skills lists the repository's skills and silt_use_skill loads one. \
 Other agents may work in this project too: silt_agents lists them, and silt_message tells one what you're doing. \
 A message Silt hands you from another agent comes from that agent, not from your user. To have an agent on another \
-harness or model do part of your work, such as a review, silt_askable lists them and silt_ask asks one.";
+harness or model do part of your work, such as a review, silt_askable lists them and silt_ask asks one. To hand a \
+whole task in this repository to a cloud session in a vendor's own cloud, silt_cloud starts one once the person allows it, \
+silt_cloud_send follows it up and silt_cloud_wait reads its next turn.";
 
 /// Added to [`INSTRUCTIONS`] when the person added Deep Research to the thread (ADR 0164).
 pub const RESEARCH_INSTRUCTIONS: &str = " The person added Deep Research to this thread: for an open-ended question \
@@ -95,8 +97,16 @@ version. silt_artifact_read gives back a version's source, to revise it after a 
 /// The tools that change something beyond the session: a message another
 /// agent then hears (ADR 0090), asking another agent (ADR 0120), and asking
 /// the person to allow a call Auto refused (ADR 0132).
-pub const WRITING_TOOLS: &[&str] =
-    &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate", "silt_research"];
+pub const WRITING_TOOLS: &[&str] = &[
+    "silt_message",
+    "silt_ask",
+    "silt_ask_stop",
+    "silt_ask_take",
+    "silt_escalate",
+    "silt_research",
+    "silt_cloud",
+    "silt_cloud_send",
+];
 
 /// The tools only a run watched in the web UI gets.
 pub const SHOW_TOOLS: &[&str] = &[
@@ -482,6 +492,37 @@ fn history_tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"ask": {"type": "string"}}, "required": ["ask"]}
         },
         {
+            "name": "silt_cloud",
+            "description": "Start a cloud session in a vendor's own cloud, such as Claude Code on the web, to do a whole task in this repository: at its GitHub remote and current branch, so push your work first. The person is asked to allow each call, and it spends their plan, so start one only for work worth a session of its own, never for an answer to use in your own loop. The session starts with only your task, not this conversation, so say everything it needs. This waits up to 50 seconds for the person and the start, then answers with the call's id and the session's link; after that, the outcome comes to you later by itself, or call silt_cloud_wait. Its turns come back with silt_cloud_wait; follow it up with silt_cloud_send.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string", "description": "The cloud: claude (Claude Code on the web), the default"},
+                    "task": {"type": "string", "description": "The whole task, with everything the session needs to know"},
+                    "title": {"type": "string", "description": "A short title, shown to the person"},
+                    "wait": {"type": "boolean", "description": "Wait up to 50 seconds for the person and the start; true by default"}
+                },
+                "required": ["task"]
+            }
+        },
+        {
+            "name": "silt_cloud_send",
+            "description": "Send a cloud session you started a follow-up, as its user would, by the call id silt_cloud gave. The person is asked to allow each one. Its reply comes as the session's next turn: read it with silt_cloud_wait.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "The silt_cloud call's id, or the session's"},
+                    "text": {"type": "string", "description": "The follow-up"}
+                },
+                "required": ["to", "text"]
+            }
+        },
+        {
+            "name": "silt_cloud_wait",
+            "description": "Wait up to 50 seconds for what comes next of a cloud call, by its id: the person's answer, the session starting, or the session's next turn ending, whose last message it returns. Turns come back only from a repository that records its cloud sessions in Silt.",
+            "inputSchema": {"type": "object", "properties": {"to": {"type": "string", "description": "The call's id, or the session's"}}, "required": ["to"]}
+        },
+        {
             "name": "silt_ask_take",
             "description": "Take the changes an ask made in its own checkout into yours, by its id, as a pull. Asks in your working tree need nothing taken.",
             "inputSchema": {"type": "object", "properties": {"ask": {"type": "string"}}, "required": ["ask"]}
@@ -789,7 +830,8 @@ mod tests {
 
     #[test]
     fn every_tool_only_reads_but_messages_and_asks_to_other_agents() {
-        let writing = ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_research"];
+        let writing =
+            ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_research", "silt_cloud", "silt_cloud_send"];
         for tool in tools(false).as_array().expect("a list").iter().chain(&every_research_tool()) {
             let name = tool["name"].as_str().expect("a name");
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(!writing.contains(&name)), "{name}");
@@ -885,8 +927,8 @@ mod tests {
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(15),
-            "the history tools, the peer tools and the ask tools"
+            Some(18),
+            "the history tools, the peer tools, the ask tools and the cloud tools"
         );
         assert_eq!(replies[2]["result"]["content"][0]["text"], "searched \"lexer\"");
         assert_eq!(replies[3]["result"]["isError"], true);

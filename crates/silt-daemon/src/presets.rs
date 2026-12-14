@@ -41,10 +41,11 @@ pub(crate) fn computer_tool_kind(name: &str) -> &'static str {
 /// a command (ADR 0120), and taking its changes an edit.
 pub(crate) fn silt_tool_kind(name: &str) -> Option<&'static str> {
     match name {
-        "silt_ask" | "silt_research" => Some("execute"),
+        "silt_ask" | "silt_research" | "silt_cloud" | "silt_cloud_send" => Some("execute"),
         "silt_ask_take" => Some("edit"),
         "silt_ask_stop"
         | "silt_ask_wait"
+        | "silt_cloud_wait"
         | "silt_askable"
         | "silt_research_status"
         | "silt_research_search"
@@ -53,6 +54,13 @@ pub(crate) fn silt_tool_kind(name: &str) -> Option<&'static str> {
         | "silt_research_note" => Some("read"),
         _ => None,
     }
+}
+
+/// Silt's own tools that ask the person themselves, whatever the thread's
+/// preset (ADR 0217): the agent's own request for one is answered for it,
+/// but on Plan, so the person isn't asked twice.
+pub(crate) fn asks_person_itself(name: &str) -> bool {
+    matches!(name, "silt_cloud" | "silt_cloud_send")
 }
 
 /// The option to answer a request with, when `preset` answers it: the
@@ -113,6 +121,9 @@ mod tests {
         assert_eq!(silt_tool("silt_ask_take (silt MCP Server)"), Some("silt_ask_take"));
         assert_eq!(silt_tool("Bash"), None);
         assert_eq!(silt_tool_kind("silt_ask"), Some("execute"));
+        assert_eq!(silt_tool_kind("silt_cloud"), Some("execute"));
+        assert_eq!(silt_tool_kind("silt_cloud_wait"), Some("read"));
+        assert!(asks_person_itself("silt_cloud_send") && !asks_person_itself("silt_ask"));
         assert_eq!(computer_tool("mcp__computer__left_click"), Some("left_click"));
         assert_eq!(computer_tool("screenshot (computer MCP Server)"), Some("screenshot"));
         assert_eq!(computer_tool("mcp__silt__silt_ask"), None);

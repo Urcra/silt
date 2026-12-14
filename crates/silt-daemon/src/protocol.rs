@@ -631,6 +631,34 @@ pub enum Request {
     },
     /// Every ask on this machine, for the web UI.
     Asks,
+    /// `thread`'s agent starts a session in a vendor's cloud (ADR 0217);
+    /// answered once the person and the start have, or the wait runs out.
+    Cloud {
+        thread: String,
+        call: CloudInput,
+    },
+    /// `thread`'s agent sends a follow-up to a session it started.
+    CloudFollow {
+        thread: String,
+        to: String,
+        text: String,
+    },
+    /// Waits on one of `thread`'s cloud calls: for the person, the start,
+    /// or the session's next turn.
+    CloudWait {
+        thread: String,
+        to: String,
+    },
+    /// The person allows or refuses a cloud call, from this machine's web
+    /// UI only.
+    CloudAnswer {
+        id: String,
+        allow: bool,
+        #[serde(default)]
+        words: Option<String>,
+    },
+    /// Every cloud call agents made on this machine, for the web UI.
+    CloudCalls,
     /// Deep research runs on this machine (ADR 0164).
     ResearchList,
     ResearchStart {
@@ -3595,6 +3623,99 @@ pub enum AskState {
     Stopped,
 }
 
+/// A cloud session as the calling agent asks for it (ADR 0217).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudInput {
+    /// The cloud, by its agent's key or name; Claude's when unset.
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub task: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default = "waits")]
+    pub wait: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCallKind {
+    Start,
+    Send,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCallState {
+    /// Waits for the person.
+    Asking,
+    /// Starting or sending, through the person's CLI.
+    Starting,
+    /// Started or sent, and no turn seen ending since.
+    Running,
+    /// The session's turn ended after it.
+    Ended,
+    /// The person or the rules said no.
+    Refused,
+    Failed,
+}
+
+/// Who let a cloud call through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudApproval {
+    Person,
+    /// The workspace's rules let it through without the person.
+    Unattended,
+}
+
+/// A cloud call an agent made, as this machine keeps it: the record of who
+/// asked (ADR 0217).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CloudCallView {
+    pub id: String,
+    pub kind: CloudCallKind,
+    /// For a follow-up, the start it follows.
+    pub of: Option<String>,
+    pub caller: String,
+    pub caller_agent: String,
+    pub caller_agent_id: String,
+    /// The cloud's agent key, such as `claude`.
+    pub cloud: String,
+    pub cloud_name: String,
+    pub vendor: silt_workspace::Vendor,
+    /// What it spends, such as "your Claude plan".
+    pub plan: String,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub workspace: String,
+    pub title: String,
+    /// The task, or the follow-up.
+    pub text: String,
+    pub state: CloudCallState,
+    pub approval: Option<CloudApproval>,
+    /// What the person said with their answer.
+    pub words: Option<String>,
+    /// Why it was refused or failed.
+    pub why: Option<String>,
+    /// The vendor's usage limit stopped it.
+    #[serde(default)]
+    pub usage_limit: bool,
+    pub session: Option<String>,
+    pub url: Option<String>,
+    /// The thread recording the session, once one does.
+    pub thread: Option<String>,
+    /// The session's last message when its turn ended.
+    pub report: Option<String>,
+    pub warnings: Vec<String>,
+    pub asked_ms: i64,
+    pub answered_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+}
+
 /// An ask as the asking agent puts it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskInput {
@@ -3989,6 +4110,8 @@ pub enum BusEvent {
     Agents,
     /// An agent asked another, or an ask moved on (ADR 0120).
     Asks,
+    /// An agent made a cloud call, or one moved on (ADR 0217).
+    CloudCalls,
     /// A deep research run started, updated, or finished (ADR 0164).
     Research,
     /// An import from the web UI has gone through `done` of its `total`
@@ -4069,6 +4192,7 @@ impl BusEvent {
             // Rare and small: every socket hears it, as any page may show a composer.
             Self::Agents
             | Self::Asks
+            | Self::CloudCalls
             | Self::Research
             | Self::Approvals
             | Self::Status
@@ -4173,6 +4297,12 @@ mod tests {
             AskMode::decl(&config),
             AskCheckout::decl(&config),
             AskState::decl(&config),
+            CloudCallView::decl(&config),
+            CloudCallKind::decl(&config),
+            CloudCallState::decl(&config),
+            CloudApproval::decl(&config),
+            silt_workspace::Vendor::decl(&config),
+            silt_workspace::CloudPolicy::decl(&config),
             AgentChoiceItem::decl(&config),
             AgentChoices::decl(&config),
             AgentModes::decl(&config),
