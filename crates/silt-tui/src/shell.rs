@@ -240,7 +240,7 @@ fn spawn_clock(sender: Sender<Msg>) {
 }
 
 fn clock() -> Clock {
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     let today = now.start_of_day().map_or(now.timestamp(), |start| start.timestamp());
     Clock {
         now_ms: now.timestamp().as_millisecond(),
