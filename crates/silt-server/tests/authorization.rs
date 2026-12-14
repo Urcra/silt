@@ -1008,7 +1008,7 @@ async fn notifying_notifications_are_pushed_encrypted_to_the_persons_browsers() 
         tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.expect("pushed").expect("a push");
     assert_eq!(headers["content-encoding"], "aes128gcm");
     assert!(headers["authorization"].to_str().expect("ascii").starts_with("vapid t="), "{headers:?}");
-    let payload = web_push_native::decrypt(body, &browser_secret, &auth.into()).expect("only the browser reads it");
+    let payload = web_push_native::decrypt(body, &browser_secret, &auth).expect("only the browser reads it");
     let payload: serde_json::Value = serde_json::from_slice(&payload).expect("json");
     assert_eq!(payload["title"], "An agent asks for a permission");
     assert!(payload["body"].as_str().is_some_and(|body| body.ends_with("asks to run: Edit a.rs")));
@@ -1020,7 +1020,7 @@ async fn notifying_notifications_are_pushed_encrypted_to_the_persons_browsers() 
     assert_eq!(put(report(AgentState::Error, None)).await, StatusCode::NO_CONTENT);
     let (_, body) =
         tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.expect("pushed").expect("a push");
-    let payload = web_push_native::decrypt(body, &browser_secret, &auth.into()).expect("decrypts");
+    let payload = web_push_native::decrypt(body, &browser_secret, &auth).expect("decrypts");
     assert!(String::from_utf8_lossy(&payload).contains("An agent stopped with an error"), "finishing didn't push");
     // The server drops the subscription once it reads the answer, in the
     // background, so a push or two may still go out meanwhile.
