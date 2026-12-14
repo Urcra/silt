@@ -506,7 +506,16 @@ running: SignInShown | null,
 /**
  * Why the last one didn't sign the agent in.
  */
-failed: string | null, };
+failed: string | null, 
+/**
+ * The agent runs in Silt's sandbox and signs in to a folder of its own
+ * there, which its commands can read (ADR 0215).
+ */
+sandboxed: boolean, 
+/**
+ * Silt removed a token it used to keep for the agent, so it asks again.
+ */
+asked_again: boolean, };
 
 export type SignInChoice = { id: string, name: string, description: string | null, 
 /**

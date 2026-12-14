@@ -554,11 +554,11 @@ pub trait Agent: Send + Sync {
     fn sign_in(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         Vec::new()
     }
-    /// The variable of its [`Agent::model_apis`] that a long-lived token
-    /// Silt keeps for it goes in, when it can sign in with one: in Silt's
-    /// sandbox, where its stored sign-in is hidden, the gateway adds that
-    /// token instead (ADR 0167).
-    fn kept_sign_in(&self) -> Option<&'static str> {
+    /// The variable that gives it a config folder of its own, when it can
+    /// keep a sign-in there: in Silt's sandbox, where its stored sign-in is
+    /// hidden, it gets one Silt makes, and signs in there for itself through
+    /// its own flow (ADR 0215).
+    fn own_config(&self) -> Option<&'static str> {
         None
     }
     /// The files in its homes that configure what it runs — hooks, MCP server

@@ -107,6 +107,9 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
     if crate::log_files::forget_old_log(data_dir) {
         info!("removed daemon.log, which an older build wrote; the log is logs/daemon.jsonl now");
     }
+    for agent in crate::sandbox_sign_ins::forget_kept(data_dir) {
+        info!(agent, "removed the token Silt kept for the agent's sandbox: it signs in for itself there now");
+    }
     let watchdog = Watchdog::start();
     let opening = Instant::now();
     let store = Store::open_long_lived(data_dir).await?;

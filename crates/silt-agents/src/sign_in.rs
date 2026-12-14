@@ -155,24 +155,15 @@ impl LoginScreen {
     }
 }
 
-/// How a long-lived token `claude setup-token` prints starts.
+/// How a token Claude Code prints starts, as `claude setup-token` does.
 const CLAUDE_TOKEN: &str = "sk-ant-oat";
 
 fn token_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
 }
 
-/// The long-lived token a sign-in printed, as `claude setup-token` does once
-/// it made one; none until the whole of it was printed.
-pub fn long_lived_token(output: &[u8]) -> Option<String> {
-    let screen = crate::cloud::plain(&String::from_utf8_lossy(output));
-    let printed = &screen[screen.find(CLAUDE_TOKEN)?..];
-    let end = printed.find(|ch| !token_char(ch))?;
-    Some(printed[..end].to_owned())
-}
-
-/// `text` with each long-lived token cut to its prefix: Silt keeps it, and
-/// no screen shows it.
+/// `text` with each token cut to its prefix: Silt never keeps one, and no
+/// screen shows one (ADR 0215).
 fn without_tokens(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     let mut rest = text;
@@ -238,18 +229,15 @@ mod tests {
     }
 
     #[test]
-    fn keeps_claude_s_long_lived_token_and_shows_none_of_it() {
+    fn shows_none_of_a_token_a_sign_in_prints() {
         let token = "sk-ant-oat01-AbC_123-xyz";
         let asking = "Browser didn't open? Use the URL below to sign in\r\nhttps://claude.com/cai/oauth/authorize?code=true\r\nPaste code here if prompted > \r\nEsc to cancel\r\n";
         let screen = LoginScreen::read(asking.as_bytes());
         assert!(screen.asks_code, "its prompt may have a line under it");
-        assert_eq!(long_lived_token(asking.as_bytes()), None);
 
         let made = format!(
             "{asking}\u{2714} Long-lived authentication token created\r\nYour OAuth token (valid for 1 year):\r\n\u{1b}[33m{token}\u{1b}[39m\r\nStore this token securely.\r\n"
         );
-        assert_eq!(long_lived_token(&made.as_bytes()[..made.find("-xyz").unwrap()]), None, "not until it's all printed");
-        assert_eq!(long_lived_token(made.as_bytes()).as_deref(), Some(token));
         let tail = LoginScreen::read(made.as_bytes()).tail;
         assert!(!tail.contains("AbC_123"), "{tail}");
         assert!(tail.contains("sk-ant-oat\u{2026}\nStore this token securely."), "{tail}");

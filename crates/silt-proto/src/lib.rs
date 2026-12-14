@@ -1632,6 +1632,13 @@ pub struct SignInAsked {
     pub running: Option<SignInShown>,
     /// Why the last one didn't sign the agent in.
     pub failed: Option<String>,
+    /// The agent runs in Silt's sandbox and signs in to a folder of its own
+    /// there, which its commands can read (ADR 0215).
+    #[serde(default)]
+    pub sandboxed: bool,
+    /// Silt removed a token it used to keep for the agent, so it asks again.
+    #[serde(default)]
+    pub asked_again: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
