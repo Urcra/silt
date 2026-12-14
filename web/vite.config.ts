@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import license from 'rollup-plugin-license'
+import { transformWithOxc } from 'vite'
 import { defineConfig } from 'vitest/config'
 
 // Set by `pnpm dev:daemon`, which asks the running daemon for its address.
@@ -69,6 +70,54 @@ function allowedLicence(expression: string | null | undefined): boolean {
 // What the licence plugin found, for the next plugin to put in the build.
 let notices: string | undefined
 
+// Where index.html takes src/early.ts, inlined: a script of its own would wait for the app's bundle, which takes it in.
+const EARLY = /<!-- early-reads:[^>]*-->/
+
+// The modules each module imports, as parsed, for the thread page's chunk below.
+const imported = new Map<string, readonly string[]>()
+let threadOnly: Set<string> | undefined
+
+// Everything a thread's page imports that the first screen doesn't, in one chunk: in the chunks they'd otherwise be
+// split into, opening a thread first after a sign-in waited on two dozen requests, six at a time over HTTP/1.1.
+function inThreadPage(id: string): boolean {
+  if (!threadOnly) {
+    const reach = (from: string | undefined) => {
+      const seen = new Set<string>()
+      const walk = (module: string) => {
+        if (seen.has(module)) return
+        seen.add(module)
+        for (const next of imported.get(module) ?? []) walk(next)
+      }
+      if (from) walk(from)
+      return seen
+    }
+    const ids = [...imported.keys()]
+    const first = reach(ids.find((module) => module.endsWith('/src/main.tsx')))
+    const page = reach(ids.find((module) => module.endsWith('/src/components/ThreadView.tsx')))
+    threadOnly = new Set([...page].filter((module) => !first.has(module)))
+  }
+  return threadOnly.has(id)
+}
+
+// The scripts a thread's page loads beyond those the page already names: its chunk and what that imports.
+function threadPageFiles(
+  bundle: Record<string, { type: string; moduleIds?: readonly string[]; imports?: string[] }>,
+  html: string,
+) {
+  const page = Object.entries(bundle).find(([, chunk]) =>
+    chunk.moduleIds?.some((module) => module.endsWith('/src/components/ThreadView.tsx')),
+  )
+  if (!page) throw new Error('no chunk of its own for ThreadView.tsx, which early.ts preloads')
+  const files = new Set<string>()
+  const add = (file: string) => {
+    if (files.has(file) || html.includes(file)) return
+    files.add(file)
+    for (const imported of bundle[file]?.imports ?? []) add(imported)
+  }
+  add(page[0])
+  return [...files]
+}
+
 // The app, and the docs, of which a test reads docs/ui-mocks.md.
 const FILES = ['.', '../docs']
 
@@ -101,6 +150,26 @@ export default defineConfig({
       },
     }),
     {
+      name: 'thread-page-graph',
+      buildStart() {
+        imported.clear()
+        threadOnly = undefined
+      },
+      moduleParsed(info) {
+        imported.set(info.id, info.importedIds)
+      },
+    },
+    {
+      name: 'early-reads',
+      async transformIndexHtml(html, context) {
+        if (!EARLY.test(html)) throw new Error('index.html has no early-reads comment to inline src/early.ts at')
+        const { code } = await transformWithOxc(readFileSync('src/early.ts', 'utf8'), 'early.ts', { lang: 'ts' })
+        const threadPage = JSON.stringify(context.bundle ? threadPageFiles(context.bundle, html) : [])
+        const script = `const THREAD_PAGE = ${threadPage};\n${code.replace(/^export \{\};?\s*$/m, '')}`
+        return html.replace(EARLY, () => `<script>(() => {\n${script}})()</script>`)
+      },
+    },
+    {
       name: 'third-party-notices',
       generateBundle() {
         if (notices !== undefined) {
@@ -112,6 +181,9 @@ export default defineConfig({
   build: {
     // Mermaid's layout engine, elk, is one 1.5 MB module. It loads only when a diagram is drawn, as Mermaid itself does.
     chunkSizeWarningLimit: 1600,
+    rolldownOptions: {
+      output: { codeSplitting: { includeDependenciesRecursively: false, groups: [{ name: 'thread', test: inThreadPage }] } },
+    },
   },
   server: daemon
     ? {

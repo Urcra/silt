@@ -36,11 +36,13 @@ silt-redact = { path = "../silt-redact" }
 silt-store = { path = "../silt-store" }
 silt-sync = { path = "../silt-sync" }
 silt-types = { path = "../silt-types" }
+silt-workspace = { path = "../silt-workspace" }
 silt-vendor = { path = "../silt-vendor" }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "sqlx-toml"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.0", features = ["rt-multi-thread", "net", "sync", "time", "macros", "process", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
+tower = { version = "0.5.3", features = ["util"] }
 toml = "1.1.8"
 tracing = "0.1.44"
 uuid = { version = "1.28.0", features = ["v4"] }

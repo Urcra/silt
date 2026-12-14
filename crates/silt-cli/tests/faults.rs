@@ -76,12 +76,17 @@ fn stopped(_pid: u32) -> bool {
     true
 }
 
-/// Whether anyone holds the capture lock right now.
+/// Whether anyone holds a lock writers take turns through right now: the
+/// capture lock, or the one a daemon's files' side takes for its turns
+/// (ADR 0169).
 fn capture_lock_free(machine: &Machine) -> bool {
-    let file = fs::OpenOptions::new().write(true).open(machine.silt_home.join("capture.lock")).expect("opens");
-    let free = file.try_lock().is_ok();
-    let _ = file.unlock();
-    free
+    ["capture.lock", "files.lock"].iter().all(|name| {
+        let file =
+            fs::OpenOptions::new().create(true).truncate(false).write(true).open(machine.silt_home.join(name)).expect("opens");
+        let free = file.try_lock().is_ok();
+        let _ = file.unlock();
+        free
+    })
 }
 
 /// One tool call made the session's only edit, and the turn finished.
@@ -160,6 +165,43 @@ fn a_hook_kept_waiting_too_long_is_recorded_by_the_next_one() {
     let thread = thread_of(laptop);
     recorded_once(laptop, &thread, "fn farewell() {}");
     assert!(fs::read_dir(&spooled).expect("lists").next().is_none(), "nothing is left");
+}
+
+/// A daemon that starts while a tool is open finds what the tool wrote so
+/// far as it looks its checkouts over: that's the tool's, as its session
+/// says, not the person's.
+#[test]
+fn an_edit_a_starting_daemon_finds_while_its_tool_is_open_is_the_tools() {
+    let world = world();
+    let laptop = &world.laptop;
+    laptop.silt(&["claude"]);
+    let thread = thread_of(laptop);
+    let edited = world.root.path().join("edited");
+    let edited_env = edited.to_string_lossy().into_owned();
+    let agent = laptop
+        .command(&["fork", &thread], &[("FAKE_SAY", "Fork here"), ("FAKE_LINE", "fn forked() {}"), ("FAKE_EDITED", &edited_env)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starts");
+    assert!(eventually(|| edited.exists()), "the agent's tool writes its line");
+    kill_daemon(laptop);
+    laptop.silt(&["daemon", "start"]);
+    let fork = || {
+        let log = laptop.stdout(&["log"]);
+        log.lines().find(|line| line.contains("fork of")).and_then(|line| line.split_whitespace().next()).map(str::to_owned)
+    };
+    assert!(
+        eventually(|| fork().is_some_and(|fork| laptop.stdout(&["diff", &fork]).contains("+fn forked() {}"))),
+        "the daemon records what it finds in the fork's checkout as it starts"
+    );
+    let_go(&edited);
+    finished(agent);
+    let fork = fork().expect("listed above");
+    let show = laptop.stdout(&["show", &fork]);
+    assert!(!show.contains("outside tool calls"), "{show}");
+    let diff = laptop.stdout(&["diff", &fork]);
+    assert_eq!(diff.matches("+fn forked() {}").count(), 1, "recorded once: {diff}");
 }
 
 #[test]

@@ -1,0 +1,1 @@
+- While a machine takes in its first sync, a `silt` command, an agent's hooks and the daemon's own work go ahead of it: a resume there no longer waits behind pages of other threads, and a daemon that's caught up no longer looks at every thread each time a server answers it.

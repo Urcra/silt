@@ -387,10 +387,15 @@ function Kept({ kept }: { kept: StorageKept }) {
         {kept.adopted_files > 0 && (
           <>
             <Mono>{kept.adopted_files}</Mono> {kept.adopted_files === 1 ? 'file' : 'files'} adopted in place (
-            <Mono>{sizeOf(kept.adopted_bytes)}</Mono>), read from your working trees, and{' '}
+            <Mono>{sizeOf(kept.adopted_bytes)}</Mono>), read from your working trees,{' '}
           </>
         )}
-        small versions kept in Silt’s database.
+        {kept.snapshot_files > 0 && (
+          <>
+            snapshots that open large threads quickly (<Mono>{sizeOf(kept.snapshot_bytes)}</Mono>), made again when needed,{' '}
+          </>
+        )}
+        {kept.adopted_files > 0 || kept.snapshot_files > 0 ? 'and ' : ''}small versions kept in Silt’s database.
       </p>
     </>
   )

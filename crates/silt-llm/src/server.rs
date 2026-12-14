@@ -120,9 +120,13 @@ impl Server {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// Whether it has stopped by itself.
-    pub fn has_exited(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
+    /// How it stopped, once it has by itself.
+    pub fn exited(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(status.to_string()),
+            Err(error) => Some(format!("it can't be waited for: {error}")),
+        }
     }
 
     pub fn last_lines(&self) -> String {

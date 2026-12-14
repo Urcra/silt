@@ -1,0 +1,1 @@
+- A thread's Changes opened as its agent's turn ends show their totals at once: only the files the turn touched are counted again, the rest kept from before, across restarts too. Counts are no longer thrown away whenever a thread's record is written. On the heaviest thread of `silt-bench`'s full shape, the totals showed in about 0.6 s right after a turn, down from about 4.5 s.

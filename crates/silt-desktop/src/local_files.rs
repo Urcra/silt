@@ -270,13 +270,13 @@ pub mod native {
 
     use gtk::prelude::*;
     use gtk::{gdk, glib};
-    use tauri::{AppHandle, WebviewWindow};
+    use tauri::{AppHandle, Webview};
 
     use super::{Key, LocalFiles, is_paste};
 
     /// Notes each paste key the window's web view gets and each drop on
     /// it, before WebKit handles them, which goes on as before.
-    pub fn watch(window: &WebviewWindow, files: Arc<LocalFiles>) -> tauri::Result<()> {
+    pub fn watch(window: &Webview, files: Arc<LocalFiles>) -> tauri::Result<()> {
         window.with_webview(move |webview| {
             let view = webview.inner();
             let pasting = files.clone();
