@@ -1,8 +1,10 @@
+import { statsServed } from '../diffStats'
 import { memo, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { Hidden } from '../api'
 import { type View, VIEWS, baseOf } from '../diffSpec'
 import { useHideGit, useHideOthers, useShared } from '../hideGit'
+import { useShown } from '../pageLog'
 import { message } from '../query'
 import { keptView } from '../reviewView'
 import { itemOf, useReview } from '../review'
@@ -74,13 +76,17 @@ export const DiffPanel = memo(function DiffPanel({
   const hideOthers = hideOthersSetting && view !== 'main' && shared
   const of = { base, hideGit, hideOthers }
   const review = useReview(thread)
-  const { stats, whole, diff, text, files, commenting, unsent, changed, pending, outdated, error } = useThreadDiff(
+  const { stats, totals, whole, diff, text, files, commenting, unsent, changed, pending, outdated, error } = useThreadDiff(
     thread,
     of,
     review,
     onCommented,
     agent,
   )
+  // A server holds no thread's diff yet: said once, rather than asked for again and again.
+  const served = statsServed({})
+  const drawing = served && (stats.isPending || (whole && diff.isPending))
+  useShown('changes', thread, !drawing)
   const shownReviewed = text !== undefined && reviewed !== undefined
   useEffect(() => {
     if (shownReviewed) document.getElementById(`file-${reviewed}`)?.scrollIntoView({ block: 'start' })
@@ -90,9 +96,7 @@ export const DiffPanel = memo(function DiffPanel({
     { id: 'against-main', label: 'Changes against main', run: () => setView('main') },
   ])
 
-  const listed = stats.data ?? []
-  const added = listed.reduce((sum, file) => sum + file.added, 0)
-  const removed = listed.reduce((sum, file) => sum + file.removed, 0)
+  const { files: count = 0, added = 0, removed = 0 } = totals ?? {}
   // How it shows, and what it compares, which is set once in a while; the tab above already counts the whole thread.
   const options = (
     <Popover
@@ -140,11 +144,11 @@ export const DiffPanel = memo(function DiffPanel({
       className="inline-flex items-center gap-1.5 rounded-sm border border-line bg-elevated px-2 py-0.5 text-xs text-fg-1 max-md:min-h-11"
     >
       {comparedLabel(view, other, commit)}
-      {stats.data && (
+      {totals && (
         <>
           {(added > 0 || removed > 0) && <Counts added={added} removed={removed} />}
-          <span className="font-mono text-2xs text-fg-2" title={`${listed.length} ${listed.length === 1 ? 'file' : 'files'}`}>
-            · {listed.length}
+          <span className="font-mono text-2xs text-fg-2" title={`${count} ${count === 1 ? 'file' : 'files'}`}>
+            · {count.toLocaleString()}
           </span>
         </>
       )}
@@ -195,10 +199,15 @@ export const DiffPanel = memo(function DiffPanel({
         </div>
       )}
       <OutdatedDrafts drafts={outdated} review={review} />
+      {!served && (
+        <p className="text-sm text-fg-2">
+          This server doesn&apos;t hold a thread&apos;s changes. Open the thread on a machine to see them.
+        </p>
+      )}
       {error && <p className="text-sm text-danger">{message(error)}</p>}
-      {(stats.isPending || (whole && diff.isPending)) && <Skeleton className="h-32" />}
+      {drawing && <Skeleton className="h-32" />}
       <HiddenNote hidden={of} />
-      {whole === false && <FilesByStats thread={thread} stats={stats.data ?? []} of={of} commenting={commenting} />}
+      {whole === false && <FilesByStats thread={thread} of={of} commenting={commenting} />}
       {whole && text !== undefined && (
         <DiffView text={text} layout={layout} viewFiles={thread} commenting={commenting} anchors={reviewed !== undefined} />
       )}

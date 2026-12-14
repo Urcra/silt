@@ -1,0 +1,1 @@
+- Opening a long thread's Changes after a restart no longer holds the daemon for two seconds: its whole diff is compared, and the counts kept from before are read, away from the daemon's other work.

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO org_claims (pattern) VALUES (?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "25ad65f2dd6313ee77d44d1ade77e18b9c2e787ef00105210fce8cc23b891294"
+}

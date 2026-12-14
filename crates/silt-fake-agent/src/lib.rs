@@ -49,14 +49,26 @@ pub fn feed_hook(child: &mut std::process::Child, input: &[u8]) -> Step {
 /// Appends `text`, making the file and its folder as an agent would, as in
 /// a chat's empty folder (ADR 0059).
 pub fn append(path: &Path, text: &str) -> Step {
+    let failed = |error: std::io::Error| Failed(1, format!("{}: {error}", path.display()));
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(io)?;
+        fs::create_dir_all(parent).map_err(failed)?;
     }
-    fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| file.write_all(text.as_bytes())).map_err(io)
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(failed)
 }
 
+/// Writes `bytes`, making the file's folder as an agent makes its own
+/// config dir.
 pub fn write(path: &Path, bytes: &[u8]) -> Step {
-    fs::write(path, bytes).map_err(io)
+    let failed = |error: std::io::Error| Failed(1, format!("{}: {error}", path.display()));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    fs::write(path, bytes).map_err(failed)
 }
 
 pub fn read(path: &Path) -> String {

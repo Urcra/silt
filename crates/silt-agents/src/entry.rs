@@ -124,6 +124,16 @@ impl Entry {
         }
     }
 
+    /// What the search index keeps of the entry: [`Self::searchable_text`],
+    /// with a tool's call and output cut down to [`indexed`].
+    pub fn indexed_text(&self) -> Option<String> {
+        let text = self.searchable_text()?;
+        Some(match self {
+            Self::ToolCall { .. } | Self::ToolResult { .. } => indexed(&text),
+            _ => text,
+        })
+    }
+
     /// `searchable_text`, taking the entry rather than copying its text,
     /// which for a tool's output can be long.
     pub fn into_searchable_text(self) -> Option<String> {
@@ -141,6 +151,32 @@ impl Entry {
             Self::Image { .. } | Self::Usage { .. } | Self::Woke { .. } | Self::Other { .. } => None,
         }
     }
+}
+
+/// The bytes of a tool's call or output indexed whole; past them, a search
+/// finds its repeated lines once, then its start and its end.
+pub const INDEXED_BYTES: usize = 16 << 10;
+/// Of [`INDEXED_BYTES`], how many are the end: where a command's errors and
+/// a test run's summary are.
+const INDEXED_TAIL_BYTES: usize = 4 << 10;
+
+/// `text` as search indexes a tool's call or output. Kept whole, a test
+/// run's output repeated is a second copy of the transcript in the index
+/// (#672); what a person looks for in it, a file, a test's name or an
+/// error, is in its distinct lines, at its start or at its end.
+pub fn indexed(text: &str) -> String {
+    if text.len() <= INDEXED_BYTES {
+        return text.to_owned();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let distinct: Vec<&str> = text.lines().filter(|line| seen.insert(line.trim())).collect();
+    let distinct = distinct.join("\n");
+    if distinct.len() <= INDEXED_BYTES {
+        return distinct;
+    }
+    let head = distinct.floor_char_boundary(INDEXED_BYTES - INDEXED_TAIL_BYTES);
+    let tail = distinct.ceil_char_boundary(distinct.len() - INDEXED_TAIL_BYTES);
+    format!("{}\n…\n{}", &distinct[..head], &distinct[tail..])
 }
 
 const NOTICE_OPEN: &str = "<silt-notice>";
@@ -242,4 +278,32 @@ fn call_text(name: &str, input: &serde_json::Value) -> String {
 
 fn plan_text(steps: &[(String, String)]) -> String {
     steps.iter().map(|(step, _)| step.as_str()).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_output_is_indexed_whole() {
+        assert_eq!(indexed("ok\nok"), "ok\nok");
+    }
+
+    #[test]
+    fn a_long_output_is_indexed_by_its_distinct_lines() {
+        let output = format!("running 3 tests\n{}test result: FAILED in parser_rejects_tabs\n", "test a ... ok\n".repeat(5000));
+        assert_eq!(indexed(&output), "running 3 tests\ntest a ... ok\ntest result: FAILED in parser_rejects_tabs");
+    }
+
+    #[test]
+    fn a_long_varied_output_is_indexed_by_its_start_and_end() {
+        let output: String = (0..10_000).map(|line| format!("line ✓ {line}\n")).collect();
+        let kept = indexed(&output);
+        assert!(kept.len() <= INDEXED_BYTES + 8, "{} bytes", kept.len());
+        assert!(kept.starts_with("line ✓ 0\n"));
+        assert!(kept.ends_with("line ✓ 9999"));
+        let call =
+            Entry::ToolCall { id: "1".into(), name: "Write".into(), input: serde_json::json!({ "content": output }), kind: None };
+        assert!(call.indexed_text().expect("a call's text").len() <= INDEXED_BYTES + 8);
+    }
 }

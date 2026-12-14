@@ -1,12 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import { type VirtualItem, useVirtualizer } from '@tanstack/react-virtual'
 import {
   type ComponentProps,
   type ReactNode,
   memo,
   type RefObject,
   Suspense,
+  createContext,
   lazy,
   useCallback,
   useContext,
@@ -18,6 +19,7 @@ import {
 } from 'react'
 import {
   api,
+  openThread,
   short,
   type CommentView,
   type AgentStatus,
@@ -29,10 +31,12 @@ import {
 } from '../api'
 import { isChat } from '../chats'
 import { CloudSession } from './Cloud'
-import { useTopic, useWarm } from '../bus'
+import { useTopic, useWarm, warm } from '../bus'
 import { readWhole } from '../diffParse'
+import { useDiffStats } from '../diffStats'
 import { useHideGit, useHideOthers, useShared } from '../hideGit'
 import { useHistory } from '../historyLoad'
+import { useShown } from '../pageLog'
 import { appHref, filePath } from '../permalink'
 import { keys, message } from '../query'
 import { ForkedNote, RevertedNote, UnrestorableNote } from './Unrestored'
@@ -91,6 +95,7 @@ import { AccessPanel, Approvals } from './Sandbox'
 import { CommentThread } from './CommentThread'
 import { CopyLink } from './CopyLink'
 import { DiffPanel } from './DiffPanel'
+import { RecordingNote } from './RecordingNote'
 import { DiffView } from './DiffView'
 import { FilesByStats } from './StatDiff'
 import { HandoffBody, OnlyHereNote } from './Handoff'
@@ -104,6 +109,7 @@ import { ShareDialog } from './ShareDialog'
 import { ArtifactCard, ShownImage } from './ArtifactCards'
 import { ArtifactActions, type Opened } from '../artifactActions'
 import { artifactsOf, shownImagesOf } from '../artifacts'
+import { Fold } from './Fold'
 import { CommandCard, ImageThumb, PlanSteps, ProposedPlan, QuestionCard, StepRow } from './ToolSteps'
 import { LiveQuestions } from '../liveQuestions'
 import { shown, unrecorded } from '../unrecorded'
@@ -159,8 +165,13 @@ function useFollow(scroll: RefObject<HTMLElement | null>, watched: RefObject<HTM
   useEffect(() => {
     const element = scroll.current
     if (!element || typeof ResizeObserver === 'undefined') return
+    // Only scrolling up leaves the bottom: rows growing as they're measured move the page down too (the browser's
+    // scroll anchoring), and that scroll arrives before the growth is seen here.
+    let top = element.scrollTop
     const onScroll = () => {
-      if (landed.current) atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 120
+      const near = element.scrollHeight - element.scrollTop - element.clientHeight < 120
+      if (landed.current) atBottom.current = element.scrollTop < top ? near : atBottom.current || near
+      top = element.scrollTop
     }
     element.addEventListener('scroll', onScroll, { passive: true })
     const grown = new ResizeObserver(() => {
@@ -398,20 +409,25 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
   const notification = entry.kind === 'user' ? taskNotification(entry.text) : null
   if (notification)
     return (
-      <details data-testid="task-notification" className="group/task rounded-md border border-line bg-elevated text-xs">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
-          <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
-          <span className="min-w-0 truncate">{notification.summary}</span>
-          {notification.status && notification.status !== 'completed' && (
-            <span className="text-danger">· {notification.status}</span>
-          )}
-        </summary>
+      <Fold
+        data-testid="task-notification"
+        className="group/task rounded-md border border-line bg-elevated text-xs"
+        summary={
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
+            <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/task:rotate-90" />
+            <span className="min-w-0 truncate">{notification.summary}</span>
+            {notification.status && notification.status !== 'completed' && (
+              <span className="text-danger">· {notification.status}</span>
+            )}
+          </summary>
+        }
+      >
         {notification.result && (
           <div className="border-t border-line-subtle px-3 py-2 text-sm">
             <Markdown text={notification.result} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   if (entry.kind === 'user')
     return (
@@ -425,18 +441,22 @@ function EntryText({ entry }: { entry: HistoryEntry }) {
     // `merged "title" from fork <id>: <summary>`, whose summary is Markdown that reads as such folded under the line.
     const [, said, summary] = /^([^:]*?from fork \S+): ([\s\S]+)$/.exec(entry.text) ?? [null, entry.text, null]
     return (
-      <details className="group/merge text-xs text-info">
-        <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
-          <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0">{said}</span>
-          {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
-        </summary>
+      <Fold
+        className="group/merge text-xs text-info"
+        summary={
+          <summary className={cx('flex items-center gap-1.5', summary ? 'cursor-pointer' : 'list-none')}>
+            <Icon name="merge" className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0">{said}</span>
+            {summary && <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/merge:rotate-90" />}
+          </summary>
+        }
+      >
         {summary && (
           <div className="mt-1.5 border-l-2 border-line pl-3 text-sm text-fg-1">
             <Markdown text={summary} />
           </div>
         )}
-      </details>
+      </Fold>
     )
   }
   if (entry.kind === 'thinking') return <p className="text-xs text-fg-2 italic whitespace-pre-wrap">{entry.text}</p>
@@ -461,16 +481,18 @@ function Thought({ entries, took, ...props }: EntryProps & { entries: HistoryEnt
   const verbose = useContext(TranscriptDetail) === 'verbose'
   const thoughts = useContext(ThoughtsOpen)
   return (
-    <details
+    <Fold
       key={`${verbose}-${thoughts.times}`}
       open={verbose || thoughts.open}
       data-testid="thought"
       className="group/think border-l-2 border-line pl-3 text-xs text-fg-2"
+      summary={
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-fg-1 max-md:min-h-11">
+          <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/think:rotate-90" />
+          {took ? `Thought for ${took}` : 'Thought'}
+        </summary>
+      }
     >
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-fg-1 max-md:min-h-11">
-        <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/think:rotate-90" />
-        {took ? `Thought for ${took}` : 'Thought'}
-      </summary>
       <div className="mt-1.5 flex flex-col gap-1.5">
         {entries.map((entry) => (
           <Entry key={entry.index} entry={entry} {...props}>
@@ -478,7 +500,7 @@ function Thought({ entries, took, ...props }: EntryProps & { entries: HistoryEnt
           </Entry>
         ))}
       </div>
-    </details>
+    </Fold>
   )
 }
 
@@ -613,20 +635,27 @@ function RunFold({
   }
   return (
     <div data-testid="run" className="rounded-md border border-line bg-elevated text-xs">
-      <details key={`${verbose}-${thoughts.times}`} open={open} data-testid="tools" className="group/tools">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
-          <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/tools:rotate-90" />
-          {/* A run that is so far only thoughts and the step under way is named by its thinking; the step shows below. */}
-          {current && steps.length === 1 ? (
-            <span className="min-w-0 truncate">{thought ? `Thought for ${thought}` : 'Thought'}</span>
-          ) : (
-            <>
-              <span className="min-w-0 truncate">{only ? stepLabel(only) : toolSummary(tools, live, 3)}</span>
-              {thought && <span className="shrink-0 text-fg-3">· thought for {thought}</span>}
-            </>
-          )}
-          {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
-        </summary>
+      <Fold
+        key={`${verbose}-${thoughts.times}`}
+        open={open}
+        data-testid="tools"
+        className="group/tools"
+        summary={
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11">
+            <Icon name="chevronRight" className="h-3 w-3 shrink-0 transition-transform group-open/tools:rotate-90" />
+            {/* A run that is so far only thoughts and the step under way is named by its thinking; the step shows below. */}
+            {current && steps.length === 1 ? (
+              <span className="min-w-0 truncate">{thought ? `Thought for ${thought}` : 'Thought'}</span>
+            ) : (
+              <>
+                <span className="min-w-0 truncate">{only ? stepLabel(only) : toolSummary(tools, live, 3)}</span>
+                {thought && <span className="shrink-0 text-fg-3">· thought for {thought}</span>}
+              </>
+            )}
+            {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
+          </summary>
+        }
+      >
         <div className="flex flex-col gap-1.5 border-t border-line-subtle px-3 py-2">
           {items.map((item) =>
             item.kind === 'thought' ? (
@@ -636,7 +665,7 @@ function RunFold({
             ),
           )}
         </div>
-      </details>
+      </Fold>
       {current && (
         <div className="flex flex-col gap-1.5 border-t border-line-subtle px-3 py-2">
           {led?.kind === 'thought' && (
@@ -970,6 +999,19 @@ function WaitingForContent({ thread }: { thread: string }) {
   )
 }
 
+/** Whether `element` has come into view; once it has, for good. */
+function useSeen(element: RefObject<HTMLElement | null>): boolean {
+  const [seen, setSeen] = useState(typeof IntersectionObserver === 'undefined')
+  useEffect(() => {
+    const at = element.current
+    if (seen || !at) return undefined
+    const watch = new IntersectionObserver(([entry]) => entry?.isIntersecting && setSeen(true))
+    watch.observe(at)
+    return () => watch.disconnect()
+  }, [element, seen])
+  return seen
+}
+
 /** Under a turn: what it did, in numbers, and what can be done from it (ADR 0029, 0031). */
 function TurnBar({
   thread,
@@ -992,13 +1034,12 @@ function TurnBar({
   const [hideGit] = useHideGit()
   const [hideOthers] = useHideOthers()
   const of = { turn: turn.number, hideGit, hideOthers }
-  // Counted from the files' stats; the lines are read only once asked for, and file by file when too many.
-  const stats = useQuery({
-    queryKey: settled ? keys.settledTurnStats(thread, of) : keys.diffStats(thread, of),
-    queryFn: () => api.diffStats(thread, of),
-    staleTime: Infinity,
-  })
-  const files = stats.data ?? null
+  // Counted from the files' stats; the lines are read only once asked for, and file by file when too many. Only once
+  // in view: the rows drawn above the screen asked for theirs too, and a turn of thousands of files takes the daemon a
+  // third of a second to count.
+  const bar = useRef<HTMLDivElement>(null)
+  const stats = useDiffStats({ thread, spec: of, settled }, useSeen(bar))
+  const files = stats.data?.totals ?? null
   const whole = files !== null && readWhole(files)
   const diff = useQuery({
     queryKey: settled ? keys.settledTurnDiff(thread, of) : keys.diff(thread, of),
@@ -1012,7 +1053,7 @@ function TurnBar({
   const facts = [
     `turn ${turn.number}`,
     tools > 0 && `${tools} tool ${tools === 1 ? 'call' : 'calls'}`,
-    files && files.length > 0 && `${files.length} ${files.length === 1 ? 'file' : 'files'}`,
+    files && files.files > 0 && `${files.files.toLocaleString()} ${files.files === 1 ? 'file' : 'files'}`,
   ].filter(Boolean)
   const forkHere = () =>
     api.fork(thread, turn.number).then(
@@ -1033,23 +1074,20 @@ function TurnBar({
     )
   const ghost = cx(buttonClass('ghost', 'sm'), 'font-normal')
   return (
-    <div className="flex flex-col gap-2">
+    <div ref={bar} className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-2">
         <span className="font-mono text-2xs">
           {facts.join(' · ')}
-          {files && files.length > 0 && (
+          {files && files.files > 0 && !stats.data?.counting && (
             <>
               {' · '}
-              <Counts
-                added={files.reduce((sum, file) => sum + file.added, 0)}
-                removed={files.reduce((sum, file) => sum + file.removed, 0)}
-              />
+              <Counts added={files.added} removed={files.removed} />
             </>
           )}
           {took && <> · {took}</>}
           {row.tokens > 0 && <> · {tokens(row.tokens)} tokens</>}
         </span>
-        {files && files.length > 0 && (
+        {files && files.files > 0 && (
           <button
             type="button"
             aria-label={`${open ? 'hide' : 'show'} what turn ${turn.number} changed`}
@@ -1116,7 +1154,7 @@ function TurnBar({
         </span>
       </div>
       {open && whole && diff.data !== undefined && <DiffView text={diff.data} viewFiles={thread} />}
-      {open && files !== null && !whole && <FilesByStats thread={thread} stats={files} of={of} />}
+      {open && files !== null && !whole && <FilesByStats thread={thread} of={of} settled={settled} />}
     </div>
   )
 }
@@ -1216,6 +1254,12 @@ function sinceWrote(pieces: Piece[], tasks: Tasks) {
 /** `running`: the turn is still under way, so it has no totals or actions yet. `last`: no turn follows it yet.
  * `onUnfold` shows what a fork inherited. Drawn again only when what it holds changed: rows scroll into view, and an
  * agent's words stream in, far more often than a row's own entries change. */
+/**
+ * Whether the thread's turns are still being read. A finished turn folds its work by them (ADR 0049); until they're in,
+ * it folds all the same, rather than draw every message of its work, parsing their Markdown, to fold it a moment later.
+ */
+const TurnsPending = createContext(false)
+
 const TranscriptRow = memo(function TranscriptRow({
   row,
   running = false,
@@ -1229,6 +1273,7 @@ const TranscriptRow = memo(function TranscriptRow({
   const grouping = useContext(TranscriptGrouping)
   const verbose = useContext(TranscriptDetail) === 'verbose'
   const thoughts = useContext(ThoughtsOpen)
+  const turnsPending = useContext(TurnsPending)
   if (row.kind === 'origin')
     return <OriginDivider origin={row.origin} thread={row.thread} folded={row.folded} onUnfold={onUnfold} />
   if (row.kind === 'compaction') {
@@ -1270,7 +1315,7 @@ const TranscriptRow = memo(function TranscriptRow({
   const rewound = row.prompt?.rewound ?? row.entries.some((entry) => entry.rewound)
   // Grouped by turn, a finished turn's work folds under one line, leaving its last reply showing (ADR 0049).
   const last = pieces.findLastIndex((piece) => piece.kind === 'entry' && piece.entry.kind === 'assistant')
-  const folded = grouping === 'turn' && !running && Boolean(row.turn) && last >= 0 && pieces.length > 1
+  const folded = grouping === 'turn' && !running && (Boolean(row.turn) || turnsPending) && last >= 0 && pieces.length > 1
   // A subagent or background command stays in sight while it runs; once done it folds with the rest of the work.
   const runs = (piece: Piece) => {
     if (piece.kind !== 'step' || !tasked(piece.step, tasks)) return false
@@ -1322,23 +1367,25 @@ const TranscriptRow = memo(function TranscriptRow({
         )}
         {folded ? (
           <>
-            <details
+            <Fold
               key={`${verbose}-${thoughts.times}`}
               open={verbose || (thoughts.open && row.entries.some((entry) => entry.kind === 'thinking'))}
               data-testid="worked"
               className="group/worked text-xs text-fg-2"
+              summary={
+                <summary className="cursor-pointer list-none hover:text-fg-1 max-md:min-h-11">
+                  <Icon
+                    name="chevronRight"
+                    className="mr-1.5 inline h-3 w-3 align-[-1px] transition-transform group-open/worked:rotate-90"
+                  />
+                  <span className="text-fg-1">{worked ? `Worked for ${worked}` : 'Worked'}</span> ·{' '}
+                  {toolSummary(row.entries, false, 2)}
+                  {failedIn(row.entries) > 0 && <span className="text-danger"> · {failedIn(row.entries)} failed on the way</span>}
+                </summary>
+              }
             >
-              <summary className="cursor-pointer list-none hover:text-fg-1 max-md:min-h-11">
-                <Icon
-                  name="chevronRight"
-                  className="mr-1.5 inline h-3 w-3 align-[-1px] transition-transform group-open/worked:rotate-90"
-                />
-                <span className="text-fg-1">{worked ? `Worked for ${worked}` : 'Worked'}</span> ·{' '}
-                {toolSummary(row.entries, false, 2)}
-                {failedIn(row.entries) > 0 && <span className="text-danger"> · {failedIn(row.entries)} failed on the way</span>}
-              </summary>
               <div className="mt-3 flex flex-col gap-3.5 border-l-2 border-line pl-3 text-sm text-fg-1">{work.map(drawn)}</div>
-            </details>
+            </Fold>
             {reply.map(drawn)}
           </>
         ) : activity.length > 0 ? (
@@ -1849,6 +1896,22 @@ interface HistoryControls {
  * The history, a row at a time as it scrolls into view. Its own component, so scrolling, which draws it at each new
  * offset, draws neither the page nor the panel beside it.
  */
+/** How many threads' row sizes are kept for when they're opened again. */
+const SIZED_THREADS = 30
+const SIZES = new Map<string, VirtualItem[]>()
+
+/** Thread `thread`'s rows as last measured, by their keys: opened again, its rows are laid out where they'll stay rather
+ * than at a guess, measured, moved and measured again. */
+function keepSizes(thread: string, sizes: VirtualItem[]) {
+  SIZES.delete(thread)
+  if (sizes.length === 0) return
+  SIZES.set(thread, sizes)
+  for (const [oldest] of SIZES) {
+    if (SIZES.size <= SIZED_THREADS) break
+    SIZES.delete(oldest)
+  }
+}
+
 const HistoryList = memo(function HistoryList({
   thread,
   rows,
@@ -1898,7 +1961,11 @@ const HistoryList = memo(function HistoryList({
     estimateSize: () => 96,
     overscan: 6,
     scrollMargin: list.current?.offsetTop ?? 0,
+    initialMeasurementsCache: SIZES.get(thread),
   })
+  const sized = useRef(virtual)
+  sized.current = virtual
+  useEffect(() => () => keepSizes(thread, sized.current.takeSnapshot()), [thread])
   const scrollTo = useCallback((row: number) => virtual.scrollToIndex(row, { align: 'center' }), [virtual])
   // The column that scrolls is the page's, an element above this one, whose ref is set only after this list's own
   // layout effects ran: the list looks for it again once it's there, or a history already loaded drew no rows.
@@ -1924,6 +1991,11 @@ const HistoryList = memo(function HistoryList({
         following.current = true
         toEnd()
       },
+    }
+    // A cached query's `queryFn` keeps the thread view's closures, `controls` among them: left set, it kept the
+    // virtualizer and every row it measured, and through them the whole page, after the view was gone (#683).
+    return () => {
+      controls.current = null
     }
   }, [controls, toEnd])
   useEffect(() => {
@@ -2073,7 +2145,7 @@ function ThreadBody({
   const shared = useShared(thread)
   const hideOthers = hideOthersSetting && shared
   const statsOf = { base: '', hideGit, hideOthers }
-  const stats = useQuery({ queryKey: keys.diffStats(thread, statsOf), queryFn: () => api.diffStats(thread, statsOf) })
+  const stats = useDiffStats({ thread, spec: statsOf })
   const reloadComments = useCallback(() => queries.invalidateQueries({ queryKey: keys.comments(id) }), [queries, id])
   const summary = threads.data?.find((candidate) => candidate.id === thread)
   const askedHere = askedIn(useAsks(), thread)
@@ -2301,11 +2373,8 @@ function ThreadBody({
   const anchor = anchorNamed ?? NO_ANCHOR
   const unfold = useCallback(() => setUnfolded(thread), [thread])
   const codeComments = (comments.data ?? []).filter((comment) => comment.location.at !== 'entry' && comment.location.at !== 'doc')
-  const files = stats.data ?? null
-  const totals = files && {
-    added: files.reduce((sum, file) => sum + file.added, 0),
-    removed: files.reduce((sum, file) => sum + file.removed, 0),
-  }
+  const counted = stats.data?.totals
+  const totals = counted && !stats.data?.counting ? { added: counted.added, removed: counted.removed } : null
   const allComments = comments.data ?? NO_COMMENTS
   const entryProps = useMemo<EntryProps>(
     () => ({
@@ -2394,273 +2463,276 @@ function ThreadBody({
           <SessionLive.Provider value={live}>
             <TranscriptDetail.Provider value={detail}>
               <TranscriptGrouping.Provider value={grouping}>
-                <ThoughtsOpen.Provider value={thoughts}>
-                  <LiveTool.Provider value={liveTool}>
-                    <LiveThought.Provider value={thoughtCarded ? agent.thinking : ''}>
-                      <LiveQuestions.Provider value={liveQuestions}>
-                        <Page
-                          flush
-                          label="thread"
-                          inspectorLabel="thread details"
-                          inspectorWidth={480}
-                          columnRef={column}
-                          sheet={{
-                            open: sheet,
-                            onClose: () => setSheet(false),
-                            bare: file !== null || (tab === 'artifacts' && opened !== null),
-                          }}
-                          full={full && file === null && tab === 'artifacts' && opened !== null}
-                          inspector={
-                            (panel || sheet) &&
-                            (file ? (
-                              <Suspense fallback={null}>
-                                <FileViewer
-                                  key={`${file.link.path}#${file.times}`}
-                                  thread={thread}
-                                  repo={repo}
-                                  file={file.link}
-                                  onOpen={openFile}
-                                  back={backTo}
-                                  onBack={closeFile}
-                                  onClose={closeFilePanel}
-                                />
-                              </Suspense>
-                            ) : tab === 'artifacts' && opened ? (
-                              <Suspense fallback={null}>
-                                <ArtifactViewer
-                                  thread={thread}
-                                  groups={groups}
-                                  opened={opened}
-                                  onOpen={openArtifact}
-                                  onBack={backFromArtifact}
-                                  onClose={closeArtifactPanel}
-                                  full={full}
-                                  onFull={toggleFull}
-                                  comments={allComments}
-                                  onCommentsChanged={reloadComments}
-                                  phone={!desktop}
-                                />
-                              </Suspense>
-                            ) : (
-                              <div className="flex flex-col [--sticky-top:3rem]">
-                                <div ref={stickyInspectorBar} className="sticky top-0 z-10 flex shrink-0 flex-col bg-bg">
-                                  <div className="flex min-h-12 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1.5">
-                                    <Tabs
-                                      label="inspector"
-                                      tabs={[
-                                        ...(designTitle ? [{ id: 'design' as const, label: designTitle }] : []),
-                                        {
-                                          id: 'changes',
-                                          label: (
-                                            <>
-                                              {isChat(summary?.repo) ? 'Files' : 'Changes'}{' '}
-                                              {totals && (totals.added > 0 || totals.removed > 0) && (
-                                                <Counts added={totals.added} removed={totals.removed} />
-                                              )}
-                                              {files && files.length > 0 && (
-                                                <span
-                                                  className="font-mono text-2xs font-normal text-fg-2"
-                                                  title={`${files.length} ${files.length === 1 ? 'file' : 'files'}`}
-                                                >
-                                                  · {files.length}
-                                                </span>
-                                              )}
-                                            </>
-                                          ),
-                                        },
-                                        ...(groups.length > 0 || images.length > 0
-                                          ? [
-                                              {
-                                                id: 'artifacts' as const,
-                                                label: (
-                                                  <>
-                                                    Artifacts{' '}
-                                                    <span className="font-mono text-2xs text-accent-fg">
-                                                      {groups.length + images.length}
-                                                    </span>
-                                                  </>
-                                                ),
-                                              },
-                                            ]
-                                          : []),
-                                        { id: 'details', label: 'Details' },
-                                      ]}
-                                      value={tab}
-                                      onChange={setTab}
-                                    />
-                                    {tab === 'changes' && <span ref={setDiffOptions} className="ml-auto flex items-center" />}
-                                    {tab === 'changes' && roomy && (
-                                      <Button
-                                        variant="ghost"
-                                        aria-label="Expand the review"
-                                        onClick={openReview}
-                                        title="The changes across the page, to review (⇧D)"
-                                      >
-                                        <Icon name="expand" className="h-4 w-4" />
-                                      </Button>
+                <TurnsPending.Provider value={turns.isPending}>
+                  <ThoughtsOpen.Provider value={thoughts}>
+                    <LiveTool.Provider value={liveTool}>
+                      <LiveThought.Provider value={thoughtCarded ? agent.thinking : ''}>
+                        <LiveQuestions.Provider value={liveQuestions}>
+                          <Page
+                            flush
+                            label="thread"
+                            inspectorLabel="thread details"
+                            inspectorWidth={480}
+                            columnRef={column}
+                            sheet={{
+                              open: sheet,
+                              onClose: () => setSheet(false),
+                              bare: file !== null || (tab === 'artifacts' && opened !== null),
+                            }}
+                            full={full && file === null && tab === 'artifacts' && opened !== null}
+                            inspector={
+                              (panel || sheet) &&
+                              (file ? (
+                                <Suspense fallback={null}>
+                                  <FileViewer
+                                    key={`${file.link.path}#${file.times}`}
+                                    thread={thread}
+                                    repo={repo}
+                                    file={file.link}
+                                    onOpen={openFile}
+                                    back={backTo}
+                                    onBack={closeFile}
+                                    onClose={closeFilePanel}
+                                  />
+                                </Suspense>
+                              ) : tab === 'artifacts' && opened ? (
+                                <Suspense fallback={null}>
+                                  <ArtifactViewer
+                                    thread={thread}
+                                    groups={groups}
+                                    opened={opened}
+                                    onOpen={openArtifact}
+                                    onBack={backFromArtifact}
+                                    onClose={closeArtifactPanel}
+                                    full={full}
+                                    onFull={toggleFull}
+                                    comments={allComments}
+                                    onCommentsChanged={reloadComments}
+                                    phone={!desktop}
+                                  />
+                                </Suspense>
+                              ) : (
+                                <div className="flex flex-col [--sticky-top:3rem]">
+                                  <div ref={stickyInspectorBar} className="sticky top-0 z-10 flex shrink-0 flex-col bg-bg">
+                                    <div className="flex min-h-12 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1.5">
+                                      <Tabs
+                                        label="inspector"
+                                        tabs={[
+                                          ...(designTitle ? [{ id: 'design' as const, label: designTitle }] : []),
+                                          {
+                                            id: 'changes',
+                                            label: (
+                                              <>
+                                                {isChat(summary?.repo) ? 'Files' : 'Changes'}{' '}
+                                                {totals && (totals.added > 0 || totals.removed > 0) && (
+                                                  <Counts added={totals.added} removed={totals.removed} />
+                                                )}
+                                                {counted && counted.files > 0 && (
+                                                  <span
+                                                    className="font-mono text-2xs font-normal text-fg-2"
+                                                    title={`${counted.files} ${counted.files === 1 ? 'file' : 'files'}`}
+                                                  >
+                                                    · {counted.files.toLocaleString()}
+                                                  </span>
+                                                )}
+                                              </>
+                                            ),
+                                          },
+                                          ...(groups.length > 0 || images.length > 0
+                                            ? [
+                                                {
+                                                  id: 'artifacts' as const,
+                                                  label: (
+                                                    <>
+                                                      Artifacts{' '}
+                                                      <span className="font-mono text-2xs text-accent-fg">
+                                                        {groups.length + images.length}
+                                                      </span>
+                                                    </>
+                                                  ),
+                                                },
+                                              ]
+                                            : []),
+                                          { id: 'details', label: 'Details' },
+                                        ]}
+                                        value={tab}
+                                        onChange={setTab}
+                                      />
+                                      {tab === 'changes' && <span ref={setDiffOptions} className="ml-auto flex items-center" />}
+                                      {tab === 'changes' && roomy && (
+                                        <Button
+                                          variant="ghost"
+                                          aria-label="Expand the review"
+                                          onClick={openReview}
+                                          title="The changes across the page, to review (⇧D)"
+                                        >
+                                          <Icon name="expand" className="h-4 w-4" />
+                                        </Button>
+                                      )}
+                                    </div>
+                                    {/* What the diff compares, under the tabs, when it isn't the whole thread; filled by the diff. */}
+                                    {tab === 'changes' && (
+                                      <div
+                                        ref={setDiffCompared}
+                                        className="flex min-h-10 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1 text-xs text-fg-2 empty:hidden"
+                                      />
                                     )}
                                   </div>
-                                  {/* What the diff compares, under the tabs, when it isn't the whole thread; filled by the diff. */}
-                                  {tab === 'changes' && (
-                                    <div
-                                      ref={setDiffCompared}
-                                      className="flex min-h-10 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1 text-xs text-fg-2 empty:hidden"
+                                  {tab === 'design' ? (
+                                    <Suspense fallback={null}>
+                                      <ThreadDesignPanel thread={thread} working={busy} />
+                                    </Suspense>
+                                  ) : tab === 'artifacts' ? (
+                                    <Suspense fallback={null}>
+                                      <ArtifactList
+                                        thread={thread}
+                                        groups={groups}
+                                        images={images}
+                                        onOpen={(id) => openArtifact(id)}
+                                      />
+                                    </Suspense>
+                                  ) : tab === 'details' ? (
+                                    <Details
+                                      thread={thread}
+                                      summary={summary}
+                                      total={total}
+                                      threads={threads.data ?? []}
+                                      agent={agent}
+                                      codeComments={codeComments}
+                                      anchor={anchor}
+                                      onChanged={reloadComments}
+                                      onCommentLines={() => setTab('changes')}
                                     />
+                                  ) : (
+                                    <div className="px-4 py-4">
+                                      <Unwritten thread={thread} />
+                                      <WaitingNote thread={thread} onShow={() => setTab('details')} />
+                                      <OnlyHereNote thread={thread} onShow={() => setTab('details')} />
+                                      <RecordingNote thread={thread} />
+                                      <DiffPanel
+                                        thread={thread}
+                                        onCommented={reloadComments}
+                                        agent={agent?.agent}
+                                        working={busy}
+                                        wide
+                                        optionsIn={diffOptions}
+                                        comparedIn={diffCompared}
+                                      />
+                                    </div>
                                   )}
                                 </div>
-                                {tab === 'design' ? (
-                                  <Suspense fallback={null}>
-                                    <ThreadDesignPanel thread={thread} working={busy} />
-                                  </Suspense>
-                                ) : tab === 'artifacts' ? (
-                                  <Suspense fallback={null}>
-                                    <ArtifactList
-                                      thread={thread}
-                                      groups={groups}
-                                      images={images}
-                                      onOpen={(id) => openArtifact(id)}
-                                    />
-                                  </Suspense>
-                                ) : tab === 'details' ? (
-                                  <Details
+                              ))
+                            }
+                          >
+                            <ThreadHeader
+                              thread={thread}
+                              summary={summary}
+                              people={people}
+                              changes={totals}
+                              panelOpen={panel && desktop}
+                              waiting={agent?.state === 'awaiting_input' || agent?.state === 'awaiting_permission'}
+                              onChanges={showChanges}
+                            />
+                            <div className="mx-auto flex w-full max-w-(--read-width) flex-1 flex-col px-4 [--sticky-top:3rem] md:px-6">
+                              {askedHere && (
+                                <div className="pt-3">
+                                  <AskedNote ask={askedHere} />
+                                </div>
+                              )}
+                              {summary?.cloud && (
+                                <div className="pt-3">
+                                  <CloudSession thread={summary} />
+                                </div>
+                              )}
+                              <HistoryList
+                                thread={thread}
+                                rows={rows}
+                                complete={start === 0 && entries.length >= total}
+                                atEnd={start + entries.length >= total}
+                                start={start}
+                                loadingEarlier={loadingEarlier}
+                                onEarlier={onEarlier}
+                                running={turnRunning}
+                                entryProps={entryProps}
+                                scroll={scroll}
+                                below={below}
+                                hash={named}
+                                anchor={anchorNamed}
+                                onUnfold={unfold}
+                                controls={list}
+                              />
+                              <div ref={below} className="flex flex-col gap-3 pt-2 pb-4">
+                                {waitingPrompts.map((item) => (
+                                  <SendingPrompt key={item.id} item={item} />
+                                ))}
+                                {agent?.waiting_steers?.map((text, index) => (
+                                  <WaitingSteer key={`${index} ${text}`} thread={thread} text={text} />
+                                ))}
+                                {agent?.sign_in && <SignInCard thread={thread} asked={agent.sign_in} agent={agent.agent} />}
+                                {agent?.permissions.map((asked, index) => (
+                                  <PermissionCard
+                                    key={asked.id}
                                     thread={thread}
-                                    summary={summary}
-                                    total={total}
-                                    threads={threads.data ?? []}
-                                    agent={agent}
-                                    codeComments={codeComments}
-                                    anchor={anchor}
-                                    onChanged={reloadComments}
-                                    onCommentLines={() => setTab('changes')}
+                                    asked={asked}
+                                    agent={agent.agent}
+                                    first={index === 0}
                                   />
-                                ) : (
-                                  <div className="px-4 py-4">
-                                    <Unwritten thread={thread} />
-                                    <WaitingNote thread={thread} onShow={() => setTab('details')} />
-                                    <OnlyHereNote thread={thread} onShow={() => setTab('details')} />
-                                    <DiffPanel
-                                      thread={thread}
-                                      onCommented={reloadComments}
-                                      agent={agent?.agent}
-                                      working={busy}
-                                      wide
-                                      optionsIn={diffOptions}
-                                      comparedIn={diffCompared}
-                                    />
-                                  </div>
+                                ))}
+                                {agent?.escalations?.map((asked, index) => (
+                                  <EscalationCard
+                                    key={asked.id}
+                                    thread={thread}
+                                    asked={asked}
+                                    agent={agent.agent}
+                                    first={index === 0 && agent.permissions.length === 0}
+                                  />
+                                ))}
+                                <Approvals thread={thread} />
+                                {agent?.state === 'awaiting_input' && (
+                                  <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
+                                )}
+                                {agent && (
+                                  <AgentTail
+                                    status={agent}
+                                    thoughtShown={thoughtCarded}
+                                    onCancel={() =>
+                                      void api.cancelTurn(thread).catch((failure: unknown) => toast(message(failure), 'danger'))
+                                    }
+                                  />
                                 )}
                               </div>
-                            ))
-                          }
-                        >
-                          <ThreadHeader
-                            thread={thread}
-                            summary={summary}
-                            people={people}
-                            changes={totals}
-                            panelOpen={panel && desktop}
-                            waiting={agent?.state === 'awaiting_input' || agent?.state === 'awaiting_permission'}
-                            onChanges={showChanges}
-                          />
-                          <div className="mx-auto flex w-full max-w-(--read-width) flex-1 flex-col px-4 [--sticky-top:3rem] md:px-6">
-                            {askedHere && (
-                              <div className="pt-3">
-                                <AskedNote ask={askedHere} />
-                              </div>
-                            )}
-                            {summary?.cloud && (
-                              <div className="pt-3">
-                                <CloudSession thread={summary} />
-                              </div>
-                            )}
-                            <HistoryList
-                              thread={thread}
-                              rows={rows}
-                              complete={start === 0 && entries.length >= total}
-                              atEnd={start + entries.length >= total}
-                              start={start}
-                              loadingEarlier={loadingEarlier}
-                              onEarlier={onEarlier}
-                              running={turnRunning}
-                              entryProps={entryProps}
-                              scroll={scroll}
-                              below={below}
-                              hash={named}
-                              anchor={anchorNamed}
-                              onUnfold={unfold}
-                              controls={list}
-                            />
-                            <div ref={below} className="flex flex-col gap-3 pt-2 pb-4">
-                              {waitingPrompts.map((item) => (
-                                <SendingPrompt key={item.id} item={item} />
-                              ))}
-                              {agent?.waiting_steers?.map((text, index) => (
-                                <WaitingSteer key={`${index} ${text}`} thread={thread} text={text} />
-                              ))}
-                              {agent?.sign_in && <SignInCard thread={thread} asked={agent.sign_in} agent={agent.agent} />}
-                              {agent?.permissions.map((asked, index) => (
-                                <PermissionCard
-                                  key={asked.id}
-                                  thread={thread}
-                                  asked={asked}
-                                  agent={agent.agent}
-                                  first={index === 0}
-                                />
-                              ))}
-                              {agent?.escalations?.map((asked, index) => (
-                                <EscalationCard
-                                  key={asked.id}
-                                  thread={thread}
-                                  asked={asked}
-                                  agent={agent.agent}
-                                  first={index === 0 && agent.permissions.length === 0}
-                                />
-                              ))}
-                              <Approvals thread={thread} />
-                              {agent?.state === 'awaiting_input' && (
-                                <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
-                              )}
-                              {agent && (
-                                <AgentTail
-                                  status={agent}
-                                  thoughtShown={thoughtCarded}
-                                  onCancel={() =>
-                                    void api.cancelTurn(thread).catch((failure: unknown) => toast(message(failure), 'danger'))
+                              <div className="sticky bottom-0 z-10 mt-auto bg-bg pt-1 pb-3 before:pointer-events-none before:absolute before:inset-x-0 before:-top-6 before:h-6 before:bg-gradient-to-t before:from-bg before:to-transparent md:pb-5">
+                                <ThreadSnow
+                                  quiet={
+                                    agent?.state !== 'working' &&
+                                    agent?.state !== 'starting' &&
+                                    pending.text === '' &&
+                                    waitingPrompts.length === 0
                                   }
                                 />
-                              )}
-                            </div>
-                            <div className="sticky bottom-0 z-10 mt-auto bg-bg pt-1 pb-3 before:pointer-events-none before:absolute before:inset-x-0 before:-top-6 before:h-6 before:bg-gradient-to-t before:from-bg before:to-transparent md:pb-5">
-                              <ThreadSnow
-                                quiet={
-                                  agent?.state !== 'working' &&
-                                  agent?.state !== 'starting' &&
-                                  pending.text === '' &&
-                                  waitingPrompts.length === 0
-                                }
-                              />
-                              <div className="mb-2 flex flex-col gap-2 empty:hidden">
-                                <RunningStrip labels={taskLabels} />
-                                <AskStrip thread={thread} />
+                                <div className="mb-2 flex flex-col gap-2 empty:hidden">
+                                  <RunningStrip labels={taskLabels} />
+                                  <AskStrip thread={thread} />
+                                </div>
+                                <ThreadComposer
+                                  thread={thread}
+                                  status={agent}
+                                  heard={heard}
+                                  preset={preset}
+                                  onPreset={setPreset}
+                                  lastPrompt={lastPrompt}
+                                  onPeople={setPeople}
+                                  onSent={() => list.current?.follow()}
+                                  onSending={(text, files) => addSending(thread, text, files, total)}
+                                />
                               </div>
-                              <ThreadComposer
-                                thread={thread}
-                                status={agent}
-                                heard={heard}
-                                preset={preset}
-                                onPreset={setPreset}
-                                lastPrompt={lastPrompt}
-                                onPeople={setPeople}
-                                onSent={() => list.current?.follow()}
-                                onSending={(text, files) => addSending(thread, text, files, total)}
-                              />
                             </div>
-                          </div>
-                        </Page>
-                      </LiveQuestions.Provider>
-                    </LiveThought.Provider>
-                  </LiveTool.Provider>
-                </ThoughtsOpen.Provider>
+                          </Page>
+                        </LiveQuestions.Provider>
+                      </LiveThought.Provider>
+                    </LiveTool.Provider>
+                  </ThoughtsOpen.Provider>
+                </TurnsPending.Provider>
               </TranscriptGrouping.Provider>
             </TranscriptDetail.Provider>
           </SessionLive.Provider>
@@ -2686,8 +2758,17 @@ export function ThreadView({ id }: { id: string }) {
   const full = short ? threads.data?.find((thread) => thread.id.endsWith(id))?.id : id
   const history = useHistory(short && threads.isPending ? null : (full ?? id))
   useTopic('threads')
-  useWarm(history.data?.thread ?? null)
-  useTopic(history.data ? `thread:${history.data.thread}` : null)
+  // Subscribed before its reads go out, once its full id is known, so none of them needs reading again for what
+  // changed before the subscription (#682).
+  const subscribed = history.data?.thread ?? full ?? null
+  // A thread not kept current while away is read as it opens in one answer per side, rather than a read per part
+  // (ADR 0195). Before `useWarm`, which stops keeping it warm once shown.
+  useEffect(() => {
+    if (subscribed && !warm.has(subscribed)) openThread(subscribed)
+  }, [subscribed])
+  useWarm(subscribed)
+  useTopic(subscribed ? `thread:${subscribed}` : null)
+  useShown('thread', history.data?.thread ?? null, history.data !== undefined, true)
   if (history.error) return <p className="p-6 text-danger">{message(history.error)}</p>
   if (!history.data)
     return (

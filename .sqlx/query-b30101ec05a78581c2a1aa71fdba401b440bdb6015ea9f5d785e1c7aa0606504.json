@@ -1,0 +1,122 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT family_id, delta, thread_id, time_ms, kind, turn, text, other, mr FROM graph_events\n         WHERE hex(thread_id) IN (SELECT value FROM json_each(?1))\n           AND (?2 IS NULL OR kind IN (SELECT value FROM json_each(?2)))\n           AND (?3 IS NULL OR time_ms < ?3)\n         ORDER BY time_ms DESC, delta DESC\n         LIMIT ?4",
+  "describe": {
+    "columns": [
+      {
+        "name": "family_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "family_id"
+          }
+        }
+      },
+      {
+        "name": "delta",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "delta"
+          }
+        }
+      },
+      {
+        "name": "thread_id",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "time_ms",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "time_ms"
+          }
+        }
+      },
+      {
+        "name": "kind",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "turn",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "name": "text",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "name": "other",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "other"
+          }
+        }
+      },
+      {
+        "name": "mr",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "graph_events",
+            "name": "mr"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "b30101ec05a78581c2a1aa71fdba401b440bdb6015ea9f5d785e1c7aa0606504"
+}

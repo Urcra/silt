@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO family_digests (family_id, version, indexed_seq, digest) VALUES (?, ?, ?, ?)\n         ON CONFLICT (family_id) DO UPDATE SET\n             version = excluded.version, indexed_seq = MAX(indexed_seq, excluded.indexed_seq), digest = excluded.digest",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "92d70fd91b436821769e12edca3face40979a3d59d482b2030c1eafc3a79029e"
+}

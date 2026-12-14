@@ -1,0 +1,1826 @@
+{
+  "format": 1,
+  "decoded": {
+    "families": 1164,
+    "of_families": 1164,
+    "deltas": 1162824
+  },
+  "store": {
+    "database_bytes": 8427753472,
+    "delta_chunk_bytes": 5064012600,
+    "delta_row_bytes": 1554863532,
+    "snapshot_bytes": 143403892,
+    "digest_bytes": 5204423,
+    "file_states": 239527,
+    "file_state_bytes": 417256687,
+    "small_blobs": 4828,
+    "small_blob_bytes": 13087192,
+    "blobs": 0,
+    "blob_bytes": 0,
+    "search_rows": 215202
+  },
+  "counts": {
+    "projects": 15,
+    "clones": 15,
+    "threads": 1168,
+    "deleted_threads": 0,
+    "threads_without_project": 236,
+    "chats": 13,
+    "memory_threads": 16,
+    "families": 1164,
+    "forked_families": 3,
+    "forks": 4,
+    "merges": 0,
+    "merge_requests": 0,
+    "artifacts": 0,
+    "checkouts": 45,
+    "managed_checkouts": 0,
+    "sessions": 30,
+    "imports": 1120,
+    "claude_families": 1117,
+    "acp_families": 26,
+    "other_agent_families": 3
+  },
+  "families": {
+    "deltas": {
+      "count": 1164,
+      "sum": 1162824,
+      "min": 0,
+      "p50": 137,
+      "p90": 547,
+      "p99": 4990,
+      "max": 417306,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 9
+        },
+        {
+          "upto": 8,
+          "count": 2
+        },
+        {
+          "upto": 16,
+          "count": 5
+        },
+        {
+          "upto": 32,
+          "count": 13
+        },
+        {
+          "upto": 64,
+          "count": 24
+        },
+        {
+          "upto": 128,
+          "count": 478
+        },
+        {
+          "upto": 256,
+          "count": 390
+        },
+        {
+          "upto": 512,
+          "count": 107
+        },
+        {
+          "upto": 1024,
+          "count": 97
+        },
+        {
+          "upto": 2048,
+          "count": 23
+        },
+        {
+          "upto": 4096,
+          "count": 3
+        },
+        {
+          "upto": 8192,
+          "count": 3
+        },
+        {
+          "upto": 16384,
+          "count": 1
+        },
+        {
+          "upto": 32768,
+          "count": 4
+        },
+        {
+          "upto": 65536,
+          "count": 2
+        },
+        {
+          "upto": 131072,
+          "count": 1
+        },
+        {
+          "upto": 262144,
+          "count": 1
+        },
+        {
+          "upto": 524288,
+          "count": 1
+        }
+      ]
+    },
+    "stored_bytes": {
+      "count": 1164,
+      "sum": 6618876132,
+      "min": 0,
+      "p50": 653446,
+      "p90": 2390335,
+      "p99": 19206266,
+      "max": 2554416479,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 1
+        },
+        {
+          "upto": 128,
+          "count": 8
+        },
+        {
+          "upto": 2048,
+          "count": 3
+        },
+        {
+          "upto": 8192,
+          "count": 3
+        },
+        {
+          "upto": 16384,
+          "count": 4
+        },
+        {
+          "upto": 32768,
+          "count": 3
+        },
+        {
+          "upto": 65536,
+          "count": 2
+        },
+        {
+          "upto": 131072,
+          "count": 5
+        },
+        {
+          "upto": 262144,
+          "count": 26
+        },
+        {
+          "upto": 524288,
+          "count": 279
+        },
+        {
+          "upto": 1048576,
+          "count": 555
+        },
+        {
+          "upto": 2097152,
+          "count": 136
+        },
+        {
+          "upto": 4194304,
+          "count": 70
+        },
+        {
+          "upto": 8388608,
+          "count": 35
+        },
+        {
+          "upto": 16777216,
+          "count": 21
+        },
+        {
+          "upto": 33554432,
+          "count": 7
+        },
+        {
+          "upto": 67108864,
+          "count": 1
+        },
+        {
+          "upto": 268435456,
+          "count": 1
+        },
+        {
+          "upto": 536870912,
+          "count": 1
+        },
+        {
+          "upto": 1073741824,
+          "count": 1
+        },
+        {
+          "upto": 2147483648,
+          "count": 1
+        },
+        {
+          "upto": 4294967296,
+          "count": 1
+        }
+      ]
+    },
+    "snapshot_bytes": {
+      "count": 903,
+      "sum": 143403892,
+      "min": 1767,
+      "p50": 4513,
+      "p90": 18917,
+      "p99": 565063,
+      "max": 104024651,
+      "histogram": [
+        {
+          "upto": 2048,
+          "count": 6
+        },
+        {
+          "upto": 4096,
+          "count": 388
+        },
+        {
+          "upto": 8192,
+          "count": 299
+        },
+        {
+          "upto": 16384,
+          "count": 90
+        },
+        {
+          "upto": 32768,
+          "count": 81
+        },
+        {
+          "upto": 65536,
+          "count": 22
+        },
+        {
+          "upto": 131072,
+          "count": 4
+        },
+        {
+          "upto": 262144,
+          "count": 1
+        },
+        {
+          "upto": 524288,
+          "count": 2
+        },
+        {
+          "upto": 1048576,
+          "count": 3
+        },
+        {
+          "upto": 2097152,
+          "count": 1
+        },
+        {
+          "upto": 4194304,
+          "count": 3
+        },
+        {
+          "upto": 8388608,
+          "count": 1
+        },
+        {
+          "upto": 16777216,
+          "count": 1
+        },
+        {
+          "upto": 134217728,
+          "count": 1
+        }
+      ]
+    },
+    "snapshot_covers_percent": {
+      "count": 903,
+      "sum": 90261,
+      "min": 89,
+      "p50": 100,
+      "p90": 100,
+      "p99": 100,
+      "max": 100,
+      "histogram": [
+        {
+          "upto": 128,
+          "count": 903
+        }
+      ]
+    },
+    "threads": {
+      "count": 1164,
+      "sum": 1168,
+      "min": 1,
+      "p50": 1,
+      "p90": 1,
+      "p99": 1,
+      "max": 3,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 1161
+        },
+        {
+          "upto": 2,
+          "count": 2
+        },
+        {
+          "upto": 4,
+          "count": 1
+        }
+      ]
+    },
+    "files_edited": {
+      "count": 1164,
+      "sum": 16804,
+      "min": 0,
+      "p50": 0,
+      "p90": 0,
+      "p99": 9,
+      "max": 6044,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 1143
+        },
+        {
+          "upto": 2,
+          "count": 1
+        },
+        {
+          "upto": 4,
+          "count": 5
+        },
+        {
+          "upto": 8,
+          "count": 2
+        },
+        {
+          "upto": 16,
+          "count": 2
+        },
+        {
+          "upto": 32,
+          "count": 3
+        },
+        {
+          "upto": 128,
+          "count": 2
+        },
+        {
+          "upto": 256,
+          "count": 3
+        },
+        {
+          "upto": 8192,
+          "count": 3
+        }
+      ]
+    },
+    "mix": {
+      "user_lines": 2457,
+      "assistant_lines": 30426,
+      "tool_call_lines": 51034,
+      "tool_result_lines": 51066,
+      "other_lines": 160230,
+      "tool_calls": 51034,
+      "session_starts": 1142,
+      "turn_marks": 4920,
+      "other_conversation": 2834,
+      "dirs": 543,
+      "files": 1717,
+      "text_edits": 2872,
+      "inserted_bytes": 918242,
+      "deleted_chars": 204380,
+      "contents_set": 608,
+      "removes": 149,
+      "moves": 6,
+      "geneses": 909,
+      "commits": 0,
+      "other_git": 0,
+      "forks": 4,
+      "merges": 0,
+      "merge_requests": 0,
+      "comments": 0,
+      "page_writes": 0,
+      "leases": 0
+    },
+    "mix_line_bytes": {
+      "user": 36674234,
+      "assistant": 104789432,
+      "tool_call": 127295660,
+      "tool_result": 1160412081,
+      "other": 309945370
+    }
+  },
+  "lines": {
+    "user": {
+      "count": 2457,
+      "sum": 36674234,
+      "min": 12,
+      "p50": 3171,
+      "p90": 9299,
+      "p99": 19293,
+      "max": 24584588,
+      "histogram": [
+        {
+          "upto": 16,
+          "count": 30
+        },
+        {
+          "upto": 64,
+          "count": 17
+        },
+        {
+          "upto": 128,
+          "count": 66
+        },
+        {
+          "upto": 256,
+          "count": 66
+        },
+        {
+          "upto": 512,
+          "count": 33
+        },
+        {
+          "upto": 1024,
+          "count": 484
+        },
+        {
+          "upto": 2048,
+          "count": 168
+        },
+        {
+          "upto": 4096,
+          "count": 922
+        },
+        {
+          "upto": 8192,
+          "count": 90
+        },
+        {
+          "upto": 16384,
+          "count": 548
+        },
+        {
+          "upto": 32768,
+          "count": 21
+        },
+        {
+          "upto": 65536,
+          "count": 3
+        },
+        {
+          "upto": 131072,
+          "count": 3
+        },
+        {
+          "upto": 262144,
+          "count": 1
+        },
+        {
+          "upto": 524288,
+          "count": 3
+        },
+        {
+          "upto": 1048576,
+          "count": 1
+        },
+        {
+          "upto": 33554432,
+          "count": 1
+        }
+      ]
+    },
+    "assistant": {
+      "count": 30426,
+      "sum": 104789432,
+      "min": 50,
+      "p50": 2681,
+      "p90": 5901,
+      "p99": 17774,
+      "max": 65608,
+      "histogram": [
+        {
+          "upto": 64,
+          "count": 4
+        },
+        {
+          "upto": 128,
+          "count": 111
+        },
+        {
+          "upto": 256,
+          "count": 263
+        },
+        {
+          "upto": 512,
+          "count": 140
+        },
+        {
+          "upto": 1024,
+          "count": 31
+        },
+        {
+          "upto": 2048,
+          "count": 7320
+        },
+        {
+          "upto": 4096,
+          "count": 17092
+        },
+        {
+          "upto": 8192,
+          "count": 3790
+        },
+        {
+          "upto": 16384,
+          "count": 1311
+        },
+        {
+          "upto": 32768,
+          "count": 320
+        },
+        {
+          "upto": 65536,
+          "count": 43
+        },
+        {
+          "upto": 131072,
+          "count": 1
+        }
+      ]
+    },
+    "tool_call": {
+      "count": 51034,
+      "sum": 127295660,
+      "min": 95,
+      "p50": 1982,
+      "p90": 3443,
+      "p99": 14143,
+      "max": 150049,
+      "histogram": [
+        {
+          "upto": 128,
+          "count": 1770
+        },
+        {
+          "upto": 256,
+          "count": 234
+        },
+        {
+          "upto": 512,
+          "count": 1897
+        },
+        {
+          "upto": 1024,
+          "count": 551
+        },
+        {
+          "upto": 2048,
+          "count": 24775
+        },
+        {
+          "upto": 4096,
+          "count": 18133
+        },
+        {
+          "upto": 8192,
+          "count": 2557
+        },
+        {
+          "upto": 16384,
+          "count": 703
+        },
+        {
+          "upto": 32768,
+          "count": 296
+        },
+        {
+          "upto": 65536,
+          "count": 99
+        },
+        {
+          "upto": 131072,
+          "count": 18
+        },
+        {
+          "upto": 262144,
+          "count": 1
+        }
+      ]
+    },
+    "tool_result": {
+      "count": 51066,
+      "sum": 1160412081,
+      "min": 85,
+      "p50": 2883,
+      "p90": 24737,
+      "p99": 637911,
+      "max": 1365330,
+      "histogram": [
+        {
+          "upto": 128,
+          "count": 342
+        },
+        {
+          "upto": 256,
+          "count": 582
+        },
+        {
+          "upto": 512,
+          "count": 691
+        },
+        {
+          "upto": 1024,
+          "count": 7284
+        },
+        {
+          "upto": 2048,
+          "count": 11641
+        },
+        {
+          "upto": 4096,
+          "count": 9553
+        },
+        {
+          "upto": 8192,
+          "count": 7730
+        },
+        {
+          "upto": 16384,
+          "count": 6044
+        },
+        {
+          "upto": 32768,
+          "count": 3203
+        },
+        {
+          "upto": 65536,
+          "count": 2077
+        },
+        {
+          "upto": 131072,
+          "count": 815
+        },
+        {
+          "upto": 262144,
+          "count": 263
+        },
+        {
+          "upto": 524288,
+          "count": 296
+        },
+        {
+          "upto": 1048576,
+          "count": 227
+        },
+        {
+          "upto": 2097152,
+          "count": 318
+        }
+      ]
+    },
+    "other": {
+      "count": 160230,
+      "sum": 309945370,
+      "min": 29,
+      "p50": 594,
+      "p90": 1221,
+      "p99": 46195,
+      "max": 206046,
+      "histogram": [
+        {
+          "upto": 32,
+          "count": 215
+        },
+        {
+          "upto": 64,
+          "count": 37
+        },
+        {
+          "upto": 128,
+          "count": 25944
+        },
+        {
+          "upto": 256,
+          "count": 3351
+        },
+        {
+          "upto": 512,
+          "count": 31202
+        },
+        {
+          "upto": 1024,
+          "count": 82631
+        },
+        {
+          "upto": 2048,
+          "count": 4121
+        },
+        {
+          "upto": 4096,
+          "count": 3128
+        },
+        {
+          "upto": 8192,
+          "count": 4419
+        },
+        {
+          "upto": 16384,
+          "count": 1120
+        },
+        {
+          "upto": 32768,
+          "count": 1577
+        },
+        {
+          "upto": 65536,
+          "count": 1438
+        },
+        {
+          "upto": 131072,
+          "count": 1024
+        },
+        {
+          "upto": 262144,
+          "count": 23
+        }
+      ]
+    }
+  },
+  "edits": {
+    "per_file": {
+      "count": 319,
+      "sum": 3480,
+      "min": 1,
+      "p50": 2,
+      "p90": 17,
+      "p99": 97,
+      "max": 888,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 151
+        },
+        {
+          "upto": 2,
+          "count": 25
+        },
+        {
+          "upto": 4,
+          "count": 51
+        },
+        {
+          "upto": 8,
+          "count": 40
+        },
+        {
+          "upto": 16,
+          "count": 19
+        },
+        {
+          "upto": 32,
+          "count": 13
+        },
+        {
+          "upto": 64,
+          "count": 10
+        },
+        {
+          "upto": 128,
+          "count": 8
+        },
+        {
+          "upto": 512,
+          "count": 1
+        },
+        {
+          "upto": 1024,
+          "count": 1
+        }
+      ]
+    },
+    "inserted_per_file": {
+      "count": 319,
+      "sum": 918242,
+      "min": 0,
+      "p50": 0,
+      "p90": 6085,
+      "p99": 70370,
+      "max": 113179,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 188
+        },
+        {
+          "upto": 8,
+          "count": 3
+        },
+        {
+          "upto": 16,
+          "count": 1
+        },
+        {
+          "upto": 64,
+          "count": 2
+        },
+        {
+          "upto": 128,
+          "count": 1
+        },
+        {
+          "upto": 256,
+          "count": 7
+        },
+        {
+          "upto": 512,
+          "count": 6
+        },
+        {
+          "upto": 1024,
+          "count": 22
+        },
+        {
+          "upto": 2048,
+          "count": 43
+        },
+        {
+          "upto": 4096,
+          "count": 11
+        },
+        {
+          "upto": 8192,
+          "count": 9
+        },
+        {
+          "upto": 16384,
+          "count": 13
+        },
+        {
+          "upto": 32768,
+          "count": 6
+        },
+        {
+          "upto": 65536,
+          "count": 3
+        },
+        {
+          "upto": 131072,
+          "count": 4
+        }
+      ]
+    },
+    "inserted_per_edit": {
+      "count": 2872,
+      "sum": 918242,
+      "min": 0,
+      "p50": 8,
+      "p90": 571,
+      "p99": 3241,
+      "max": 83096,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 1294
+        },
+        {
+          "upto": 2,
+          "count": 29
+        },
+        {
+          "upto": 4,
+          "count": 49
+        },
+        {
+          "upto": 8,
+          "count": 73
+        },
+        {
+          "upto": 16,
+          "count": 88
+        },
+        {
+          "upto": 32,
+          "count": 193
+        },
+        {
+          "upto": 64,
+          "count": 148
+        },
+        {
+          "upto": 128,
+          "count": 227
+        },
+        {
+          "upto": 256,
+          "count": 237
+        },
+        {
+          "upto": 512,
+          "count": 224
+        },
+        {
+          "upto": 1024,
+          "count": 144
+        },
+        {
+          "upto": 2048,
+          "count": 112
+        },
+        {
+          "upto": 4096,
+          "count": 32
+        },
+        {
+          "upto": 8192,
+          "count": 8
+        },
+        {
+          "upto": 16384,
+          "count": 8
+        },
+        {
+          "upto": 32768,
+          "count": 3
+        },
+        {
+          "upto": 131072,
+          "count": 3
+        }
+      ]
+    }
+  },
+  "projects": {
+    "threads": {
+      "count": 15,
+      "sum": 903,
+      "min": 1,
+      "p50": 1,
+      "p90": 3,
+      "p99": 881,
+      "max": 881,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 9
+        },
+        {
+          "upto": 2,
+          "count": 2
+        },
+        {
+          "upto": 4,
+          "count": 3
+        },
+        {
+          "upto": 1024,
+          "count": 1
+        }
+      ]
+    },
+    "checkouts": {
+      "count": 15,
+      "sum": 16,
+      "min": 0,
+      "p50": 1,
+      "p90": 2,
+      "p99": 3,
+      "max": 3,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 11
+        },
+        {
+          "upto": 2,
+          "count": 3
+        },
+        {
+          "upto": 4,
+          "count": 1
+        }
+      ]
+    },
+    "files": {
+      "count": 10,
+      "sum": 212941,
+      "min": 3,
+      "p50": 289,
+      "p90": 19731,
+      "p99": 191591,
+      "max": 191591,
+      "histogram": [
+        {
+          "upto": 4,
+          "count": 3
+        },
+        {
+          "upto": 256,
+          "count": 2
+        },
+        {
+          "upto": 512,
+          "count": 2
+        },
+        {
+          "upto": 1024,
+          "count": 1
+        },
+        {
+          "upto": 32768,
+          "count": 1
+        },
+        {
+          "upto": 262144,
+          "count": 1
+        }
+      ]
+    },
+    "file_bytes": {
+      "count": 42321,
+      "sum": 90199068188,
+      "min": 0,
+      "p50": 681899,
+      "p90": 3803349,
+      "p99": 18455596,
+      "max": 8988669975,
+      "histogram": [
+        {
+          "upto": 1,
+          "count": 11
+        },
+        {
+          "upto": 2,
+          "count": 393
+        },
+        {
+          "upto": 8,
+          "count": 20
+        },
+        {
+          "upto": 16,
+          "count": 58
+        },
+        {
+          "upto": 32,
+          "count": 173
+        },
+        {
+          "upto": 64,
+          "count": 239
+        },
+        {
+          "upto": 128,
+          "count": 422
+        },
+        {
+          "upto": 256,
+          "count": 645
+        },
+        {
+          "upto": 512,
+          "count": 920
+        },
+        {
+          "upto": 1024,
+          "count": 900
+        },
+        {
+          "upto": 2048,
+          "count": 1889
+        },
+        {
+          "upto": 4096,
+          "count": 1017
+        },
+        {
+          "upto": 8192,
+          "count": 1051
+        },
+        {
+          "upto": 16384,
+          "count": 982
+        },
+        {
+          "upto": 32768,
+          "count": 690
+        },
+        {
+          "upto": 65536,
+          "count": 837
+        },
+        {
+          "upto": 131072,
+          "count": 1210
+        },
+        {
+          "upto": 262144,
+          "count": 1175
+        },
+        {
+          "upto": 524288,
+          "count": 4993
+        },
+        {
+          "upto": 1048576,
+          "count": 7550
+        },
+        {
+          "upto": 2097152,
+          "count": 4776
+        },
+        {
+          "upto": 4194304,
+          "count": 10501
+        },
+        {
+          "upto": 8388608,
+          "count": 860
+        },
+        {
+          "upto": 16777216,
+          "count": 516
+        },
+        {
+          "upto": 33554432,
+          "count": 226
+        },
+        {
+          "upto": 67108864,
+          "count": 227
+        },
+        {
+          "upto": 134217728,
+          "count": 31
+        },
+        {
+          "upto": 268435456,
+          "count": 8
+        },
+        {
+          "upto": 17179869184,
+          "count": 1
+        }
+      ]
+    }
+  },
+  "heaviest": {
+    "by_deltas": [
+      {
+        "deltas": 417306,
+        "stored_bytes": 15151374,
+        "snapshot_bytes": 104024651,
+        "snapshot_covers": 417306,
+        "threads": 1,
+        "files_edited": 24,
+        "ops": {
+          "user_lines": 16,
+          "assistant_lines": 128,
+          "tool_call_lines": 189,
+          "tool_result_lines": 189,
+          "other_lines": 86,
+          "tool_calls": 189,
+          "session_starts": 1,
+          "turn_marks": 410,
+          "other_conversation": 6,
+          "dirs": 1772,
+          "files": 191592,
+          "text_edits": 1275,
+          "inserted_bytes": 232639,
+          "deleted_chars": 2838,
+          "contents_set": 30211,
+          "removes": 190755,
+          "moves": 676,
+          "geneses": 0,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 14874,
+          "assistant": 92520,
+          "tool_call": 132016,
+          "tool_result": 710909,
+          "other": 18500
+        }
+      },
+      {
+        "deltas": 173663,
+        "stored_bytes": 204926151,
+        "snapshot_bytes": 11892890,
+        "snapshot_covers": 173663,
+        "threads": 1,
+        "files_edited": 6044,
+        "ops": {
+          "user_lines": 72,
+          "assistant_lines": 315,
+          "tool_call_lines": 3074,
+          "tool_result_lines": 3067,
+          "other_lines": 4033,
+          "tool_calls": 3074,
+          "session_starts": 1,
+          "turn_marks": 1343,
+          "other_conversation": 1,
+          "dirs": 1199,
+          "files": 20363,
+          "text_edits": 132430,
+          "inserted_bytes": 55422215,
+          "deleted_chars": 24298136,
+          "contents_set": 7050,
+          "removes": 632,
+          "moves": 82,
+          "geneses": 1,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 264333,
+          "assistant": 246845,
+          "tool_call": 4307855,
+          "tool_result": 259627133,
+          "other": 6087058
+        }
+      },
+      {
+        "deltas": 100899,
+        "stored_bytes": 1237759221,
+        "snapshot_bytes": 3843777,
+        "snapshot_covers": 100899,
+        "threads": 1,
+        "files_edited": 182,
+        "ops": {
+          "user_lines": 456,
+          "assistant_lines": 1636,
+          "tool_call_lines": 12794,
+          "tool_result_lines": 12586,
+          "other_lines": 15385,
+          "tool_calls": 12794,
+          "session_starts": 1,
+          "turn_marks": 3751,
+          "other_conversation": 4,
+          "dirs": 38,
+          "files": 214,
+          "text_edits": 53543,
+          "inserted_bytes": 6621766,
+          "deleted_chars": 1596502,
+          "contents_set": 8,
+          "removes": 9,
+          "moves": 0,
+          "geneses": 0,
+          "commits": 236,
+          "other_git": 238,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 31271,
+          "assistant": 2468384,
+          "tool_call": 17151727,
+          "tool_result": 1650081744,
+          "other": 19715640
+        }
+      },
+      {
+        "deltas": 53567,
+        "stored_bytes": 674364633,
+        "snapshot_bytes": 2159946,
+        "snapshot_covers": 53567,
+        "threads": 1,
+        "files_edited": 183,
+        "ops": {
+          "user_lines": 130,
+          "assistant_lines": 971,
+          "tool_call_lines": 8420,
+          "tool_result_lines": 8471,
+          "other_lines": 9790,
+          "tool_calls": 8420,
+          "session_starts": 1,
+          "turn_marks": 1796,
+          "other_conversation": 29,
+          "dirs": 108,
+          "files": 246,
+          "text_edits": 23504,
+          "inserted_bytes": 2238142,
+          "deleted_chars": 381246,
+          "contents_set": 85,
+          "removes": 15,
+          "moves": 1,
+          "geneses": 0,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 16925909,
+          "assistant": 330252,
+          "tool_call": 8827292,
+          "tool_result": 935613132,
+          "other": 10870560
+        }
+      },
+      {
+        "deltas": 37528,
+        "stored_bytes": 27668174,
+        "snapshot_bytes": 6453900,
+        "snapshot_covers": 37528,
+        "threads": 1,
+        "files_edited": 5026,
+        "ops": {
+          "user_lines": 16,
+          "assistant_lines": 240,
+          "tool_call_lines": 786,
+          "tool_result_lines": 786,
+          "other_lines": 1113,
+          "tool_calls": 786,
+          "session_starts": 1,
+          "turn_marks": 1064,
+          "other_conversation": 0,
+          "dirs": 1228,
+          "files": 15008,
+          "text_edits": 6631,
+          "inserted_bytes": 8833289,
+          "deleted_chars": 2848412,
+          "contents_set": 5164,
+          "removes": 5392,
+          "moves": 80,
+          "geneses": 1,
+          "commits": 9,
+          "other_git": 9,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 1742,
+          "assistant": 71869,
+          "tool_call": 430539,
+          "tool_result": 34026157,
+          "other": 1475781
+        }
+      }
+    ],
+    "by_stored_bytes": [
+      {
+        "deltas": 29792,
+        "stored_bytes": 2554416479,
+        "snapshot_bytes": 1171488,
+        "snapshot_covers": 29792,
+        "threads": 1,
+        "files_edited": 68,
+        "ops": {
+          "user_lines": 143,
+          "assistant_lines": 644,
+          "tool_call_lines": 7160,
+          "tool_result_lines": 7623,
+          "other_lines": 9128,
+          "tool_calls": 7160,
+          "session_starts": 1,
+          "turn_marks": 2834,
+          "other_conversation": 14,
+          "dirs": 42,
+          "files": 214,
+          "text_edits": 1820,
+          "inserted_bytes": 201581,
+          "deleted_chars": 46531,
+          "contents_set": 33,
+          "removes": 2,
+          "moves": 0,
+          "geneses": 1,
+          "commits": 66,
+          "other_git": 67,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 1957167,
+          "assistant": 209720,
+          "tool_call": 3912396,
+          "tool_result": 3377958908,
+          "other": 6874931
+        }
+      },
+      {
+        "deltas": 100899,
+        "stored_bytes": 1237759221,
+        "snapshot_bytes": 3843777,
+        "snapshot_covers": 100899,
+        "threads": 1,
+        "files_edited": 182,
+        "ops": {
+          "user_lines": 456,
+          "assistant_lines": 1636,
+          "tool_call_lines": 12794,
+          "tool_result_lines": 12586,
+          "other_lines": 15385,
+          "tool_calls": 12794,
+          "session_starts": 1,
+          "turn_marks": 3751,
+          "other_conversation": 4,
+          "dirs": 38,
+          "files": 214,
+          "text_edits": 53543,
+          "inserted_bytes": 6621766,
+          "deleted_chars": 1596502,
+          "contents_set": 8,
+          "removes": 9,
+          "moves": 0,
+          "geneses": 0,
+          "commits": 236,
+          "other_git": 238,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 31271,
+          "assistant": 2468384,
+          "tool_call": 17151727,
+          "tool_result": 1650081744,
+          "other": 19715640
+        }
+      },
+      {
+        "deltas": 53567,
+        "stored_bytes": 674364633,
+        "snapshot_bytes": 2159946,
+        "snapshot_covers": 53567,
+        "threads": 1,
+        "files_edited": 183,
+        "ops": {
+          "user_lines": 130,
+          "assistant_lines": 971,
+          "tool_call_lines": 8420,
+          "tool_result_lines": 8471,
+          "other_lines": 9790,
+          "tool_calls": 8420,
+          "session_starts": 1,
+          "turn_marks": 1796,
+          "other_conversation": 29,
+          "dirs": 108,
+          "files": 246,
+          "text_edits": 23504,
+          "inserted_bytes": 2238142,
+          "deleted_chars": 381246,
+          "contents_set": 85,
+          "removes": 15,
+          "moves": 1,
+          "geneses": 0,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 16925909,
+          "assistant": 330252,
+          "tool_call": 8827292,
+          "tool_result": 935613132,
+          "other": 10870560
+        }
+      },
+      {
+        "deltas": 16387,
+        "stored_bytes": 320163925,
+        "snapshot_bytes": 523708,
+        "snapshot_covers": 16114,
+        "threads": 1,
+        "files_edited": 0,
+        "ops": {
+          "user_lines": 405,
+          "assistant_lines": 1779,
+          "tool_call_lines": 2840,
+          "tool_result_lines": 2840,
+          "other_lines": 8481,
+          "tool_calls": 2840,
+          "session_starts": 1,
+          "turn_marks": 0,
+          "other_conversation": 41,
+          "dirs": 0,
+          "files": 0,
+          "text_edits": 0,
+          "inserted_bytes": 0,
+          "deleted_chars": 0,
+          "contents_set": 0,
+          "removes": 0,
+          "moves": 0,
+          "geneses": 0,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 846077,
+          "assistant": 7299682,
+          "tool_call": 8012578,
+          "tool_result": 669403694,
+          "other": 11799027
+        }
+      },
+      {
+        "deltas": 173663,
+        "stored_bytes": 204926151,
+        "snapshot_bytes": 11892890,
+        "snapshot_covers": 173663,
+        "threads": 1,
+        "files_edited": 6044,
+        "ops": {
+          "user_lines": 72,
+          "assistant_lines": 315,
+          "tool_call_lines": 3074,
+          "tool_result_lines": 3067,
+          "other_lines": 4033,
+          "tool_calls": 3074,
+          "session_starts": 1,
+          "turn_marks": 1343,
+          "other_conversation": 1,
+          "dirs": 1199,
+          "files": 20363,
+          "text_edits": 132430,
+          "inserted_bytes": 55422215,
+          "deleted_chars": 24298136,
+          "contents_set": 7050,
+          "removes": 632,
+          "moves": 82,
+          "geneses": 1,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 264333,
+          "assistant": 246845,
+          "tool_call": 4307855,
+          "tool_result": 259627133,
+          "other": 6087058
+        }
+      }
+    ],
+    "by_snapshot": [
+      {
+        "deltas": 417306,
+        "stored_bytes": 15151374,
+        "snapshot_bytes": 104024651,
+        "snapshot_covers": 417306,
+        "threads": 1,
+        "files_edited": 24,
+        "ops": {
+          "user_lines": 16,
+          "assistant_lines": 128,
+          "tool_call_lines": 189,
+          "tool_result_lines": 189,
+          "other_lines": 86,
+          "tool_calls": 189,
+          "session_starts": 1,
+          "turn_marks": 410,
+          "other_conversation": 6,
+          "dirs": 1772,
+          "files": 191592,
+          "text_edits": 1275,
+          "inserted_bytes": 232639,
+          "deleted_chars": 2838,
+          "contents_set": 30211,
+          "removes": 190755,
+          "moves": 676,
+          "geneses": 0,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 14874,
+          "assistant": 92520,
+          "tool_call": 132016,
+          "tool_result": 710909,
+          "other": 18500
+        }
+      },
+      {
+        "deltas": 173663,
+        "stored_bytes": 204926151,
+        "snapshot_bytes": 11892890,
+        "snapshot_covers": 173663,
+        "threads": 1,
+        "files_edited": 6044,
+        "ops": {
+          "user_lines": 72,
+          "assistant_lines": 315,
+          "tool_call_lines": 3074,
+          "tool_result_lines": 3067,
+          "other_lines": 4033,
+          "tool_calls": 3074,
+          "session_starts": 1,
+          "turn_marks": 1343,
+          "other_conversation": 1,
+          "dirs": 1199,
+          "files": 20363,
+          "text_edits": 132430,
+          "inserted_bytes": 55422215,
+          "deleted_chars": 24298136,
+          "contents_set": 7050,
+          "removes": 632,
+          "moves": 82,
+          "geneses": 1,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 264333,
+          "assistant": 246845,
+          "tool_call": 4307855,
+          "tool_result": 259627133,
+          "other": 6087058
+        }
+      },
+      {
+        "deltas": 37528,
+        "stored_bytes": 27668174,
+        "snapshot_bytes": 6453900,
+        "snapshot_covers": 37528,
+        "threads": 1,
+        "files_edited": 5026,
+        "ops": {
+          "user_lines": 16,
+          "assistant_lines": 240,
+          "tool_call_lines": 786,
+          "tool_result_lines": 786,
+          "other_lines": 1113,
+          "tool_calls": 786,
+          "session_starts": 1,
+          "turn_marks": 1064,
+          "other_conversation": 0,
+          "dirs": 1228,
+          "files": 15008,
+          "text_edits": 6631,
+          "inserted_bytes": 8833289,
+          "deleted_chars": 2848412,
+          "contents_set": 5164,
+          "removes": 5392,
+          "moves": 80,
+          "geneses": 1,
+          "commits": 9,
+          "other_git": 9,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 1742,
+          "assistant": 71869,
+          "tool_call": 430539,
+          "tool_result": 34026157,
+          "other": 1475781
+        }
+      },
+      {
+        "deltas": 22765,
+        "stored_bytes": 2589749,
+        "snapshot_bytes": 3981712,
+        "snapshot_covers": 22765,
+        "threads": 1,
+        "files_edited": 4958,
+        "ops": {
+          "user_lines": 1,
+          "assistant_lines": 1,
+          "tool_call_lines": 7,
+          "tool_result_lines": 7,
+          "other_lines": 10,
+          "tool_calls": 7,
+          "session_starts": 1,
+          "turn_marks": 16,
+          "other_conversation": 0,
+          "dirs": 1001,
+          "files": 10227,
+          "text_edits": 5752,
+          "inserted_bytes": 7994723,
+          "deleted_chars": 2311994,
+          "contents_set": 5052,
+          "removes": 611,
+          "moves": 78,
+          "geneses": 1,
+          "commits": 0,
+          "other_git": 0,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 321,
+          "assistant": 81,
+          "tool_call": 701,
+          "tool_result": 98989,
+          "other": 2955
+        }
+      },
+      {
+        "deltas": 100899,
+        "stored_bytes": 1237759221,
+        "snapshot_bytes": 3843777,
+        "snapshot_covers": 100899,
+        "threads": 1,
+        "files_edited": 182,
+        "ops": {
+          "user_lines": 456,
+          "assistant_lines": 1636,
+          "tool_call_lines": 12794,
+          "tool_result_lines": 12586,
+          "other_lines": 15385,
+          "tool_calls": 12794,
+          "session_starts": 1,
+          "turn_marks": 3751,
+          "other_conversation": 4,
+          "dirs": 38,
+          "files": 214,
+          "text_edits": 53543,
+          "inserted_bytes": 6621766,
+          "deleted_chars": 1596502,
+          "contents_set": 8,
+          "removes": 9,
+          "moves": 0,
+          "geneses": 0,
+          "commits": 236,
+          "other_git": 238,
+          "forks": 0,
+          "merges": 0,
+          "merge_requests": 0,
+          "comments": 0,
+          "page_writes": 0,
+          "leases": 0
+        },
+        "line_bytes": {
+          "user": 31271,
+          "assistant": 2468384,
+          "tool_call": 17151727,
+          "tool_result": 1650081744,
+          "other": 19715640
+        }
+      }
+    ]
+  }
+}

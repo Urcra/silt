@@ -202,7 +202,7 @@ async fn add_comment(
             return Err(bad_request("comment on code from a machine with the thread checked out"));
         }
     };
-    let op = Op::Comment(CommentOp::Added { target, text, by: seen.me });
+    let op = Op::Comment(CommentOp::Added { target: Box::new(target), text, by: seen.me });
     let comment = write_as(&server, browser, seen.family, seen.thread, None, op).await?;
     comment_view(&server, browser, seen.thread, comment).await
 }

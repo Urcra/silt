@@ -86,9 +86,10 @@ const rowPx = (codeSize: number) => (codeSize * 20) / 12
 
 /** How a diff draws code, from text and layout (ADR 0107): whether long lines wrap, and a row's height. */
 const DiffText = createContext({ wrap: true, row: rowPx(12) })
-/** Past this many rows, a diff draws only what's near the view: 30,000 lines drawn at once were half a million
- * elements, seconds to open and to scroll. */
-const LAZY_ROWS = 1500
+/** Past this many rows, a few screens, a diff draws only what's near the view: 30,000 lines drawn at once were half a
+ * million elements, seconds to open and to scroll, and a thread's panel of 50 files under a thousand lines was most of
+ * its page's nodes. */
+const LAZY_ROWS = 300
 /** How many of a long hunk's rows are drawn, or given up, together. */
 const CHUNK_ROWS = 100
 /** How far beyond the view rows are drawn ahead of it, and how much further they're kept once drawn. */
