@@ -19,60 +19,61 @@ It builds on [ADR 0038](../adr/0038-cloud-sessions.md), which records Claude Cod
 
 ## The short version
 
-The three vendors each offer two kinds of cloud agent, and they differ in where they run and who pays for them.
-- **The person's plan:** a cloud version of the agent CLI, paid for by the person's subscription.
-  - It is reached only through the vendor's own binary.
-  - Silt may drive that binary but must never hold its sign-in.
-- **An API key:** a hosted agent API, paid for per token.
-  - Silt may call it directly with a key the person gives it.
-  - Its sessions are a different product from the plan's: they don't show in claude.ai/code, ChatGPT or the Antigravity app.
+What follows is about each vendor's own cloud, where the vendor runs the agent and the person's plan pays:
+- Claude Code on the web;
+- Codex Cloud;
+- Antigravity Remote Agents.
+
+Self-hosted runners and the API-key agents are summed up at the end, under [Not the vendor's own cloud](#not-the-vendors-own-cloud).
+
+Silt reaches these clouds only through the vendor's own CLI, signed in by the person. All three vendors' terms forbid it to hold or reuse that sign-in, or to call the cloud's internal API.
 
 | | Claude Code on the web | Codex Cloud | Antigravity Remote Agents |
 | --- | --- | --- | --- |
-| **Start, from a script** | Not on Anthropic's cloud: `claude --cloud "<task>"` is interactive only, so Silt scrapes a pty. On a self-hosted environment, `claude -p "<task>" --environment ccpool_… --output-format json` returns `{ok, session_id, url}`. | `codex exec --cloud --json "<task>"` (0.174+) streams JSONL from `thread.started` and blocks until the turn ends. | No. `agy --remote-agent` is interactive, and `--print` is unsupported in remote sessions. |
-| **Follow-up** | `claude -p --cloud <id> --output-format json` queues the message and returns at once. | `codex exec --cloud resume <thread> --json "<msg>"` streams that turn. | Only in the interactive session. |
-| **Live events** | No CLI. Inside a cloud session, the `claude-code-remote` MCP's `list_events` returns raw Messages API events. | The `--json` stream of the turn Silt started. | No. |
-| **Full transcript of an existing session** | Recorded from inside by repo hooks (ADR 0038). Also the in-session MCP's `list_events`, and the Enterprise Compliance API *(coverage unverified)*. | None supported. History lives server-side, behind an internal gRPC `ThreadService`. | None documented. |
-| **Diff or patch** | The branch the session pushes. `claude --teleport <id>` brings it local. | None: `codex cloud diff` and `apply` were removed in 0.175. Only the `file_change` items' paths, without the diff text. | The PR or branch the agent pushes. |
-| **Agents spawning them** | Yes, from inside a cloud session: `create_session` (depth limit 8). A local session reaches cloud sessions only through Remote Control's `SendMessage`. | Subagents within a thread. A top-level thread from a thread is undocumented. | `/swarm` starts parallel cloud subagents inside a remote session. |
-| **Auth Silt may use** | Only the unmodified `claude` binary, signed in by the person. | Only the person's own `codex`. Running it locally fits OpenAI's terms; direct backend calls don't. | Only `agy`, through ACP or `-p`. Remote Agents has no supported programmatic path. |
-
-| | Claude Managed Agents | OpenAI Agents API | Gemini API Antigravity agent |
-| --- | --- | --- | --- |
-| **Start** | `POST /v1/sessions` (beta `managed-agents-2026-04-01`) | `client.beta.agents.sessions.create({environment: {type: "openai_hosted"}})` (beta) | `POST /v1beta/interactions` `{agent: "antigravity-preview-09-2026", environment: "remote"}` (preview) |
-| **Follow-up** | `POST /v1/sessions/{id}/events` with a `user.message` | yes *(details unverified)* | same POST with `previous_interaction_id` |
-| **Transcript** | `GET /v1/sessions/{id}/events`, and an SSE stream | *(unverified)* | the interaction's `steps`, and an SSE stream |
-| **Repo** | a `github_repository` resource with a PAT | *(unverified)* | `environment.sources` (a git URL, up to 500 MB) |
-| **Auth** | API key | API key | Gemini API key |
+| **Start, from Silt** | Only through a pty: `claude --cloud "<task>"` is interactive only (ADR 0040). Alternatively, a scheduled task's API trigger, one per repository. | `codex exec --cloud --json "<task>"` (0.174+) streams JSONL from `thread.started` and blocks until the turn ends. | Only through a pty: `agy --remote-agent` is interactive, and `--print` is unsupported in remote sessions. |
+| **Follow-up** | `claude -p --cloud <id> --output-format json` queues the message and returns at once. | `codex exec --cloud resume <thread> --json "<msg>"` streams that turn. | Only in the interactive session (`--conversation=<id>`). |
+| **Transcript, live** | From inside, by repo hooks that push to Silt's server (ADR 0038). | The `--json` stream of each turn Silt started. | Nothing documented. Possibly from inside, by a setup step *(unverified)*. |
+| **Transcript, after the fact** | `claude --teleport <id>`, if it writes the transcript locally *(unverified)*. Inside a cloud session, `list_events`. | None supported. History lives behind an internal gRPC `ThreadService`. | None documented. |
+| **Diff or patch** | The branch the session pushes. | Not printed: `codex cloud diff` and `apply` went in 0.175. `file_change` items carry paths only. | The PR or branch the agent pushes. |
+| **Agents starting them** | Claude inside a cloud session can, with `create_session` (depth limit 8). A local agent can't. | Subagents within a thread. A separate top-level thread is undocumented. | `/swarm`, inside a remote session. |
+| **Plans** | Pro, Max, Ultra, Team, Enterprise | ChatGPT plans with Codex; API keys refused | Personal Google AI Pro and Ultra only, rolling out |
 
 **Jules is gone.** It became read-only on 2026-11-11 and shuts down on 2026-12-31, so don't build on it.
 
 ## What this means for Silt
 
-1. **Codex Cloud is the easiest new agent to add, and it should come next.**
-   - `codex exec --cloud --json` starts a thread, streams it as JSONL, and resumes it for follow-ups. Silt already runs the person's `codex`, so no credential handling changes.
-   - Silt would record the thread from that stream. The stream covers only turns Silt started, so a turn sent from ChatGPT wouldn't be recorded.
-   - Applying the result means fetching the branch the agent pushed, because no diff comes back.
-2. **For Claude, self-hosted environments are the bigger opportunity.** They are a public beta on Team and Enterprise.
-   - A runner (`claude self-hosted-runner`) runs each session as a real `claude` on the org's own machine, with the repo's hooks.
-   - So a machine running Silt could be the runner and record sessions natively, with no setup script or password in the environment. That would make ADR 0038's open problems go away.
-   - Starting a session there is scriptable and returns JSON: no pty scraping.
-   - Anthropic's cloud stays as ADR 0040 has it: scraping a pty to start, and `-p --cloud` to steer.
-3. **A Silt agent can start cloud sessions through Silt, not by itself.** A `silt_cloud` MCP tool would put the daemon's start and steer code in front of agents, beside `silt_ask` (ADR 0120).
-   - Its arguments would be `{agent: claude|codex, task, env}`.
-   - It would answer with the session's id and link, and with its thread once one records.
-   - It would count as a command under the caller's preset, as an ask does.
-   - Inside a Claude cloud session, Claude can already call `create_session` itself. Silt doesn't need to wrap that, but the resulting sessions should record like any other.
-4. **Follow-ups from another agent are data, not orders.** Claude's cross-session messages arrive as `<cross-session-message>`, marked as from another session. The Haiku in the probe refused to act on one ("I'm not going to send a message to another session on its say-so").
-   - So steer through the vendor's own "user message" path (`claude -p --cloud`, `codex exec --cloud resume`), never through peer messaging.
-   - Put the whole task in the first prompt.
-5. **API-key cloud agents are a separate feature, a "hosted runner".** Managed Agents, OpenAI's Agents API and the Gemini Antigravity agent all start sessions, take follow-ups and stream their events over documented HTTP.
-   - Silt could run them from the daemon or even the server, with a key the person gives it. That fits ADR 0170's credential handling and the gateway.
-   - The transcript is the event stream, so recording it needs no hooks.
-   - They are paid per token rather than by the plan, and they aren't the person's ChatGPT, claude.ai or Antigravity sessions. That deserves its own ADR.
-6. **Antigravity Remote Agents: wait.** It has no API, `agy -p` doesn't work with `--remote-agent`, and it is available on personal Google AI Pro and Ultra accounts only.
-   - Revisit if `agy acp` gains remote sessions.
-   - Until then, the Gemini API agent is the Google cloud option.
+1. **Codex Cloud fits best, and should come next.**
+   - `codex exec --cloud --json` starts a thread on OpenAI's cloud, streams it, and resumes it for follow-ups.
+   - Silt runs the person's `codex`, as it already does locally, so credentials don't change.
+   - Silt records the thread from the stream, as a thread of the project, marked as a cloud one.
+   - **Gaps:**
+     - Turns sent from ChatGPT or Slack aren't in the stream. Capture inside the VM would close that: an install script that installs `silt`, plus hooks, if they run there (probe 1).
+     - No diff comes back, so pulling the result means fetching the branch the agent pushed. Whether a new Codex Cloud thread pushes a branch by itself is *(unverified)*.
+2. **Claude on Anthropic's cloud stays as ADR 0038 and 0040 have it, with their gaps closed.**
+   - **Start:** the pty scrape is the only way to start a session with any task. The fallback is a scheduled task with an API trigger. Its token is a credential made for that one task, so Silt may hold one the person pastes. But it fixes the repository, and appends the text to a saved prompt.
+   - **Steer:** `claude -p --cloud`.
+   - **Record:** the repository's hooks, with the environment's setup script installing `silt`, and the network policy allowing the server.
+   - **What's left:**
+     - a device token for the environment instead of a password (#126);
+     - recording into the same thread when a session resumes in a new container (#124);
+     - checking `claude --cloud`'s screen on the current release (#121).
+   - **`claude --teleport <id>`** is worth a probe (probe 4). If it writes the full transcript locally, `silt import` could record a session Silt never saw, with no hooks.
+3. **Agents starting cloud sessions.** There are two routes, and both should end in a recorded thread.
+   - **Silt's agents, local or in the web UI,** through a `silt_cloud` MCP tool.
+     - The daemon runs the person's own `claude --cloud` or `codex exec --cloud`, as it does for the web UI.
+     - The tool answers with the session's id and link, then its thread.
+     - It is ruled like `silt_ask` (ADR 0120): it counts as a command under the caller's preset; Never or Allowed; how many at once; no further spawning by default.
+     - It is ADR 0120's "ask an agent on another machine" (#55), with the vendor's cloud as the machine.
+   - **Claude that is itself in a cloud session** can already start sessions with `create_session` and read them with `list_events`.
+     - In a repository set up for ADR 0038, each child records itself.
+     - To nest a child under its parent, Silt needs the parent's id. A child's own `get_session` reports `parent_session_id`, but only Claude can call it, not a hook.
+4. **Follow-ups go through the vendor's user-message path, never peer messaging.** Claude's cross-session messages arrive as `<cross-session-message>`, marked as from another session. The probe's child refused to act on one. So:
+   - put the whole task in the first prompt;
+   - steer with `claude -p --cloud` or `codex exec --cloud resume`.
+5. **Antigravity Remote Agents can't be driven or read programmatically today.**
+   - **Starting from a pty is possible, but don't.** Silt could run `agy --remote-agent` in one, as it does `claude --cloud`. But nothing prints a conversation id to scrape *(unverified)*, and its terms name ACP and headless mode as the supported ways to wrap it.
+   - **Recording from inside** could use a repository's `.agents/environment.json` `install` step to install `silt`. That depends on whether the remote VM writes `brain/<id>/…/transcript_full.jsonl`, and whether something there can run `silt track` (probe 7).
+   - **Revisit** when `agy acp` or `-p` gain `--remote-agent`. Watch the CLI reference.
 
 ## Claude Code
 
@@ -92,7 +93,7 @@ The three vendors each offer two kinds of cloud agent, and they differ in where 
 - **`claude -p --cloud <id> --output-format json`** answers `{ok, session_id, url}` or `{ok: false, session_id, error}`.
   - It doesn't wait for the reply, and `stream-json` isn't supported.
   - In a container whose `claude` isn't signed in to claude.ai, it answers `{"ok":false,…,"error":"Session expired. Please run /login to sign in again."}`.
-- **`--environment <ccpool_…>`** creates a session on a self-hosted environment (see below). It can't be combined with `--resume`, `--continue`, `--teleport`, `--session-id` or `--cloud <id>`. Outside a GitHub checkout it answers:
+- **`--environment <ccpool_…>`** creates a session on a self-hosted environment, not Anthropic's cloud ([appendix](#claude-self-hosted-environments)). It can't be combined with `--resume`, `--continue`, `--teleport`, `--session-id` or `--cloud <id>`. Outside a GitHub checkout it answers:
   > {"ok":false,"error":"The selected environment \"ccpool_…\" requires a git source, but no GitHub remote was detected. …"}
 - **`--teleport [session]`**, and `/teleport` inside a session, bring a cloud session to this machine. Compacted messages don't come along.
   - The docs don't say where the transcript is written. That it lands in `~/.claude/projects` is *(unverified)*.
@@ -100,39 +101,6 @@ The three vendors each offer two kinds of cloud agent, and they differ in where 
 - **Related, local only:**
   - `--bg` and `claude agents --json` start and list background sessions on this machine;
   - `claude remote-control` makes a local session drivable from claude.ai/code. It doesn't run anything in the cloud.
-
-### Self-hosted environments
-Docs: `self-hosted-environments*.md` on code.claude.com.
-- **What it is:** an org-owned queue of cloud sessions that its own runners claim.
-  - Anthropic keeps the control plane and the transcript.
-  - Runners connect out only, to `api.anthropic.com` and the git host.
-  - It is a public beta on Team and Enterprise. An Owner turns it on at claude.ai's admin settings, and it isn't available under ZDR or HIPAA.
-  - Sessions use the org's Claude Code usage.
-- **A runner** is `claude self-hosted-runner --environment-secret-file <f> --base-dir <dir>` (2.1.224+). It runs on Linux and macOS, not Windows.
-  - It holds the environment's secret, shown once, which expires after 365 days and can be rotated. It holds no claude.ai sign-in and no API key.
-  - Each session gets an Anthropic-issued, session-scoped OAuth token.
-  - A runner locks to the first owner whose session it claims.
-  - Its capacity defaults to 1, and the bare command exits after one session. `orchestrator` and `spawn-runner` hooks restart it.
-- **Each session is a real `claude`** with its own config directory, seeded from a snapshot of the host's `~/.claude/`.
-  - Its user-level hooks, skills and MCP servers apply.
-  - The repository's `.claude/settings.json` hooks layer on top.
-  - It keeps a local copy of the transcript under `<base-dir>/_sessions/`. Whether that copy keeps the usual `projects/<slug>/<id>.jsonl` layout is *(unverified)*.
-  - `CLAUDE_CODE_REMOTE_SESSION_ID` is set, as `cse_…`.
-- **Dispatch:** `claude -p "<task>" --environment ccpool_… [--ref <branch>] --output-format json` prints one line and exits without waiting:
-  - `{"ok":true,"session_id":"session_…","title":…,"url":…,"pool_id":…}` on success;
-  - `{"ok":false,"error":…}` with exit code 1 on failure.
-
-  It needs a claude.ai sign-in, and API keys are refused. Follow-ups use `claude -p --cloud <id>`, as on Anthropic's cloud.
-- **Creating an environment by API** is a beta with no public reference: `POST https://api.anthropic.com/v1/code/runners/self-hosted/pools` (`anthropic-beta: ccr-byoc-2025-07-29`).
-  - It authenticates with an Owner's claude.ai OAuth token, which Silt must not use.
-  - So the Owner creates the environment in claude.ai and hands Silt the secret.
-
-**For Silt.** The machine running Silt is the runner, with `silt` on the `PATH` and Silt's hooks in the user-level settings the runner snapshots.
-- Every session it serves is recorded by the daemon already running there, signed in as the person, with no password in an environment.
-- The runner's secret is an org credential that "can register runners and pick up any session queued on the environment", and any session's code can read it. So:
-  - one runner per person;
-  - a container per session, as the deploy guide advises;
-  - Silt must not keep the secret beside its own data.
 
 ### Inside a cloud session: the `claude-code-remote` MCP server (probed)
 Every cloud session is given an MCP server with these tools:
@@ -177,15 +145,6 @@ What the probe showed:
   - the repository and prompt are fixed per routine.
 - **For Silt:** each routine's token is a credential made for one routine, not a claude.ai sign-in, so Silt may hold one the person pastes. It is a fallback for starting sessions without a pty, one routine per repository.
 
-### Managed Agents (API key)
-- **Beta:** `anthropic-beta: managed-agents-2026-04-01`.
-- **Setup:** `POST /v1/agents` (model, system, tools), then `POST /v1/environments` (`{config: {type: "cloud", networking}}`).
-- **A session:** `POST /v1/sessions {agent, environment_id, resources: [{type: "github_repository", url, mount_path, authorization_token}]}`.
-- **Messages:** send with `POST /v1/sessions/{id}/events {events: [{type: "user.message", content}]}`.
-- **Reading:** stream with `GET /v1/sessions/{id}/events/stream` (SSE, only events after it opens), and read the history with `GET /v1/sessions/{id}/events`. The session ends a turn with `session.status_idle`.
-- **Not** ZDR or HIPAA eligible.
-- **For Silt:** fully documented and API-key based, so Silt may call it directly. But it isn't Claude Code on the web and doesn't show in claude.ai/code.
-
 ### Reading a cloud session from outside
 - Repo hooks inside the container (ADR 0038) remain the only complete, supported recording on Anthropic's cloud.
 - The Enterprise Compliance API lists remote sessions and returns their messages (`GET /v1/compliance/apps/sessions/remote[/{id}/messages]`). It needs a Compliance Access Key. Whether it covers claude.ai/code sessions is *(unverified)*.
@@ -196,7 +155,7 @@ Claude Code's legal page says:
 - they may not "route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users";
 - an end user may "sign in to the unmodified Claude Code binary with their own Claude subscription".
 
-ADR 0040's line still holds: Silt runs the person's own `claude` and never touches its tokens. The session ingress token inside a cloud container is off limits too. Routine tokens, runner secrets and API keys are credentials made for a purpose, which Silt may hold under ADR 0170.
+ADR 0040's line still holds: Silt runs the person's own `claude` and never touches its tokens. The session ingress token inside a cloud container is off limits too. A scheduled task's API token is a credential made for one purpose, which Silt may hold under ADR 0170.
 
 ## Codex
 
@@ -238,7 +197,7 @@ Capture inside the VM is unclear.
 - The probe to settle it is in Open questions.
 
 ### Other routes
-- **The Agents API** (public beta since 2026-09-10, `environment: {type: "openai_hosted"}`) is the documented, API-key way to run OpenAI's agents in the cloud. It isn't Codex Cloud.
+- **The OpenAI Agents API** is an API-key product, not Codex Cloud (see [Not the vendor's own cloud](#not-the-vendors-own-cloud)).
 - **ChatGPT in Slack** delegates to Codex Cloud, which is how a hosted `create_thread` tool is used. A Codex Cloud thread can spawn subagents (`SubAgentSource::ThreadSpawn`), but a separate top-level thread from inside one is undocumented.
 
 ### An aside
@@ -264,6 +223,74 @@ Codex now migrates `~/.codex/sessions` rollouts into "paginated history": staged
 - `agy -p --output-format json|stream-json`, `--input-format stream-json`, and `agy acp` (ACP v1 with `session/load` and `session/fork`).
 - The `-p` output-without-a-TTY bug (google-antigravity/antigravity-cli#318) may still be open.
 
+### Jules
+- Jules had a full REST API: `jules.googleapis.com/v1alpha` sessions, activities, `sendMessage` and `approvePlan`, with patches and PR outputs.
+- It was turned down (changelog, 2026-10-29): read-only from 2026-11-11, gone on 2026-12-31. Its sessions don't migrate to Antigravity.
+
+### Terms
+The Antigravity Additional Terms, revised on 2026-12-01 (ADR 0157):
+- **Allow** "running the unmodified Antigravity harness through its supported interfaces", including "via agent client protocol", "the Antigravity CLI in headless mode", and "calling it as a tool or subagent from another harness".
+- **Forbid** using its OAuth tokens outside the official runtime, and using it as "a raw model proxy".
+
+So Silt may drive `agy` but not Remote Agents' internal endpoints. The Gemini API agent is a developer API, meant to be automated.
+
+## Not the vendor's own cloud
+These came up while looking. Each is either a cloud the org runs itself, or an API-key product separate from the person's plan. They're kept here for completeness.
+
+| | Claude Managed Agents | OpenAI Agents API | Gemini API Antigravity agent |
+| --- | --- | --- | --- |
+| **Start** | `POST /v1/sessions` (beta `managed-agents-2026-04-01`) | `client.beta.agents.sessions.create({environment: {type: "openai_hosted"}})` (beta) | `POST /v1beta/interactions` `{agent: "antigravity-preview-09-2026", environment: "remote"}` (preview) |
+| **Follow-up** | `POST /v1/sessions/{id}/events` with a `user.message` | yes *(details unverified)* | the same POST with `previous_interaction_id` |
+| **Transcript** | `GET /v1/sessions/{id}/events`, and an SSE stream | *(unverified)* | the interaction's `steps`, and an SSE stream |
+| **Auth** | API key | API key | Gemini API key |
+
+None of them shows in claude.ai/code, ChatGPT or the Antigravity app, and they're paid per token.
+
+### Claude self-hosted environments
+Docs: `self-hosted-environments*.md` on code.claude.com.
+- **What it is:** an org-owned queue of cloud sessions that its own runners claim.
+  - Anthropic keeps the control plane and the transcript.
+  - Runners connect out only, to `api.anthropic.com` and the git host.
+  - It is a public beta on Team and Enterprise. An Owner turns it on at claude.ai's admin settings, and it isn't available under ZDR or HIPAA.
+  - Sessions use the org's Claude Code usage.
+- **A runner** is `claude self-hosted-runner --environment-secret-file <f> --base-dir <dir>` (2.1.224+). It runs on Linux and macOS, not Windows.
+  - It holds the environment's secret, shown once, which expires after 365 days and can be rotated. It holds no claude.ai sign-in and no API key.
+  - Each session gets an Anthropic-issued, session-scoped OAuth token.
+  - A runner locks to the first owner whose session it claims.
+  - Its capacity defaults to 1, and the bare command exits after one session. `orchestrator` and `spawn-runner` hooks restart it.
+- **Each session is a real `claude`** with its own config directory, seeded from a snapshot of the host's `~/.claude/`.
+  - Its user-level hooks, skills and MCP servers apply.
+  - The repository's `.claude/settings.json` hooks layer on top.
+  - It keeps a local copy of the transcript under `<base-dir>/_sessions/`. Whether that copy keeps the usual `projects/<slug>/<id>.jsonl` layout is *(unverified)*.
+  - `CLAUDE_CODE_REMOTE_SESSION_ID` is set, as `cse_…`.
+- **Dispatch:** `claude -p "<task>" --environment ccpool_… [--ref <branch>] --output-format json` prints one line and exits without waiting:
+  - `{"ok":true,"session_id":"session_…","title":…,"url":…,"pool_id":…}` on success;
+  - `{"ok":false,"error":…}` with exit code 1 on failure.
+
+  It needs a claude.ai sign-in, and API keys are refused. Follow-ups use `claude -p --cloud <id>`, as on Anthropic's cloud.
+- **Creating an environment by API** is a beta with no public reference: `POST https://api.anthropic.com/v1/code/runners/self-hosted/pools` (`anthropic-beta: ccr-byoc-2025-07-29`).
+  - It authenticates with an Owner's claude.ai OAuth token, which Silt must not use.
+  - So the Owner creates the environment in claude.ai and hands Silt the secret.
+
+**For Silt.** The machine running Silt is the runner, with `silt` on the `PATH` and Silt's hooks in the user-level settings the runner snapshots.
+- Every session it serves is recorded by the daemon already running there, signed in as the person, with no password in an environment.
+- The runner's secret is an org credential that "can register runners and pick up any session queued on the environment", and any session's code can read it. So:
+  - one runner per person;
+  - a container per session, as the deploy guide advises;
+  - Silt must not keep the secret beside its own data.
+
+### Managed Agents (API key)
+- **Beta:** `anthropic-beta: managed-agents-2026-04-01`.
+- **Setup:** `POST /v1/agents` (model, system, tools), then `POST /v1/environments` (`{config: {type: "cloud", networking}}`).
+- **A session:** `POST /v1/sessions {agent, environment_id, resources: [{type: "github_repository", url, mount_path, authorization_token}]}`.
+- **Messages:** send with `POST /v1/sessions/{id}/events {events: [{type: "user.message", content}]}`.
+- **Reading:** stream with `GET /v1/sessions/{id}/events/stream` (SSE, only events after it opens), and read the history with `GET /v1/sessions/{id}/events`. The session ends a turn with `session.status_idle`.
+- **Not** ZDR or HIPAA eligible.
+- **For Silt:** fully documented and API-key based, so Silt may call it directly. But it isn't Claude Code on the web and doesn't show in claude.ai/code.
+
+### OpenAI Agents API
+- **The Agents API** (public beta since 2026-09-10, `environment: {type: "openai_hosted"}`) is the documented, API-key way to run OpenAI's agents in the cloud. It isn't Codex Cloud.
+
 ### The Gemini API Antigravity agent
 - **Starting:** `POST https://generativelanguage.googleapis.com/v1beta/interactions` with `x-goog-api-key`.
   - The body is `{"agent": "antigravity-preview-09-2026", "input": …, "environment": "remote"}`.
@@ -280,29 +307,20 @@ Codex now migrates `~/.codex/sessions` rollouts into "paginated history": staged
   - Approval goes through `.agents/hooks.json` `pre_tool_execution` hooks (a command or an HTTP POST). A hook that fails allows the call.
 - **Cost:** a preview, paid per token, about $0.25 to $3.25 for a typical task.
 
-### Jules
-- Jules had a full REST API: `jules.googleapis.com/v1alpha` sessions, activities, `sendMessage` and `approvePlan`, with patches and PR outputs.
-- It was turned down (changelog, 2026-10-29): read-only from 2026-11-11, gone on 2026-12-31. Its sessions don't migrate to Antigravity.
-
-### Terms
-The Antigravity Additional Terms, revised on 2026-12-01 (ADR 0157):
-- **Allow** "running the unmodified Antigravity harness through its supported interfaces", including "via agent client protocol", "the Antigravity CLI in headless mode", and "calling it as a tool or subagent from another harness".
-- **Forbid** using its OAuth tokens outside the official runtime, and using it as "a raw model proxy".
-
-So Silt may drive `agy` but not Remote Agents' internal endpoints. The Gemini API agent is a developer API, meant to be automated.
 
 ## Can Silt's agents start them?
 - **Today:** only a Claude that is itself in a cloud session can, through `create_session`. Silt's own agents, local or in the web UI, have no tool for it. The daemon's `cloud_start` and `cloud_send` are reachable only from the web UI.
-- **With a `silt_cloud` tool:** any agent Silt runs could start a Claude or Codex cloud session in its project.
-  - The daemon would run the person's own `claude` or `codex`, as for the web UI.
+- **With a `silt_cloud` tool:** any agent Silt runs could start a Claude or Codex session on the vendor's cloud, for its project.
+  - The daemon would run the person's own `claude --cloud` or `codex exec --cloud`, as for the web UI.
   - Codex's turn would be recorded from `exec --cloud --json`.
-  - Claude's would be recorded by ADR 0038's hooks, or natively on a Silt runner.
+  - Claude's would be recorded by ADR 0038's hooks in the repository.
+  - Antigravity would join when `agy` can start a remote session without a terminal.
   - It needs ADR 0120's rules: Never or Allowed; which agents may be started; a count at once; no further spawning by default.
 
   An asked cloud session is ADR 0120's "ask an agent on another machine" (#55), with the vendor's cloud as the machine.
 - **Waiting for the result:**
   - **Codex:** the stream ends when the turn does.
-  - **Claude:** the thread's next `Stop` hook push, or the runner's session ending. `claude -p --cloud` gives no reply to wait on.
+  - **Claude:** the thread's next `Stop` hook push. `claude -p --cloud` gives no reply to wait on.
 
 ## Open questions, and probes to run
 1. **Codex Cloud capture.**
@@ -312,15 +330,17 @@ So Silt may drive `agy` but not Remote Agents' internal endpoints. The Gemini AP
 
    Run `codex exec --cloud --json` on a test repository whose install script prints `ls ~/.codex` and `env`.
 2. **`codex exec --cloud --json`'s events.** Are they the same `ThreadEvent`s as a local `exec --json`, so that Silt's existing reader can record them? `exec/src/remote.rs` suggests so; check with a real run.
-3. **Self-hosted runner with Silt.**
-   - Does a runner-spawned session write `projects/<slug>/<id>.jsonl` under its config dir?
-   - Do user-level hooks from the snapshot run?
-   - Is `CLAUDE_CODE_REMOTE` set?
-
-   This needs a Team or Enterprise org with the beta on.
+3. **Claude's scheduled task trigger as a start.** Does a saved prompt of "do what the appended text asks" run the text as the task, or treat it as untrusted (ADR 0040 found the latter)?
 4. **`claude --teleport <id>`.** Does it write the full transcript where `silt import` would find it? That would give a way to record a session Silt didn't see, without hooks.
 5. **`claude --cloud`'s screen.** Does it print a link the scraper still finds on 2.1.346? (#121)
 6. **Claude cloud sessions in the Compliance API.**
+7. **Antigravity Remote Agents from inside.**
+   - In the remote VM, is there `~/.gemini/antigravity-cli/brain/<id>/…/transcript_full.jsonl`?
+   - Can `.agents/environment.json`'s `install` put `silt` there, and reach the server?
+   - Does anything there run per step, such as hooks, to call `silt track`?
+   - Does `agy --remote-agent` print the conversation's id?
+
+   This needs a personal Google AI Pro or Ultra account with Remote Agents.
 
 ## Sources
 - **Claude Code docs** on code.claude.com:
