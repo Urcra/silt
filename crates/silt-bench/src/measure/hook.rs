@@ -27,6 +27,7 @@ const FILES: usize = 20_000;
 const DELTAS: usize = 100_000;
 const RUNS: usize = 40;
 const EVENTS: [&str; 4] = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"];
+const ROWS_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How a hook is captured.
 enum Way<'a> {
@@ -49,9 +50,29 @@ pub async fn measure(silt: &Path, root: &Path) -> Result<Vec<(&'static str, Meas
 
     let daemonless = time_hooks(&home, &repo, &session, &Way::InProcess).await?;
     let daemon = home.start()?;
+    rows_taken_in(&home.data).await?;
     let forwarded = time_hooks(&home, &repo, &session, &Way::Forwarded(&home)).await;
     daemon.stop()?;
     Ok(vec![(RECORD_HOOK_DAEMONLESS, daemonless), (RECORD_HOOK, forwarded?)])
+}
+
+/// Waits for the daemon to take in the family's history as rows. The family
+/// was captured without a daemon, and the first daemon on it writes its 100k
+/// deltas' rows once (ADR 0214); timed during that, a hook measures the
+/// store's lock held by those writes, which a daemon that ran never holds.
+async fn rows_taken_in(data: &Path) -> Result<(), Exn<BenchError>> {
+    let failed = || BenchError("cannot tell whether the daemon took the history in".into());
+    let store = Store::open(data).await.or_raise(failed)?;
+    let deadline = Instant::now() + ROWS_TIMEOUT;
+    while store.history_rows_behind().await.or_raise(failed)? > 0 {
+        if Instant::now() > deadline {
+            store.close().await;
+            return Err(fail(format!("the daemon hadn't taken the history in after {ROWS_TIMEOUT:?}")));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    store.close().await;
+    Ok(())
 }
 
 /// The p95 of the slowest hook event.
