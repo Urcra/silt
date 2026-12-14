@@ -446,6 +446,10 @@ enum Command {
         agent: Option<String>,
         event: String,
     },
+    /// Antigravity's status line for a remote conversation Silt starts:
+    /// keeps the conversation's id and state from agy's JSON on stdin
+    #[command(hide = true)]
+    AgyStatus { file: PathBuf },
     /// Print the command-line reference in Markdown, for the docs site
     #[command(hide = true)]
     Reference,
@@ -1474,6 +1478,10 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Agent { agent: AgentCommand::Local } => local_agent(),
         Command::Hook { agent, event } => {
             commands::hook(agent.as_deref(), &event);
+            Ok(())
+        }
+        Command::AgyStatus { file } => {
+            commands::agy_status(&file);
             Ok(())
         }
     }

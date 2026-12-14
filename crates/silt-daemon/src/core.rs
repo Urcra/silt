@@ -2270,6 +2270,9 @@ impl Core {
             Request::CloudThreadStarted { clone, session_id, transcript } => {
                 to_response(self.cloud_thread_started(&clone, &session_id, transcript).await)
             }
+            Request::AntigravityRemoteStart { clone, task, project, new_project } => {
+                return answer_later(reply, self.antigravity_remote_start(&clone, &task, project.as_deref(), new_project));
+            }
             Request::CloudLaunched { launch } => {
                 self.cloud_launched(launch);
                 Response::ok(())

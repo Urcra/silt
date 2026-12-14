@@ -829,21 +829,28 @@ export type BusSubscription = { subscribe: Array<string>, unsubscribe: Array<str
 
 export type CloneInfo = { repo: string, path: string, };
 
-export type CloudLaunch = { 
+export type CloudAgent = "claude" | "antigravity" | "codex";
+
+export type CloudLaunch = { agent: CloudAgent, 
 /**
- * As its agent's cloud names it.
+ * As the vendor names it: a claude.ai session, an agy conversation, a
+ * Codex Cloud thread.
  */
 id: string, 
 /**
- * The agent whose cloud it runs in: `claude` or `codex`.
+ * Where it's seen on the web, when Silt knows.
  */
-agent: string, 
+url: string | null, 
 /**
- * Its page, where its agent prints one: Codex doesn't.
+ * What the person runs to continue it in their own terminal.
  */
-url: string | null, repo: string, task: string, started_ms: number, 
+resume: string | null, 
 /**
- * What claude warned about while starting it.
+ * The vendor's own project it runs in, when one was named.
+ */
+project: string | null, repo: string, task: string, started_ms: number, 
+/**
+ * What the CLI warned about while starting it.
  */
 warnings: Array<string>, 
 /**

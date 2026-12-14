@@ -194,6 +194,7 @@ impl Request {
             | Self::AcpSignInCancel { .. }
             | Self::Resume { .. }
             | Self::CloudStart { .. }
+            | Self::AntigravityRemoteStart { .. }
             | Self::CloudSend { .. }
             | Self::ComputerControl { .. }
             | Self::ComputerInput { .. }

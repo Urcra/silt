@@ -1,6 +1,6 @@
 //! Cloud sessions started and steered from the web UI, through the
-//! person's own agent CLI: Claude Code's (ADR 0040) and Codex Cloud
-//! threads (ADR 0218).
+//! person's own agent CLI: Claude Code's (ADR 0040), Antigravity's Remote
+//! Agents (ADR 0216) and Codex Cloud threads (ADR 0218).
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use silt_agents::antigravity_remote::{self, Project, ProjectName, RemoteError};
 use silt_agents::codex_cloud::{self, CloudThreadId, EnvironmentId};
 use silt_agents::{cloud, codex};
 use silt_log::ConvOp;
@@ -16,7 +17,7 @@ use silt_types::CloudSessionId;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{Core, CoreError, Event, now_ms};
-use crate::protocol::{BusEvent, CloudLaunch, Request, Response, SessionStarted};
+use crate::protocol::{BusEvent, CloudAgent, CloudLaunch, Request, Response, SessionStarted};
 use crate::sessions::Placed;
 
 type Pending<T> = Pin<Box<dyn Future<Output = Result<T, CoreError>> + Send + 'static>>;
@@ -111,9 +112,11 @@ impl Core {
                     .map_err(invalid)?
             };
             let launch = CloudLaunch {
+                agent: CloudAgent::Claude,
                 id: started.id.to_string(),
-                agent: "claude".to_owned(),
                 url: Some(started.id.url()),
+                resume: None,
+                project: None,
                 repo,
                 task,
                 started_ms: now_ms(),
@@ -184,15 +187,79 @@ impl Core {
             };
             stream(running, transcript, events.clone(), turns);
             let launch = CloudLaunch {
+                resume: Some(format!("codex resume --cloud {thread}")),
+                agent: CloudAgent::Codex,
                 id: thread,
-                agent: codex::AGENT.to_owned(),
                 url: None,
+                project: None,
                 repo,
                 task,
                 started_ms: now_ms(),
                 warnings: Vec::new(),
                 thread: Some(started.thread),
                 running: true,
+            };
+            launched(&events, launch.clone()).await;
+            Ok(launch)
+        })
+    }
+
+    /// Starts an Antigravity Remote Agents conversation through the person's
+    /// own `agy`. Only the person's click reaches it: the hosted app and
+    /// other people never do (docs/research/cloud-sessions.md).
+    pub(crate) fn antigravity_remote_start(
+        &self,
+        clone: &Path,
+        task: &str,
+        project: Option<&str>,
+        new_project: bool,
+    ) -> Result<impl Future<Output = Result<CloudLaunch, CoreError>> + Send + 'static, CoreError> {
+        let (clone, repo) = self.cloud_clone(clone)?;
+        let invalid = |error: RemoteError| CoreError::Invalid(error.to_string());
+        let project = match (project.map(str::trim).filter(|name| !name.is_empty()), new_project) {
+            (Some(_), true) => return Err(CoreError::Invalid("name a project or ask for a new one, not both".into())),
+            (Some(name), false) => Project::Named(ProjectName::parse(name).map_err(invalid)?),
+            (None, true) => Project::New,
+            (None, false) => Project::Default,
+        };
+        if task.trim().is_empty() {
+            return Err(invalid(RemoteError::Task));
+        }
+        let (task, events, silt) = (task.to_owned(), self.events.clone(), crate::acp::silt_exe());
+        Ok(async move {
+            let started = {
+                let (task, project) = (task.clone(), project.clone());
+                tokio::task::spawn_blocking(move || {
+                    antigravity_remote::start(&clone, &silt, &project, &task, antigravity_remote::START_TIMEOUT)
+                })
+                .await
+                .map_err(|error| CoreError::Invalid(error.to_string()))?
+                .map_err(invalid)?
+            };
+            let warnings = if started.asking {
+                vec![
+                    "agy is asking you to allow a tool, and Silt doesn't answer for you: continue in your terminal to answer it."
+                        .to_owned(),
+                ]
+            } else {
+                Vec::new()
+            };
+            let launch = CloudLaunch {
+                agent: CloudAgent::Antigravity,
+                id: started.conversation.to_string(),
+                url: None,
+                resume: Some(started.conversation.continue_command()),
+                project: match &project {
+                    Project::Named(name) => Some(name.to_string()),
+                    Project::New => Some("a new project".to_owned()),
+                    Project::Default => None,
+                },
+                repo,
+                task,
+                started_ms: now_ms(),
+                warnings,
+                thread: None,
+                running: false,
             };
             launched(&events, launch.clone()).await;
             Ok(launch)
@@ -252,7 +319,7 @@ impl Core {
                 if launch.thread.is_some() {
                     return CloudLaunch { running, ..launch.clone() };
                 }
-                let id = launch.id.parse::<CloudSessionId>().ok();
+                let id = (launch.agent == CloudAgent::Claude).then(|| launch.id.parse::<CloudSessionId>().ok()).flatten();
                 let thread =
                     recorded.iter().find(|(recorded, _)| Some(recorded) == id.as_ref()).map(|(_, thread)| thread.clone());
                 CloudLaunch { thread, running, ..launch.clone() }
