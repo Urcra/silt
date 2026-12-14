@@ -7,6 +7,7 @@ import {
   memo,
   type RefObject,
   Suspense,
+  createContext,
   lazy,
   useCallback,
   useContext,
@@ -166,8 +167,13 @@ function useFollow(scroll: RefObject<HTMLElement | null>, watched: RefObject<HTM
   useEffect(() => {
     const element = scroll.current
     if (!element || typeof ResizeObserver === 'undefined') return
+    // Only scrolling up leaves the bottom: rows growing as they're measured move the page down too (the browser's
+    // scroll anchoring), and that scroll arrives before the growth is seen here.
+    let top = element.scrollTop
     const onScroll = () => {
-      if (landed.current) atBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 120
+      const near = element.scrollHeight - element.scrollTop - element.clientHeight < 120
+      if (landed.current) atBottom.current = element.scrollTop < top ? near : atBottom.current || near
+      top = element.scrollTop
     }
     element.addEventListener('scroll', onScroll, { passive: true })
     const grown = new ResizeObserver(() => {
@@ -995,6 +1001,19 @@ function WaitingForContent({ thread }: { thread: string }) {
   )
 }
 
+/** Whether `element` has come into view; once it has, for good. */
+function useSeen(element: RefObject<HTMLElement | null>): boolean {
+  const [seen, setSeen] = useState(typeof IntersectionObserver === 'undefined')
+  useEffect(() => {
+    const at = element.current
+    if (seen || !at) return undefined
+    const watch = new IntersectionObserver(([entry]) => entry?.isIntersecting && setSeen(true))
+    watch.observe(at)
+    return () => watch.disconnect()
+  }, [element, seen])
+  return seen
+}
+
 /** Under a turn: what it did, in numbers, and what can be done from it (ADR 0029, 0031). */
 function TurnBar({
   thread,
@@ -1017,8 +1036,11 @@ function TurnBar({
   const [hideGit] = useHideGit()
   const [hideOthers] = useHideOthers()
   const of = { turn: turn.number, hideGit, hideOthers }
-  // Counted from the files' stats; the lines are read only once asked for, and file by file when too many.
-  const stats = useDiffStats({ thread, spec: of, settled })
+  // Counted from the files' stats; the lines are read only once asked for, and file by file when too many. Only once
+  // in view: the rows drawn above the screen asked for theirs too, and a turn of thousands of files takes the daemon a
+  // third of a second to count.
+  const bar = useRef<HTMLDivElement>(null)
+  const stats = useDiffStats({ thread, spec: of, settled }, useSeen(bar))
   const files = stats.data?.totals ?? null
   const whole = files !== null && readWhole(files)
   const diff = useQuery({
@@ -1054,7 +1076,7 @@ function TurnBar({
     )
   const ghost = cx(buttonClass('ghost', 'sm'), 'font-normal')
   return (
-    <div className="flex flex-col gap-2">
+    <div ref={bar} className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-2">
         <span className="font-mono text-2xs">
           {facts.join(' · ')}
@@ -1234,6 +1256,12 @@ function sinceWrote(pieces: Piece[], tasks: Tasks) {
 /** `running`: the turn is still under way, so it has no totals or actions yet. `last`: no turn follows it yet.
  * `onUnfold` shows what a fork inherited. Drawn again only when what it holds changed: rows scroll into view, and an
  * agent's words stream in, far more often than a row's own entries change. */
+/**
+ * Whether the thread's turns are still being read. A finished turn folds its work by them (ADR 0049); until they're in,
+ * it folds all the same, rather than draw every message of its work, parsing their Markdown, to fold it a moment later.
+ */
+const TurnsPending = createContext(false)
+
 const TranscriptRow = memo(function TranscriptRow({
   row,
   running = false,
@@ -1247,6 +1275,7 @@ const TranscriptRow = memo(function TranscriptRow({
   const grouping = useContext(TranscriptGrouping)
   const verbose = useContext(TranscriptDetail) === 'verbose'
   const thoughts = useContext(ThoughtsOpen)
+  const turnsPending = useContext(TurnsPending)
   if (row.kind === 'origin')
     return <OriginDivider origin={row.origin} thread={row.thread} folded={row.folded} onUnfold={onUnfold} />
   if (row.kind === 'compaction') {
@@ -1288,7 +1317,7 @@ const TranscriptRow = memo(function TranscriptRow({
   const rewound = row.prompt?.rewound ?? row.entries.some((entry) => entry.rewound)
   // Grouped by turn, a finished turn's work folds under one line, leaving its last reply showing (ADR 0049).
   const last = pieces.findLastIndex((piece) => piece.kind === 'entry' && piece.entry.kind === 'assistant')
-  const folded = grouping === 'turn' && !running && Boolean(row.turn) && last >= 0 && pieces.length > 1
+  const folded = grouping === 'turn' && !running && (Boolean(row.turn) || turnsPending) && last >= 0 && pieces.length > 1
   // A subagent or background command stays in sight while it runs; once done it folds with the rest of the work.
   const runs = (piece: Piece) => {
     if (piece.kind !== 'step' || !tasked(piece.step, tasks)) return false
@@ -2408,276 +2437,278 @@ function ThreadBody({
           <SessionLive.Provider value={live}>
             <TranscriptDetail.Provider value={detail}>
               <TranscriptGrouping.Provider value={grouping}>
-                <ThoughtsOpen.Provider value={thoughts}>
-                  <LiveTool.Provider value={liveTool}>
-                    <LiveThought.Provider value={thoughtCarded ? agent.thinking : ''}>
-                      <LiveQuestions.Provider value={liveQuestions}>
-                        <Page
-                          flush
-                          label="thread"
-                          inspectorLabel="thread details"
-                          inspectorWidth={480}
-                          columnRef={column}
-                          sheet={{ open: sheet, onClose: () => setSheet(false), bare: tab === 'artifacts' && opened !== null }}
-                          full={full && tab === 'artifacts' && opened !== null}
-                          inspector={
-                            (panel || sheet) &&
-                            (tab === 'artifacts' && opened ? (
-                              <Suspense fallback={null}>
-                                <ArtifactViewer
-                                  thread={thread}
-                                  groups={groups}
-                                  opened={opened}
-                                  onOpen={openArtifact}
-                                  onBack={backFromArtifact}
-                                  onClose={closeArtifactPanel}
-                                  full={full}
-                                  onFull={toggleFull}
-                                  comments={allComments}
-                                  onCommentsChanged={reloadComments}
-                                  phone={!desktop}
-                                />
-                              </Suspense>
-                            ) : (
-                              <div className="flex flex-col [--sticky-top:3rem]">
-                                <div ref={stickyInspectorBar} className="sticky top-0 z-10 flex shrink-0 flex-col bg-bg">
-                                  <div className="flex min-h-12 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1.5">
-                                    <Tabs
-                                      label="inspector"
-                                      tabs={[
-                                        ...(designTitle ? [{ id: 'design' as const, label: designTitle }] : []),
-                                        {
-                                          id: 'changes',
-                                          label: (
-                                            <>
-                                              {isChat(summary?.repo) ? 'Files' : 'Changes'}{' '}
-                                              {totals && (totals.added > 0 || totals.removed > 0) && (
-                                                <Counts added={totals.added} removed={totals.removed} />
-                                              )}
-                                              {counted && counted.files > 0 && (
-                                                <span
-                                                  className="font-mono text-2xs font-normal text-fg-2"
-                                                  title={`${counted.files} ${counted.files === 1 ? 'file' : 'files'}`}
-                                                >
-                                                  · {counted.files.toLocaleString()}
-                                                </span>
-                                              )}
-                                            </>
-                                          ),
-                                        },
-                                        ...(groups.length > 0 || images.length > 0
-                                          ? [
-                                              {
-                                                id: 'artifacts' as const,
-                                                label: (
-                                                  <>
-                                                    Artifacts{' '}
-                                                    <span className="font-mono text-2xs text-accent-fg">
-                                                      {groups.length + images.length}
-                                                    </span>
-                                                  </>
-                                                ),
-                                              },
-                                            ]
-                                          : []),
-                                        ...(computerShown
-                                          ? [{ id: 'computer' as const, label: <ComputerTabLabel view={computer} /> }]
-                                          : []),
-                                        { id: 'details', label: 'Details' },
-                                      ]}
-                                      value={tab}
-                                      onChange={setTab}
-                                    />
-                                    {tab === 'changes' && <span ref={setDiffOptions} className="ml-auto flex items-center" />}
-                                    {tab === 'changes' && roomy && (
-                                      <Button
-                                        variant="ghost"
-                                        aria-label="Expand the review"
-                                        onClick={openReview}
-                                        title="The changes across the page, to review (⇧D)"
-                                      >
-                                        <Icon name="expand" className="h-4 w-4" />
-                                      </Button>
+                <TurnsPending.Provider value={turns.isPending}>
+                  <ThoughtsOpen.Provider value={thoughts}>
+                    <LiveTool.Provider value={liveTool}>
+                      <LiveThought.Provider value={thoughtCarded ? agent.thinking : ''}>
+                        <LiveQuestions.Provider value={liveQuestions}>
+                          <Page
+                            flush
+                            label="thread"
+                            inspectorLabel="thread details"
+                            inspectorWidth={480}
+                            columnRef={column}
+                            sheet={{ open: sheet, onClose: () => setSheet(false), bare: tab === 'artifacts' && opened !== null }}
+                            full={full && tab === 'artifacts' && opened !== null}
+                            inspector={
+                              (panel || sheet) &&
+                              (tab === 'artifacts' && opened ? (
+                                <Suspense fallback={null}>
+                                  <ArtifactViewer
+                                    thread={thread}
+                                    groups={groups}
+                                    opened={opened}
+                                    onOpen={openArtifact}
+                                    onBack={backFromArtifact}
+                                    onClose={closeArtifactPanel}
+                                    full={full}
+                                    onFull={toggleFull}
+                                    comments={allComments}
+                                    onCommentsChanged={reloadComments}
+                                    phone={!desktop}
+                                  />
+                                </Suspense>
+                              ) : (
+                                <div className="flex flex-col [--sticky-top:3rem]">
+                                  <div ref={stickyInspectorBar} className="sticky top-0 z-10 flex shrink-0 flex-col bg-bg">
+                                    <div className="flex min-h-12 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1.5">
+                                      <Tabs
+                                        label="inspector"
+                                        tabs={[
+                                          ...(designTitle ? [{ id: 'design' as const, label: designTitle }] : []),
+                                          {
+                                            id: 'changes',
+                                            label: (
+                                              <>
+                                                {isChat(summary?.repo) ? 'Files' : 'Changes'}{' '}
+                                                {totals && (totals.added > 0 || totals.removed > 0) && (
+                                                  <Counts added={totals.added} removed={totals.removed} />
+                                                )}
+                                                {counted && counted.files > 0 && (
+                                                  <span
+                                                    className="font-mono text-2xs font-normal text-fg-2"
+                                                    title={`${counted.files} ${counted.files === 1 ? 'file' : 'files'}`}
+                                                  >
+                                                    · {counted.files.toLocaleString()}
+                                                  </span>
+                                                )}
+                                              </>
+                                            ),
+                                          },
+                                          ...(groups.length > 0 || images.length > 0
+                                            ? [
+                                                {
+                                                  id: 'artifacts' as const,
+                                                  label: (
+                                                    <>
+                                                      Artifacts{' '}
+                                                      <span className="font-mono text-2xs text-accent-fg">
+                                                        {groups.length + images.length}
+                                                      </span>
+                                                    </>
+                                                  ),
+                                                },
+                                              ]
+                                            : []),
+                                          ...(computerShown
+                                            ? [{ id: 'computer' as const, label: <ComputerTabLabel view={computer} /> }]
+                                            : []),
+                                          { id: 'details', label: 'Details' },
+                                        ]}
+                                        value={tab}
+                                        onChange={setTab}
+                                      />
+                                      {tab === 'changes' && <span ref={setDiffOptions} className="ml-auto flex items-center" />}
+                                      {tab === 'changes' && roomy && (
+                                        <Button
+                                          variant="ghost"
+                                          aria-label="Expand the review"
+                                          onClick={openReview}
+                                          title="The changes across the page, to review (⇧D)"
+                                        >
+                                          <Icon name="expand" className="h-4 w-4" />
+                                        </Button>
+                                      )}
+                                    </div>
+                                    {tab === 'computer' && (
+                                      <ComputerToolbar
+                                        thread={thread}
+                                        view={computer}
+                                        agent={agentLabel(agent?.agent ?? summary?.agent ?? 'the agent')}
+                                        working={busy}
+                                      />
+                                    )}
+                                    {/* What the diff compares, under the tabs, when it isn't the whole thread; filled by the diff. */}
+                                    {tab === 'changes' && (
+                                      <div
+                                        ref={setDiffCompared}
+                                        className="flex min-h-10 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1 text-xs text-fg-2 empty:hidden"
+                                      />
                                     )}
                                   </div>
-                                  {tab === 'computer' && (
-                                    <ComputerToolbar
+                                  {tab === 'design' ? (
+                                    <Suspense fallback={null}>
+                                      <ThreadDesignPanel thread={thread} working={busy} />
+                                    </Suspense>
+                                  ) : tab === 'artifacts' ? (
+                                    <Suspense fallback={null}>
+                                      <ArtifactList
+                                        thread={thread}
+                                        groups={groups}
+                                        images={images}
+                                        onOpen={(id) => openArtifact(id)}
+                                      />
+                                    </Suspense>
+                                  ) : tab === 'computer' ? (
+                                    <ComputerPanel
                                       thread={thread}
                                       view={computer}
-                                      agent={agentLabel(agent?.agent ?? summary?.agent ?? 'the agent')}
-                                      working={busy}
+                                      entries={entries}
+                                      agent={agent?.agent ?? summary?.agent}
                                     />
-                                  )}
-                                  {/* What the diff compares, under the tabs, when it isn't the whole thread; filled by the diff. */}
-                                  {tab === 'changes' && (
-                                    <div
-                                      ref={setDiffCompared}
-                                      className="flex min-h-10 flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1 text-xs text-fg-2 empty:hidden"
+                                  ) : tab === 'details' ? (
+                                    <Details
+                                      thread={thread}
+                                      summary={summary}
+                                      total={total}
+                                      threads={threads.data ?? []}
+                                      agent={agent}
+                                      codeComments={codeComments}
+                                      anchor={anchor}
+                                      onChanged={reloadComments}
+                                      onCommentLines={() => setTab('changes')}
                                     />
+                                  ) : (
+                                    <div className="px-4 py-4">
+                                      <Unwritten thread={thread} />
+                                      <WaitingNote thread={thread} onShow={() => setTab('details')} />
+                                      <OnlyHereNote thread={thread} onShow={() => setTab('details')} />
+                                      <RecordingNote thread={thread} />
+                                      <DiffPanel
+                                        thread={thread}
+                                        onCommented={reloadComments}
+                                        agent={agent?.agent}
+                                        working={busy}
+                                        wide
+                                        optionsIn={diffOptions}
+                                        comparedIn={diffCompared}
+                                      />
+                                    </div>
                                   )}
                                 </div>
-                                {tab === 'design' ? (
-                                  <Suspense fallback={null}>
-                                    <ThreadDesignPanel thread={thread} working={busy} />
-                                  </Suspense>
-                                ) : tab === 'artifacts' ? (
-                                  <Suspense fallback={null}>
-                                    <ArtifactList
-                                      thread={thread}
-                                      groups={groups}
-                                      images={images}
-                                      onOpen={(id) => openArtifact(id)}
-                                    />
-                                  </Suspense>
-                                ) : tab === 'computer' ? (
-                                  <ComputerPanel
+                              ))
+                            }
+                          >
+                            <ThreadHeader
+                              thread={thread}
+                              summary={summary}
+                              people={people}
+                              changes={totals}
+                              panelOpen={panel && desktop}
+                              waiting={agent?.state === 'awaiting_input' || agent?.state === 'awaiting_permission'}
+                              onChanges={showChanges}
+                            />
+                            <div className="mx-auto flex w-full max-w-(--read-width) flex-1 flex-col px-4 [--sticky-top:3rem] md:px-6">
+                              {askedHere && (
+                                <div className="pt-3">
+                                  <AskedNote ask={askedHere} />
+                                </div>
+                              )}
+                              {summary?.cloud && (
+                                <div className="pt-3">
+                                  <CloudSession thread={summary} />
+                                </div>
+                              )}
+                              <HistoryList
+                                thread={thread}
+                                rows={rows}
+                                complete={start === 0 && entries.length >= total}
+                                atEnd={start + entries.length >= total}
+                                start={start}
+                                loadingEarlier={loadingEarlier}
+                                onEarlier={onEarlier}
+                                running={turnRunning}
+                                entryProps={entryProps}
+                                scroll={scroll}
+                                below={below}
+                                hash={named}
+                                anchor={anchorNamed}
+                                onUnfold={unfold}
+                                controls={list}
+                              />
+                              <div ref={below} className="flex flex-col gap-3 pt-2 pb-4">
+                                {waitingPrompts.map((item) => (
+                                  <SendingPrompt key={item.id} item={item} />
+                                ))}
+                                {agent?.waiting_steers?.map((text, index) => (
+                                  <WaitingSteer key={`${index} ${text}`} thread={thread} text={text} />
+                                ))}
+                                {agent?.sign_in && <SignInCard thread={thread} asked={agent.sign_in} agent={agent.agent} />}
+                                {agent?.permissions.map((asked, index) => (
+                                  <PermissionCard
+                                    key={asked.id}
                                     thread={thread}
-                                    view={computer}
-                                    entries={entries}
-                                    agent={agent?.agent ?? summary?.agent}
+                                    asked={asked}
+                                    agent={agent.agent}
+                                    first={index === 0}
                                   />
-                                ) : tab === 'details' ? (
-                                  <Details
+                                ))}
+                                {agent?.escalations?.map((asked, index) => (
+                                  <EscalationCard
+                                    key={asked.id}
                                     thread={thread}
-                                    summary={summary}
-                                    total={total}
-                                    threads={threads.data ?? []}
-                                    agent={agent}
-                                    codeComments={codeComments}
-                                    anchor={anchor}
-                                    onChanged={reloadComments}
-                                    onCommentLines={() => setTab('changes')}
+                                    asked={asked}
+                                    agent={agent.agent}
+                                    first={index === 0 && agent.permissions.length === 0}
                                   />
-                                ) : (
-                                  <div className="px-4 py-4">
-                                    <Unwritten thread={thread} />
-                                    <WaitingNote thread={thread} onShow={() => setTab('details')} />
-                                    <OnlyHereNote thread={thread} onShow={() => setTab('details')} />
-                                    <RecordingNote thread={thread} />
-                                    <DiffPanel
-                                      thread={thread}
-                                      onCommented={reloadComments}
-                                      agent={agent?.agent}
-                                      working={busy}
-                                      wide
-                                      optionsIn={diffOptions}
-                                      comparedIn={diffCompared}
-                                    />
-                                  </div>
+                                ))}
+                                <Approvals thread={thread} />
+                                {agent?.state === 'awaiting_input' && (
+                                  <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
+                                )}
+                                {agent && (
+                                  <AgentTail
+                                    status={agent}
+                                    thoughtShown={thoughtCarded}
+                                    onCancel={() =>
+                                      void api.cancelTurn(thread).catch((failure: unknown) => toast(message(failure), 'danger'))
+                                    }
+                                  />
                                 )}
                               </div>
-                            ))
-                          }
-                        >
-                          <ThreadHeader
-                            thread={thread}
-                            summary={summary}
-                            people={people}
-                            changes={totals}
-                            panelOpen={panel && desktop}
-                            waiting={agent?.state === 'awaiting_input' || agent?.state === 'awaiting_permission'}
-                            onChanges={showChanges}
-                          />
-                          <div className="mx-auto flex w-full max-w-(--read-width) flex-1 flex-col px-4 [--sticky-top:3rem] md:px-6">
-                            {askedHere && (
-                              <div className="pt-3">
-                                <AskedNote ask={askedHere} />
-                              </div>
-                            )}
-                            {summary?.cloud && (
-                              <div className="pt-3">
-                                <CloudSession thread={summary} />
-                              </div>
-                            )}
-                            <HistoryList
-                              thread={thread}
-                              rows={rows}
-                              complete={start === 0 && entries.length >= total}
-                              atEnd={start + entries.length >= total}
-                              start={start}
-                              loadingEarlier={loadingEarlier}
-                              onEarlier={onEarlier}
-                              running={turnRunning}
-                              entryProps={entryProps}
-                              scroll={scroll}
-                              below={below}
-                              hash={named}
-                              anchor={anchorNamed}
-                              onUnfold={unfold}
-                              controls={list}
-                            />
-                            <div ref={below} className="flex flex-col gap-3 pt-2 pb-4">
-                              {waitingPrompts.map((item) => (
-                                <SendingPrompt key={item.id} item={item} />
-                              ))}
-                              {agent?.waiting_steers?.map((text, index) => (
-                                <WaitingSteer key={`${index} ${text}`} thread={thread} text={text} />
-                              ))}
-                              {agent?.sign_in && <SignInCard thread={thread} asked={agent.sign_in} agent={agent.agent} />}
-                              {agent?.permissions.map((asked, index) => (
-                                <PermissionCard
-                                  key={asked.id}
-                                  thread={thread}
-                                  asked={asked}
-                                  agent={agent.agent}
-                                  first={index === 0}
-                                />
-                              ))}
-                              {agent?.escalations?.map((asked, index) => (
-                                <EscalationCard
-                                  key={asked.id}
-                                  thread={thread}
-                                  asked={asked}
-                                  agent={agent.agent}
-                                  first={index === 0 && agent.permissions.length === 0}
-                                />
-                              ))}
-                              <Approvals thread={thread} />
-                              {agent?.state === 'awaiting_input' && (
-                                <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
-                              )}
-                              {agent && (
-                                <AgentTail
-                                  status={agent}
-                                  thoughtShown={thoughtCarded}
-                                  onCancel={() =>
-                                    void api.cancelTurn(thread).catch((failure: unknown) => toast(message(failure), 'danger'))
+                              <div className="sticky bottom-0 z-10 mt-auto bg-bg pt-1 pb-3 before:pointer-events-none before:absolute before:inset-x-0 before:-top-6 before:h-6 before:bg-gradient-to-t before:from-bg before:to-transparent md:pb-5">
+                                <ThreadSnow
+                                  quiet={
+                                    agent?.state !== 'working' &&
+                                    agent?.state !== 'starting' &&
+                                    pending.text === '' &&
+                                    waitingPrompts.length === 0
                                   }
                                 />
-                              )}
-                            </div>
-                            <div className="sticky bottom-0 z-10 mt-auto bg-bg pt-1 pb-3 before:pointer-events-none before:absolute before:inset-x-0 before:-top-6 before:h-6 before:bg-gradient-to-t before:from-bg before:to-transparent md:pb-5">
-                              <ThreadSnow
-                                quiet={
-                                  agent?.state !== 'working' &&
-                                  agent?.state !== 'starting' &&
-                                  pending.text === '' &&
-                                  waitingPrompts.length === 0
-                                }
-                              />
-                              <div className="mb-2 flex flex-col gap-2 empty:hidden">
-                                <RunningStrip labels={taskLabels} />
-                                <AskStrip thread={thread} />
+                                <div className="mb-2 flex flex-col gap-2 empty:hidden">
+                                  <RunningStrip labels={taskLabels} />
+                                  <AskStrip thread={thread} />
+                                </div>
+                                <ThreadComposer
+                                  thread={thread}
+                                  status={agent}
+                                  heard={heard}
+                                  preset={preset}
+                                  onPreset={setPreset}
+                                  lastPrompt={lastPrompt}
+                                  onPeople={setPeople}
+                                  onSent={() => list.current?.follow()}
+                                  onSending={(text, files) => addSending(thread, text, files, total)}
+                                  onOpenComputer={openComputer}
+                                />
                               </div>
-                              <ThreadComposer
-                                thread={thread}
-                                status={agent}
-                                heard={heard}
-                                preset={preset}
-                                onPreset={setPreset}
-                                lastPrompt={lastPrompt}
-                                onPeople={setPeople}
-                                onSent={() => list.current?.follow()}
-                                onSending={(text, files) => addSending(thread, text, files, total)}
-                                onOpenComputer={openComputer}
-                              />
                             </div>
-                          </div>
-                        </Page>
-                      </LiveQuestions.Provider>
-                    </LiveThought.Provider>
-                  </LiveTool.Provider>
-                </ThoughtsOpen.Provider>
+                          </Page>
+                        </LiveQuestions.Provider>
+                      </LiveThought.Provider>
+                    </LiveTool.Provider>
+                  </ThoughtsOpen.Provider>
+                </TurnsPending.Provider>
               </TranscriptGrouping.Provider>
             </TranscriptDetail.Provider>
           </SessionLive.Provider>

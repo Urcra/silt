@@ -165,7 +165,7 @@ impl Core {
             .filter(|delta| touched_inode(delta).is_some())
             .cloned()
             .collect();
-        self.update_checkouts(family_id, &changed).await
+        self.update_checkouts(family_id, &changed, &HashMap::new()).await
     }
 
     /// Merges the source's newer code and conversation into a fork.
@@ -784,11 +784,12 @@ impl MrViewToRead {
         let shown = shown.unwrap_or(theirs);
         let shown_paths: HashSet<&str> = shown.iter().map(FileChange::path).collect();
         let seen = |path: &str, hash: &str| self.seen.get(path).is_some_and(|seen| seen == hash);
-        let files = hashes
+        let files: Vec<MrFile> = hashes
             .iter()
             .filter(|(path, _)| shown_paths.contains(path.as_str()))
             .map(|(path, hash)| MrFile { seen: seen(path, hash), path: path.clone() })
             .collect();
+        let seen_files = files.iter().filter(|file| file.seen).count() as u64;
         let diff = crate::views::render_diff(&shown);
         let kept = self.keep.map(|(target_digest, open)| KeptMrView {
             target_digest,
@@ -804,6 +805,7 @@ impl MrViewToRead {
             conflicts,
             conversation: self.conversation,
             files,
+            seen_files,
             guide: self.guide,
             binary_conflicts,
             totals: None,

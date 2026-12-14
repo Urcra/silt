@@ -4,7 +4,7 @@
 
 use std::str::FromStr;
 
-use silt_crdt::VersionVector;
+use silt_crdt::{InodeId, VersionVector};
 use silt_log::{Family, Hidden, Hide};
 use silt_proto::SeenMark;
 use silt_proto::view::{FileSeen, FileTurns, LineSpan, MarkSeen, Seen, ThreadSeenView, TurnRun};
@@ -36,9 +36,9 @@ impl Core {
         let marks: Vec<VersionVector> = prompt_marks(family, thread).iter().map(|mark| graph.version_vector(mark)).collect();
         Ok(changes
             .iter()
-            .filter_map(|change| change.new_path.as_deref())
-            .filter_map(|path| {
-                let lines = shown.lines(path)?;
+            .filter_map(|change| Some((change.inode, change.new_path.as_deref()?)))
+            .filter_map(|(inode, path)| {
+                let lines = shown.lines(inode, path)?;
                 Some(FileTurns {
                     path: path.to_owned(),
                     runs: runs_of(lines.iter().map(|(_, id)| id.map(|id| turn_of(&marks, id)))),
@@ -67,12 +67,15 @@ impl Core {
         }
         // Which files the diff has, without reading their texts: of a
         // thread's 200,000, only the few marked seen are read.
-        let paths: Vec<String> = match self.diff_changes_to_read(thread, turns, base, hide)? {
-            Some((_, changes)) => changes.iter().map(|change| change.path().to_owned()).collect(),
+        // A file gone where the diff ends has no lines there, so is told
+        // apart by its path.
+        let present = |change: &crate::views::FileChange| change.new_path.as_ref().and(change.inode);
+        let paths: Vec<(String, Option<InodeId>)> = match self.diff_changes_to_read(thread, turns, base, hide)? {
+            Some((_, changes)) => changes.iter().map(|change| (change.path().to_owned(), present(change.change()))).collect(),
             None => self
                 .diff_changes(thread, turns, base, Only::default(), hide)?
                 .iter()
-                .filter_map(|change| change.new_path.clone().or_else(|| change.old_path.clone()))
+                .filter_map(|change| Some((change.new_path.clone().or_else(|| change.old_path.clone())?, present(change))))
                 .collect(),
         };
         let graph = family.graph();
@@ -81,15 +84,15 @@ impl Core {
         let shown = Shown::new(family, self.store.blobs(), &to, if range.is_versions() { hide } else { Hide::default() });
         let files = paths
             .iter()
-            .filter_map(|path| {
+            .filter_map(|(path, inode)| {
                 let mark = self.personal.thread_mark(thread, path).filter(|mark| mark.seen)?;
-                let lines = shown.whole(path);
+                let lines = shown.whole(*inode, path);
                 if fingerprint(lines.as_deref()) == mark.hash {
                     return Some(FileSeen { path: path.to_owned(), seen: Seen::Seen, new_lines: Vec::new() });
                 }
                 // A version from another device not here yet counts every line as new.
                 let seen = mark.version.as_deref().and_then(|version| Frontier::from_str(version).ok());
-                let new_lines = match (shown.lines(path), seen) {
+                let new_lines = match (shown.lines(*inode, path), seen) {
                     (Some(lines), Some(seen)) => {
                         let seen = graph.version_vector(&seen);
                         new_since(&lines, |id| seen.contains(id))
@@ -143,16 +146,25 @@ impl<'a> Shown<'a> {
         RepoBases::maybe(None, self.blobs)
     }
 
-    fn lines(&self, path: &str) -> Option<Vec<(String, Option<DeltaId>)>> {
-        match &self.hidden {
-            None => self.whole(path),
-            Some(hidden) => self.family.lines_where(path, |id| self.to.contains(id) && !hidden.contains(id), &mut self.bases()),
+    /// The lines of the file at `path`, read by `inode` when it's known:
+    /// finding a path's file builds every path of the tree (#855).
+    fn lines(&self, inode: Option<InodeId>, path: &str) -> Option<Vec<(String, Option<DeltaId>)>> {
+        let Some(hidden) = &self.hidden else {
+            return self.whole(inode, path);
+        };
+        let contains = |id| self.to.contains(id) && !hidden.contains(id);
+        match inode {
+            Some(inode) => self.family.inode_lines_where(inode, contains, &mut self.bases()),
+            None => self.family.lines_where(path, contains, &mut self.bases()),
         }
     }
 
     /// The lines at its version, with nothing left out.
-    fn whole(&self, path: &str) -> Option<Vec<(String, Option<DeltaId>)>> {
-        self.family.lines_at(path, self.to, &mut self.bases())
+    fn whole(&self, inode: Option<InodeId>, path: &str) -> Option<Vec<(String, Option<DeltaId>)>> {
+        match inode {
+            Some(inode) => self.family.inode_lines_at(inode, self.to, &mut self.bases()),
+            None => self.family.lines_at(path, self.to, &mut self.bases()),
+        }
     }
 }
 

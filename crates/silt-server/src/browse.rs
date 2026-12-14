@@ -126,7 +126,7 @@ pub(crate) struct Browsed {
     documents: std::sync::Mutex<HashMap<(ThreadId, silt_types::ArtifactId), Arc<silt_log::page::Documents>>>,
 }
 
-type ThreadEntries = Arc<Vec<(DeltaId, HistoryEntry)>>;
+pub(crate) type ThreadEntries = Arc<Vec<(DeltaId, HistoryEntry)>>;
 
 impl Browsed {
     pub(crate) fn new(log: Vec<Delta>) -> Self {
@@ -619,8 +619,8 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
     let count = |value: i64| usize::try_from(value).unwrap_or(0);
     let at = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
     let kept = sqlx::query!(
-        r#"SELECT COALESCE(MAX(idx) + 1, 0) AS "total!: i64", COALESCE(MAX(changed), 0) AS "version!: i64"
-         FROM history_entries WHERE thread_id = ?"#,
+        r#"SELECT (SELECT COALESCE(MAX(idx) + 1, 0) FROM history_entries WHERE thread_id = ?1) AS "total!: i64",
+            (SELECT COALESCE(MAX(changed), 0) FROM history_entries WHERE thread_id = ?1) AS "version!: i64""#,
         id
     )
     .fetch_one(server.db())
@@ -678,7 +678,8 @@ async fn kept_page(server: &Server, thread: ThreadId, page: &Page) -> Result<His
         entries.push(HistoryEntry { index: count(row.idx), rewound: row.rewound != 0, ..entry });
     }
     let tasks = sqlx::query_scalar!(
-        "SELECT entry FROM history_entries WHERE thread_id = ? AND idx < ? AND task = 1 ORDER BY idx",
+        "SELECT entry FROM history_entries INDEXED BY history_entries_tasks
+         WHERE thread_id = ? AND task = 1 AND idx < ? ORDER BY idx",
         id,
         from
     )
@@ -1842,9 +1843,12 @@ async fn opened(
 ) -> Result<Json<silt_proto::view::ThreadOpened>, ApiError> {
     Readable::load(&server, browser.user).await?.row(&id)?;
     let part = || (State(server.clone()), Extension(browser), Path(id.clone()));
-    let ((s1, b1, p1), (s2, b2, p2), (s3, b3, p3)) = (part(), part(), part());
-    let (turns, comments, behind) = tokio::join!(turns(s1, b1, p1), comments(s2, b2, p2), files_behind(s3, b3, p3));
+    let ((s1, b1, p1), (s2, b2, p2), (s3, b3, p3), (s4, b4, p4)) = (part(), part(), part(), part());
+    let (live, turns, comments, behind) =
+        tokio::join!(crate::relayed::live(s4, b4, p4), turns(s1, b1, p1), comments(s2, b2, p2), files_behind(s3, b3, p3));
     Ok(Json(silt_proto::view::ThreadOpened {
+        // Asked after it otherwise, once this answer had come without it (#782).
+        live: live.ok().map(|Json(live)| live),
         turns: turns.ok().map(|Json(turns)| turns),
         comments: comments.ok().map(|Json(comments)| comments),
         behind: behind.ok().map(|Json(behind)| behind),
@@ -2087,14 +2091,19 @@ async fn waiting_files(server: &Server, browser: &Browser, id: &str) -> Result<V
     let readable = Readable::load(server, browser.user).await?;
     let row = readable.row(id)?;
     let (thread, family_id) = (row.id, row.family);
-    let log = readable.of(server, row).await.log.clone();
+    let browsed = readable.of(server, row).await;
     let git_dir = server.git_root().join(format!("{family_id}.git"));
     let blobs = server.blobs().clone();
     let missing = tokio::task::spawn_blocking(move || {
+        // A file waits only on content the server lacks, and it rarely lacks any: replaying the family to see which
+        // paths name it took the open of a large family's Changes half a second (#704).
+        if file_contents(&browsed.log).into_iter().all(|hash| blobs.contains(hash)) {
+            return Vec::new();
+        }
         let mut bases = MirrorBases::new(git_dir, blobs.clone());
         let mut family = silt_log::Family::new();
-        for delta in log {
-            let _ = family.apply(delta, &mut bases);
+        for delta in &browsed.log {
+            let _ = family.apply(delta.clone(), &mut bases);
         }
         let view = family.thread_view(thread);
         view.paths()
@@ -2116,6 +2125,18 @@ async fn waiting_files(server: &Server, browser: &Browser, id: &str) -> Result<V
         files.push(WaitingFile { path, text, size: state.size, received, why: Waiting::from_state(&state) });
     }
     Ok(silt_proto::view::waiting_listing(files))
+}
+
+/// The blobs `log` sets files' content to, each once.
+fn file_contents(log: &[Delta]) -> std::collections::HashSet<silt_types::BlobHash> {
+    use silt_log::Content;
+    log.iter()
+        .filter_map(|delta| match &delta.op {
+            Op::Create { content: Content::Blob(hash) | Content::TextBlob(hash), .. }
+            | Op::SetContent { content: Content::Blob(hash) | Content::TextBlob(hash), .. } => Some(*hash),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn mirror_subject(mirror: &std::path::Path, commit: &str) -> Option<String> {
@@ -2144,7 +2165,7 @@ pub(crate) fn short(id: DeltaId) -> String {
 pub(crate) struct SeenThread {
     pub(crate) thread: ThreadId,
     pub(crate) family: FamilyId,
-    pub(crate) entries: Vec<(DeltaId, HistoryEntry)>,
+    pub(crate) entries: ThreadEntries,
     pub(crate) comments: Vec<silt_log::Comment>,
     pub(crate) me: String,
 }
@@ -2206,7 +2227,7 @@ pub(crate) async fn seen_thread(server: &Server, user: UserId, selector: &str) -
     Ok(SeenThread {
         thread: row.id,
         family: row.family,
-        entries: entries(log, row.id),
+        entries: browsed.entries(row.id),
         comments: comments_in(log, row.id),
         me: readable.me.clone(),
     })
@@ -2238,8 +2259,12 @@ pub(crate) async fn comments(
     let row = readable.row(&id)?;
     let browsed = readable.of(&server, row).await;
     let log = &browsed.log;
-    let history = entries(log, row.id);
     let comments = comments_in(log, row.id);
+    // The thread's history as kept until its family changes, and only for
+    // a comment on a message: worked out again at each call, it was most
+    // of a long thread's comments (#782).
+    let history =
+        comments.iter().any(|comment| matches!(comment.target, CommentTarget::Message { .. })).then(|| browsed.entries(row.id));
     let commented: BTreeSet<silt_types::ArtifactId> = comments
         .iter()
         .filter_map(|comment| match comment.target {
@@ -2271,11 +2296,14 @@ pub(crate) async fn comments(
                 resolved: comment.resolved,
                 sent: comment.sent,
                 location: match comment.target {
-                    CommentTarget::Message { delta } => {
-                        history.iter().find(|(from, _)| *from == delta).map_or(CommentLocation::Unknown, |(_, entry)| {
-                            CommentLocation::Entry { index: entry.index, excerpt: entry.text.chars().take(120).collect() }
-                        })
-                    }
+                    CommentTarget::Message { delta } => history
+                        .iter()
+                        .flat_map(|history| history.iter())
+                        .find(|(from, _)| *from == delta)
+                        .map_or(CommentLocation::Unknown, |(_, entry)| CommentLocation::Entry {
+                            index: entry.index,
+                            excerpt: entry.text.chars().take(120).collect(),
+                        }),
                     CommentTarget::Page { artifact, start, end } => docs.get(&artifact).map_or(CommentLocation::Unknown, |doc| {
                         silt_proto::edited::doc_comment_location(doc, artifact, &start, &end)
                     }),
@@ -2377,6 +2405,7 @@ pub(crate) async fn merge_request(
         conflicts: Vec::new(),
         conversation,
         files: Vec::new(),
+        seen_files: 0,
         guide: request.guide.clone().map(|(text, by)| MrGuide { text, by }),
         binary_conflicts: Vec::new(),
         totals: None,
@@ -2751,6 +2780,29 @@ mod tests {
         assert_eq!(view.file(notes), Some(FileView::Text("later".into())));
         assert_eq!(view.file(main).and_then(|file| file.base()), Some(silt_log::Base::Git(base)));
         assert_eq!(family.thread_head(thread), device.thread_head(thread));
+    }
+
+    #[test]
+    fn a_files_waiting_is_worked_out_only_for_content_the_log_names_once_each() {
+        use silt_crdt::{InodeKind, Parent};
+        use silt_log::{Author, Content};
+        let thread = ThreadId(1);
+        let mut family = silt_log::Family::new();
+        let mut log = Vec::new();
+        let (photo, notes, attached) =
+            (silt_types::BlobHash([1; 32]), silt_types::BlobHash([2; 32]), silt_types::BlobHash([3; 32]));
+        for (name, content) in
+            [("a.png", Content::Blob(photo)), ("b.png", Content::Blob(photo)), ("c.md", Content::TextBlob(notes))]
+        {
+            let op = Op::Create { kind: InodeKind::File, parent: Parent::Root, name: name.into(), content, executable: false };
+            let delta = family.delta(silt_types::ActorId(1), thread, Author::User, 0, family.thread_head(thread), op);
+            family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+            log.push(delta);
+        }
+        let session = silt_log::SessionRef { agent: "claude".into(), id: "s".into() };
+        let op = Op::Conv(ConvOp::Attachment { session, name: "x.png".into(), blob: attached });
+        log.push(family.delta(silt_types::ActorId(1), thread, Author::User, 0, family.thread_head(thread), op));
+        assert_eq!(file_contents(&log), std::collections::HashSet::from([photo, notes]));
     }
 
     #[test]

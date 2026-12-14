@@ -489,6 +489,67 @@ impl Client {
 }
 
 #[tokio::test]
+async fn a_listing_waiting_on_the_threads_is_answered_when_one_is_registered() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (alice, _) = Client::login_as(data.path(), &base, "alice").await;
+    let (bob, _) = Client::login_as(data.path(), &base, "bob").await;
+    let version = |response: &reqwest::Response| -> u64 {
+        response.headers()[silt_proto::LISTED_HEADER].to_str().expect("text").parse().expect("a number")
+    };
+    let listed = bob.request(reqwest::Method::GET, "/v1/listing").send().await.expect("sends");
+    let before = version(&listed);
+
+    // Nothing moves: the wait runs out.
+    let started = std::time::Instant::now();
+    let unmoved = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=1")).send().await.expect("sends");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    assert_eq!(version(&unmoved), before);
+
+    // Alice's own chat is hers alone: bob's wait hears nothing of it, not
+    // even that something changed.
+    let chat = ThreadInfo {
+        id: ThreadId(0x7777),
+        family: FamilyId(0x7778),
+        repo: silt_types::CHATS.into(),
+        created_ms: 1,
+        lease: None,
+        owner: String::new(),
+        collaborators: Vec::new(),
+    };
+    let waiting = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=2")).send();
+    let started = std::time::Instant::now();
+    let (unseen, made) = tokio::join!(waiting, async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        alice.request(reqwest::Method::POST, "/v1/threads").json(&chat).send().await.expect("sends").status()
+    });
+    assert_eq!(made, StatusCode::NO_CONTENT);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(2), "a thread bob can't see doesn't answer him");
+    assert_eq!(version(&unseen.expect("sends")), before);
+    let mine = alice.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=20")).send().await;
+    assert!(version(&mine.expect("sends")) > before, "its owner hears of it");
+
+    let waiting = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={before}&wait=20")).send();
+    let started = std::time::Instant::now();
+    let (answered, registered) = tokio::join!(waiting, async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        alice.register("github.com/u/r").await
+    });
+    assert_eq!(registered, StatusCode::NO_CONTENT);
+    let answered = answered.expect("sends");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "answered as the thread was registered");
+    assert!(version(&answered) > before);
+    let listing: Listing = answered.json().await.expect("listing");
+    assert_eq!(listing.threads.len(), 1);
+
+    // Registered again, it's the same thread: nothing moves.
+    let now = version(&bob.request(reqwest::Method::GET, "/v1/listing").send().await.expect("sends"));
+    assert_eq!(alice.register("github.com/u/r").await, StatusCode::NO_CONTENT);
+    let again = bob.request(reqwest::Method::GET, &format!("/v1/listing?after={now}&wait=1")).send().await.expect("sends");
+    assert_eq!(version(&again), now);
+}
+
+#[tokio::test]
 async fn only_the_owner_moves_a_lease_and_private_families_stay_hidden() {
     let data = tempfile::tempdir().expect("temp dir");
     let base = start(data.path()).await;
@@ -686,6 +747,49 @@ async fn a_private_fork_stays_hidden_until_offered_back() {
 }
 
 #[tokio::test]
+async fn a_fork_in_a_family_read_whole_leaves_its_view_as_it_was() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (alice, _) = Client::login_as(data.path(), &base, "alice").await;
+    alice.register("github.com/u/r").await;
+    let mut family = Family::new();
+    let mut write = |thread: ThreadId, parents: silt_types::Frontier, op: Op| {
+        let delta = family.delta(ActorId(1), thread, Author::User, 0, parents, op);
+        family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+        delta
+    };
+    let file = Op::Create {
+        kind: InodeKind::File,
+        parent: Parent::Root,
+        name: "a.rs".into(),
+        content: Content::Empty,
+        executable: false,
+    };
+    let source = write(THREAD, silt_types::Frontier::root(), file);
+    assert_eq!(alice.push(vec![source.clone()]).await.status(), StatusCode::OK);
+    let before = alice.listing().await.families[0].view;
+
+    // Made on another machine of hers that found the thread taken.
+    const FORK: ThreadId = ThreadId(78);
+    let forked = write(FORK, silt_types::Frontier::single(source.span.last()), Op::Fork { from: THREAD });
+    let fork_info = ThreadInfo {
+        id: FORK,
+        family: FAMILY,
+        repo: "github.com/u/r".into(),
+        created_ms: 2,
+        lease: None,
+        owner: String::new(),
+        collaborators: Vec::new(),
+    };
+    let status = alice.request(reqwest::Method::POST, "/v1/threads").json(&fork_info).send().await.expect("sends").status();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(alice.push(vec![forked]).await.status(), StatusCode::OK);
+    let listing = alice.listing().await;
+    assert_eq!(listing.families[0].seq, 2);
+    assert_eq!(listing.families[0].view, before, "she skipped nothing, so there's nothing to read again");
+}
+
+#[tokio::test]
 async fn merge_requests_notify_only_about_threads_the_asker_sees() {
     use silt_log::MrOp;
     let data = tempfile::tempdir().expect("temp dir");
@@ -822,6 +926,42 @@ async fn a_family_let_go_of_loads_again_as_it_was() {
     let pulled: PullReply = client.pull(&format!("after=2&last={}", all[1].span.first())).await.json().await.expect("pull reply");
     assert_eq!(pulled.deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), vec![3, 4]);
     assert_eq!(client.listing().await.families[0].seq, 4);
+}
+
+#[tokio::test]
+async fn a_pull_from_a_let_go_family_s_end_finds_nothing_and_waits_for_more() {
+    let data = tempfile::tempdir().expect("temp dir");
+    std::fs::write(data.path().join("server.toml"), "room_budget_mib = 0\n").expect("writes the config");
+    let base = start(data.path()).await;
+    let (client, _) = Client::login(data.path(), &base).await;
+    let all = deltas(5);
+    let reply: PushReply = client.push(all[..4].to_vec()).await.json().await.expect("push reply");
+    assert_eq!(reply.seq, 4);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let at_end = format!("after=4&last={}", all[3].span.first());
+    let pulled: PullReply = client.pull(&at_end).await.json().await.expect("pull reply");
+    assert!(pulled.deltas.is_empty());
+    let elsewhere = format!("after=4&last={}", all[2].span.first());
+    assert_eq!(
+        client.pull(&elsewhere).await.status(),
+        StatusCode::CONFLICT,
+        "a cursor that isn't this family's is still refused"
+    );
+    let before_end = format!("after=3&last={}", all[2].span.first());
+    let pulled: PullReply = client.pull(&before_end).await.json().await.expect("pull reply");
+    assert_eq!(pulled.deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), vec![4]);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let waiting = {
+        let client = Client { http: client.http.clone(), base: client.base.clone(), token: client.token.clone() };
+        tokio::spawn(
+            async move { client.pull(&format!("{at_end}&wait=10")).await.json::<PullReply>().await.expect("pull reply") },
+        )
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.push(all.clone()).await;
+    let pulled = waiting.await.expect("joins");
+    assert_eq!(pulled.deltas.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), vec![5], "a push wakes it");
 }
 
 #[tokio::test]

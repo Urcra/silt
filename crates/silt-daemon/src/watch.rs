@@ -180,6 +180,12 @@ impl Watched {
         lock(&self.watchers.shared).roots.get(&self.root).map(|root| root.mode)
     }
 
+    /// Whether the checkout is watched as the OS tells of changes, so a
+    /// change to any of its files is heard.
+    pub(crate) fn native(&self) -> bool {
+        self.mode() == Some(WatchMode::Native)
+    }
+
     #[cfg(test)]
     fn needs_rescan(&self) -> bool {
         self.mode() == Some(WatchMode::Rescan)
@@ -189,6 +195,12 @@ impl Watched {
 impl Watchers {
     pub fn new() -> Arc<Self> {
         Self::starting(false)
+    }
+
+    /// Watchers polling every checkout, as on a file system with no events.
+    #[cfg(test)]
+    pub(crate) fn polling() -> Arc<Self> {
+        Self::starting(true)
     }
 
     fn starting(poll_everything: bool) -> Arc<Self> {
@@ -249,6 +261,12 @@ impl Watchers {
         let shared = lock(&self.shared);
         let count = |mode: WatchMode| shared.roots.values().filter(|root| root.mode == mode).count() as u64;
         (count(WatchMode::Native), count(WatchMode::Polled), count(WatchMode::Rescan))
+    }
+
+    /// [`Self::settled`], for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn settled_for_tests(&self) {
+        self.settled();
     }
 
     /// Waits for the watches asked for so far to be registered.

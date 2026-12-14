@@ -313,6 +313,9 @@ impl Core {
         cwd: &Path,
     ) -> Result<Vec<CommentView>, CoreError> {
         let thread = self.find_thread(selector)?;
+        if let Some(early) = self.early_comments(thread) {
+            return Ok(early);
+        }
         // Without a clone there's nothing to place code comments in yet.
         let _ = self.ensure_projected(self.threads[&thread].family, cwd).await;
         self.comments(selector, base, hide)
@@ -330,20 +333,20 @@ impl Core {
         self.materialize_commented(family_id, thread);
         let family = &self.families[&family_id];
         let entries = self.history_entries(thread);
-        let places = Places::new(family, thread, base, hide);
+        // Placing code comments reads every path of the thread's tree: half a
+        // second on the heaviest thread, for a thread with none (#766).
+        let places = std::cell::OnceCell::new();
         let mut docs = std::collections::HashMap::new();
         let mut sheets = std::collections::HashMap::new();
         Ok(family
             .comments(thread)
             .into_iter()
             .map(|comment| {
-                let location = match comment.target {
-                    CommentTarget::Message { delta } => {
-                        entries.iter().find(|(id, _)| *id == delta).map_or(CommentLocation::Unknown, |(_, entry)| {
-                            CommentLocation::Entry { index: entry.index, excerpt: entry.text.chars().take(120).collect() }
-                        })
+                let location = match comment.target.clone() {
+                    CommentTarget::Message { delta } => entry_location(&entries, delta),
+                    CommentTarget::Code { inode, start, end } => {
+                        places.get_or_init(|| Places::new(family, thread, base, hide)).locate(inode, &start, &end)
                     }
-                    CommentTarget::Code { inode, start, end } => places.locate(inode, &start, &end),
                     CommentTarget::Page { artifact, start, end } => {
                         let doc = docs.entry(artifact).or_insert_with(|| family.doc_crdt(thread, artifact));
                         silt_proto::edited::doc_comment_location(doc, artifact, &start, &end)
@@ -357,22 +360,70 @@ impl Core {
                         CommentLocation::Element { artifact: artifact.to_string(), anchor }
                     }
                 };
-                CommentView {
-                    id: short_mr(comment.id),
-                    by: comment.by,
-                    time_ms: comment.time_ms,
-                    text: comment.text,
-                    resolved: comment.resolved,
-                    sent: comment.sent,
-                    location,
-                    replies: comment
-                        .replies
-                        .into_iter()
-                        .map(|reply| ReplyView { id: short_mr(reply.id), by: reply.by, time_ms: reply.time_ms, text: reply.text })
-                        .collect(),
-                }
+                comment_view(comment, location)
             })
             .collect())
+    }
+
+    /// The thread's comments from those its family's snapshot holds, read
+    /// with its history while the family loads (#843), when each is on a
+    /// message or an element, which need nothing of the family to place.
+    /// Nothing changes the family before it's held, as all that would
+    /// waits for it.
+    pub(crate) fn early_comments(&self, thread: ThreadId) -> Option<Vec<CommentView>> {
+        let family = self.threads.get(&thread)?.family;
+        if self.families.is_loaded(&family) || !self.history_kept_now(thread) {
+            return None;
+        }
+        let comments = silt_log::comments_in(self.early_comments.get(&family)?, thread);
+        let placed = |target: &CommentTarget| matches!(target, CommentTarget::Message { .. } | CommentTarget::Element { .. });
+        if !comments.iter().all(|comment| placed(&comment.target)) {
+            return None;
+        }
+        let entries = self.history_entries(thread);
+        Some(
+            comments
+                .into_iter()
+                .map(|comment| {
+                    let location = match comment.target.clone() {
+                        CommentTarget::Message { delta } => entry_location(&entries, delta),
+                        CommentTarget::Element { artifact, anchor } => {
+                            CommentLocation::Element { artifact: artifact.to_string(), anchor }
+                        }
+                        _ => CommentLocation::Unknown,
+                    };
+                    comment_view(comment, location)
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Where the history entry recorded from `delta` is, with its start.
+fn entry_location(
+    entries: &[(silt_types::DeltaId, crate::protocol::HistoryEntry)],
+    delta: silt_types::DeltaId,
+) -> CommentLocation {
+    entries.iter().find(|(id, _)| *id == delta).map_or(CommentLocation::Unknown, |(_, entry)| CommentLocation::Entry {
+        index: entry.index,
+        excerpt: entry.text.chars().take(120).collect(),
+    })
+}
+
+fn comment_view(comment: silt_log::Comment, location: CommentLocation) -> CommentView {
+    CommentView {
+        id: short_mr(comment.id),
+        by: comment.by,
+        time_ms: comment.time_ms,
+        text: comment.text,
+        resolved: comment.resolved,
+        sent: comment.sent,
+        location,
+        replies: comment
+            .replies
+            .into_iter()
+            .map(|reply| ReplyView { id: short_mr(reply.id), by: reply.by, time_ms: reply.time_ms, text: reply.text })
+            .collect(),
     }
 }
 
@@ -414,7 +465,7 @@ impl<'a> Places<'a> {
         let paths = family.thread_view(thread).paths();
         let head = family.graph().version_vector(&family.thread_head(thread));
         let before = base.filter(|base| git_base(base).is_none()).and_then(|base| diff_base(family, thread, Some(base)).ok());
-        let base_paths = before.as_ref().map(|version| family.tree().at(|id| version.contains(id)).paths());
+        let base_paths = before.as_ref().map(|version| family.tree().paths_at(version));
         let hidden = family.hidden(hide).filter(|hidden| !hidden.is_empty());
         Self { family, hidden, paths, head, before, base_paths }
     }

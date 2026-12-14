@@ -1,0 +1,1 @@
+- Right after the daemon starts, Changes, resumes and anything else that reads a checkout no longer wait several seconds while a memory's thread is adopted: its family is caught up with the server first, with the files' side free, and the adoption waits behind what a person asked for. On a full-sized store, what held that side at each start went from 5.8–9.2 s to at most 1.1 s.

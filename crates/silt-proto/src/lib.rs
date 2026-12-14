@@ -47,6 +47,11 @@ pub mod view;
 pub const PROTOCOL: u32 = 32;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
+/// The server's version of its threads, sent with each listing: a listing
+/// asked with `?after=` that version waits until a thread is registered,
+/// trashed, restored, moved or purged, or `?wait=` seconds pass. A server
+/// that sends none waits for nothing.
+pub const LISTED_HEADER: &str = "silt-listed";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginRequest {

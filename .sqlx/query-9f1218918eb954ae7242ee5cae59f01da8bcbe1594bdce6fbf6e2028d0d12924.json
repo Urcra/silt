@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO family_snapshot_parts (family_id, part, hash, len) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "9f1218918eb954ae7242ee5cae59f01da8bcbe1594bdce6fbf6e2028d0d12924"
+}

@@ -17,6 +17,10 @@ pub(crate) enum Done {
     Counted(Box<(crate::diff_kept::Counting, Option<crate::diff_kept::Counted>)>),
     /// The marks of the deltas a family's snapshot covers were found.
     Marked { family: silt_types::FamilyId, covered: usize, marks: Option<Box<silt_log::Marks>> },
+    /// A diff's stats were read from disk, or weren't there.
+    KeptRead(Box<(crate::diff_kept::ReadKept, Option<(crate::diff_kept::OnDisk, std::time::Duration)>)>),
+    /// A turn's files were compared, or couldn't be.
+    TurnCompared { key: Box<crate::turn_compared::Key>, apart: Option<Box<crate::turn_compared::Apart>> },
 }
 
 impl Core {
@@ -55,6 +59,11 @@ impl Core {
                 let (counting, stats) = *counted;
                 self.counted(counting, stats);
             }
+            Done::KeptRead(read) => {
+                let (read, found) = *read;
+                self.kept_read(read, found);
+            }
+            Done::TurnCompared { key, apart } => self.turn_compared(*key, apart.map(|apart| *apart)).await,
             Done::Marked { family, covered, marks } => {
                 self.marking.remove(&family);
                 if let (Some(marks), Some(held)) = (marks, self.families.loaded_mut(&family)) {

@@ -79,6 +79,12 @@ impl Core {
         let family_id = self.threads[&thread].family;
         self.ensure_projected(family_id, Path::new("/")).await?;
         let repo = self.family_repo(family_id)?;
+        let heads_before: std::collections::HashMap<silt_types::ThreadId, silt_types::Frontier> = self
+            .checkouts
+            .values()
+            .filter(|checkout| checkout.family == family_id)
+            .map(|checkout| (checkout.record.thread, self.families[&family_id].thread_head(checkout.record.thread)))
+            .collect();
         let family = self.families.get_mut(&family_id).expect("projected above");
         let mut applied = Vec::new();
         for delta in deltas {
@@ -89,7 +95,7 @@ impl Core {
             applied.push(delta);
         }
         self.persist(family_id, &applied).await?;
-        self.update_checkouts(family_id, &applied).await?;
+        self.update_checkouts(family_id, &applied, &heads_before).await?;
         Ok(applied.len())
     }
 

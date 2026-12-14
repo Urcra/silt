@@ -11,6 +11,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use exn::{Exn, ResultExt};
+use serde_json::Value;
 use silt_daemon::protocol::{LongestEvent, Request};
 use silt_daemon::{NewRun, Recorder};
 
@@ -50,12 +51,17 @@ pub async fn measure(
     let repo = silt_os::canonicalize(&repo).or_raise(|| BenchError("cannot resolve the repository".into()))?;
     let session = uuid::Uuid::new_v4().to_string();
     let run = NewRun { cwd: &repo, agent: "claude", session_id: Some(&session), isolated: false };
-    drop(Recorder::start(&home.data, run).await.or_raise(|| BenchError("cannot start a session".into()))?);
+    let (recorder, started_session) =
+        Recorder::start(&home.data, run).await.or_raise(|| BenchError("cannot start a session".into()))?;
+    drop(recorder);
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     eprintln!("silt-bench: {FILES} files on two branches set up in {:.1?}", started.elapsed());
 
     let mut daemon = home.spawn()?;
     daemon.ready()?;
+    // The session is live, as a `silt claude` wrapper leaves it: what the
+    // watcher hears while a tool runs is recorded then, as the tool's.
+    home.request(&Request::Adopt { thread: started_session.thread.clone() })?;
     let url = home.request(&Request::OpenWeb { cwd: None, once: false })?;
     let api = Api::new(url.as_str().ok_or_else(|| fail(format!("the daemon gave no web address: {url}")))?)?;
     let hook = |event: &str, tool: usize, command: &str| {
@@ -87,17 +93,24 @@ pub async fn measure(
         asked: 0,
         opened: 0,
         turn: None,
+        behind: format!("/api/threads/{}/behind", started_session.thread),
     };
+    let tab_asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tab = std::env::var_os("SILT_BENCH_CHANGES_OPEN").map(|_| {
+        let (events, url, thread) =
+            (api.events(), url.as_str().unwrap_or_default().to_owned(), started_session.thread.to_string());
+        tokio::spawn(changes_open(events, url, thread, tab_asked.clone()))
+    });
     let checkout = Instant::now();
     let git = Command::new("git")
         .args(["checkout", "-q", "other"])
         .current_dir(&repo)
         .spawn()
         .or_raise(|| BenchError("cannot run git checkout".into()))?;
-    let person = ui.until_quiet(daemon.pid(), Running::Git(git)).await?;
+    let (person, quiet) = ui.until_quiet(daemon.pid(), Running::Git(git)).await?;
     eprintln!(
-        "silt-bench: git checkout of {REWRITTEN} files took {:.1?}; the daemon was quiet {person:.1?} after; the UI's longest wait was {:.1?} over {} rounds",
-        checkout.elapsed().saturating_sub(person),
+        "silt-bench: git checkout of {REWRITTEN} files took {:.1?}; its Changes were current {person:.1?} after, the daemon quiet {quiet:.1?} after; the UI's longest wait was {:.1?} over {} rounds",
+        checkout.elapsed().saturating_sub(quiet),
         ui.longest,
         ui.asked
     );
@@ -131,15 +144,25 @@ pub async fn measure(
     });
     let started = Instant::now();
     ui.longest = Duration::ZERO;
-    let agent_settled = ui.until_quiet(daemon.pid(), Running::Turn(Some(turn))).await?;
+    let (agent_settled, quiet) = ui.until_quiet(daemon.pid(), Running::Turn(Some(turn))).await?;
     eprintln!(
-        "silt-bench: the agent's turn with its own checkout ended {:.1?} in; the daemon was quiet {agent_settled:.1?} after; the UI's longest wait was {:.1?}",
-        started.elapsed().saturating_sub(agent_settled),
+        "silt-bench: the agent's turn with its own checkout ended {:.1?} in; its Changes were current {agent_settled:.1?} after, the daemon quiet {quiet:.1?} after; the UI's longest wait was {:.1?}",
+        started.elapsed().saturating_sub(quiet),
         ui.longest
     );
     let (prompt, tool) = ui.turn.take().ok_or_else(|| fail("the agent's turn gave nothing"))??;
     let longest = person_wait.max(ui.longest);
     let settled = person.max(agent_settled);
+    if let Some(tab) = tab {
+        tab.abort();
+        if let Ok(Err(error)) = tab.await {
+            return Err(error);
+        }
+        eprintln!(
+            "silt-bench: the open Changes tab asked for its stats {} times",
+            tab_asked.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
     let longest_events = home.request(&Request::LongestEvents { reset: false })?;
     let longest_events: Vec<LongestEvent> =
         serde_json::from_value(longest_events).or_raise(|| BenchError("the daemon's longest events don't read".into()))?;
@@ -158,6 +181,52 @@ pub async fn measure(
         (CHURN_FILES_EVENT, Measured::Time(Duration::from_millis(files.ms))),
         (CHURN_MEMORY, Measured::Bytes(memory)),
     ])
+}
+
+/// The session's Changes tab left open, asking for its stats as the page
+/// does: again 100 ms after an answer still counting, else once the
+/// thread has new deltas (`diffStats.ts`, `bus.ts`).
+async fn changes_open(
+    events: String,
+    url: String,
+    thread: String,
+    asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<(), Exn<BenchError>> {
+    use futures_util::{SinkExt, StreamExt};
+    let api = Api::new(&url)?;
+    let failed = || BenchError("cannot open the events socket".into());
+    let (mut socket, _) = tokio_tungstenite::connect_async(events).await.or_raise(failed)?;
+    let subscribe = serde_json::json!({ "subscribe": [format!("thread:{thread}")] }).to_string();
+    socket.send(tokio_tungstenite::tungstenite::Message::Text(subscribe.into())).await.or_raise(failed)?;
+    let heard = std::sync::Arc::new(tokio::sync::Notify::new());
+    let listening = tokio::spawn({
+        let (heard, thread) = (heard.clone(), thread.clone());
+        socket.for_each(move |message| {
+            if let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = message
+                && let Ok(event) = serde_json::from_str::<Value>(&text)
+                && event["event"] == "thread"
+                && event["thread"] == thread.as_str()
+            {
+                heard.notify_one();
+            }
+            std::future::ready(())
+        })
+    });
+    let stats = format!("/api/threads/{thread}/diff/stats?limit=300");
+    let result = async {
+        loop {
+            let (answer, _) = api.get(&stats).await?;
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if answer["counting"] == true {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } else {
+                heard.notified().await;
+            }
+        }
+    }
+    .await;
+    listening.abort();
+    result
 }
 
 /// A repository on `main`, and a branch `other` that rewrites
@@ -203,13 +272,20 @@ struct Ui<'a> {
     asked: usize,
     opened: usize,
     turn: Option<TurnTimes>,
+    /// The session's thread's `behind`: while it counts files, its Changes
+    /// aren't current. Its own Changes aren't asked for each round, as
+    /// working them out over 20,000 files would slow what's measured.
+    behind: String,
 }
 
 impl Ui<'_> {
-    /// Asks until `running` ended and the daemon was quiet for [`QUIET`], returning how long it was busy after `running` ended.
-    async fn until_quiet(&mut self, pid: u32, mut running: Running) -> Result<Duration, Exn<BenchError>> {
+    /// Asks until `running` ended and the daemon was quiet for [`QUIET`].
+    /// Returns how long after `running` ended the session's thread was last
+    /// seen behind, and how long the daemon was busy.
+    async fn until_quiet(&mut self, pid: u32, mut running: Running) -> Result<(Duration, Duration), Exn<BenchError>> {
         let started = Instant::now();
         let mut ended: Option<Instant> = None;
+        let mut current = Instant::now();
         let mut quiet_since: Option<Instant> = None;
         let mut window = (Instant::now(), super::cpu_ns(pid)?);
         loop {
@@ -239,6 +315,12 @@ impl Ui<'_> {
                 self.longest = self.longest.max(self.api.time(&format!("/api/threads/{thread}/{FIRST_PAGE}")).await?);
             }
             self.longest = self.longest.max(self.api.time(&self.stats).await?);
+            let (behind, _) = self.api.get(&self.behind).await?;
+            let caught_up = behind.get("files").and_then(Value::as_u64) == Some(0)
+                && behind.get("looking").and_then(Value::as_bool) != Some(true);
+            if !caught_up {
+                current = Instant::now();
+            }
             self.asked += 1;
             tokio::time::sleep(CLICK).await;
             if window.0.elapsed() >= Duration::from_secs(1) {
@@ -254,7 +336,7 @@ impl Ui<'_> {
             if let (Some(ended), Some(quiet)) = (ended, quiet_since)
                 && quiet.max(ended).elapsed() >= QUIET
             {
-                return Ok(quiet.saturating_duration_since(ended));
+                return Ok((current.saturating_duration_since(ended), quiet.saturating_duration_since(ended)));
             }
             if started.elapsed() > SETTLE_TIMEOUT {
                 return Err(fail("the daemon was still busy after 20 minutes"));

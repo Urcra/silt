@@ -1,0 +1,1 @@
+- A long thread's turn bars, turn diffs and their line attributions no longer read the family's whole history to find where each turn ended, which took a fifth of a second and held hundreds of megabytes after the family had been idle. Snapshots are taken in a new format; after updating, each family's first load reads its history once to find where its turns ended.
