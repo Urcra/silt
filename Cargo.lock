@@ -6283,12 +6283,16 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "exn",
+ "futures-util",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "silt-agents",
+ "silt-checkout",
  "silt-crdt",
  "silt-daemon",
+ "silt-git",
  "silt-log",
  "silt-os",
  "silt-proto",
@@ -6297,6 +6301,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "uuid",
 ]
 
@@ -6340,6 +6345,7 @@ dependencies = [
  "silt-llm",
  "silt-local",
  "silt-log",
+ "silt-logging",
  "silt-mcp",
  "silt-os",
  "silt-plugin",
@@ -6359,6 +6365,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -6388,6 +6395,7 @@ dependencies = [
  "futures-util",
  "if-addrs",
  "mdns-sd",
+ "memchr",
  "notify",
  "notify-debouncer-full",
  "postcard",
@@ -6395,6 +6403,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rmcp",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -6410,6 +6419,7 @@ dependencies = [
  "silt-llm",
  "silt-local",
  "silt-log",
+ "silt-logging",
  "silt-mcp",
  "silt-media",
  "silt-os",
@@ -6438,6 +6448,8 @@ dependencies = [
  "ts-rs",
  "uuid",
  "web-push-native",
+ "zip",
+ "zstd",
 ]
 
 [[package]]
@@ -6497,6 +6509,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "webpki-roots 1.0.12",
 ]
 
@@ -6558,6 +6571,17 @@ dependencies = [
  "silt-types",
  "similar",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "silt-logging"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "time",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -6717,6 +6741,7 @@ dependencies = [
  "silt-types",
  "silt-vendor",
  "silt-web",
+ "silt-workspace",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -6724,6 +6749,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
+ "tower",
  "tracing",
  "uuid",
  "web-push-native",

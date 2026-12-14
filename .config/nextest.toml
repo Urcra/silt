@@ -1,6 +1,11 @@
-# platforms.yml's profile: a test that hangs on macOS or Windows is ended
-# after five minutes and named, rather than holding the runner until the
-# job dies and its log with it. The gate keeps the default profile.
+# A test that hangs is ended after five minutes and named, rather than
+# holding the job until it dies and its log with it, in the gate's runs
+# and platforms.yml's alike. The slowest test takes about a minute on a
+# loaded Windows runner, so five only catches a hang.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# platforms.yml's profile: every test runs, so one run names every failure.
 [profile.platforms]
 slow-timeout = { period = "60s", terminate-after = 5 }
 fail-fast = false

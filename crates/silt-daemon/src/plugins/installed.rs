@@ -105,11 +105,26 @@ pub fn load(data_dir: &Path) -> Vec<Installed> {
 
 pub fn save(data_dir: &Path, all: &[Installed]) -> Result<(), CoreError> {
     let bytes = serde_json::to_vec_pretty(all).map_err(|error| CoreError::Invalid(error.to_string()))?;
-    let path = data_dir.join(RECORDS);
+    replace(&data_dir.join(RECORDS), &bytes)
+}
+
+/// Writes `path` whole, beside it and then in its place. The daemon's two
+/// sides and `silt plugin` read and change these files at once: one read
+/// half-written parses as no plugins, and `ensure_shipped` would then
+/// save over every plugin but Silt's own.
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    silt_os::write_private(&path, &bytes)?;
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}-{n}.partial", std::process::id()));
+    let partial = path.with_file_name(name);
+    silt_os::write_private(&partial, bytes)?;
+    std::fs::rename(&partial, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })?;
     Ok(())
 }
 
@@ -474,11 +489,7 @@ pub fn set_trusted(data_dir: &Path, publisher: &str, trust: bool) -> Result<(), 
     } else {
         kept.remove(publisher);
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, serde_json::to_vec_pretty(&kept).unwrap_or_default())?;
-    Ok(())
+    replace(&path, &serde_json::to_vec_pretty(&kept).unwrap_or_default())
 }
 
 /// The agent-facing tool name of a plugin's tool: the plugin's name part,

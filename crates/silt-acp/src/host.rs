@@ -421,7 +421,26 @@ pub enum Event {
         reason: StopReason,
     },
     Failed(Arc<HostError>),
+    Milestone(Milestone),
     Exited,
+}
+
+/// How far the agent's process has come, for the daemon's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Milestone {
+    Spawned {
+        pid: Option<u32>,
+    },
+    /// It answered `initialize`.
+    Initialized,
+    /// A prompt was sent to it.
+    Prompted,
+    /// Its process is gone. `exited` is how, when it exited by itself rather
+    /// than being ended by Silt; `stderr` is the end of what it wrote there.
+    Ended {
+        exited: Option<std::process::ExitStatus>,
+        stderr: String,
+    },
 }
 
 /// Sends commands to a running agent.
@@ -618,7 +637,7 @@ async fn run(
         .current_dir(&start.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|source| HostError::Spawn { program: start.program.clone(), source })?;
@@ -626,6 +645,10 @@ async fn run(
     if let Some(group) = group {
         let _ = pid.set(group);
     }
+    let told = events.clone();
+    let _ = told.send(Event::Milestone(Milestone::Spawned { pid: group }));
+    let tail = Arc::new(Mutex::new(crate::stderr::Tail::default()));
+    let passing = child.stderr.take().map(|stderr| crate::stderr::pass_on(stderr, tail.clone()));
     let stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut transport: Option<ByteStreams<Outgoing, Incoming>> =
@@ -646,26 +669,43 @@ async fn run(
         });
     // The agent may die without closing the connection cleanly; its exit
     // ends the session either way.
-    let result = tokio::select! {
-        result = session => result.map_err(HostError::Protocol),
+    let (result, exited) = tokio::select! {
+        result = session => (result.map_err(HostError::Protocol), None),
         status = child.wait() => match status {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(HostError::Exited(status)),
-            Err(error) => Err(HostError::Wait(error)),
+            Ok(status) if status.success() => (Ok(()), Some(status)),
+            Ok(status) => (Err(HostError::Exited(status)), Some(status)),
+            Err(error) => (Err(HostError::Wait(error)), None),
         },
-        _ = stopped.wait_for(|stopped| *stopped) => Ok(()),
+        _ = stopped.wait_for(|stopped| *stopped) => (Ok(()), None),
         () = async {
             if tokio::time::timeout(wait, opened.wait_for(|opened| *opened)).await.is_ok() {
                 std::future::pending::<()>().await;
             }
-        } => Err(HostError::NotStarted(wait)),
+        } => (Err(HostError::NotStarted(wait)), None),
+    };
+    // An agent not asked to stop is likely exiting as its connection ends:
+    // its own exit says more of how it ended than the kill would.
+    let exited = match exited {
+        None if !*stopped.borrow() => tokio::time::timeout(EXITING, child.wait()).await.ok().and_then(Result::ok),
+        exited => exited,
     };
     if let Some(group) = group {
         let _ = tokio::task::spawn_blocking(move || end_tree(group)).await;
     }
     let _ = child.kill().await;
+    // What it left running may hold its stderr open past its end.
+    if let Some(passing) = passing {
+        let _ = tokio::time::timeout(STDERR_DRAINED, passing).await;
+    }
+    let stderr = tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).text();
+    let _ = told.send(Event::Milestone(Milestone::Ended { exited, stderr }));
     result
 }
+
+/// How long an agent whose connection ended has to exit by itself.
+const EXITING: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long an agent's end waits for the last of its stderr.
+const STDERR_DRAINED: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
@@ -721,10 +761,37 @@ mod tests {
         };
         let (events, mut received) = mpsc::unbounded_channel();
         let _handle = start_within(never, events, std::time::Duration::from_millis(300));
-        let failed = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.expect("in time");
+        let mut next = async || tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.expect("in time");
+        assert!(matches!(next().await, Some(Event::Milestone(Milestone::Spawned { pid: Some(_) }))));
+        let ended = next().await;
+        assert!(matches!(ended, Some(Event::Milestone(Milestone::Ended { exited: None, .. }))), "ended by Silt: {ended:?}");
+        let failed = next().await;
         assert!(matches!(failed, Some(Event::Failed(error)) if matches!(*error, HostError::NotStarted(_))));
-        let exited = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.expect("in time");
-        assert!(matches!(exited, Some(Event::Exited)));
+        assert!(matches!(next().await, Some(Event::Exited)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_that_exits_says_how_with_the_end_of_its_stderr() {
+        let failing = Start {
+            program: "sh".into(),
+            args: vec!["-c".into(), "echo 'no credentials found' >&2; exit 3".into()],
+            env: Vec::new(),
+            cwd: std::env::temp_dir(),
+            mcp: None,
+            ..start()
+        };
+        let (events, mut received) = mpsc::unbounded_channel();
+        let _handle = start_within(failing, events, std::time::Duration::from_secs(10));
+        let ended = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), received.recv()).await.expect("in time") {
+                Some(Event::Milestone(Milestone::Ended { exited, stderr })) => break (exited, stderr),
+                Some(_) => {}
+                None => panic!("it ends"),
+            }
+        };
+        assert_eq!(ended.0.and_then(|status| status.code()), Some(3));
+        assert_eq!(ended.1, "no credentials found");
     }
 
     #[test]

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT family_id, delta FROM blob_refs WHERE blob = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "family_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "blob_refs",
+            "name": "family_id"
+          }
+        }
+      },
+      {
+        "name": "delta",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "blob_refs",
+            "name": "delta"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "27b1997f4a6fc32e49f7b0931fb14cd14f8d2fb809557abe7df15df6f5adae66"
+}

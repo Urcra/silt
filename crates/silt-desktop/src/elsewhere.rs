@@ -319,12 +319,43 @@ fn exchange(port: u16, request: &str, wait: Duration) -> io::Result<Vec<u8>> {
     Ok(answer)
 }
 
+/// A daemon's thread listing as it last answered, with the tag it gave it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub etag: Option<String>,
+    pub threads: serde_json::Value,
+}
+
 /// Asks the daemon at `ui` for its threads, as its own page lists them.
-pub fn threads_of(ui: &Url) -> Option<serde_json::Value> {
-    let asked = request(ui, "GET", "/api/threads", None)?;
-    let (status, body) = response(&exchange(ui.port()?, &asked, ASK_WAIT).ok()?)?;
+/// With the listing `held`, an unchanged one isn't sent again (ADR 0189).
+pub fn threads_of(ui: &Url, held: Option<&Listed>) -> Option<Listed> {
+    let mut asked = request(ui, "GET", "/api/threads", None)?;
+    if let Some(etag) = held.and_then(|held| held.etag.as_deref()).filter(|etag| is_tag(etag)) {
+        asked.insert_str(asked.len() - 2, &format!("If-None-Match: {etag}\r\n"));
+    }
+    let answer = exchange(ui.port()?, &asked, ASK_WAIT).ok()?;
+    let (status, body) = response(&answer)?;
+    if status == 304 {
+        return held.cloned();
+    }
     let threads: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    (status == 200 && threads.is_array()).then_some(threads)
+    let etag = header_of(&answer, "etag").filter(|etag| is_tag(etag));
+    (status == 200 && threads.is_array()).then_some(Listed { etag, threads })
+}
+
+/// Whether `etag` can go back in a header as it is.
+fn is_tag(etag: &str) -> bool {
+    !etag.is_empty() && etag.len() <= 128 && etag.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// A header of a response's head.
+fn header_of(bytes: &[u8], name: &str) -> Option<String> {
+    let end = bytes.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&bytes[..end]).ok()?;
+    head.split("\r\n").skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+    })
 }
 
 /// Makes `change` on the daemon at `ui`, as its own page would.
@@ -509,11 +540,38 @@ mod tests {
     #[test]
     fn a_daemon_s_threads_are_its_listing_and_nothing_else() {
         let listed = serve("HTTP/1.1 200 OK\r\ncontent-length: 14\r\n\r\n[{\"id\":\"abc\"}]");
-        assert_eq!(threads_of(&listed), Some(serde_json::json!([{ "id": "abc" }])));
-        assert_eq!(threads_of(&serve("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")), None);
-        assert_eq!(threads_of(&serve("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")), None, "not a list");
+        assert_eq!(threads_of(&listed, None).map(|listed| listed.threads), Some(serde_json::json!([{ "id": "abc" }])));
+        assert_eq!(threads_of(&serve("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n"), None), None);
+        assert_eq!(threads_of(&serve("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"), None), None, "not a list");
         let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
-        assert_eq!(threads_of(&link(&format!("http://127.0.0.1:{free}/#token=abc"))), None);
+        assert_eq!(threads_of(&link(&format!("http://127.0.0.1:{free}/#token=abc")), None), None);
+    }
+
+    /// A daemon that answers once with `reply`, and what it was asked.
+    fn serve_asked(reply: &'static str) -> (Url, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tell, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Some(mut stream) = listener.incoming().flatten().next() {
+                let mut request = [0; 1024];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let _ = tell.send(String::from_utf8_lossy(&request[..read]).into_owned());
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (link(&format!("http://127.0.0.1:{port}/#token=abc")), asked)
+    }
+
+    #[test]
+    fn an_unchanged_listing_isnt_sent_again() {
+        let (ui, _) = serve_asked("HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: 14\r\n\r\n[{\"id\":\"abc\"}]");
+        let held = threads_of(&ui, None).expect("listed");
+        assert_eq!(held.etag.as_deref(), Some("\"v1\""));
+        let (ui, asked) = serve_asked("HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\n\r\n");
+        assert_eq!(threads_of(&ui, Some(&held)), Some(held.clone()), "the listing held");
+        let asked = asked.recv().expect("asked");
+        assert!(asked.contains("\r\nIf-None-Match: \"v1\"\r\n") && asked.ends_with("\r\n\r\n"), "{asked:?}");
     }
 
     #[test]

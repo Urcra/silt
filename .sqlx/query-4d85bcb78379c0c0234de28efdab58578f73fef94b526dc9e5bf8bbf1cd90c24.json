@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE devices SET policy_ms = ? WHERE id = ? AND policy_ms IS NOT ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "4d85bcb78379c0c0234de28efdab58578f73fef94b526dc9e5bf8bbf1cd90c24"
+}

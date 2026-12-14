@@ -25,7 +25,7 @@ serve() {
     name=$1
     port=$(free_port)
     url="http://127.0.0.1:$port"
-    printf '%s\n' "$password" | "$silt" server init --data "$work/$name" --listen "127.0.0.1:$port" --public-url "$url" --password-stdin > /dev/null
+    printf '%s\n' "$password" | "$silt" server init --data "$work/$name" --listen "127.0.0.1:$port" --public-url "$url" --password-stdin --take-threads > /dev/null
     printf '%s\n' "$password" | "$silt" server user add ada --password-stdin --data "$work/$name" > /dev/null
     "$silt" server run --data "$work/$name" > "$work/$name.log" 2>&1 &
     echo $! > "$work/$name.pid"

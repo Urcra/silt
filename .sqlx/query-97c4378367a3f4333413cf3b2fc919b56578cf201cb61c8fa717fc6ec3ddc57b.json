@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT hash, len AS \"len!: i64\" FROM family_snapshot_parts WHERE family_id = ?1 AND (?2 IS NULL OR part = ?2) ORDER BY part",
+  "describe": {
+    "columns": [
+      {
+        "name": "hash",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "family_snapshot_parts",
+            "name": "hash"
+          }
+        }
+      },
+      {
+        "name": "len!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "family_snapshot_parts",
+            "name": "len"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "97c4378367a3f4333413cf3b2fc919b56578cf201cb61c8fa717fc6ec3ddc57b"
+}

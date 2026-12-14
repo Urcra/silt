@@ -135,7 +135,7 @@ async fn only_the_owner_and_collaborators_write_a_thread() {
         0,
         bobs.thread_head(MAIN),
         Op::Comment(silt_log::CommentOp::Added {
-            target: silt_log::CommentTarget::Message { delta: first.span.first() },
+            target: Box::new(silt_log::CommentTarget::Message { delta: first.span.first() }),
             text: "looks good".into(),
             by: "bob".into(),
         }),
@@ -199,7 +199,7 @@ async fn nobody_writes_as_another_persons_device() {
         0,
         forged.thread_head(MAIN),
         Op::Comment(silt_log::CommentOp::Added {
-            target: silt_log::CommentTarget::Message { delta: first.span.first() },
+            target: Box::new(silt_log::CommentTarget::Message { delta: first.span.first() }),
             text: "mine now".into(),
             by: "bob".into(),
         }),

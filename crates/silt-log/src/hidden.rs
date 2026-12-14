@@ -56,6 +56,18 @@ impl Hidden {
     }
 }
 
+impl crate::Family {
+    /// What a diff of this family leaves out, reading its log only when
+    /// something is to be hidden: reading it decodes and keeps every delta
+    /// a snapshot left unread (ADR 0188).
+    pub fn hidden(&self, hide: Hide) -> Option<Hidden> {
+        if !hide.any() {
+            return None;
+        }
+        Hidden::of(self.log(), hide)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use silt_crdt::{InodeId, TextOp};
@@ -96,5 +108,32 @@ mod tests {
         assert!(git.contains(id(40)) && !git.contains(id(20)));
         let both = Hidden::of(&log, Hide { git: true, others: true }).expect("hides");
         assert!(both.contains(id(40)) && both.contains(id(20)) && !both.contains(id(10)) && !both.contains(id(30)));
+    }
+
+    #[test]
+    fn a_family_reads_its_log_to_hide_only_when_something_is_hidden() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut family = crate::Family::new();
+        let said = family.delta(ACTOR, ThreadId(1), Author::User, 0, Frontier::root(), Op::Conv(ConvOp::Title("t".into())));
+        let last = said.span.first();
+        family.apply(said.clone(), &mut std::collections::HashMap::new()).expect("applies");
+        let files = crate::MemoryFiles::default();
+        let snapshot = family.snapshot().expect("encodes");
+        files.store(&snapshot);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let read: crate::ReadCovered = Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            vec![said.clone()]
+        });
+        let unread =
+            crate::Family::from_snapshot_unread(&snapshot.data, crate::SNAPSHOT_FORMAT, 1, last, read, Some(files.reader()))
+                .expect("the snapshot covers it");
+        assert_eq!(unread.hidden(Hide::default()), None);
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "nothing hidden, nothing read");
+        assert_eq!(unread.hidden(Hide { git: true, others: false }), Some(Hidden::default()));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 }

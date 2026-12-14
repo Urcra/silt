@@ -1,3 +1,4 @@
+import { useRouter } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import type { SeasonalShow, StateChange, ThreadSummary } from './api'
 
@@ -197,6 +198,25 @@ export function newThreadLink(backend: string, draft: string, origin: string): s
 /** Switches the window to `backend`'s New thread, with the draft and the project's origin. */
 export function newThreadOn(backend: string, draft: string, origin: string) {
   tellWindow(newThreadLink(backend, draft, origin))
+}
+
+/**
+ * A path of the app the desktop app's window may send a page it keeps warm to, rather than loading it again (ADR
+ * 0198): one of the app's own, never another origin's or a scheme's.
+ */
+export function openablePath(path: unknown): path is string {
+  return typeof path === 'string' && /^\/(?!\/)[\w\-./%?=&#]*$/.test(path) && !path.includes('..')
+}
+
+/**
+ * Follows the paths the desktop app's window sends a page it kept warm, as a link in it would (ADR 0198): switching
+ * to a machine whose page is still loaded shows it at the thread asked for, without loading it again.
+ */
+export function useOpenAsked() {
+  const router = useRouter()
+  useEvent<string>('silt-open', (path) => {
+    if (inDesktop() && openablePath(path)) router.history.push(path)
+  })
 }
 
 /** Calls `heard` when switching backends fails and the window stays where it was. */
