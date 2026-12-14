@@ -1,0 +1,1 @@
+- A long thread an agent kept working in opens quickly after the daemon restarts, too: its kept history reads on over only what was added since. A long thread's very first page reads only its conversation from the store, a part at a time, not every change its family holds, and the histories the daemon holds in memory have a budget.

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT family_id, hash FROM family_snapshot_parts",
+  "describe": {
+    "columns": [
+      {
+        "name": "family_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "family_snapshot_parts",
+            "name": "family_id"
+          }
+        }
+      },
+      {
+        "name": "hash",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "family_snapshot_parts",
+            "name": "hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "7f0d1a40cbb09f5cd5ff194375583ebf6bc0a8a07282931db48d1b0a3e01c7e3"
+}

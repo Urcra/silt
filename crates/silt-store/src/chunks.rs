@@ -3,8 +3,14 @@
 
 use crate::StoreError;
 
-/// Stored deltas a chunk holds; a family's last ones stay unpacked.
+/// At most how many stored deltas a chunk holds; a family's last ones stay
+/// unpacked until there are this many, or [`CHUNK_BYTES`] of them.
 pub(crate) const CHUNK_ROWS: usize = 1000;
+/// The bytes of unpacked deltas that close a chunk before it has
+/// [`CHUNK_ROWS`]: a session recording tool output writes a few hundred
+/// lines of hundreds of KiB each, which would otherwise stay uncompressed
+/// for as long as it records.
+pub(crate) const CHUNK_BYTES: usize = 512 << 10;
 
 /// The packing as it is, as chunks were stored before ADR 0035.
 pub(crate) const PLAIN: i64 = 0;
@@ -41,7 +47,7 @@ pub(crate) fn compress_packed_each(packed: &[&[u8]]) -> Result<Vec<Vec<u8>>, Sto
 
 /// Each chunk's rows compressed, on threads of their own when there are
 /// several, as importing a long session completes many at once.
-pub(crate) fn compress_each(chunks: &[[(i64, &[u8]); CHUNK_ROWS]]) -> Result<Vec<Vec<u8>>, StoreError> {
+pub(crate) fn compress_each(chunks: &[&[(i64, &[u8])]]) -> Result<Vec<Vec<u8>>, StoreError> {
     if chunks.len() < 2 {
         return chunks.iter().map(|rows| compress(rows.iter().copied())).collect();
     }
@@ -49,6 +55,21 @@ pub(crate) fn compress_each(chunks: &[[(i64, &[u8]); CHUNK_ROWS]]) -> Result<Vec
         let workers: Vec<_> = chunks.iter().map(|rows| scope.spawn(|| compress(rows.iter().copied()))).collect();
         workers.into_iter().map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     })
+}
+
+/// Where chunks close in `rows`, the waiting rows' sizes then new ones':
+/// each chunk's length, those after the last staying unpacked.
+pub(crate) fn cuts(rows: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let (mut cuts, mut count, mut bytes) = (Vec::new(), 0, 0);
+    for len in rows {
+        count += 1;
+        bytes += len;
+        if count >= CHUNK_ROWS || bytes >= CHUNK_BYTES {
+            cuts.push(count);
+            (count, bytes) = (0, 0);
+        }
+    }
+    cuts
 }
 
 /// A stored chunk's packing, decompressed if `codec` says so.
@@ -95,6 +116,13 @@ mod tests {
         let packed = pack(rows.iter().map(|(format, data)| (*format, data.as_slice())));
         assert_eq!(owned(unpack(&packed).expect("unpacks")), rows);
         assert!(unpack(&packed[..packed.len() - 1]).is_err(), "a cut chunk is corrupt");
+    }
+
+    #[test]
+    fn a_chunk_closes_at_its_rows_or_its_bytes() {
+        assert_eq!(cuts(std::iter::repeat_n(10, 2500)), vec![CHUNK_ROWS, CHUNK_ROWS]);
+        assert_eq!(cuts([CHUNK_BYTES - 1, 1, 5, CHUNK_BYTES * 3, 7]), vec![2, 2]);
+        assert!(cuts([]).is_empty());
     }
 
     #[test]

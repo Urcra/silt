@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT format, covers FROM family_snapshots WHERE family_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "format",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "family_snapshots",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "name": "covers",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "family_snapshots",
+            "name": "covers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f46543a45ae200e659e5a25ba6a1bb0e13439029d48036ba3f4b8104325c57de"
+}

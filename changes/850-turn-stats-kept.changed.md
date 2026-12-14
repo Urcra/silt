@@ -1,0 +1,1 @@
+- A turn's counted Changes are kept while the thread goes on, so after a restart a long thread's turn bars show their counts at once, and the page's other requests no longer wait seconds behind them being counted again.

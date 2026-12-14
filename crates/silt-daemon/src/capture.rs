@@ -14,11 +14,15 @@ use std::time::Duration;
 use silt_agents::Capture;
 use silt_agents::claude::HookInput;
 use silt_log::TurnMark;
-use silt_store::Store;
+use silt_store::{CheckoutId, Store};
+use silt_types::ThreadId;
+use tokio::sync::oneshot;
 
 use crate::capture_lock::{CaptureLock, Turn};
-use crate::core::{Ahead, Core, CoreError, now_ms};
-use crate::protocol::HookReply;
+use crate::core::{Ahead, Core, CoreError, Event, now_ms, to_response};
+use crate::files_queue::{Waited, Work};
+use crate::log_hub::Side;
+use crate::protocol::{HookReply, Response};
 
 /// How long a hook waits for its turn at writing before it gives up, so a
 /// daemon stopped while writing can't hang the agent.
@@ -87,14 +91,242 @@ enum Scan {
     Checkout,
 }
 
+/// A hook's step up to what it asked of its checkout: done, or with its
+/// mark and its answer left for once that's recorded.
+pub(crate) enum Begun {
+    Done(HookReply),
+    Scanning(Marked),
+}
+
+/// A hook's mark, to record once what it asked of its checkout is done:
+/// the changes found are then the tool's whose end it marks, or the
+/// person's before the prompt it marks.
+#[derive(Debug)]
+pub(crate) struct Marked {
+    event: String,
+    session_id: String,
+    thread: ThreadId,
+    pub(crate) checkout: CheckoutId,
+    mark: TurnMark,
+    /// Whether the hook asked anything of its checkout.
+    asked: bool,
+}
+
+/// How long a prompt waits for what was asked of its checkout before it
+/// (ADR 0169). Past that its turn starts, and what the files' side records
+/// late of the turn before shows under it.
+pub(crate) const PROMPT_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a hook waits for what it asked of its checkout. Past that its
+/// mark is recorded and it's answered, and what the files' side records
+/// late is still the tool's or the person's, as its author was fixed when
+/// asked. Well under the hook's own wait for the daemon (two seconds),
+/// past which the hook captures all of it again in its own process: in a
+/// checkout a large change rewrote, that took the agent 8 s a hook (#717).
+pub(crate) const HOOK_WAIT: Duration = Duration::from_millis(500);
+
+/// A hook whose answer waits for what it asked of its checkout.
+pub(crate) struct Parked {
+    checkout: CheckoutId,
+    session_id: String,
+    waits: Waits,
+    reply: oneshot::Sender<Response>,
+}
+
+/// What a parked hook still has to do once its checkout's queue reaches it.
+enum Waits {
+    /// Record its mark, then answer.
+    ToMark(Marked),
+    /// Answer: its mark is recorded, and asked whether git rewrote the
+    /// worktree during the tool, which whoever hears the answer may read.
+    ToAnswer(Response),
+}
+
 impl Core {
+    /// Takes a hook: its step up to what it asks of its checkout now, and
+    /// its mark and answer once that's done, which in a daemon is after
+    /// this event (ADR 0169). The agent waits for its hook as it always
+    /// has; nothing else waits with it.
+    pub(crate) async fn hook_asked(&mut self, event: &str, input: serde_json::Value, reply: oneshot::Sender<Response>) {
+        let begun = match serde_json::from_value::<HookInput>(input) {
+            Ok(input) => self.capture_begin(event, &input).await,
+            Err(error) => {
+                self.answer(reply, Response::error(error));
+                return;
+            }
+        };
+        let marked = match begun {
+            Ok(Begun::Scanning(marked)) => marked,
+            Ok(Begun::Done(answer)) => {
+                self.answer(reply, to_response(Ok(answer)));
+                return;
+            }
+            Err(error) => {
+                self.answer(reply, to_response::<HookReply>(Err(error)));
+                return;
+            }
+        };
+        // What it asked of its checkout is done on the files' side, or
+        // after this event. A hook that asked nothing still waits behind an
+        // earlier one of its checkout, so marks stay in order.
+        let behind = self.parked.values().any(|parked| parked.checkout == marked.checkout);
+        let asked = marked.asked && (self.defers_files || self.side.is_some());
+        if asked || behind || self.files.pending(marked.checkout) {
+            let (waited, checkout) = (self.files.waited(), marked.checkout);
+            let session_id = marked.session_id.clone();
+            self.parked.insert(waited, Parked { checkout, session_id: session_id.clone(), waits: Waits::ToMark(marked), reply });
+            if let Err(error) = self.ask_files(checkout, Work::Reached(waited)).await {
+                tracing::warn!(%error, "could not wait for what a hook asked of its checkout");
+            }
+            self.answer_by_then(waited, session_id);
+            return;
+        }
+        self.mark_and_answer(marked, reply).await;
+    }
+
+    /// What `waited` for a checkout's queue is reached: a hook's mark is
+    /// recorded and the hook answered.
+    pub(crate) async fn reached(&mut self, waited: Waited) {
+        match self.parked.remove(&waited) {
+            Some(Parked { waits: Waits::ToMark(marked), reply, .. }) => self.mark_and_answer(marked, reply).await,
+            Some(Parked { waits: Waits::ToAnswer(finished), reply, .. }) => self.answer(reply, finished),
+            None => {}
+        }
+    }
+
+    /// Records a hook's mark and answers it. A tool's or a turn's end asks
+    /// of the checkout once more as its mark is made, whether git rewrote
+    /// the worktree meanwhile: the agent's side of a daemon answers once
+    /// the files' side has recorded that too, as a diff asked for right
+    /// after the hook would otherwise not have it yet (ADR 0169).
+    async fn mark_and_answer(&mut self, marked: Marked, reply: oneshot::Sender<Response>) {
+        let (checkout, session_id) = (marked.checkout, marked.session_id.clone());
+        self.git_asked = false;
+        let finished = to_response(self.capture_finish(marked).await);
+        // Whether it's still queued or the files' side is at it by now.
+        if self.side == Some(Side::Agent) && std::mem::take(&mut self.git_asked) {
+            let waited = self.files.waited();
+            self.parked
+                .insert(waited, Parked { checkout, session_id: session_id.clone(), waits: Waits::ToAnswer(finished), reply });
+            if let Err(error) = self.ask_files(checkout, Work::Reached(waited)).await {
+                tracing::warn!(%error, "could not wait for what a hook's mark asked of its checkout");
+            }
+            self.answer_by_then(waited, session_id);
+            return;
+        }
+        self.answer(reply, finished);
+    }
+
+    /// Answers once what was asked of the thread's checkout so far is done.
+    /// A session's end asks for a last scan of it, whose changes are that
+    /// session's: whoever hears it has ended may change the checkout next,
+    /// so the agent's side of a daemon answers once the files' side has
+    /// recorded them (ADR 0169).
+    pub(crate) async fn answer_once_recorded(&mut self, thread: ThreadId, reply: oneshot::Sender<Response>, response: Response) {
+        // Whether its scan is still queued or the files' side is at it by now.
+        let asked = self
+            .checkouts
+            .iter()
+            .find(|(_, checkout)| checkout.record.thread == thread)
+            .map(|(id, _)| *id)
+            .filter(|_| self.side == Some(Side::Agent));
+        let Some(checkout) = asked else {
+            return self.answer(reply, response);
+        };
+        let waited = self.files.waited();
+        self.parked.insert(waited, Parked { checkout, session_id: String::new(), waits: Waits::ToAnswer(response), reply });
+        if let Err(error) = self.ask_files(checkout, Work::Reached(waited)).await {
+            tracing::warn!(%error, "could not wait for a session's last scan");
+        }
+    }
+
+    /// A hook parked as `waited` goes ahead of a files' side that is far
+    /// behind once it has waited [`HOOK_WAIT`].
+    fn answer_by_then(&self, waited: Waited, session: String) {
+        if self.side != Some(Side::Agent) {
+            return;
+        }
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(HOOK_WAIT).await;
+            let _ = events.send(Event::Job {
+                name: "capture: waited enough",
+                job: Box::new(move |core| Box::pin(core.waited_enough(waited, session))),
+            });
+        });
+    }
+
+    /// A hook waited [`HOOK_WAIT`] (ADR 0169, ADR 0196): its mark is
+    /// recorded and it's answered now, after its session's earlier hooks
+    /// still waiting, so the session's marks stay in order. A prompt goes
+    /// ahead of whatever is behind: what's found later of the turn before
+    /// shows under the new one. Any other hook goes ahead only of a large
+    /// change still being recorded: otherwise its scan, and what git did
+    /// during the tool, are recorded before the agent changes the files
+    /// again, so the next tool's changes aren't taken for this one's.
+    pub(crate) async fn waited_enough(&mut self, waited: Waited, session: String) {
+        let Some(parked) = self.parked.get(&waited) else {
+            // Its mark is recorded, and its answer may wait on git still.
+            self.answer_left_on_git(&session).await;
+            return;
+        };
+        let prompt = matches!(&parked.waits, Waits::ToMark(marked) if marked.event == "UserPromptSubmit");
+        if !prompt && !self.recording_large_change(parked.checkout) {
+            self.answer_by_then(waited, session);
+            return;
+        }
+        let mut earlier: Vec<Waited> =
+            self.parked.iter().filter(|(id, parked)| **id <= waited && parked.session_id == session).map(|(id, _)| *id).collect();
+        earlier.sort();
+        for waited in earlier {
+            self.reached(waited).await;
+        }
+        self.answer_left_on_git(&session).await;
+    }
+
+    /// Whether the files' side last said it's recording a large change of
+    /// `checkout`, rather than a new thread's first scan.
+    fn recording_large_change(&self, checkout: CheckoutId) -> bool {
+        let left = self.behind.of(checkout);
+        left.files > 0 && !left.first_scan
+    }
+
+    /// Answers the session's hooks whose marks are recorded and whose
+    /// answers wait on what git did during the tool, if a large change is
+    /// still being recorded in their checkout.
+    async fn answer_left_on_git(&mut self, session: &str) {
+        let left: Vec<Waited> = self
+            .parked
+            .iter()
+            .filter(|(_, parked)| parked.session_id == session && matches!(parked.waits, Waits::ToAnswer(_)))
+            .filter(|(_, parked)| self.recording_large_change(parked.checkout))
+            .map(|(id, _)| *id)
+            .collect();
+        for waited in left {
+            self.reached(waited).await;
+        }
+    }
+
     /// Captures what `event` of the session in `input` marks, and returns
-    /// what the agent should hear.
+    /// what the agent should hear. All of it is done once this returns,
+    /// what it asks of the checkout too.
     pub(crate) async fn capture(&mut self, event: &str, input: &HookInput) -> Result<HookReply, CoreError> {
+        match self.capture_begin(event, input).await? {
+            Begun::Done(reply) => Ok(reply),
+            Begun::Scanning(marked) => {
+                self.work_through_files().await?;
+                self.capture_finish(marked).await
+            }
+        }
+    }
+
+    /// The hook's step up to and including what it asks of its checkout,
+    /// which a daemon does after this event (ADR 0169).
+    pub(crate) async fn capture_begin(&mut self, event: &str, input: &HookInput) -> Result<Begun, CoreError> {
         let session_id = input.session_id.as_str();
         self.read_log_of(session_id);
         let Some(session) = self.session(session_id) else {
-            return Ok(HookReply::default());
+            return Ok(Begun::Done(HookReply::default()));
         };
         let (thread, checkout, hooked, cwd, agent) = (
             session.record.thread,
@@ -110,7 +342,7 @@ impl Core {
                 if input.reason.as_deref() != Some("clear") {
                     self.store.session_ended(&agent, session_id, now_ms()).await?;
                 }
-                return Ok(HookReply::default());
+                return Ok(Begun::Done(HookReply::default()));
             }
             "SessionStart" => self.store.session_revived(&agent, session_id, now_ms()).await?,
             _ => self.store.session_seen(&agent, session_id, now_ms()).await?,
@@ -134,13 +366,13 @@ impl Core {
         let source = input.source.as_deref();
         if event == "SessionStart" && hooked && matches!(source, Some("startup" | "resume" | "clear")) {
             let greeting = self.greet(thread, source != Some("clear")).await?;
-            return Ok(HookReply { additional_context: greeting });
+            return Ok(Begun::Done(HookReply { additional_context: greeting }));
         }
         // Agents without hooks mark their turns in their transcripts.
         let mark = hooked.then(|| mark_of(event, input)).flatten();
         let compacted = event == "SessionStart" && source == Some("compact");
         if hooked && mark.is_none() && !compacted {
-            return Ok(HookReply::default());
+            return Ok(Begun::Done(HookReply::default()));
         }
         self.tail_session(session_id).await?;
         if compacted && hooked {
@@ -148,44 +380,41 @@ impl Core {
             if let Some(peers) = self.greet(thread, false).await? {
                 context = format!("{context}\n\n{peers}");
             }
-            return Ok(HookReply { additional_context: Some(context) });
+            return Ok(Begun::Done(HookReply { additional_context: Some(context) }));
         }
-        if let Some(mark) = mark {
-            if let Some(path) = edited_by(event, input)
-                && self.checkouts.contains_key(&checkout)
-            {
-                self.capture_ahead(checkout, &absolute(&cwd, vec![path])).await?;
-            }
-            if self.checkouts.contains_key(&checkout) {
-                // Other agents working in the same clone take in the same
-                // edits, each into its own thread (ADR 0089).
-                let rows: Vec<_> = std::iter::once(checkout).chain(self.sharing(checkout)).collect();
-                match scan_for(event, input) {
-                    Scan::Nothing => {}
-                    Scan::Paths(paths) => {
-                        let paths = absolute(&cwd, paths);
-                        self.deciding = Some(session_id.to_owned());
-                        let ingested = async {
-                            for row in rows {
-                                self.ingest_paths(row, paths.clone()).await?;
-                            }
-                            Ok::<_, CoreError>(())
-                        }
-                        .await;
-                        self.deciding = None;
-                        ingested?;
-                    }
-                    Scan::Checkout => {
-                        for row in rows {
-                            self.rescan(row).await?;
-                        }
-                    }
-                }
-            }
-            self.record_turn(session_id, mark).await?;
+        let Some(mark) = mark else {
+            return Ok(Begun::Done(HookReply { additional_context: self.heard_with(event, thread).await? }));
+        };
+        let mut asked = false;
+        if let Some(path) = edited_by(event, input) {
+            asked = self.read_ahead(checkout, &absolute(&cwd, vec![path])).await?;
         }
-        // Other agents' messages reach a busy agent after its next tool call.
-        let additional_context = match event {
+        match scan_for(event, input) {
+            Scan::Nothing => {}
+            Scan::Paths(paths) => {
+                self.scan_named(checkout, absolute(&cwd, paths), session_id).await?;
+                asked = true;
+            }
+            Scan::Checkout => {
+                self.scan_ended(checkout).await?;
+                asked = true;
+            }
+        }
+        Ok(Begun::Scanning(Marked { event: event.to_owned(), session_id: session_id.to_owned(), thread, checkout, mark, asked }))
+    }
+
+    /// The rest of a hook's step, once what it asked of its checkout is
+    /// done: its mark, and what the agent should hear.
+    pub(crate) async fn capture_finish(&mut self, marked: Marked) -> Result<HookReply, CoreError> {
+        let Marked { event, session_id, thread, mark, .. } = marked;
+        self.record_turn(&session_id, mark).await?;
+        Ok(HookReply { additional_context: self.heard_with(&event, thread).await? })
+    }
+
+    /// What the agent hears with a hook's answer. Other agents' messages
+    /// reach a busy agent after its next tool call.
+    async fn heard_with(&mut self, event: &str, thread: ThreadId) -> Result<Option<String>, CoreError> {
+        Ok(match event {
             "UserPromptSubmit" => {
                 let parts: Vec<String> =
                     [self.prompt_context(thread).await, self.take_messages(thread).await?].into_iter().flatten().collect();
@@ -193,8 +422,7 @@ impl Core {
             }
             "PostToolUse" => self.take_messages(thread).await?,
             _ => None,
-        };
-        Ok(HookReply { additional_context })
+        })
     }
 }
 
