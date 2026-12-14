@@ -443,6 +443,7 @@ impl Core {
             DiffRange::Versions { from, to } => {
                 let paged = only.files.filter(|_| only.path.is_none());
                 if let Some(changes) = paged.and_then(|page| self.kept_diff_page(thread, turns, base, hide, &page)) {
+                    tracing::debug!(%thread, files = changes.len(), "a page of a diff read from the files its stats listed");
                     let repo = self.family_repo(family_id).ok();
                     let mut bases = RepoBases::maybe(repo.as_ref(), self.store.blobs());
                     return Ok(changes.into_iter().map(|change| change.read(&mut bases)).collect());

@@ -631,11 +631,19 @@ impl Core {
         if kept.from.as_ref() != Some(&from) {
             return None;
         }
+        // From what's known of the log without reading it whole. A log let go
+        // of since says nothing of its last delta; it only grows, and what's
+        // kept of a family whose log is replaced is forgotten, so one as long
+        // as when its stats were counted is the same log.
         let same_last = match kept.len.checked_sub(1) {
             None => true,
-            Some(at) => family.log_since(at)?.first().map(|delta| delta.span) == kept.last,
+            Some(at) => match family.log_since(at).and_then(|tail| tail.first()) {
+                Some(delta) => Some(delta.span) == kept.last,
+                None => kept.len == family.log_len(),
+            },
         };
-        let added_no_diff = family.log_since(kept.len).is_some_and(|added| added.iter().all(changes_no_diff));
+        let added_no_diff =
+            kept.len == family.log_len() || family.log_since(kept.len).is_some_and(|added| added.iter().all(changes_no_diff));
         if !same_last || kept.len > family.log_len() || !added_no_diff || kept.at.elapsed() >= KEPT_FOR {
             return None;
         }
@@ -1090,8 +1098,12 @@ mod tests {
             std::fs::write(pair.root.join("one.txt"), "written\nand again\n").expect("writes");
             let _ended = pair.hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "u1"}));
             pair.settle().await;
+            // As a daemon holds a family between turns, its log let go of (ADR 0116).
+            pair.files.release_log(pair.family).await;
             let listed = page_of(pair.ask(asked(&pair, StatsPage { offset: 0, limit: Some(1000), filter: None })).await);
             assert_eq!(listed.stats[0].old_path.as_deref(), Some("README.md"), "a file from the start, moved");
+            pair.files.release_log(pair.family).await;
+            assert!(!pair.files.families.get(&pair.family).expect("held").log_decoded());
 
             use crate::protocol::FilePage;
             use crate::views::Only;
