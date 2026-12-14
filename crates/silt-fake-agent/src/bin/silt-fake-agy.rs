@@ -134,11 +134,7 @@ fn status_line(command: &str, state: &Value) -> Step {
         shell.arg("-c").arg(command);
         shell
     };
-    let mut child = shell
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .map_err(io)?;
+    let mut child = shell.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().map_err(io)?;
     child.stdin.take().expect("piped").write_all(state.to_string().as_bytes()).map_err(io)?;
     let status = child.wait().map_err(io)?;
     if status.success() { Ok(()) } else { Err(Failed(4, format!("the status line failed: {status}"))) }

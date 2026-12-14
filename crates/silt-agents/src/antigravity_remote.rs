@@ -145,7 +145,10 @@ pub enum Progress {
     Waiting,
     /// The conversation exists, so the task reached it: agy names one only
     /// once it starts, and `-i` starts it with the task.
-    Started { conversation: ConversationId, asking: bool },
+    Started {
+        conversation: ConversationId,
+        asking: bool,
+    },
     Failed,
 }
 
@@ -261,6 +264,11 @@ pub fn start(cwd: &Path, silt: &Path, project: &Project, task: &str, timeout: Du
         }
         let exited = matches!(child.try_wait(), Ok(Some(_))) || *closed.lock().expect("not poisoned");
         if exited {
+            // What agy printed last may still be on its way from the pty.
+            let drained = Instant::now() + Duration::from_secs(1);
+            while !*closed.lock().expect("not poisoned") && Instant::now() < drained {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             break Err(RemoteError::Exited(screen_now()));
         }
         if Instant::now() >= deadline {
@@ -304,11 +312,8 @@ mod tests {
 
     #[test]
     fn started_once_a_conversation_is_named_past_sign_in() {
-        let at = |id: &str, state: &str, asking: bool| Status {
-            conversation: ConversationId::parse(id),
-            state: state.into(),
-            asking,
-        };
+        let at =
+            |id: &str, state: &str, asking: bool| Status { conversation: ConversationId::parse(id), state: state.into(), asking };
         assert_eq!(progress(&at("", "initializing", false)), Progress::Waiting);
         assert_eq!(progress(&at("", "idle", false)), Progress::Waiting);
         assert_eq!(progress(&at("c1", "authenticating", false)), Progress::Waiting);

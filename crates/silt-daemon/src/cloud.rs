@@ -12,10 +12,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::core::{Core, CoreError, Event, now_ms};
 use crate::protocol::{BusEvent, CloudAgent, CloudLaunch, Request};
 
-/// What a launch that Silt can't record yet says, until it can (#888).
-const NOT_RECORDED: &str =
-    "Silt can't record a remote conversation yet: Antigravity keeps its transcript in the cloud, out of reach.";
-
 impl Core {
     /// The project a clone this machine knows belongs to, with the clone's
     /// real path.
@@ -95,14 +91,14 @@ impl Core {
                 .map_err(|error| CoreError::Invalid(error.to_string()))?
                 .map_err(invalid)?
             };
-            let mut warnings = Vec::new();
-            if started.asking {
-                warnings.push(format!(
-                    "agy is asking you to allow a tool, and Silt doesn't answer for you: run {} to answer it.",
-                    started.conversation.continue_command()
-                ));
-            }
-            warnings.push(NOT_RECORDED.to_owned());
+            let warnings = if started.asking {
+                vec![
+                    "agy is asking you to allow a tool, and Silt doesn't answer for you: continue in your terminal to answer it."
+                        .to_owned(),
+                ]
+            } else {
+                Vec::new()
+            };
             let launch = CloudLaunch {
                 agent: CloudAgent::Antigravity,
                 id: started.conversation.to_string(),

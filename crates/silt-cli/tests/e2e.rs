@@ -1928,8 +1928,7 @@ fn the_web_ui_starts_a_remote_antigravity_conversation_through_agy() {
     assert_eq!(launch["url"], serde_json::Value::Null);
     assert_eq!(launch["project"], "My project");
     assert_eq!(launch["resume"], format!("agy --remote-agent --conversation={conversation}").as_str());
-    let warnings = launch["warnings"].to_string();
-    assert!(warnings.contains("asking you to allow a tool") && warnings.contains("can't record"), "{warnings}");
+    assert!(launch["warnings"][0].as_str().is_some_and(|said| said.contains("asking you to allow a tool")), "{launch}");
 
     let ran = fs::read_to_string(logs.path().join("agy-remote")).expect("agy --remote-agent ran");
     let ran: Vec<&str> = ran.lines().collect();
