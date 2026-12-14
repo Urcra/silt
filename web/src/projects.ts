@@ -6,7 +6,9 @@ export function projects(threads: ThreadSummary[]): [string, ThreadSummary[]][] 
   const byRepo = new Map<string, ThreadSummary[]>()
   for (const thread of [...threads].sort((a, b) => b.created_ms - a.created_ms)) {
     const repo = thread.repo || 'no remote'
-    byRepo.set(repo, [...(byRepo.get(repo) ?? []), thread])
+    const inRepo = byRepo.get(repo)
+    if (inRepo) inRepo.push(thread)
+    else byRepo.set(repo, [thread])
   }
   // The project last worked in first, as the person comes back to it; by name between equals.
   const latest = (inRepo: ThreadSummary[]) => Math.max(...inRepo.map((thread) => thread.last_ms))

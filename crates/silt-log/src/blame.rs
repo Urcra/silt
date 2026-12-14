@@ -113,5 +113,13 @@ mod tests {
             2,
             "the text as it was then"
         );
+        let mut bases = std::collections::HashMap::new();
+        for vv in [&vv, &before] {
+            assert_eq!(family.inode_lines_at(inode, vv, &mut bases), family.lines_at("a.rs", vv, &mut bases), "by its inode");
+            assert_eq!(
+                family.inode_lines_where(inode, |id| vv.contains(id), &mut bases),
+                family.lines_where("a.rs", |id| vv.contains(id), &mut bases),
+            );
+        }
     }
 }

@@ -1,0 +1,1 @@
+- Merging a merge request writes into the target's checkouts only the files the merge changed. It went over every file the family ever made, which in a long thread is most of its history: merging the heaviest thread on a large store went from about 450 ms to under 200 ms.

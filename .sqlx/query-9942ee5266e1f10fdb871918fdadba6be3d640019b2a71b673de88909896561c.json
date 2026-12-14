@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE org_policies SET sync = ? WHERE server = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "9942ee5266e1f10fdb871918fdadba6be3d640019b2a71b673de88909896561c"
+}

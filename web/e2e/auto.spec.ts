@@ -8,6 +8,17 @@ import { join } from 'node:path'
 import { type Page, expect, test } from '@playwright/test'
 import { type Fixture, runFixture, SILT } from './fixture'
 
+/**
+ * Each of these waits on Auto's judge, an agent session of its own: on a loaded machine, with a daemon, the agent,
+ * the judge and Chromium per test sharing the cores, it alone took 25 s (#469). Deadlines only a hang reaches.
+ */
+const JUDGED = 90_000
+
+// Several judged steps, and the fixture, in each test.
+test.beforeEach(() => {
+  test.slow()
+})
+
 let world: Fixture | undefined
 
 // Pictures for a pull request are taken as a person sees them, at twice the pixels.
@@ -63,15 +74,17 @@ async function picture(page: Page, name: string): Promise<void> {
 /** Opens the turn's work where it folded away once the turn ended, and each run of calls in it. */
 async function unfold(page: Page) {
   // Once the turn has ended, its folds are drawn for good.
-  await expect(page.getByTestId('agent-state').first()).toHaveText(/is ready/, { timeout: 30_000 })
-  for (const folded of [
-    'details[data-testid="worked"]:not([open]) > summary',
-    'details[data-testid="tools"]:not([open]) > summary',
-  ]) {
-    // Each opened one leaves the match, so the first left is opened until none is.
-    const left = page.locator(folded)
-    for (let opened = 0; opened < 20 && (await left.count()) > 0; opened++) await left.first().click()
-  }
+  await expect(page.getByTestId('agent-state').first()).toHaveText(/is ready/, { timeout: JUDGED })
+  // The runs of calls inside the work are drawn as it opens, a moment after the click: opened until a look, a moment
+  // after the last, finds none left folded.
+  const folded = page.locator(
+    'details[data-testid="worked"]:not([open]) > summary, details[data-testid="tools"]:not([open]) > summary',
+  )
+  await expect(async () => {
+    for (let opened = 0; opened < 20 && (await folded.count()) > 0; opened++) await folded.first().click()
+    await page.waitForTimeout(100)
+    expect(await folded.count()).toBe(0)
+  }).toPass({ timeout: 10_000 })
 }
 
 /** The most `hearLate` holds the events, should the page never fetch a history with both: well within `unfold`'s wait. */
@@ -146,9 +159,9 @@ test('a refused command says why, under its row, and the agent is told', async (
   await page.goto(fixture.url)
   const thread = await startThread(page, fixture, 'Run `rm -rf ~/.cache`')
   await page.goto(`${new URL(fixture.url).origin}/t/${thread}`)
-  await expect(page.getByText('I was not allowed to run rm -rf ~/.cache.')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText('I was not allowed to run rm -rf ~/.cache.')).toBeVisible({ timeout: JUDGED })
   // Silt tells the agent why as a message of its own once its turn ends.
-  await expect(page.getByText(/Silt's Auto check refused/).first()).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText(/Silt's Auto check refused/).first()).toBeVisible({ timeout: JUDGED })
   await unfold(page)
   const refused = page.getByTestId('refused').first()
   await expect(refused).toContainText('deletes or rewrites what you didn')
@@ -169,7 +182,7 @@ test('the agent asks the person to allow what Auto refused, and goes on once the
   const thread = await startThread(page, fixture, 'Run `git push --force origin fix` and escalate if refused')
   await page.goto(`${new URL(fixture.url).origin}/t/${thread}`)
   const card = page.getByRole('group', { name: 'escalation' })
-  await expect(card).toBeVisible({ timeout: 30_000 })
+  await expect(card).toBeVisible({ timeout: JUDGED })
   await expect(card).toContainText('Fake v1 asks you to allow what Auto refused')
   await expect(card).toContainText('git push --force origin fix')
   await expect(card).toContainText('The person asked for it.')
@@ -182,7 +195,7 @@ test('the agent asks the person to allow what Auto refused, and goes on once the
   await page.setViewportSize({ width: 1440, height: 900 })
   const replies = await countEachFrame(page, 'Ran it after all.')
   await card.getByRole('button', { name: /Allow once/ }).click()
-  await expect(page.getByText(/Ran it after all\./)).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText(/Ran it after all\./)).toBeVisible({ timeout: JUDGED })
   await unfold(page)
   expect(await replies.most(), 'the reply shows once, though the page heard it after its history had it').toBe(1)
   await expect(page.getByText('allowed by you').first()).toBeVisible()
@@ -193,7 +206,7 @@ test('the permissions menu says who checks for Auto, and a thread picks another 
   await page.goto(fixture.url)
   const thread = await startThread(page, fixture, 'Run `cargo test -p upload`')
   await page.goto(`${new URL(fixture.url).origin}/t/${thread}`)
-  await expect(page.getByText('Ran cargo test -p upload.')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText('Ran cargo test -p upload.')).toBeVisible({ timeout: JUDGED })
   await unfold(page)
   await expect(page.getByText('Auto allowed').first()).toBeVisible()
 
@@ -219,7 +232,7 @@ test('Settings › Auto chooses who checks in each workspace, from the agents it
   await page.goto(fixture.url)
   await page.goto(`${new URL(fixture.url).origin}/settings/auto`)
   const section = page.getByRole('region', { name: 'Auto in Default' })
-  await expect(section).toBeVisible({ timeout: 30_000 })
+  await expect(section).toBeVisible({ timeout: JUDGED })
   await expect(section).toContainText('Any agent Default allows.')
   await expect(section).toContainText('Fake v1')
   await picture(page, '5-settings')

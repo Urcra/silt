@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 mod clone;
+pub mod memory;
 mod secrets;
 mod wsl;
 
@@ -99,15 +100,21 @@ fn windows_name(part: &str) -> bool {
     !part.ends_with(['.', ' ']) && !device
 }
 
-/// Hands memory freed since back to the system. glibc keeps what a long
-/// process frees in its arenas, and a family the daemon lets go of can be
-/// hundreds of MB it would otherwise hold for good (ADR 0116).
-pub fn return_freed_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[expect(unsafe_code, reason = "glibc's malloc_trim has no safe wrapper")]
-    // SAFETY: malloc_trim only releases free memory and is thread-safe.
-    unsafe {
-        libc::malloc_trim(0);
+pub use memory::return_freed_memory;
+
+/// Drops the file's pages from the page cache where the OS lets a process
+/// ask, as Linux does, so the next read is from disk, as after a reboot.
+/// Elsewhere it does nothing and says so.
+pub fn forget_cached(file: &fs::File) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(false)
     }
 }
 
@@ -379,6 +386,27 @@ pub fn total_memory() -> io::Result<u64> {
     Ok(system.total_memory())
 }
 
+/// What this process uses of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub resident_bytes: u64,
+    /// CPU time since it started, over all its threads.
+    pub cpu_ms: u64,
+}
+
+pub fn own_usage() -> io::Result<Usage> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(std::process::id());
+    let mut system = System::new().map_err(io::Error::other)?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_memory().with_cpu(),
+    );
+    let process = system.process(pid).ok_or_else(|| io::Error::other("this process isn't listed"))?;
+    Ok(Usage { resident_bytes: process.memory(), cpu_ms: process.accumulated_cpu_time() })
+}
+
 /// Whether this process runs as the superuser.
 pub fn is_root() -> bool {
     imp::is_root()
@@ -394,6 +422,12 @@ pub fn needs_polling(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_process_says_what_it_uses() {
+        let usage = own_usage().expect("reads");
+        assert!(usage.resident_bytes > 1 << 20, "{usage:?}");
+    }
 
     #[test]
     fn a_stat_says_a_file_could_run_as_its_metadata_does() {

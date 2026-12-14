@@ -5,23 +5,23 @@ use std::collections::{HashMap, HashSet};
 use silt_log::{Content, Op};
 use silt_types::{BlobHash, FamilyId};
 
-use crate::{Store, StoreError, StoredDeltas, chunks};
+use crate::{DeltaReader, Store, StoreError};
 
 impl Store {
     /// Those of `candidates` a stored delta of any family names: as the
     /// blob it carries ([`silt_log::Delta::blob`]), or as a hash written
     /// out in any of its text, as conversation records, artifacts, previews
-    /// and page data name theirs. Decoded on a blocking thread, a family at
-    /// a time; a delta that can't be decoded fails it all, so a sweep keeps
+    /// and page data name theirs. Read on a blocking thread a page at a time;
+    /// a delta that can't be decoded fails it all, so a sweep keeps
     /// everything rather than guess.
     pub async fn named_among(&self, candidates: HashSet<BlobHash>) -> Result<HashSet<BlobHash>, StoreError> {
         let mut candidates = std::sync::Arc::new(candidates);
         let mut named = HashSet::new();
         for family in self.families().await? {
-            let stored = self.stored_deltas(family).await?;
-            let among = std::sync::Arc::clone(&candidates);
-            let found =
-                tokio::task::spawn_blocking(move || stored.named_among(&among)).await.map_err(std::io::Error::other)??;
+            let (reader, among) = (self.delta_reader.clone(), std::sync::Arc::clone(&candidates));
+            let found = tokio::task::spawn_blocking(move || named_among_in(&reader, family, &among))
+                .await
+                .map_err(std::io::Error::other)??;
             if !found.is_empty() {
                 named.extend(found);
                 let left: HashSet<BlobHash> = candidates.difference(&named).copied().collect();
@@ -55,9 +55,10 @@ impl Store {
         let candidates = std::sync::Arc::new(candidates);
         let mut naming: HashMap<BlobHash, Naming> = HashMap::new();
         for family in self.families().await? {
-            let stored = self.stored_deltas(family).await?;
-            let among = std::sync::Arc::clone(&candidates);
-            let found = tokio::task::spawn_blocking(move || stored.naming(&among)).await.map_err(std::io::Error::other)??;
+            let (reader, among) = (self.delta_reader.clone(), std::sync::Arc::clone(&candidates));
+            let found = tokio::task::spawn_blocking(move || naming_in(&reader, family, &among))
+                .await
+                .map_err(std::io::Error::other)??;
             for (hash, only_as_file) in found {
                 let named = naming.entry(hash).or_insert_with(|| Naming { only_as_file: true, ..Naming::default() });
                 named.families.insert(family);
@@ -68,64 +69,61 @@ impl Store {
     }
 }
 
-impl StoredDeltas {
-    /// Those of `candidates` these deltas name, each with whether only as a
-    /// binary file's content.
-    fn naming(&self, candidates: &HashSet<BlobHash>) -> Result<HashMap<BlobHash, bool>, StoreError> {
-        let mut found: HashMap<BlobHash, bool> = HashMap::new();
-        let mut look = |format: i64, data: &[u8]| -> Result<(), StoreError> {
-            let delta = silt_log::decode_stored(format, data)?;
-            if let Some(hash) = delta.blob()
-                && candidates.contains(&hash)
-            {
-                let as_file = matches!(
-                    delta.op,
-                    Op::Create { content: Content::Blob(_), .. } | Op::SetContent { content: Content::Blob(_), .. }
-                );
-                *found.entry(hash).or_insert(true) &= as_file;
-            }
-            let mut written = HashSet::new();
-            hex_hashes_among(data, candidates, &mut written);
-            for hash in written {
-                found.insert(hash, false);
-            }
-            Ok(())
-        };
-        for chunk in &self.chunks {
-            let packed = chunks::decode(chunk.codec, &chunk.data)?;
-            for (format, data) in chunks::unpack(&packed)? {
-                look(format, data)?;
-            }
+/// Each stored delta of the family, as stored and decoded, read a page at
+/// a time.
+fn each_stored(reader: &DeltaReader, family: FamilyId, mut look: impl FnMut(&silt_log::Delta, &[u8])) -> Result<(), StoreError> {
+    for page in reader.pages(family, 0..i64::MAX) {
+        for raw in page?.into_raw() {
+            let (format, data) = raw?;
+            look(&silt_log::decode_stored(format, &data)?, &data);
         }
-        for (format, data) in &self.rows {
-            look(*format, data)?;
-        }
-        Ok(found)
     }
+    Ok(())
+}
 
-    /// Those of `candidates` these deltas name, the whole of each chunk read.
-    fn named_among(&self, candidates: &HashSet<BlobHash>) -> Result<HashSet<BlobHash>, StoreError> {
-        let mut found = HashSet::new();
-        let mut look = |format: i64, data: &[u8]| -> Result<(), StoreError> {
-            if let Some(hash) = silt_log::decode_stored(format, data)?.blob()
-                && candidates.contains(&hash)
-            {
-                found.insert(hash);
-            }
-            hex_hashes_among(data, candidates, &mut found);
-            Ok(())
-        };
-        for chunk in &self.chunks {
-            let packed = chunks::decode(chunk.codec, &chunk.data)?;
-            for (format, data) in chunks::unpack(&packed)? {
-                look(format, data)?;
-            }
+/// Those of `candidates` the family's deltas name, each with whether only
+/// as a binary file's content.
+fn naming_in(
+    reader: &DeltaReader,
+    family: FamilyId,
+    candidates: &HashSet<BlobHash>,
+) -> Result<HashMap<BlobHash, bool>, StoreError> {
+    let mut found: HashMap<BlobHash, bool> = HashMap::new();
+    each_stored(reader, family, |delta, data| {
+        if let Some(hash) = delta.blob()
+            && candidates.contains(&hash)
+        {
+            let as_file = matches!(
+                delta.op,
+                Op::Create { content: Content::Blob(_), .. } | Op::SetContent { content: Content::Blob(_), .. }
+            );
+            *found.entry(hash).or_insert(true) &= as_file;
         }
-        for (format, data) in &self.rows {
-            look(*format, data)?;
+        let mut written = HashSet::new();
+        hex_hashes_among(data, candidates, &mut written);
+        for hash in written {
+            found.insert(hash, false);
         }
-        Ok(found)
-    }
+    })?;
+    Ok(found)
+}
+
+/// Those of `candidates` the family's deltas name.
+fn named_among_in(
+    reader: &DeltaReader,
+    family: FamilyId,
+    candidates: &HashSet<BlobHash>,
+) -> Result<HashSet<BlobHash>, StoreError> {
+    let mut found = HashSet::new();
+    each_stored(reader, family, |delta, data| {
+        if let Some(hash) = delta.blob()
+            && candidates.contains(&hash)
+        {
+            found.insert(hash);
+        }
+        hex_hashes_among(data, candidates, &mut found);
+    })?;
+    Ok(found)
 }
 
 /// Adds to `found` those of `candidates` written out in `bytes` as hex. A

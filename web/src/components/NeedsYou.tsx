@@ -41,8 +41,8 @@ function Card({ tone, kind, label, children }: { tone: DotTone; kind: string; la
 function ReviewCard({ thread, mr }: { thread: ThreadSummary; mr: MrSummary }) {
   const queries = useQueryClient()
   const details = useQuery({ queryKey: keys.mrBrief(mr.id), queryFn: () => api.mergeRequest(mr.id, {}, true) })
-  const files = details.data?.files ?? []
-  const seen = files.filter((file) => file.seen).length
+  const files = details.data ? (details.data.totals ? Number(details.data.totals.files) : details.data.files.length) : 0
+  const seen = Number(details.data?.seen_files ?? 0)
   const guide = details.data?.guide
   return (
     <Card tone="accent" kind="Merge request" label={`${thread.title ?? 'Untitled thread'} needs you`}>
@@ -59,13 +59,13 @@ function ReviewCard({ thread, mr }: { thread: ThreadSummary; mr: MrSummary }) {
           <Markdown text={guide.text} className="line-clamp-4 text-sm" />
         </div>
       )}
-      {files.length > 0 && (
+      {files > 0 && (
         <div className="flex items-center gap-2 text-sm text-fg-2">
           <span className="h-1 flex-1 overflow-hidden rounded-sm bg-surface-2" aria-hidden="true">
-            <span className="block h-full bg-accent" style={{ width: `${(100 * seen) / files.length}%` }} />
+            <span className="block h-full bg-accent" style={{ width: `${(100 * seen) / files}%` }} />
           </span>
           <span className="font-mono text-xs">
-            {seen}/{files.length} files seen
+            {seen}/{files} files seen
           </span>
         </div>
       )}
@@ -249,8 +249,8 @@ function QueueRow({
 /** A merge request waiting on the person, in the queue: how much is seen, then approving it or reviewing the files. */
 function ReviewDetail({ mr, approve }: { mr: MrSummary; approve: () => void }) {
   const details = useQuery({ queryKey: keys.mrBrief(mr.id), queryFn: () => api.mergeRequest(mr.id, {}, true) })
-  const files = details.data?.files ?? []
-  const seen = files.filter((file) => file.seen).length
+  const files = details.data ? (details.data.totals ? Number(details.data.totals.files) : details.data.files.length) : 0
+  const seen = Number(details.data?.seen_files ?? 0)
   const guide = details.data?.guide
   return (
     <div className="flex flex-col gap-3">
@@ -261,13 +261,13 @@ function ReviewDetail({ mr, approve }: { mr: MrSummary; approve: () => void }) {
           <Markdown text={guide.text} className="line-clamp-6 text-sm" />
         </div>
       )}
-      {files.length > 0 && (
+      {files > 0 && (
         <div className="flex items-center gap-2 text-sm text-fg-2">
           <span className="h-1 flex-1 overflow-hidden rounded-sm bg-surface-2" aria-hidden="true">
-            <span className="block h-full bg-accent" style={{ width: `${(100 * seen) / files.length}%` }} />
+            <span className="block h-full bg-accent" style={{ width: `${(100 * seen) / files}%` }} />
           </span>
           <span className="font-mono text-xs">
-            {seen}/{files.length} files seen
+            {seen}/{files} files seen
           </span>
         </div>
       )}

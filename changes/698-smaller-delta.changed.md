@@ -1,0 +1,1 @@
+- A thread's log read whole holds a quarter less and decodes faster: a delta takes 320 bytes rather than 416 before its text ([ADR 0188](docs/adr/0188-a-loaded-family-holds-its-past-as-stored.md)).

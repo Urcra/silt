@@ -161,9 +161,7 @@ test('a phone pairs with this machine over the network, once allowed here', asyn
   await expect(prompt).toBeHidden()
 
   await ask.getByRole('button', { name: 'Allow' }).click()
-  await expect(onPhone.getByText('This phone can now answer permissions and review merge requests')).toBeVisible({
-    timeout: 10_000,
-  })
+  await expect(onPhone.getByText('This phone can now answer permissions and review merge requests')).toBeVisible()
   for (const scheme of ['light', 'dark'] as const) {
     await onPhone.emulateMedia({ colorScheme: scheme })
     await expect(onPhone).toHaveScreenshot(`lan-phone-paired-${scheme}.png`, shotOptions(onPhone))

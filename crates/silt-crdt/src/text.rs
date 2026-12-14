@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use silt_sumtree::{Bias as SeekBias, ContextLessSummary, Dimension, Dimensions, Item, SumTree};
-use silt_types::{DeltaId, DeltaSpan, Frontier};
+use silt_types::{ActorId, DeltaId, DeltaSpan, Frontier, Lamport};
 use smallvec::SmallVec;
 
 use crate::causal::{CausalGraph, VersionVector};
@@ -378,6 +378,12 @@ impl TextDoc {
 
     pub fn len(&self) -> usize {
         self.fragments.summary().visible
+    }
+
+    /// The first id of the latest event `actor` applied here.
+    pub fn last_applied_by(&self, actor: ActorId) -> Option<DeltaId> {
+        let all = DeltaId::new(actor, Lamport(0))..=DeltaId::new(actor, Lamport(u64::MAX));
+        self.applied_index.range(all).next_back().map(|(id, _)| *id)
     }
 
     /// The latest applied events (none an ancestor of another), or nothing

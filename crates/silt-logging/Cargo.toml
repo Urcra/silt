@@ -1,0 +1,20 @@
+[package]
+name = "silt-logging"
+description = "Silt's logs as a JSON object a line, in files rotated by size and age (ADR 0173)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = "1.0.154"
+time = "0.3.55"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
