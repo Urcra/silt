@@ -354,9 +354,14 @@ pub struct MrDetails {
     /// The fork's conversation since it forked.
     pub conversation: Vec<ShowLine>,
     /// The files it changes, and whether this person has looked at each as
-    /// it is now (ADR 0024).
+    /// it is now (ADR 0024). Empty when the diff is too large to read whole:
+    /// each file's mark is then on its row of the stats pages (ADR 0193).
     #[serde(default)]
     pub files: Vec<MrFile>,
+    /// How many of its files this person has looked at as they are now.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub seen_files: u64,
     /// A walk-through for reviewers, and who wrote it (ADR 0025).
     #[serde(default)]
     pub guide: Option<MrGuide>,
@@ -364,6 +369,11 @@ pub struct MrDetails {
     /// they can't be merged, so approving keeps the side the reviewer picks.
     #[serde(default)]
     pub binary_conflicts: Vec<BinaryConflict>,
+    /// What the diff adds up to, when it's too large to read whole: `diff`
+    /// is then empty, and its files are asked for a page at a time
+    /// (ADR 0193).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<DiffTotals>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,27 +497,39 @@ pub const PAGE_OUTPUT: usize = 4 * 1024;
 /// its end, where its summary is, and an image without its data. A thread
 /// with thousands of reads and screenshots was tens of megabytes to parse.
 pub fn cut_for_page(entry: &HistoryEntry) -> HistoryEntry {
-    if let Some(image) = entry.image.as_ref().filter(|image| !image.data.is_empty()) {
+    cut_owned(entry.clone())
+}
+
+/// [`cut_for_page`] of an entry read for a page alone: what's cut away is
+/// never copied, which for a thread of screenshots was most of reading it.
+pub fn cut_owned(mut entry: HistoryEntry) -> HistoryEntry {
+    if let Some(image) = entry.image.as_mut().filter(|image| !image.data.is_empty()) {
         let bytes = image.data.len() / 4 * 3;
-        return HistoryEntry {
-            image: Some(ImageView { data: String::new(), ..image.clone() }),
-            cut: Some(CutView { lines: 0, bytes }),
-            ..entry.clone()
-        };
+        image.data = String::new();
+        entry.cut = Some(CutView { lines: 0, bytes });
+        return entry;
     }
     if entry.kind != "tool_result" || entry.text.len() <= PAGE_OUTPUT {
-        return entry.clone();
+        return entry;
     }
     let mut start = entry.text.len() - PAGE_OUTPUT;
     while !entry.text.is_char_boundary(start) {
         start += 1;
     }
     let start = entry.text[start..].find('\n').map_or(start, |at| start + at + 1);
-    HistoryEntry {
-        text: entry.text[start..].to_owned(),
-        cut: Some(CutView { lines: entry.text.lines().count(), bytes: entry.text.len() }),
-        ..entry.clone()
-    }
+    entry.cut = Some(CutView { lines: entry.text.lines().count(), bytes: entry.text.len() });
+    entry.text.drain(..start);
+    entry
+}
+
+/// The picture entry `entry` carried, as bytes, when it's the one recorded
+/// at `time_ms`: a page leaves images out ([`cut_for_page`]), and the page
+/// shows each by its URL, which names the entry's time so a history that
+/// changed under it answers nothing rather than another picture.
+pub fn image_bytes(entry: &HistoryEntry, time_ms: i64) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let image = entry.image.as_ref().filter(|image| !image.data.is_empty() && entry.time_ms == time_ms)?;
+    base64::engine::general_purpose::STANDARD.decode(&image.data).ok()
 }
 
 /// News of work an agent started that runs beside its turn: a subagent, or
@@ -1272,6 +1294,234 @@ pub struct DiffStat {
     /// The version no one has, on either side (ADR 0146); `binary` too then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<NotKeptFile>,
+    /// Whether this person has looked at it as it is now, on a merge
+    /// request's page (ADR 0024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<bool>,
+}
+
+/// What a diff's files add up to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiffTotals {
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub files: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub added: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub removed: u64,
+    /// How long the whole diff is, in bytes.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub size: u64,
+}
+
+impl DiffTotals {
+    /// Files a diff read whole has at most: more are listed from their stats.
+    pub const WHOLE_FILES: u64 = 300;
+    /// Bytes a diff read whole has at most.
+    pub const WHOLE_BYTES: u64 = 2_000_000;
+
+    /// Whether a page can read and draw the diff whole, as the web UI's
+    /// `readWhole` decides.
+    pub fn read_whole(&self) -> bool {
+        self.files <= Self::WHOLE_FILES && self.size <= Self::WHOLE_BYTES
+    }
+
+    pub fn of(stats: &[DiffStat]) -> Self {
+        stats.iter().fold(Self::default(), |totals, stat| Self {
+            files: totals.files + 1,
+            added: totals.added + u64::from(stat.added),
+            removed: totals.removed + u64::from(stat.removed),
+            size: totals.size + stat.size,
+        })
+    }
+}
+
+/// Which of a diff's files a page lists (ADR 0193).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StatsPage {
+    #[serde(default)]
+    pub offset: usize,
+    /// At most [`StatsPage::MOST`]; [`StatsPage::FIRST`] when unset.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Only the files whose path holds this, whatever its case.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+impl StatsPage {
+    /// What a page lists unless it asks otherwise: as many files as a diff
+    /// read whole can have, so such a diff's come in one answer.
+    pub const FIRST: usize = 300;
+    pub const MOST: usize = 2000;
+
+    /// How many files it lists at most.
+    pub fn limit(&self) -> usize {
+        self.limit.unwrap_or(Self::FIRST).min(Self::MOST)
+    }
+
+    /// Whether it's a diff's first page, unfiltered: what the counts beside
+    /// a diff read.
+    pub fn is_first(&self) -> bool {
+        self.offset == 0 && self.filter.as_deref().is_none_or(|filter| filter.trim().is_empty())
+    }
+
+    /// The page of `stats`, in their order, with what they all add up to.
+    pub fn of(&self, stats: &[DiffStat], totals: DiffTotals) -> DiffStatsPage {
+        let limit = self.limit();
+        let wanted = self.filter.as_deref().map(str::trim).filter(|wanted| !wanted.is_empty()).map(str::to_lowercase);
+        let (matched, listed) = match wanted {
+            None => (stats.len(), stats.iter().skip(self.offset).take(limit).cloned().collect()),
+            Some(wanted) => {
+                let mut matched = 0;
+                let mut listed = Vec::new();
+                for stat in stats.iter().filter(|stat| stat.path.to_lowercase().contains(&wanted)) {
+                    if matched >= self.offset && listed.len() < limit {
+                        listed.push(stat.clone());
+                    }
+                    matched += 1;
+                }
+                (matched, listed)
+            }
+        };
+        DiffStatsPage { totals, matched: matched as u64, offset: self.offset as u64, stats: listed, counting: false }
+    }
+}
+
+/// A rendered diff cut into its files: each one's stats and its part of
+/// the text. A merge request's view is made whole, then answered a page of
+/// files at a time from this (ADR 0193).
+#[derive(Debug, Clone, Default)]
+pub struct SplitDiff {
+    diff: String,
+    stats: Vec<DiffStat>,
+    parts: Vec<std::ops::Range<usize>>,
+    totals: DiffTotals,
+    /// The files a merge request's reader has looked at, when its details
+    /// said.
+    seen: Option<std::collections::HashSet<String>>,
+}
+
+impl SplitDiff {
+    pub fn new(diff: String) -> Self {
+        let mut stats = Vec::new();
+        let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut at = 0;
+        let mut in_hunk = false;
+        for line in diff.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
+            let text = line.trim_end_matches('\n');
+            if let Some(header) = text.strip_prefix("diff --git a/") {
+                // `a/<old> b/<new>`, the new path being the one shown.
+                let path = header.rfind(" b/").map_or(header, |split| &header[split + 3..]);
+                stats.push(DiffStat {
+                    path: path.to_owned(),
+                    old_path: None,
+                    added: 0,
+                    removed: 0,
+                    binary: false,
+                    size: 0,
+                    unrecorded: None,
+                    not_kept: None,
+                    seen: None,
+                });
+                parts.push(start..at);
+                in_hunk = false;
+                continue;
+            }
+            let (Some(stat), Some(part)) = (stats.last_mut(), parts.last_mut()) else {
+                continue;
+            };
+            part.end = at;
+            if let Some(old) = text.strip_prefix("rename from ") {
+                stat.old_path = Some(old.to_owned());
+            } else if ["Binary files ", "Unrecorded file ", "Not kept file "].iter().any(|said| text.starts_with(said)) {
+                stat.binary = true;
+            } else if text.starts_with("@@") {
+                in_hunk = true;
+            } else if in_hunk && text.starts_with('+') {
+                stat.added += 1;
+            } else if in_hunk && text.starts_with('-') {
+                stat.removed += 1;
+            }
+        }
+        for (stat, part) in stats.iter_mut().zip(&parts) {
+            stat.size = part.len() as u64;
+        }
+        let totals = DiffTotals::of(&stats);
+        Self { diff, stats, parts, totals, seen: None }
+    }
+
+    pub fn totals(&self) -> DiffTotals {
+        self.totals
+    }
+
+    pub fn page(&self, page: &StatsPage) -> DiffStatsPage {
+        let mut answer = page.of(&self.stats, self.totals);
+        if let Some(seen) = &self.seen {
+            for stat in &mut answer.stats {
+                stat.seen = Some(seen.contains(&stat.path));
+            }
+        }
+        answer
+    }
+
+    /// One file's part of the diff.
+    pub fn file(&self, path: &str) -> Option<&str> {
+        let at = self.stats.iter().position(|stat| stat.path == path)?;
+        self.diff.get(self.parts[at].clone())
+    }
+}
+
+/// Leaves a merge request's diff and its list of files out of its details
+/// when it's too large to read whole, saying what it adds up to and how
+/// many files were seen instead: its files, each with its mark, are then
+/// asked for a page at a time (#765). Answers the diff cut into its files.
+pub fn split_mr(details: &mut serde_json::Value) -> SplitDiff {
+    let diff = details.get_mut("diff").and_then(|diff| diff.as_str().map(str::to_owned)).unwrap_or_default();
+    let mut split = SplitDiff::new(diff);
+    let seen: std::collections::HashSet<String> = details
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| file["seen"].as_bool() == Some(true))
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
+    let Some(fields) = details.as_object_mut() else {
+        return split;
+    };
+    fields.insert("seen_files".into(), serde_json::Value::from(seen.len() as u64));
+    if !split.totals.read_whole() {
+        fields.insert("diff".into(), serde_json::Value::String(String::new()));
+        fields.insert("files".into(), serde_json::Value::Array(Vec::new()));
+        fields.insert("totals".into(), serde_json::to_value(split.totals).unwrap_or_default());
+    }
+    split.seen = Some(seen);
+    split
+}
+
+/// A page of a diff's files, and what they all add up to: a diff of
+/// 200,000 files is 18 MB of stats, too many to send or draw at once
+/// (ADR 0193).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiffStatsPage {
+    /// Every file's, whatever the page's filter.
+    pub totals: DiffTotals,
+    /// How many files the filter matched: all of them without one.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub matched: u64,
+    /// Where in those `stats` starts.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub offset: u64,
+    pub stats: Vec<DiffStat>,
+    /// The diff's files are still being counted: `totals` has only how many
+    /// there are, and asking again waits for the rest.
+    #[serde(default)]
+    pub counting: bool,
 }
 
 /// A diffed file's sizes, on the sides where it's unrecorded: over the
@@ -1557,6 +1807,37 @@ pub struct DeviceChange {
     pub capabilities: Option<Capabilities>,
 }
 
+/// A strong validator of a view's JSON, for its `ETag`: the same view
+/// built again has the same one, so an asker holding it is answered
+/// `304 Not Modified` (ADR 0189).
+pub fn etag_of(body: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    body.hash(&mut hasher);
+    format!("\"{:016x}-{:x}\"", hasher.finish(), body.len())
+}
+
+/// Whether an `If-None-Match` header's value names `etag`.
+pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').map(str::trim).any(|tag| tag == "*" || tag.trim_start_matches("W/") == etag)
+}
+
+#[cfg(test)]
+mod etag_tests {
+    use super::*;
+
+    #[test]
+    fn if_none_match_names_the_tag_among_others() {
+        let etag = etag_of(b"[]");
+        assert_eq!(etag, etag_of(b"[]"));
+        assert_ne!(etag, etag_of(b"[1]"));
+        assert!(etag_matches(&etag, &etag));
+        assert!(etag_matches(&format!("\"other\", W/{etag}"), &etag));
+        assert!(etag_matches("*", &etag));
+        assert!(!etag_matches("\"other\"", &etag));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use silt_types::ThreadId;
@@ -1691,6 +1972,17 @@ mod cut_tests {
         let cut = cut_for_page(&image);
         assert_eq!(cut.image.as_ref().map(|image| image.data.as_str()), Some(""));
         assert_eq!(cut.cut, Some(CutView { lines: 0, bytes: 300 }));
+    }
+
+    #[test]
+    fn an_images_bytes_are_read_only_from_the_entry_recorded_then() {
+        let mut image = entry("image", String::new());
+        image.time_ms = 7;
+        image.image = Some(ImageView { media_type: "image/png".into(), data: "aGVsbG8=".into(), stored: None });
+        assert_eq!(image_bytes(&image, 7).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(image_bytes(&image, 8), None, "another entry's time");
+        assert_eq!(image_bytes(&cut_for_page(&image), 7), None, "a page's has no data");
+        assert_eq!(image_bytes(&entry("user", "hi".into()), 0), None);
     }
 }
 
@@ -1901,6 +2193,94 @@ impl HandoffRun {
     }
 }
 
+/// What a thread's page reads as it opens, from one side of the daemon
+/// (ADR 0195): `threads/{id}/opened` holds the agent's side's parts, and
+/// `threads/{id}/opened/files` the files' side's. A part the answer can't
+/// give is left out, and the page reads it on its own. The parts only a
+/// daemon answers are its own types, carried as they're answered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ThreadOpened {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "LiveState"))]
+    pub live: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub turns: Option<Vec<TurnInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub comments: Option<Vec<CommentView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "Array<Queued>"))]
+    pub queue: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub behind: Option<FilesBehind>,
+    /// The thread's design system; `null` when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "ThreadDesign | null"))]
+    pub design: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "Array<ApprovalView>"))]
+    pub approvals: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub unwritten: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub waiting: Option<Vec<WaitingFile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub handoff: Option<HandoffView>,
+}
+
+/// What changed, as the server tells a hosted page over `/app/api/events`
+/// (ADR 0203): the events of a daemon's bus a server can say, in the same
+/// JSON, so the page reads one format in both serving modes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum HostedEvent {
+    /// The thread listing may have changed.
+    Threads,
+    /// The thread has new deltas; a server doesn't count them.
+    Thread { thread: String, deltas: usize },
+    /// The thread's agent, as `/live` answers it; `None` once none runs.
+    Agent { thread: String, status: Option<Box<serde_json::Value>> },
+    /// The person's inbox may have changed.
+    Inbox,
+    /// Merge requests may have changed.
+    Mrs,
+    /// The socket fell behind and missed events: read everything again.
+    Lagged,
+    /// Sent every beat whatever changed, so a page tells a quiet socket
+    /// from a dead one.
+    Beat,
+}
+
+impl HostedEvent {
+    /// The topic a page subscribes to for it, as a daemon's bus names it;
+    /// none for what every socket hears.
+    pub fn topic(&self) -> Option<String> {
+        match self {
+            Self::Threads => Some("threads".to_owned()),
+            Self::Thread { thread, .. } | Self::Agent { thread, .. } => Some(format!("thread:{thread}")),
+            Self::Inbox => Some("inbox".to_owned()),
+            Self::Mrs => Some("mrs".to_owned()),
+            Self::Lagged | Self::Beat => None,
+        }
+    }
+}
+
+/// What a page tells its event socket it now wants to hear, or no longer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BusSubscription {
+    #[serde(default)]
+    pub subscribe: Vec<String>,
+    #[serde(default)]
+    pub unsubscribe: Vec<String>,
+}
+
 /// The thread's Handoff section: what's only on which machine, and this
 /// machine's Hand off. Both serving modes answer with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2012,5 +2392,76 @@ mod size_tests {
         assert_eq!(size_of(2_587_885_568), "2.41 GB");
         let changed = UnrecordedSizes { old: Some(1_288_490_189), new: Some(1_406_669_210) };
         assert_eq!(changed.shown(), "1.20 GB → 1.31 GB");
+    }
+}
+
+#[cfg(test)]
+mod split_diff_tests {
+    use super::*;
+
+    const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n+more\n keep\n\
+diff --git a/old name.rs b/new name.rs\nrename from old name.rs\nrename to new name.rs\n\
+diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
+
+    #[test]
+    fn a_diff_is_cut_into_its_files_with_their_counts() {
+        let split = SplitDiff::new(DIFF.to_owned());
+        let page = split.page(&StatsPage::default());
+        let shown: Vec<_> = page
+            .stats
+            .iter()
+            .map(|stat| (stat.path.as_str(), stat.old_path.as_deref(), stat.added, stat.removed, stat.binary))
+            .collect();
+        assert_eq!(
+            shown,
+            [("src/a.rs", None, 2, 1, false), ("new name.rs", Some("old name.rs"), 0, 0, false), ("img.png", None, 0, 0, true)]
+        );
+        assert_eq!(page.totals, DiffTotals { files: 3, added: 2, removed: 1, size: DIFF.len() as u64 });
+        let parts: String = page.stats.iter().map(|stat| split.file(&stat.path).expect("its part")).collect();
+        assert_eq!(parts, DIFF, "the parts make up the diff");
+        assert!(split.file("src/a.rs").expect("a.rs").ends_with(" keep\n"));
+        assert_eq!(split.file("missing.rs"), None);
+    }
+
+    #[test]
+    fn a_merge_requests_diff_too_large_to_read_whole_is_left_out_for_its_totals() {
+        let small = serde_json::json!({ "diff": DIFF });
+        let mut shown = small.clone();
+        let _split = split_mr(&mut shown);
+        assert_eq!(shown["diff"], small["diff"], "a diff read whole stays");
+        assert!(shown.get("totals").is_none());
+
+        let many: String = (0..=DiffTotals::WHOLE_FILES)
+            .map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n"))
+            .collect();
+        let mut large = serde_json::json!({ "diff": many });
+        let split = split_mr(&mut large);
+        assert_eq!(large["diff"], "");
+        assert_eq!(large["totals"]["files"], DiffTotals::WHOLE_FILES + 1);
+        assert_eq!(split.totals().added, DiffTotals::WHOLE_FILES + 1);
+        assert_eq!(split.file("f7"), Some("diff --git a/f7 b/f7\n--- /dev/null\n+++ b/f7\n@@ -0,0 +1 @@\n+7\n"));
+    }
+
+    #[test]
+    fn a_large_merge_requests_seen_marks_are_on_its_stats_rows_and_counted() {
+        let many: String = (0..=DiffTotals::WHOLE_FILES)
+            .map(|n| format!("diff --git a/f{n} b/f{n}\n--- /dev/null\n+++ b/f{n}\n@@ -0,0 +1 @@\n+{n}\n"))
+            .collect();
+        let files: Vec<MrFile> =
+            (0..=DiffTotals::WHOLE_FILES).map(|n| MrFile { path: format!("f{n}"), seen: n % 3 == 0 }).collect();
+        let mut large = serde_json::json!({ "diff": many, "files": files });
+        let split = split_mr(&mut large);
+        assert_eq!(large["files"], serde_json::json!([]), "a large request doesn't list its files");
+        assert_eq!(large["seen_files"], 101);
+        let page = split.page(&StatsPage { offset: 0, limit: Some(4), filter: None });
+        let marks: Vec<_> = page.stats.iter().map(|stat| (stat.path.as_str(), stat.seen)).collect();
+        assert_eq!(marks, [("f0", Some(true)), ("f1", Some(false)), ("f2", Some(false)), ("f3", Some(true))]);
+
+        let mut small = serde_json::json!({ "diff": DIFF, "files": [{ "path": "src/a.rs", "seen": true }] });
+        let split = split_mr(&mut small);
+        assert_eq!(small["files"][0]["path"], "src/a.rs", "a diff read whole keeps its list");
+        assert_eq!(small["seen_files"], 1);
+        assert_eq!(split.page(&StatsPage::default()).stats[0].seen, Some(true));
+        assert_eq!(SplitDiff::new(DIFF.to_owned()).page(&StatsPage::default()).stats[0].seen, None, "a thread's diff has none");
     }
 }

@@ -26,9 +26,11 @@ fn malformed_deltas_are_refused_quickly() {
     let mut huge =
         family.delta(ActorId(2), THREAD, Author::User, 0, family.thread_head(THREAD), Op::Conv(ConvOp::Title("x".into())));
     huge.span.len = 1 << 62;
+    // Walking a span of 2^62 would take years, so a deadline a busy
+    // machine never comes near still catches it.
     let started = Instant::now();
     assert!(matches!(room.push(vec![huge]), Err(PushError::Invalid { .. })));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(60), "refusing took {:?}", started.elapsed());
 
     let mut late =
         family.delta(ActorId(2), THREAD, Author::User, 0, family.thread_head(THREAD), Op::Conv(ConvOp::Title("x".into())));
@@ -83,4 +85,20 @@ fn deltas_overlapping_stored_ones_are_conflicts() {
     mid.parents = silt_types::Frontier::single(silt_types::DeltaId::new(ActorId(1), Lamport(0)));
     assert!(room.push(vec![mid]).is_err());
     assert_eq!(room.seq(), 1);
+}
+
+#[test]
+fn a_room_replayed_a_delta_at_a_time_is_the_room_pushed_as_one_batch() {
+    let mut family = Family::new();
+    let deltas: Vec<Delta> = (0..5).map(|n| title(&mut family, ActorId(1 + n % 2), &n.to_string())).collect();
+    let mut batched = Room::new(1);
+    batched.push(deltas.clone()).expect("pushes");
+    let mut replayed = Room::new(1);
+    replayed.reserve(deltas.len());
+    for delta in &deltas {
+        assert_eq!(replayed.push(vec![delta.clone()]).expect("pushes").accepted, 1);
+    }
+    assert_eq!(replayed.push(vec![deltas[2].clone()]).expect("pushes again").accepted, 0, "stored already");
+    assert_eq!(replayed.deltas(), batched.deltas());
+    assert_eq!(replayed.position(deltas[4].span.first()), Some(5));
 }

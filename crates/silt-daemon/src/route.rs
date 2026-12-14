@@ -19,6 +19,11 @@ pub(crate) enum Routed {
     Files,
     /// Both, in order.
     Carried,
+    /// The files' side, once the agent's side has pulled the thread it
+    /// names whole from its server, ahead of what else it has to do: the
+    /// files' side's turn then waits neither on the network nor behind the
+    /// agent's side's background sync (#665).
+    PulledFirst,
     /// The agent's side, once the files' side has done what was asked of
     /// it so far, or after as long as a prompt waits.
     Prompt,
@@ -28,11 +33,22 @@ impl Request {
     pub(crate) fn routed(&self) -> Routed {
         match self {
             Self::Scoped { asking, .. } | Self::OnServer { asking, .. } => match asking.routed() {
-                // Its wrapper is checked where its first part is.
-                Routed::Carried => Routed::Agent,
+                // Its wrapper is checked where its first part is, and one
+                // side does the whole of it.
+                Routed::Carried => match **asking {
+                    Self::Fork { .. } | Self::MrCreate { .. } | Self::MrApprove { .. } => Routed::Files,
+                    _ => Routed::Agent,
+                },
                 side => side,
             },
             Self::StartSession { .. } | Self::AcpStart { .. } | Self::DesignStart(_) => Routed::Carried,
+            // Recorded and compared by the files' side, written by the
+            // agent's, whose deltas they are, and a merge then written to
+            // the checkouts by the files' side (#667).
+            Self::MrCreate { .. } | Self::MrApprove { .. } => Routed::Carried,
+            // Its checkout's files are checked out between the files'
+            // side's turns.
+            Self::Fork { .. } => Routed::Carried,
             Self::AcpPrompt { .. } => Routed::Prompt,
             Self::Record { .. }
             | Self::Recording { .. }
@@ -55,13 +71,18 @@ impl Request {
             | Self::DiffStats { turn: None, .. }
             | Self::FileAt { .. }
             | Self::BrowserDeltas { .. }
-            | Self::Fork { .. }
-            | Self::Resume { .. }
             | Self::Pull { .. }
-            | Self::Revert { .. }
-            | Self::MrCreate { .. }
-            | Self::MrApprove { .. } => Routed::Files,
+            | Self::Revert { .. } => Routed::Files,
+            Self::Resume { .. } => Routed::PulledFirst,
             _ => Routed::Agent,
+        }
+    }
+
+    /// The thread a request continues, which is pulled first.
+    fn continued(&self) -> Option<String> {
+        match self {
+            Self::Resume { thread, .. } => Some(thread.clone()),
+            _ => None,
         }
     }
 }
@@ -86,6 +107,11 @@ impl Door {
 
     fn reach(&self) -> Reach {
         Reach::new(self.events.clone())
+    }
+
+    /// The side reached through the queue that goes first.
+    fn ahead(&self) -> Reach {
+        Reach::new(self.views.clone())
     }
 }
 
@@ -125,8 +151,20 @@ impl Doors {
                 tokio::spawn(async move {
                     // Its turn comes after those that did what was asked
                     // before now.
-                    let _ = tokio::time::timeout(PROMPT_WAIT, files.call(|_| Box::pin(async {}))).await;
+                    let _ =
+                        tokio::time::timeout(PROMPT_WAIT, files.call("route: prompt waits for files", |_| Box::pin(async {})))
+                            .await;
                     agent.send(request, reply);
+                });
+                true
+            }
+            Routed::PulledFirst => {
+                let (agent, files) = (self.agent.ahead(), files.clone());
+                tokio::spawn(async move {
+                    if let Some(thread) = request.continued() {
+                        crate::resume::pull_first(&agent, thread).await;
+                    }
+                    files.send(request, reply);
                 });
                 true
             }
@@ -153,7 +191,7 @@ async fn start_agent(
     options: crate::protocol::StartOptions,
 ) -> Result<String, CoreError> {
     let (plan, placed) = agents
-        .call(move |core| {
+        .call("route: acp start plan", move |core| {
             Box::pin(async move {
                 let plan = core.acp_start_plan(thread.as_deref(), clone.as_deref(), &agent, options)?;
                 let placed = core.placed_already(&plan.place).await?;
@@ -165,10 +203,10 @@ async fn start_agent(
         Some(placed) => placed,
         None => {
             let place = plan.place.clone();
-            files.call(move |core| Box::pin(core.place_agent(place))).await??
+            files.call("route: place agent", move |core| Box::pin(core.place_agent(place))).await??
         }
     };
-    agents.call(move |core| Box::pin(core.acp_start_placed(plan, placed))).await?
+    agents.call("route: acp start placed", move |core| Box::pin(core.acp_start_placed(plan, placed))).await?
 }
 
 /// Answers a request that needs both sides, asking each for its part in
@@ -179,16 +217,21 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
             let started = async {
                 let (asked, id) = (agent.clone(), session_id.clone());
                 let known = agents
-                    .call(move |core| Box::pin(async move { core.session_known(&asked, id.as_deref(), existing) }))
+                    .call("route: session known", move |core| {
+                        Box::pin(async move { core.session_known(&asked, id.as_deref(), existing) })
+                    })
                     .await??;
                 if let Some(known) = known {
                     return Ok(known);
                 }
-                let placed =
-                    files.call(move |core| Box::pin(async move { core.place_session(&cwd, isolated, existing).await })).await??;
+                let placed = files
+                    .call("route: place session", move |core| {
+                        Box::pin(async move { core.place_session(&cwd, isolated, existing).await })
+                    })
+                    .await??;
                 let (asked, to_bundle) = (agent.clone(), placed.clone());
                 let started = agents
-                    .call(move |core| {
+                    .call("route: session placed", move |core| {
                         Box::pin(async move {
                             let started = core.session_placed(&asked, session_id.as_deref(), &placed).await?;
                             match cloud {
@@ -198,7 +241,7 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
                         })
                     })
                     .await??;
-                files.send(move |core| {
+                files.send("route: bundle placed", move |core| {
                     Box::pin(async move {
                         if let Err(error) = core.bundle_placed(&to_bundle).await {
                             tracing::warn!(%error, "could not keep the clone's commit for other machines");
@@ -215,14 +258,59 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         }
         Request::DesignStart(start) => {
             let started = async {
-                let plan = agents.call(move |core| Box::pin(async move { core.design_plan(start) })).await??;
+                let plan =
+                    agents.call("route: design plan", move |core| Box::pin(async move { core.design_plan(start) })).await??;
                 let thread = start_agent(agents, files, None, plan.clone, plan.agent, plan.options).await?;
                 let (noted, made) = (thread.clone(), plan.made);
-                agents.call(move |core| Box::pin(async move { core.design_started(&noted, made) })).await??;
+                agents
+                    .call("route: design started", move |core| Box::pin(async move { core.design_started(&noted, made) }))
+                    .await??;
                 Ok::<_, CoreError>(thread)
             }
             .await;
             to_response(started)
+        }
+        Request::Fork { thread, cwd, here, agent, private, turn } => {
+            let forked = async {
+                let started = files
+                    .call("route: fork start", move |core| {
+                        Box::pin(async move { core.fork_start(&thread, &cwd, here, agent.as_deref(), private, turn).await })
+                    })
+                    .await??;
+                let (started, place) = tokio::task::spawn_blocking(move || {
+                    let place = started.place();
+                    (started, place)
+                })
+                .await
+                .map_err(|error| CoreError::Invalid(format!("making the fork's checkout stopped: {error}")))?;
+                let place = place?;
+                files.call("route: fork finish", move |core| Box::pin(core.fork_finish(started, place))).await?
+            }
+            .await;
+            to_response(forked)
+        }
+        Request::MrCreate { thread, cwd, title, summary } => {
+            let opened = async {
+                let to_open = files
+                    .call("route: mr to open", move |core| {
+                        Box::pin(async move { core.mr_to_open(thread.as_deref(), &cwd, title, summary).await })
+                    })
+                    .await??;
+                agents.call("route: mr open", move |core| Box::pin(core.mr_open(to_open))).await?
+            }
+            .await;
+            to_response(opened)
+        }
+        Request::MrApprove { mr, keep } => {
+            let merged = async {
+                let to_merge = files
+                    .call("route: mr to merge", move |core| Box::pin(async move { core.mr_to_merge(&mr, &keep).await }))
+                    .await??;
+                let merged = agents.call("route: mr merge", move |core| Box::pin(core.mr_merge(to_merge))).await??;
+                files.call("route: mr merged", move |core| Box::pin(core.mr_merged(merged))).await?
+            }
+            .await;
+            to_response(merged)
         }
         request => Response::error(format!("no side answers {request:?} alone")),
     }
@@ -236,8 +324,15 @@ mod tests {
     fn a_request_is_answered_where_what_it_needs_is() {
         assert_eq!(Request::Threads.routed(), Routed::Agent);
         assert_eq!(Request::LargeScans.routed(), Routed::Files);
-        let stats =
-            Request::DiffStats { thread: "t".into(), turn: None, to_turn: None, base: None, hide_git: false, hide_others: false };
+        let stats = Request::DiffStats {
+            thread: "t".into(),
+            turn: None,
+            to_turn: None,
+            base: None,
+            hide_git: false,
+            hide_others: false,
+            page: Default::default(),
+        };
         assert_eq!(stats.routed(), Routed::Files, "a diff is read where the files are recorded");
         let of_a_turn = Request::DiffStats {
             thread: "t".into(),
@@ -246,6 +341,7 @@ mod tests {
             base: None,
             hide_git: false,
             hide_others: false,
+            page: Default::default(),
         };
         assert_eq!(of_a_turn.routed(), Routed::Agent, "where a turn ended is the agent's side's to say");
         let behind = Request::FilesBehind { thread: "t".into() };
@@ -254,5 +350,8 @@ mod tests {
         assert_eq!(hook.routed(), Routed::Agent, "a hook's mark is the conversation's; what it asks of files is sent on");
         let wrapped = Request::OnServer { server: "https://silt.example".into(), asking: Box::new(Request::LargeScans) };
         assert_eq!(wrapped.routed(), Routed::Files);
+        let resume = Request::Resume { thread: "t".into(), cwd: "/clone".into(), here: false, agent: None };
+        assert_eq!(resume.routed(), Routed::PulledFirst, "its thread is pulled before the files' side's turn");
+        assert_eq!(resume.continued().as_deref(), Some("t"));
     }
 }

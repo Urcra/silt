@@ -44,6 +44,17 @@ impl Core {
         self.ask_files(checkout, Work::Scan { author }).await
     }
 
+    /// The thread's agent exited, or a wrapper's agent was taken over: what
+    /// changed in `checkout` is credited from how its sessions stood when
+    /// its files changed, as the files' side finds them, not when it gets
+    /// to them.
+    pub(crate) async fn scan_dated(&mut self, checkout: CheckoutId) -> Result<(), CoreError> {
+        if !self.holds_checkout(checkout) {
+            return Ok(());
+        }
+        self.ask_files(checkout, Work::ScanDated).await
+    }
+
     /// A file tool of the session ended, naming the files it wrote: those
     /// are compared, and what changed in them is that session's, whoever
     /// else has a tool open (ADR 0089).
@@ -231,7 +242,7 @@ mod tests {
 
     /// What `sessions.rs` still does of the files' side: a thread's first
     /// listing as it's made, until threads are made on the files' side.
-    const STILL: [(&str, &str); 1] = [("sessions.rs", "(true, _) => self.rescan(checkout_id).await,")];
+    const STILL: [(&str, &str); 1] = [("sessions.rs", "(true, false) => self.rescan(checkout_id).await,")];
 
     #[test]
     fn the_agents_side_asks_of_a_checkout_only_through_the_doorway() {

@@ -204,15 +204,16 @@ fn a_work_workspace_holds_its_agents_to_its_rules_and_keeps_its_history_apart() 
     let said = std::thread::scope(|scope| {
         let call = scope.spawn(|| mcp_answer(&laptop, work_id, &token, "ssh_commands_run", arguments.clone()));
         let mut waiting = None;
-        for _ in 0..200 {
+        let listed = common::eventually(|| {
             let listed = String::from_utf8_lossy(&laptop.silt(&["approvals"]).stdout).into_owned();
-            if let Some(line) = listed.lines().find(|line| line.contains("silt.ssh-commands run in lab")) {
-                waiting = line.split_whitespace().next().map(str::to_owned);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let id = waiting.expect("the call waits for the person");
+            waiting = listed
+                .lines()
+                .find(|line| line.contains("silt.ssh-commands run in lab"))
+                .and_then(|line| line.split_whitespace().next().map(str::to_owned));
+            waiting.is_some()
+        });
+        assert!(listed, "the call waits for the person");
+        let id = waiting.expect("listed");
         assert!(laptop.silt(&["approve", &id, "--reject"]).status.success());
         call.join().expect("the call ends")
     });

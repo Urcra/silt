@@ -1,0 +1,1 @@
+- The app opens sooner: the first screen's reads start while the page loads, the list and the sidebar draw in one go rather than a skeleton first, and a thread's page loads apart from the rest, so All threads and a new thread carry a third less code. ([ADR 0200](docs/adr/0200-the-first-screen-reads-as-the-page-is-parsed.md))

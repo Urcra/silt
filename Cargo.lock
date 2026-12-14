@@ -6283,12 +6283,16 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "exn",
+ "futures-util",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "silt-agents",
+ "silt-checkout",
  "silt-crdt",
  "silt-daemon",
+ "silt-git",
  "silt-log",
  "silt-os",
  "silt-proto",
@@ -6297,6 +6301,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "uuid",
 ]
 
@@ -6390,6 +6395,7 @@ dependencies = [
  "futures-util",
  "if-addrs",
  "mdns-sd",
+ "memchr",
  "notify",
  "notify-debouncer-full",
  "postcard",
@@ -6397,6 +6403,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rmcp",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -6442,6 +6449,7 @@ dependencies = [
  "uuid",
  "web-push-native",
  "zip",
+ "zstd",
 ]
 
 [[package]]
@@ -6740,6 +6748,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
+ "tower",
  "tracing",
  "uuid",
  "web-push-native",

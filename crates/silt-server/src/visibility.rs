@@ -137,6 +137,27 @@ pub(crate) async fn not_private(db: &SqlitePool, forks: &HashMap<ThreadId, Threa
     Ok(facts.threads.keys().filter(|thread| facts.effective(**thread) != Visibility::Private).copied().collect())
 }
 
+/// The view of whoever may read every delta of a family. They skipped
+/// nothing, so a thread added to it, such as a fork made elsewhere, gives
+/// them nothing to read again (#766). Hashed apart from any partial view,
+/// so becoming able to read it all still changes theirs.
+fn whole_view() -> u64 {
+    let hash = blake3::Hasher::new_derive_key("silt view: reads the whole family").finalize();
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+fn view_hash(threads: impl Iterator<Item = ThreadId>, shared: impl Iterator<Item = silt_types::DeltaId>) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    for thread in threads {
+        hasher.update(&thread.0.to_be_bytes());
+    }
+    for id in shared {
+        hasher.update(&id.actor.0.to_be_bytes());
+        hasher.update(&id.lamport.0.to_be_bytes());
+    }
+    u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
 impl Viewer {
     /// `forks` maps each fork to its source.
     pub(crate) async fn load(
@@ -179,11 +200,26 @@ impl Viewer {
         self.sees_thread(thread) || (!self.known_threads.contains(&thread) && self.owned.contains(&family))
     }
 
+    /// Whether this user may read every delta of a family whose deltas are
+    /// of `threads`: they see each.
+    pub(crate) fn reads_whole(&self, family: u128, mut threads: impl Iterator<Item = ThreadId>) -> bool {
+        threads.all(|thread| self.sees_thread_in(family, thread))
+    }
+
+    /// [`Self::view_of`] for a user who [reads the whole](Self::reads_whole)
+    /// family.
+    pub(crate) fn whole_view(&self) -> u64 {
+        whole_view()
+    }
+
     /// A fingerprint of what this user sees in a family: the visible threads
     /// and the hidden deltas shared with them. It changes when something
     /// becomes readable that a client may have skipped, so the client then
     /// reads the family again from the start.
     pub(crate) fn view_of(&self, family: u128, room: &Room) -> u64 {
+        if self.reads_whole(family, room.deltas().iter().map(|delta| delta.thread)) {
+            return whole_view();
+        }
         let readable = self.readable(family, room);
         let mut threads: Vec<ThreadId> = Vec::new();
         let mut shared = Vec::new();
@@ -196,15 +232,7 @@ impl Viewer {
         }
         threads.sort();
         threads.dedup();
-        let mut hasher = blake3::Hasher::new();
-        for thread in threads {
-            hasher.update(&thread.0.to_be_bytes());
-        }
-        for id in shared {
-            hasher.update(&id.actor.0.to_be_bytes());
-            hasher.update(&id.lamport.0.to_be_bytes());
-        }
-        u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
+        view_hash(threads.into_iter(), shared.into_iter())
     }
 
     /// Every id of `room` this user may read: their threads' deltas and what
@@ -306,5 +334,50 @@ mod tests {
         let one = thread(OTHER, "org/repo", None, Some(ThreadId(2)));
         let two = thread(OTHER, "org/repo", None, Some(ThreadId(1)));
         assert!(!sees(facts(vec![(1, one), (2, two)]), 1));
+    }
+
+    /// A room of the family holding a file made on `THREAD` and a fork of it.
+    fn forked_room() -> Room {
+        use silt_crdt::{InodeKind, Parent};
+        use silt_log::{Author, Content, Family};
+        let mut family = Family::new();
+        let mut write = |thread: u128, parents: Frontier, op: Op| {
+            let delta = family.delta(silt_types::ActorId(1), ThreadId(thread), Author::User, 0, parents, op);
+            family.apply(delta.clone(), &mut HashMap::new()).expect("applies");
+            delta
+        };
+        let file = Op::Create {
+            kind: InodeKind::File,
+            parent: Parent::Root,
+            name: "a.rs".into(),
+            content: Content::Empty,
+            executable: false,
+        };
+        let made = write(1, Frontier::root(), file);
+        let forked = write(2, Frontier::single(made.span.last()), Op::Fork { from: ThreadId(1) });
+        let mut room = Room::new(1);
+        room.push(vec![made]).expect("pushes");
+        room.push(vec![forked]).expect("pushes");
+        room
+    }
+
+    #[test]
+    fn a_family_read_whole_has_one_view_whatever_threads_join_it() {
+        let room = forked_room();
+        let both = Viewer::seeing([ThreadId(1), ThreadId(2)]);
+        assert_eq!(both.view_of(7, &room), both.whole_view());
+        assert!(both.reads_whole(7, room.deltas().iter().map(|delta| delta.thread)));
+    }
+
+    #[test]
+    fn reading_part_of_a_family_or_all_of_it_changes_the_view() {
+        let room = forked_room();
+        let whole = Viewer::seeing([ThreadId(1), ThreadId(2)]).view_of(7, &room);
+        // The fork hidden, as a private one, or the source's taken away.
+        let part = Viewer::seeing([ThreadId(1)]).view_of(7, &room);
+        assert_ne!(part, whole, "access taken away, and given");
+        let nothing = Viewer::seeing([]).view_of(7, &room);
+        assert_eq!(nothing, view_hash(std::iter::empty(), std::iter::empty()));
+        assert_ne!(nothing, whole, "seeing none of it is not reading it whole");
     }
 }

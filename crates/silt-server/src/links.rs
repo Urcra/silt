@@ -97,8 +97,12 @@ async fn make(server: &Server, user: UserId, selector: &str, new: NewLink) -> Re
     }
     let (thread, family) = owned_thread(server, user, selector).await?;
     if let Some(artifact) = &new.artifact {
-        let index = server.shared.index.lock().await;
-        let entries = index.history(thread).map(|history| history.entries.as_slice()).unwrap_or_default();
+        let slot = server.room(family).await;
+        let entries = slot
+            .as_ref()
+            .and_then(|slot| slot.index.history(thread))
+            .map(|history| history.entries.as_slice())
+            .unwrap_or_default();
         let known = entries.iter().filter_map(|(_, entry)| entry.artifact.as_ref()).any(|shown| {
             !shown.inline && shown.id == artifact.id && artifact.version.is_none_or(|version| version == shown.version)
         });

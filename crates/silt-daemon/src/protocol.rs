@@ -10,6 +10,20 @@ pub use silt_proto::view::{
 pub use silt_proto::{ChoiceAsked, QuestionAsked, QuestionFieldAsked, SignInAsked, SignInChoice, SignInShown};
 
 impl Request {
+    /// Whether it reads nothing of the family of the thread it names, so it
+    /// needn't wait for that family to load: what a page opening a long
+    /// thread asks besides its history and comments (#843).
+    pub(crate) fn reads_no_family(&self) -> bool {
+        matches!(
+            self,
+            Request::Live { .. }
+                | Request::Queue { .. }
+                | Request::FilesBehind { .. }
+                | Request::Approvals { .. }
+                | Request::ThreadDesignSystem { .. }
+        )
+    }
+
     /// Whether it only reads what a page of the web UI shows. Such a request
     /// is answered ahead of other events, and between the steps of a long
     /// one such as recording what an agent wrote, so switching threads never
@@ -205,6 +219,9 @@ pub enum Request {
         hide_git: bool,
         #[serde(default)]
         hide_others: bool,
+        /// Which files to list; the totals count them all (ADR 0193).
+        #[serde(default)]
+        page: silt_proto::view::StatsPage,
     },
     /// For [`Request::Diff`]'s files the person marked seen, whether each is
     /// as they saw it, and the lines new since (ADR 0067).
@@ -2395,6 +2412,10 @@ pub struct StorageKept {
     /// Blobs adopted from working files, which aren't counted.
     pub adopted_files: usize,
     pub adopted_bytes: u64,
+    /// Families' snapshots' parts, kept as files to load them quickly
+    /// (ADR 0210), which aren't counted either: a family replays without.
+    pub snapshot_files: usize,
+    pub snapshot_bytes: u64,
 }
 
 /// A page of a diff's files: `limit` of them from the `offset`th.
@@ -3379,6 +3400,15 @@ pub enum BusEvent {
     },
     /// Plugin calls waiting for the person changed.
     Approvals,
+    /// What `/api/status` answers changed: a server signed in to or out of,
+    /// how syncing goes, a recovery (#716).
+    Status,
+    /// The workspaces, or which project is in which, changed.
+    Workspaces,
+    /// The plugins installed, their settings or their updates changed.
+    Plugins,
+    /// The large scans to warn of changed.
+    LargeScans,
     /// The themes or the pick changed: a file in `themes/` was saved, or
     /// another page picked (ADR 0098).
     Appearance,
@@ -3403,6 +3433,11 @@ pub enum TextKind {
 }
 
 impl BusEvent {
+    /// Whether the thread listing may have changed with it.
+    pub(crate) fn changes_listing(&self) -> bool {
+        matches!(self, Self::Threads | Self::Thread { .. } | Self::Agent { .. } | Self::Mrs)
+    }
+
     /// The topic a socket subscribes to for it: `threads`, `thread:<id>`,
     /// `inbox`, `mrs` or `import`; none for what every socket hears.
     pub fn topic(&self) -> Option<String> {
@@ -3419,7 +3454,17 @@ impl BusEvent {
             Self::Sample { ask, .. } | Self::SampleTool { ask, .. } => Some(format!("sample:{ask}")),
             Self::Room { .. } => Some("rooms".to_owned()),
             // Rare and small: every socket hears it, as any page may show a composer.
-            Self::Agents | Self::Asks | Self::Approvals | Self::Appearance | Self::Lan | Self::Lagged | Self::Beat => None,
+            Self::Agents
+            | Self::Asks
+            | Self::Approvals
+            | Self::Status
+            | Self::Workspaces
+            | Self::Plugins
+            | Self::LargeScans
+            | Self::Appearance
+            | Self::Lan
+            | Self::Lagged
+            | Self::Beat => None,
         }
     }
 }
@@ -3434,19 +3479,36 @@ pub struct SampleToolResult {
     pub error: String,
 }
 
-/// What a browser sends on `/api/events`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct BusSubscription {
-    #[serde(default)]
-    pub subscribe: Vec<String>,
-    #[serde(default)]
-    pub unsubscribe: Vec<String>,
-}
+/// What a browser sends on `/api/events`, and on a server's `/app/api/events` (ADR 0203).
+pub use silt_proto::view::BusSubscription;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hosted page reads the server's events as it reads a daemon's
+    /// (ADR 0203): each event both can say is the same JSON.
+    #[test]
+    fn a_servers_events_are_its_daemons_in_the_same_json() {
+        use silt_proto::view::HostedEvent;
+        let thread = "a".repeat(32);
+        let same = [
+            (HostedEvent::Threads, BusEvent::Threads),
+            (HostedEvent::Thread { thread: thread.clone(), deltas: 0 }, BusEvent::Thread { thread: thread.clone(), deltas: 0 }),
+            (
+                HostedEvent::Agent { thread: thread.clone(), status: None },
+                BusEvent::Agent { thread: thread.clone(), status: None },
+            ),
+            (HostedEvent::Inbox, BusEvent::Inbox),
+            (HostedEvent::Mrs, BusEvent::Mrs),
+            (HostedEvent::Lagged, BusEvent::Lagged),
+            (HostedEvent::Beat, BusEvent::Beat),
+        ];
+        for (hosted, daemon) in same {
+            assert_eq!(serde_json::to_value(&hosted).expect("json"), serde_json::to_value(&daemon).expect("json"));
+            assert_eq!(hosted.topic(), daemon.topic(), "{daemon:?} is heard on the same topic");
+        }
+    }
 
     #[derive(Debug, thiserror::Error)]
     #[error("could not take the lease")]
@@ -3564,6 +3626,8 @@ mod tests {
             CommentView::decl(&config),
             CommitView::decl(&config),
             silt_proto::view::DiffStat::decl(&config),
+            silt_proto::view::DiffTotals::decl(&config),
+            silt_proto::view::DiffStatsPage::decl(&config),
             silt_proto::view::UnrecordedSizes::decl(&config),
             silt_proto::view::FileTurns::decl(&config),
             silt_proto::view::TurnRun::decl(&config),
@@ -3614,6 +3678,7 @@ mod tests {
             silt_proto::view::HandoffState::decl(&config),
             silt_proto::view::HandoffRun::decl(&config),
             silt_proto::view::HandoffView::decl(&config),
+            silt_proto::view::ThreadOpened::decl(&config),
             silt_proto::view::SetRecordLimit::decl(&config),
             silt_proto::artifact::ArtifactFile::decl(&config),
             silt_proto::view::ArtifactListed::decl(&config),

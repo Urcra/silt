@@ -1,5 +1,14 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { draggingFileManagerFiles, fileManagerFiles, hexOf, localFiles, localFilesLink, machinesLink, themeLink } from './desktop'
+import {
+  draggingFileManagerFiles,
+  fileManagerFiles,
+  hexOf,
+  localFiles,
+  localFilesLink,
+  machinesLink,
+  openablePath,
+  themeLink,
+} from './desktop'
 
 test('a computed colour becomes hex, and the link names the theme for the window', () => {
   expect(hexOf('rgb(30, 30, 46)')).toBe('#1e1e2e')
@@ -81,4 +90,20 @@ test('the window’s answer becomes files, fetched from where it serves them', a
 test('a window that never answers is given up on', async () => {
   await expect(localFiles('dropped', () => {}, 10)).rejects.toThrow('The desktop app didn’t hand over the files dropped')
   expect(localFilesLink('pasted', 4, 'k')).toBe('silt://files/pasted?request=4&key=k')
+})
+
+test("a warm page is sent only to the app's own paths (ADR 0198)", () => {
+  for (const path of ['/', '/t/0123456789abcdef', '/t/0123abcd#turn-3', '/threads', '/settings/machines', '/new?project=%2Fhome'])
+    expect(openablePath(path), path).toBe(true)
+  for (const path of [
+    '//evil.example/t/1',
+    'https://evil.example/',
+    'javascript:alert(1)',
+    't/1',
+    '/t/../../etc',
+    '',
+    42,
+    undefined,
+  ])
+    expect(openablePath(path), String(path)).toBe(false)
 })
