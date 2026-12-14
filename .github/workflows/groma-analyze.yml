@@ -1,0 +1,47 @@
+# The first half of groma (.github/groma.toml): it reads a pull request's
+# diff, a fork's included, with a read-only token, and uploads what it found
+# for groma-publish.yml to label and comment with. groma parses the diff and
+# never runs the pull request's code.
+name: groma analyze
+
+on:
+  pull_request:
+    # `edited` runs it again when a pull request is retargeted, as when the
+    # one below it in a stack merges.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: groma-analyze-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze pull request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          # The same version as groma-publish.yml's: publish refuses an
+          # analysis of another schema.
+          tool: groma@0.5.0
+      - name: Analyze
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+        run: groma analyze --output groma-analysis.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: groma-analysis
+          path: groma-analysis.json
+          retention-days: 1
