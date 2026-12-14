@@ -237,10 +237,15 @@ impl Reader for CodexReader {
     }
 
     fn push(&mut self, line: &str) -> Read {
-        if let Some(read) = exec::read(line, &mut self.exec_started) {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Read::unparseable();
+        };
+        if value.get("payload").is_none()
+            && let Some(read) = exec::read(&value, &mut self.exec_started)
+        {
             return read;
         }
-        let mut read = read_line(line);
+        let mut read = read_record(&value);
         let mut news = Vec::new();
         for entry in &read.entries {
             match entry {
@@ -425,12 +430,19 @@ fn subagent(agent: &str, call: Option<String>, status: TaskStatus) -> Task {
 /// The conversation steps and turn marks in one rollout line, or one line
 /// of a Codex Cloud thread's transcript.
 pub fn read_line(line: &str) -> Read {
-    if let Some(read) = exec::read(line, &mut HashSet::new()) {
-        return read;
-    }
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Read::unparseable();
     };
+    if value.get("payload").is_none()
+        && let Some(read) = exec::read(&value, &mut HashSet::new())
+    {
+        return read;
+    }
+    read_record(&value)
+}
+
+/// What one parsed rollout record says.
+fn read_record(value: &Value) -> Read {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("unknown");
     let payload = value.get("payload").cloned().unwrap_or(Value::Null);
     let field = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();

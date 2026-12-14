@@ -10,8 +10,7 @@ use crate::codex_cloud::{EXITED, USER_MESSAGE, stopped_notice};
 use crate::{Entry, Mark, Read};
 
 /// What one line says, or none when it isn't one of these.
-pub(super) fn read(line: &str, started: &mut HashSet<String>) -> Option<Read> {
-    let value: Value = serde_json::from_str(line).ok()?;
+pub(super) fn read(value: &Value, started: &mut HashSet<String>) -> Option<Read> {
     let kind = value.get("type")?.as_str()?;
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
     let mut read = Read::default();
@@ -220,8 +219,11 @@ mod tests {
 
     #[test]
     fn rollout_lines_are_not_theirs() {
-        assert!(read(r#"{"timestamp":"t","type":"event_msg","payload":{"type":"task_started"}}"#, &mut HashSet::new()).is_none());
-        assert!(read(r#"{"timestamp":"t","type":"session_meta","payload":{}}"#, &mut HashSet::new()).is_none());
+        for line in
+            [json!({"timestamp": "t", "type": "event_msg", "payload": {"type": "task_started"}}), json!({"type": "session_meta"})]
+        {
+            assert!(read(&line, &mut HashSet::new()).is_none(), "{line}");
+        }
     }
 
     impl Read {
