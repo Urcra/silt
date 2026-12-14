@@ -97,6 +97,23 @@ On a cloud session's machine, on a perf build of `main` with #692, #696, #697 an
 
 The hosted app keeps up: a switch costs about one round trip more than its page's answer, as the hosted app asks for less per switch (no agents, approvals or checkouts) and its server answers a page in 10 to 20 ms. A warm switch costs a round trip the daemon's doesn't, as a hosted page keeps no thread warm (ADR 0127); past 100 ms a round trip, keeping them would be what holds a switch under 100 ms.
 
+## Switching machines
+**`web/e2e/machines.spec.ts`** (project `machines`) switches machines as the desktop app does (ADR 0136). `machines-fixture.sh` starts two daemons: a laptop with two threads of its own, and a desktop holding a copy of the real-shaped store. The page is given what the desktop app's window gives it: both machines (`__siltBackends`), the one it shows, the other's threads (`__siltThreads`), and the All machines view. A `silt://open` link it asks for is done as the app does it: `silt open --no-browser` against that machine finds its UI, starting its daemon when it's down, and the page goes to that UI at the thread asked for, or at its start. What SSH adds isn't measured. It reports `web.machines.*`: finding the other machine's UI, the machine menu opened, the desktop picked in it, a typical and the heaviest desktop thread opened from the laptop's list, back to the laptop, and a desktop thread with its daemon down. Each switch says when the new page's navigation began, when its HTML came in, and when it was parsed (DOMContentLoaded).
+
+On a cloud session's machine, on a perf build of `m18-perf-2`, two runs:
+
+| Part | Two runs | Cloud limit |
+|---|---|---|
+| the other machine's UI found, its daemon up | 8, 9 ms | < 210 ms |
+| the machine menu opened | 32 ms, under 16 ms | < 210 ms |
+| the desktop picked, to its threads listed | 377, 327 ms | < 1.05 s |
+| back to a laptop thread | 363, 378 ms | < 1.05 s |
+| a typical desktop thread | 607, 447 ms | < 1.05 s |
+| the heaviest desktop thread | 527, 541 ms (settled after 2.2, 3.2 s) | < 1.05 s |
+| its daemon down | 646, 549 ms (started and found in 63–67 ms) | < 3.2 s |
+
+A switch to another machine takes three to five times one within a machine (113 ms on the same build). Finding the UI takes 10 ms; the page is reloaded on another origin: its navigation begins 76 to 150 ms after the click (part of that the harness's), its HTML takes 5 to 15 ms more, parsing the scripts 90 to 250 ms, and the app's start to its first rows 200 to 350 ms (#768). The desktop app now keeps the pages of machines shown lately (ADR 0198); `web.machines.warm.*` measures a switch to one of them.
+
 ## Consequences
 - What a person sees on a real-sized store is in every gate's output, with where the time goes: the daemon's answer or the page.
 - The gate's perf part takes about four minutes more on a cloud session's machine; it reuses the store `silt-bench` generated.

@@ -1,0 +1,1 @@
+- Opening a large thread, its comments are listed without reading its family's whole log back from the store, so the page's first answers come ~200 ms sooner on the heaviest thread at `full` scale. A snapshot keeps the comments (format 9); one taken before is still read, and taken again within seconds of its family loading.

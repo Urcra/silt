@@ -10,6 +10,7 @@ mod handoff;
 mod hook;
 mod hosted;
 mod idle;
+mod many;
 mod multi;
 mod pages;
 mod real_shape;
@@ -22,7 +23,7 @@ use std::path::Path;
 
 use exn::{Exn, ResultExt};
 
-pub(crate) use self::daemon::cpu_ns;
+pub(crate) use self::daemon::{cpu_ns, scheduled};
 pub(crate) use self::real_shape::store;
 use crate::BenchError;
 use crate::budgets::{
@@ -35,7 +36,8 @@ use crate::budgets::{
 use crate::budgets::{
     AGENT_EVENT, APP_HISTORY, APP_THREADS, BLOB_RANGE, BLOB_READ, BLOB_SIZE, BLOB_STORE, CAPTURE_VIEW_WAIT, CHECKOUT_RESCAN,
     DAEMON_IDLE, DAEMON_READY, DAEMON_STARTUP, DOC_REPLAY, FILES_EVENT, FOLDER_DISK, FOLDER_MEMORY, FOLDER_RESTART, FOLDER_START,
-    FOLDER_VIEW, IMPORT_SESSION, Measured, PAGE_FOLD, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE,
+    FOLDER_VIEW, IMPORT_SESSION, MANY_FILES_WAIT, MANY_RECORDED, MANY_START, MANY_TRACKED_COUNTED, MANY_TRACKED_FILES_WAIT,
+    MANY_TRACKED_START, Measured, PAGE_FOLD, REAL_CHANGES_HEAVIEST, REAL_CHANGES_SMALL, REAL_CHANGES_TYPICAL, REAL_IDLE,
     REAL_INBOX, REAL_MEMORY, REAL_MEMORY_HEAVIEST, REAL_MEMORY_PEAK, REAL_MEMORY_SETTLED, REAL_MEMORY_UPGRADED,
     REAL_OPEN_HEAVIEST, REAL_OPEN_HEAVIEST_WARM, REAL_OPEN_LONGEST, REAL_OPEN_SMALL, REAL_OPEN_SMALL_WARM, REAL_OPEN_TYPICAL,
     REAL_OPEN_TYPICAL_WARM, REAL_PROJECTS, REAL_SEARCH, REAL_SEARCH_THREADS, REAL_SEARCH_UPGRADED, REAL_START_AGENT,
@@ -44,14 +46,15 @@ use crate::budgets::{
 };
 // More than one machine, and the server (ADR 0180).
 use crate::budgets::{
-    APP_REAL_INBOX, APP_REAL_MR, APP_REAL_MRS, APP_REAL_OPEN_HEAVIEST, APP_REAL_OPEN_SMALL, APP_REAL_OPEN_TYPICAL,
-    APP_REAL_PROJECTS, APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, MULTI_CATCHUP, MULTI_FORK, MULTI_LIVE,
-    MULTI_MR_MERGE, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_RESUME_HEAVIEST,
-    MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL, MULTI_NEW_SHOW_TYPICAL,
-    MULTI_NEW_SYNCED, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST, MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL,
-    MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST, MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL,
-    MULTI_SWITCH, SERVER_FANOUT, SERVER_FANOUT_CPU, SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ,
-    SERVER_MEMORY_REAL, SERVER_START_REAL,
+    APP_REAL_INBOX, APP_REAL_MR, APP_REAL_MRS, APP_REAL_OPEN_HEAVIEST, APP_REAL_OPEN_HEAVIEST_LET_GO, APP_REAL_OPEN_SMALL,
+    APP_REAL_OPEN_TYPICAL, APP_REAL_PROJECTS, APP_REAL_SEARCH, APP_REAL_THREADS, APP_REAL_THREADS_OTHER, IDLE_SIGNED_IN,
+    IDLE_SIGNED_IN_WAKEUPS, MULTI_CATCHUP, MULTI_FORK, MULTI_FORK_TURN, MULTI_LIVE, MULTI_MR_MERGE, MULTI_MR_OPEN,
+    MULTI_MR_OPEN_SMALL, MULTI_MR_REACH, MULTI_MR_VIEW, MULTI_NEW_LISTED, MULTI_NEW_MEMORY, MULTI_NEW_OPEN_SYNCED,
+    MULTI_NEW_RESUME_HEAVIEST, MULTI_NEW_RESUME_SMALL, MULTI_NEW_RESUME_TYPICAL, MULTI_NEW_SHOW_HEAVIEST, MULTI_NEW_SHOW_SMALL,
+    MULTI_NEW_SHOW_TYPICAL, MULTI_NEW_SYNCED, MULTI_NEW_THREAD, MULTI_POLL, MULTI_PUSH_DAY, MULTI_PUSH_FIRST,
+    MULTI_RESUME_BEHIND_HEAVIEST, MULTI_RESUME_BEHIND_SMALL, MULTI_RESUME_BEHIND_TYPICAL, MULTI_RESUME_CURRENT_HEAVIEST,
+    MULTI_RESUME_CURRENT_SMALL, MULTI_RESUME_CURRENT_TYPICAL, MULTI_SWITCH, SERVER_FANOUT, SERVER_FANOUT_CPU,
+    SERVER_FANOUT_MEMORY, SERVER_LIVE_FANOUT, SERVER_MEMORY_READ, SERVER_MEMORY_REAL, SERVER_START_REAL,
 };
 use crate::fixtures::{Fixtures, TreeSize};
 use crate::generate::Scale;
@@ -84,6 +87,8 @@ pub enum Scenario {
     LargeRepo,
     /// A new thread in a folder of large files with no commits.
     LargeFolder,
+    /// A folder of many small files with no commits, until it's counted.
+    ManyFiles,
     Blobs,
     /// A store shaped like one person's real use (ADR 0175).
     RealShape,
@@ -106,7 +111,7 @@ pub enum Scenario {
 }
 
 impl Scenario {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Hook,
         Self::Rescan,
         Self::Daemon,
@@ -116,6 +121,7 @@ impl Scenario {
         Self::Sides,
         Self::LargeRepo,
         Self::LargeFolder,
+        Self::ManyFiles,
         Self::Blobs,
         Self::RealShape,
         Self::Busy,
@@ -139,6 +145,9 @@ impl Scenario {
             Self::Sides => &[AGENT_EVENT, FILES_EVENT],
             Self::LargeRepo => &[REPO_START, REPO_MEMORY, REPO_DISK, REPO_VIEW, REPO_RESTART],
             Self::LargeFolder => &[FOLDER_START, FOLDER_MEMORY, FOLDER_DISK, FOLDER_VIEW, FOLDER_RESTART],
+            Self::ManyFiles => {
+                &[MANY_START, MANY_RECORDED, MANY_FILES_WAIT, MANY_TRACKED_START, MANY_TRACKED_COUNTED, MANY_TRACKED_FILES_WAIT]
+            }
             Self::Blobs => &[BLOB_SIZE, BLOB_STORE, BLOB_READ, BLOB_RANGE],
             Self::RealShape => &[
                 REAL_START_AGENT,
@@ -209,8 +218,10 @@ impl Scenario {
                 MULTI_NEW_RESUME_TYPICAL,
                 MULTI_NEW_RESUME_HEAVIEST,
                 MULTI_NEW_SYNCED,
+                MULTI_NEW_OPEN_SYNCED,
                 MULTI_NEW_MEMORY,
                 MULTI_LIVE,
+                MULTI_NEW_THREAD,
                 MULTI_RESUME_CURRENT_SMALL,
                 MULTI_RESUME_CURRENT_TYPICAL,
                 MULTI_RESUME_CURRENT_HEAVIEST,
@@ -221,7 +232,12 @@ impl Scenario {
                 MULTI_CATCHUP,
                 MULTI_SWITCH,
                 MULTI_POLL,
+                IDLE_SIGNED_IN,
+                IDLE_SIGNED_IN_WAKEUPS,
+                MULTI_MR_OPEN_SMALL,
                 MULTI_FORK,
+                MULTI_FORK_TURN,
+                MULTI_MR_OPEN,
                 MULTI_MR_REACH,
                 MULTI_MR_VIEW,
                 APP_REAL_MR,
@@ -244,6 +260,7 @@ impl Scenario {
                 SERVER_FANOUT_CPU,
                 SERVER_FANOUT_MEMORY,
                 SERVER_LIVE_FANOUT,
+                APP_REAL_OPEN_HEAVIEST_LET_GO,
             ],
         }
     }
@@ -276,6 +293,7 @@ impl Scenario {
             Self::Sides => sides::measure(silt, root.path()).await,
             Self::LargeRepo => tree::repo(silt, root.path(), fixtures, trees),
             Self::LargeFolder => tree::folder(silt, root.path(), trees),
+            Self::ManyFiles => many::measure(silt, root.path(), trees),
             Self::Blobs => {
                 let transcript = fixtures.transcript().or_raise(|| BenchError("cannot write the transcript".into()))?;
                 blobs::measure(root.path(), &transcript)

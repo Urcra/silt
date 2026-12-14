@@ -538,8 +538,14 @@ impl Core {
         self.importing = !already_ran;
         // A daemon starts the agent once it knows what to read; a process
         // recording on its own has no later turn to read it in.
+        // What a session that already ran left is read a chunk at a time
+        // too, credited as a rescan now would credit it (#820).
         let scanned = match (already_ran, self.resident) {
-            (true, _) => self.rescan(checkout_id).await,
+            (true, true) => {
+                self.found_by.insert(checkout_id, self.author_for(checkout_id));
+                self.defer_first_capture(checkout_id, &listed).await
+            }
+            (true, false) => self.rescan(checkout_id).await,
             (false, true) => self.defer_first_capture(checkout_id, &listed).await,
             (false, false) => self.capture_first_here(checkout_id, &listed).await,
         };
@@ -1771,7 +1777,13 @@ impl Core {
         }
         self.tool_git(session_id, &mark).await?;
         let author = agent_author(&reference);
+        let ended = matches!(mark, TurnMark::Stopped);
         self.append_conv(family, thread, author, ConvOp::Turn { session: reference, mark }).await?;
+        // Only the daemon counts ahead: a hook's own process would wait on it.
+        if ended && self.resident {
+            let checkout = self.session(session_id).map(|session| session.record.checkout_id);
+            self.counts_ahead.extend(checkout.map(|checkout| (checkout, thread)));
+        }
         Ok(())
     }
 

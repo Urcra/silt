@@ -10,6 +10,20 @@ pub use silt_proto::view::{
 pub use silt_proto::{ChoiceAsked, QuestionAsked, QuestionFieldAsked, SignInAsked, SignInChoice, SignInShown};
 
 impl Request {
+    /// Whether it reads nothing of the family of the thread it names, so it
+    /// needn't wait for that family to load: what a page opening a long
+    /// thread asks besides its history and comments (#843).
+    pub(crate) fn reads_no_family(&self) -> bool {
+        matches!(
+            self,
+            Request::Live { .. }
+                | Request::Queue { .. }
+                | Request::FilesBehind { .. }
+                | Request::Approvals { .. }
+                | Request::ThreadDesignSystem { .. }
+        )
+    }
+
     /// Whether it only reads what a page of the web UI shows. Such a request
     /// is answered ahead of other events, and between the steps of a long
     /// one such as recording what an agent wrote, so switching threads never
@@ -2398,6 +2412,10 @@ pub struct StorageKept {
     /// Blobs adopted from working files, which aren't counted.
     pub adopted_files: usize,
     pub adopted_bytes: u64,
+    /// Families' snapshots' parts, kept as files to load them quickly
+    /// (ADR 0210), which aren't counted either: a family replays without.
+    pub snapshot_files: usize,
+    pub snapshot_bytes: u64,
 }
 
 /// A page of a diff's files: `limit` of them from the `offset`th.
@@ -3461,19 +3479,36 @@ pub struct SampleToolResult {
     pub error: String,
 }
 
-/// What a browser sends on `/api/events`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct BusSubscription {
-    #[serde(default)]
-    pub subscribe: Vec<String>,
-    #[serde(default)]
-    pub unsubscribe: Vec<String>,
-}
+/// What a browser sends on `/api/events`, and on a server's `/app/api/events` (ADR 0203).
+pub use silt_proto::view::BusSubscription;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hosted page reads the server's events as it reads a daemon's
+    /// (ADR 0203): each event both can say is the same JSON.
+    #[test]
+    fn a_servers_events_are_its_daemons_in_the_same_json() {
+        use silt_proto::view::HostedEvent;
+        let thread = "a".repeat(32);
+        let same = [
+            (HostedEvent::Threads, BusEvent::Threads),
+            (HostedEvent::Thread { thread: thread.clone(), deltas: 0 }, BusEvent::Thread { thread: thread.clone(), deltas: 0 }),
+            (
+                HostedEvent::Agent { thread: thread.clone(), status: None },
+                BusEvent::Agent { thread: thread.clone(), status: None },
+            ),
+            (HostedEvent::Inbox, BusEvent::Inbox),
+            (HostedEvent::Mrs, BusEvent::Mrs),
+            (HostedEvent::Lagged, BusEvent::Lagged),
+            (HostedEvent::Beat, BusEvent::Beat),
+        ];
+        for (hosted, daemon) in same {
+            assert_eq!(serde_json::to_value(&hosted).expect("json"), serde_json::to_value(&daemon).expect("json"));
+            assert_eq!(hosted.topic(), daemon.topic(), "{daemon:?} is heard on the same topic");
+        }
+    }
 
     #[derive(Debug, thiserror::Error)]
     #[error("could not take the lease")]

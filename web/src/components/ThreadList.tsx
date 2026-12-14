@@ -14,6 +14,7 @@ import { inBackground, inProgress, threadWhere } from '../threadLook'
 import { ago } from '../time'
 import { Avatar, EmptyState, Icon, Input, Skeleton, Tabs, Tag, type Tone, buttonClass, cx } from '../ui'
 import { inWorkspace, useWorkspace } from '../workspace'
+import { observeRect, observedSize, windowRect } from '../virtualRows'
 import { Page } from './Page'
 import { ThreadActions } from './RowActions'
 import { useRowActions } from './rowActions'
@@ -434,6 +435,9 @@ function Lines({
     estimateSize: (index) => (lines[index]!.kind === 'project' ? 36 : 49),
     overscan: 12,
     scrollMargin: margin,
+    initialRect: windowRect(),
+    measureElement: observedSize,
+    observeElementRect: observeRect,
   })
   const { into, fromIt, recovered } = useMemo(() => {
     const into = new Map<string, MrSummary>()

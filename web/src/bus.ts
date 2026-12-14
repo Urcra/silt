@@ -5,14 +5,18 @@
 import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { abortReads, token, type BusEvent } from './api'
+import { earlyUnheard } from './firstReads'
 import { historyKey } from './historyLoad'
 import { letGo } from './opened'
 import { tell } from './pageLog'
-import { keys } from './query'
+import { keys, queryClient } from './query'
 import { apiUrl, hosted } from './served'
 
 const RECONNECT_MS = 1000
-const HOSTED_REFRESH_MS = 3000
+/** How often a hosted page reads everything again while its server's event socket is down. */
+export const HOSTED_REFRESH_MS = 3000
+/** How long a hosted page waits to try a socket again when it has never opened, as on a server without one. */
+export const HOSTED_RETRY_MS = 30_000
 /** How long an open socket may say nothing before it counts as dead; the daemon beats every 10 s. */
 export const QUIET_MS = 25_000
 /** How often the socket's quiet is checked. */
@@ -43,8 +47,11 @@ export class Bus {
   private lostAt: number | null = null
   private hiddenAt: number | null = null
   private checking: ReturnType<typeof setInterval> | null = null
+  /** A hosted page's reading everything again, while its server's socket is down (ADR 0203). */
+  private polling: ReturnType<typeof setInterval> | null = null
 
-  /** Whether the page hears the daemon, or hasn't yet found it doesn't; hosted pages, which poll, count as connected. */
+  /** Whether the page hears the daemon, or hasn't yet found it doesn't; hosted pages, which poll without one, count as
+   * connected. */
   connected = (): boolean => !this.lost || hosted()
 
   /** Hears the socket open and close, until the returned function is called. */
@@ -145,34 +152,47 @@ export class Bus {
     if (this.openedOnce) this.lostAt ??= Date.now()
     this.socket = null
     this.setOpen(false)
-    this.retry = setTimeout(() => {
-      this.retry = null
-      this.connect()
-    }, RECONNECT_MS)
+    this.poll(true)
+    this.retry = setTimeout(
+      () => {
+        this.retry = null
+        this.connect()
+      },
+      hosted() && !this.openedOnce ? HOSTED_RETRY_MS : RECONNECT_MS,
+    )
+  }
+
+  /** On a hosted page, reads everything shown again every few seconds while no socket says what changed. */
+  private poll(on: boolean) {
+    if (!on || !hosted()) {
+      if (this.polling) clearInterval(this.polling)
+      this.polling = null
+      return
+    }
+    this.polling ??= setInterval(() => {
+      for (const listener of this.listeners) listener({ event: 'lagged' })
+    }, HOSTED_REFRESH_MS)
   }
 
   private connect() {
     // A retry may fire after the page went, as when a test's DOM is torn down.
     if (typeof window === 'undefined') return
     this.watchPage()
-    if (hosted()) {
-      // The server has no event socket yet, so everything shown is fetched
-      // again every few seconds instead.
-      this.retry ??= setInterval(() => {
-        for (const listener of this.listeners) listener({ event: 'lagged' })
-      }, HOSTED_REFRESH_MS)
-      return
-    }
+    // A hosted page's server tells it what changed as a daemon does (ADR 0203); until its socket opens, or when it
+    // can't, everything shown is read again every few seconds instead.
+    if (!this.socket) this.poll(true)
     if (this.socket || this.retry || typeof WebSocket === 'undefined') return
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
     const socket = new WebSocket(`${scheme}://${window.location.host}${apiUrl('/api/events')}?token=${token()}`)
     this.socket = socket
     socket.onopen = () => {
       this.heardAt = Date.now()
+      this.poll(false)
       this.setOpen(true)
       this.send({ subscribe: [...this.topics.keys()] })
-      // Whatever happened while no socket was open went unheard.
+      // Whatever happened while no socket was open went unheard, as did what changed since the page's early reads.
       if (this.openedOnce) this.resume()
+      else earlyUnheard(queryClient)
       this.openedOnce = true
       if (this.lostAt !== null) tell({ kind: 'reconnected', ms: Date.now() - this.lostAt })
       this.lostAt = null
@@ -310,13 +330,31 @@ export function useBusEvents(listener: Listener) {
 }
 
 /**
+ * The lists every page shows, by their keys' first part: each is fetched whole, and a large change or an import
+ * announces them many times a second while it's recorded. A burst fetches them again at most this often.
+ */
+const SPACED_MS = 1000
+const SPACED = new Set(['threads', 'projects', 'graph'])
+
+type RefetchType = 'active' | 'all'
+
+interface Spaced {
+  at: number
+  timer?: ReturnType<typeof setTimeout>
+  waiting: Map<string, [readonly unknown[], RefetchType]>
+}
+
+/**
  * Fetches again what an event says changed. A fetch under way finishes rather than starting over: a burst of
  * events, such as an import's, would otherwise restart a slow one until requests pile up past what the browser
  * allows. What changed after it began is fetched once more when it ends, else a turn's last words could miss it.
+ * The lists in `SPACED` are fetched at once after a quiet spell, then at most every `SPACED_MS` while changes go on.
  */
 export class Refetcher {
   /** What to fetch again once its fetch ends: whether inactive queries too. */
-  private readonly again = new Map<string, 'active' | 'all'>()
+  private readonly again = new Map<string, RefetchType>()
+  /** For each spaced list, when it was last fetched again, and what waits for its next turn. */
+  private readonly spaced = new Map<string, Spaced>()
   private readonly queries: QueryClient
 
   constructor(queries: QueryClient) {
@@ -325,16 +363,46 @@ export class Refetcher {
 
   /** Watches for fetches ending; answers how to stop. */
   start(): () => void {
-    return this.queries.getQueryCache().subscribe(({ query }) => {
+    const unsubscribe = this.queries.getQueryCache().subscribe(({ query }) => {
       const refetchType = this.again.get(query.queryHash)
       if (query.state.fetchStatus === 'fetching' || !refetchType) return
       this.again.delete(query.queryHash)
-      void this.queries.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType }, { cancelRefetch: false })
+      if (spacedGroup(query.queryKey)) this.refetch(query.queryKey, refetchType)
+      else void this.queries.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType }, { cancelRefetch: false })
     })
+    return () => {
+      unsubscribe()
+      for (const group of this.spaced.values()) clearTimeout(group.timer)
+      this.spaced.clear()
+    }
   }
 
   /** Fetches `queryKey` again where shown, or, with `all`, where kept but not shown too. */
-  refetch(queryKey?: readonly unknown[], refetchType: 'active' | 'all' = 'active') {
+  refetch(queryKey?: readonly unknown[], refetchType: RefetchType = 'active') {
+    const name = spacedGroup(queryKey)
+    if (name && queryKey) {
+      const group: Spaced = this.spaced.get(name) ?? { at: Number.NEGATIVE_INFINITY, waiting: new Map() }
+      this.spaced.set(name, group)
+      const wait = group.at + SPACED_MS - Date.now()
+      if (group.timer !== undefined || wait > 0) {
+        const hash = JSON.stringify(queryKey)
+        const before = group.waiting.get(hash)?.[1]
+        group.waiting.set(hash, [queryKey, before === 'all' ? 'all' : refetchType])
+        group.timer ??= setTimeout(() => {
+          group.timer = undefined
+          group.at = Date.now()
+          const waiting = [...group.waiting.values()]
+          group.waiting.clear()
+          for (const [key, type] of waiting) this.fetchAgain(key, type)
+        }, wait)
+        return
+      }
+      group.at = Date.now()
+    }
+    this.fetchAgain(queryKey, refetchType)
+  }
+
+  private fetchAgain(queryKey: readonly unknown[] | undefined, refetchType: RefetchType) {
     for (const query of this.queries.getQueryCache().findAll({ queryKey })) {
       if (query.state.fetchStatus === 'fetching' && this.again.get(query.queryHash) !== 'all') {
         this.again.set(query.queryHash, refetchType)
@@ -361,6 +429,11 @@ export async function readAgain(queries: QueryClient) {
     queries.invalidateQueries(),
     ...warm.threads().map((thread) => queries.refetchQueries({ queryKey: historyKey(thread), exact: true })),
   ])
+}
+
+function spacedGroup(queryKey: readonly unknown[] | undefined): string | undefined {
+  const first = queryKey?.[0]
+  return typeof first === 'string' && SPACED.has(first) ? first : undefined
 }
 
 /** How long a burst of `lagged` events counts as one. */

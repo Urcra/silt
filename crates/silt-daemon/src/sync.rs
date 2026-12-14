@@ -3,12 +3,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use silt_crdt::InodeId;
-use silt_log::{Applied, Base, ConvOp, Delta, FileView, LogError, Op};
+use silt_log::{Applied, Base, Delta, FileView, LogError, Op};
 use silt_proto::{Listing, ThreadInfo};
 use silt_redact::Redactor;
-use silt_store::{CheckoutId, SearchRow, Store, SyncState, ThreadRecord};
+use silt_store::{CheckoutId, Store, SyncState, ThreadRecord};
 use silt_sync::{ClientSync, Effect, Outcome};
-use silt_types::{BlobHash, DeltaId, FamilyId, ThreadId};
+use silt_types::{BlobHash, DeltaId, FamilyId, Frontier, ThreadId};
 use tracing::warn;
 
 use crate::core::{Core, CoreError, Event, RepoBases, touched_inode};
@@ -17,6 +17,8 @@ use crate::homes::Home;
 use crate::remote::{Remote, RemoteError};
 
 const LISTING_INTERVAL: Duration = Duration::from_secs(3);
+/// How long a wait for a server's threads to move is asked to last.
+const THREADS_WAIT: Duration = Duration::from_secs(20);
 /// How often the deltas not on a server yet are counted, for the health
 /// line: it looks at every family.
 const UNPUSHED_LOOKED_AT_EVERY: Duration = Duration::from_secs(30);
@@ -133,13 +135,17 @@ impl Core {
         self.drive_blob_fetches();
         for remote in self.remotes.clone() {
             let server = remote.config.url.clone();
+            self.wait_for_threads(&remote);
             if self.last_listings.get(&server).is_none_or(|last| last.elapsed() >= LISTING_INTERVAL) {
                 let requested = Instant::now();
                 self.last_listings.insert(server.clone(), requested);
                 let events = self.events.clone();
                 tokio::spawn(async move {
-                    let listing = remote.listing().await.map_err(|error| error.to_string());
-                    let _ = events.send(Event::Listed { server: server.clone(), listing, requested });
+                    let (listing, version) = match remote.listing_versioned().await {
+                        Ok((listing, version)) => (Ok(listing), version),
+                        Err(error) => (Err(error.to_string()), None),
+                    };
+                    let _ = events.send(Event::Listed { server: server.clone(), listing, requested, version });
                     // The server's org policy, with each listing (ADR 0065, ADR 0172).
                     let org = remote.org().await;
                     if let Err(RemoteError::Refused(silt_proto::ErrorReply::Departed)) = org {
@@ -160,6 +166,64 @@ impl Core {
         }
         self.ask_to_push();
         self.drive_pulls();
+    }
+
+    /// Keeps a wait under way for the server's threads to move past those
+    /// last listed, once a listing said which version that was: a thread
+    /// made on another machine is then listed here at once, not at the next
+    /// listing, seconds later. A server that keeps no version is never
+    /// waited on.
+    fn wait_for_threads(&mut self, remote: &Remote) {
+        let server = &remote.config.url;
+        let Some(after) = self.listed_versions.get(server).copied() else {
+            return;
+        };
+        if !self.waiting_listings.insert(server.clone()) {
+            return;
+        }
+        let (remote, events, server) = (remote.clone(), self.events.clone(), server.clone());
+        tokio::spawn(async move {
+            let version = remote.threads_moved(after, THREADS_WAIT).await.ok().flatten();
+            let _ = events.send(Event::ThreadsMoved { server, version });
+        });
+    }
+
+    /// Notes the server's version of its threads a listing came with.
+    pub(crate) fn note_listed_version(&mut self, server: &str, version: Option<u64>) {
+        match version {
+            Some(version) => {
+                let known = self.listed_versions.entry(server.to_owned()).or_insert(version);
+                *known = (*known).max(version);
+                if let Some(remote) = self.remotes.iter().find(|remote| remote.config.url == server).cloned() {
+                    self.wait_for_threads(&remote);
+                }
+            }
+            None => {
+                self.listed_versions.remove(server);
+            }
+        }
+    }
+
+    /// A wait for the server's threads ended: lists the server at once if
+    /// they moved, and waits again. One that failed, or a server that keeps
+    /// no version, waits again only once a listing says which it's at.
+    pub(crate) fn threads_moved(&mut self, server: &str, version: Option<u64>) {
+        self.waiting_listings.remove(server);
+        let known = self.listed_versions.get(server).copied();
+        match (version, known) {
+            (Some(version), Some(known)) if version > known => {
+                self.last_listings.remove(server);
+                self.drive_sync();
+            }
+            (Some(_), Some(_)) => {
+                if let Some(remote) = self.remotes.iter().find(|remote| remote.config.url == server).cloned() {
+                    self.wait_for_threads(&remote);
+                }
+            }
+            _ => {
+                self.listed_versions.remove(server);
+            }
+        }
     }
 
     /// Starts the pulls that are due: a wait for what's new of each family
@@ -232,6 +296,32 @@ impl Core {
     /// redacts them off the side (#664): a family needn't be loaded to push.
     pub(crate) async fn drive_pushes(&mut self) {
         self.drive_pushes_after(None).await;
+    }
+
+    /// Whether sync is under way, which the tick drives: a push in flight,
+    /// a family its server holds more of, or a server neither listed nor
+    /// failed yet, as its listing tells what's behind.
+    pub(crate) fn syncing(&self) -> bool {
+        if self.remotes.is_empty() {
+            return false;
+        }
+        let unlisted = |server: &String| !self.listed_from.contains(server) && !self.sync_errors.contains_key(server);
+        self.remotes.iter().any(|remote| unlisted(&remote.config.url))
+            || self.syncs.values().any(ClientSync::pushing)
+            || self
+                .pulls
+                .server_seq
+                .iter()
+                .any(|(family, _)| self.pulls.behind(*family, self.syncs.get(family).map_or(0, ClientSync::pulled)))
+    }
+
+    /// Asks for the pushes due when a log grew since this was last asked:
+    /// what was just recorded goes now, not at the next tick, which is
+    /// seconds away at rest (#780).
+    pub(crate) async fn push_what_grew(&mut self) {
+        if self.log.grew().await && !self.remotes.is_empty() {
+            self.ask_to_push();
+        }
     }
 
     /// Has the agent's side start the pushes that are due in a turn of its
@@ -453,27 +543,6 @@ impl Core {
     /// what is already here.
     /// Applies deltas pulled outside the background sync, returning where
     /// they stopped as [`Self::apply_remote`] does.
-    /// What search finds of `deltas`: the entries of their agents' lines.
-    pub(crate) fn search_rows(&mut self, deltas: &[Delta]) -> Vec<SearchRow> {
-        let mut rows = Vec::new();
-        for delta in deltas {
-            if let Op::Conv(ConvOp::Native { .. }) = &delta.op {
-                for entry in crate::transcripts::all_entries(&mut self.index_transcripts, delta) {
-                    if let Some(body) = entry.indexed_text().filter(|text| !text.trim().is_empty()) {
-                        rows.push(SearchRow {
-                            thread: delta.thread,
-                            delta: delta.span.first(),
-                            kind: entry.kind().to_owned(),
-                            body,
-                            time_ms: delta.time_ms,
-                        });
-                    }
-                }
-            }
-        }
-        rows
-    }
-
     pub(crate) async fn apply_pulled(&mut self, family: FamilyId, deltas: Vec<Delta>) -> Result<Option<usize>, CoreError> {
         self.apply_remote(family, deltas).await
     }
@@ -559,7 +628,7 @@ impl Core {
             // deltas in.
             if self.is_files() {
                 self.lease_changes(&fresh, &heads_before).await?;
-                self.update_checkouts(family_id, &fresh).await?;
+                self.update_checkouts(family_id, &fresh, &heads_before).await?;
             }
             self.announce_requests(family_id, &fresh).await;
         }
@@ -596,7 +665,15 @@ impl Core {
     }
 
     /// Writes deltas made elsewhere into this family's checkouts.
-    pub(crate) async fn update_checkouts(&mut self, family_id: FamilyId, deltas: &[Delta]) -> Result<(), CoreError> {
+    /// `heads_before` holds, of the checkouts' threads it names, each one's
+    /// head before `deltas`: a merge into one then reconciles only the files
+    /// changed between that and its head now.
+    pub(crate) async fn update_checkouts(
+        &mut self,
+        family_id: FamilyId,
+        deltas: &[Delta],
+        heads_before: &HashMap<ThreadId, Frontier>,
+    ) -> Result<(), CoreError> {
         self.files_side()?;
         let ids: Vec<CheckoutId> =
             self.checkouts.iter().filter(|(_, checkout)| checkout.family == family_id).map(|(id, _)| *id).collect();
@@ -608,7 +685,7 @@ impl Core {
                 delta.thread == checkout.record.thread && matches!(delta.op, Op::Merge { .. }) && !checkout.bridge.is_own(delta)
             });
             let inodes: Vec<InodeId> = if merged {
-                self.families[&family_id].tree().inodes()
+                merged_inodes(&self.families[&family_id], checkout.record.thread, heads_before.get(&checkout.record.thread))
             } else {
                 // Most of what the agent's side takes in is the conversation,
                 // and edits one file many times over.
@@ -1372,6 +1449,24 @@ impl Pulls {
             self.emptied.insert(family, self.server_seq.get(&family).copied().unwrap_or_default());
         }
     }
+}
+
+/// The files a merge into `thread` may have changed in its checkouts: those
+/// any delta touched between its head before, `before`, and its head now.
+/// A directory touched moves the files under it, which no delta touched,
+/// and with no head before nothing narrows it: every inode then.
+fn merged_inodes(family: &silt_log::Family, thread: ThreadId, before: Option<&Frontier>) -> Vec<InodeId> {
+    let Some(before) = before else {
+        return family.tree().inodes();
+    };
+    let graph = family.graph();
+    let touched = family.touched_between(&graph.version_vector(before), &graph.version_vector(&family.thread_head(thread)));
+    if touched.iter().any(|inode| family.tree().kind(*inode) == Some(silt_crdt::InodeKind::Dir)) {
+        return family.tree().inodes();
+    }
+    let mut inodes: Vec<InodeId> = touched.into_iter().collect();
+    inodes.sort_unstable();
+    inodes
 }
 
 /// A push to make: the family's stored deltas `from..to`, at most, to read,

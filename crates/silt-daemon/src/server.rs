@@ -234,6 +234,8 @@ pub async fn run(data_dir: &Path, socket: &Path) -> Result<(), RunError> {
         core.stop_recordings();
         core.end_agents().await;
         core.tick().await;
+        core.snapshot_projected().await;
+        core.take_idle_snapshots(true).await;
         core.keep_digests().await;
         if let Err(error) = core.store.checkpoint().await {
             warn!(%error, "could not copy the WAL into the database");
@@ -349,18 +351,22 @@ async fn turns(
     loop {
         // What a page shows comes first: a thread switched to waits for no
         // capture queued before it.
-        let event = tokio::select! {
-            biased;
-            Some(event) = core.views.receiver.recv() => event,
-            event = inbox.recv() => match event {
-                Some(event) => event,
-                None => return Ok(None),
-            },
-            // Sync's background work last: a command, a hook or the other
-            // side waits for none of it (#745).
-            Some(event) = core.background.receiver.recv() => event,
+        let event = if let Some(event) = core.ahead_later.pop_front() {
+            event
+        } else {
+            tokio::select! {
+                biased;
+                Some(event) = core.views.receiver.recv() => event,
+                event = inbox.recv() => match event {
+                    Some(event) => event,
+                    None => return Ok(None),
+                },
+                // Sync's background work last: a command, a hook or the other
+                // side waits for none of it (#745).
+                Some(event) = core.background.receiver.recv() => event,
+            }
         };
-        let queued = inbox.len() + core.views.receiver.len() + core.background.receiver.len();
+        let queued = core.ahead_later.len() + inbox.len() + core.views.receiver.len() + core.background.receiver.len();
         let what = label(&event);
         if let Some(idle) = idle {
             idle.store(core.idle(), Ordering::Relaxed);
@@ -433,6 +439,8 @@ pub(crate) async fn turn(
             core.loaded(family, *result, histories);
             core.take_in_unapplied(family).await;
         }
+        Event::EarlyHistories { family, histories } => core.early_histories(family, histories),
+        Event::EarlyComments { family, comments, version } => core.early_comments_read(family, comments, version),
         Event::HistoryRead { thread, whole, copy } => core.history_read(thread, whole.map(|whole| *whole), copy),
         Event::HistoryNotKept { thread } => core.history_not_kept(thread),
         Event::Digests => core.take_stale_digest().await,
@@ -452,11 +460,6 @@ pub(crate) async fn turn(
             core.finish_erasures().await;
             core.compact_if_worth_it().await;
         }
-        Event::IndexPending => {
-            if let Err(error) = core.index_pending().await {
-                warn!(%error, "could not write the search rows of pulled deltas; they're written at the next start");
-            }
-        }
         Event::Acp { thread, run, event } => core.acp_event(thread, run, event).await,
         Event::AgentProbed { agent, offered } => core.agent_probed(agent, offered),
         Event::Judged(judged) => core.judged(*judged).await,
@@ -469,7 +472,11 @@ pub(crate) async fn turn(
         }
         Event::BlobFetched { hash, result } => core.blob_fetched(hash, result).await,
         Event::Done(done) => core.done(*done).await,
-        Event::Listed { server, listing, requested } => core.listed(&server, listing, requested).await,
+        Event::Listed { server, listing, requested, version } => {
+            core.note_listed_version(&server, version);
+            core.listed(&server, listing, requested).await;
+        }
+        Event::ThreadsMoved { server, version } => core.threads_moved(&server, version),
         Event::LeaveSent { server, heard } => core.leave_sent(&server, heard),
         Event::Departed { server } => {
             if let Err(error) = core.departed(&server, crate::core::now_ms(), true) {
@@ -495,6 +502,7 @@ pub(crate) async fn turn(
     steps.then("tell");
     if core.is_agents() {
         core.tell_front();
+        core.push_what_grew().await;
     }
     match core.side {
         Some(Side::Agent) => core.tell_files(),
@@ -537,6 +545,8 @@ fn label(event: &Event) -> String {
         Event::Request(request, _) => return request_name(request),
         Event::Digests => "Digests",
         Event::Loaded { .. } => "Loaded",
+        Event::EarlyHistories { .. } => "EarlyHistories",
+        Event::EarlyComments { .. } => "EarlyComments",
         Event::HistoryRead { .. } => "HistoryRead (whole)",
         Event::HistoryNotKept { .. } => "HistoryNotKept",
         Event::Changed { paths, .. } => return format!("Changed ({} paths)", paths.len()),
@@ -548,6 +558,7 @@ fn label(event: &Event) -> String {
         Event::BlobFetched { .. } => "BlobFetched",
         Event::Done(_) => "Done",
         Event::Listed { .. } => "Listed",
+        Event::ThreadsMoved { .. } => "ThreadsMoved",
         Event::OrgPolicy { .. } => "OrgPolicy",
         Event::LeaveSent { .. } => "LeaveSent",
         Event::Departed { .. } => "Departed",
@@ -557,7 +568,6 @@ fn label(event: &Event) -> String {
         Event::Snapshotted { .. } => "Snapshotted",
         Event::Drain { .. } => "Drain",
         Event::Compact => "Compact",
-        Event::IndexPending => "IndexPending",
         Event::Acp { .. } => "Acp",
         Event::AgentProbed { .. } => "AgentProbed",
         Event::Judged(_) => "Judged",

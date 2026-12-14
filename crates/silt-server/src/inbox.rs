@@ -278,6 +278,7 @@ pub(crate) async fn notify_person(server: &Server, note: PersonNote<'_>) -> Resu
         .execute(db)
         .await?;
     }
+    server.changed(crate::events::Changed::Inbox(note.user));
     Ok(())
 }
 

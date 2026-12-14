@@ -67,6 +67,8 @@ impl Core {
                 self.waiting.1.push(event);
                 return None;
             }
+            Event::Request(request, _) if request.reads_no_family() => return Some(event),
+            Event::Request(Request::Comments { .. }, _) if self.answerable_early(&event) => return Some(event),
             Event::Request(request, _) => self.families_named(request),
             Event::JobFor { family, .. } => std::iter::once(*family).collect(),
             // What a watcher or a rescan heard is compared with the checkout's
@@ -155,7 +157,7 @@ impl Core {
                 let whole = match kept {
                     Some(whole) => Some(Box::new(whole)),
                     None => {
-                        let answer = loader.load_later(family, root, vec![thread], Waits::Someone);
+                        let answer = loader.load_later(family, root, vec![thread], Waits::Someone, None);
                         answer.await.ok().and_then(|mut fetched| fetched.histories.pop()).map(Box::new)
                     }
                 };
@@ -228,11 +230,10 @@ impl Core {
     /// leaves the family as it would be between events.
     pub(crate) async fn answer_views(&mut self) {
         while let Ok(event) = self.views.receiver.try_recv() {
-            let Some(event) = self.unless_loading(event) else {
-                continue;
-            };
-            if let Event::Request(request, reply) = event {
-                Box::pin(self.request(request, reply)).await;
+            match self.unless_loading(event) {
+                Some(Event::Request(request, reply)) => Box::pin(self.request(request, reply)).await,
+                Some(other) => self.ahead_later.push_back(other),
+                None => {}
             }
         }
     }
@@ -269,8 +270,22 @@ impl Core {
             self.waiting.3.insert(family);
         }
         let root = self.families.root(&family).map(ToOwned::to_owned);
-        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits);
+        let (early, mut read_early) = tokio::sync::mpsc::unbounded_channel();
+        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits, Some(early));
         let events = self.events.clone();
+        let early_events = self.events.clone();
+        tokio::spawn(async move {
+            while let Some(read) = read_early.recv().await {
+                let event = match read {
+                    crate::history::EarlyRead::Histories(histories) if histories.is_empty() => continue,
+                    crate::history::EarlyRead::Histories(histories) => Event::EarlyHistories { family, histories },
+                    crate::history::EarlyRead::Comments { comments, version } => {
+                        Event::EarlyComments { family, comments, version }
+                    }
+                };
+                let _ = early_events.send(event);
+            }
+        });
         tokio::spawn(async move {
             let loaded = answer.await.unwrap_or_else(|_| Fetched {
                 result: Err(CoreError::Invalid("the loader stopped".into())),
@@ -278,6 +293,57 @@ impl Core {
             });
             let _ = events.send(Event::Loaded { family, result: Box::new(loaded.result), histories: loaded.histories });
         });
+    }
+
+    /// Keeps the histories read early in the family being loaded, those
+    /// read at the length its log has here, and lets the requests waiting
+    /// for the family only to read them go on (#815).
+    pub(crate) fn early_histories(&mut self, family: FamilyId, histories: Vec<WholeRead>) {
+        if self.families.is_loaded(&family) {
+            return;
+        }
+        let length = self.local_log_len(family);
+        for whole in histories.into_iter().filter(|whole| whole.version() == length) {
+            self.take_whole(whole);
+        }
+        self.send_on_answerable(family);
+    }
+
+    /// Keeps the comments read early in the family being loaded, if read at
+    /// the length its log has here, and lets the requests for them go on.
+    /// Only while it loads: all that changes it waits for that (#843).
+    pub(crate) fn early_comments_read(&mut self, family: FamilyId, comments: Vec<silt_log::Delta>, version: usize) {
+        if self.families.is_loaded(&family) || !self.waiting.0.contains_key(&family) || version != self.local_log_len(family) {
+            return;
+        }
+        self.early_comments.insert(family, comments);
+        self.send_on_answerable(family);
+    }
+
+    /// Lets the requests waiting for the family go on that what was read of
+    /// it early answers: histories and turns kept now, and comments.
+    fn send_on_answerable(&mut self, family: FamilyId) {
+        let Some(waiting) = self.waiting.0.get_mut(&family) else {
+            return;
+        };
+        let events = std::mem::take(waiting);
+        let (ready, still): (Vec<Event>, Vec<Event>) = events.into_iter().partition(|event| self.answerable_early(event));
+        self.waiting.0.insert(family, still);
+        for event in ready {
+            self.send_on(event);
+        }
+    }
+
+    fn answerable_early(&self, event: &Event) -> bool {
+        if let Some((thread, cut)) = self.history_asked(event) {
+            return cut && self.history_kept_now(thread);
+        }
+        match event {
+            Event::Request(Request::Comments { thread, .. }, _) => {
+                self.find_thread(thread).is_ok_and(|thread| self.early_comments(thread).is_some())
+            }
+            _ => false,
+        }
     }
 
     /// Holds what the loader loaded of the family, unless something loaded
@@ -295,6 +361,7 @@ impl Core {
             Ok(_) | Err(CoreError::LoadedAlready) => {}
             Err(error) => warn!(%error, %family, "could not load the family; what needs it loads it again"),
         }
+        self.early_comments.remove(&family);
         self.waiting.3.remove(&family);
         for event in self.waiting.0.remove(&family).unwrap_or_default() {
             self.send_on(event);

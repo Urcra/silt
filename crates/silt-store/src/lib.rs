@@ -3,6 +3,7 @@ mod adopted;
 mod blobs;
 mod chunks;
 mod delta_reader;
+mod diff_counts;
 mod file_states;
 mod folder_dirs;
 mod folder_files;
@@ -14,13 +15,18 @@ mod plugin_calls;
 mod queue;
 mod read_budget;
 mod rows;
+mod snapshot_files;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use silt_log::Delta;
+
+use crate::file_states::hash_of;
+use crate::snapshot_files::{PartFile, SnapshotFiles};
 use silt_types::{ActorId, BlobHash, DeltaId, FamilyId, Frontier, Lamport, ThreadId};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
@@ -28,6 +34,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 pub use adopted::{Adopted, NotKept, not_kept};
 pub use blobs::{Blob, BlobStore, ChunkError, Chunked, KeptFile, READ_TOUCH, hash_file};
 pub use delta_reader::{DeltaReader, Deltas, DeltasAt, Pages, RawDeltas, StoredPage};
+pub use diff_counts::{DiffCounts, KeptCount};
 pub use file_states::FileStates;
 pub use folder_files::FolderFile;
 pub use histories::StoredHistory;
@@ -132,6 +139,18 @@ pub struct AgentRunRecord {
 /// A family's encoded projection as of its first `covers` deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
+    pub format: i64,
+    pub covers: u64,
+    pub data: Vec<u8>,
+    /// Where `data` is cut into the parts stored apart, ascending; none
+    /// stores it whole (#815).
+    pub parts: Vec<usize>,
+}
+
+/// One part of a family's snapshot stored in parts, with what the whole
+/// says of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPart {
     pub format: i64,
     pub covers: u64,
     pub data: Vec<u8>,
@@ -419,12 +438,17 @@ pub struct Store {
     /// Families' files' states, kept apart from their snapshots (ADR 0116,
     /// ADR 0151).
     file_states: FileStates,
+    /// What diffs counted, by the pair of texts (ADR 0206).
+    diff_counts: DiffCounts,
     /// Reads stored deltas off the pool, as a log is read when first needed.
     delta_reader: DeltaReader,
     watch: Arc<tokio::sync::Mutex<Watch>>,
     /// How many times this process wrote a thread's or a checkout's row,
     /// through any handle to this store.
     records: Arc<std::sync::atomic::AtomicU64>,
+    /// Where it is and how it was opened, for [`Self::apart`].
+    dir: PathBuf,
+    options: SqliteConnectOptions,
 }
 
 /// A connection of its own for telling whether the database changed: what
@@ -491,10 +515,32 @@ impl Store {
             pool,
             blobs: BlobStore::with_rows(dir.join("blobs"), dir.join("silt.sqlite")),
             file_states: FileStates::new(dir.join("silt.sqlite"), dir.join("files")),
+            diff_counts: DiffCounts::new(dir.join("silt.sqlite")),
             delta_reader: DeltaReader::new(dir.join("silt.sqlite")),
             watch: Arc::new(tokio::sync::Mutex::new(watch)),
             records: Arc::default(),
+            dir: dir.to_owned(),
+            options,
         })
+    }
+
+    /// The same store through connections of its own, for a thread that
+    /// reads a lot beside the others: opening it again ran the migrations
+    /// and connected at once, in front of a daemon's first requests. Each
+    /// connection is made as it's first needed.
+    pub fn apart(&self) -> Self {
+        let database = self.dir.join("silt.sqlite");
+        Self {
+            pool: SqlitePoolOptions::new().max_connections(4).connect_lazy_with(self.options.clone()),
+            blobs: BlobStore::with_rows(self.dir.join("blobs"), database.clone()),
+            file_states: FileStates::new(database.clone(), self.dir.join("files")),
+            diff_counts: DiffCounts::new(database.clone()),
+            delta_reader: DeltaReader::new(database),
+            watch: Arc::clone(&self.watch),
+            records: Arc::clone(&self.records),
+            dir: self.dir.clone(),
+            options: self.options.clone(),
+        }
     }
 
     /// What compacting the store would give back: the space deleted rows
@@ -826,6 +872,7 @@ impl Store {
         let mut tx = self.write_transaction().await?;
         clear_deltas_in(&mut tx, family).await?;
         tx.commit().await?;
+        self.snapshot_files().remove_family(family);
         Ok(())
     }
 
@@ -837,6 +884,8 @@ impl Store {
         clear_deltas_in(&mut tx, family).await?;
         append_deltas_in(&mut tx, family, deltas).await?;
         tx.commit().await?;
+        // Purged, nothing of it is left behind.
+        self.snapshot_files().remove_family(family);
         Ok(())
     }
 
@@ -1606,18 +1655,124 @@ impl Store {
     }
 
     /// The family's projection snapshot, if one was saved since its deltas
-    /// were last replaced.
+    /// were last replaced. One stored in parts whose files aren't all there
+    /// as their rows say has no data, which no family reads.
     pub async fn snapshot(&self, family: FamilyId) -> Result<Option<Snapshot>, StoreError> {
-        let family = id_bytes(family.0);
-        let row = sqlx::query!("SELECT format, covers, data FROM family_snapshots WHERE family_id = ?", family)
+        let id = id_bytes(family.0);
+        let row = sqlx::query!("SELECT format, covers, data FROM family_snapshots WHERE family_id = ?", id)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.map(|row| Snapshot { format: row.format, covers: u64::try_from(row.covers).unwrap_or_default(), data: row.data }))
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let covers = u64::try_from(row.covers).unwrap_or_default();
+        let files = self.part_files(family, None).await?;
+        if files.is_empty() {
+            return Ok(Some(Snapshot { format: row.format, covers, data: row.data, parts: Vec::new() }));
+        }
+        let stored = self.snapshot_files();
+        let read = tokio::task::spawn_blocking(move || {
+            let mut data = Vec::with_capacity(files.iter().map(|file| file.len as usize).sum());
+            let mut cuts = Vec::with_capacity(files.len() - 1);
+            for file in files {
+                if !data.is_empty() {
+                    cuts.push(data.len());
+                }
+                stored.read_onto(family, file, &mut data)?;
+            }
+            Ok::<_, std::io::Error>((data, cuts))
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        // A part not there as its row says leaves nothing to read: the
+        // family is replayed, and its snapshot taken again.
+        let (data, parts) = read.unwrap_or_default();
+        Ok(Some(Snapshot { format: row.format, covers, data, parts }))
+    }
+
+    /// The `part`th part of the family's snapshot, if it's stored in parts
+    /// and its file is there as its row says.
+    pub async fn snapshot_part(&self, family: FamilyId, part: i64) -> Result<Option<SnapshotPart>, StoreError> {
+        let id = id_bytes(family.0);
+        let row = sqlx::query!("SELECT format, covers FROM family_snapshots WHERE family_id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let (Some(row), Some(file)) = (row, self.part_files(family, Some(part)).await?.pop()) else {
+            return Ok(None);
+        };
+        let stored = self.snapshot_files();
+        let data = tokio::task::spawn_blocking(move || stored.read(family, file)).await.map_err(std::io::Error::other)?;
+        Ok(data.ok().map(|data| SnapshotPart { format: row.format, covers: u64::try_from(row.covers).unwrap_or_default(), data }))
+    }
+
+    /// The files of the family's snapshot parts, in order, or the `part`th.
+    async fn part_files(&self, family: FamilyId, part: Option<i64>) -> Result<Vec<PartFile>, StoreError> {
+        let id = id_bytes(family.0);
+        let rows = sqlx::query!(
+            r#"SELECT hash, len AS "len!: i64" FROM family_snapshot_parts WHERE family_id = ?1 AND (?2 IS NULL OR part = ?2) ORDER BY part"#,
+            id,
+            part
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| Ok(PartFile { hash: hash_of(&row.hash)?, len: u64::try_from(row.len).unwrap_or_default() }))
+            .collect()
+    }
+
+    fn snapshot_files(&self) -> SnapshotFiles {
+        SnapshotFiles::new(self.dir.join("snapshots"))
+    }
+
+    /// Writes the files of a snapshot to be stored in parts, before the rows
+    /// naming them are written.
+    pub(crate) async fn write_snapshot_files(&self, family: FamilyId, snapshot: &Snapshot) -> Result<Vec<PartFile>, StoreError> {
+        let parts: Vec<Vec<u8>> = snapshot_parts(&snapshot.data, &snapshot.parts)?.into_iter().map(<[u8]>::to_vec).collect();
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stored = self.snapshot_files();
+        let written =
+            tokio::task::spawn_blocking(move || stored.write(family, &parts.iter().map(Vec::as_slice).collect::<Vec<_>>()))
+                .await
+                .map_err(std::io::Error::other)??;
+        Ok(written)
+    }
+
+    /// Removes the files of the snapshot `put_snapshot_in` replaced, those
+    /// the one now stored doesn't name.
+    pub(crate) fn remove_replaced(&self, family: FamilyId, replaced: Vec<PartFile>, kept: &[PartFile]) {
+        let gone = replaced.into_iter().filter(|old| !kept.contains(old)).map(|old| old.hash);
+        self.snapshot_files().remove(family, gone);
     }
 
     pub async fn put_snapshot(&self, family: FamilyId, snapshot: &Snapshot) -> Result<(), StoreError> {
-        let mut connection = self.pool.acquire().await?;
-        put_snapshot_in(&mut connection, family, snapshot).await
+        let files = self.write_snapshot_files(family, snapshot).await?;
+        let mut tx = self.write_transaction().await?;
+        let replaced = put_snapshot_in(&mut tx, family, snapshot, &files).await?;
+        tx.commit().await?;
+        self.remove_replaced(family, replaced, &files);
+        Ok(())
+    }
+
+    /// Removes the snapshot parts' files no row names, written over
+    /// `grace` ago: a process stopped between writing them and naming
+    /// them, or couldn't remove them, as Windows does an open file.
+    pub async fn sweep_snapshot_files(&self, grace: std::time::Duration) -> Result<usize, StoreError> {
+        let rows = sqlx::query!("SELECT family_id, hash FROM family_snapshot_parts").fetch_all(&self.pool).await?;
+        let named: HashSet<(FamilyId, BlobHash)> = rows
+            .into_iter()
+            .map(|row| Ok((FamilyId(id_from(&row.family_id)?), hash_of(&row.hash)?)))
+            .collect::<Result<_, StoreError>>()?;
+        let before = SystemTime::now().checked_sub(grace).unwrap_or(UNIX_EPOCH);
+        let stored = self.snapshot_files();
+        Ok(tokio::task::spawn_blocking(move || stored.sweep(&named, before)).await.map_err(std::io::Error::other)?)
+    }
+
+    /// How many snapshot parts' files there are, and their bytes.
+    pub async fn snapshot_files_kept(&self) -> Result<(usize, u64), StoreError> {
+        let stored = self.snapshot_files();
+        Ok(tokio::task::spawn_blocking(move || stored.kept()).await.map_err(std::io::Error::other)?)
     }
 
     /// About how many bytes the store holds of the family: its deltas as
@@ -1627,7 +1782,8 @@ impl Store {
         let size = sqlx::query_scalar!(
             r#"SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM deltas WHERE family_id = ?1)
                     + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM delta_chunks WHERE family_id = ?1)
-                    + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM family_snapshots WHERE family_id = ?1) AS "size!: i64""#,
+                    + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM family_snapshots WHERE family_id = ?1)
+                    + (SELECT COALESCE(SUM(len), 0) FROM family_snapshot_parts WHERE family_id = ?1) AS "size!: i64""#,
             family
         )
         .fetch_one(&self.pool)
@@ -1805,34 +1961,9 @@ impl Store {
 
     /// [`Self::put_disk_file`] for many files, in one transaction.
     pub async fn put_disk_files(&self, checkout: CheckoutId, files: &[(&str, DiskFile)]) -> Result<(), StoreError> {
-        let encoded = files
-            .iter()
-            .map(|(path, file)| Ok((*path, postcard::to_allocvec(&file.inode)?, file, postcard::to_allocvec(&file.version)?)))
-            .collect::<Result<Vec<_>, StoreError>>()?;
+        let files: Vec<(&str, &DiskFile)> = files.iter().map(|(path, file)| (*path, file)).collect();
         let mut tx = self.write_transaction().await?;
-        for batch in encoded.chunks(ROWS_PER_INSERT) {
-            // Built at runtime: sqlx's macros take a fixed number of values.
-            let mut insert = sqlx::QueryBuilder::new(
-                "INSERT INTO disk_files (checkout_id, path, inode, hash, size, mtime_ns, executable, version) ",
-            );
-            insert.push_values(batch, |mut values, (path, inode, file, version)| {
-                values
-                    .push_bind(checkout.0)
-                    .push_bind(*path)
-                    .push_bind(inode.as_slice())
-                    .push_bind(file.hash.as_ref().map_or(&[][..], |hash| hash.0.as_slice()))
-                    .push_bind(i64::try_from(file.size).unwrap_or(i64::MAX))
-                    .push_bind(file.mtime_ns)
-                    .push_bind(file.executable)
-                    .push_bind(version.as_slice());
-            });
-            insert.push(
-                " ON CONFLICT (checkout_id, path) DO UPDATE SET inode = excluded.inode, hash = excluded.hash,
-                  size = excluded.size, mtime_ns = excluded.mtime_ns, executable = excluded.executable,
-                  version = excluded.version",
-            );
-            insert.build().execute(&mut *tx).await?;
-        }
+        put_disk_files_in(&mut tx, checkout, &files).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1862,12 +1993,24 @@ impl Store {
         let mut tx = self.write_transaction().await?;
         rows::insert_in(&mut tx, blobs).await?;
         append_deltas_in(&mut tx, family, deltas).await?;
+        // A run of files recorded goes in as few statements as it can: one a
+        // file was half of a large first scan's writes. A path again, or one
+        // no longer recorded, ends the run, so each keeps its order.
+        let (mut run, mut in_run): (Vec<(&str, &DiskFile)>, HashSet<&str>) = (Vec::new(), HashSet::new());
         for (path, file) in files {
+            if file.is_none() || in_run.contains(path) {
+                put_disk_files_in(&mut tx, checkout, &run).await?;
+                (run, in_run) = (Vec::new(), HashSet::new());
+            }
             match file {
-                Some(file) => put_disk_file_in(&mut tx, checkout, path, file).await?,
+                Some(file) => {
+                    in_run.insert(path);
+                    run.push((path, file));
+                }
                 None => remove_disk_file_in(&mut tx, checkout, path).await?,
             }
         }
+        put_disk_files_in(&mut tx, checkout, &run).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2195,6 +2338,43 @@ impl Store {
     }
 }
 
+/// Records `files` of `checkout`, as [`put_disk_file_in`] does each, a few
+/// hundred rows a statement. Each path must appear once.
+async fn put_disk_files_in(
+    connection: &mut sqlx::SqliteConnection,
+    checkout: CheckoutId,
+    files: &[(&str, &DiskFile)],
+) -> Result<(), StoreError> {
+    let encoded = files
+        .iter()
+        .map(|(path, file)| Ok((*path, postcard::to_allocvec(&file.inode)?, *file, postcard::to_allocvec(&file.version)?)))
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    for batch in encoded.chunks(ROWS_PER_INSERT) {
+        // Built at runtime: sqlx's macros take a fixed number of values.
+        let mut insert = sqlx::QueryBuilder::new(
+            "INSERT INTO disk_files (checkout_id, path, inode, hash, size, mtime_ns, executable, version) ",
+        );
+        insert.push_values(batch, |mut values, (path, inode, file, version)| {
+            values
+                .push_bind(checkout.0)
+                .push_bind(*path)
+                .push_bind(inode.as_slice())
+                .push_bind(file.hash.as_ref().map_or(&[][..], |hash| hash.0.as_slice()))
+                .push_bind(i64::try_from(file.size).unwrap_or(i64::MAX))
+                .push_bind(file.mtime_ns)
+                .push_bind(file.executable)
+                .push_bind(version.as_slice());
+        });
+        insert.push(
+            " ON CONFLICT (checkout_id, path) DO UPDATE SET inode = excluded.inode, hash = excluded.hash,
+              size = excluded.size, mtime_ns = excluded.mtime_ns, executable = excluded.executable,
+              version = excluded.version",
+        );
+        insert.build().execute(&mut *connection).await?;
+    }
+    Ok(())
+}
+
 async fn put_disk_file_in(
     connection: &mut sqlx::SqliteConnection,
     checkout: CheckoutId,
@@ -2426,6 +2606,7 @@ async fn clear_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId) -> R
     sqlx::query!("DELETE FROM deltas WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM delta_chunks WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM family_snapshots WHERE family_id = ?1", family).execute(&mut *tx).await?;
+    sqlx::query!("DELETE FROM family_snapshot_parts WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM family_digests WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM sync_state WHERE family_id = ?1", family).execute(&mut *tx).await?;
     sqlx::query!("DELETE FROM search_pending WHERE family_id = ?1", family).execute(&mut *tx).await?;
@@ -2478,30 +2659,115 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Stores a family's snapshot on `connection`, in a transaction or not.
+/// Stores a family's snapshot on `connection`, in a transaction, its parts
+/// in `files` when it's stored in parts, already written. Says the parts'
+/// files of the one it replaces, to remove once it's committed.
 pub(crate) async fn put_snapshot_in(
     connection: &mut sqlx::SqliteConnection,
     family: FamilyId,
     snapshot: &Snapshot,
-) -> Result<(), StoreError> {
+    files: &[PartFile],
+) -> Result<Vec<PartFile>, StoreError> {
     let family = id_bytes(family.0);
     let covers = i64::try_from(snapshot.covers).unwrap_or(i64::MAX);
+    let whole: &[u8] = if files.is_empty() { &snapshot.data } else { &[] };
+    let replaced = sqlx::query!(r#"SELECT hash, len AS "len!: i64" FROM family_snapshot_parts WHERE family_id = ?"#, family)
+        .fetch_all(&mut *connection)
+        .await?
+        .into_iter()
+        .map(|row| Ok(PartFile { hash: hash_of(&row.hash)?, len: u64::try_from(row.len).unwrap_or_default() }))
+        .collect::<Result<Vec<_>, StoreError>>()?;
     sqlx::query!(
         "INSERT INTO family_snapshots (family_id, format, covers, data) VALUES (?, ?, ?, ?)
              ON CONFLICT (family_id) DO UPDATE SET format = excluded.format, covers = excluded.covers, data = excluded.data",
         family,
         snapshot.format,
         covers,
-        snapshot.data,
+        whole,
     )
     .execute(&mut *connection)
     .await?;
-    Ok(())
+    sqlx::query!("DELETE FROM family_snapshot_parts WHERE family_id = ?", family).execute(&mut *connection).await?;
+    for (at, file) in (0_i64..).zip(files) {
+        let (hash, len) = (file.hash.0.as_slice(), i64::try_from(file.len).unwrap_or(i64::MAX));
+        sqlx::query!("INSERT INTO family_snapshot_parts (family_id, part, hash, len) VALUES (?, ?, ?, ?)", family, at, hash, len)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(replaced)
+}
+
+/// `data` cut at `cuts`, or nothing when there are none.
+fn snapshot_parts<'a>(data: &'a [u8], cuts: &[usize]) -> Result<Vec<&'a [u8]>, StoreError> {
+    if cuts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cuts.is_sorted() || cuts.iter().any(|cut| *cut == 0 || *cut >= data.len()) {
+        return Err(StoreError::Corrupt { what: "snapshot parts" });
+    }
+    let mut parts = Vec::with_capacity(cuts.len() + 1);
+    let mut from = 0;
+    for cut in cuts.iter().copied().chain(std::iter::once(data.len())) {
+        parts.push(&data[from..cut]);
+        from = cut;
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disk_file(n: u64) -> DiskFile {
+        DiskFile {
+            inode: DeltaId::new(ActorId(1), Lamport(n)),
+            hash: Some(BlobHash([u8::try_from(n % 256).expect("a byte"); 32])),
+            size: n,
+            mtime_ns: i64::try_from(n).expect("small"),
+            executable: n.is_multiple_of(2),
+            version: Frontier::default(),
+        }
+    }
+
+    /// A capture's records of its files go in a run of rows a statement, and
+    /// a path again or one no longer recorded keeps its place in the order.
+    #[tokio::test]
+    async fn a_captures_records_are_kept_in_their_order_however_many() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path()).await.expect("opens");
+        let thread = ThreadId(11);
+        store
+            .create_thread(&ThreadRecord {
+                id: thread,
+                family: FamilyId(1),
+                repo_root: PathBuf::from("/repo"),
+                repo: "github.com/u/repo".into(),
+                created_ms: 1,
+                owner: String::new(),
+            })
+            .await
+            .expect("thread");
+        let checkout = store.add_checkout(thread, Path::new("/repo"), ActorId(5), false, 1).await.expect("checkout").id;
+        let names: Vec<String> = (0..1_200).map(|n| format!("src/f{n}.ts")).collect();
+        let files: Vec<(&str, Option<DiskFile>)> =
+            names.iter().zip(0..).map(|(path, n)| (path.as_str(), Some(disk_file(n)))).collect();
+        store.append_captured(FamilyId(1), &[], checkout, &files, &[]).await.expect("stores");
+        let again = [
+            ("src/f1.ts", Some(disk_file(5_001))),
+            ("src/f2.ts", None),
+            ("src/f1.ts", Some(disk_file(5_002))),
+            ("src/f2.ts", Some(disk_file(5_003))),
+            ("src/f3.ts", None),
+        ];
+        store.append_captured(FamilyId(1), &[], checkout, &again, &[]).await.expect("stores");
+        let kept = store.disk_files(checkout).await.expect("reads");
+        assert_eq!(kept.len(), 1_199);
+        assert_eq!(kept["src/f0.ts"], disk_file(0));
+        assert_eq!(kept["src/f1.ts"], disk_file(5_002), "the last record of a path in a batch");
+        assert_eq!(kept["src/f2.ts"], disk_file(5_003), "recorded again after it was removed");
+        assert!(!kept.contains_key("src/f3.ts"));
+        assert_eq!(kept["src/f1199.ts"], disk_file(1_199));
+    }
 
     /// A daemon's sides each read the records again when the count changes
     /// (ADR 0169): counted before its row was there, a write was read too

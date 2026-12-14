@@ -10,6 +10,12 @@ use silt_types::{ActorId, DeltaId, DeltaSpan, Frontier, Lamport};
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct VersionVector(BTreeMap<ActorId, Lamport>);
 
+impl FromIterator<(ActorId, Lamport)> for VersionVector {
+    fn from_iter<I: IntoIterator<Item = (ActorId, Lamport)>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
 impl VersionVector {
     pub fn contains(&self, id: DeltaId) -> bool {
         self.0.get(&id.actor).is_some_and(|max| id.lamport <= *max)

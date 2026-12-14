@@ -932,13 +932,55 @@ async fn relay_room(mut socket: WebSocket, server: &str, token: &str, join: Stri
 /// a socket up after 25 s of quiet (`QUIET_MS` in `web/src/bus.ts`).
 pub(crate) const BEAT: Duration = Duration::from_secs(10);
 
+/// How often at most a socket says the thread listing changed while it keeps
+/// changing (#845).
+const LISTING_SPACED: Duration = Duration::from_millis(250);
+
+/// When a socket last said `threads`, and whether another waits. A large
+/// change's chunks or an import's families announce it many times a second,
+/// and each says only that the listing changed, which a page answers by
+/// reading the whole listing again: the first goes at once, then one a
+/// [`LISTING_SPACED`] at most.
+#[derive(Debug, Default)]
+struct Spacer {
+    sent: Option<tokio::time::Instant>,
+    held: bool,
+}
+
+impl Spacer {
+    /// Whether to send it now; if not, it's sent at [`Spacer::due`].
+    fn offer(&mut self, now: tokio::time::Instant) -> bool {
+        if self.sent.is_some_and(|sent| now < sent + LISTING_SPACED) {
+            self.held = true;
+            return false;
+        }
+        self.sent = Some(now);
+        true
+    }
+
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.sent.filter(|_| self.held).map(|sent| sent + LISTING_SPACED)
+    }
+
+    fn release(&mut self, now: tokio::time::Instant) {
+        self.held = false;
+        self.sent = Some(now);
+    }
+}
+
 async fn serve_events(mut socket: WebSocket, mut bus: broadcast::Receiver<BusEvent>) {
     let mut topics: HashSet<String> = HashSet::new();
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + BEAT, BEAT);
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut listing = Spacer::default();
     loop {
+        let due = listing.due();
         let event = tokio::select! {
             _ = beat.tick() => BusEvent::Beat,
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                listing.release(tokio::time::Instant::now());
+                BusEvent::Threads
+            }
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => {
                     if let Ok(change) = serde_json::from_str::<BusSubscription>(&text) {
@@ -951,6 +993,7 @@ async fn serve_events(mut socket: WebSocket, mut bus: broadcast::Receiver<BusEve
                 Some(Err(_)) | None => return,
             },
             event = bus.recv() => match event {
+                Ok(BusEvent::Threads) if !topics.contains("threads") || !listing.offer(tokio::time::Instant::now()) => continue,
                 Ok(event) if event.topic().is_none_or(|topic| topics.contains(&topic)) => event,
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Lagged(_)) => BusEvent::Lagged,
@@ -3206,7 +3249,10 @@ struct SeenBody {
 }
 
 async fn mr_seen(State(web): State<Web>, Path(mr): Path<String>, Json(body): Json<SeenBody>) -> HttpResponse {
-    ask(&web, Request::MrSeen { mr, path: body.path, seen: body.seen }).await
+    let answer = ask(&web, Request::MrSeen { mr: mr.clone(), path: body.path, seen: body.seen }).await;
+    // Its stats pages carry each file's mark: the next is made from the request shown again.
+    web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(kept, _, _), _| *kept != mr);
+    answer
 }
 
 #[derive(Deserialize, Default)]
@@ -3365,6 +3411,25 @@ async fn thread_search(State(web): State<Web>, Path(thread): Path<String>, Query
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_of_listing_changes_is_said_at_once_then_once_a_spell() {
+        let start = tokio::time::Instant::now();
+        let mut listing = Spacer::default();
+        assert!(listing.offer(start));
+        assert_eq!(listing.due(), None);
+        for ms in [10, 50, 200] {
+            assert!(!listing.offer(start + Duration::from_millis(ms)));
+        }
+        assert_eq!(listing.due(), Some(start + LISTING_SPACED));
+        listing.release(start + LISTING_SPACED);
+        assert_eq!(listing.due(), None);
+        assert!(!listing.offer(start + LISTING_SPACED + Duration::from_millis(1)));
+        listing.release(start + LISTING_SPACED * 2);
+        // After a quiet spell, the next goes at once again.
+        assert!(listing.offer(start + LISTING_SPACED * 4));
+        assert_eq!(listing.due(), None);
+    }
 
     #[tokio::test]
     async fn a_one_time_code_gives_the_token_once() {
