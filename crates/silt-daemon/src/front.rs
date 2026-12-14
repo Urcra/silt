@@ -39,6 +39,7 @@ struct Front {
     /// The program this daemon started from, and that file as it was then,
     /// to tell when an install replaced it.
     exe: Option<(PathBuf, ExeStamp)>,
+    started_ms: i64,
     /// How many agents the web UI started work now, as the core last said.
     working: AtomicUsize,
     /// The program to restart this daemon on once no agent works in it.
@@ -77,8 +78,14 @@ impl Themes {
         self.watch();
         let appearance = crate::theme::appearance(&self.data_dir);
         let motion = text.as_ref().unwrap_or(&appearance.text).motion_attribute();
-        let css = crate::theme::css(&self.data_dir, light, dark, text);
-        serde_json::json!({ "css": css, "mode": appearance.mode, "motion": motion })
+        let bundle = crate::theme::bundle(&self.data_dir, light, dark, text);
+        serde_json::json!({
+            "css": bundle.css,
+            "mode": appearance.mode,
+            "motion": motion,
+            "light_icons": bundle.light_icons,
+            "dark_icons": bundle.dark_icons,
+        })
     }
 
     /// Tells every page when a theme file is saved, so a theme's author sees
@@ -111,6 +118,7 @@ impl FrontDoor {
             listing: Arc::default(),
             themes,
             exe: std::env::current_exe().ok().and_then(|exe| ExeStamp::of(&exe).map(|stamp| (exe, stamp))),
+            started_ms: crate::core::now_ms(),
             working: AtomicUsize::new(0),
             restart_when_idle: Mutex::new(None),
             clones: RwLock::default(),
@@ -169,8 +177,77 @@ impl FrontDoor {
         self.0.restart_when_idle.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
+    /// Drops a restart that waits for agents to finish.
+    pub(crate) fn cancel_restart(&self) {
+        self.take_restart();
+    }
+
+    /// What Settings › Daemons shows of this daemon, with the build an
+    /// install put over its program when that program says it.
+    pub(crate) async fn daemon_view(&self) -> crate::protocol::DaemonView {
+        let build = self.build();
+        let view = crate::protocol::DaemonView {
+            version: silt_update::VERSION.to_owned(),
+            exe: build.exe.map(|exe| exe.display().to_string()),
+            started_ms: self.0.started_ms,
+            replaced: build.replaced,
+            installed: None,
+            working: build.working,
+            restart_waiting: self.restart_wanted(),
+            log: crate::paths::log_path().display().to_string(),
+        };
+        with_installed(view).await
+    }
+
+    /// Restarts the whole daemon from Settings › Daemons, on the program it
+    /// started from as installed now: `silt daemon restart --now` stops
+    /// both its sides and starts the next daemon.
+    pub(crate) fn daemon_restart(&self, now: bool) -> Result<(), CoreError> {
+        let Some(exe) = self.exe().map(Path::to_owned) else {
+            return Err(CoreError::Invalid(
+                "this daemon doesn't know where its program is; `silt daemon restart` restarts it".into(),
+            ));
+        };
+        match restart_plan(now, self.build().working) {
+            RestartPlan::WhenIdle => self.restart_when_idle(exe),
+            RestartPlan::Now => {
+                self.cancel_restart();
+                let mut command = std::process::Command::new(&exe);
+                command.args(["daemon", "restart", "--now"]).current_dir("/").stdin(std::process::Stdio::null());
+                silt_os::spawn_detached(&mut command)?;
+                tracing::info!(exe = %exe.display(), "restarting, as Settings › Daemons asked");
+            }
+        }
+        Ok(())
+    }
+
+    /// Serves the web UI where the daemon before this one did, when it left
+    /// that, so its open pages carry on.
+    pub(crate) async fn resume_web(&self) {
+        let Some(kept) = crate::web::take_kept(&self.0.data_dir) else {
+            return;
+        };
+        if let Err(error) = self.start_web(Some(kept)).await {
+            warn!(%error, "could not serve the web UI where the daemon before did");
+        }
+    }
+
+    /// Leaves the web UI's address for the next daemon, as this one stops.
+    pub(crate) fn keep_web(&self) {
+        if let Some(web) = self.0.web.get()
+            && let Err(error) = crate::web::keep(&self.0.data_dir, web)
+        {
+            warn!(%error, "could not leave the web UI's address for the next daemon");
+        }
+    }
+
     /// The web UI, started if it isn't yet.
     pub(crate) async fn web(&self) -> Result<&WebInfo, CoreError> {
+        self.start_web(None).await
+    }
+
+    /// The web UI, started where `kept` says if it isn't yet.
+    async fn start_web(&self, kept: Option<crate::web::KeptWeb>) -> Result<&WebInfo, CoreError> {
         let front = &self.0;
         let web = front
             .web
@@ -183,8 +260,14 @@ impl FrontDoor {
                     crate::media::prune_previews(&data_dir, store.blobs());
                 })
                 .await;
-                crate::web::start(front.doors.clone(), front.bus.clone(), Arc::clone(&front.listing), Arc::clone(&front.themes))
-                    .await
+                crate::web::start(
+                    front.doors.clone(),
+                    front.bus.clone(),
+                    Arc::clone(&front.listing),
+                    Arc::clone(&front.themes),
+                    kept,
+                )
+                .await
             })
             .await?;
         Ok(web)
@@ -231,6 +314,9 @@ impl FrontDoor {
             request,
             Request::AgentHomes
                 | Request::DaemonBuild
+                | Request::DaemonView
+                | Request::DaemonRestart { .. }
+                | Request::DaemonRestartCancel
                 | Request::LongestEvents { .. }
                 | Request::RestartWhenIdle { .. }
                 | Request::ThemeCss { .. }
@@ -243,6 +329,12 @@ impl FrontDoor {
         match request {
             Request::AgentHomes => Response::ok(agent_homes()),
             Request::DaemonBuild => Response::ok(self.build()),
+            Request::DaemonView => Response::ok(self.daemon_view().await),
+            Request::DaemonRestart { now } => to_response(self.daemon_restart(now)),
+            Request::DaemonRestartCancel => {
+                self.cancel_restart();
+                Response::ok(())
+            }
             Request::LongestEvents { reset } => Response::ok(self.longest_events(reset)),
             Request::RestartWhenIdle { exe } => {
                 self.restart_when_idle(exe);
@@ -281,6 +373,43 @@ impl FrontDoor {
         let mut longest = self.0.longest.lock().unwrap_or_else(PoisonError::into_inner);
         if reset { std::mem::take(&mut *longest) } else { longest.clone() }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartPlan {
+    Now,
+    WhenIdle,
+}
+
+/// Restarting while agents work ends their turns, so it waits for them
+/// unless asked not to.
+fn restart_plan(now: bool, working: usize) -> RestartPlan {
+    if now || working == 0 { RestartPlan::Now } else { RestartPlan::WhenIdle }
+}
+
+/// How long the program installed over this daemon's has to say its
+/// version before the page goes without it.
+const INSTALLED_VERSION_WAIT: Duration = Duration::from_secs(5);
+
+/// `view` with the build installed over this daemon's program, which only
+/// that program can say.
+async fn with_installed(mut view: crate::protocol::DaemonView) -> crate::protocol::DaemonView {
+    let Some(exe) = view.exe.as_ref().filter(|_| view.replaced) else {
+        return view;
+    };
+    let asked = tokio::process::Command::new(exe).arg("--version").stdin(std::process::Stdio::null()).output();
+    view.installed = match tokio::time::timeout(INSTALLED_VERSION_WAIT, asked).await {
+        Ok(Ok(output)) if output.status.success() => version_said(&String::from_utf8_lossy(&output.stdout)),
+        _ => None,
+    };
+    view
+}
+
+/// The version in `silt --version`'s answer, `silt 0.1.0 (a1b2c3d)`.
+fn version_said(answer: &str) -> Option<String> {
+    let version = answer.trim();
+    let version = version.strip_prefix("silt ").unwrap_or(version);
+    (!version.is_empty()).then(|| version.to_owned())
 }
 
 /// Where this daemon looks for agents' sessions: each of
@@ -323,6 +452,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_restart_waits_for_working_agents_unless_asked_not_to() {
+        assert_eq!(restart_plan(false, 0), RestartPlan::Now);
+        assert_eq!(restart_plan(false, 2), RestartPlan::WhenIdle);
+        assert_eq!(restart_plan(true, 2), RestartPlan::Now);
+    }
+
+    #[test]
+    fn the_installed_build_is_what_its_version_says() {
+        assert_eq!(version_said("silt 0.0.1 (95b750e)\n").as_deref(), Some("0.0.1 (95b750e)"));
+        assert_eq!(version_said("  \n"), None);
+    }
+
     #[tokio::test]
     async fn each_sides_longest_event_is_kept_and_told_without_the_core() {
         let door = unanswered().await;
@@ -357,6 +499,19 @@ mod tests {
         asked(front, Request::RestartWhenIdle { exe: PathBuf::from("/new/silt") }).await;
         assert_eq!(front.take_restart(), Some(PathBuf::from("/new/silt")));
         assert!(!front.restart_wanted(), "asked for once");
+    }
+
+    #[tokio::test]
+    async fn a_restart_from_settings_waits_for_working_agents_and_can_be_called_off() {
+        let Unanswered { front, .. } = &unanswered().await;
+        front.told(1, std::iter::empty());
+        asked(front, Request::DaemonRestart { now: false }).await;
+        let view: crate::protocol::DaemonView = serde_json::from_value(asked(front, Request::DaemonView).await).expect("a view");
+        assert_eq!((view.working, view.restart_waiting, view.replaced), (1, true, false));
+        assert_eq!(view.version, silt_update::VERSION);
+
+        asked(front, Request::DaemonRestartCancel).await;
+        assert!(!front.restart_wanted(), "called off");
     }
 
     #[tokio::test]

@@ -3,6 +3,9 @@
 //! daemon and the CLI read the files and enforce what this decides.
 
 mod asks;
+mod computer;
+mod desktop;
+mod dictation;
 mod folders;
 mod judge;
 mod plugins;
@@ -10,11 +13,15 @@ mod policy;
 mod preset;
 mod reach;
 mod record_limit;
+mod research;
 mod sandbox;
 mod seatbelt;
 mod workspace;
 
 pub use asks::{ASKS_AT_ONCE, AskPolicy, AskRefusal};
+pub use computer::{Computer, ComputerProfile, ComputerRules, Desktop, RunComputer};
+pub use desktop::{A11Y_BUS, DESKTOP_BUSES, DesktopPaths, SESSION_BUS, X11_SOCKETS, desktop_plan};
+pub use dictation::{DictationEngine, UnknownEngine, WorkspaceDictation};
 pub use folders::{FolderAnswer, FolderRule, FolderVerdict};
 pub use judge::Judge;
 pub use plugins::{OrgPlugin, OrgPluginRule, PluginPolicy};
@@ -27,9 +34,10 @@ pub use reach::{Backend, Devices, Extra, Network, Reach, SandboxChoice};
 pub use record_limit::{
     BadRecordLimit, MAX_RECORD_LIMIT_MIB, ProjectSettings, ProjectsSettings, RecordLimit, check_record_limit, record_limit,
 };
+pub use research::{RESEARCH_MAX_PARALLEL, ResearchDefaults, ResearchPolicy};
 pub use sandbox::{
-    ALWAYS_BLOCKED, Cidr, ExtraDir, ExtraRepo, Mount, MountKind, PathDir, Relay, RunPaths, SandboxPlan, expand_home, plan,
-    subtract,
+    ALWAYS_BLOCKED, Cidr, ExtraDir, ExtraRepo, HandedFile, Mount, MountKind, PathDir, Relay, RunPaths, SandboxPlan, expand_home,
+    handed_at, handed_refusal, plan, subtract,
 };
 pub use seatbelt::{SeatbeltPaths, profile as seatbelt_profile};
 pub use workspace::{

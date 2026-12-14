@@ -258,6 +258,7 @@ impl Core {
             env: workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect(),
             cwd: run.checkout.clone(),
             mcp: None,
+            computer: None,
             load: None,
             sign_in_first: None,
             memory: None,
@@ -271,6 +272,7 @@ impl Core {
             workspace: workspace.clone(),
             thread: thread.to_string(),
             relayed: Vec::new(),
+            isolated: self.research.role(thread).isolated(),
         });
         if info.id == registry::LOCAL_AGENT {
             start.env.extend(self.local_env(&token).await?);

@@ -105,8 +105,14 @@ pub struct Sandboxed {
     /// Credentials the workspace names whose secret couldn't be had.
     pub missing: Vec<String>,
     /// Why each folder the workspace names and the sandbox doesn't get
-    /// was left out.
+    /// was left out, and each credential handed to the agent.
     pub refused: Vec<String>,
+    /// What's said of each credential the rules expect handed to the agent
+    /// that this machine doesn't have.
+    pub expected: Vec<String>,
+    /// The run's copies of the credentials handed to its agent, to keep
+    /// until it ends (ADR 0170).
+    pub handed: crate::handed::Copies,
 }
 
 /// What answers a sandbox's relay outside it. There are none where the
@@ -256,8 +262,10 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         run_socket: None,
         ssh_agent_socket: lookup("SSH_AUTH_SOCK").map(PathBuf::from),
         extra: run.reach.paths.iter().map(|(path, writable)| extra_dir(path, *writable, home.as_deref())).collect(),
+        handed: Vec::new(),
     };
-    let refused: Vec<String> = paths.extra.iter().filter_map(|dir| paths.extra_refusal(dir)).collect();
+    let mut refused: Vec<String> = paths.extra.iter().filter_map(|dir| paths.extra_refusal(dir)).collect();
+    let Handed { copies, missing: handed_missing, expected } = handed(run, home.as_deref(), &mut paths, &mut refused)?;
     // As for the checkout below: a hooks folder made in the sandbox would
     // be writable there.
     for dir in paths.extra.iter().filter(|dir| dir.writable && paths.extra_refusal(dir).is_none()) {
@@ -315,6 +323,7 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         paths.own_project = state.own;
     }
     let mut plan = silt_workspace::plan(&paths, run.reach);
+    refused.extend(plan.handed_refused.iter().cloned());
     // What plugins keep for the thread and show its agents, read-only, at
     // `/silt/<plugin>`, such as GitHub's mirrors (ADR 0104). Seatbelt can't
     // show a folder under another name, so it waits for the VM backends.
@@ -333,7 +342,8 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
             });
         }
     }
-    let Relays { outside, env: mut extra_env, missing } = relays(run, &mut plan)?;
+    let Relays { outside, env: mut extra_env, mut missing } = relays(run, &mut plan)?;
+    missing.extend(handed_missing);
     extra_env.extend(devices(run, &mut plan));
     if run.seatbelt() {
         // Its own temporary folder, as the machine's `/tmp` can't be swapped.
@@ -369,7 +379,45 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
     let added: Vec<&str> = extra_env.iter().map(|(name, _)| name.as_str()).collect();
     env.retain(|(name, _)| !added.contains(&name.as_str()));
     env.extend(extra_env);
-    Ok(Sandboxed { launcher, env, outside, missing, refused })
+    Ok(Sandboxed { launcher, env, outside, missing, refused, expected, handed: copies })
+}
+
+struct Handed {
+    copies: crate::handed::Copies,
+    missing: Vec<String>,
+    expected: Vec<String>,
+}
+
+/// The credentials handed to the run's agent (ADR 0170), copied for it
+/// where the rules let them in. A plugin's MCP server gets none: what it's
+/// given goes through the gateway.
+fn handed(run: &Run<'_>, home: Option<&Path>, paths: &mut RunPaths, refused: &mut Vec<String>) -> Result<Handed, CoreError> {
+    let mut handed = Handed { copies: crate::handed::Copies::default(), missing: Vec::new(), expected: Vec::new() };
+    if run.gateway_credentials.is_some() {
+        return Ok(handed);
+    }
+    let names: Vec<String> = crate::handed::load(run.data_dir)
+        .into_iter()
+        .filter(|handed| handed.workspace == run.workspace)
+        .map(|handed| handed.name)
+        .collect();
+    if let Some(why) = silt_workspace::handed_refusal(run.reach) {
+        refused.extend(names.iter().map(|name| format!("{name} isn't handed to the agent: {why}")));
+    } else if !names.is_empty() {
+        let placed = crate::handed::place(run.data_dir, run.workspace, run.scratch, home)?;
+        paths.handed = placed.files;
+        refused.extend(placed.refused);
+        handed.copies = placed.copies;
+        handed.missing = placed.missing;
+    }
+    let present: Vec<&str> = names.iter().map(String::as_str).collect();
+    handed.expected = run
+        .reach
+        .missing_handed(&present)
+        .into_iter()
+        .map(|(name, about)| crate::handed::expected_note(name, about, run.workspace))
+        .collect();
+    Ok(handed)
 }
 
 /// What the devices relayed to the run add to its plan, and the variables
@@ -450,9 +498,14 @@ fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relay
     // The agent's own model key goes on at the gateway too, so the sandbox
     // holds a placeholder rather than the key.
     if matches!(run.reach.network, Network::Gateway | Network::Full) {
-        let (model_credentials, model_placeholders) = model_keys(run.agent, &|name| {
+        let (mut model_credentials, mut model_placeholders) = model_keys(run.agent, &|name| {
             run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
         });
+        if model_credentials.is_empty()
+            && let Some((variable, token)) = run.agent.and_then(|agent| crate::kept_sign_ins::kept(run.data_dir, agent))
+        {
+            (model_credentials, model_placeholders) = model_keys(run.agent, &|name| (name == variable).then(|| token.clone()));
+        }
         credentials.extend(model_credentials);
         placeholders.extend(model_placeholders);
     }
@@ -674,7 +727,7 @@ fn silt_program(data_dir: &Path) -> std::io::Result<PathBuf> {
     let named = crate::plugins::capabilities::redirects(data_dir).into_iter().find(|(from, _)| from == "silt");
     match named {
         Some((_, path)) => Ok(PathBuf::from(path)),
-        None => std::env::current_exe(),
+        None => silt_os::current_exe(),
     }
 }
 
@@ -1027,6 +1080,90 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copied).unwrap(), r#"{"mcpServers":{}}"#);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_handed_key_is_the_runs_own_copy_and_only_where_the_rules_let_it_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let data = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let file = |at: &str, text: &str| crate::handed::HandedFile {
+            at: at.into(),
+            source: crate::credentials::Source::Command { argv: vec!["printf".into(), text.into()] },
+        };
+        crate::handed::save(
+            data.path(),
+            &[
+                crate::handed::HandedCredential {
+                    name: "cc-lab-ssh".into(),
+                    workspace: "cc".into(),
+                    files: vec![file("~/.ssh/id_ed25519", "lab key"), file("/silt/handed/lab.conf", "Port 1022")],
+                },
+                crate::handed::HandedCredential {
+                    name: "elsewhere".into(),
+                    workspace: "personal".into(),
+                    files: vec![file("/silt/handed/other", "not this one")],
+                },
+            ],
+        )
+        .unwrap();
+        let policy = silt_workspace::Policy {
+            backend: Some(silt_workspace::Backend::Bubblewrap),
+            expect_handed: [("cc-lab-ssh".to_owned(), "the lab key".to_owned()), ("cc-vpn".to_owned(), "the VPN's".to_owned())]
+                .into(),
+            ..silt_workspace::Policy::default()
+        };
+        let reach = Reach::of(&policy);
+        let scratch = data.path().join("runs/x");
+        let run = Run {
+            data_dir: data.path(),
+            thread: "",
+            agent: None,
+            checkout: checkout.path(),
+            workspace: "cc",
+            scratch: &scratch,
+            reach: &reach,
+            token: "t0k",
+            relayed: Vec::new(),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            read_only: Vec::new(),
+            given: Vec::new(),
+            gateway_credentials: None,
+        };
+        let plan = |scratch: &Path| -> silt_workspace::SandboxPlan {
+            serde_json::from_slice(&std::fs::read(scratch.join("sandbox.json")).unwrap()).unwrap()
+        };
+        let sandboxed = prepare(&run).unwrap();
+        assert!(sandboxed.refused.is_empty() && sandboxed.missing.is_empty(), "{:?}", sandboxed.refused);
+        assert_eq!(sandboxed.expected.len(), 1, "{:?}", sandboxed.expected);
+        assert!(
+            sandboxed.expected[0].contains("cc-vpn handed to the agent (the VPN's)")
+                && sandboxed.expected[0].contains("silt credential hand cc-vpn")
+        );
+        let shown = plan(&scratch);
+        let home = silt_os::home_dir().expect("a home folder");
+        let key = shown.mounts.iter().find(|mount| mount.path == home.join(".ssh/id_ed25519")).expect("the key");
+        assert_eq!(key.kind, MountKind::ReadOnly);
+        let copy = key.source.clone().expect("the run's copy");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"lab key");
+        assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(shown.sees(&home.join(".ssh/id_rsa")), None, "the rest of ~/.ssh stays hidden");
+        assert_eq!(shown.sees(Path::new("/silt/handed/lab.conf")), Some(false));
+        assert_eq!(shown.sees(Path::new("/silt/handed/other")), None, "another workspace's");
+        drop(sandboxed);
+        assert!(!copy.exists(), "gone when the run ends");
+
+        let refusing = Reach::of(&silt_workspace::Policy { refuse: [silt_workspace::Extra::Handed].into(), ..policy.clone() });
+        let sandboxed = prepare(&Run { reach: &refusing, ..run.clone() }).unwrap();
+        assert!(sandboxed.refused.iter().any(|why| why.starts_with("cc-lab-ssh isn't handed")), "{:?}", sandboxed.refused);
+        assert!(sandboxed.expected.is_empty(), "nothing's asked for that would be refused");
+        assert!(!plan(&scratch).mounts.iter().any(|mount| mount.path.starts_with("/silt/handed")));
+
+        let plugin = prepare(&Run { gateway_credentials: Some(Vec::new()), ..run.clone() }).unwrap();
+        assert!(!plan(&scratch).mounts.iter().any(|mount| mount.path.starts_with("/silt/handed")), "never a plugin's server");
+        assert!(plugin.refused.is_empty() && plugin.expected.is_empty());
+    }
+
     #[test]
     fn git_protect_pins_config_hooks_and_commondir() {
         let dir = tempfile::tempdir().unwrap();
@@ -1053,6 +1190,61 @@ mod tests {
         for pinned in [sub.join("commondir"), sub.join("config"), sub.join("hooks")] {
             assert!(protect.contains(&pinned), "{pinned:?} not pinned: {protect:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_sign_in_goes_on_at_the_gateway_unless_the_run_has_a_key() {
+        let data = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let reach = Reach::of(&silt_workspace::Policy {
+            backend: Some(silt_workspace::Backend::Bubblewrap),
+            ..silt_workspace::Policy::default()
+        });
+        let agent = &silt_agents::claude::ClaudeCode;
+        crate::kept_sign_ins::keep(data.path(), agent, "sk-ant-oat01-kept").unwrap();
+        let start = |name: &str, key: Option<(&str, &str)>| {
+            let mut env = vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ("CLAUDE_CONFIG_DIR".to_owned(), claude.path().to_string_lossy().into_owned()),
+            ];
+            env.extend(key.map(|(name, value)| (name.to_owned(), value.to_owned())));
+            let scratch = data.path().join("runs").join(name);
+            let run = Run {
+                data_dir: data.path(),
+                thread: "t1",
+                agent: Some(agent),
+                checkout: checkout.path(),
+                workspace: "default",
+                scratch: &scratch,
+                reach: &reach,
+                token: "t0k",
+                relayed: Vec::new(),
+                env,
+                read_only: Vec::new(),
+                given: Vec::new(),
+                gateway_credentials: None,
+            };
+            let sandboxed = prepare(&run).unwrap();
+            let plan: silt_workspace::SandboxPlan =
+                serde_json::from_slice(&std::fs::read(scratch.join("sandbox.json")).unwrap()).unwrap();
+            (sandboxed, plan)
+        };
+
+        let (kept, plan) = start("kept", None);
+        assert!(kept.env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), PLACEHOLDER.into())), "{:?}", kept.env);
+        assert!(kept.outside.iter().any(|outside| matches!(outside, Outside::Gateway { .. })));
+        assert!(!kept.env.iter().any(|(_, value)| value.contains("sk-ant-oat01-kept")));
+        assert_eq!(
+            plan.sees(&data.path().join("kept-sign-ins").join(silt_agents::claude::AGENT)),
+            None,
+            "the token stays outside"
+        );
+
+        let (keyed, _) = start("keyed", Some(("ANTHROPIC_API_KEY", "sk-key")));
+        assert!(keyed.env.contains(&("ANTHROPIC_API_KEY".into(), PLACEHOLDER.into())));
+        assert!(!keyed.env.iter().any(|(name, _)| name == "CLAUDE_CODE_OAUTH_TOKEN"), "the run's own key wins");
     }
 
     #[cfg(unix)]

@@ -29,7 +29,7 @@ pub mod bindings {
 
 pub use bindings::silt::plugin::{git, http, mcp, reach, sockets, ssh, thread};
 pub use serde_json::{self, Value, json};
-pub use silt_plugin::{Block, Call, Card, Channel, Context, Effect, FileChange, Item, Output, Tone, Tool};
+pub use silt_plugin::{Block, Call, Card, Channel, Context, Effect, FieldValue, FileChange, Item, Output, Tone, Tool};
 
 /// What a plugin implements.
 pub trait Plugin {

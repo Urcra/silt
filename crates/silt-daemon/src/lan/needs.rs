@@ -72,6 +72,10 @@ impl Request {
             | Self::Agents { .. }
             | Self::Askable { .. }
             | Self::Asks
+            | Self::ResearchList
+            | Self::ResearchStatus { .. }
+            | Self::ResearchSearch { .. }
+            | Self::ResearchRole { .. }
             | Self::Blame { .. }
             | Self::Comments { .. }
             | Self::AnchorLines { .. }
@@ -82,6 +86,8 @@ impl Request {
             | Self::ThemeCss { .. }
             | Self::ArtifactSettings { .. }
             | Self::NetworkSettings { .. }
+            | Self::VoiceSettings
+            | Self::DictationPlan { take: false, .. }
             | Self::Storage
             | Self::LargeScans
             | Self::StorageKept
@@ -141,8 +147,12 @@ impl Request {
             | Self::Models { .. }
             | Self::ChatSettings { .. }
             | Self::Update { .. }
+            | Self::DaemonView { .. }
             | Self::Plugins { .. }
             | Self::PluginActivity { .. }
+            | Self::Computer { .. }
+            | Self::ComputerFrame { .. }
+            | Self::HostDesktop { .. }
             | Self::LanPush { .. } => Read,
             Self::AcpAnswer { .. } | Self::AcpReply { .. } | Self::ApprovalAnswer { .. } | Self::EscalationAnswer { .. } => {
                 AnswerPermissions
@@ -160,10 +170,18 @@ impl Request {
             | Self::CommentsSent { .. }
             | Self::MrGuide { .. }
             | Self::PublishArtifact { .. }
-            | Self::SaveEditedVersion { .. } => SendPrompts,
+            | Self::SaveEditedVersion { .. }
+            | Self::ResearchRevise { .. }
+            | Self::ResearchSteer { .. } => SendPrompts,
             // What a sandbox hands over, Docker's root included, is this machine's to give.
+            // A take turns speech into a draft's words, for sending.
+            Self::DictationPlan { take: true, .. } => SendPrompts,
             Self::AgentSandbox { .. } => Machine,
-            Self::AcpStart { options, .. } if options.sandbox.is_some() => Machine,
+            // As is a desktop for the agent, which can reach the person's own.
+            Self::AgentComputer { .. } => Machine,
+            // Only the machine's own UI lets an agent drive its screen.
+            Self::HostAnswer { .. } => Machine,
+            Self::AcpStart { options, .. } if options.sandbox.is_some() || options.computer == Some(true) => Machine,
             Self::AcpStart { .. }
             | Self::AcpStop { .. }
             | Self::AcpStopTask { .. }
@@ -176,7 +194,15 @@ impl Request {
             | Self::AcpSignInCancel { .. }
             | Self::Resume { .. }
             | Self::CloudStart { .. }
-            | Self::CloudSend { .. } => RunAgents,
+            | Self::CloudSend { .. }
+            | Self::ComputerControl { .. }
+            | Self::ComputerInput { .. }
+            | Self::ResearchStart { .. }
+            | Self::ResearchApprove { .. }
+            | Self::ResearchSynthesize { .. }
+            | Self::ResearchRetryWorker { .. }
+            | Self::ResearchStop { .. }
+            | Self::ResearchSaveToRepo { .. } => RunAgents,
             Self::MrShow { .. }
             | Self::MrSeen { .. }
             | Self::FileAt { .. }
@@ -205,6 +231,7 @@ impl Request {
             | Self::ThreadErase { .. }
             | Self::ModelPull { .. }
             | Self::ModelRemove { .. }
+            | Self::ModelSet { .. }
             | Self::ModelSearch { .. }
             | Self::ModelFiles { .. }
             | Self::RuntimePull { .. }
@@ -235,6 +262,10 @@ impl Request {
             | Self::Escalate { .. }
             | Self::AskStop { .. }
             | Self::AskTake { .. }
+            | Self::ResearchMcpStart { .. }
+            | Self::ResearchFetch { .. }
+            | Self::ResearchReadSource { .. }
+            | Self::ResearchNote { .. }
             | Self::SetVisibility { .. }
             | Self::OnServer { .. }
             | Self::PutArtifact { .. }
@@ -244,6 +275,8 @@ impl Request {
             | Self::DuplicateTheme { .. }
             | Self::SetArtifactSettings { .. }
             | Self::SetNetworkSettings { .. }
+            | Self::SetVoiceSettings { .. }
+            | Self::SetVoiceKey { .. }
             | Self::SetMemory { .. }
             | Self::ForgetMemory { .. }
             | Self::MoveMemory { .. }
@@ -261,6 +294,7 @@ impl Request {
             | Self::SetProjectDesignSystem { .. }
             | Self::PluginTools { .. }
             | Self::PluginCall { .. }
+            | Self::ComputerCall { .. }
             | Self::PluginWait { .. }
             | Self::PluginTurn { .. }
             | Self::PluginRemove { .. }
@@ -297,6 +331,7 @@ impl Request {
             | Self::Subfolders { .. }
             | Self::RunRules { .. }
             | Self::SetWorkspaces { .. }
+            | Self::Credentials
             | Self::AssignProject { .. }
             | Self::ProjectHome { .. }
             | Self::SetRecordLimit(_)
@@ -307,6 +342,8 @@ impl Request {
             | Self::DismissLargeScan { .. }
             | Self::WarnAgain { .. }
             | Self::Shutdown { .. }
+            | Self::DaemonRestart { .. }
+            | Self::DaemonRestartCancel { .. }
             | Self::LanStatus { .. }
             | Self::LanTurn { .. }
             | Self::LanPair { .. }

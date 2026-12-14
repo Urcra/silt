@@ -156,10 +156,13 @@ pub enum Extra {
     Docker,
     /// The SSH agent's socket: signs as the person, anywhere.
     SshAgent,
+    /// Credentials the person hands the agent, which it then holds (ADR
+    /// 0170).
+    Handed,
 }
 
 impl Extra {
-    pub const ALL: [Self; 6] = [Self::Ranges, Self::Ports, Self::Paths, Self::Gpu, Self::Docker, Self::SshAgent];
+    pub const ALL: [Self; 7] = [Self::Ranges, Self::Ports, Self::Paths, Self::Gpu, Self::Docker, Self::SshAgent, Self::Handed];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -169,6 +172,7 @@ impl Extra {
             Self::Gpu => "gpu",
             Self::Docker => "docker",
             Self::SshAgent => "ssh_agent",
+            Self::Handed => "handed",
         }
     }
 
@@ -184,6 +188,7 @@ impl Extra {
             Self::Gpu => "The GPU",
             Self::Docker => "Docker",
             Self::SshAgent => "ssh-agent",
+            Self::Handed => "Credentials handed to the agent",
         }
     }
 
@@ -196,6 +201,7 @@ impl Extra {
             Self::Gpu => "the GPU's devices",
             Self::Docker => "root on this machine: the agent could do anything you can",
             Self::SshAgent => "signing as you, with every key loaded, to any host",
+            Self::Handed => "the credentials' files: the agent holds them, and can use them wherever its network reaches",
         }
     }
 }
@@ -224,6 +230,14 @@ pub struct Reach {
     pub ssh_agent: bool,
     /// The agent's own sandbox may run inside Silt's.
     pub nested: bool,
+    /// The credentials the person hands the agent go in (ADR 0170); a rule
+    /// refusing them leaves them out.
+    #[serde(default)]
+    pub handed: bool,
+    /// The handed credentials the rules expect, by name, each with what it
+    /// is and where to get it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect_handed: BTreeMap<String, String>,
 }
 
 impl Reach {
@@ -249,7 +263,20 @@ impl Reach {
             docker: policy.docker && allowed(Extra::Docker),
             ssh_agent: policy.ssh_agent && allowed(Extra::SshAgent),
             nested: !policy.no_nested,
+            handed: allowed(Extra::Handed),
+            expect_handed: if allowed(Extra::Handed) { policy.expect_handed.clone() } else { BTreeMap::new() },
         }
+    }
+
+    /// The handed credentials the rules expect that aren't among `present`,
+    /// each with its description. None while they're refused, as refusing
+    /// wins.
+    pub fn missing_handed<'a>(&'a self, present: &[&str]) -> Vec<(&'a str, &'a str)> {
+        self.expect_handed
+            .iter()
+            .filter(|(name, _)| !present.contains(&name.as_str()))
+            .map(|(name, about)| (name.as_str(), about.as_str()))
+            .collect()
     }
 
     /// One line on what the run reaches, for a terminal's banner.
@@ -420,6 +447,30 @@ mod tests {
         let reach = Reach::of(&held);
         assert_eq!(reach.network, Network::Gateway, "nor its cap");
         assert!(!reach.docker, "nor what it refuses");
+    }
+
+    #[test]
+    fn an_org_expects_handed_credentials_and_its_refusal_wins() {
+        let mine = Policy {
+            expect_handed: BTreeMap::from([
+                ("cc-lab-ssh".to_owned(), "my note".to_owned()),
+                ("own-key".to_owned(), "mine alone".to_owned()),
+            ]),
+            ..Policy::default()
+        };
+        let org = Policy {
+            expect_handed: BTreeMap::from([("cc-lab-ssh".to_owned(), "the shared labgrid key".to_owned())]),
+            ..Policy::default()
+        };
+        let reach = Reach::of(&mine.stricter(&org));
+        assert!(reach.handed);
+        assert_eq!(reach.missing_handed(&["own-key"]), [("cc-lab-ssh", "the shared labgrid key")], "the org's description holds");
+        assert!(reach.missing_handed(&["own-key", "cc-lab-ssh"]).is_empty());
+
+        let refusing = Policy { refuse: BTreeSet::from([Extra::Handed]), ..Policy::default() };
+        let reach = Reach::of(&mine.stricter(&org).stricter(&refusing));
+        assert!(!reach.handed, "a refusal holds whoever expects them");
+        assert!(reach.missing_handed(&[]).is_empty(), "nothing is asked for that would be refused");
     }
 
     #[test]

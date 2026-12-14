@@ -10,6 +10,7 @@ use apollo_parser::cst;
 use serde_json::Value;
 
 use crate::data::{DataClass, Finding, names_class};
+use crate::graphql::{Classified, OperationKind};
 
 /// The introspection query a plugin runs to learn its API's schema.
 pub const INTROSPECTION: &str = "query SiltIntrospection { __schema { queryType { name } mutationType { name } \
@@ -64,6 +65,34 @@ impl Schema {
             subscription: root("subscriptionType"),
             types,
         })
+    }
+
+    /// The root fields an operation of `kind` may select, in order; none
+    /// when the schema has no root type for it.
+    pub fn roots(&self, kind: OperationKind) -> Vec<String> {
+        let root = match kind {
+            OperationKind::Query => Some(&self.query),
+            OperationKind::Mutation => self.mutation.as_ref(),
+            OperationKind::Subscription => self.subscription.as_ref(),
+        };
+        root.and_then(|name| self.types.get(name)).map(|fields| fields.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Refuses a request whose mutations or subscriptions select a root
+    /// field the schema doesn't have, rather than matching rules on a name
+    /// the API doesn't know.
+    pub fn check_changes(&self, classified: &Classified) -> Result<(), String> {
+        for (kind, names) in classified.roots.iter().filter(|(kind, _)| **kind != OperationKind::Query) {
+            let known = self.roots(*kind);
+            let what = if *kind == OperationKind::Mutation { "mutation" } else { "subscription" };
+            if known.is_empty() {
+                return Err(format!("the schema Silt knows has no {what}s"));
+            }
+            if let Some(name) = names.iter().find(|name| !known.contains(name)) {
+                return Err(format!("the schema Silt knows has no {what} {name}; fetch it again if the API changed"));
+            }
+        }
+        Ok(())
     }
 
     /// Whether values of type `name` carry `class`: its name says so, or
@@ -253,5 +282,17 @@ mod tests {
     fn what_the_schema_doesnt_know_is_refused() {
         let error = schema().finding(DataClass::Location, "{ vehicle { secretField } }").unwrap_err();
         assert!(error.contains("no field secretField"), "{error}");
+    }
+
+    #[test]
+    fn a_change_to_a_root_field_the_schema_lacks_is_refused() {
+        let schema = schema();
+        assert_eq!(schema.roots(OperationKind::Mutation), vec!["setOta".to_owned()]);
+        assert!(schema.roots(OperationKind::Subscription).is_empty());
+        let check = |document: &str| schema.check_changes(&crate::classify(document).unwrap());
+        assert!(check("mutation addDebugCommands { a: setOta { id } }").is_ok());
+        assert!(check("{ anything }").is_ok(), "reads are checked by the data rules, if any");
+        assert!(check("mutation { setOta { id } dropAll }").unwrap_err().contains("no mutation dropAll"));
+        assert!(check("subscription { trips { id } }").unwrap_err().contains("no subscriptions"));
     }
 }

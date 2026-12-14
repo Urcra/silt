@@ -19,6 +19,7 @@ use crate::core::{Core, CoreError, Event, now_ms, to_response};
 use crate::homes::Home;
 use crate::protocol::{BusEvent, FoundFolder, FoundSessions, ImportCandidate, ImportedThread, Response, Sent, error_chain};
 use crate::remote::Remote;
+use crate::screenshots::{Keeping, this_machine};
 use crate::sessions::{ReadLine, agent_author, read_line, resolve_agent};
 use crate::views::FamilyFold;
 
@@ -235,6 +236,7 @@ impl Core {
             store: self.store.clone(),
             log: self.log.clone(),
             redactor: self.redactor.clone(),
+            screenshots: self.screenshot_rules(),
         }))
     }
 
@@ -482,6 +484,7 @@ struct Job {
     store: Store,
     log: crate::log_hub::LogHub,
     redactor: Redactor,
+    screenshots: crate::workspaces::ScreenshotRules,
 }
 
 /// A session's family, made and stored.
@@ -515,11 +518,15 @@ impl Job {
     /// Its family is new, and nothing else knows its ids until the core
     /// takes it in, so nothing else writes to it meanwhile.
     async fn run(self) -> Result<Built, CoreError> {
-        let Self { agent, candidate, thread, family: family_id, actor, by, store, log, redactor } = self;
+        let Self { agent, candidate, thread, family: family_id, actor, by, store, log, redactor, screenshots } = self;
         let place = {
             let candidate = candidate.clone();
             tokio::task::spawn_blocking(move || place_of(&candidate)).await??
         };
+        // Imported families start at home here, so a screenshot kept names
+        // this machine as capture does (ADR 0161).
+        let keeping = (!screenshots.sync(&place.project, place.clone_root.as_deref()))
+            .then(|| Keeping { blobs: store.blobs().clone(), machine: this_machine() });
         // Exported before anything is stored, so a session that can't be
         // leaves nothing behind and is offered again.
         let snapshot = if agent.capture() == Capture::Snapshot {
@@ -536,7 +543,7 @@ impl Job {
             let candidate = candidate.clone();
             let (base, cwd, checkout_root, started) = (place.base, place.cwd.clone(), place.checkout_root.clone(), place.started);
             tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
-                let mut building = Building::new(agent, &candidate, thread, actor, started);
+                let mut building = Building::new(agent, &candidate, thread, actor, started, keeping);
                 building.genesis(base)?;
                 building.session_started(&candidate, &cwd, &checkout_root)?;
                 let lines = building.read(&candidate, snapshot)?;
@@ -647,10 +654,20 @@ struct Building {
     time: i64,
     /// Whether the session's own files were read, rather than an export.
     read_files: bool,
+    /// Where its computer screenshots are kept, unless its workspace syncs
+    /// them.
+    keeping: Option<Keeping>,
 }
 
 impl Building {
-    fn new(agent: &'static dyn Agent, candidate: &ImportCandidate, thread: ThreadId, actor: ActorId, started: i64) -> Self {
+    fn new(
+        agent: &'static dyn Agent,
+        candidate: &ImportCandidate,
+        thread: ThreadId,
+        actor: ActorId,
+        started: i64,
+        keeping: Option<Keeping>,
+    ) -> Self {
         Self {
             agent,
             reference: SessionRef { agent: agent.id().to_owned(), id: candidate.id.clone() },
@@ -661,6 +678,7 @@ impl Building {
             fold: FamilyFold::default(),
             time: started,
             read_files: false,
+            keeping,
         }
     }
 
@@ -720,6 +738,10 @@ impl Building {
         let mut reader = self.agent.reader();
         for line in lines {
             self.time = silt_agents::record_time(&line).unwrap_or(self.time);
+            let line = match &self.keeping {
+                Some(keeping) => keeping.keep(&self.reference, line, self.family.log())?,
+                None => line,
+            };
             let ReadLine { op, texts, marks, .. } = read_line(self.agent, reader.as_mut(), &self.reference, key, line);
             self.stage(op, texts)?;
             for mark in marks {

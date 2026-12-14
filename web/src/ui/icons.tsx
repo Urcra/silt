@@ -1,6 +1,12 @@
-// One inline-SVG icon set: 16 px, 1.4 stroke, drawn in the current color.
+// One inline-SVG icon set: 16 px, drawn in the current color. Themes can pick
+// the built-in `nous`, `hud` or `sharp` style, stroke weight, and per-icon SVG
+// path overrides (ADR 0174).
 
 import type { ReactNode, SVGProps } from 'react'
+import type { ThemeIconsView } from '../api.generated'
+import { cx } from './cx'
+import { useActiveIcons } from './iconTheme'
+import { HUD_PATHS } from './iconsHud'
 
 const PATHS = {
   thread: <path d="M3 4h10M3 8h10M3 12h6" />,
@@ -25,6 +31,12 @@ const PATHS = {
     <>
       <circle cx="7" cy="7" r="4" />
       <path d="m10 10 3.5 3.5" />
+    </>
+  ),
+  compass: (
+    <>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="m10.6 5.4-1.5 3.7-3.7 1.5 1.5-3.7z" />
     </>
   ),
   agent: (
@@ -81,6 +93,8 @@ const PATHS = {
     </>
   ),
   laptop: <path d="M3.5 3.5h9v6.5h-9zM1.5 12.5h13" />,
+  /** Computer use (ADR 0161), never a machine: those are `monitor` and `laptop`. */
+  pointer: <path d="M4 2.5v10l2.6-2.3 1.8 3.8 1.6-.7-1.8-3.8h3.6z" />,
   phone: <path d="M5 1.5h6v13H5zM7.5 12.5h1" />,
   cloud: <path d="M4.5 12.5h7.25a2.75 2.75 0 0 0 .4-5.47A4 4 0 0 0 4.4 6.6 3 3 0 0 0 4.5 12.5z" />,
   clock: (
@@ -168,7 +182,30 @@ const PATHS = {
 export type IconName = keyof typeof PATHS
 
 /** Decoration unless `label` names it. */
-export function Icon({ name, label, ...props }: { name: IconName; label?: string } & SVGProps<SVGSVGElement>) {
+export function Icon({
+  name,
+  label,
+  className,
+  themeIcons,
+  ...props
+}: { name: IconName; label?: string; themeIcons?: ThemeIconsView } & SVGProps<SVGSVGElement>) {
+  const active = useActiveIcons()
+  const icons = themeIcons ?? active
+  const custom = icons.overrides?.[name]
+  const glyph =
+    custom && custom.length > 0 ? (
+      <>
+        {custom.map((d, index) => (
+          <path key={index} d={d} />
+        ))}
+      </>
+    ) : icons.style === 'hud' ? (
+      HUD_PATHS[name]
+    ) : (
+      PATHS[name]
+    )
+  const stroke = themeIcons ? (themeIcons.stroke === 'thin' ? 1.15 : themeIcons.stroke === 'bold' ? 1.75 : 1.4) : undefined
+  const sharp = themeIcons ? themeIcons.style === 'hud' || themeIcons.style === 'sharp' : undefined
   return (
     <svg
       width="16"
@@ -176,15 +213,16 @@ export function Icon({ name, label, ...props }: { name: IconName; label?: string
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.4"
-      strokeLinecap="round"
-      strokeLinejoin="round"
+      strokeWidth={stroke ?? 1.4}
+      strokeLinecap={sharp === undefined ? 'round' : sharp ? 'square' : 'round'}
+      strokeLinejoin={sharp === undefined ? 'round' : sharp ? 'miter' : 'round'}
+      className={cx(!themeIcons && 'silt-icon', className)}
       aria-hidden={label ? undefined : true}
       role={label ? 'img' : undefined}
       aria-label={label}
       {...props}
     >
-      {PATHS[name]}
+      {glyph}
     </svg>
   )
 }

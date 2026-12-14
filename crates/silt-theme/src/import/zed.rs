@@ -101,7 +101,18 @@ pub(super) fn import(value: &Value, options: &Options) -> Result<Imported, Impor
             continue;
         }
         let syntax = syntax(style.and_then(|style| style.get("syntax")).and_then(Value::as_object));
-        themes.push(Theme { id, name: theme_name, appearance, colors, syntax, fonts: Fonts::default(), radii: Radii::default() });
+        themes.push(Theme {
+            id,
+            name: theme_name,
+            appearance,
+            colors,
+            syntax,
+            fonts: Fonts::default(),
+            radii: Radii::default(),
+            effects: crate::style::Effects::default(),
+            chrome: crate::style::Chrome::default(),
+            icons: crate::style::Icons::default(),
+        });
     }
     if entries.iter().any(|entry| entry.pointer("/style/players").is_some()) {
         ignored.push("players (Silt's collaborators take colours of their own)".to_owned());

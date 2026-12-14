@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use silt_gateway::{Ca, Credential, Gateway, GraphqlRule, Rules};
+use silt_gateway::{Ca, Changes, Credential, Gateway, GraphqlRule, Rules};
 use silt_workspace::Network;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,7 +19,7 @@ async fn echo_server() -> (u16, rustls::pki_types::CertificateDer<'static>) {
     let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap().self_signed(&key).unwrap();
     let der = certificate.der().clone();
     let private = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -92,7 +92,7 @@ async fn sent(gateway: u16, ca: &Ca, port: u16, request: hyper::Request<Full<Byt
     assert!(said.starts_with("HTTP/1.1 200"), "{said}");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(rustls::pki_types::pem::PemObject::from_pem_slice(ca.pem().as_bytes()).unwrap()).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -161,7 +161,20 @@ async fn graphql_straight_to_an_api_reads_but_changes_and_location_are_refused()
         graphql: vec![GraphqlRule {
             host: "localhost".into(),
             path: "/graphql".into(),
-            changes: false,
+            changes: Changes {
+                action: silt_plugin::ActionSpec {
+                    id: "mutate".into(),
+                    label: "Mutate".into(),
+                    description: String::new(),
+                    kind: silt_plugin::ActionKind::Change,
+                    default: silt_plugin::Rule::Ask,
+                    once: false,
+                    fields: vec!["environment".into(), "root_field".into()],
+                },
+                trusted: true,
+                rules: silt_plugin::Rules::default(),
+                environment: "staging".into(),
+            },
             data: vec![silt_access::DataClass::Location],
             schema: None,
             plugin: "fleet-api".into(),

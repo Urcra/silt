@@ -167,7 +167,16 @@ fn limits() -> Limits {
 /// The image's width and height as shown, with its orientation applied,
 /// read from its header alone; `None` for anything else.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    shown_dimensions(ImageReader::open(path).ok()?)
+}
+
+/// [`dimensions`] of an image in memory.
+pub fn dimensions_of(bytes: &[u8]) -> Option<(u32, u32)> {
+    shown_dimensions(ImageReader::new(std::io::Cursor::new(bytes)))
+}
+
+fn shown_dimensions<R: std::io::BufRead + Seek>(reader: ImageReader<R>) -> Option<(u32, u32)> {
+    let reader = reader.with_guessed_format().ok()?;
     let mut decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
     let turned = decoder.orientation().is_ok_and(|orientation| {
@@ -182,6 +191,11 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
 /// animation is what people see; SVGs and videos aren't decoded here.
 pub fn previews(path: &Path) -> Result<Previewed, MediaError> {
     previews_of(BufReader::new(std::fs::File::open(path)?), &PREVIEW_EDGES)
+}
+
+/// [`previews`] of an image held in memory, as a tool's output gives one.
+pub fn previews_in(bytes: &[u8]) -> Result<Previewed, MediaError> {
+    previews_of(std::io::Cursor::new(bytes), &PREVIEW_EDGES)
 }
 
 /// [`previews`] for one edge of the image `reader` gives, as a file page
@@ -323,7 +337,7 @@ mod tests {
     fn a_middling_image_gets_one_and_a_small_one_none() {
         let made = previews_of(Cursor::new(png(1500, 400, false)), &PREVIEW_EDGES).expect("previews");
         assert_eq!(made.previews.iter().map(|preview| preview.edge).collect::<Vec<_>>(), [960]);
-        assert!(previews_of(Cursor::new(png(600, 400, false)), &PREVIEW_EDGES).expect("small").previews.is_empty());
+        assert!(previews_in(&png(600, 400, false)).expect("small").previews.is_empty());
     }
 
     #[test]

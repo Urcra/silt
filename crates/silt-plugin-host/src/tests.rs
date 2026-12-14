@@ -72,7 +72,7 @@ fn a_change_sends_only_what_was_approved() {
     let world = world(Limits::default());
     let loaded = world.host.load(Manifest::parse(MANIFEST).unwrap(), &probe(), &world.env.granted).unwrap();
     let prepared = world.host.prepare(&loaded, &world.env, "change", &json!({"name": "ada"}), &context()).unwrap();
-    assert_eq!(prepared.fields.get("name").map(String::as_str), Some("ada"));
+    assert_eq!(prepared.fields.get("name").and_then(silt_plugin::FieldValue::as_one), Some("ada"));
     assert!(prepared.card.title.contains("was green"), "it looked while preparing: {}", prepared.card.title);
     let Effect::Http { body_sha256, .. } = &prepared.effects[0] else { panic!("{:?}", prepared.effects) };
     assert_eq!(body_sha256.as_deref(), Some(silt_plugin::sha256_hex(br#"{"name":"ada"}"#).as_str()));
