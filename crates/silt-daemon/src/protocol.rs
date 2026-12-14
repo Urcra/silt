@@ -1441,6 +1441,17 @@ pub enum Request {
         clone: PathBuf,
         task: String,
     },
+    /// Starts an Antigravity Remote Agents conversation for `clone` with
+    /// `task` as its first prompt, in the remote `project` named, a new one,
+    /// or the machine's own (ADR 0216).
+    AntigravityRemoteStart {
+        clone: PathBuf,
+        task: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        new_project: bool,
+    },
     /// A cloud session this daemon started; sent by the start itself.
     CloudLaunched {
         launch: CloudLaunch,
@@ -3900,17 +3911,38 @@ pub struct CloneInfo {
     pub path: PathBuf,
 }
 
-/// A cloud session this daemon started (ADR 0040).
+/// Whose cloud a launch runs in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudAgent {
+    /// Claude Code on the web (ADR 0040).
+    #[default]
+    Claude,
+    /// Antigravity Remote Agents (ADR 0216).
+    Antigravity,
+}
+
+/// A cloud session this daemon started (ADR 0040, ADR 0216).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct CloudLaunch {
-    /// As claude.ai names it.
+    #[serde(default)]
+    pub agent: CloudAgent,
+    /// As the vendor names it: a claude.ai session, an agy conversation.
     pub id: String,
-    pub url: String,
+    /// Where it's seen on the web, when Silt knows.
+    pub url: Option<String>,
+    /// What the person runs to continue it in their own terminal.
+    #[serde(default)]
+    pub resume: Option<String>,
+    /// The vendor's own project it runs in, when one was named.
+    #[serde(default)]
+    pub project: Option<String>,
     pub repo: String,
     pub task: String,
     pub started_ms: i64,
-    /// What claude warned about while starting it.
+    /// What the CLI warned about while starting it.
     pub warnings: Vec<String>,
     /// The thread recording it, once one does.
     pub thread: Option<String>,
@@ -4200,6 +4232,7 @@ mod tests {
             crate::plugins::RelayView::decl(&config),
             BusSubscription::decl(&config),
             CloneInfo::decl(&config),
+            CloudAgent::decl(&config),
             CloudLaunch::decl(&config),
             CommentLocation::decl(&config),
             LineSpan::decl(&config),

@@ -150,7 +150,7 @@ fn warnings_in(screen: &str) -> Vec<String> {
 }
 
 /// The terminal's last lines, as text.
-fn tail(output: &[u8]) -> String {
+pub(crate) fn tail(output: &[u8]) -> String {
     let screen = plain(&String::from_utf8_lossy(output));
     let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")

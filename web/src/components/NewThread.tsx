@@ -37,7 +37,8 @@ import { useHeldSend } from '../heldSend'
 import { AttachedFiles } from './Attachments'
 import { ChipSelect } from './ChipSelect'
 import { UsageRing } from './UsageRing'
-import { CloudLaunches } from './Cloud'
+import { type CloudChoice, NO_CLOUD_CHOICE, cloudSays, cloudStart } from '../cloud'
+import { CloudLaunches, CloudPicker, CloudStarting } from './Cloud'
 import { ImportOffer } from './ImportOffer'
 import { hosted } from '../served'
 import { type Backend, newThreadOn, useBackends, useListings, useMachinesView } from '../desktop'
@@ -71,16 +72,24 @@ type Where = 'local' | 'worktree' | 'cloud'
 
 const WHERE: { id: Where; label: string; says: string }[] = [
   { id: 'local', label: 'Local', says: 'In your clone, on this machine' },
-  { id: 'worktree', label: 'Worktree', says: 'A checkout of its own; your clone stays as it is' },
-  { id: 'cloud', label: 'Cloud', says: 'A Claude Code cloud session, picked up from anywhere' },
+  {
+    id: 'worktree',
+    label: 'Worktree',
+    says: 'A checkout of its own; your clone stays as it is',
+  },
+  {
+    id: 'cloud',
+    label: 'Cloud',
+    says: "A session in Claude Code's or Antigravity's cloud, picked up from anywhere",
+  },
 ]
 
-function whereSays(where: Where, clone: string, base: string, device: string | null): string {
+function whereSays(where: Where, clone: string, base: string, device: string | null, cloud: CloudChoice): string {
   if (where === 'local')
     return `Works in your clone at ${shortPath(clone)}${device ? ` on ${device}` : ''}; edits land in your working tree.`
   if (where === 'worktree')
     return `Gets its own checkout under .silt/checkouts${base ? ` from ${base}` : ''}; your clone stays as it is. Bring it back with a merge request.`
-  return "Runs claude --cloud from the project's GitHub remote with your own sign-in; it records into a thread here."
+  return cloudSays(cloud)
 }
 
 type PickTab = NonNullable<NewThreadSearch['pick']>
@@ -426,7 +435,11 @@ function ProjectPicker({
 }) {
   const queries = useQueryClient()
   const [tab, setTab] = useState<PickTab>(opening ?? 'projects')
-  const found = useQuery({ queryKey: keys.found, queryFn: api.found, enabled: tab === 'folder' })
+  const found = useQuery({
+    queryKey: keys.found,
+    queryFn: api.found,
+    enabled: tab === 'folder',
+  })
   const elsewhere = projects.filter((project) => !project.clone)
   const chosen = clones.find((clone) => clone.path === value)
   const added = (path: string, close: () => void) => {
@@ -469,7 +482,10 @@ function ProjectPicker({
               { id: 'new' as const, label: 'New' },
               { id: 'folder' as const, label: 'Folder' },
               { id: 'clone' as const, label: 'Clone' },
-              { id: 'workspace' as const, label: `In your workspace${elsewhere.length ? ` · ${elsewhere.length}` : ''}` },
+              {
+                id: 'workspace' as const,
+                label: `In your workspace${elsewhere.length ? ` · ${elsewhere.length}` : ''}`,
+              },
             ]}
             value={tab}
             onChange={setTab}
@@ -714,7 +730,10 @@ export function NewThread() {
   const navigate = useNavigate()
   const choices = useQuery({ queryKey: keys.agents, queryFn: api.agents })
   const status = useQuery({ queryKey: keys.status, queryFn: api.status })
-  const projectsQuery = useQuery({ queryKey: keys.projects, queryFn: api.projects })
+  const projectsQuery = useQuery({
+    queryKey: keys.projects,
+    queryFn: api.projects,
+  })
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
   const clones = choices.data?.clones ?? []
   const known = (path: string | undefined) => (path && clones.some((clone) => clone.path === path) ? path : undefined)
@@ -749,18 +768,30 @@ export function NewThread() {
   useEffect(() => {
     if (search.draft === undefined) return
     if (search.draft) setPrompt(search.draft)
-    void navigate({ to: '.', search: { ...search, draft: undefined }, replace: true })
+    void navigate({
+      to: '.',
+      search: { ...search, draft: undefined },
+      replace: true,
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search.draft])
   const [drafts, setDrafts] = useState(() => stored<Draft[]>(DRAFTS_KEY, []))
   const [error, setError] = useState<string>()
   const [starting, setStarting] = useState(false)
+  const [cloud, setCloud] = useState<CloudChoice>(NO_CLOUD_CHOICE)
   const agents = choices.data?.agents ?? []
   // The project's workspace, whose rules grey out what the daemon would refuse (ADR 0065).
-  const workspacesQuery = useQuery({ queryKey: keys.workspaces, queryFn: api.workspaces, enabled: !hosted() })
+  const workspacesQuery = useQuery({
+    queryKey: keys.workspaces,
+    queryFn: api.workspaces,
+    enabled: !hosted(),
+  })
   const workspace = workspaceOf(workspacesQuery.data, repo, defaults?.workspace)
   // The new thread's own choice of Silt's sandbox, for the workspace it was made in (ADR 0140).
-  const [sandboxFor, setSandboxFor] = useState<{ workspace: string; choice: SandboxChoice | null }>()
+  const [sandboxFor, setSandboxFor] = useState<{
+    workspace: string
+    choice: SandboxChoice | null
+  }>()
   const [deepResearch, setDeepResearch] = useState<DeepResearchConfig | null>(null)
   const sandbox = sandboxFor && sandboxFor.workspace === workspace?.workspace.id ? sandboxFor.choice : null
   // Computer use, for the workspace it was added in, while its rules allow it (ADR 0161).
@@ -847,9 +878,11 @@ export function NewThread() {
     }
     if (chosenWhere === 'cloud') {
       if (!prompt.trim()) return setError('Describe the task for the cloud session.')
+      if (cloud.on === 'antigravity' && cloud.project === 'named' && !cloud.name.trim())
+        return setError('Name the remote project, or pick another.')
+      setError(undefined)
       setStarting(true)
-      api
-        .cloudStart(project, prompt.trim())
+      cloudStart(cloud, project, prompt.trim())
         .then(
           (launch) => {
             toast(
@@ -1040,7 +1073,13 @@ export function NewThread() {
                     <SandboxChip
                       workspace={workspace}
                       choice={sandbox}
-                      onChoice={(choice) => workspace && setSandboxFor({ workspace: workspace.workspace.id, choice })}
+                      onChoice={(choice) =>
+                        workspace &&
+                        setSandboxFor({
+                          workspace: workspace.workspace.id,
+                          choice,
+                        })
+                      }
                     />
                   )}
                   {agents.length > 0 && (
@@ -1079,7 +1118,14 @@ export function NewThread() {
                     refused={refusedPreset}
                     own={
                       own.length > 0
-                        ? { agent, name: agentName, modes: own, mode: inOwn, onMode: chooseMode, refused: refusedOwn }
+                        ? {
+                            agent,
+                            name: agentName,
+                            modes: own,
+                            mode: inOwn,
+                            onMode: chooseMode,
+                            refused: refusedOwn,
+                          }
                         : undefined
                     }
                   />
@@ -1125,7 +1171,12 @@ export function NewThread() {
                       divided: true,
                     },
                   ]),
-              { label: 'Save as a draft', icon: 'edit' as const, onSelect: saveDraft, disabled: !prompt.trim() },
+              {
+                label: 'Save as a draft',
+                icon: 'edit' as const,
+                onSelect: saveDraft,
+                disabled: !prompt.trim(),
+              },
             ]}
           />
           <div className="mt-2.5 flex flex-wrap items-center gap-2 px-0.5">
@@ -1151,6 +1202,7 @@ export function NewThread() {
                 </button>
               ))}
             </div>
+            {chosenWhere === 'cloud' && <CloudPicker value={cloud} onChange={setCloud} />}
             {chosenWhere === 'worktree' && (
               <ChipSelect
                 label="base branch"
@@ -1161,14 +1213,18 @@ export function NewThread() {
                 onChange={setBase}
                 options={[
                   { id: '', name: 'current checkout' },
-                  ...(branches.data ?? []).map((branch) => ({ id: branch, name: branch })),
+                  ...(branches.data ?? []).map((branch) => ({
+                    id: branch,
+                    name: branch,
+                  })),
                 ]}
               />
             )}
           </div>
           <p className="mt-2 px-0.5 text-xs text-fg-2">
-            {whereSays(chosenWhere, clone?.path ?? '', base, chosenWhere !== 'cloud' && devices > 0 ? device : null)}
+            {whereSays(chosenWhere, clone?.path ?? '', base, chosenWhere !== 'cloud' && devices > 0 ? device : null, cloud)}
           </p>
+          {chosenWhere === 'cloud' && starting && <CloudStarting choice={cloud} />}
           {noGit && <p className="mt-1 px-0.5 text-xs text-fg-2">No git here, so threads work in the folder itself.</p>}
           {workspace && (workspacesQuery.data?.saved || rulesLine(workspace.effective)) && <WorkspaceLine view={workspace} />}
           {choices.isSuccess && agents.length === 0 && chosenWhere !== 'cloud' && (
