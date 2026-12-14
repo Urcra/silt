@@ -1,5 +1,6 @@
-//! The agent's own log of the session its ACP adapter runs, read for what
-//! ACP doesn't say:
+//! The agent's own log of the session its ACP adapter runs (Claude Code's,
+//! Copilot's, Codex's, Qudiks' and Antigravity's), read for what ACP
+//! doesn't say:
 //! - compactions, which ACP has no update for;
 //! - Claude Code's ends of commands left in the background: its adapter
 //!   reports only those of the Bash tool, not of PowerShell's, so one
@@ -20,6 +21,12 @@ enum Log {
     Claude,
     /// Copilot's `events.jsonl`.
     Copilot,
+    /// Codex's rollout.
+    Codex,
+    /// Qudiks' rollout, as Codex's in its own home.
+    Qudiks,
+    /// Antigravity's `transcript_full.jsonl`.
+    Antigravity,
 }
 
 #[derive(Debug, Clone)]
@@ -49,9 +56,13 @@ impl Transcript {
         let log = match agent {
             registry::CLAUDE_AGENT => Log::Claude,
             registry::COPILOT_AGENT => Log::Copilot,
+            registry::CODEX_AGENT => Log::Codex,
+            registry::QUDIKS_AGENT => Log::Qudiks,
+            registry::ANTIGRAVITY_AGENT => Log::Antigravity,
             _ => return None,
         };
-        let path = find(log, cwd, session);
+        // A session loaded may be of any day.
+        let path = find(log, cwd, session, None);
         let read = path.as_deref().and_then(|path| std::fs::metadata(path).ok()).map_or(0, |metadata| metadata.len());
         Some(Self { log, session: session.to_owned(), path, read })
     }
@@ -59,12 +70,13 @@ impl Transcript {
     /// What it said since last read. It reads files, so it blocks.
     pub(super) fn read(&mut self, cwd: &Path) -> io::Result<Told> {
         if self.path.is_none() {
-            self.path = find(self.log, cwd, &self.session);
+            // A rollout not found when the session opened is a new one's, written since.
+            self.path = find(self.log, cwd, &self.session, Some(crate::core::now_ms()));
         }
         let Some(path) = &self.path else { return Ok(Told::default()) };
         let mut file = match File::open(path) {
             Ok(file) => file,
-            // Copilot's is named before it's written.
+            // Copilot's and Antigravity's are named before they're written.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Told::default()),
             Err(error) => return Err(error),
         };
@@ -83,14 +95,21 @@ impl Transcript {
                 Told { ended: silt_agents::claude::tasks_ended(&lines), compactions: silt_agents::claude::compactions(&lines) }
             }
             Log::Copilot => Told { ended: Vec::new(), compactions: silt_agents::copilot::compactions(&lines) },
+            Log::Codex | Log::Qudiks => Told { ended: Vec::new(), compactions: silt_agents::codex::compactions(&lines) },
+            Log::Antigravity => Told { ended: Vec::new(), compactions: silt_agents::antigravity::compactions(&lines) },
         })
     }
 }
 
-fn find(log: Log, cwd: &Path, session: &str) -> Option<PathBuf> {
+/// Where `log` is, looking for a rollout only among the days from
+/// `since_ms` on where it's given.
+fn find(log: Log, cwd: &Path, session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
     match log {
         Log::Claude => silt_agents::claude::transcript_of(cwd, session),
         Log::Copilot => silt_agents::copilot::events_of(cwd, session),
+        Log::Codex => silt_agents::codex::rollout_of(cwd, session, since_ms),
+        Log::Qudiks => silt_agents::qudiks::rollout_of(cwd, session, since_ms),
+        Log::Antigravity => silt_agents::antigravity::transcript_of(session),
     }
 }
 
@@ -161,10 +180,28 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_s_and_copilot_s_logs_are_read() {
+    fn codex_s_and_antigravity_s_compactions_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let rollout = dir.path().join("rollout.jsonl");
+        let mut transcript = at(Log::Codex, &rollout);
+        std::fs::write(&rollout, "{\"timestamp\":\"t\",\"type\":\"compacted\",\"payload\":{\"message\":\"lexer\"}}\n").unwrap();
+        assert_eq!(transcript.read(cwd).unwrap().compactions, [Some("lexer".to_owned())]);
+
+        let steps = dir.path().join("transcript_full.jsonl");
+        let mut transcript = at(Log::Antigravity, &steps);
+        let checkpoint =
+            "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"content\":\"# Resuming from a compaction\"}";
+        std::fs::write(&steps, format!("{checkpoint}\n")).unwrap();
+        assert_eq!(transcript.read(cwd).unwrap().compactions, [Some("# Resuming from a compaction".to_owned())]);
+    }
+
+    #[test]
+    fn only_the_logs_silt_knows_are_read() {
         let cwd = Path::new("/w");
         assert!(Transcript::of(registry::CLAUDE_AGENT, cwd, "s").is_some());
         assert!(Transcript::of(registry::COPILOT_AGENT, cwd, "s").is_some());
-        assert!(Transcript::of("codex-acp", cwd, "s").is_none());
+        assert!(Transcript::of(registry::ANTIGRAVITY_AGENT, cwd, "s").is_some());
+        assert!(Transcript::of("gemini", cwd, "s").is_none());
     }
 }

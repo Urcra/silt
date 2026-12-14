@@ -456,6 +456,15 @@ pub const CLAUDE_AGENT: &str = "claude-acp";
 /// GitHub Copilot CLI's id.
 pub const COPILOT_AGENT: &str = "github-copilot-cli";
 
+/// Codex's adapter's id.
+pub const CODEX_AGENT: &str = "codex-acp";
+
+/// Qudiks' id: Codex's adapter, run on Qudiks.
+pub const QUDIKS_AGENT: &str = "qudiks-acp";
+
+/// Antigravity CLI's id, which speaks ACP itself.
+pub const ANTIGRAVITY_AGENT: &str = "antigravity-acp";
+
 /// Silt's own agent on a local model, run as `silt agent local` by the
 /// `silt` program at `silt`.
 pub fn local_agent(silt: &Path) -> AgentInfo {
