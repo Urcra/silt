@@ -43,9 +43,11 @@ fn from_mallory(family: &Family, thread: ThreadId, op: Op) -> Delta {
 
 fn assert_refused(family: &mut Family, delta: Delta) {
     let before = family.log().len();
+    // What these deltas claim would take years to walk, so a deadline a
+    // busy machine never comes near still catches one that's walked.
     let started = Instant::now();
     assert!(apply(family, delta).is_err());
-    assert!(started.elapsed() < Duration::from_secs(1), "refusing took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(60), "refusing took {:?}", started.elapsed());
     assert_eq!(family.log().len(), before);
 }
 

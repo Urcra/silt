@@ -13,14 +13,17 @@ use crate::delta::{Author, CommentOp, CommentTarget, Content, Delta, MrOp, Op, S
 
 mod files;
 mod log;
+mod marks;
 mod snapshot;
 mod turns;
 
 use files::Files;
-pub use files::{MemoryFiles, NewFile, ReadFile, file_hash};
+pub use files::{FileApart, FilesApart, MemoryFiles, NewFile, ReadFile, file_hash};
 use log::Log;
 pub use log::ReadCovered;
-pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_files};
+use marks::LazyMarks;
+pub use marks::{CommitMark, EndMark, Marks, MrMarks, ReadMarks, ThreadMarks, thread_digest};
+pub use snapshot::{SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, is_readable_format, snapshot_cuts, snapshot_files};
 use turns::Turns;
 
 /// What a file's text starts from before its first edit: git's object, or
@@ -195,6 +198,16 @@ impl FileState {
             .max_by_key(|(source, _)| Stamp::from(*source))
     }
 
+    /// The content as of the version holding exactly the ids `contains`
+    /// takes.
+    fn view_where(&self, contains: impl Fn(DeltaId) -> bool) -> Option<FileView> {
+        let (_, content) = self.content_at(&contains)?;
+        Some(match content {
+            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text_where(contains)),
+            other => other.unedited_view()?,
+        })
+    }
+
     fn executable_at(&self, contains: impl Fn(DeltaId) -> bool) -> bool {
         self.executable_changes
             .iter()
@@ -250,6 +263,11 @@ impl ThreadState {
     /// Where it forked: the fork delta's parents.
     pub fn fork_point(&self) -> Option<&Frontier> {
         self.fork_point.as_ref()
+    }
+
+    /// Whether it has any page data of its own (ADR 0072).
+    pub fn has_page_data(&self) -> bool {
+        !self.page.is_empty()
     }
 }
 
@@ -371,7 +389,7 @@ impl ThreadView<'_> {
     pub fn is_executable(&self, inode: InodeId) -> bool {
         match &self.shape.seen {
             None => self.family.is_executable(inode),
-            Some(seen) => self.family.files.get(&inode).is_some_and(|state| state.executable_at(|id| seen.contains(id))),
+            Some(seen) => self.family.files.with(&inode, |state| state.executable_at(|id| seen.contains(id))).unwrap_or(false),
         }
     }
 }
@@ -456,6 +474,8 @@ pub struct Family {
     /// every snapshot, which made recording a long session quadratic, and a
     /// snapshot needn't read the log whole (ADR 0117).
     logged: Vec<snapshot::Logged>,
+    /// Where threads were imported, prompted, committed and merged.
+    marks: LazyMarks,
     tree_changes: u64,
 }
 
@@ -532,6 +552,61 @@ impl Family {
         self.history_within(thread, &mut Expansion::default()).0.to_vec()
     }
 
+    /// [`Self::history`], handed to `read`, without keeping the log read
+    /// whole when it isn't already: a long family's history read whole
+    /// decoded every delta it holds, and the family held them all after
+    /// (#650).
+    pub fn read_history<R>(&self, thread: ThreadId, read: impl FnOnce(&[HistoryItem<'_>]) -> R) -> R {
+        let log = self.log.peek();
+        self.read_history_in(&log, thread, read)
+    }
+
+    /// [`Self::read_history`] with the family's log as read apart, every
+    /// delta of it in order, as a reader that read them already has them.
+    pub fn read_history_in<R>(&self, log: &[Delta], thread: ThreadId, read: impl FnOnce(&[HistoryItem<'_>]) -> R) -> R {
+        assert_eq!(log.len(), self.log.len(), "the family's whole log");
+        let source = FamilyThreadsIn { family: self, log };
+        read(&expand(&source, thread, false, &mut Expansion::default()).0)
+    }
+
+    /// The positions in the log of every thread's conversation and merges:
+    /// all a history reads (#688), which for a family of file edits is a
+    /// small part of its log.
+    pub fn history_positions(&self) -> Vec<usize> {
+        let mut positions: Vec<usize> =
+            self.threads.values().flat_map(|state| state.conversation.iter().chain(&state.merges).copied()).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// The positions of the thread's history when it reads its own
+    /// conversation alone, in log order: no fork and no merges (#688). Its
+    /// items are then those deltas, each its own, rewound where
+    /// [`Self::rewinds`] says.
+    pub fn plain_history(&self, thread: ThreadId) -> Option<&[usize]> {
+        let state = self.threads.get(&thread)?;
+        (state.forked_from.is_none() && state.merges.is_empty()).then_some(state.conversation.as_slice())
+    }
+
+    /// What the reverts among `deltas`, a history's, rewound.
+    pub fn rewinds<'a>(&self, deltas: impl IntoIterator<Item = &'a Delta>) -> Rewinds {
+        rewinds_in(deltas, &self.graph)
+    }
+
+    /// [`Self::read_history`] from the deltas at [`Self::history_positions`]
+    /// alone, by their positions, as a reader that decoded only those has
+    /// them.
+    pub fn read_history_at<R>(
+        &self,
+        deltas: &HashMap<usize, Delta>,
+        thread: ThreadId,
+        read: impl FnOnce(&[HistoryItem<'_>]) -> R,
+    ) -> R {
+        let source = FamilyThreadsAt { family: self, deltas };
+        read(&expand(&source, thread, false, &mut Expansion::default()).0)
+    }
+
     fn history_within<'a>(&'a self, thread: ThreadId, expansion: &mut Expansion<'a>) -> (Rc<[HistoryItem<'a>]>, bool) {
         let source = FamilyThreads(self);
         expand(&source, thread, false, expansion)
@@ -570,7 +645,7 @@ impl Family {
     /// The comments on `thread`, oldest first by causal order, so every
     /// replica lists them alike whatever order the deltas arrived in.
     pub fn comments(&self, thread: ThreadId) -> Vec<Comment> {
-        comments_in(self.log.all(), thread)
+        comments_in(self.marks().comments(|| self.log.peek()), thread)
     }
 
     /// The file's text document, turning a git-lazy file into one first, as
@@ -622,6 +697,46 @@ impl<'a> Threads<'a> for FamilyThreads<'a> {
 
     fn graph(&self) -> &CausalGraph {
         &self.0.graph
+    }
+}
+
+/// A family's threads, with its log as read apart from it.
+struct FamilyThreadsIn<'a> {
+    family: &'a Family,
+    log: &'a [Delta],
+}
+
+impl<'a> Threads<'a> for FamilyThreadsIn<'a> {
+    fn lines(&self, thread: ThreadId, page: bool) -> Option<ThreadLines> {
+        FamilyThreads(self.family).lines(thread, page)
+    }
+
+    fn delta(&self, index: usize) -> &'a Delta {
+        &self.log[index]
+    }
+
+    fn graph(&self) -> &CausalGraph {
+        &self.family.graph
+    }
+}
+
+/// A family's threads, with the deltas of their lines as read apart from it.
+struct FamilyThreadsAt<'a> {
+    family: &'a Family,
+    deltas: &'a HashMap<usize, Delta>,
+}
+
+impl<'a> Threads<'a> for FamilyThreadsAt<'a> {
+    fn lines(&self, thread: ThreadId, page: bool) -> Option<ThreadLines> {
+        FamilyThreads(self.family).lines(thread, page)
+    }
+
+    fn delta(&self, index: usize) -> &'a Delta {
+        &self.deltas[&index]
+    }
+
+    fn graph(&self) -> &CausalGraph {
+        &self.family.graph
     }
 }
 
@@ -862,7 +977,7 @@ pub fn comments_in(log: &[Delta], thread: ThreadId) -> Vec<Comment> {
                 replies.sort_by_key(|reply| Stamp::from(reply.id));
                 Some(Comment {
                     id,
-                    target: target.clone(),
+                    target: (**target).clone(),
                     text: text.clone(),
                     by: by.clone(),
                     time_ms: delta.time_ms,
@@ -885,24 +1000,44 @@ pub fn comments_in(log: &[Delta], thread: ThreadId) -> Vec<Comment> {
 /// such as a viewer's page write or a fork's own work, survives it on every
 /// replica, whatever order the deltas arrived in.
 fn mark_rewound(items: &mut [HistoryItem<'_>], graph: &CausalGraph) {
-    let reverts: Vec<(VersionVector, VersionVector)> = items
-        .iter()
-        .filter_map(|item| match item.delta.op {
-            Op::Conv(crate::delta::ConvOp::Rewound { to }) => {
-                Some((graph.version_vector(&item.delta.parents), graph.version_vector(&silt_types::Frontier::single(to))))
-            }
-            _ => None,
-        })
-        .collect();
+    let reverts = rewinds_in(items.iter().map(|item| item.delta), graph);
     if reverts.is_empty() {
         return;
     }
     for item in items.iter_mut() {
-        let (first, last) = (item.delta.span.first(), item.delta.span.last());
-        if reverts.iter().any(|(before, kept)| before.contains(last) && !kept.contains(first)) {
-            item.rewound = true;
-        }
+        item.rewound = reverts.rewound(&item.delta.span);
     }
+}
+
+/// The reverts among a history's deltas: for each, the version before it
+/// and the version it went back to.
+#[derive(Debug, Default)]
+pub struct Rewinds(Vec<(VersionVector, VersionVector)>);
+
+impl Rewinds {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a revert rewound the delta of `span`, one of the history's.
+    pub fn rewound(&self, span: &silt_types::DeltaSpan) -> bool {
+        let (first, last) = (span.first(), span.last());
+        self.0.iter().any(|(before, kept)| before.contains(last) && !kept.contains(first))
+    }
+}
+
+fn rewinds_in<'a>(deltas: impl IntoIterator<Item = &'a Delta>, graph: &CausalGraph) -> Rewinds {
+    Rewinds(
+        deltas
+            .into_iter()
+            .filter_map(|delta| match delta.op {
+                Op::Conv(crate::delta::ConvOp::Rewound { to }) => {
+                    Some((graph.version_vector(&delta.parents), graph.version_vector(&silt_types::Frontier::single(to))))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// The thread's own conversation deltas a revert rewound, from the log
@@ -923,14 +1058,7 @@ pub fn rewound_in(log: &[Delta], thread: ThreadId) -> HashSet<DeltaId> {
 
 /// Moves a thread's `head` past `delta`, one of the thread's own.
 fn advance_head(head: &mut Frontier, delta: &Delta, graph: &CausalGraph) {
-    let parents_are_head = delta.parents.ids().iter().all(|parent| head.contains(parent));
-    for parent in delta.parents.ids() {
-        head.remove(parent);
-    }
-    head.insert(delta.span.last());
-    if !parents_are_head && head.len() > 1 {
-        *head = graph.minimize(head.ids().iter().copied());
-    }
+    graph.advance(head, delta.span.last(), &delta.parents);
 }
 
 /// [`Family::thread_head`] over a family's deltas in the order they were
@@ -945,6 +1073,25 @@ pub fn thread_head_in(log: &[Delta], graph: &CausalGraph, thread: ThreadId) -> F
         advance_head(&mut head, delta, graph);
     }
     head
+}
+
+/// The last of what the thread's first scan imported: the files it started
+/// from, recorded before anything else changed one of them. None when it
+/// found nothing to import.
+pub fn first_scan_end(log: &[Delta], thread: ThreadId) -> Option<DeltaId> {
+    log.iter()
+        .filter(|delta| delta.thread == thread && delta.op.changes_files())
+        .take_while(|delta| delta.author == Author::Import)
+        .last()
+        .map(|delta| delta.span.last())
+}
+
+/// `version` of `thread`, and with it what the thread's first scan imported
+/// where that was recorded later. A daemon marks a prompt without waiting
+/// out a first scan that takes long (ADR 0169), and the files a thread
+/// started from were there at each of its turns.
+pub fn with_first_scan(log: &[Delta], graph: &CausalGraph, thread: ThreadId, version: &Frontier) -> Frontier {
+    graph.minimize(version.ids().iter().copied().chain(first_scan_end(log, thread)))
 }
 
 /// Where the thread's turn `turn` (from 1) ended (ADR 0029): its head just
@@ -963,7 +1110,7 @@ pub fn turn_point_by(
     is_prompt: impl FnMut(&Delta) -> bool,
 ) -> Option<Frontier> {
     let end = turn_end_by(log, thread, turn, is_prompt)?;
-    Some(thread_head_in(&log[..end], graph, thread))
+    Some(with_first_scan(log, graph, thread, &thread_head_in(&log[..end], graph, thread)))
 }
 
 /// How much of the log turn `turn` ended with: the index where the next
@@ -1043,6 +1190,54 @@ pub fn merge_requests_in(log: &[Delta]) -> Vec<MergeRequest> {
 }
 
 impl Family {
+    /// The marks, found the first time for a family read from a snapshot
+    /// taken before them.
+    fn marks(&self) -> &Marks {
+        self.marks.get(|covered| self.log.since(covered).unwrap_or(&[]))
+    }
+
+    /// Whether the marks are known, or still to find from the stored
+    /// deltas, which [`Self::marks_reader`] does.
+    pub fn marks_known(&self) -> bool {
+        self.marks.is_known()
+    }
+
+    /// How to find the marks of the deltas the snapshot covers, and how
+    /// many it covers, while they aren't known: on a thread of its own,
+    /// for [`Self::give_marks`].
+    pub fn marks_reader(&self) -> Option<(usize, ReadMarks)> {
+        self.marks.reader()
+    }
+
+    /// Takes the marks [`Self::marks_reader`] found for the first
+    /// `covered` deltas, unless they're known by now.
+    pub fn give_marks(&mut self, covered: usize, marks: Marks) {
+        let log = &self.log;
+        self.marks.give(covered, marks, |covered| log.since(covered).unwrap_or(&[]));
+    }
+
+    /// Where `thread` was imported and prompted, without reading the log.
+    pub fn thread_marks(&self, thread: ThreadId) -> Option<&ThreadMarks> {
+        self.marks().thread(thread)
+    }
+
+    /// The commits the family's threads were at, in the log's order,
+    /// without reading the log.
+    pub fn commit_marks(&self) -> &[CommitMark] {
+        self.marks().commits()
+    }
+
+    /// The files a delta in one version and not the other changed, without
+    /// reading the log: a file no such delta changed is the same in both.
+    pub fn touched_between(&self, before: &VersionVector, after: &VersionVector) -> HashSet<InodeId> {
+        self.marks().touched_between(before, after)
+    }
+
+    /// How the merge request `mr` was merged, without reading the log.
+    pub fn mr_marks(&self, mr: DeltaId) -> Option<&MrMarks> {
+        self.marks().mr(mr)
+    }
+
     pub fn conversation(&self, thread: ThreadId) -> impl DoubleEndedIterator<Item = &Delta> {
         self.threads.get(&thread).into_iter().flat_map(|state| state.conversation.iter().map(|index| &self.log.all()[*index]))
     }
@@ -1050,42 +1245,62 @@ impl Family {
     /// Whether `inode` is a file over the record limit (ADR 0146), without
     /// building its view: a text file's would be its whole text.
     pub fn is_unrecorded(&self, inode: InodeId) -> bool {
-        self.files.get(&inode).is_some_and(|state| matches!(state.content, FileContent::Unrecorded { .. }))
+        self.files.with(&inode, |state| matches!(state.content, FileContent::Unrecorded { .. })).unwrap_or(false)
+    }
+
+    /// Whether all of `inode`'s content is in `version`'s history: nothing
+    /// edited or replaced it since. Walks back from `version` only as far as
+    /// the file's latest change, so it is cheap for the version a checkout
+    /// last recorded the file at.
+    pub fn content_unchanged_since(&self, inode: InodeId, version: &Frontier) -> bool {
+        self.files
+            .with(&inode, |state| {
+                // Every text event descends from the content source.
+                match state.content.doc().map(TextDoc::heads).filter(|heads| !heads.is_empty()) {
+                    Some(heads) => heads.iter().all(|head| self.graph.is_ancestor(*head, version)),
+                    None => self.graph.is_ancestor(state.content_source, version),
+                }
+            })
+            .unwrap_or(false)
     }
 
     pub fn file(&self, inode: InodeId) -> Option<FileView> {
-        let state = self.files.get(&inode)?;
-        Some(match &state.content {
-            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text()),
-            other => other.unedited_view()?,
-        })
+        self.files
+            .with(&inode, |state| match &state.content {
+                FileContent::Text(doc) | FileContent::BlobText(doc) => Some(FileView::Text(doc.text())),
+                other => other.unedited_view(),
+            })
+            .flatten()
     }
 
     /// The file's content as of the version containing exactly the ids in
     /// `vv`, whether or not the tree there holds it.
     pub fn file_at(&self, inode: InodeId, vv: &VersionVector) -> Option<FileView> {
-        let (_, content) = self.files.get(&inode)?.content_at(|id| vv.contains(id))?;
-        Some(match content {
-            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text_at_vv(vv)),
-            other => other.unedited_view()?,
-        })
+        self.files
+            .with(&inode, |state| match state.content_at(|id| vv.contains(id))?.1 {
+                FileContent::Text(doc) | FileContent::BlobText(doc) => Some(FileView::Text(doc.text_at_vv(vv))),
+                other => other.unedited_view(),
+            })
+            .flatten()
     }
 
     /// The delta that set the file's content as of the version holding
     /// exactly the ids `contains` takes. Text edits since aren't counted, so
     /// only for content set whole is it the same bytes, even unread (ADR 0146).
     pub fn content_source_where(&self, inode: InodeId, contains: impl Fn(DeltaId) -> bool) -> Option<DeltaId> {
-        self.files.get(&inode)?.content_at(contains).map(|(source, _)| source)
+        self.files.with(&inode, |state| state.content_at(contains).map(|(source, _)| source)).flatten()
     }
 
     /// The file's content as of the version holding exactly the ids
     /// `contains` takes, which needn't be causally closed (ADR 0069).
     pub fn file_where(&self, inode: InodeId, contains: impl Fn(DeltaId) -> bool) -> Option<FileView> {
-        let (_, content) = self.files.get(&inode)?.content_at(&contains)?;
-        Some(match content {
-            FileContent::Text(doc) | FileContent::BlobText(doc) => FileView::Text(doc.text_where(contains)),
-            other => other.unedited_view()?,
-        })
+        self.files.with(&inode, |state| state.view_where(contains)).flatten()
+    }
+
+    /// `inodes`' files' states taken to read and view on another thread, as
+    /// a diff of thousands of files does off its side's turn.
+    pub fn files_apart(&self, inodes: &[InodeId]) -> FilesApart {
+        self.files.apart(inodes)
     }
 
     /// The file at `path` as of `at`, for a permalink into `thread`. `None`
@@ -1097,7 +1312,7 @@ impl Family {
             return None;
         }
         let vv = self.graph.version_vector(at);
-        let inode = *self.tree().at(|id| vv.contains(id)).paths().get(path)?;
+        let inode = *self.tree().paths_at(&vv).get(path)?;
         self.file_at(inode, &vv)
     }
 
@@ -1105,13 +1320,29 @@ impl Family {
     /// its latest inserted character: `None` for a line wholly from git.
     /// `None` when no file was there, or one Silt never edited as text.
     pub fn lines_at(&self, path: &str, vv: &VersionVector, bases: &mut dyn BaseText) -> Option<Vec<(String, Option<DeltaId>)>> {
-        let inode = *self.tree().at(|id| vv.contains(id)).paths().get(path)?;
-        let (source, content) = self.files.get(&inode)?.content_at(|id| vv.contains(id))?;
-        match content {
-            FileContent::Text(doc) => Some(lines_of(doc.attribution_at_vv(vv), false)),
-            FileContent::BlobText(doc) => Some(lines_of(doc.attribution_at_vv(vv), true)),
-            other => unedited_lines(other, source, bases),
-        }
+        let inode = *self.tree().paths_at(vv).get(path)?;
+        self.inode_lines_at(inode, vv, bases)
+    }
+
+    /// [`Self::lines_at`] of the file `inode`, for a caller that knows which
+    /// it is: finding a path's file builds every path of the tree, half a
+    /// second for a large family's (#855).
+    pub fn inode_lines_at(
+        &self,
+        inode: InodeId,
+        vv: &VersionVector,
+        bases: &mut dyn BaseText,
+    ) -> Option<Vec<(String, Option<DeltaId>)>> {
+        self.files
+            .with(&inode, |state| {
+                let (source, content) = state.content_at(|id| vv.contains(id))?;
+                match content {
+                    FileContent::Text(doc) => Some(lines_of(doc.attribution_at_vv(vv), false)),
+                    FileContent::BlobText(doc) => Some(lines_of(doc.attribution_at_vv(vv), true)),
+                    other => unedited_lines(other, source, bases),
+                }
+            })
+            .flatten()
     }
 
     /// [`Self::lines_at`] as of the version holding exactly the ids
@@ -1124,12 +1355,26 @@ impl Family {
         bases: &mut dyn BaseText,
     ) -> Option<Vec<(String, Option<DeltaId>)>> {
         let inode = *self.tree().at(&contains).paths().get(path)?;
-        let (source, content) = self.files.get(&inode)?.content_at(&contains)?;
-        match content {
-            FileContent::Text(doc) => Some(lines_of(doc.attribution_where(contains), false)),
-            FileContent::BlobText(doc) => Some(lines_of(doc.attribution_where(contains), true)),
-            other => unedited_lines(other, source, bases),
-        }
+        self.inode_lines_where(inode, contains, bases)
+    }
+
+    /// [`Self::lines_where`] of the file `inode`.
+    pub fn inode_lines_where(
+        &self,
+        inode: InodeId,
+        contains: impl Fn(DeltaId) -> bool,
+        bases: &mut dyn BaseText,
+    ) -> Option<Vec<(String, Option<DeltaId>)>> {
+        self.files
+            .with(&inode, |state| {
+                let (source, content) = state.content_at(&contains)?;
+                match content {
+                    FileContent::Text(doc) => Some(lines_of(doc.attribution_where(&contains), false)),
+                    FileContent::BlobText(doc) => Some(lines_of(doc.attribution_where(&contains), true)),
+                    other => unedited_lines(other, source, bases),
+                }
+            })
+            .flatten()
     }
 
     pub fn text_doc(&self, inode: InodeId) -> Option<&TextDoc> {
@@ -1137,7 +1382,7 @@ impl Family {
     }
 
     pub fn is_executable(&self, inode: InodeId) -> bool {
-        self.files.get(&inode).is_some_and(|state| state.executable)
+        self.files.with(&inode, |state| state.executable).unwrap_or(false)
     }
 
     /// A delta for `op` by `actor` on `thread`, based on `parents`, using the
@@ -1282,7 +1527,7 @@ impl Family {
                     return Err(LogError::NotAFile(*inode));
                 }
             }
-            Op::Comment(CommentOp::Added { target: CommentTarget::Code { inode, .. }, .. }) => {
+            Op::Comment(CommentOp::Added { target, .. }) if let CommentTarget::Code { inode, .. } = &**target => {
                 if self.tree.kind(*inode).is_none() {
                     return Err(LogError::NotAFile(*inode));
                 }
@@ -1397,6 +1642,7 @@ impl Family {
         if let Op::Conv(crate::delta::ConvOp::SessionStarted { session, cwd, .. }) = &delta.op {
             self.session_cwds.insert(session.clone(), cwd.clone());
         }
+        self.marks.record(&delta);
         self.log.push(delta);
     }
 }

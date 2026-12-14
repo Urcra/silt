@@ -188,6 +188,39 @@ fn a_fork_from_a_turn_inherits_the_conversation_up_to_it() {
 }
 
 #[test]
+fn a_turn_ends_with_the_files_its_thread_started_from_however_late_they_were_read() {
+    let mut family = Family::new();
+    let session = SessionRef { agent: "claude-code".into(), id: "s1".into() };
+    let mark = || Op::Conv(ConvOp::Turn { session: session.clone(), mark: TurnMark::PromptSubmitted });
+    let file = |name: &str, byte| Op::Create {
+        kind: InodeKind::File,
+        parent: Parent::Root,
+        name: name.into(),
+        content: Content::Blob(BlobHash([byte; 32])),
+        executable: false,
+    };
+    let add = |family: &mut Family, author: Author, op: Op| {
+        let delta = family.delta(DAEMON, THREAD, author, 0, family.thread_head(THREAD), op);
+        assert_eq!(family.apply(delta.clone(), &mut bases()), Ok(Applied::New));
+        delta.span.last()
+    };
+    // Two prompts marked while the first scan was still reading.
+    add(&mut family, Author::User, mark());
+    add(&mut family, Author::User, mark());
+    let draft = add(&mut family, Author::Import, file("DRAFT.md", 1));
+    let made = add(&mut family, Author::User, file("made.txt", 2));
+    // Read only now, as it was when the thread started.
+    let late = add(&mut family, Author::Import, file("large.bin", 3));
+
+    assert_eq!(silt_log::first_scan_end(family.log(), THREAD), Some(draft));
+    let graph = family.graph().clone();
+    let point = silt_log::turn_point(family.log(), &graph, THREAD, 1).expect("turn 1");
+    let then = graph.version_vector(&point);
+    assert!(then.contains(draft), "what the thread started from was there when its first turn ended");
+    assert!(!then.contains(made) && !then.contains(late), "and nothing made since");
+}
+
+#[test]
 fn a_revert_rewinds_the_conversation_after_its_turn_and_keeps_it() {
     let mut family = Family::new();
     let session = SessionRef { agent: "claude-code".into(), id: "s1".into() };
@@ -565,11 +598,19 @@ fn concurrent_decisions_titles_and_comments_read_alike_in_any_order() {
         concurrent(23, Op::Conv(ConvOp::Title("two".into()))),
         concurrent(
             24,
-            Op::Comment(CommentOp::Added { target: CommentTarget::Message { delta: mr }, text: "first".into(), by: "a".into() }),
+            Op::Comment(CommentOp::Added {
+                target: Box::new(CommentTarget::Message { delta: mr }),
+                text: "first".into(),
+                by: "a".into(),
+            }),
         ),
         concurrent(
             25,
-            Op::Comment(CommentOp::Added { target: CommentTarget::Message { delta: mr }, text: "second".into(), by: "b".into() }),
+            Op::Comment(CommentOp::Added {
+                target: Box::new(CommentTarget::Message { delta: mr }),
+                text: "second".into(),
+                by: "b".into(),
+            }),
         ),
     ];
     let read = |order: &mut dyn Iterator<Item = &Delta>| {

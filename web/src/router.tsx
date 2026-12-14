@@ -1,6 +1,7 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from '@tanstack/react-router'
 import { Layout } from './components/Layout'
 import * as routes from './components/Routes'
+import { navigated } from './pageLog'
 import { basePath, hosted } from './served'
 import { phone } from './shell'
 import { designSearch } from './designSearch'
@@ -192,6 +193,12 @@ export const router = createRouter({
       component: lazyRouteComponent(() => import('./components/Inbox'), 'Inbox'),
     }),
   ]),
+})
+
+router.subscribe('onBeforeNavigate', ({ fromLocation, toLocation, pathChanged }) => {
+  const [from, to] = [fromLocation, toLocation].map((location) => /\/t\/([^/]+)$/.exec(location?.pathname ?? '')?.[1])
+  // A thread's short id becoming its full one in the address is the same view, still showing.
+  if (pathChanged && !(from && to && from !== to && to.endsWith(from))) navigated()
 })
 
 declare module '@tanstack/react-router' {

@@ -64,6 +64,23 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Where the daemon's log is kept, with the files rotated out of it before
+/// (ADR 0173).
+pub fn logs_dir() -> PathBuf {
+    logs_dir_in(&data_dir())
+}
+
+pub fn logs_dir_in(data: &Path) -> PathBuf {
+    data.join("logs")
+}
+
+/// The daemon's log: a JSON object a line.
 pub fn log_path() -> PathBuf {
-    data_dir().join("daemon.log")
+    logs_dir().join("daemon.jsonl")
+}
+
+/// What a daemon in the background writes past its log, as a crash's last
+/// words.
+pub fn stderr_log_path() -> PathBuf {
+    logs_dir().join("daemon.stderr.log")
 }

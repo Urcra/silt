@@ -26,7 +26,7 @@ use tracing::warn;
 
 use crate::CoreError;
 use crate::core::{Core, Event, now_ms, to_response};
-use crate::protocol::{AgentChoice, AgentSetting, BusEvent, Response, StartOptions};
+use crate::protocol::{AgentChoice, AgentSetting, BusEvent, Request, Response, StartOptions};
 
 const RESEARCH_DIR: &str = "research";
 /// What each thread is to Deep Research, beside the runs in [`RESEARCH_DIR`].
@@ -1927,6 +1927,111 @@ impl Core {
         self.research.save_run(&self.data_dir, run_id);
         self.research.notify(run_id);
         self.announce(BusEvent::Research);
+    }
+}
+
+impl Core {
+    /// A research request a run's thread sent with its token: the ledger's
+    /// tools check the part that thread plays.
+    pub(crate) async fn research_scoped(&mut self, token: &str, asking: Request, reply: oneshot::Sender<Response>) {
+        let thread = match self.run_thread(token).await.and_then(|t| self.find_thread(&t)) {
+            Ok(thread) => thread,
+            Err(error) => {
+                let _ = reply.send(to_response::<()>(Err(error)));
+                return;
+            }
+        };
+        if matches!(&asking, Request::ResearchStatus { .. } | Request::ResearchSearch { .. })
+            && self.research.role(thread) != silt_research::ResearchRole::On
+        {
+            let _ = reply.send(Response::error("Deep Research isn't on in this thread"));
+            return;
+        }
+        match asking {
+            Request::ResearchMcpStart { question, effort, sources, wait, .. } => {
+                self.research_mcp_start(thread, question, effort, sources, wait, reply).await;
+            }
+            Request::ResearchFetch { url, .. } => {
+                self.research_fetch(thread, url, reply);
+            }
+            Request::ResearchReadSource { source_id, offset, limit, .. } => {
+                let _ = reply.send(to_response(self.research_read_source(thread, &source_id, offset, limit).await));
+            }
+            Request::ResearchNote { source_ids, finding, quote, .. } => {
+                let _ = reply.send(to_response(self.research_note(thread, source_ids, finding, quote)));
+            }
+            Request::ResearchStatus { id, .. } => {
+                let _ = reply.send(to_response(self.research_status(Some(thread), id.as_deref())));
+            }
+            Request::ResearchSearch { query, limit, .. } => {
+                let _ = reply.send(to_response(self.research_search_past(Some(thread), &query, limit).await));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn research_request(&mut self, request: Request, reply: oneshot::Sender<Response>) {
+        if let Request::ResearchMcpStart { thread, question, effort, sources, wait } = request {
+            match self.find_thread(&thread) {
+                Ok(thread) => self.research_mcp_start(thread, question, effort, sources, wait, reply).await,
+                Err(error) => {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
+            }
+            return;
+        }
+        if let Request::ResearchFetch { thread, url } = request {
+            match self.find_thread(&thread) {
+                Ok(thread) => self.research_fetch(thread, url, reply),
+                Err(error) => {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
+            }
+            return;
+        }
+        let response = match request {
+            Request::ResearchList => Response::ok(self.research_views()),
+            Request::ResearchStart { input } => to_response(self.research_start(input, None).await),
+            Request::ResearchMcpStart { .. } | Request::ResearchFetch { .. } => Response::error("handled above"),
+            Request::ResearchApprove { id, input } => to_response(self.research_approve(&id, input).await),
+            Request::ResearchRevise { id, note } => to_response(self.research_revise(&id, note).await),
+            Request::ResearchSteer { id, note } => to_response(self.research_steer(&id, note).await),
+            Request::ResearchSynthesize { id } => to_response(self.research_synthesize_now(&id).await),
+            Request::ResearchRetryWorker { id, worker, agent, model } => {
+                to_response(self.research_retry_worker(&id, &worker, agent, model).await)
+            }
+            Request::ResearchStop { id } => to_response(self.research_stop(&id).await),
+            Request::ResearchSaveToRepo { id, path } => to_response(self.research_save_to_repo(&id, path).await),
+            Request::ResearchStatus { thread, id } => {
+                let tid = thread.as_deref().map(|t| self.find_thread(t)).transpose();
+                match tid {
+                    Ok(tid) => to_response(self.research_status(tid, id.as_deref())),
+                    Err(error) => Response::error(error),
+                }
+            }
+            Request::ResearchSearch { thread, query, limit } => {
+                let tid = thread.as_deref().map(|t| self.find_thread(t)).transpose();
+                match tid {
+                    Ok(tid) => to_response(self.research_search_past(tid, &query, limit).await),
+                    Err(error) => Response::error(error),
+                }
+            }
+            Request::ResearchRole { thread } => match thread.as_deref().map(|thread| self.find_thread(thread)) {
+                Some(Ok(thread)) => Response::ok(self.research.role(thread)),
+                Some(Err(error)) => Response::error(error),
+                None => Response::error("name the thread"),
+            },
+            Request::ResearchReadSource { thread, source_id, offset, limit } => match self.find_thread(&thread) {
+                Ok(tid) => to_response(self.research_read_source(tid, &source_id, offset, limit).await),
+                Err(error) => Response::error(error),
+            },
+            Request::ResearchNote { thread, source_ids, finding, quote } => match self.find_thread(&thread) {
+                Ok(tid) => to_response(self.research_note(tid, source_ids, finding, quote)),
+                Err(error) => Response::error(error),
+            },
+            _ => Response::error("not a research request"),
+        };
+        let _ = reply.send(response);
     }
 }
 

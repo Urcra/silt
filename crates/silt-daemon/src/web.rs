@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request as HttpRequest, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request as HttpRequest, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
@@ -20,19 +20,22 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::core::Event;
 use crate::protocol::{BusEvent, BusSubscription, CommentOn, Request, Response, SearchFilters};
 use crate::voice::{self, Voice};
 
 #[derive(Clone)]
 pub(crate) struct Web {
-    events: mpsc::UnboundedSender<Event>,
-    /// Where requests that only read what a page shows go, ahead of the rest.
-    views: mpsc::UnboundedSender<Event>,
+    /// The ways into the daemon's sides (ADR 0169).
+    doors: crate::route::Doors,
     /// Set on the network listener's copy: requests come from paired
     /// phones, each checked against what it may do (ADR 0112).
     lan: Option<Arc<crate::lan::Shared>>,
     bus: broadcast::Sender<BusEvent>,
+    /// The thread listing last sent, while nothing announced a change.
+    listing: Arc<crate::listing::Listing>,
+    /// The person's themes, read here rather than in a turn of the core:
+    /// the page itself is served with one (ADR 0169).
+    themes: Arc<crate::front::Themes>,
     token: String,
     port: u16,
     codes: OneTimeCodes,
@@ -46,7 +49,18 @@ pub(crate) struct Web {
     room_peers: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     /// Each server's one socket for every view's room here.
     room_mux: crate::room_mux::Upstreams,
+    /// Merge requests' diffs as last shown, cut into their files, for the
+    /// pages of them asked for after (ADR 0193).
+    mr_diffs: Arc<Mutex<MrDiffs>>,
 }
+
+/// A merge request's diff, by the request and what it leaves out, and when
+/// it was made.
+type MrDiffs = HashMap<(String, bool, bool), (Instant, Arc<silt_proto::view::SplitDiff>)>;
+
+/// How long a merge request's diff answers its pages; its details make it
+/// again each time they're asked for.
+const MR_DIFF_FOR: Duration = Duration::from_secs(30);
 
 /// Codes that each stand in for the token once, shortly. Shared between the
 /// daemon, which hands them out, and the web server, which trades them in.
@@ -107,9 +121,10 @@ fn project_query(project: Option<&std::path::Path>) -> String {
 
 /// Starts the web server on 127.0.0.1 (`SILT_WEB_PORT`, or any free port).
 pub(crate) async fn start(
-    events: mpsc::UnboundedSender<Event>,
-    views: mpsc::UnboundedSender<Event>,
+    doors: crate::route::Doors,
     bus: broadcast::Sender<BusEvent>,
+    listing: Arc<crate::listing::Listing>,
+    themes: Arc<crate::front::Themes>,
 ) -> std::io::Result<WebInfo> {
     let port = std::env::var("SILT_WEB_PORT").ok().and_then(|port| port.parse().ok()).unwrap_or(0);
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
@@ -117,10 +132,11 @@ pub(crate) async fn start(
     let token = uuid::Uuid::new_v4().simple().to_string();
     let codes = OneTimeCodes::default();
     let web = Web {
-        events,
-        views,
+        doors,
         lan: None,
         bus,
+        listing,
+        themes,
         token: token.clone(),
         port,
         codes: codes.clone(),
@@ -129,8 +145,10 @@ pub(crate) async fn start(
         frames: Arc::default(),
         room_peers: Arc::default(),
         room_mux: Arc::default(),
+        mr_diffs: Arc::default(),
     };
-    let api = api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate));
+    let api =
+        api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate)).layer(middleware::from_fn(time_request));
     let app = api
         .route("/api/exchange", post(exchange))
         // An artifact's frame has an opaque origin and no token; this serves
@@ -183,11 +201,15 @@ fn api_routes() -> Router<Web> {
         .route("/api/status", get(status))
         .route("/api/threads", get(threads))
         .route("/api/threads/{id}/history", get(history))
+        .route("/api/threads/{id}/history/{index}/image", get(history_image))
         .route("/api/threads/{id}/show", get(show))
         .route("/api/threads/{id}/turns", get(turns))
+        .route("/api/threads/{id}/opened", get(opened))
+        .route("/api/threads/{id}/opened/files", get(opened_files))
         .route("/api/threads/{id}/unwritten", get(unwritten))
         .route("/api/threads/{id}/commits", get(commits))
         .route("/api/threads/{id}/waiting", get(waiting))
+        .route("/api/threads/{id}/behind", get(files_behind))
         .route("/api/threads/{id}/handoff", get(handoff).post(hand_off))
         .route("/api/threads/{id}/handoff/stop", post(stop_handoff))
         .route("/api/graph", get(graph))
@@ -252,8 +274,12 @@ fn api_routes() -> Router<Web> {
         .route("/api/cloud", get(cloud_launches).post(cloud_start))
         .route("/api/threads/{id}/cloud/send", post(cloud_send))
         .route("/api/projects", get(projects).post(add_clone))
-        .route("/api/orgs", get(orgs))
-        .route("/api/orgs/change", post(org_change))
+        .route("/api/org", get(org))
+        .route("/api/org/change", post(org_change))
+        .route("/api/org/sync/preview", post(sync_lowering))
+        .route("/api/org/people", get(people).post(people_change))
+        .route("/api/org/leave", post(leave_org))
+        .route("/api/threads/{id}/artifacts/{artifact}/publish-to-server", post(publish_to_server))
         .route("/api/me/notifications", get(notification_settings).put(notification_setting))
         .route("/api/devices", get(devices))
         .route("/api/pair", post(pair_phone))
@@ -297,6 +323,9 @@ fn api_routes() -> Router<Web> {
         .route("/api/network-settings", get(network_settings).put(set_network_settings))
         .route("/api/storage", get(storage).put(set_storage))
         .route("/api/storage/kept", get(storage_kept))
+        .route("/api/logs", get(logs_view))
+        .route("/api/logs/report", get(logs_report))
+        .route("/api/client-log", post(client_log))
         .route("/api/storage/evict", post(evict))
         .route("/api/memory", get(memory_overview))
         .route("/api/memory/store", get(memory_of).put(set_memory).delete(forget_memory))
@@ -368,6 +397,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/research/{id}/stop", post(research_stop))
         .route("/api/research/{id}/save", post(research_save_to_repo))
         .route("/api/mrs/{id}", get(merge_request))
+        .route("/api/mrs/{id}/diff", get(mr_diff_file))
+        .route("/api/mrs/{id}/diff/stats", get(mr_diff_stats))
         .route("/api/mrs/{id}/approve", post(approve))
         .route("/api/mrs/{id}/decline", post(decline))
         .route("/api/mrs/{id}/request-changes", post(mr_request_changes))
@@ -406,6 +437,144 @@ fn api_routes() -> Router<Web> {
 #[derive(Deserialize)]
 struct Exchange {
     code: String,
+}
+
+/// Settings › Logs (ADR 0173), read from the log's files rather than asked
+/// of the daemon's sides: it answers while they're stuck.
+async fn logs_view() -> HttpResponse {
+    let logs = crate::paths::logs_dir();
+    match tokio::task::spawn_blocking(move || crate::log_files::summary(&logs)).await {
+        Ok(Ok(view)) => Json(view).into_response(),
+        Ok(Err(error)) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: unreadable_log(&error) }.into_response(),
+        Err(error) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response(),
+    }
+}
+
+/// Why the log couldn't be read, saying so when another program holds it
+/// open, which only Windows refuses a read for: the page then says to close
+/// it.
+fn unreadable_log(error: &std::io::Error) -> String {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let held_open = cfg!(windows) && matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION));
+    if held_open {
+        format!("couldn't read the daemon's log: another program holds it open ({error})")
+    } else {
+        format!("couldn't read the daemon's log: {error}")
+    }
+}
+
+/// The report `silt daemon logs --report` writes, as a download.
+async fn logs_report() -> HttpResponse {
+    let data = crate::paths::data_dir();
+    let made = tokio::task::spawn_blocking(move || -> std::io::Result<(String, Vec<u8>)> {
+        let into = tempfile::tempdir()?;
+        let redaction = crate::log_files::Redaction::here(&data);
+        let report = crate::log_files::write_report(&data, into.path(), crate::log_files::REPORT_RUNS, &redaction)?;
+        let name = report.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok((name, std::fs::read(&report.path)?))
+    })
+    .await;
+    match made {
+        Ok(Ok((name, bytes))) => (
+            [
+                (header::CONTENT_TYPE, "application/zip".to_owned()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(error)) => {
+            Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("couldn't write the report: {error}") }
+                .into_response()
+        }
+        Err(error) => Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response(),
+    }
+}
+
+/// What pages may tell the log in a minute, so a page in a loop can't fill it.
+const CLIENT_EVENTS_A_MINUTE: u32 = 120;
+
+/// How much of a page's error message and stack the log keeps.
+const CLIENT_MESSAGE_KEPT: usize = 500;
+const CLIENT_STACK_KEPT: usize = 4000;
+
+/// What a page tells of itself (ADR 0173), logged as `silt_web::page`.
+async fn client_log(Json(log): Json<crate::protocol::ClientLog>) -> HttpResponse {
+    static TOLD: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    for event in log.events {
+        {
+            let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (since, count) = told.get_or_insert((Instant::now(), 0));
+            if since.elapsed() >= Duration::from_secs(60) {
+                (*since, *count) = (Instant::now(), 0);
+            }
+            if *count >= CLIENT_EVENTS_A_MINUTE {
+                break;
+            }
+            *count += 1;
+        }
+        tell_of_page(event);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn tell_of_page(event: crate::protocol::ClientEvent) {
+    use crate::protocol::ClientEvent;
+    let cut = |text: String, kept: usize| match text.char_indices().nth(kept) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    };
+    match event {
+        ClientEvent::Shown { view, ms, thread } => {
+            crate::pulse::requests().took(&format!("view {view}"), Duration::from_millis(ms));
+            if ms >= SLOW_REQUEST.as_millis() as u64 {
+                tracing::warn!(target: "silt_web::page", view, ms, thread, "a view was slow to show");
+            } else if ms >= SLOW_VIEW.as_millis() as u64 {
+                tracing::info!(target: "silt_web::page", view, ms, thread, "a view took a while to show");
+            } else {
+                tracing::debug!(target: "silt_web::page", view, ms, thread, "a view showed");
+            }
+        }
+        ClientEvent::Error { message, source, stack } => {
+            let (message, stack) = (cut(message, CLIENT_MESSAGE_KEPT), stack.map(|stack| cut(stack, CLIENT_STACK_KEPT)));
+            tracing::warn!(target: "silt_web::page", message, source, stack, "the page met an error it didn't catch");
+        }
+        ClientEvent::Reconnected { ms } if ms >= SLOW_REQUEST.as_millis() as u64 => {
+            tracing::info!(target: "silt_web::page", ms, "the page's event socket connected again");
+        }
+        ClientEvent::Reconnected { ms } => {
+            tracing::debug!(target: "silt_web::page", ms, "the page's event socket connected again")
+        }
+    }
+}
+
+/// A page's view this slow to show is logged, and its request likewise.
+const SLOW_VIEW: Duration = Duration::from_millis(500);
+
+/// A page's request this slow is logged: someone waited for it.
+const SLOW_REQUEST: Duration = Duration::from_secs(2);
+
+/// Logs a request by its route, never its path or query: those carry ids
+/// and, for the event bus, the token.
+async fn time_request(request: HttpRequest, next: Next) -> HttpResponse {
+    let began = Instant::now();
+    let method = request.method().clone();
+    let route =
+        request.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |route| route.as_str().to_owned());
+    let answering = crate::pulse::requests().open(format!("{method} {route}"));
+    let response = next.run(request).await;
+    drop(answering);
+    let took = began.elapsed();
+    let status = response.status().as_u16();
+    if took >= SLOW_REQUEST {
+        tracing::warn!(%method, route, status, ms = took.as_millis(), "a page's request was slow to answer");
+    } else if took >= SLOW_VIEW {
+        tracing::info!(%method, route, status, ms = took.as_millis(), "a page's request took a while");
+    } else {
+        tracing::debug!(%method, route, status, ms = took.as_millis(), "answered a page's request");
+    }
+    response
 }
 
 /// Trades a one-time code from `silt open` for the token.
@@ -485,10 +654,10 @@ async fn asset(State(web): State<Web>, request: HttpRequest) -> HttpResponse {
         .into_response()
 }
 
-/// The page with the picked theme in it (ADR 0098); as built if the daemon
-/// doesn't answer.
+/// The page with the picked theme in it (ADR 0098); as built if the themes
+/// can't be read.
 async fn themed(web: &Web, html: &str) -> String {
-    let Ok(theme) = answer(web, Request::ThemeCss { light: None, dark: None, text: None }).await else { return html.to_owned() };
+    let Ok(theme) = theme_of(web, None, None, None).await else { return html.to_owned() };
     let css = theme["css"].as_str().unwrap_or_default();
     let mode = serde_json::from_value(theme["mode"].clone()).unwrap_or_default();
     let motion = match theme["motion"].as_str() {
@@ -621,14 +790,30 @@ impl IntoResponse for Failed {
     }
 }
 
+/// The theme's CSS, mode and motion as `Request::ThemeCss` answers them,
+/// read from the themes' files on a thread of its own.
+async fn theme_of(
+    web: &Web,
+    light: Option<String>,
+    dark: Option<String>,
+    text: Option<silt_theme::TextSettings>,
+) -> Result<serde_json::Value, Failed> {
+    if let Some(lan) = &web.lan {
+        allowed_for_phone(lan, &Request::ThemeCss { light: None, dark: None, text: None })?;
+    }
+    let themes = Arc::clone(&web.themes);
+    tokio::task::spawn_blocking(move || themes.css(light, dark, text))
+        .await
+        .map_err(|_| Failed { status: StatusCode::SERVICE_UNAVAILABLE, message: "could not read the themes".to_owned() })
+}
+
 async fn answer(web: &Web, request: Request) -> Result<serde_json::Value, Failed> {
     if let Some(lan) = &web.lan {
         allowed_for_phone(lan, &request)?;
     }
     let unavailable = |message: &str| Failed { status: StatusCode::SERVICE_UNAVAILABLE, message: message.to_owned() };
     let (reply, answer) = oneshot::channel();
-    let to = if request.is_view() { &web.views } else { &web.events };
-    if to.send(Event::Request(request, reply)).is_err() {
+    if !web.doors.send(request, reply) {
         return Err(unavailable("the daemon is stopping"));
     }
     match answer.await {
@@ -844,13 +1029,55 @@ async fn relay_room(mut socket: WebSocket, server: &str, token: &str, join: Stri
 /// a socket up after 25 s of quiet (`QUIET_MS` in `web/src/bus.ts`).
 pub(crate) const BEAT: Duration = Duration::from_secs(10);
 
+/// How often at most a socket says the thread listing changed while it keeps
+/// changing (#845).
+const LISTING_SPACED: Duration = Duration::from_millis(250);
+
+/// When a socket last said `threads`, and whether another waits. A large
+/// change's chunks or an import's families announce it many times a second,
+/// and each says only that the listing changed, which a page answers by
+/// reading the whole listing again: the first goes at once, then one a
+/// [`LISTING_SPACED`] at most.
+#[derive(Debug, Default)]
+struct Spacer {
+    sent: Option<tokio::time::Instant>,
+    held: bool,
+}
+
+impl Spacer {
+    /// Whether to send it now; if not, it's sent at [`Spacer::due`].
+    fn offer(&mut self, now: tokio::time::Instant) -> bool {
+        if self.sent.is_some_and(|sent| now < sent + LISTING_SPACED) {
+            self.held = true;
+            return false;
+        }
+        self.sent = Some(now);
+        true
+    }
+
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.sent.filter(|_| self.held).map(|sent| sent + LISTING_SPACED)
+    }
+
+    fn release(&mut self, now: tokio::time::Instant) {
+        self.held = false;
+        self.sent = Some(now);
+    }
+}
+
 async fn serve_events(mut socket: WebSocket, mut bus: broadcast::Receiver<BusEvent>) {
     let mut topics: HashSet<String> = HashSet::new();
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + BEAT, BEAT);
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut listing = Spacer::default();
     loop {
+        let due = listing.due();
         let event = tokio::select! {
             _ = beat.tick() => BusEvent::Beat,
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                listing.release(tokio::time::Instant::now());
+                BusEvent::Threads
+            }
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => {
                     if let Ok(change) = serde_json::from_str::<BusSubscription>(&text) {
@@ -863,6 +1090,7 @@ async fn serve_events(mut socket: WebSocket, mut bus: broadcast::Receiver<BusEve
                 Some(Err(_)) | None => return,
             },
             event = bus.recv() => match event {
+                Ok(BusEvent::Threads) if !topics.contains("threads") || !listing.offer(tokio::time::Instant::now()) => continue,
                 Ok(event) if event.topic().is_none_or(|topic| topics.contains(&topic)) => event,
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Lagged(_)) => BusEvent::Lagged,
@@ -896,8 +1124,45 @@ async fn voice_dictate(State(web): State<Web>, upgrade: WebSocketUpgrade) -> Htt
     upgrade.max_message_size(voice::MOST_FRAME_BYTES).on_upgrade(move |socket| voice::dictate(socket, web.voice))
 }
 
-async fn threads(State(web): State<Web>) -> HttpResponse {
-    ask(&web, Request::Threads).await
+/// The thread listing, sent again only when it may have changed: an
+/// unchanged one takes no turn of the core, and one the asker holds is
+/// answered `304 Not Modified` (ADR 0189).
+async fn threads(State(web): State<Web>, headers: axum::http::HeaderMap) -> HttpResponse {
+    if let Some(lan) = &web.lan
+        && let Err(failed) = allowed_for_phone(lan, &Request::Threads)
+    {
+        return failed.into_response();
+    }
+    let kept = match web.listing.current() {
+        Some(kept) => kept,
+        None => {
+            let version = web.listing.version();
+            let data = match answer(&web, Request::Threads).await {
+                Ok(data) => data,
+                Err(failed) => return failed.into_response(),
+            };
+            let Ok(body) = serde_json::to_vec(&data) else {
+                let message = "could not encode the thread listing".to_owned();
+                return Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message }.into_response();
+            };
+            web.listing.keep(version, body.into())
+        }
+    };
+    listed(&headers, kept.etag, kept.body)
+}
+
+/// A listing's answer: `304` when `headers` say the asker holds it.
+fn listed(headers: &axum::http::HeaderMap, etag: String, body: axum::body::Bytes) -> HttpResponse {
+    let held = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| silt_proto::view::etag_matches(value, &etag));
+    // Asked again each time, as it changes without the URL changing.
+    let headers = [(header::ETAG, etag), (header::CACHE_CONTROL, "no-cache".to_owned())];
+    if held {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (headers, [(header::CONTENT_TYPE, "application/json".to_owned())], body).into_response()
 }
 
 /// A page of a thread's history; all of it unless asked for less.
@@ -926,8 +1191,105 @@ async fn history(State(web): State<Web>, Path(thread): Path<String>, Query(page)
     ask(&web, request).await
 }
 
+/// Which recording of an entry its picture is asked of.
+#[derive(Deserialize)]
+struct ImageQuery {
+    time: i64,
+}
+
+/// The picture a history entry carried, as the image it is, which a page
+/// shows by its URL rather than read into its own memory (#682).
+async fn history_image(
+    State(web): State<Web>,
+    Path((thread, index)): Path<(String, usize)>,
+    Query(at): Query<ImageQuery>,
+) -> HttpResponse {
+    let request = Request::HistoryRead {
+        thread: thread.clone(),
+        offset: index,
+        limit: 1,
+        known: None,
+        cut: false,
+        tail: None,
+        before: None,
+    };
+    let page = match answer(&web, request).await.map(serde_json::from_value::<silt_proto::view::HistoryPage>) {
+        Ok(Ok(page)) => page,
+        Ok(Err(error)) => {
+            return Failed { status: StatusCode::INTERNAL_SERVER_ERROR, message: error.to_string() }.into_response();
+        }
+        Err(failed) => return failed.into_response(),
+    };
+    let Some(bytes) =
+        page.entries.first().filter(|entry| entry.index == index).and_then(|entry| silt_proto::view::image_bytes(entry, at.time))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let size = bytes.len() as u64;
+    silt_media::serve::source(std::io::Cursor::new(bytes), size, &format!("{thread}-{index}-{}", at.time), None, None).await
+}
+
 async fn show(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
     ask(&web, Request::Show { thread }).await
+}
+
+/// What a thread's page reads as it opens from the agent's side, in one
+/// answer (ADR 0195): each part asked for as its own route asks, all at
+/// once, and left out if it fails.
+async fn opened(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    let silt_log::Hide { git: hide_git, others: hide_others } = silt_proto::view::GitQuery::default().hide();
+    let parts = [
+        Request::Live { thread: thread.clone() },
+        Request::Turns { thread: thread.clone() },
+        Request::Comments { thread: thread.clone(), base: None, hide_git, hide_others, cwd: no_clone() },
+        Request::Queue { thread: thread.clone() },
+        Request::FilesBehind { thread: thread.clone() },
+        Request::ThreadDesignSystem { thread: thread.clone() },
+        Request::Approvals { thread: Some(thread), all: false },
+    ];
+    let [live, turns, comments, queue, behind, design, approvals] = answers(&web, parts).await;
+    Json(silt_proto::view::ThreadOpened {
+        live,
+        turns: turns.and_then(typed),
+        comments: comments.and_then(typed),
+        queue,
+        behind: behind.and_then(typed),
+        design,
+        approvals,
+        ..Default::default()
+    })
+    .into_response()
+}
+
+/// What a thread's page reads as it opens from the files' side, in one
+/// answer (ADR 0195), apart from the agent's side's so neither waits on
+/// the other.
+async fn opened_files(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    let parts =
+        [Request::Unwritten { thread: thread.clone() }, Request::Waiting { thread: thread.clone() }, Request::Handoff { thread }];
+    let [unwritten, waiting, handoff] = answers(&web, parts).await;
+    Json(silt_proto::view::ThreadOpened {
+        unwritten: unwritten.and_then(typed),
+        waiting: waiting.and_then(typed),
+        handoff: handoff.and_then(typed),
+        ..Default::default()
+    })
+    .into_response()
+}
+
+/// Each request's answer, asked for all at once; none for one that failed.
+async fn answers<const N: usize>(web: &Web, requests: [Request; N]) -> [Option<serde_json::Value>; N] {
+    futures_util::future::join_all(requests.map(|request| answer(web, request)))
+        .await
+        .into_iter()
+        .map(Result::ok)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| std::array::from_fn(|_| None))
+}
+
+fn typed<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+    serde_json::from_value(value).ok()
 }
 
 async fn turns(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
@@ -940,6 +1302,10 @@ async fn unwritten(State(web): State<Web>, Path(thread): Path<String>) -> HttpRe
 
 async fn waiting(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
     ask(&web, Request::Waiting { thread }).await
+}
+
+async fn files_behind(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::FilesBehind { thread }).await
 }
 
 async fn handoff(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
@@ -979,6 +1345,9 @@ struct DiffQuery {
     /// `hide` leaves out other agents' edits (ADR 0089).
     #[serde(default)]
     others: Option<String>,
+    /// Of a diff's stats, only the files whose path holds this.
+    #[serde(default)]
+    filter: Option<String>,
 }
 
 impl DiffQuery {
@@ -998,7 +1367,8 @@ async fn diff(State(web): State<Web>, Path(thread): Path<String>, Query(query): 
 async fn diff_stats(State(web): State<Web>, Path(thread): Path<String>, Query(query): Query<DiffQuery>) -> HttpResponse {
     let silt_log::Hide { git: hide_git, others: hide_others } = query.hide();
     let base = query.base.filter(|base| !base.is_empty());
-    ask(&web, Request::DiffStats { thread, turn: query.turn, to_turn: query.to_turn, base, hide_git, hide_others }).await
+    let page = silt_proto::view::StatsPage { offset: query.offset.unwrap_or(0), limit: query.limit, filter: query.filter };
+    ask(&web, Request::DiffStats { thread, turn: query.turn, to_turn: query.to_turn, base, hide_git, hide_others, page }).await
 }
 
 async fn thread_seen(State(web): State<Web>, Path(thread): Path<String>, Query(query): Query<DiffQuery>) -> HttpResponse {
@@ -1329,7 +1699,10 @@ async fn theme_detail(State(web): State<Web>, Query(query): Query<ThemeQuery>) -
 
 async fn theme_css(State(web): State<Web>, Query(query): Query<ThemeQuery>) -> HttpResponse {
     let text = query.text.as_deref().and_then(|text| serde_json::from_str(text).ok());
-    ask(&web, Request::ThemeCss { light: query.light, dark: query.dark, text }).await
+    match theme_of(&web, query.light, query.dark, text).await {
+        Ok(theme) => Json(theme).into_response(),
+        Err(failed) => failed.into_response(),
+    }
 }
 
 async fn theme_font(State(web): State<Web>, Path((id, file)): Path<(String, String)>) -> HttpResponse {
@@ -2248,8 +2621,8 @@ impl OnServer {
     }
 }
 
-async fn orgs(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
-    ask(&web, on.ask(Request::Orgs)).await
+async fn org(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
+    ask(&web, on.ask(Request::Org)).await
 }
 
 async fn org_change(
@@ -2258,6 +2631,49 @@ async fn org_change(
     Json(change): Json<silt_proto::OrgChange>,
 ) -> HttpResponse {
     ask(&web, on.ask(Request::OrgChange { change })).await
+}
+
+#[derive(Deserialize)]
+struct LeaveOrg {
+    server: String,
+}
+
+#[derive(Deserialize)]
+struct PublishVersion {
+    #[serde(default)]
+    version: Option<u32>,
+}
+
+async fn publish_to_server(
+    State(web): State<Web>,
+    Path((id, artifact)): Path<(String, String)>,
+    Json(publish): Json<PublishVersion>,
+) -> HttpResponse {
+    ask(&web, Request::PublishToServer { thread: id, artifact, version: publish.version }).await
+}
+
+async fn leave_org(State(web): State<Web>, Json(leave): Json<LeaveOrg>) -> HttpResponse {
+    ask(&web, Request::LeaveOrg { server: Some(leave.server) }).await
+}
+
+async fn people(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
+    ask(&web, on.ask(Request::People)).await
+}
+
+async fn people_change(
+    State(web): State<Web>,
+    Query(on): Query<OnServer>,
+    Json(change): Json<silt_proto::PeopleChange>,
+) -> HttpResponse {
+    ask(&web, on.ask(Request::PeopleChange { change })).await
+}
+
+async fn sync_lowering(
+    State(web): State<Web>,
+    Query(on): Query<OnServer>,
+    Json(sync): Json<silt_proto::OrgSync>,
+) -> HttpResponse {
+    ask(&web, on.ask(Request::SyncLowering { sync })).await
 }
 
 async fn projects(State(web): State<Web>, Query(on): Query<OnServer>) -> HttpResponse {
@@ -2815,15 +3231,80 @@ async fn merge_request(
     Query(brief): Query<silt_proto::view::MrQuery>,
 ) -> HttpResponse {
     let silt_log::Hide { git: hide_git, others: hide_others } = query.hide();
-    let request = Request::MrShow { mr, hide_git, hide_others };
-    if !brief.brief {
-        return ask(&web, request).await;
-    }
-    match answer(&web, request).await {
-        Ok(mut details) => {
-            silt_proto::view::brief_mr(&mut details);
+    match mr_shown(&web, mr, hide_git, hide_others).await {
+        Ok((mut details, _)) => {
+            if brief.brief {
+                silt_proto::view::brief_mr(&mut details);
+            }
             Json(details).into_response()
         }
+        Err(failed) => failed.into_response(),
+    }
+}
+
+/// A merge request's details, its diff left out when too large to read
+/// whole, and that diff cut into its files, kept for the pages asked for
+/// after (ADR 0193).
+async fn mr_shown(
+    web: &Web,
+    mr: String,
+    hide_git: bool,
+    hide_others: bool,
+) -> Result<(serde_json::Value, Arc<silt_proto::view::SplitDiff>), Failed> {
+    let mut details = answer(web, Request::MrShow { mr: mr.clone(), hide_git, hide_others }).await?;
+    let split = Arc::new(silt_proto::view::split_mr(&mut details));
+    let mut kept = web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|_, (at, _)| at.elapsed() < MR_DIFF_FOR);
+    kept.insert((mr, hide_git, hide_others), (Instant::now(), split.clone()));
+    Ok((details, split))
+}
+
+/// A merge request's diff cut into its files: as last shown, else shown
+/// again.
+async fn mr_split(web: &Web, mr: String, hide: silt_log::Hide) -> Result<Arc<silt_proto::view::SplitDiff>, Failed> {
+    let key = (mr, hide.git, hide.others);
+    let kept = web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
+    match kept {
+        Some((at, split)) if at.elapsed() < MR_DIFF_FOR => Ok(split),
+        _ => Ok(mr_shown(web, key.0, key.1, key.2).await?.1),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MrDiffQuery {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+    filter: Option<String>,
+    path: Option<String>,
+}
+
+/// A page of a merge request's files with their counts, and what they all
+/// add up to (ADR 0193).
+async fn mr_diff_stats(
+    State(web): State<Web>,
+    Path(mr): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(page): Query<MrDiffQuery>,
+) -> HttpResponse {
+    match mr_split(&web, mr, query.hide()).await {
+        Ok(split) => {
+            let page = silt_proto::view::StatsPage { offset: page.offset, limit: page.limit, filter: page.filter };
+            Json(split.page(&page)).into_response()
+        }
+        Err(failed) => failed.into_response(),
+    }
+}
+
+/// One file of a merge request's diff.
+async fn mr_diff_file(
+    State(web): State<Web>,
+    Path(mr): Path<String>,
+    Query(query): Query<silt_proto::view::GitQuery>,
+    Query(asked): Query<MrDiffQuery>,
+) -> HttpResponse {
+    match mr_split(&web, mr, query.hide()).await {
+        Ok(split) => Json(split.file(asked.path.as_deref().unwrap_or_default()).unwrap_or_default()).into_response(),
         Err(failed) => failed.into_response(),
     }
 }
@@ -2865,7 +3346,10 @@ struct SeenBody {
 }
 
 async fn mr_seen(State(web): State<Web>, Path(mr): Path<String>, Json(body): Json<SeenBody>) -> HttpResponse {
-    ask(&web, Request::MrSeen { mr, path: body.path, seen: body.seen }).await
+    let answer = ask(&web, Request::MrSeen { mr: mr.clone(), path: body.path, seen: body.seen }).await;
+    // Its stats pages carry each file's mark: the next is made from the request shown again.
+    web.mr_diffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(kept, _, _), _| *kept != mr);
+    answer
 }
 
 #[derive(Deserialize, Default)]
@@ -3025,16 +3509,41 @@ async fn thread_search(State(web): State<Web>, Path(thread): Path<String>, Query
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_burst_of_listing_changes_is_said_at_once_then_once_a_spell() {
+        let start = tokio::time::Instant::now();
+        let mut listing = Spacer::default();
+        assert!(listing.offer(start));
+        assert_eq!(listing.due(), None);
+        for ms in [10, 50, 200] {
+            assert!(!listing.offer(start + Duration::from_millis(ms)));
+        }
+        assert_eq!(listing.due(), Some(start + LISTING_SPACED));
+        listing.release(start + LISTING_SPACED);
+        assert_eq!(listing.due(), None);
+        assert!(!listing.offer(start + LISTING_SPACED + Duration::from_millis(1)));
+        listing.release(start + LISTING_SPACED * 2);
+        // After a quiet spell, the next goes at once again.
+        assert!(listing.offer(start + LISTING_SPACED * 4));
+        assert_eq!(listing.due(), None);
+    }
+
     #[tokio::test]
     async fn a_one_time_code_gives_the_token_once() {
         let (events, _inbox) = mpsc::unbounded_channel();
         let codes = OneTimeCodes::default();
         let bus = broadcast::channel(1).0;
         let web = Web {
-            views: events.clone(),
-            events,
+            doors: crate::route::Doors::one(crate::route::Door::new(events.clone(), events)),
             lan: None,
+            themes: Arc::new(crate::front::Themes::new(
+                std::path::Path::new("."),
+                bus.clone(),
+                crate::watch::Watchers::new(),
+                false,
+            )),
             bus,
+            listing: Arc::default(),
             token: "secret".into(),
             port: 1,
             codes: codes.clone(),
@@ -3043,6 +3552,7 @@ mod tests {
             frames: Arc::default(),
             room_peers: Arc::default(),
             room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
         };
         let info = WebInfo { port: 1, token: "secret".into(), codes, web: web.clone() };
         let url = info.one_time_url(None);
@@ -3051,6 +3561,93 @@ mod tests {
         let trade = || exchange(State(web.clone()), Json(Exchange { code: code.clone() }));
         assert_eq!(trade().await.status(), StatusCode::OK);
         assert_eq!(trade().await.status(), StatusCode::UNAUTHORIZED, "a code works once");
+    }
+
+    #[tokio::test]
+    async fn the_page_is_served_with_its_theme_while_the_core_takes_nothing() {
+        // A build without the web UI has no page to serve.
+        if silt_web::Assets::get("index.html").is_none() {
+            return;
+        }
+        let data = tempfile::tempdir().expect("temp dir");
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let bus = broadcast::channel(1).0;
+        let themes = crate::front::Themes::new(data.path(), bus.clone(), crate::watch::Watchers::new(), false);
+        let web = Web {
+            doors: crate::route::Doors::one(crate::route::Door::new(events.clone(), events)),
+            lan: None,
+            themes: Arc::new(themes),
+            bus,
+            listing: Arc::default(),
+            token: "secret".into(),
+            port: 1,
+            codes: OneTimeCodes::default(),
+            voice: Arc::new(Voice::new()),
+            vendor: Arc::new(silt_vendor::Vendor::new(std::path::Path::new("vendor"))),
+            frames: Arc::default(),
+            room_peers: Arc::default(),
+            room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
+        };
+        let request = HttpRequest::builder().uri("/").body(Body::empty()).expect("a request");
+        let page = tokio::time::timeout(Duration::from_secs(5), asset(State(web), request)).await.expect("waits for no core");
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX).await.expect("a body");
+        assert!(String::from_utf8_lossy(&body).contains("<style id=\"silt-theme\">"), "the theme is in the page");
+        assert!(inbox.try_recv().is_err(), "and the core was asked nothing");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_listing_takes_no_turn_of_the_core() {
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let bus = broadcast::channel(1).0;
+        let themes = crate::front::Themes::new(std::path::Path::new("."), bus.clone(), crate::watch::Watchers::new(), false);
+        let listing: Arc<crate::listing::Listing> = Arc::default();
+        let web = Web {
+            doors: crate::route::Doors::one(crate::route::Door::new(events.clone(), events)),
+            lan: None,
+            themes: Arc::new(themes),
+            bus,
+            listing: Arc::clone(&listing),
+            token: "secret".into(),
+            port: 1,
+            codes: OneTimeCodes::default(),
+            voice: Arc::new(Voice::new()),
+            vendor: Arc::new(silt_vendor::Vendor::new(std::path::Path::new("vendor"))),
+            frames: Arc::default(),
+            room_peers: Arc::default(),
+            room_mux: Arc::default(),
+            mr_diffs: Arc::default(),
+        };
+        // The core answers one listing.
+        let answering = tokio::spawn(async move {
+            let Some(crate::core::Event::Request(Request::Threads, reply)) = inbox.recv().await else {
+                panic!("asked for something else");
+            };
+            let _ = reply.send(Response::ok(vec!["listed"]));
+            inbox
+        });
+        let first = threads(State(web.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers()[header::ETAG].to_str().expect("a tag").to_owned();
+        assert_eq!(&axum::body::to_bytes(first.into_body(), usize::MAX).await.expect("a body")[..], br#"["listed"]"#);
+        let mut inbox = answering.await.expect("answered");
+
+        let again = threads(State(web.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let mut held = axum::http::HeaderMap::new();
+        held.insert(header::IF_NONE_MATCH, etag.parse().expect("a header"));
+        let unchanged = threads(State(web.clone()), held.clone()).await;
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert!(inbox.try_recv().is_err(), "the core was asked nothing");
+
+        listing.changed();
+        let asked = tokio::spawn(async move { threads(State(web), held).await });
+        let Some(crate::core::Event::Request(Request::Threads, reply)) = inbox.recv().await else {
+            panic!("a change asks the core again");
+        };
+        let _ = reply.send(Response::ok(vec!["listed"]));
+        assert_eq!(asked.await.expect("answered").status(), StatusCode::NOT_MODIFIED, "built again, but the same");
     }
 
     #[test]

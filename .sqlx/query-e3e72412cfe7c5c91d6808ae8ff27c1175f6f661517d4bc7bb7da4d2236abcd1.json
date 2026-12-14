@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO room_snapshots (family_id, through, format, data) VALUES (?, ?, ?, ?)\n                 ON CONFLICT (family_id) DO UPDATE SET through = excluded.through, format = excluded.format, data = excluded.data\n                 WHERE excluded.through > room_snapshots.through",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "e3e72412cfe7c5c91d6808ae8ff27c1175f6f661517d4bc7bb7da4d2236abcd1"
+}

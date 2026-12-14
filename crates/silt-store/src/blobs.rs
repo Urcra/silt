@@ -40,6 +40,13 @@ pub struct KeptFile {
 pub const READ_TOUCH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 impl BlobStore {
+    /// A copy that reads its small blobs through a database connection of
+    /// its own, for a thread reading many of them beside others: copies
+    /// otherwise share one, and wait on each other for every blob.
+    pub fn reading_apart(&self) -> Self {
+        Self { rows: self.rows.as_ref().map(Rows::reading_apart), ..self.clone() }
+    }
+
     /// Blobs as files only.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into(), durable: true, rows: None, adoptions: None, acknowledgements: None }

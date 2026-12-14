@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use silt_log::Delta;
 use silt_proto::{
     DevicePollReply, DevicePollRequest, DeviceStartReply, DeviceStartRequest, ErrorReply, GENERATION_HEADER, InFlightQuery,
-    InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, OrgChange, OrgsReply, PROTOCOL,
+    InFlightReply, InboxRead, InboxReply, Lease, Listing, LoginReply, LoginRequest, OrgChange, OrgInfo, PROTOCOL,
     PROTOCOL_HEADER, PasswordLoginRequest, PresenceReply, PresenceUpdate, PullReply, PushRequest, RegisterThread, SearchQuery,
     SearchReply, ShareRequest, ThreadInfo, Visibility, VisibilityRequest,
 };
@@ -74,6 +74,28 @@ pub fn load_sign_ins(data_dir: &Path) -> Vec<RemoteConfig> {
 /// The default sign-in.
 pub fn load_config(data_dir: &Path) -> Option<RemoteConfig> {
     load_sign_ins(data_dir).into_iter().next()
+}
+
+/// Fetches the org policy and claims of `config`'s server and keeps them,
+/// with the org's workspace, so agents in its projects start without
+/// waiting for the daemon's next listing (ADR 0065, ADR 0172). A daemon
+/// running reads them at its reload.
+pub async fn keep_org_policy(data_dir: &Path, config: &RemoteConfig) -> Result<(), String> {
+    let org = Remote::new(config.clone()).org().await.map_err(|error| error.to_string())?;
+    let policy = serde_json::to_string(&org.policy).map_err(|error| error.to_string())?;
+    let store = silt_store::Store::open(data_dir).await.map_err(|error| error.to_string())?;
+    store.set_org_policy(&config.url, &org.name, &policy, crate::core::now_ms()).await.map_err(|error| error.to_string())?;
+    if crate::workspaces::unreadable(data_dir) {
+        return Err("workspaces.json doesn't read, so the org gets no workspace until it's fixed".into());
+    }
+    let mut all = crate::workspaces::load(data_dir).unwrap_or_else(|| {
+        let first = load_sign_ins(data_dir).into_iter().next();
+        silt_workspace::Workspaces::single(first.map(|sign_in| silt_workspace::ServerBinding { url: sign_in.url }))
+    });
+    if all.keep_org(&config.url, &org.name, org.claims, org.defaults) {
+        crate::workspaces::save(data_dir, &all).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Keeps `config` as the sign-in to its server, in place of one before it
@@ -221,8 +243,22 @@ impl Remote {
     }
 
     pub async fn listing(&self) -> Result<Listing, RemoteError> {
-        let response = self.request(reqwest::Method::GET, "/v1/listing").send().await?;
-        Ok(checked(response).await?.json().await?)
+        Ok(self.listing_versioned().await?.0)
+    }
+
+    /// The listing, and the server's version of its threads if it sends one.
+    pub async fn listing_versioned(&self) -> Result<(Listing, Option<u64>), RemoteError> {
+        let response = checked(self.request(reqwest::Method::GET, "/v1/listing").send().await?).await?;
+        let version = listed_version(&response);
+        Ok((response.json().await?, version))
+    }
+
+    /// Waits up to `wait` for the server's threads to move past `after`,
+    /// returning their version then: `None` from a server that keeps none.
+    pub async fn threads_moved(&self, after: u64, wait: Duration) -> Result<Option<u64>, RemoteError> {
+        let path = format!("/v1/listing?after={after}&wait={}", wait.as_secs());
+        let request = self.request(reqwest::Method::GET, &path).timeout(wait + Duration::from_secs(15));
+        Ok(listed_version(&checked(request.send().await?).await?))
     }
 
     pub async fn register_thread(
@@ -271,6 +307,14 @@ impl Remote {
 
     pub async fn mark_seen(&self, mr: &str, mark: &silt_proto::SeenMark) -> Result<(), RemoteError> {
         let response = self.request(reqwest::Method::PUT, &format!("/v1/me/seen/{mr}")).json(mark).send().await?;
+        checked(response).await?;
+        Ok(())
+    }
+
+    /// Hands the server what this device computed of a merge request, for
+    /// the hosted app to show without asking a device (ADR 0192).
+    pub async fn keep_mr_view(&self, mr: &str, view: &silt_proto::KeptMrView) -> Result<(), RemoteError> {
+        let response = self.request(reqwest::Method::PUT, &format!("/v1/mrs/{mr}/view")).json(view).send().await?;
         checked(response).await?;
         Ok(())
     }
@@ -476,12 +520,39 @@ impl Remote {
         Ok(())
     }
 
-    pub async fn orgs(&self) -> Result<OrgsReply, RemoteError> {
-        Ok(checked(self.request(reqwest::Method::GET, "/v1/orgs").send().await?).await?.json().await?)
+    /// The server's org: a server is one org (ADR 0172).
+    pub async fn org(&self) -> Result<OrgInfo, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::GET, "/v1/org").send().await?).await?.json().await?)
+    }
+
+    /// Publishes one artifact version, its blobs uploaded (ADR 0172).
+    pub async fn publish(&self, request: &silt_proto::PublishRequest) -> Result<silt_proto::Published, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::POST, "/v1/published").json(request).send().await?).await?.json().await?)
+    }
+
+    /// Tells the server its person left its org at `left_ms` (ADR 0172).
+    pub async fn leave(&self, left_ms: i64) -> Result<(), RemoteError> {
+        checked(self.request(reqwest::Method::POST, "/v1/org/leave").json(&silt_proto::LeaveRequest { left_ms }).send().await?)
+            .await?;
+        Ok(())
+    }
+
+    /// The org's people, for its admins (ADR 0172).
+    pub async fn people(&self) -> Result<silt_proto::OrgPeople, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::GET, "/v1/org/people").send().await?).await?.json().await?)
+    }
+
+    pub async fn people_change(&self, change: &silt_proto::PeopleChange) -> Result<silt_proto::PeopleReply, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::POST, "/v1/org/people").json(change).send().await?).await?.json().await?)
+    }
+
+    /// What lowering the org's sync to `sync` would move to the trash.
+    pub async fn sync_lowering(&self, sync: silt_proto::OrgSync) -> Result<silt_proto::SyncLowering, RemoteError> {
+        Ok(checked(self.request(reqwest::Method::POST, "/v1/org/sync/preview").json(&sync).send().await?).await?.json().await?)
     }
 
     pub async fn org_change(&self, change: &OrgChange) -> Result<(), RemoteError> {
-        checked(self.request(reqwest::Method::POST, "/v1/orgs/change").json(change).send().await?).await?;
+        checked(self.request(reqwest::Method::POST, "/v1/org/change").json(change).send().await?).await?;
         Ok(())
     }
 
@@ -741,6 +812,11 @@ async fn checked(response: reqwest::Response) -> Result<reqwest::Response, Remot
         ErrorReply::Invalid { message } if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE => RemoteError::TooLarge(message),
         other => RemoteError::Refused(other),
     })
+}
+
+/// The server's version of its threads, from a listing's answer.
+fn listed_version(response: &reqwest::Response) -> Option<u64> {
+    response.headers().get(silt_proto::LISTED_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 #[cfg(test)]
