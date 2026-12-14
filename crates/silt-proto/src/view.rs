@@ -74,6 +74,11 @@ pub struct ThreadSummary {
     /// (ADR 0040). A fork doesn't inherit it.
     #[serde(default)]
     pub cloud: Option<String>,
+    /// The agent whose own cloud it runs in: `claude` with `cloud` as
+    /// claude.ai names the session (ADR 0040), or `codex` with `cloud` as
+    /// the Codex Cloud thread's id (ADR 0218).
+    #[serde(default)]
+    pub cloud_agent: Option<String>,
     /// Which of the person's own machines holds it, by name, when it isn't
     /// the one answering: the device of its lease.
     #[serde(default)]
@@ -109,6 +114,17 @@ pub fn cloud_session<'a>(own: impl IntoIterator<Item = &'a silt_log::Delta>) -> 
         silt_log::Op::Conv(silt_log::ConvOp::CloudSession { id, .. }) => Some(id.to_string()),
         _ => None,
     })
+}
+
+/// What one of a thread's conversation ops says of the cloud it runs in:
+/// its agent and id, as [`ThreadSummary`]'s `cloud_agent` and `cloud` have
+/// them.
+pub fn cloud_of(op: &silt_log::ConvOp) -> Option<(String, String)> {
+    match op {
+        silt_log::ConvOp::CloudSession { id, .. } => Some(("claude".to_owned(), id.to_string())),
+        silt_log::ConvOp::CloudThread { session } => Some((session.agent.clone(), session.id.clone())),
+        _ => None,
+    }
 }
 
 /// What this person keeps about a thread for themselves (ADR 0024).

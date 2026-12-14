@@ -366,6 +366,9 @@ pub struct Core {
     pub(crate) clones: HashMap<String, PathBuf>,
     /// The cloud sessions started here, newest last (ADR 0040).
     pub(crate) cloud_launches: Vec<crate::protocol::CloudLaunch>,
+    /// The Codex Cloud threads whose turn a `codex` this daemon runs is
+    /// streaming, by id (ADR 0218).
+    pub(crate) cloud_turns: crate::cloud::CloudTurns,
     /// Families whose next pull waits until then, after a delta that
     /// couldn't apply yet, and how long they waited this time.
     pub(crate) pull_paused: HashMap<FamilyId, (Instant, Duration)>,
@@ -1128,6 +1131,7 @@ impl Core {
             visibility: HashMap::new(),
             clones: HashMap::new(),
             cloud_launches: Vec::new(),
+            cloud_turns: crate::cloud::CloudTurns::default(),
             pull_paused: HashMap::new(),
             acp: HashMap::new(),
             events,
@@ -2260,7 +2264,12 @@ impl Core {
             }
             Request::DesignStart(start) => to_response(self.design_start(start).await),
             Request::Branches { clone } => to_response(self.branches(&clone)),
-            Request::CloudStart { clone, task } => return answer_later(reply, self.cloud_start(&clone, &task)),
+            Request::CloudStart { clone, task, agent, environment } => {
+                return answer_later(reply, self.cloud_start(&clone, &task, agent.as_deref(), environment.as_deref()));
+            }
+            Request::CloudThreadStarted { clone, session_id, transcript } => {
+                to_response(self.cloud_thread_started(&clone, &session_id, transcript).await)
+            }
             Request::CloudLaunched { launch } => {
                 self.cloud_launched(launch);
                 Response::ok(())

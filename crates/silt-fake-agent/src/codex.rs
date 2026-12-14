@@ -1,6 +1,14 @@
 //! A stand-in for Codex and its forks: picks its own id and writes a
 //! rollout under its home's `sessions`. `-c` settings go to the home's
 //! `last-config`; `resume <id>` finds that rollout again.
+//!
+//! `exec --cloud --json` stands in for a Codex Cloud thread (ADR 0218): it
+//! prints the `ThreadEvent`s Codex prints, keeps the thread's prompts in the
+//! home's `cloud/<thread>`, and its arguments in `last-cloud-args`.
+//! `FAKE_CLOUD_ERROR` fails before the thread starts, `FAKE_CLOUD_WAIT`
+//! stops it for approval, `FAKE_CLOUD_FAIL` fails its turn, and
+//! `FAKE_CLOUD_DELAY_MS` waits between lines; each can also be a file
+//! `fake-cloud-error` and so on in the home, for a daemon already running.
 
 use std::env;
 use std::fs;
@@ -26,6 +34,9 @@ pub fn run(fork: &Fork) -> Step {
         .iter()
         .find_map(|variable| env_dir(variable).ok())
         .ok_or_else(|| Failed(1, format!("{} are unset", fork.homes.join(" and "))))?;
+    if env::args().nth(1).as_deref() == Some("exec") && env::args().any(|arg| arg == "--cloud") {
+        return cloud(&home);
+    }
     let (mut resume, mut id) = (false, String::new());
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -121,4 +132,81 @@ fn find_rollout(dir: &Path, id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// `codex exec --cloud [--env ID] --json [resume <thread>] -`.
+fn cloud(home: &Path) -> Step {
+    use std::io::{Read as _, Write as _};
+    let args: Vec<String> = env::args().skip(1).collect();
+    append(&home.join("last-cloud-args"), &format!("{}\n", args.join(" ")))?;
+    let resuming = args.iter().position(|arg| arg == "resume");
+    if !args.iter().any(|arg| arg == "--json") || args.last().map(String::as_str) != Some("-") {
+        return Err(Failed(2, "Error: the fake expects --json and the prompt on stdin".into()));
+    }
+    if resuming.is_some() && args.iter().any(|arg| arg == "--env" || arg == "--model" || arg == "-m") {
+        return Err(Failed(1, "Error: Cloud resume uses the thread's saved environment and model".into()));
+    }
+    let control = |name: &str| {
+        env::var(format!("FAKE_CLOUD_{}", name.to_ascii_uppercase()))
+            .ok()
+            .or_else(|| fs::read_to_string(home.join(format!("fake-cloud-{name}"))).ok().map(|text| text.trim().to_owned()))
+    };
+    if let Some(error) = control("error") {
+        return Err(Failed(1, format!("Error: {error}")));
+    }
+    let mut prompt = String::new();
+    std::io::stdin().read_to_string(&mut prompt).map_err(io)?;
+    let threads = home.join("cloud");
+    let thread = match resuming {
+        Some(at) => {
+            let thread = args.get(at + 1).cloned().unwrap_or_default();
+            if uuid::Uuid::parse_str(&thread).is_err() {
+                return Err(Failed(1, "Error: remote resume requires a thread UUID".into()));
+            }
+            if !threads.join(&thread).exists() {
+                return Err(Failed(1, format!("Error: Cloud thread {thread} was not found")));
+            }
+            thread
+        }
+        None => uuid::Uuid::new_v4().to_string(),
+    };
+    fs::create_dir_all(&threads).map_err(io)?;
+    append(&threads.join(&thread), &format!("{}\n", json!({ "prompt": prompt })))?;
+    let delay = Duration::from_millis(control("delay_ms").and_then(|delay| delay.parse().ok()).unwrap_or(0));
+    let mut out = std::io::stdout();
+    let mut say = |event: Value| -> Step {
+        writeln!(out, "{event}").and_then(|()| out.flush()).map_err(io)?;
+        std::thread::sleep(delay);
+        Ok(())
+    };
+    say(json!({"type": "thread.started", "thread_id": thread}))?;
+    say(json!({"type": "turn.started"}))?;
+    say(json!({"type": "item.completed", "item": {"id": "item_0", "type": "reasoning", "text": "Reading the repository"}}))?;
+    let command = json!({"id": "item_1", "type": "command_execution", "command": "bash -lc 'cargo test'", "aggregated_output": "", "exit_code": null, "status": "in_progress"});
+    say(json!({"type": "item.started", "item": command}))?;
+    let mut ran = command.clone();
+    ran["aggregated_output"] = json!("test result: ok");
+    ran["exit_code"] = json!(0);
+    ran["status"] = json!("completed");
+    say(json!({"type": "item.completed", "item": ran}))?;
+    if control("wait").is_some() {
+        return Err(Failed(
+            1,
+            format!(
+                "Error: Cloud thread {thread} is waiting for approval or user input. Open it in an interactive client to continue."
+            ),
+        ));
+    }
+    if let Some(error) = control("fail") {
+        say(json!({"type": "turn.failed", "error": {"message": error}}))?;
+        return Err(Failed(1, String::new()));
+    }
+    say(
+        json!({"type": "item.completed", "item": {"id": "item_2", "type": "file_change", "changes": [{"path": "src/main.rs", "kind": "update"}], "status": "completed"}}),
+    )?;
+    let said = env_or("FAKE_SAY", &format!("Codex Cloud did: {}", prompt.trim()));
+    say(json!({"type": "item.completed", "item": {"id": "item_3", "type": "agent_message", "text": said}}))?;
+    say(
+        json!({"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 200, "reasoning_output_tokens": 0}}),
+    )
 }

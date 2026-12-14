@@ -127,6 +127,12 @@ impl FrontDoor {
         }))
     }
 
+    /// Sends `request` to whichever side answers it, as a connection's
+    /// would be.
+    pub(crate) fn send(&self, request: Request, reply: tokio::sync::oneshot::Sender<crate::protocol::Response>) -> bool {
+        self.0.doors.send(request, reply)
+    }
+
     pub(crate) fn bus(&self) -> &broadcast::Sender<BusEvent> {
         &self.0.bus
     }

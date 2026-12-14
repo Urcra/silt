@@ -2791,10 +2791,14 @@ async fn agent_start(State(web): State<Web>, Json(body): Json<AgentStart>) -> Ht
 struct CloudStart {
     clone: std::path::PathBuf,
     task: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 async fn cloud_start(State(web): State<Web>, Json(body): Json<CloudStart>) -> HttpResponse {
-    ask(&web, Request::CloudStart { clone: body.clone, task: body.task }).await
+    ask(&web, Request::CloudStart { clone: body.clone, task: body.task, agent: body.agent, environment: body.environment }).await
 }
 
 async fn cloud_launches(State(web): State<Web>) -> HttpResponse {

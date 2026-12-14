@@ -41,7 +41,9 @@ impl Request {
                 },
                 side => side,
             },
-            Self::StartSession { .. } | Self::AcpStart { .. } | Self::DesignStart(_) => Routed::Carried,
+            Self::StartSession { .. } | Self::CloudThreadStarted { .. } | Self::AcpStart { .. } | Self::DesignStart(_) => {
+                Routed::Carried
+            }
             // Recorded and compared by the files' side, written by the
             // agent's, whose deltas they are, and a merge then written to
             // the checkouts by the files' side (#667).
@@ -233,7 +235,7 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
                 let started = agents
                     .call("route: session placed", move |core| {
                         Box::pin(async move {
-                            let started = core.session_placed(&asked, session_id.as_deref(), &placed).await?;
+                            let started = core.session_placed(&asked, session_id.as_deref(), &placed, None).await?;
                             match cloud {
                                 Some(cloud) => core.mark_cloud(started, &asked, cloud).await,
                                 None => Ok(started),
@@ -255,6 +257,31 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
         }
         Request::AcpStart { thread, clone, agent, options } => {
             to_response(start_agent(agents, files, thread, clone, agent, options).await)
+        }
+        Request::CloudThreadStarted { clone, session_id, transcript } => {
+            let started = async {
+                let placed = files
+                    .call("route: place cloud thread", move |core| {
+                        Box::pin(async move { core.place_session(&clone, true, false).await })
+                    })
+                    .await??;
+                let to_bundle = placed.clone();
+                let started = agents
+                    .call("route: cloud thread placed", move |core| {
+                        Box::pin(async move { core.cloud_thread_placed(&session_id, transcript, &placed).await })
+                    })
+                    .await??;
+                files.send("route: bundle placed", move |core| {
+                    Box::pin(async move {
+                        if let Err(error) = core.bundle_placed(&to_bundle).await {
+                            tracing::warn!(%error, "could not keep the clone's commit for other machines");
+                        }
+                    })
+                });
+                Ok(started)
+            }
+            .await;
+            to_response(started)
         }
         Request::DesignStart(start) => {
             let started = async {

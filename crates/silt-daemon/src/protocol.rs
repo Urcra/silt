@@ -1435,11 +1435,23 @@ pub enum Request {
     Branches {
         clone: PathBuf,
     },
-    /// Starts a Claude Code cloud session for `clone` with `task` as its
-    /// first message (ADR 0040).
+    /// Starts a cloud session for `clone` with `task` as its first
+    /// message: Claude Code's (ADR 0040), or with `agent` `codex`, a Codex
+    /// Cloud thread, in the saved `environment` if given (ADR 0218).
     CloudStart {
         clone: PathBuf,
         task: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        environment: Option<String>,
+    },
+    /// Records a Codex Cloud thread the daemon started, as a session whose
+    /// transcript the daemon writes; sent by the start itself (ADR 0218).
+    CloudThreadStarted {
+        clone: PathBuf,
+        session_id: String,
+        transcript: PathBuf,
     },
     /// A cloud session this daemon started; sent by the start itself.
     CloudLaunched {
@@ -3900,13 +3912,17 @@ pub struct CloneInfo {
     pub path: PathBuf,
 }
 
-/// A cloud session this daemon started (ADR 0040).
+/// A cloud session this daemon started (ADR 0040, ADR 0218).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct CloudLaunch {
-    /// As claude.ai names it.
+    /// As its agent's cloud names it.
     pub id: String,
-    pub url: String,
+    /// The agent whose cloud it runs in: `claude` or `codex`.
+    #[serde(default = "claude")]
+    pub agent: String,
+    /// Its page, where its agent prints one: Codex doesn't.
+    pub url: Option<String>,
     pub repo: String,
     pub task: String,
     pub started_ms: i64,
@@ -3914,6 +3930,10 @@ pub struct CloudLaunch {
     pub warnings: Vec<String>,
     /// The thread recording it, once one does.
     pub thread: Option<String>,
+}
+
+fn claude() -> String {
+    "claude".to_owned()
 }
 
 /// What changed, for the browsers listening on `/api/events` (ADR 0021).

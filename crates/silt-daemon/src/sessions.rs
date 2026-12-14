@@ -316,7 +316,7 @@ impl Core {
             return Ok(known);
         }
         let placed = self.place_session(cwd, isolated, already_ran).await?;
-        let started = self.session_placed(agent, session_id, &placed).await?;
+        let started = self.session_placed(agent, session_id, &placed, None).await?;
         self.bundle_placed(&placed).await?;
         Ok(started)
     }
@@ -363,12 +363,14 @@ impl Core {
     }
 
     /// The agent's side's second part: the session, or the wait for it, in
-    /// the thread made for it.
+    /// the thread made for it. `transcript` is where the session's
+    /// transcript is when Silt writes it rather than its agent (ADR 0218).
     pub(crate) async fn session_placed(
         &mut self,
         agent: &str,
         session_id: Option<&str>,
         placed: &Placed,
+        transcript: Option<PathBuf>,
     ) -> Result<SessionStarted, CoreError> {
         let agent = resolve_agent(agent)?;
         match session_id {
@@ -379,7 +381,7 @@ impl Core {
                     thread: placed.thread,
                     family: placed.family,
                     checkout_id: placed.checkout_id,
-                    transcript: agent.transcript(&placed.agent_cwd, id),
+                    transcript: transcript.or_else(|| agent.transcript(&placed.agent_cwd, id)),
                     agent_cwd: placed.agent_cwd.clone(),
                     checkout_root: placed.checkout.clone(),
                     restored: Vec::new(),
