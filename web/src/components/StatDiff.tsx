@@ -1,10 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { type DiffSpec, api } from '../api'
+import { type DiffSpec, type DiffStat, api } from '../api'
 import { badgeOf, bytes } from '../diffParse'
 import { appHref, filePath } from '../permalink'
 import { keys, message } from '../query'
-import { Counts, Icon, Skeleton, cx } from '../ui'
+import { Counts, DiffBlock, Icon, Skeleton, cx } from '../ui'
 import { type Commenting, DiffView } from './DiffView'
 import { PagedStats } from './PagedStats'
 
@@ -91,6 +91,42 @@ export function FilesByStats({
         )
       }
     />
+  )
+}
+
+/** How tall a file's lines are held while they're on their way, by how many it changed. */
+function pendingHeight(stat: DiffStat): string {
+  const lines = stat.added + stat.removed
+  if (lines <= 3) return 'h-6'
+  if (lines <= 12) return 'h-16'
+  return 'h-32'
+}
+
+/** A diff read whole, its files drawn from their stats while their lines are on their way, each as it will show with
+ * its lines' room held: the panel lists what changed at once rather than one block, and doesn't jump when the lines
+ * come (#877). */
+export function PendingFiles({ stats }: { stats: DiffStat[] }) {
+  return (
+    <div data-testid="diff-pending" aria-busy="true" className="flex flex-col gap-3">
+      {stats.map((stat) => (
+        <DiffBlock
+          key={stat.path}
+          path={
+            <>
+              {stat.path}
+              {stat.old_path && <span className="ml-2 text-fg-2">renamed from {stat.old_path}</span>}
+            </>
+          }
+          actions={
+            <Counts added={stat.added} removed={stat.removed} binary={badgeOf(stat.binary, stat.unrecorded, stat.not_kept)} />
+          }
+        >
+          <div className="p-2">
+            <Skeleton className={pendingHeight(stat)} />
+          </div>
+        </DiffBlock>
+      ))}
+    </div>
   )
 }
 
