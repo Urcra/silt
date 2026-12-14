@@ -248,8 +248,11 @@ pub fn resume(cwd: &Path, thread: &CloudThreadId, message: &str) -> Result<Runni
 }
 
 fn run(cwd: &Path, args: &[String], prompt: &str) -> Result<Running, CodexCloudError> {
-    let launch = Launch::new(COMMAND);
-    let mut child = Command::new(&launch.program)
+    run_program(&Launch::new(COMMAND).program, cwd, args, prompt)
+}
+
+fn run_program(program: &std::ffi::OsStr, cwd: &Path, args: &[String], prompt: &str) -> Result<Running, CodexCloudError> {
+    let mut child = Command::new(program)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -258,7 +261,14 @@ fn run(cwd: &Path, args: &[String], prompt: &str) -> Result<Running, CodexCloudE
         .spawn()
         .map_err(|error| CodexCloudError::Run(error.to_string()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(prompt.as_bytes()).map_err(|error| CodexCloudError::Run(error.to_string()))?;
+        // Codex may refuse before it reads the prompt, as when it isn't signed
+        // in; its reason then comes from its exit, not this write.
+        match stdin.write_all(prompt.as_bytes()) {
+            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                return Err(CodexCloudError::Run(error.to_string()));
+            }
+            _ => {}
+        }
     }
     let mut stderr = child.stderr.take().ok_or_else(|| CodexCloudError::Run("no stderr".into()))?;
     let stderr = std::thread::spawn(move || {
@@ -340,6 +350,21 @@ mod tests {
         assert_eq!(thread_started(&line).map(|thread| thread.to_string()), Some(THREAD.to_owned()));
         assert_eq!(thread_started(r#"{"type":"thread.started","thread_id":"-p"}"#), None);
         assert_eq!(thread_started(r#"{"type":"turn.started"}"#), None);
+    }
+
+    /// A codex that refuses before reading its prompt still gives its own
+    /// reason, not the broken pipe the prompt met.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_before_the_prompt_is_read_says_codex_s_reason() {
+        let args = ["-c".to_owned(), "echo 'Error: Sign in with ChatGPT and reopen Codex to use Cloud.' >&2; exit 1".to_owned()];
+        let prompt = "x".repeat(1 << 20);
+        let refused = run_program(std::ffi::OsStr::new("sh"), Path::new("."), &args, &prompt);
+        assert!(
+            matches!(&refused, Err(CodexCloudError::Refused(reason)) if reason == "Sign in with ChatGPT and reopen Codex to use Cloud."),
+            "{:?}",
+            refused.err()
+        );
     }
 
     #[test]
