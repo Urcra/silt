@@ -1,16 +1,35 @@
-//! Claude Code cloud sessions started and steered from the web UI, through
-//! the person's own `claude` (ADR 0040).
+//! Cloud sessions started and steered from the web UI through the person's
+//! own CLI: Claude Code's (ADR 0040) and Antigravity's Remote Agents
+//! (ADR 0216).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use silt_agents::antigravity_remote::{self, Project, ProjectName, RemoteError};
 use silt_agents::cloud;
 use silt_types::CloudSessionId;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{Core, CoreError, Event, now_ms};
-use crate::protocol::{BusEvent, CloudLaunch, Request};
+use crate::protocol::{BusEvent, CloudAgent, CloudLaunch, Request};
+
+/// What a launch that Silt can't record yet says, until it can (#888).
+const NOT_RECORDED: &str =
+    "Silt can't record a remote conversation yet: Antigravity keeps its transcript in the cloud, out of reach.";
 
 impl Core {
+    /// The project a clone this machine knows belongs to, with the clone's
+    /// real path.
+    fn cloud_clone(&self, clone: &Path) -> Result<(String, PathBuf), CoreError> {
+        let clone = silt_os::canonicalize(clone).map_err(|_| CoreError::Invalid(format!("no clone at {}", clone.display())))?;
+        let repo = self
+            .clones
+            .iter()
+            .find(|(_, path)| silt_os::canonicalize(path).is_ok_and(|path| path == clone))
+            .map(|(repo, _)| repo.clone())
+            .ok_or_else(|| CoreError::Invalid(format!("{} isn't a project's clone on this machine", clone.display())))?;
+        Ok((repo, clone))
+    }
+
     /// Starts a cloud session for a clone this machine knows. The launch is
     /// kept once claude names the session, until its thread arrives.
     pub(crate) fn cloud_start(
@@ -18,16 +37,8 @@ impl Core {
         clone: &Path,
         task: &str,
     ) -> Result<impl Future<Output = Result<CloudLaunch, CoreError>> + Send + 'static, CoreError> {
-        let clone = silt_os::canonicalize(clone).map_err(|_| CoreError::Invalid(format!("no clone at {}", clone.display())))?;
-        let Some(repo) = self
-            .clones
-            .iter()
-            .find(|(_, path)| silt_os::canonicalize(path).is_ok_and(|path| path == clone))
-            .map(|(repo, _)| repo)
-        else {
-            return Err(CoreError::Invalid(format!("{} isn't a project's clone on this machine", clone.display())));
-        };
-        let (repo, task, events) = (repo.clone(), task.to_owned(), self.events.clone());
+        let (repo, clone) = self.cloud_clone(clone)?;
+        let (task, events) = (task.to_owned(), self.events.clone());
         Ok(async move {
             let started = {
                 let task = task.clone();
@@ -37,19 +48,78 @@ impl Core {
                     .map_err(|error| CoreError::Invalid(error.to_string()))?
             };
             let launch = CloudLaunch {
+                agent: CloudAgent::Claude,
                 id: started.id.to_string(),
-                url: started.id.url(),
+                url: Some(started.id.url()),
+                resume: None,
+                project: None,
                 repo,
                 task,
                 started_ms: now_ms(),
                 warnings: started.warnings,
                 thread: None,
             };
-            let (reply, answer) = oneshot::channel();
-            if events.send(Event::Request(Request::CloudLaunched { launch: launch.clone() }, reply)).is_ok() {
-                let _ = answer.await;
+            Ok(launched(&events, launch).await)
+        })
+    }
+
+    /// Starts an Antigravity Remote Agents conversation through the person's
+    /// own `agy`. Only the person's click reaches it: the hosted app and
+    /// other people never do (docs/research/cloud-sessions.md).
+    pub(crate) fn antigravity_remote_start(
+        &self,
+        clone: &Path,
+        task: &str,
+        project: Option<&str>,
+        new_project: bool,
+    ) -> Result<impl Future<Output = Result<CloudLaunch, CoreError>> + Send + 'static, CoreError> {
+        let (repo, clone) = self.cloud_clone(clone)?;
+        let invalid = |error: RemoteError| CoreError::Invalid(error.to_string());
+        let project = match (project.map(str::trim).filter(|name| !name.is_empty()), new_project) {
+            (Some(_), true) => return Err(CoreError::Invalid("name a project or ask for a new one, not both".into())),
+            (Some(name), false) => Project::Named(ProjectName::parse(name).map_err(invalid)?),
+            (None, true) => Project::New,
+            (None, false) => Project::Default,
+        };
+        if task.trim().is_empty() {
+            return Err(invalid(RemoteError::Task));
+        }
+        let (task, events, silt) = (task.to_owned(), self.events.clone(), crate::acp::silt_exe());
+        Ok(async move {
+            let started = {
+                let (task, project) = (task.clone(), project.clone());
+                tokio::task::spawn_blocking(move || {
+                    antigravity_remote::start(&clone, &silt, &project, &task, antigravity_remote::START_TIMEOUT)
+                })
+                .await
+                .map_err(|error| CoreError::Invalid(error.to_string()))?
+                .map_err(invalid)?
+            };
+            let mut warnings = Vec::new();
+            if started.asking {
+                warnings.push(format!(
+                    "agy is asking you to allow a tool, and Silt doesn't answer for you: run {} to answer it.",
+                    started.conversation.continue_command()
+                ));
             }
-            Ok(launch)
+            warnings.push(NOT_RECORDED.to_owned());
+            let launch = CloudLaunch {
+                agent: CloudAgent::Antigravity,
+                id: started.conversation.to_string(),
+                url: None,
+                resume: Some(started.conversation.continue_command()),
+                project: match &project {
+                    Project::Named(name) => Some(name.to_string()),
+                    Project::New => Some("a new project".to_owned()),
+                    Project::Default => None,
+                },
+                repo,
+                task,
+                started_ms: now_ms(),
+                warnings,
+                thread: None,
+            };
+            Ok(launched(&events, launch).await)
         })
     }
 
@@ -65,7 +135,7 @@ impl Core {
         self.cloud_launches
             .iter()
             .map(|launch| {
-                let id = launch.id.parse::<CloudSessionId>().ok();
+                let id = (launch.agent == CloudAgent::Claude).then(|| launch.id.parse::<CloudSessionId>().ok()).flatten();
                 let thread =
                     recorded.iter().find(|(recorded, _)| Some(recorded) == id.as_ref()).map(|(_, thread)| thread.clone());
                 CloudLaunch { thread, ..launch.clone() }
@@ -95,4 +165,13 @@ impl Core {
                 .map_err(|error| CoreError::Invalid(error.to_string()))
         })
     }
+}
+
+/// Keeps `launch` on the side that lists launches, and answers with it.
+async fn launched(events: &mpsc::UnboundedSender<Event>, launch: CloudLaunch) -> CloudLaunch {
+    let (reply, answer) = oneshot::channel();
+    if events.send(Event::Request(Request::CloudLaunched { launch: launch.clone() }, reply)).is_ok() {
+        let _ = answer.await;
+    }
+    launch
 }
