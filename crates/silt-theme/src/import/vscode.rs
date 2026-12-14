@@ -118,7 +118,18 @@ pub(super) fn import(value: &Value, options: &Options) -> Result<Imported, Impor
 
     let id =
         id_for(&name, options, None).ok_or_else(|| ImportError::NoThemes(format!("{name:?} makes no id; give one with --to")))?;
-    let theme = Theme { id, name: name.clone(), appearance, colors, syntax, fonts: Fonts::default(), radii: Radii::default() };
+    let theme = Theme {
+        id,
+        name: name.clone(),
+        appearance,
+        colors,
+        syntax,
+        fonts: Fonts::default(),
+        radii: Radii::default(),
+        effects: crate::style::Effects::default(),
+        chrome: crate::style::Chrome::default(),
+        icons: crate::style::Icons::default(),
+    };
     Ok(Draft { family: Family::new(name, vec![theme]), ignored, notes }.into())
 }
 
