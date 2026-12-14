@@ -14,7 +14,7 @@ use crate::core::{Core, CoreError, Event};
 use crate::families::{Fetched, Waits};
 use crate::history::WholeRead;
 use crate::load::Loaded;
-use crate::protocol::Request;
+use crate::protocol::{Request, Response};
 
 /// The events waiting for each family being loaded, in the order they came,
 /// the requests waiting for the stale digests to be taken, and those
@@ -119,6 +119,10 @@ impl Core {
         if cut && self.history_kept_now(thread) {
             return Some(event);
         }
+        let event = match cut {
+            true => self.answer_from_rows(thread, event)?,
+            false => event,
+        };
         let family = self.threads[&thread].family;
         if self.waiting.0.contains_key(&family) || self.unheld(family) {
             self.load_later(family, vec![thread], Waits::Someone);
@@ -130,6 +134,53 @@ impl Core {
         }
         self.read_later(thread);
         self.waiting.2.entry(thread).or_default().push(event);
+        None
+    }
+
+    /// Answers a cut page of the thread's history, or its turns, from its
+    /// rows, off the core and without its family (ADR 0214). The event back
+    /// when the thread has none, to answer as before; and sent back to the
+    /// core, to answer so, if its rows turn out not to be its whole history.
+    fn answer_from_rows(&self, thread: ThreadId, event: Event) -> Option<Event> {
+        let Some(rows) = self.history_rows.clone().filter(|rows| rows.pages(thread)) else {
+            return Some(event);
+        };
+        let Event::Request(request, reply) = event else {
+            return Some(event);
+        };
+        let family = self.threads[&thread].family;
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let answered = match &request {
+                Request::HistoryRead { offset, limit, known, cut, tail, before, .. } => {
+                    let asked = crate::history::PageAsked {
+                        offset: *offset,
+                        limit: *limit,
+                        known: *known,
+                        cut: *cut,
+                        tail: *tail,
+                        before: *before,
+                    };
+                    rows.page(family, thread, asked).await.map(|page| page.map(Response::ok))
+                }
+                Request::Turns { .. } => rows.turns(family, thread).await.map(|turns| turns.map(Response::ok)),
+                _ => Ok(None),
+            };
+            match answered {
+                Ok(Some(response)) => {
+                    let _ = reply.send(response);
+                }
+                Ok(None) => {
+                    rows.decline(thread);
+                    let _ = events.send(Event::Request(request, reply));
+                }
+                Err(error) => {
+                    warn!(%error, %thread, "could not read a page of the thread's history from its rows");
+                    rows.decline(thread);
+                    let _ = events.send(Event::Request(request, reply));
+                }
+            }
+        });
         None
     }
 
@@ -271,23 +322,32 @@ impl Core {
         }
         let root = self.families.root(&family).map(ToOwned::to_owned);
         let (early, mut read_early) = tokio::sync::mpsc::unbounded_channel();
-        let answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits, Some(early));
+        let mut answer: oneshot::Receiver<Fetched> = loader.load_later(family, root, threads, waits, Some(early));
         let events = self.events.clone();
-        let early_events = self.events.clone();
+        let send_early = move |read: crate::history::EarlyRead| {
+            let event = match read {
+                crate::history::EarlyRead::Histories(histories) if histories.is_empty() => return,
+                crate::history::EarlyRead::Histories(histories) => Event::EarlyHistories { family, histories },
+                crate::history::EarlyRead::Comments { comments, version } => Event::EarlyComments { family, comments, version },
+            };
+            let _ = events.send(event);
+        };
+        let events = self.events.clone();
+        // One task, so what was read early always reaches the core before the
+        // family it was read from: the loader sends it all before answering,
+        // and a family held first had the early reads dropped (#873).
         tokio::spawn(async move {
-            while let Some(read) = read_early.recv().await {
-                let event = match read {
-                    crate::history::EarlyRead::Histories(histories) if histories.is_empty() => continue,
-                    crate::history::EarlyRead::Histories(histories) => Event::EarlyHistories { family, histories },
-                    crate::history::EarlyRead::Comments { comments, version } => {
-                        Event::EarlyComments { family, comments, version }
-                    }
-                };
-                let _ = early_events.send(event);
+            let answered = loop {
+                tokio::select! {
+                    biased;
+                    Some(read) = read_early.recv() => send_early(read),
+                    answered = &mut answer => break answered,
+                }
+            };
+            while let Ok(read) = read_early.try_recv() {
+                send_early(read);
             }
-        });
-        tokio::spawn(async move {
-            let loaded = answer.await.unwrap_or_else(|_| Fetched {
+            let loaded = answered.unwrap_or_else(|_| Fetched {
                 result: Err(CoreError::Invalid("the loader stopped".into())),
                 histories: Vec::new(),
             });
