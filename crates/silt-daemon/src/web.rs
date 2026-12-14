@@ -316,6 +316,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/agents/{agent}/usage", get(agent_usage))
         .route("/api/clones/branches", get(branches))
         .route("/api/cloud", get(cloud_launches).post(cloud_start))
+        .route("/api/cloud/antigravity", post(antigravity_remote_start))
         .route("/api/threads/{id}/cloud/send", post(cloud_send))
         .route("/api/cloud/calls", get(cloud_calls))
         .route("/api/cloud/calls/{id}/answer", post(cloud_answer))
@@ -2797,6 +2798,21 @@ struct CloudStart {
 
 async fn cloud_start(State(web): State<Web>, Json(body): Json<CloudStart>) -> HttpResponse {
     ask(&web, Request::CloudStart { clone: body.clone, task: body.task }).await
+}
+
+#[derive(Deserialize)]
+struct AntigravityRemoteStart {
+    clone: std::path::PathBuf,
+    task: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    new_project: bool,
+}
+
+async fn antigravity_remote_start(State(web): State<Web>, Json(body): Json<AntigravityRemoteStart>) -> HttpResponse {
+    let AntigravityRemoteStart { clone, task, project, new_project } = body;
+    ask(&web, Request::AntigravityRemoteStart { clone, task, project, new_project }).await
 }
 
 async fn cloud_launches(State(web): State<Web>) -> HttpResponse {

@@ -17,7 +17,7 @@ use crate::CoreError;
 use crate::cloud::{CloudBackend, CloudStarted};
 use crate::core::{Core, now_ms, to_response};
 use crate::protocol::{
-    BusEvent, CloudApproval, CloudCallKind, CloudCallState, CloudCallView, CloudInput, CloudLaunch, Request, Response,
+    BusEvent, CloudAgent, CloudApproval, CloudCallKind, CloudCallState, CloudCallView, CloudInput, CloudLaunch, Request, Response,
 };
 
 /// How long a call waits for the person and the start, below MCP clients'
@@ -525,9 +525,13 @@ impl Core {
         match done {
             Ok(started) => {
                 if let Some(started) = &started {
+                    let agent = backend_named(Some(&call.cloud)).map_or(CloudAgent::Claude, |backend| backend.launch_agent());
                     self.cloud_launched(CloudLaunch {
+                        agent,
                         id: started.id.clone(),
-                        url: started.url.clone(),
+                        url: Some(started.url.clone()),
+                        resume: None,
+                        project: None,
                         repo: call.repo.clone(),
                         task: call.title.clone(),
                         started_ms: now,

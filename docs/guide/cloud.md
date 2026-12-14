@@ -47,7 +47,7 @@ Each waits up to 50 seconds. What comes later, your answer or the start's outcom
 | Rule | By default |
 |---|---|
 | Agents starting cloud sessions: Never or Allowed | Allowed, each call asking you |
-| Clouds they may start | Any: Claude Code on the web, for now |
+| Clouds they may start | Any: Claude Code on the web, for now. Antigravity's Remote Agents aren't one yet: starting one needs a terminal, and agy may stop to ask you something Silt never answers for you |
 | Without asking you (*yours only*) | No |
 | Agents of another vendor than the cloud's (*yours only*) | No: only Anthropic's agents start Claude Code sessions |
 | Asked agents may start them (*yours only*) | No |
@@ -55,6 +55,26 @@ Each waits up to 50 seconds. What comes later, your answer or the start's outcom
 | Calls an hour, starts and follow-ups, on this machine | 10 |
 
 A call the rules refuse fails at once, with the reason, and nothing is started or asked. When `claude` says your plan's usage limit is reached, the call fails, and Silt refuses every call to that cloud for an hour, by any agent, rather than retrying. Each call is kept in `cloud_calls.json` in Silt's data folder, with the agent that made it and who let it through.
+
+## Start Antigravity Remote Agents from the web UI
+> **Experimental, and untried on a real account.** Silt follows Antigravity's documented flags, but nobody has yet run it against an account with Remote Agents (#888). The parts marked *unverified* below are what that run would settle.
+
+Antigravity's Remote Agents run `agy` conversations in Google's cloud. They need Antigravity CLI 1.4.12 or later, and a personal Google AI Pro or Ultra account; Google is rolling them out gradually. Silt runs your own `agy`, signed in as you signed it in, and never reads its sign-in ([ADR 0216](../adr/0216-antigravity-remote-agents-started-through-agy.md)).
+- **Start one.** On a new thread, pick **Cloud**, then **on Antigravity**. Pick its remote project:
+  - **this machine's project**, the `CLI Project (<hostname>)` agy makes on its first remote run;
+  - **a new project**, named after the folder;
+  - a project you name, by its name or id.
+
+  Describe the task and start it. Silt runs `agy --remote-agent --prompt-interactive=<task>` in the project's clone, in a terminal of its own, for up to a minute and a half.
+- **How Silt knows the conversation.** For that run alone, Silt gives agy a `statusLine` command through `--settings`, and agy hands it the conversation's id. Your own `settings.json` isn't touched, and nothing is read off agy's screen except the last lines shown when a start fails. Whether agy runs the status line in a remote session is *unverified*.
+- **Once the conversation is named,** Silt ends its `agy`, and the conversation runs on in the cloud. Antigravity documents that remote agents keep working without your device, but that they outlive the `agy` that started them is *unverified*.
+- **Continue it in your terminal.** The launch is listed under **Cloud sessions** with `agy --remote-agent --conversation=<id>` and a button to copy it. Run that, or open the conversation in the Antigravity app or on the web.
+- **Silt never answers agy's prompts.** It never types into agy's terminal. If agy was asking you to allow a tool when Silt let go, the launch says so: continue in your terminal to answer it.
+- **It isn't recorded.** Antigravity keeps a remote conversation's transcript in its cloud, with no way for Silt to read it yet, so the launch doesn't become a thread.
+
+If agy exits, reports an error or names no conversation in time, the start fails with agy's last lines. That happens to an account without Remote Agents, and to an `agy` older than 1.4.12.
+
+Only the machine where you click **Start** runs it, with your own sign-in. The hosted app can't start one, and nor can anyone else on a shared server.
 
 ## Limits
 - **Unpushed work is lost with the container.** A thread is pushed when each turn stops, and by the daemon while the session runs. Whatever the container still held when it was reclaimed is gone, but so is the session itself.
