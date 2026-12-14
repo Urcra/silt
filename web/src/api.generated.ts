@@ -343,7 +343,7 @@ export type CloudCallState = "asking" | "starting" | "running" | "ended" | "refu
 
 export type CloudApproval = "person" | "unattended";
 
-export type Vendor = "anthropic" | "open_ai" | "google" | "git_hub";
+export type Vendor = "anthropic" | "openai" | "google" | "github";
 
 export type CloudPolicy = { 
 /**

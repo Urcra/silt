@@ -88,6 +88,9 @@ import {
 } from '../tasks'
 import { RunningStrip, TaskCard } from './Tasks'
 import { AskCard, AskStrip, AskedNote } from './Asks'
+import { CloudAsks, CloudCard, CloudStrip } from './CloudCalls'
+import { cloudOfCall } from '../askCall'
+import { cloudCallFor, useCloudCalls } from '../cloudCalls'
 import { askFor, askOfCall, askedIn, useAsks } from '../asks'
 import { ResearchRunCard, ResearchStrip } from './ResearchCards'
 import { runsOfThread, useResearchRuns } from '../research'
@@ -556,6 +559,8 @@ function StepCard({ step, ...props }: EntryProps & { step: ToolStep }) {
   const call = step.call!
   const asked = askOfCall(call)
   if (asked) return <AskCard step={step} thread={props.thread} asked={asked} />
+  const called = cloudOfCall(call)
+  if (called) return <CloudCard step={step} thread={props.thread} called={called} />
   if (proposedPlan(call)) return <ProposedPlan step={step} />
   if (kindOf(call) === 'question') return <QuestionCard step={step} />
   if (tasked(step, tasks)) {
@@ -1273,6 +1278,7 @@ const TranscriptRow = memo(function TranscriptRow({
   const [summary, setSummary] = useState(false)
   const tasks = useContext(TasksContext)
   const asks = useAsks()
+  const cloudCalls = useCloudCalls()
   const grouping = useContext(TranscriptGrouping)
   const verbose = useContext(TranscriptDetail) === 'verbose'
   const thoughts = useContext(ThoughtsOpen)
@@ -1326,6 +1332,11 @@ const TranscriptRow = memo(function TranscriptRow({
     if (askOfCall(piece.step.call!)) {
       const ask = askFor(asks, props.thread, piece.step.call!)
       return ask ? ask.state === 'running' : !piece.step.result
+    }
+    // So does a cloud call, while it waits for the person or its session works (ADR 0217).
+    if (cloudOfCall(piece.step.call!)) {
+      const made = cloudCallFor(cloudCalls, props.thread, piece.step.call!)
+      return made ? ['asking', 'starting', 'running'].includes(made.state) : !piece.step.result
     }
     const id = piece.step.call?.tool?.id
     const task = id ? tasks.byCall.get(id) : undefined
@@ -2738,6 +2749,10 @@ function ThreadBody({
                                     first={index === 0 && agent.permissions.length === 0}
                                   />
                                 ))}
+                                <CloudAsks
+                                  thread={thread}
+                                  first={!agent || (agent.permissions.length === 0 && !agent.escalations?.length)}
+                                />
                                 <Approvals thread={thread} />
                                 {agent?.state === 'awaiting_input' && (
                                   <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
@@ -2771,6 +2786,7 @@ function ThreadBody({
                                 <div className="mb-2 flex flex-col gap-2 empty:hidden">
                                   <RunningStrip labels={taskLabels} />
                                   <AskStrip thread={thread} />
+                                  <CloudStrip thread={thread} />
                                   <ResearchStrip
                                     runs={researchRuns}
                                     onOpenArtifact={(artifactId, version) => openArtifact(artifactId, version ?? null)}

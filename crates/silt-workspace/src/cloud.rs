@@ -20,8 +20,10 @@ pub const CLOUD_PER_HOUR: u16 = 10;
 #[serde(rename_all = "snake_case")]
 pub enum Vendor {
     Anthropic,
+    #[serde(rename = "openai")]
     OpenAi,
     Google,
+    #[serde(rename = "github")]
     GitHub,
 }
 
