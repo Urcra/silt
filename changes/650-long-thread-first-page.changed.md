@@ -1,0 +1,1 @@
+- Reopening a long thread after the daemon restarts shows its latest messages much sooner. A thread's history of 1,000 entries or more is kept in the store once it's been read, so its first page no longer reads every line of the thread again, until the thread changes.

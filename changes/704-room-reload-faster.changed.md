@@ -1,0 +1,1 @@
+- The hosted app opens a large thread sooner after the server has let go of its family's room. Reloading the room made a set and regrew the room's index for every delta it replayed; for a family of 104,000 deltas the load now takes about 270 ms rather than 330 ms.

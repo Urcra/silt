@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT through, format, data FROM room_snapshots WHERE family_id = ? AND through <= ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "through",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "room_snapshots",
+            "name": "through"
+          }
+        }
+      },
+      {
+        "name": "format",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "room_snapshots",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "name": "data",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "room_snapshots",
+            "name": "data"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d576337f1da53a2bf739e3e5ea8f08aea3c79e6f9523811fc9acefd4a016d857"
+}

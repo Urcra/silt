@@ -1,0 +1,1 @@
+- A merge request of many files opens with how many files are seen rather than a list of every file and its mark: each file's mark comes with its row as the list pages through them, in the app and the hosted app.

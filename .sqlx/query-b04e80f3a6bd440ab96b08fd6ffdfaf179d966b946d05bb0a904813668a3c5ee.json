@@ -1,0 +1,110 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT repo AS \"repo!\", name, origin_url, visibility, default_agent, default_preset, git_notes,\n            forge_comments AS \"forge_comments: bool\"\n        FROM projects ORDER BY repo",
+  "describe": {
+    "columns": [
+      {
+        "name": "repo!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "repo"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "origin_url",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "origin_url"
+          }
+        }
+      },
+      {
+        "name": "visibility",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "visibility"
+          }
+        }
+      },
+      {
+        "name": "default_agent",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "default_agent"
+          }
+        }
+      },
+      {
+        "name": "default_preset",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "default_preset"
+          }
+        }
+      },
+      {
+        "name": "git_notes",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "git_notes"
+          }
+        }
+      },
+      {
+        "name": "forge_comments: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "forge_comments"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "b04e80f3a6bd440ab96b08fd6ffdfaf179d966b946d05bb0a904813668a3c5ee"
+}

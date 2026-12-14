@@ -3,9 +3,13 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import { linkToken } from './links'
+import { preloadThreadView } from './threadPage'
 import { takeTokenFromUrl } from './api'
+import { earlyAnswers, seedEarly } from './firstReads'
+import { queryClient } from './query'
 import { legacyPath } from './legacy'
 import { workerRefused } from './notifier'
+import { startPageLog } from './pageLog'
 import { hosted, onLan } from './served'
 import { startTheme } from './theme'
 
@@ -26,12 +30,15 @@ if (linked) {
     </StrictMode>,
   )
 } else {
-  void takeTokenFromUrl().finally(() => {
+  startPageLog()
+  void Promise.all([takeTokenFromUrl(), earlyAnswers()]).finally(() => {
+    seedEarly(queryClient)
     createRoot(document.getElementById('root')!).render(
       <StrictMode>
         <App />
       </StrictMode>,
     )
+    preloadThreadView()
   })
   // Installed to a phone's home screen, the hosted app runs with its worker (ADR 0028), as does a machine's app on a
   // phone paired over its network (ADR 0112).

@@ -28,6 +28,7 @@ silt-design = { path = "../silt-design" }
 silt-git = { path = "../silt-git" }
 sha2 = "0.11.1"
 silt-log = { path = "../silt-log" }
+silt-logging = { path = "../silt-logging" }
 silt-llm = { path = "../silt-llm" }
 silt-local = { path = "../silt-local" }
 silt-mcp = { path = "../silt-mcp" }
@@ -46,7 +47,7 @@ uuid = { version = "1.28.0", features = ["v4"] }
 tokio = { version = "1.54.0", features = ["net", "rt-multi-thread", "signal", "process", "macros"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde ={ version = "1.0.229", features = ["derive"] }
 rpassword = "7.5.4"
 tempfile = "3.27.0"
 
@@ -65,6 +66,7 @@ serde_json = "1.0.154"
 silt-redact = { path = "../silt-redact" }
 tokio-tungstenite = "0.30.0"
 tokio = { version = "1.54.0", features = ["macros", "net", "rt-multi-thread", "time"] }
+zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.5", features = ["process"] }

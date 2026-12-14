@@ -3,6 +3,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { api, type AgentStatus, type BusEvent, type Presence, type Preset } from './api'
+import { readLive } from './agentStatus'
 import { useBusEvents, useTopic } from './bus'
 import { NOTHING_SAID, type Said } from './unrecorded'
 
@@ -97,7 +98,7 @@ export function useLive(thread: string, total = 0): Live & { heard: boolean; set
   useEffect(() => {
     let current = true
     const before = agentEvents.current
-    api.live(thread).then(
+    readLive(thread).then(
       (state) => {
         if (!current) return
         setHeardFor(thread)
@@ -209,8 +210,13 @@ export function usePresence(
   }, [thread, enabled])
   // Each key typed was a request, and a draw of the page for its answer; where the cursor is goes at once.
   const moved = useRef({ file, line })
+  const sent = useRef({ thread, file, line, draft })
   useEffect(() => {
     if (!enabled) return
+    // What the heartbeat sent as the thread opened isn't sent again beside it.
+    const last = sent.current
+    sent.current = { thread, file, line, draft }
+    if (last.thread === thread && last.file === file && last.line === line && last.draft === draft) return
     const typed = moved.current.file === file && moved.current.line === line
     moved.current = { file, line }
     const send = setTimeout(

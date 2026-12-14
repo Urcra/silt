@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM blob_refs",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "896e3500baa74ebfa360aa5dfa889ec85096beed305a3a4cc479aa459d27a3f4"
+}

@@ -130,7 +130,7 @@ pub fn read_secrets_file(path: &Path) -> std::io::Result<Vec<String>> {
 
 /// Whether an environment variable called `name` holding `value` is a
 /// secret.
-fn is_secret_variable(name: &str, value: &str) -> bool {
+pub fn is_secret_variable(name: &str, value: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let parts: Vec<&str> = name.split('_').collect();
     let marked = parts.iter().any(|part| {
