@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams, useRouterState } from '@tanstack/react-router'
-import { useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import {
   api,
   hiddenLines,
@@ -11,11 +11,14 @@ import {
   type MrGuide,
   type MrSide,
   type MrSummary,
+  type NotKeptFile,
   type ShowLine,
+  type UnrecordedSizes,
 } from '../api'
 import { useTopic } from '../bus'
 import { useHideGit, useHideOthers } from '../hideGit'
 import { type NotKept, badgeOf, bytes, parseFiles } from '../diffParse'
+import { STATS_PAGE, type StatsAsk, useDiffStats } from '../diffStats'
 import { WIDE, useMedia } from '../media'
 import { useNow } from '../now'
 import { keys, message } from '../query'
@@ -45,7 +48,8 @@ import { useTextSettings } from '../text'
 import { type Commenting, type DiffLayout, DiffView } from './DiffView'
 import { Markdown } from './Markdown'
 import { ListColumn, Page } from './Page'
-import { SeenFiles } from './SeenFiles'
+import { PagedSeenFiles, SeenFiles } from './SeenFiles'
+import { FilesByStats, OneFile } from './StatDiff'
 
 /** The messages a conversation holds: its prompts and the agent's answers. */
 function messageCount(lines: ShowLine[]): number {
@@ -578,35 +582,115 @@ function Approval({
 
 type MrTab = 'changes' | 'conversation' | 'review'
 
+/** Characters of a request's summary shown before Show the whole summary. */
+const SUMMARY_SHOWN = 800
+
+/** A request's summary: one written before summaries named only their first files named every file, as many
+ * elements as a build has files. */
+function Summary({ text }: { text: string }) {
+  const [whole, setWhole] = useState(false)
+  const long = text.length > SUMMARY_SHOWN
+  const shown = long && !whole ? `${text.slice(0, text.lastIndexOf(',', SUMMARY_SHOWN) + 1 || SUMMARY_SHOWN)} …` : text
+  return (
+    <div className="flex max-w-[720px] flex-col items-start gap-1">
+      <Markdown text={shown} />
+      {long && !whole && (
+        <Button variant="ghost" size="sm" onClick={() => setWhole(true)}>
+          Show the whole summary
+        </Button>
+      )}
+    </div>
+  )
+}
+
+interface FileCounts {
+  added: number
+  removed: number
+  binary: boolean
+  unrecorded: string | UnrecordedSizes | null
+  notKept: NotKept | NotKeptFile | null
+}
+
+/** A merge request's file as a phone shows it: its path, whether it's seen, and its counts. */
+interface PhoneFile {
+  path: string
+  seen: boolean
+  counts?: FileCounts
+}
+
+/** [`PhoneFiles`] for a diff too large to read whole: its files by place, from the pages of stats around it (ADR 0193). */
+function PagedPhoneFiles({
+  ask,
+  at,
+  ticked,
+  ...shown
+}: Omit<Parameters<typeof PhoneFiles>[0], 'fileAt' | 'at'> & {
+  ask: Omit<StatsAsk, 'page'>
+  at: number
+  ticked: Record<string, boolean>
+}) {
+  const here = Math.min(at, Math.max(shown.total - 1, 0))
+  const pageOf = (place: number) => Math.floor(Math.max(place, 0) / STATS_PAGE)
+  const pages = [
+    useDiffStats({ ...ask, page: pageOf(here - 1) }).data,
+    useDiffStats({ ...ask, page: pageOf(here) }).data,
+    useDiffStats({ ...ask, page: pageOf(here + 1) }).data,
+  ]
+  const fileAt = (place: number): PhoneFile | undefined => {
+    const page = pages.find((page) => page !== undefined && Number(page.offset) === pageOf(place) * STATS_PAGE)
+    const stat = page?.stats[place % STATS_PAGE]
+    if (!stat) return undefined
+    return {
+      path: stat.path,
+      seen: ticked[stat.path] ?? stat.seen ?? false,
+      counts: {
+        added: stat.added,
+        removed: stat.removed,
+        binary: stat.binary,
+        unrecorded: stat.unrecorded ?? null,
+        notKept: stat.not_kept ?? null,
+      },
+    }
+  }
+  return <PhoneFiles {...shown} at={here} fileAt={fileAt} />
+}
+
 /** A merge request's files one at a time, as a phone reviews them (the Phone — review a diff board). */
 function PhoneFiles({
   id,
-  files,
+  total,
+  seen,
+  fileAt,
   at,
   onAt,
-  seenNow,
   onSeen,
   diff,
-  counts,
   commenting,
   target,
+  oneFile,
 }: {
   id: string
-  files: MrFile[]
+  /** How many files it changes, and how many of them are seen. */
+  total: number
+  seen: number
+  /** Its file at a place, once that's in. */
+  fileAt: (at: number) => PhoneFile | undefined
   at: number
   onAt: (at: number) => void
-  seenNow: (file: MrFile) => boolean
   /** Unset once it is decided, when there's nothing left to tick off. */
   onSeen: ((path: string, seen: boolean) => void) | undefined
   diff: string
-  counts: Map<string, { added: number; removed: number; binary: boolean; unrecorded: string | null; notKept: NotKept | null }>
   commenting: Commenting
   target: string
+  /** A file's lines read on their own, for a diff too large to read whole. */
+  oneFile?: (path: string) => ReactNode
 }) {
-  const file = files[at]
-  const seen = files.filter(seenNow).length
-  const stats = counts.get(file.path)
+  const file = fileAt(at)
+  const before = fileAt(at - 1)
+  const after = fileAt(at + 1)
   const base = (path: string) => path.split('/').pop() ?? path
+  if (!file) return <Skeleton className="m-4 h-40" />
+  const stats = file.counts
   return (
     <div className="flex flex-col">
       <div className="sticky top-[var(--sticky-top,0px)] z-[5] flex items-center gap-2 border-b border-line bg-surface-1 px-4 py-1">
@@ -614,12 +698,12 @@ function PhoneFiles({
           <span className="truncate font-mono text-xs">{file.path}</span>
           <span className="flex items-center gap-2 font-mono text-2xs text-fg-2">
             <span>
-              file {at + 1} of {files.length}
+              file {at + 1} of {total}
               {onSeen && (
                 <>
                   {' · '}
                   <span data-testid="seen-count">
-                    {seen}/{files.length} seen
+                    {seen}/{total} seen
                   </span>
                 </>
               )}
@@ -641,7 +725,7 @@ function PhoneFiles({
             <input
               type="checkbox"
               aria-label={`seen ${file.path}`}
-              checked={seenNow(file)}
+              checked={file.seen}
               onChange={(event) => onSeen(file.path, event.target.checked)}
               className="h-5 w-5 accent-[var(--accent)]"
             />
@@ -649,19 +733,19 @@ function PhoneFiles({
           </label>
         )}
       </div>
-      <DiffView text={diff} only={file.path} commenting={commenting} bare />
-      {files.length > 1 && (
+      {oneFile ? oneFile(file.path) : <DiffView text={diff} only={file.path} commenting={commenting} bare />}
+      {total > 1 && (
         <nav aria-label="files" className="flex items-center justify-between gap-2 border-t border-line px-2 py-1">
           {at > 0 ? (
             <Button variant="ghost" onClick={() => onAt(at - 1)}>
-              ← {base(files[at - 1].path)}
+              ← {before ? base(before.path) : 'Previous'}
             </Button>
           ) : (
             <span />
           )}
-          {at < files.length - 1 && (
+          {at < total - 1 && (
             <Button variant="ghost" onClick={() => onAt(at + 1)}>
-              {base(files[at + 1].path)} →
+              {after ? base(after.path) : 'Next'} →
             </Button>
           )}
         </nav>
@@ -688,6 +772,8 @@ export function MergeRequest({ id }: { id: string }) {
   const queries = useQueryClient()
   const [error, setError] = useState<string>()
   const [ticked, setTicked] = useState<Record<string, boolean>>({})
+  // Ticks not yet in the count the details say, for a diff too large to list its files: a box ticks what it shows.
+  const [unsaid, setUnsaid] = useState(0)
   const [keep, setKeep] = useState<Record<string, MrSide>>({})
   const [tab, setTab] = useState<MrTab>('changes')
   const [layout, setLayout] = useState<DiffLayout>(() => preferredLayout ?? 'unified')
@@ -745,11 +831,28 @@ export function MergeRequest({ id }: { id: string }) {
   const open = mr.status === 'open'
   // A tick shows at once, before the daemon answers.
   const seenNow = (file: MrFile) => ticked[file.path] ?? file.seen
-  const seenCount = files.filter(seenNow).length
   const counts = new Map(parsed.map((file) => [file.path, file]))
-  const total = [...counts.values()].reduce(
-    (sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }),
-    { added: 0, removed: 0 },
+  // Too large to read whole, its files and their marks come a page at a time, with how many are seen (ADR 0193).
+  const large = details.data.totals ?? null
+  const fileCount = large ? Number(large.files) : files.length
+  const seenCount = large ? Number(details.data.seen_files) + unsaid : files.filter(seenNow).length
+  const total = large
+    ? { added: large.added, removed: large.removed }
+    : [...counts.values()].reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), {
+        added: 0,
+        removed: 0,
+      })
+  const seenHint = 'A file you marked seen comes back if the fork changes it again.'
+  const fileLink = (path: string) => (
+    <Link
+      to="/mr/$id"
+      params={{ id }}
+      hash={`file-${path}`}
+      className="min-w-0 flex-1 truncate text-inherit hover:text-fg-1"
+      title={path}
+    >
+      {path}
+    </Link>
   )
   const decision = {
     id,
@@ -759,7 +862,7 @@ export function MergeRequest({ id }: { id: string }) {
     act,
     error,
     seen: seenCount,
-    files: files.length,
+    files: fileCount,
     conflicts: conflicts.length,
     binary,
     keep: kept,
@@ -794,7 +897,10 @@ export function MergeRequest({ id }: { id: string }) {
   }
   const markSeen = (path: string, seen: boolean) => {
     setTicked((before) => ({ ...before, [path]: seen }))
-    void act(api.markSeen(id, path, seen))
+    const change = large ? (seen ? 1 : -1) : 0
+    setUnsaid((before) => before + change)
+    // Once the details are asked for again, their count has it.
+    void act(api.markSeen(id, path, seen)).then(() => setUnsaid((before) => before - change))
   }
   return (
     <Page
@@ -855,7 +961,7 @@ export function MergeRequest({ id }: { id: string }) {
             {forkThread?.owner ?? 'Someone'} opened it <span data-volatile>{ago(Number(mr.opened_ms), now)}</span>
           </span>
         </p>
-        {mr.summary && <Markdown text={mr.summary} className="max-w-[720px]" />}
+        {mr.summary && <Summary text={mr.summary} />}
         {(open || details.data.guide) && (
           <ChangeGuide id={id} guide={details.data.guide} act={act} files={files.map((file) => file.path)} decided={!open} />
         )}
@@ -904,7 +1010,7 @@ export function MergeRequest({ id }: { id: string }) {
                 <>
                   Changes{' '}
                   <span className="font-mono text-fg-2">
-                    {files.length} {files.length === 1 ? 'file' : 'files'}
+                    {fileCount.toLocaleString()} {fileCount === 1 ? 'file' : 'files'}
                   </span>
                 </>
               ),
@@ -947,23 +1053,61 @@ export function MergeRequest({ id }: { id: string }) {
           </span>
         )}
       </div>
-      {tab === 'changes' && phone && files.length > 0 && (
-        <PhoneFiles
+      {tab === 'changes' && phone && fileCount > 0 && large && (
+        <PagedPhoneFiles
           id={id}
-          files={files}
-          at={Math.min(fileAt, files.length - 1)}
+          ask={{ thread: mr.fork, spec: hidden, mr: id }}
+          ticked={ticked}
+          total={fileCount}
+          seen={seenCount}
+          at={fileAt}
           onAt={setFileAt}
-          seenNow={seenNow}
           onSeen={open ? markSeen : undefined}
           diff={diff}
-          counts={counts}
+          commenting={commenting}
+          target={mr.target}
+          oneFile={(path) => <OneFile thread={mr.fork} of={hidden} path={path} commenting={commenting} mr={id} />}
+        />
+      )}
+      {tab === 'changes' && phone && fileCount > 0 && !large && (
+        <PhoneFiles
+          id={id}
+          total={fileCount}
+          seen={seenCount}
+          fileAt={(at) => {
+            const file = files[at]
+            return file && { path: file.path, seen: seenNow(file), counts: counts.get(file.path) }
+          }}
+          at={Math.min(fileAt, fileCount - 1)}
+          onAt={setFileAt}
+          onSeen={open ? markSeen : undefined}
+          diff={diff}
           commenting={commenting}
           target={mr.target}
         />
       )}
-      {tab === 'changes' && !(phone && files.length > 0) && (
+      {tab === 'changes' && !(phone && fileCount > 0) && (
         <div className="flex flex-col md:flex-row">
-          {files.length > 0 && (
+          {fileCount > 0 && large && (
+            <div className="border-b border-line p-3 md:w-64 md:border-r md:border-b-0">
+              <PagedSeenFiles
+                ask={{ thread: mr.fork, spec: hidden, mr: id }}
+                fileOf={(stat) => ({
+                  path: stat.path,
+                  added: stat.added,
+                  removed: stat.removed,
+                  binary: stat.binary,
+                  seen: (ticked[stat.path] ?? stat.seen) ? 'yes' : 'no',
+                })}
+                seen={seenCount}
+                picked={picked}
+                onSeen={open ? markSeen : undefined}
+                hint={seenHint}
+                link={fileLink}
+              />
+            </div>
+          )}
+          {files.length > 0 && !large && (
             <SeenFiles
               className="border-b border-line p-3 md:w-64 md:border-r md:border-b-0"
               files={files.map((file) => {
@@ -978,38 +1122,31 @@ export function MergeRequest({ id }: { id: string }) {
               })}
               picked={picked}
               onSeen={open ? markSeen : undefined}
-              hint="A file you marked seen comes back if the fork changes it again."
-              link={(path) => (
-                <Link
-                  to="/mr/$id"
-                  params={{ id }}
-                  hash={`file-${path}`}
-                  className="min-w-0 flex-1 truncate text-inherit hover:text-fg-1"
-                  title={path}
-                >
-                  {path}
-                </Link>
-              )}
+              hint={seenHint}
+              link={fileLink}
             />
           )}
           <div className="min-w-0 flex-1 px-4 py-4 md:px-6">
-            <DiffView
-              files={parsed}
-              layout={layout}
-              anchors
-              picked={picked}
-              viewFiles={mr.fork}
-              actions={(file) => (
-                <CopyLink
-                  path={`/mr/${id}#file-${file.path}`}
-                  thread={mr.target}
-                  label="Copy link"
-                  name="link"
-                  className="font-sans text-accent-fg hover:text-fg-1 max-md:min-h-11"
-                />
-              )}
-              commenting={commenting}
-            />
+            {large && <FilesByStats thread={mr.fork} of={hidden} mr={id} commenting={commenting} />}
+            {!large && (
+              <DiffView
+                files={parsed}
+                layout={layout}
+                anchors
+                picked={picked}
+                viewFiles={mr.fork}
+                actions={(file) => (
+                  <CopyLink
+                    path={`/mr/${id}#file-${file.path}`}
+                    thread={mr.target}
+                    label="Copy link"
+                    name="link"
+                    className="font-sans text-accent-fg hover:text-fg-1 max-md:min-h-11"
+                  />
+                )}
+                commenting={commenting}
+              />
+            )}
           </div>
         </div>
       )}

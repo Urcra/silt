@@ -6,7 +6,7 @@
 Sign in at the server's `/app/` as you sign in on its pages. It shows:
 - the threads you can see, with their conversations;
 - comments and merge requests;
-- search, the inbox, orgs and projects.
+- search, the inbox, the org and its projects.
 
 Pinning, snoozing and settling there follow you to your machines.
 

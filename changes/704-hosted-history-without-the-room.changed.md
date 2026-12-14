@@ -1,0 +1,1 @@
+- The hosted app opens a thread at once however long its family is: a page of its history is read from what the server's index keeps of it, rather than from the family loaded whole ([ADR 0183](docs/adr/0183-the-server-holds-the-rooms-in-use.md)). The first start after updating indexes every family again, in the background.

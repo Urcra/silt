@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM published_artifacts WHERE removed_ms IS NOT NULL AND removed_ms < ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "2e9d3e5bb5fcd1399c1e45777bfcbc802478e7ce8bd1826ac397a561691b3d8e"
+}

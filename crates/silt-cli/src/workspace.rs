@@ -21,12 +21,10 @@ pub enum WorkspaceCommand {
     /// Make a workspace
     New {
         name: String,
-        /// The server its threads sync with, one signed in to
+        /// The server its threads sync with, one signed in to; its org's
+        /// policy applies there
         #[arg(long, conflicts_with = "local")]
         server: Option<String>,
-        /// The org on that server its projects belong to, whose policy then applies
-        #[arg(long, requires = "server")]
-        org: Option<String>,
         /// Keep its threads on this machine
         #[arg(long)]
         local: bool,
@@ -93,6 +91,9 @@ pub enum WorkspaceCommand {
         /// The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto, full_access, or `any`
         #[arg(long)]
         max_preset: Option<String>,
+        /// The most an agent in Silt's sandbox may do without asking, or `same` for `--max-preset`'s
+        #[arg(long)]
+        max_preset_sandboxed: Option<String>,
         /// Agents run only with their own sandbox on: on or off
         #[arg(long, value_parser = crate::admin::parse_on_off)]
         sandbox: Option<bool>,
@@ -273,7 +274,7 @@ fn folder(text: &str) -> Result<MatchRule, Exn<CliError>> {
 
 fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<CliError>> {
     match change {
-        WorkspaceCommand::New { name, server, org, local, local_only, remotes, folders, default } => {
+        WorkspaceCommand::New { name, server, local, local_only, remotes, folders, default } => {
             let id = WorkspaceId::from_name(&name).map_err(|error| fail(error.to_string()))?;
             if all.get(&id).is_some() {
                 return Err(fail(format!("there's a workspace {id} already")));
@@ -281,7 +282,7 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             let mut workspace = Workspace::new(id.clone(), name.trim());
             workspace.policy.local_only = local_only;
             workspace.server = match (server, local || local_only) {
-                (Some(url), _) => Some(ServerBinding { url: url.trim_end_matches('/').to_owned(), org }),
+                (Some(url), _) => Some(ServerBinding { url: url.trim_end_matches('/').to_owned() }),
                 (None, true) => None,
                 // Like the default workspace, unless told to stay here.
                 (None, false) => all.default_workspace().server.clone(),
@@ -323,6 +324,7 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             agents,
             custom_agents,
             max_preset,
+            max_preset_sandboxed,
             sandbox,
             silt_sandbox,
             backend,
@@ -415,6 +417,12 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
                     name => Some(Preset::parse(name).ok_or_else(|| fail(format!("no preset {name}")))?),
                 };
             }
+            if let Some(cap) = max_preset_sandboxed {
+                policy.max_preset_sandboxed = match cap.as_str() {
+                    "same" => None,
+                    name => Some(Preset::parse(name).ok_or_else(|| fail(format!("no preset {name}")))?),
+                };
+            }
             if let Some(sandbox) = sandbox {
                 policy.sandbox = sandbox;
             }
@@ -479,7 +487,14 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             Ok(said)
         }
         WorkspaceCommand::Remove { workspace } => {
-            let id = find(all, &workspace)?.id.clone();
+            let found = find(all, &workspace)?;
+            if let Some(server) = found.org_server() {
+                return Err(fail(format!(
+                    "{} is the workspace of {server}'s org; it stays while you're a member, signed in or not",
+                    found.name
+                )));
+            }
+            let id = found.id.clone();
             if id == all.default {
                 return Err(fail("that's the default workspace; make another the default first"));
             }
@@ -553,8 +568,7 @@ pub(crate) fn parse_reach(
 
 fn server_text(workspace: &Workspace) -> String {
     match &workspace.server {
-        Some(ServerBinding { url, org: Some(org) }) => format!("syncs with {url}, org {org}"),
-        Some(ServerBinding { url, org: None }) => format!("syncs with {url}"),
+        Some(ServerBinding { url }) => format!("syncs with {url}"),
         None => "this machine only".into(),
     }
 }
@@ -578,6 +592,9 @@ fn policy_text(policy: &silt_workspace::Policy) -> String {
             Some(cap) => format!("at most {}", cap.label()),
         },
     ];
+    if let Some(inside) = policy.max_preset_sandboxed.filter(|inside| Some(*inside) != policy.max_preset) {
+        parts.push(format!("at most {} in Silt's sandbox", inside.label()));
+    }
     if policy.custom_agents == Some(false) {
         parts.push("no custom agents".into());
     }
@@ -619,6 +636,12 @@ fn list(view: &WorkspacesView) {
         let default = if workspace.id == view.default { " (default)" } else { "" };
         println!("{}{default}  [{}]", workspace.name, workspace.id);
         println!("  {}", server_text(workspace));
+        if let Some(org) = &workspace.org {
+            println!("  the org's workspace: its server sets its name and claims");
+            for claim in &org.claims {
+                println!("  claims remote {claim}");
+            }
+        }
         for rule in &workspace.rules {
             println!("  takes {}", rule_text(rule));
         }
@@ -644,6 +667,7 @@ fn list(view: &WorkspacesView) {
 fn why_text(why: &Why) -> String {
     match why {
         Why::Chosen => "set by you".into(),
+        Why::Claim(pattern) => format!("its org claims {pattern}"),
         Why::Rule(rule) => format!("by rule {}", rule_text(rule)),
         Why::Default => "matched nothing".into(),
     }
@@ -687,10 +711,14 @@ fn which(view: &WorkspacesView) -> Result<(), Exn<CliError>> {
             .collect::<Vec<_>>()
             .join(", "))
     );
-    println!(
-        "  permissions  {}",
-        policy.max_preset.map_or("any, up to Full access".to_owned(), |cap| format!("at most {}", cap.label()))
-    );
+    let cap_text = |cap: Option<Preset>| match cap {
+        None | Some(Preset::FullAccess) => "any, up to Full access".to_owned(),
+        Some(cap) => format!("at most {}", cap.label()),
+    };
+    println!("  permissions  {}", cap_text(policy.max_preset));
+    if policy.cap(true) != policy.max_preset {
+        println!("  in sandbox   {}", cap_text(policy.cap(true)));
+    }
     let backend = policy.backend.unwrap_or_default().label();
     println!(
         "  sandbox      {}",

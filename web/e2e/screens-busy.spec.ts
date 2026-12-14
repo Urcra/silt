@@ -6,6 +6,7 @@
 import { join } from 'node:path'
 import { type Page, expect, test } from '@playwright/test'
 import { runFixture, teardown } from './fixture'
+import { settled } from './settled'
 
 const SILT = join(import.meta.dirname, '..', '..', 'target', 'debug', 'silt')
 
@@ -36,8 +37,8 @@ async function choose(page: Page, group: 'transcript grouping' | 'transcript det
   await expect(palette).toBeHidden()
   // No hover or focus left over from the menu in the shot.
   await page.mouse.move(1430, 1790)
-  await page.waitForTimeout(300)
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+  await settled(page)
 }
 
 test('a busy thread', async ({ page }) => {
@@ -53,6 +54,7 @@ test('a busy thread', async ({ page }) => {
     await expect(page.getByTestId('question')).toContainText('answered')
     await expect(page.getByTestId('plan-steps')).toContainText('3 of 3 done')
     await expect(page.getByText(/^Fixed: progress now counts/)).toBeVisible()
+    await settled(page)
     await expect(page).toHaveScreenshot(`busy-thread-desktop-${colorScheme}.png`, {
       mask: [page.locator('[data-volatile]'), page.getByText(/\/tmp\/silt-|127\.0\.0\.1:\d+/).filter({ visible: true })],
       animations: 'disabled',
@@ -71,6 +73,7 @@ test('a busy thread, by turn and verbose', async ({ page }) => {
   await expect(page.getByTestId('worked')).toContainText('1 failed on the way')
   await expect(page.getByTestId('command').first()).toBeHidden()
   await expect(page.getByText(/^Fixed: progress now counts/)).toBeVisible()
+  await settled(page)
   const shot = {
     mask: [page.locator('[data-volatile]')],
     animations: 'disabled' as const,
@@ -81,6 +84,7 @@ test('a busy thread, by turn and verbose', async ({ page }) => {
   await choose(page, 'transcript detail', 'Verbose')
   await expect(page.getByTestId('thought').first()).toContainText('The bar reaches 100% early')
   await expect(page.getByText('test result: FAILED. 1 passed; 1 failed').first()).toBeVisible()
+  await settled(page)
   await expect(page).toHaveScreenshot('busy-thread-verbose-dark.png', shot)
   await choose(page, 'transcript detail', 'Normal')
 })
