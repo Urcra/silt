@@ -34,6 +34,7 @@ To share threads between machines and people, set up a server: see [Self-hosting
 - [Machines over SSH](machines.md)
 - [What Silt sends over the network](network.md)
 - [The web UI](web-ui.md)
+- [The terminal UI](tui.md)
 - [Themes](themes.md)
 - [Live collaboration and agents from the web UI](live-and-agents.md)
 - [Sharing and who sees what](sharing.md)

@@ -1,0 +1,1 @@
+- `silt tui` reads keymap presets (`keys = "vim"` or `"plain"`), per-mode bindings, unbindings (`"none"`), and `colors = "terminal"` from `$SILT_HOME/tui.toml`, marks unbound and rebound actions in `?`, and completes actions in a live command palette above `:`.
