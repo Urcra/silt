@@ -1388,9 +1388,7 @@ mod tests {
     #[test]
     fn a_call_that_failed_before_starting_a_subagent_leaves_no_task() {
         let (mut reading, s) = reading();
-        let call = |status: &str| {
-            serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "toolu_F", "name": "Task", "rawInput": {}, "status": status, "title": "Task", "kind": "think", "rawOutput": "Failed to resolve base branch"})
-        };
+        let call = |status: &str| serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "toolu_F", "name": "Task", "rawInput": {}, "status": status, "title": "Task", "kind": "think", "rawOutput": "Failed to resolve base branch"});
         let mut events = read(&mut reading, &s, call("pending"));
         events.extend(read(&mut reading, &s, call("failed")));
         assert!(matches!(&events[0], Event::Update(Update::ToolCall { id, .. }) if id == "toolu_F"), "{events:?}");

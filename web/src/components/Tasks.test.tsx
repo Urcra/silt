@@ -89,6 +89,19 @@ test("the running strip leaves out what a subagent started, which its card shows
   expect(within(screen.getByTestId('task')).getByText('running')).toBeTruthy()
 })
 
+test('a call that failed before starting a subagent says it failed', () => {
+  const call = agentCall('f1', {})
+  const result = {
+    ...call,
+    index: 2,
+    kind: 'tool_result',
+    tool: null,
+    outcome: { call: 'f1', failed: true, exit_code: null, answers: [] },
+  } as HistoryEntry
+  shown([call, result], <TaskCard step={{ call, result, images: [] }} />)
+  expect(within(screen.getByTestId('task')).getByText('failed')).toBeTruthy()
+})
+
 test("a resumed subagent's card names it as its first call did, and doesn't take the message's result for its report", () => {
   const first = agentCall('c1', { subject: 'Build the hearth', detail: 'general-purpose', subagent: 'hearth' })
   const message = {

@@ -219,7 +219,9 @@ mod tests {
     fn calls_tied(shown: &[Shown]) -> Vec<(Option<&str>, Option<&str>, Option<&str>)> {
         shown
             .iter()
-            .filter_map(|shown| shown.task.as_ref().map(|task| (task.call.as_deref(), task.side.as_deref(), shown.side.as_deref())))
+            .filter_map(|shown| {
+                shown.task.as_ref().map(|task| (task.call.as_deref(), task.side.as_deref(), shown.side.as_deref()))
+            })
             .collect()
     }
 
@@ -289,7 +291,11 @@ mod tests {
         reader.line("claude-code", "s", None, &call("t1", "Read the lexer"));
         reader.line("claude-code", "s", None, &failed("t1"));
         let own = reader.line("claude-code", "s", Some("agent-a"), &prompt("Read the lexer"));
-        assert_eq!(calls_tied(&own), [(Some("t1"), Some("agent-a"), None)], "the subagent it did start, stopped, is still its own");
+        assert_eq!(
+            calls_tied(&own),
+            [(Some("t1"), Some("agent-a"), None)],
+            "the subagent it did start, stopped, is still its own"
+        );
     }
 
     #[test]

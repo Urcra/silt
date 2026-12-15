@@ -1146,6 +1146,8 @@ test("what a subagent started shows in its card, and only the agent's own above 
   await expect(running).not.toContainText('nest-')
   await expect(page.getByText('The nested work ended.')).toBeVisible()
   await expect(running).toBeHidden()
+  await page.getByTestId('worked').first().locator(':scope > summary').click()
+  await expect(page.getByTestId('task').filter({ hasText: 'A subagent' })).toContainText('failed')
   // They're in the card of the subagent that started them, each ended as it did.
   const subagent = page.getByTestId('task').filter({ hasText: 'Review the screens' }).first()
   await subagent.getByRole('button', { expanded: false }).first().click()
