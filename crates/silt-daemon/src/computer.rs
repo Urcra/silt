@@ -99,6 +99,11 @@ pub enum DesktopError {
          Unix socket's path may be; keep Silt's data in a shorter folder (SILT_HOME)"
     )]
     LongSocket { path: PathBuf, length: usize },
+    #[error(
+        "programs on the virtual desktop get the workspace's network, which this machine can't give them: {0}. Install it, \
+         or give the workspace another network, as `silt workspace policy <workspace> --network none` does"
+    )]
+    NoNetwork(String),
     #[error("the desktop's files: {0}")]
     Io(#[from] std::io::Error),
     #[error("the virtual desktop's X server (Xvfb, as display :0 in its own sandbox) didn't start: {0}")]
@@ -128,7 +133,26 @@ pub struct Desktop {
     accessibility: Result<Arc<Accessibility>, String>,
     /// The buses' variables for what's launched on the desktop.
     buses: Vec<(&'static str, String)>,
+    /// The network what's launched on the desktop gets.
+    network: Network,
+    /// What's launched and still running, ended with the desktop.
+    launched: Mutex<Vec<tokio::process::Child>>,
 }
+
+/// How a program launched on the desktop fared in its first moments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launched {
+    Running(u32),
+    /// It ended already, with what it printed last.
+    Ended {
+        status: std::process::ExitStatus,
+        said: String,
+    },
+}
+
+/// How long a launched program is watched for an early end, which a
+/// mistyped command or a missing program comes to.
+const LAUNCH_WATCH: Duration = Duration::from_millis(750);
 
 /// Where a thread's desktop keeps its sandbox plan, home and socket.
 pub fn desktop_dir(data_dir: &Path, thread: &str) -> Result<PathBuf, DesktopError> {
@@ -227,6 +251,8 @@ impl Desktop {
             display: Arc::new(Mutex::new(display)),
             accessibility: Err(String::new()),
             buses: Vec::new(),
+            network: start.reach.network,
+            launched: Mutex::default(),
         };
         desktop.accessibility = match dbus {
             Some(dbus) => desktop.start_buses(&dbus, &server_plan, &buses).await,
@@ -295,27 +321,44 @@ impl Desktop {
 
     /// Starts `command` on the desktop, in its sandbox, with the checkout
     /// read-only; what it prints goes to the desktop's `launched.log`.
-    pub fn launch(&self, command: &str) -> Result<u32, DesktopError> {
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("launched.log"))?;
+    pub async fn launch(&self, command: &str) -> Result<Launched, DesktopError> {
+        // Found first: without it the program would end at once, unseen.
+        silt_os::sandbox::tools(self.network).map_err(|error| DesktopError::NoNetwork(error.to_string()))?;
+        let path = self.dir.join("launched.log");
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let before = log.metadata()?.len();
         let mut env = self.buses.clone();
         if self.accessibility.is_ok() {
             env.extend(A11Y_ON.iter().map(|(name, value)| (*name, (*value).to_owned())));
         }
-        let child = sandboxed(&self.silt, &self.dir.join(LAUNCH_PLAN), self.home.as_deref(), &env)
+        let mut child = sandboxed(&self.silt, &self.dir.join(LAUNCH_PLAN), self.home.as_deref(), &env)
             .args(["/bin/sh", "-c", command])
             .env("DISPLAY", ":0")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
+            .kill_on_drop(true)
             .spawn()?;
-        Ok(child.id().unwrap_or_default())
+        let id = child.id().unwrap_or_default();
+        if let Ok(ended) = tokio::time::timeout(LAUNCH_WATCH, child.wait()).await {
+            let printed = std::fs::read(&path).unwrap_or_default();
+            let printed =
+                String::from_utf8_lossy(printed.get(usize::try_from(before).unwrap_or(usize::MAX)..).unwrap_or_default())
+                    .into_owned();
+            return Ok(Launched::Ended { status: ended?, said: last_said(&printed) });
+        }
+        if let Ok(mut launched) = self.launched.lock() {
+            launched.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            launched.push(child);
+        }
+        Ok(Launched::Running(id))
     }
 
-    /// Stops the X server and the buses, and with them everything on the
-    /// desktop.
+    /// Stops what was launched, the X server and the buses.
     pub async fn stop(mut self) {
-        for server in &mut self.servers {
-            let _ = server.kill().await;
+        let launched = self.launched.get_mut().map(std::mem::take).unwrap_or_default();
+        for mut child in launched.into_iter().chain(std::mem::take(&mut self.servers)) {
+            let _ = child.kill().await;
         }
     }
 }

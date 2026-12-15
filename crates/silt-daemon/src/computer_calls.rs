@@ -505,6 +505,27 @@ async fn start(_: &std::path::Path, _: &str, _: &std::path::Path, _: &silt_works
     )))
 }
 
+/// What a launch tells the agent, and whether it failed. A command that
+/// ended at once shows no window, whatever its status: the sandbox ends
+/// with its command, and what that left in the background with it.
+#[cfg(target_os = "linux")]
+fn launch_answer(launched: &crate::computer::Launched) -> (String, bool) {
+    use crate::computer::Launched;
+    match launched {
+        Launched::Running(pid) => (format!("Started (process {pid}). Take a screenshot to see its window once it opens."), false),
+        Launched::Ended { status, said } if status.success() => (
+            format!(
+                "The command ended at once ({status}), saying: {said}. Nothing it started is left running: a program stays on \
+                 the desktop only while its command runs, so don't put it in the background with `&`."
+            ),
+            false,
+        ),
+        Launched::Ended { status, said } => {
+            (format!("The program didn't start: it ended at once ({status}), saying: {said}"), true)
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn call(driven: Arc<Driven>, profile: &str, tool: &str, arguments: Value) -> Result<Value, CoreError> {
     let profile: silt_computer::Profile =
@@ -518,9 +539,9 @@ async fn call(driven: Arc<Driven>, profile: &str, tool: &str, arguments: Value) 
         if command.trim().is_empty() {
             return Ok(json!({"content": [{"type": "text", "text": "give `command`, the program to start"}], "isError": true}));
         }
-        let pid = driven.desktop.launch(command).map_err(|error| CoreError::Invalid(error.to_string()))?;
-        let said = format!("Started (process {pid}). Take a screenshot to see its window once it opens.");
-        return Ok(json!({"content": [{"type": "text", "text": said}], "isError": false}));
+        let launched = driven.desktop.launch(command).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
+        let (said, failed) = launch_answer(&launched);
+        return Ok(json!({"content": [{"type": "text", "text": said}], "isError": failed}));
     }
     let tool = tool.to_owned();
     tokio::task::spawn_blocking(move || {

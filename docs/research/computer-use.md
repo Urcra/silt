@@ -10,7 +10,7 @@ Claims marked *(unverified)* come from the survey or secondary sources and weren
 |---|---|
 | Can Silt give a model its provider's native computer tool? | **Only for agents whose API requests Silt builds**, which today means only the `local` agent. Claude Code, Codex, Gemini CLI, Copilot and the others build their own requests. Silt reaches them through MCP tools ([ADR 0007](../adr/0007-agent-session-capture.md), [ADR 0012](../adr/0012-agent-adapters-and-repo-conventions.md)). |
 | Can it still give each family "its" format? | **Yes, mirrored through MCP.** The tool names, parameters, coordinate space and failure rules are copied from the native tool. What the model learned about the format carries over; the API-level extras (server-side safety checks, image-size validation) don't. |
-| Do agent CLIs pass MCP image results to the model? | **Claude Code, Gemini CLI: yes. Copilot CLI: from v1.0.104, not with BYOK providers. Codex: unverified.** Live checks in [#494](https://github.com/Urcra/silt/issues/494). |
+| Do agent CLIs pass MCP image results to the model? | **Claude Code and Copilot CLI: yes, checked live ([below](#live-checks)). Gemini CLI: yes by its docs, not run. Copilot with BYOK providers: said not to. Codex: unverified.** The rest of the checks are in [#494](https://github.com/Urcra/silt/issues/494). |
 | Should screenshots be the main channel? | **No.** Accessibility refs and diffs, batched actions and settling before a screenshot cost far fewer steps and tokens. Screenshots are taken on demand. |
 | Should the agent drive the person's desktop? | **Second.** A virtual desktop per thread, in a sandbox of its own, comes first. The person's desktop needs an app allowlist, a lock and a kill switch. |
 | Are screenshots safe to sync? | **Not by default.** They can show anything on screen, and redaction only covers text. |
@@ -129,6 +129,26 @@ In Rust these are `x11rb` (XTest, SHM; no `unsafe` needed), `atspi` (on zbus), `
 
   Claude Code's and Codex's own local computer use do the same. Both refuse to drive terminals and themselves.
 - **Screenshots can't be redacted** the way text is. They stay on the machine that took them unless a workspace opts in.
+
+## Live checks
+Run on 2026-12-15 on one machine: Ubuntu under WSL2 (kernel 5.15), Xvfb, bubblewrap, pasta, D-Bus and AT-SPI2 installed, a workspace with `--computer virtual` and the public network. Each agent was asked to take a screenshot, launch `xmessage` with two buttons, click one and look again. Nothing here was run on macOS, native Windows, or a Wayland or X11 desktop session.
+
+| Agent | How it ran | Result |
+|---|---|---|
+| Claude Code 2.1.346, Opus 5.5 | `silt claude --computer -p` | **Works.** Claude's format. It saw each screenshot at 1280×800, found the button at (655, 417) and its click closed the window. On `silt-fake-window` at (100, 100), its click at (300, 250) arrived as (201, 151) in the window, and `type` arrived key by key. |
+| Claude Agent (claude-agent-acp 0.117.1), Opus 5.5 | New thread in the web UI, **Add computer use** | **Works.** Same format and result. Claude Code writes each image result to its own `tool-results` folder and adds an `[Image: source: …]` line to the result beside the image. |
+| GitHub Copilot 1.0.125 over ACP, Claude Sonnet 5.5 | New thread in the web UI | **Works.** Silt's own format (`computer-gui`, `computer-launch`), since Silt picks the format by agent and doesn't know Copilot's model. The image reached the model: it placed the button at (656, 417) and clicked it. |
+| Codex, Gemini CLI | not run | Neither is installed on that machine. |
+
+What the runs found, and what was done about each:
+- **The first call's error didn't say what was missing.** Without bubblewrap, or where the kernel refuses user namespaces, the desktop failed as "the desktop's X server didn't start". It now names the sandbox, Xvfb with its package on each distribution family, or Xvfb's own last words (checked in an Arch container with each of `xorg-server-xvfb` and `bubblewrap` left out).
+- **`launch` said "Started" for a program that had already ended:** a mistyped command, a command ending in `&`, or the public network without pasta. It now waits a moment and says what the command printed.
+- **`ax` failed with `NameHasNoOwner` on a desktop with no accessible program,** because the accessibility bus starts its registry only for the first program that publishes a tree. Silt starts it.
+- **Permission prompts.** Under Edits, Claude's format asks once for each input tool (`launch`, `left_click`, …) and never for `screenshot`; Silt's own format asks for `gui` even when the batch only looks. [#919](https://github.com/Urcra/silt/issues/919) asks whether a thread that added computer use should ask at all.
+- **The desktop has no window manager.** Windows open without title bars where the program puts them, and nothing is ever focused: keys go to the window under the pointer, which worked in every run because a click comes first ([#920](https://github.com/Urcra/silt/issues/920)).
+- **Copilot's format follows the agent, not its model** ([#921](https://github.com/Urcra/silt/issues/921)).
+- **Under WSL, `host` reaches WSLg's X11 display,** which shows Linux programs' windows only ([#545](https://github.com/Urcra/silt/issues/545)). An agent asking for a Windows app is now told so at once.
+- **Screenshots from ACP agents aren't kept apart** from the transcript yet ([#534](https://github.com/Urcra/silt/issues/534)): only `silt claude`'s transcripts are stubbed.
 
 ## Open questions
 - Does Codex pass MCP image results to the model? Which Copilot version is the minimum in practice? ([#494](https://github.com/Urcra/silt/issues/494))

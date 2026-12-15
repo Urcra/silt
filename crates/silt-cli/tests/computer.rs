@@ -178,6 +178,12 @@ fn an_agent_drives_a_window_on_its_thread_s_desktop() {
     assert_eq!(launched["isError"], false, "{launched}");
     let log = home.join("fake-window.log");
     wait_for(&log, "ready");
+    let mistyped = mcp("launch", json!({"command": "no-such-program --flag"}));
+    assert_eq!(mistyped["isError"], true, "a program that ends at once is said to have: {mistyped}");
+    assert!(mistyped.to_string().contains("no-such-program") && mistyped.to_string().contains("not found"), "{mistyped}");
+    let gone = mcp("launch", json!({"command": "echo done"}));
+    assert_eq!(gone["isError"], false, "{gone}");
+    assert!(gone.to_string().contains("ended at once") && gone.to_string().contains("done"), "{gone}");
 
     let refused = mcp("left_click", json!({"coordinate": [10, 10]}));
     assert_eq!(refused["isError"], true, "input before a look is refused: {refused}");
@@ -203,6 +209,17 @@ fn an_agent_drives_a_window_on_its_thread_s_desktop() {
     wait_for(&log, "key 0x69");
     let said = fs::read_to_string(&log).expect("log");
     assert!(said.contains("key 0x68\nkey 0x69"), "h then i: {said}");
+
+    // The window publishes no accessibility tree: the desktop's reads as
+    // empty, where the registry no program had started used to be an error.
+    let configs = ["/etc/at-spi2/accessibility.conf", "/usr/share/defaults/at-spi2/accessibility.conf"];
+    if silt_os::find_program("dbus-daemon", &silt_os::program_path()).is_some()
+        && configs.iter().any(|config| std::path::Path::new(config).exists())
+    {
+        let tree = mcp("ax", json!({"mode": "observe"}));
+        assert_eq!(tree["isError"], false, "{tree}");
+        assert!(tree.to_string().contains("desktop frame"), "{tree}");
+    }
 
     // Each family's format drives it too, each in its own coordinates.
     let clicks = || fs::read_to_string(&log).unwrap_or_default().lines().filter(|line| line.starts_with("click ")).count();

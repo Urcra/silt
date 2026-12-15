@@ -2641,6 +2641,7 @@ function ThreadBody({
                                       view={computer}
                                       entries={entries}
                                       agent={agent?.agent ?? summary?.agent}
+                                      agentId={agent?.agent_id}
                                     />
                                   ) : tab === 'details' ? (
                                     <Details

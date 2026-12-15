@@ -8,7 +8,7 @@ Computer use is off in each thread until you add it, and only a workspace whose 
 silt workspace policy Work --computer virtual
 ```
 
-For now, the virtual desktop runs on Linux, which needs Xvfb (the `xvfb` package on Debian and Ubuntu) and bubblewrap. For the accessibility tree (below), it also needs D-Bus and AT-SPI2 (`dbus-daemon` and `at-spi2-core`).
+For now, the virtual desktop runs on Linux. [What it needs](#what-the-virtual-desktop-needs) is below; `silt access doctor` says what of it this machine has.
 
 ## Adding it to a thread
 In a thread's composer, or New thread's, open the **+** menu and pick **Add computer use**. Where the workspace's rules keep it off, the item is greyed out and says so; an owner of the workspace allows it in Settings › Workspaces.
@@ -35,7 +35,15 @@ The desktop starts on the agent's first computer call. It is a 1280×800 screen 
 
 The agent's own sandbox never gets the desktop's display. It reaches the desktop only through the computer tools, which Silt runs outside both sandboxes.
 
-To start a program on the desktop, such as a browser or the app it built, the agent uses the `launch` tool, then takes a screenshot to see its window.
+To start a program on the desktop, such as a browser or the app it built, the agent uses the `launch` tool, then takes a screenshot to see its window. A program stays on the desktop while its command runs, so a command that ends at once, or puts its program in the background with `&`, leaves nothing there: the agent is told so, with what the command printed. The desktop has no window manager, so windows have no title bars and open where their programs put them.
+
+### What the virtual desktop needs
+- **Xvfb**, its X server: the `xvfb` package on Debian and Ubuntu, `xorg-server-xvfb` on Arch, `xorg-x11-server-Xvfb` on Fedora.
+- **bubblewrap**, for [Silt's sandbox](sandbox.md), which the desktop runs in whatever the workspace's own sandbox rule says.
+- **pasta** (the `passt` package), when the workspace's network is the public one: programs started on the desktop get the workspace's network, and that one needs it.
+- **D-Bus and AT-SPI2** (`dbus-daemon` and `at-spi2-core`), for the accessibility tree. Without them agents still get screenshots.
+
+When the desktop can't start, the agent's call, the thread's Computer tab and the daemon's log (`silt daemon logs`) all say which of these is missing, or what Xvfb itself said. `silt access doctor` lists them under **Computer use**.
 
 ## The accessibility tree
 Besides pixels, every agent gets the `ax` tool, whatever its format. It reads the window as screen readers do: the buttons, fields, labels and check boxes the program publishes, each on a line with a short ref.
@@ -72,7 +80,9 @@ An agent can also use apps on your own screen, when the virtual desktop isn't en
 silt workspace policy Work --computer host
 ```
 
-A thread still adds computer use to get it. This reaches only agents that run outside Silt's sandbox. A run in the sandbox never gets your desktop, and Silt refuses it if it asks. For now it works on Linux, with X11 or [Wayland](#on-wayland), where Silt's daemon reaches the display `DISPLAY` or `WAYLAND_DISPLAY` names, so start it from your desktop session. Apps there go by window class, such as `firefox`, or on Wayland by the name their accessibility tree gives. It also works on macOS ([below](#on-a-mac)) and on Windows ([below](#on-windows)).
+A thread still adds computer use to get it. This reaches only agents that run outside Silt's sandbox. A run in the sandbox never gets your desktop, and Silt refuses it if it asks. The agent's calls still go to its virtual desktop until it asks for yours, so the first thing it does, a screenshot usually, starts the virtual one: on a machine [without what that needs](#what-the-virtual-desktop-needs), that call fails, and tells the agent it may ask for your desktop instead.
+
+For now it works on Linux, with X11 or [Wayland](#on-wayland). Silt's daemon reaches the session it was started in: a Wayland one when `XDG_SESSION_TYPE` says so or `WAYLAND_DISPLAY` is set, else the X11 display `DISPLAY` names. A daemon started outside your desktop session, over SSH or by a service, has none of these, and says so when an agent asks: start it again from a terminal in the session (`silt daemon restart`). [Inside WSL](#inside-wsl) it reaches less. Apps there go by window class, such as `firefox`, or on Wayland by the name their accessibility tree gives. It also works on macOS ([below](#on-a-mac)) and on Windows ([below](#on-windows)).
 
 - **You choose the apps.** The agent asks for the apps it needs, and a card in the thread lists the apps open on your screen, with those it asked for ticked. You allow them for that run only. Terminals and Silt itself are never offered, nor, on Windows, PowerShell, Explorer or the Start menu, from which any program can be started.
 - **Nothing else.** Windows of apps you didn't allow are black in its screenshots, as is any part of an allowed window that another covers, and they refuse its input. It types only into an allowed app's window that has the focus.
@@ -92,6 +102,9 @@ The rules differ from X11's, because Wayland tells Silt less:
 - **Keys only to an allowed app,** when your desktop's accessibility tree says its window is active. Apps that publish no tree leave Silt unable to tell, and then it sends no keys: on GNOME, `gsettings set org.gnome.desktop.interface toolkit-accessibility true` turns the trees on. It types the characters your keyboard layout has keys for, and on desktops with EIS's text input, any text.
 - **A locked screen blocks it.** While your screen is locked, Silt neither reads nor types, so nothing reaches the unlock prompt. The agent is told to wait.
 - **Taking it back.** Stop in the thread's Computer tab works as on X11, and so does stopping the share from your desktop's own indicator (GNOME's top bar, Plasma's tray). Holding Esc doesn't: Wayland doesn't let Silt see your keys. Where the portal offers global shortcuts (Plasma 6, GNOME 48), Silt asks to bind **Ctrl+Alt+Esc** to stop the agent, and your desktop may let you pick other keys.
+
+### Inside WSL
+A Silt daemon inside a WSL distribution has the virtual desktop, as on any Linux. For your own desktop it reaches only WSLg's display: the windows of Linux programs started in the distribution, and only those that use X11. It can't see or drive Windows' own apps. An agent that asks for one there, or when no Linux program has a window open, is told so at once rather than shown to you on a card. For Windows apps, run the agent with Silt's Windows build ([below](#on-windows)).
 
 ### On a Mac
 On macOS 14 or later, your own desktop is the only one: there's no virtual desktop on a Mac yet, so agents there get the computer tools only when a workspace allows `host` and the thread adds computer use.
@@ -128,6 +141,7 @@ Silt (local model) builds its own requests, so it gets the computer tools as the
 A model sees when it came with its projector: see [Local models](local-models.md#models-that-see). The workspace's `--computer-profile`, when it names one, applies to it as to any agent. Starting a program with `launch` asks as a command does in its mode; everything else on the desktop doesn't ask.
 
 ## The rules every call follows
+- **Looking doesn't ask; input asks as a command does.** Under **Edits**, a screenshot goes through where it's a tool of its own, as in Claude's format, and each tool that sends input (a click, typing, `launch`) asks the first time, with the choice not to be asked about that tool again. A format with one tool for every action, as Silt's own and OpenAI's have, asks about that tool once. Under **Full access** nothing asks.
 - **Look before acting.** The agent's first input waits for a screenshot. If the screen changed since it last looked, its input is refused until it looks again, so it never clicks on something that has moved.
 - **Loops are pointed out.** Clicks near one spot that leave the screen unchanged, or `ax` actions on one ref that change neither the screen nor the tree, earn a hint to try something else.
 - **A failure stops the rest.** When one action in a call fails, the input after it isn't sent, and the agent is told so.

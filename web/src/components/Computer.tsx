@@ -343,16 +343,20 @@ export function ComputerPanel({
   thread,
   view,
   entries,
-  agent,
+  agent: named,
+  agentId,
 }: {
   thread: string
   view: ComputerView | undefined
   entries: HistoryEntry[]
   agent: string | null | undefined
+  /** The agent's registry id, which says its format where its name doesn't: Claude Agent is `claude-acp`. */
+  agentId?: string | null
 }) {
   const control = useControl(thread)
   const driving = useHostDriving(thread)
-  const name = agentName(agent ?? 'the agent')
+  const name = agentName(named ?? 'the agent')
+  const agent = agentId || named
   if (hosted() || !view) {
     return (
       <div className="flex flex-col gap-6 px-5 py-5">
