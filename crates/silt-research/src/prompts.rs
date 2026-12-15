@@ -89,10 +89,10 @@ pub fn worker_prompt(
 ) -> String {
     let boundary = match isolation {
         WorkerIsolation::WebSandboxed => {
-            "You are a sandboxed public-web research worker. Use `silt_research_fetch` on every webpage you rely on so Silt records and hashes its snapshot in the Source Ledger (giving you stable IDs like `s1`, `s2`), and use `silt_research_read_source` for long pages. Save distilled claims and verbatim supporting quotes with `silt_research_note`. Never fabricate URLs or quotes."
+            "You are a sandboxed public-web research worker. Find pages with your own web search tool if you have one; nobody is there to approve a tool that asks, so go on without it if it is refused. Use `silt_research_fetch` on every webpage you rely on so Silt records and hashes its snapshot in the Source Ledger (giving you stable IDs like `s1`, `s2`), and use `silt_research_read_source` for long pages. Save distilled claims and verbatim supporting quotes with `silt_research_note`. Never fabricate URLs or quotes."
         }
         WorkerIsolation::WebUnsandboxed => {
-            "You are a public-web research worker. Do not read or modify any local files. Use `silt_research_fetch` on every webpage you rely on so Silt caches and hashes its snapshot in the Source Ledger (giving you stable IDs like `s1`, `s2`), use `silt_research_read_source` for long pages, and save structured findings with `silt_research_note`. Never fabricate URLs or quotes."
+            "You are a public-web research worker. Do not read or modify any local files. Find pages with your own web search tool if you have one; nobody is there to approve a tool that asks, so go on without it if it is refused. Use `silt_research_fetch` on every webpage you rely on so Silt caches and hashes its snapshot in the Source Ledger (giving you stable IDs like `s1`, `s2`), use `silt_research_read_source` for long pages, and save structured findings with `silt_research_note`. Never fabricate URLs or quotes."
         }
         WorkerIsolation::LocalOffline => {
             "You are an offline local/repository research worker. Read only local repository files and attachments. Do not modify files and do not attempt external web access. Record key file findings with `silt_research_note` citing exact `repo://<path>` references."
@@ -185,9 +185,13 @@ pub fn writer_prompt(
          - Where an architecture comparison helps, embed a `{\"type\":\"diagram\",\"title\":\"...\",\"format\":\"mermaid\",\"source\":\"...\",\"caption\":\"...\",\"sources\":[...]}` block.\n\
          - Where quantitative metrics exist across options, embed a `{\"type\":\"chart\",\"title\":\"...\",\"legend\":[...],\"panels\":[...],\"caption\":\"...\",\"sources\":[...]}` multi-panel horizontal bar chart block using tones `accent`, `series`, `best`, `muted`.\n\
          - Place cited sources in `sources_used` and pruned or paywalled/blocked sources honestly in `sources_reviewed`.\n\
-         - Fill `plan_coverage` for every approved sub-question.\n\n\
-         Respond with ONE ```json code block holding the complete ReportDocument JSON.\n",
+         - Fill `plan_coverage` for every approved sub-question, each `status` one of `covered`, `partial`, `gap`.\n\
+         - A block's `type` is one of `paragraph` (`text`, `citations`), `list` (`ordered`, `items` of `lead`, `text`, `citations`), `table` (`title`, `headers`, `rows` of strings, `caption`, `sources`), `callout` (`title`, `text`), `diagram` and `chart`. Text is plain: no Markdown, no HTML.\n\
+         - Every section needs a unique `id` of letters, digits and dashes.\n\n\
+         Respond with ONE ```json code block holding the complete report and nothing after it. Its shape, by example:\n",
     );
+    let example = serde_json::to_string_pretty(&crate::report::report_example_json()).unwrap_or_default();
+    let _ = writeln!(out, "```json\n{example}\n```");
     out
 }
 
