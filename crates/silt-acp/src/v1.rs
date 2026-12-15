@@ -510,9 +510,16 @@ struct Subagent {
     agent: Option<String>,
     /// The agent waits for it, so whatever it says meanwhile is the subagent's.
     waited: bool,
-    /// A session event said it started, so one says when it ends: its
-    /// call's answer doesn't, as one in the background answers at once.
+    /// A session event said it started, so one says when it ends.
     announced: bool,
+}
+
+impl Subagent {
+    /// Whether its call's answer is its end: not for one in the background
+    /// whose end an event tells, as its call is answered as it starts.
+    fn ends_with_its_call(&self) -> bool {
+        self.waited || !self.announced
+    }
 }
 
 impl Following {
@@ -596,7 +603,7 @@ impl Following {
             }
             Event::Update(Update::ToolUpdate { id, status: Some(status), task: None, .. })
                 if matches!(status.as_str(), "completed" | "failed")
-                    && self.subagents.iter().any(|subagent| subagent.call == *id && !subagent.announced) =>
+                    && self.subagents.iter().any(|subagent| subagent.call == *id && subagent.ends_with_its_call()) =>
             {
                 self.subagents.retain(|subagent| subagent.call != *id);
                 let ended = news(id, id, "subagent", status);
@@ -1024,6 +1031,16 @@ mod tests {
         );
         let answered = following.follow(agent, answered);
         assert!(matches!(&answered[..], [event] if task_news(event).is_none()), "{answered:?}");
+
+        // Should no event say it ended, its call's answer does.
+        let (agent, call) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "toolu_2", "title": "Count", "kind": "other", "status": "pending", "rawInput": {"agent_type": "explore", "mode": "sync", "prompt": "How many?"}}),
+        );
+        following.follow(agent, call);
+        let started = json!({"type": "subagent.started", "agentId": "8a1", "data": {"toolCallId": "toolu_2"}});
+        following.told(crate::copilot::session_event(&started).expect("followed"));
+        let (agent, failed) = update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "toolu_2", "status": "failed"}));
+        assert_eq!(task_news(&following.follow(agent, failed)[1]), Some(("toolu_2", "subagent", "failed")));
     }
 
     /// Copilot (1.0.126), as recorded: a steer takes the turn from the
