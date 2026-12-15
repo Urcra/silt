@@ -68,6 +68,27 @@ test('the running strip names a named subagent', () => {
   expect(within(strip).getByText('Map the lexer')).toBeTruthy()
 })
 
+test("the running strip leaves out what a subagent started, which its card shows", () => {
+  const nested = { ...agentCall('c2', { subject: 'Critique the screens' }), index: 3, side: 'c1' } as HistoryEntry
+  const entries = [
+    agentCall('c1', { subject: 'Map the lexer' }),
+    news('c1'),
+    nested,
+    { ...news('c2'), index: 4, side: 'c1' } as HistoryEntry,
+  ]
+  shown(
+    entries,
+    <>
+      <RunningStrip labels={(task) => ({ title: task.call ?? '', name: null })} />
+      <TaskCard step={{ call: nested, result: null, images: [] }} />
+    </>,
+  )
+  const strip = screen.getByTestId('running-tasks')
+  expect(within(strip).getByText('c1')).toBeTruthy()
+  expect(within(strip).queryByText('c2')).toBeNull()
+  expect(within(screen.getByTestId('task')).getByText('running')).toBeTruthy()
+})
+
 test("a resumed subagent's card names it as its first call did, and doesn't take the message's result for its report", () => {
   const first = agentCall('c1', { subject: 'Build the hearth', detail: 'general-purpose', subagent: 'hearth' })
   const message = {
