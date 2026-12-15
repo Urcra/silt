@@ -1,4 +1,10 @@
-{ config, lib, pkgs, ... }:
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.silt-server;
@@ -9,8 +15,10 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.silt;
-      defaultText = lib.literalExpression "pkgs.silt";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.silt;
+      defaultText = lib.literalExpression ''
+        inputs.silt.packages.''${pkgs.stdenv.hostPlatform.system}.silt
+      '';
       description = "The silt package to use.";
     };
 
@@ -102,7 +110,11 @@ in
         LockPersonality = true;
         SystemCallArchitectures = "native";
         CapabilityBoundingSet = "";
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
       };
     };
   };

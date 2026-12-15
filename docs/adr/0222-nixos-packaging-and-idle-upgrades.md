@@ -14,9 +14,9 @@ NixOS also creates an upgrade hazard: `nixos-rebuild switch` restarts systemd un
 
 **Ship a Nix flake with package and NixOS modules, plus supervised idle-restart support in `silt-daemon`.**
 
-1. **Flake outputs (`flake.nix`):**
-   - `packages.<system>.silt` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`): builds `silt` reproducibly with `SILT_BUILD_CHANNEL=stable` and `SILT_BUILD_COMMIT` from the flake revision, accepting optional `prebuiltWeb` / `prebuiltPlugins` (`SILT_PREBUILT_PLUGINS_DIR` in `silt-shipped/build.rs`) so sandboxed Nix builds work cleanly offline.
-   - `nixosModules.silt-daemon`, `nixosModules.silt-server`, `nixosModules.default`, and `overlays.default`.
+1. **Flake outputs (`flake.nix`, `flake.lock`):**
+   - `packages.<system>.silt` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`): builds `silt` reproducibly against Silt's own pinned `nixpkgs` with the embedded web UI (`silt-wasm` + `silt-web` via `fetchPnpmDeps`/`pnpmConfigHook`) and all shipped `wasm32-wasip2` plugins (`silt-plugins` via `SILT_PREBUILT_PLUGINS_DIR`) enabled by default, setting `SILT_BUILD_CHANNEL=stable` and `SILT_BUILD_COMMIT` from the flake revision.
+   - `nixosModules.silt-daemon`, `nixosModules.silt-server`, `nixosModules.default`, and `overlays.default` (all defaulting to `self.packages.${system}.silt` so consumers do not inherit pnpm/hash mismatches from a host `nixpkgs` and do not need an overlay).
 
 2. **Supervised idle restart (`silt-daemon`, `silt-cli`):**
    - When `silt daemon run` runs under systemd (`SILT_SUPERVISED=systemd` or `NOTIFY_SOCKET`), `Request::RestartWhenIdle` / `silt daemon restart` does not spawn a detached daemon.
@@ -26,7 +26,7 @@ NixOS also creates an upgrade hazard: `nixos-rebuild switch` restarts systemd un
 
 3. **NixOS modules (`packaging/nix/`):**
    - **`services.silt-server`:** system service mirroring `packaging/systemd/silt-server.service` hardening, with options for `package`, `user`, `group`, `dataDir`, `environmentFile`, and `extraArgs` (runtime `listen` / `public_url` stay in `server.toml` under `dataDir`).
-   - **`services.silt-daemon`:** lingering systemd user service for a configured `user` (`users.users.<user>.linger = true`), with `Restart = "always"`, `Environment = [ "SILT_SUPERVISED=systemd" ]`, `restartIfChanged = false`, configurable `dataDir` / `extraPackages` / `environmentFile`, and an activation hook running `silt daemon restart --if-replaced` so upgrades happen immediately when idle or as soon as active turns finish.
+   - **`services.silt-daemon`:** lingering systemd user service for a configured `user` (`users.users.<user>.linger = true`), defaulting `package` to `self.packages.${system}.silt`, with `Restart = "always"`, `SILT_SUPERVISED=systemd`, `restartIfChanged = false`, `PATH` prepending `/run/wrappers/bin`, `/etc/profiles/per-user/<user>/bin`, `%h/.local/bin`, `%h/.nix-profile/bin`, and `/run/current-system/sw/bin`, configurable `dataDir` / `extraPackages` / `environmentFile`, and an activation hook running `silt daemon restart --if-replaced` so upgrades happen immediately when idle or as soon as active turns finish.
 
 4. **Headless SSH sign-in documentation (`docs/guide/nixos.md`, `docs/self-hosting.md`):**
    - Document configuring `services.silt-server` and `services.silt-daemon`, pinning Silt in `flake.lock`, and signing a headless daemon in over SSH.

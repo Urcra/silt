@@ -39,8 +39,10 @@
         };
     in
     {
-      overlays.default = final: prev: {
-        silt = mkSilt (prev.extend rust-overlay.overlays.default);
+      # Re-export Silt built against its own pinned nixpkgs so consumers never
+      # inherit pnpm version or dependency-hash mismatches from a host nixpkgs.
+      overlays.default = final: _prev: {
+        silt = self.packages.${final.stdenv.hostPlatform.system}.silt;
       };
 
       packages = forAllSystems (
@@ -59,12 +61,12 @@
       );
 
       nixosModules = {
-        silt-daemon = import ./packaging/nix/daemon-module.nix;
-        silt-server = import ./packaging/nix/server-module.nix;
+        silt-daemon = import ./packaging/nix/daemon-module.nix self;
+        silt-server = import ./packaging/nix/server-module.nix self;
         default = {
           imports = [
-            ./packaging/nix/daemon-module.nix
-            ./packaging/nix/server-module.nix
+            self.nixosModules.silt-daemon
+            self.nixosModules.silt-server
           ];
         };
       };

@@ -16,7 +16,6 @@ Silt ships a Nix flake at the repository root with a `silt` package and NixOS mo
       system = "x86_64-linux";
       modules = [
         silt.nixosModules.default
-        { nixpkgs.overlays = [ silt.overlays.default ]; }
         ./configuration.nix
       ];
     };
@@ -24,7 +23,7 @@ Silt ships a Nix flake at the repository root with a `silt` package and NixOS mo
 }
 ```
 
-Pin Silt's version in `flake.lock` so your laptop and server stay on the same protocol version.
+Pin Silt's version in `flake.lock` so your laptop and server stay on the same protocol version. Both NixOS modules default to `silt.packages.${system}.silt` built against Silt's own pinned `nixpkgs` (with the embedded web UI and shipped WASI plugins enabled by default), so no overlay is required.
 
 ## 2. Enable the server and daemon
 
@@ -47,7 +46,7 @@ In `configuration.nix`:
 ```
 
 - `services.silt-server` runs as a hardened system service (`silt-server.service`), matching `packaging/systemd/silt-server.service`. Initialize `/var/lib/silt` once with `silt server init --data /var/lib/silt --listen 127.0.0.1:7450 --public-url https://silt.tailnet.ts.net --take-threads`.
-- `services.silt-daemon` enables `users.users.agent.linger = true` and runs `silt daemon run` as a lingering systemd user service with `SILT_SUPERVISED=systemd`.
+- `services.silt-daemon` enables `users.users.agent.linger = true` and runs `silt daemon run` as a lingering systemd user service with `SILT_SUPERVISED=systemd`. Its `PATH` automatically prepends `/run/wrappers/bin` (so `sudo` works), `/etc/profiles/per-user/<user>/bin` (for per-user packages such as Claude Code), `~/.local/bin`, `~/.nix-profile/bin`, and `/run/current-system/sw/bin` ahead of `extraPackages`.
 
 ## 3. Upgrades without interrupting agents
 

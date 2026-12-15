@@ -1,11 +1,21 @@
-{ config, lib, pkgs, ... }:
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.silt-daemon;
-  envList =
-    [ "SILT_SUPERVISED=systemd" ]
-    ++ lib.optional (cfg.dataDir != null) "SILT_HOME=${cfg.dataDir}"
-    ++ lib.mapAttrsToList (k: v: "${k}=${v}") cfg.environment;
+  serviceEnv =
+    {
+      SILT_SUPERVISED = "systemd";
+    }
+    // lib.optionalAttrs (cfg.dataDir != null) {
+      SILT_HOME = toString cfg.dataDir;
+    }
+    // cfg.environment;
 in
 {
   options.services.silt-daemon = {
@@ -13,8 +23,10 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.silt;
-      defaultText = lib.literalExpression "pkgs.silt";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.silt;
+      defaultText = lib.literalExpression ''
+        inputs.silt.packages.''${pkgs.stdenv.hostPlatform.system}.silt
+      '';
       description = "The silt package to install and run.";
     };
 
@@ -33,7 +45,7 @@ in
       type = lib.types.listOf lib.types.package;
       default = [ pkgs.git ];
       defaultText = lib.literalExpression "[ pkgs.git ]";
-      description = "Packages added to the daemon's PATH (e.g. git, nodejs, agent CLIs, bubblewrap).";
+      description = "Extra packages added to the daemon's PATH alongside /run/wrappers/bin, /etc/profiles/per-user/<user>/bin, and /run/current-system/sw/bin.";
     };
 
     environment = lib.mkOption {
@@ -64,12 +76,28 @@ in
     systemd.user.services.silt-daemon = {
       description = "Silt daemon";
       wantedBy = [ "default.target" ];
-      path = [ cfg.package ] ++ cfg.extraPackages;
 
       # Never interrupt running agents during `nixos-rebuild switch` (ADR 0222).
       # Upgrades are handed to `silt-daemon-upgrade` below, which asks the running
       # daemon to exit cleanly once idle so systemd restarts it on the new binary.
       restartIfChanged = false;
+
+      # Prepend NixOS setuid wrappers (/run/wrappers/bin for sudo), per-user
+      # profiles (e.g. /etc/profiles/per-user/<user>/bin for agent CLIs), and
+      # system packages ahead of the default user-unit PATH.
+      path = lib.mkBefore (
+        [
+          "/run/wrappers"
+          "/etc/profiles/per-user/${cfg.user}"
+          "%h/.local"
+          "%h/.nix-profile"
+          "/run/current-system/sw"
+          cfg.package
+        ]
+        ++ cfg.extraPackages
+      );
+
+      environment = serviceEnv;
 
       unitConfig = {
         ConditionUser = cfg.user;
@@ -80,7 +108,6 @@ in
         ExecStart = "/run/current-system/sw/bin/silt daemon run ${lib.escapeShellArgs cfg.extraArgs}";
         Restart = "always";
         RestartSec = 2;
-        Environment = envList;
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
       };
     };
@@ -95,11 +122,11 @@ in
           "user@${toString config.users.users.${cfg.user}.uid}.service";
       wantedBy = [ "multi-user.target" ];
       restartTriggers = [ cfg.package ];
+      environment = serviceEnv;
 
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
-        Environment = envList;
         ExecStart = "${lib.getExe cfg.package} daemon restart --if-replaced";
       };
     };
