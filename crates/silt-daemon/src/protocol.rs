@@ -1429,7 +1429,7 @@ pub enum Request {
         clone: Option<PathBuf>,
         agent: String,
         #[serde(default)]
-        options: StartOptions,
+        options: Box<StartOptions>,
     },
     /// The branches a new thread of `clone` can start from.
     Branches {
@@ -1472,6 +1472,14 @@ pub enum Request {
     /// Machine-readable status of a thread and its agent (ADR 0220).
     ThreadStatus {
         thread: String,
+    },
+    /// Sets or removes key-value labels on a thread (ADR 0221).
+    ThreadLabel {
+        thread: String,
+        #[serde(default)]
+        set: Vec<(String, String)>,
+        #[serde(default)]
+        remove: Vec<String>,
     },
     /// Marks this run's thread settled or unsettled; only inside [`Request::Scoped`]
     /// (ADR 0220).
@@ -3576,6 +3584,9 @@ pub struct StartOptions {
     pub computer: Option<bool>,
     /// Title recorded for a new thread immediately via `ConvOp::Title` (ADR 0220).
     pub title: Option<String>,
+    /// Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).
+    #[serde(default)]
+    pub labels: Vec<(String, String)>,
 }
 
 /// Machine-readable snapshot of a thread's agent and settled state (ADR 0220).

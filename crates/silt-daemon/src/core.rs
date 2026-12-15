@@ -2276,7 +2276,7 @@ impl Core {
                 return answer_later(reply, Ok(async move { usage.of(&agent, cwd.as_deref(), off, refresh).await }));
             }
             Request::AcpStart { thread, clone, agent, options } => {
-                to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, options).await)
+                to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, *options).await)
             }
             Request::DesignStart(start) => to_response(self.design_start(start).await),
             Request::Branches { clone } => to_response(self.branches(&clone)),
@@ -2341,7 +2341,7 @@ impl Core {
                 let outcome = match self.prepare_thread_prompt(&thread, text, steer, plan, unsettle, agent).await {
                     Ok(crate::acp::PreparedPrompt::Done(reply)) => Ok(reply),
                     Ok(crate::acp::PreparedPrompt::Start { thread, agent, options }) => self
-                        .acp_start(Some(&thread), None, &agent, options)
+                        .acp_start(Some(&thread), None, &agent, *options)
                         .await
                         .map(|started| crate::protocol::ThreadPromptReply { thread: started, delivery: "started".to_owned() }),
                     Err(error) => Err(error),
@@ -2349,6 +2349,7 @@ impl Core {
                 to_response(outcome)
             }
             Request::ThreadStatus { thread } => to_response(self.thread_status(&thread).await),
+            Request::ThreadLabel { thread, set, remove } => to_response(self.thread_label(&thread, set, remove).await),
             Request::ThreadSettle { .. } => {
                 Response::error("only an agent's run settles its own thread with its token; use ThreadState")
             }

@@ -282,6 +282,18 @@ enum Command {
     Log {
         #[arg(long)]
         commit: Option<String>,
+        /// Filter by label: key=value or key (repeatable, all must match)
+        #[arg(long = "label", value_parser = silt_log::parse_label_filter)]
+        labels: Vec<(String, Option<String>)>,
+        /// Only threads active since YYYY-MM-DD or e.g. 7d
+        #[arg(long, value_parser = commands::parse_date)]
+        since: Option<i64>,
+        /// Exclude settled threads
+        #[arg(long)]
+        unsettled: bool,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Show a thread's conversation and the files each tool call changed
     Show { thread: String },
@@ -309,7 +321,7 @@ enum Command {
     },
     /// Search conversations: your team's through the server when connected
     Search {
-        #[arg(required = true)]
+        /// Words to search for; optional when --label or another filter is given
         query: Vec<String>,
         /// Repository, as its normalized origin URL (github.com/org/repo)
         #[arg(long)]
@@ -325,6 +337,9 @@ enum Command {
         /// Threads that changed this file, or anything under this directory
         #[arg(long)]
         file: Option<String>,
+        /// Filter by label: key=value or key (repeatable, all must match)
+        #[arg(long = "label")]
+        labels: Vec<String>,
         /// YYYY-MM-DD, or a number of days ago such as 7d
         #[arg(long, value_parser = commands::parse_date)]
         since: Option<i64>,
@@ -703,6 +718,9 @@ enum ThreadCommand {
         /// Title to record for the thread immediately
         #[arg(long)]
         title: Option<String>,
+        /// Label as key=value (repeatable, e.g. --label origin=nuc-triage)
+        #[arg(long = "label", value_parser = silt_log::parse_label)]
+        labels: Vec<(String, String)>,
         /// First prompt text to send once the agent is ready
         #[arg(long, conflicts_with = "prompt_file")]
         prompt: Option<String>,
@@ -769,6 +787,19 @@ enum ThreadCommand {
         /// Reopen a settled thread instead of settling it
         #[arg(long)]
         unsettle: bool,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or remove key-value labels on a thread (ADR 0221)
+    Label {
+        thread: String,
+        /// Labels to set as key=value
+        #[arg(value_parser = silt_log::parse_label)]
+        set: Vec<(String, String)>,
+        /// Label keys to remove (repeatable)
+        #[arg(long = "remove")]
+        remove: Vec<String>,
         /// Emit machine-readable JSON on stdout
         #[arg(long)]
         json: bool,
@@ -1376,6 +1407,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 visibility,
                 workspace,
                 title,
+                labels,
                 prompt,
                 prompt_file,
                 plan,
@@ -1395,6 +1427,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 visibility,
                 workspace,
                 title,
+                labels,
                 prompt,
                 prompt_file,
                 plan,
@@ -1408,6 +1441,7 @@ fn run() -> Result<(), Exn<CliError>> {
             }
             ThreadCommand::Status { thread, json, wait_until, timeout } => thread::status(thread, json, wait_until, timeout),
             ThreadCommand::Settle { thread, unsettle, json } => thread::settle(thread, unsettle, json),
+            ThreadCommand::Label { thread, set, remove, json } => thread::label(thread, set, remove, json),
             ThreadCommand::Delete { thread } => commands::thread_change(Request::ThreadDelete { thread }),
             ThreadCommand::Restore { thread } => commands::thread_change(Request::ThreadRestore { thread }),
             ThreadCommand::Purge { thread } => commands::thread_change(Request::ThreadPurge { thread }),
@@ -1544,14 +1578,19 @@ fn run() -> Result<(), Exn<CliError>> {
                 )
             })
         }
-        Command::Log { commit: None } => commands::log(),
-        Command::Log { commit: Some(commit) } => commands::find_commit(&commit),
+        Command::Log { commit: None, labels, since, unsettled, json } => commands::log(&labels, since, unsettled, json),
+        Command::Log { commit: Some(commit), .. } => commands::find_commit(&commit),
         Command::Show { thread } => commands::show(&thread),
         Command::Diff { thread, turn, to_turn, base, hide_git, hide_others } => {
             commands::diff(&thread, turn, to_turn, base, Hide { git: hide_git, others: hide_others })
         }
-        Command::Search { query, repo, author, status, branch, file, since, until } => {
-            commands::search(&query.join(" "), SearchFilters { repo, author, status, branch, file, since, until })
+        Command::Search { query, repo, author, status, branch, file, labels, since, until } => {
+            let filters = SearchFilters { repo, author, status, branch, file, since, until, labels };
+            let text = query.join(" ");
+            if text.trim().is_empty() && filters.is_empty() {
+                return Err(commands::fail("give a search query or at least one filter (e.g. --label)"));
+            }
+            commands::search(&text, filters)
         }
         Command::InFlight { path } => commands::in_flight(&path),
         Command::Blame { file, notes } => commands::blame(&file, notes),

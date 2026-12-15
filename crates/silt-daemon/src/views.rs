@@ -54,6 +54,7 @@ pub(crate) struct ThreadFold {
     lease: Option<silt_types::DeviceId>,
     last_ms: Option<i64>,
     cloud: Option<String>,
+    labels: BTreeMap<String, String>,
     /// When the thread last recorded anything.
     pub(crate) moved_ms: Option<i64>,
     /// Where its turns start and its agent compacted, to place search hits.
@@ -84,6 +85,16 @@ impl ThreadFold {
         }
         match conv {
             ConvOp::Title(title) => self.named = Some(title.clone()),
+            ConvOp::Label { key, value } => match value {
+                Some(value) => {
+                    if self.labels.contains_key(key) || self.labels.len() < silt_log::MAX_LABELS {
+                        self.labels.insert(key.clone(), value.clone());
+                    }
+                }
+                None => {
+                    self.labels.remove(key);
+                }
+            },
             ConvOp::CloudSession { id, .. } => {
                 self.cloud.get_or_insert_with(|| id.to_string());
             }
@@ -134,6 +145,8 @@ pub(crate) struct LoggedSummary {
     lease: Option<silt_types::DeviceId>,
     last_ms: Option<i64>,
     cloud: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, String>,
 }
 
 impl LoggedSummary {
@@ -220,6 +233,7 @@ impl Core {
                         .filter(|run| !run.settings.is_empty())
                         .map(|run| silt_proto::view::KeptSettings { agent: run.agent.clone(), settings: run.settings.clone() }),
                     computer: self.computer_added(record.id),
+                    labels: logged.labels,
                 }
             })
             .collect();
@@ -307,6 +321,7 @@ impl Core {
             lease: fold.lease,
             last_ms: fold.last_ms,
             cloud: fold.cloud.clone(),
+            labels: fold.labels.clone(),
         }
     }
 

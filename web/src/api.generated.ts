@@ -2467,7 +2467,7 @@ agent: string, start: AgentStart | null,
  */
 unrestored: Array<Unrestored>, };
 
-export type SearchFilters = { repo: string | null, author: string | null, status: ThreadStatus | null, branch: string | null, file: string | null, since: number | null, until: number | null, };
+export type SearchFilters = { repo: string | null, author: string | null, status: ThreadStatus | null, branch: string | null, file: string | null, since: number | null, until: number | null, labels: Array<string>, };
 
 export type SearchResult = { thread: string, kind: string, snippet: string, 
 /**
@@ -2489,7 +2489,11 @@ before_compaction: boolean,
 /**
  * The doc or sheet whose text it's in.
  */
-artifact: string | null, };
+artifact: string | null, 
+/**
+ * The thread's labels (ADR 0221).
+ */
+labels?: { [key in string]: string }, };
 
 export type ShowLine = { "line": "entry", kind: string, text: string, } | { "line": "tool_call", id: string, name: string, input: string, } | { "line": "edits", tool_use_id: string | null, files: Array<FileEdit>, 
 /**
@@ -2569,7 +2573,11 @@ computer: boolean | null,
 /**
  * Title recorded for a new thread immediately via `ConvOp::Title` (ADR 0220).
  */
-title: string | null, };
+title: string | null, 
+/**
+ * Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).
+ */
+labels: Array<[string, string]>, };
 
 export type ChatSettings = { 
 /**
@@ -3440,7 +3448,11 @@ agent_settings: KeptSettings | null,
  * its workspace's rules allow it (ADR 0161); a server never runs
  * agents, so it says no.
  */
-computer: boolean, };
+computer: boolean, 
+/**
+ * Generic key-value labels recorded in the thread's log (ADR 0221).
+ */
+labels?: { [key in string]: string }, };
 
 export type KeptSettings = { 
 /**

@@ -354,6 +354,7 @@ impl Request {
             // A stream of events and headless thread control only the daemon's socket carries.
             | Self::ThreadPrompt { .. }
             | Self::ThreadStatus { .. }
+            | Self::ThreadLabel { .. }
             | Self::ThreadSettle { .. }
             | Self::Events { .. } => Machine,
         }

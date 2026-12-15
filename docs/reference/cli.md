@@ -262,6 +262,7 @@ Start a new thread and its agent from a script or terminal (ADR 0220)
 - `--visibility <VISIBILITY>`: Visibility on the server: private or org
 - `--workspace <WORKSPACE>`: Workspace id (for chats or disambiguation)
 - `--title <TITLE>`: Title to record for the thread immediately
+- `--label <LABELS>`: Label as key=value (repeatable, e.g. --label origin=nuc-triage)
 - `--prompt <PROMPT>`: First prompt text to send once the agent is ready
 - `--prompt-file <PROMPT_FILE>`: Read the first prompt from a file, or `-` for stdin
 - `--plan`: Send the first prompt as Plan first
@@ -298,6 +299,15 @@ Mark a thread as settled (done), or reopen it with --unsettle (ADR 0220)
 
 - `<THREAD>`
 - `--unsettle`: Reopen a settled thread instead of settling it
+- `--json`: Emit machine-readable JSON on stdout
+
+### `silt thread label`
+
+Set or remove key-value labels on a thread (ADR 0221)
+
+- `<THREAD>`
+- `<SET>`: Labels to set as key=value
+- `--remove <REMOVE>`: Label keys to remove (repeatable)
 - `--json`: Emit machine-readable JSON on stdout
 
 ### `silt thread delete`
@@ -941,6 +951,10 @@ Print the folder your themes go in
 List recorded threads, or with --commit the threads and turns that made a commit
 
 - `--commit <COMMIT>`
+- `--label <LABELS>`: Filter by label: key=value or key (repeatable, all must match)
+- `--since <SINCE>`: Only threads active since YYYY-MM-DD or e.g. 7d
+- `--unsettled`: Exclude settled threads
+- `--json`: Emit machine-readable JSON on stdout
 
 ## `silt show`
 
@@ -963,12 +977,13 @@ Show what a thread, or one of its turns, changed
 
 Search conversations: your team's through the server when connected
 
-- `<QUERY>`
+- `<QUERY>`: Words to search for; optional when --label or another filter is given
 - `--repo <REPO>`: Repository, as its normalized origin URL (github.com/org/repo)
 - `--author <AUTHOR>`: The owning user
 - `--status <STATUS>`: active, idle or merged
 - `--branch <BRANCH>`
 - `--file <FILE>`: Threads that changed this file, or anything under this directory
+- `--label <LABELS>`: Filter by label: key=value or key (repeatable, all must match)
 - `--since <SINCE>`: YYYY-MM-DD, or a number of days ago such as 7d
 - `--until <UNTIL>`: YYYY-MM-DD, or a number of days ago such as 7d
 

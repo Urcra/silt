@@ -13,8 +13,8 @@ mod stored;
 pub use blame::{LineOrigin, Origins};
 pub use commits::{ThreadCommit, commits_in};
 pub use delta::{
-    Author, Axis, CommentOp, CommentTarget, Content, ConvOp, Delta, GitOp, MrOp, Op, PageOp, SessionFile, SessionRef, ShapeError,
-    TurnMark,
+    Author, Axis, CommentOp, CommentTarget, Content, ConvOp, Delta, GitOp, MAX_LABELS, MrOp, Op, PageOp, SessionFile, SessionRef,
+    ShapeError, TurnMark, is_valid_label_key, is_valid_label_value, labels_match, parse_label, parse_label_filter,
 };
 pub use family::{
     Applied, Base, BaseText, ChangesRequested, Comment, CommitMark, EndMark, Family, FileApart, FileView, FilesApart,

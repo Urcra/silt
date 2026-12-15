@@ -1622,10 +1622,21 @@ pub fn inbox_read(ids: Vec<i64>, all: bool) -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
-pub fn log() -> Result<(), Exn<CliError>> {
+pub fn log(labels: &[(String, Option<String>)], since: Option<i64>, unsettled: bool, as_json: bool) -> Result<(), Exn<CliError>> {
     ensure_daemon()?;
-    let threads: Vec<ThreadSummary> = call(&Request::Threads)?;
-    print!("{}", render::safe(&render::threads(&threads)));
+    let mut threads: Vec<ThreadSummary> = call(&Request::Threads)?;
+    if !labels.is_empty() || since.is_some() || unsettled {
+        threads.retain(|thread| {
+            silt_log::labels_match(&thread.labels, labels)
+                && since.is_none_or(|since| thread.last_ms >= since)
+                && (!unsettled || !thread.mine.settled)
+        });
+    }
+    if as_json {
+        println!("{}", serde_json::to_string(&threads).unwrap_or_default());
+    } else {
+        print!("{}", render::safe(&render::threads(&threads)));
+    }
     Ok(())
 }
 

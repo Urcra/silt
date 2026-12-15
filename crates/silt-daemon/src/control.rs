@@ -356,7 +356,7 @@ impl Core {
                 thread: Some(thread),
                 clone: None,
                 agent,
-                options: StartOptions { mode, preset: chosen.map(preset).transpose()?, ..StartOptions::default() },
+                options: Box::new(StartOptions { mode, preset: chosen.map(preset).transpose()?, ..StartOptions::default() }),
             },
         })
     }

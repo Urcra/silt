@@ -44,7 +44,7 @@ pub mod view;
 /// until Hand off, told the server after the push naming them (ADR 0146).
 /// 32: a computer's screenshot synced as a stub naming the machine that
 /// keeps it, which every machine must read back as words (ADR 0161).
-pub const PROTOCOL: u32 = 32;
+pub const PROTOCOL: u32 = 33;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 /// The server's version of its threads, sent with each listing: a listing
@@ -810,6 +810,9 @@ pub struct SearchQuery {
     /// Milliseconds since the Unix epoch.
     pub since: Option<i64>,
     pub until: Option<i64>,
+    /// Comma-separated label filters (`key=value` or `key`), AND semantics (ADR 0221).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<String>,
     pub limit: Option<u32>,
 }
 
@@ -826,6 +829,9 @@ pub struct SearchHit {
     /// The doc or sheet whose text it's in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// The thread's labels (ADR 0221).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

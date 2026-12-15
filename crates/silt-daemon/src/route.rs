@@ -257,7 +257,7 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
             to_response(started)
         }
         Request::AcpStart { thread, clone, agent, options } => {
-            to_response(start_agent(agents, files, thread, clone, agent, options).await)
+            to_response(start_agent(agents, files, thread, clone, agent, *options).await)
         }
         Request::ThreadPrompt { thread, text, steer, plan, unsettle, agent } => {
             let outcome = async {
@@ -269,7 +269,7 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
                 match prepared {
                     crate::acp::PreparedPrompt::Done(reply) => Ok::<_, CoreError>(reply),
                     crate::acp::PreparedPrompt::Start { thread, agent, options } => {
-                        let started = start_agent(agents, files, Some(thread), None, agent, options).await?;
+                        let started = start_agent(agents, files, Some(thread), None, agent, *options).await?;
                         Ok(crate::protocol::ThreadPromptReply { thread: started, delivery: "started".to_owned() })
                     }
                 }

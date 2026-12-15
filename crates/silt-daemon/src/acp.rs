@@ -36,7 +36,7 @@ pub(crate) use lifecycle::without_urls;
 /// agent or ready to restart the thread's stopped agent via `start_agent`.
 pub(crate) enum PreparedPrompt {
     Done(crate::protocol::ThreadPromptReply),
-    Start { thread: String, agent: String, options: StartOptions },
+    Start { thread: String, agent: String, options: Box<StartOptions> },
 }
 
 fn run_start_error(run: &AcpRun) -> Option<silt_proto::StartErrorKind> {
@@ -833,6 +833,21 @@ impl Core {
         if options.prompt.is_none() && !options.attachments.is_empty() {
             return Err(CoreError::Invalid("attached files go with the first prompt".into()));
         }
+        if options.labels.len() > silt_log::MAX_LABELS {
+            return Err(CoreError::Invalid(format!("at most {} labels per thread", silt_log::MAX_LABELS)));
+        }
+        for (key, value) in &options.labels {
+            if !silt_log::is_valid_label_key(key) {
+                return Err(CoreError::Invalid(format!(
+                    "invalid label key {key:?}; use 1-32 chars of [a-z0-9._-] starting with [a-z0-9]"
+                )));
+            }
+            if !silt_log::is_valid_label_value(value) {
+                return Err(CoreError::Invalid(format!(
+                    "invalid label value {value:?}; use 1-64 non-whitespace chars without commas"
+                )));
+            }
+        }
         let workspace = self.start_workspace(thread, clone, options.workspace.as_deref())?;
         let chosen = options.preset.is_some();
         let asked = options.preset.or_else(|| match (thread, options.chat) {
@@ -946,6 +961,14 @@ impl Core {
             && let Some(family) = self.threads.get(&thread).map(|record| record.family)
         {
             self.append_conv(family, thread, silt_log::Author::User, silt_log::ConvOp::Title(title.to_owned())).await?;
+        }
+        if !options.labels.is_empty()
+            && let Some(family) = self.threads.get(&thread).map(|record| record.family)
+        {
+            for (key, value) in std::mem::take(&mut options.labels) {
+                self.append_conv(family, thread, silt_log::Author::User, silt_log::ConvOp::Label { key, value: Some(value) })
+                    .await?;
+            }
         }
         let isolated = self.research.role(thread).isolated();
         if let (Place::Clone { clone, .. }, Some(visibility)) = (&place, options.visibility.clone()) {
@@ -2180,8 +2203,60 @@ impl Core {
         let chosen = agent
             .or_else(|| self.agent_runs.get(&thread).filter(|record| !record.agent.is_empty()).map(|record| record.agent.clone()))
             .ok_or_else(|| CoreError::Invalid("no agent has run in this thread yet; pass --agent".into()))?;
-        let options = StartOptions { prompt: Some(text), plan, ..StartOptions::default() };
+        let options = Box::new(StartOptions { prompt: Some(text), plan, ..StartOptions::default() });
         Ok(PreparedPrompt::Start { thread: thread_id, agent: chosen, options })
+    }
+
+    /// Sets and/or removes key-value labels on a thread, returning its resulting
+    /// label map (ADR 0221).
+    pub(crate) async fn thread_label(
+        &mut self,
+        selector: &str,
+        set: Vec<(String, String)>,
+        remove: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
+        let thread = self.find_thread(selector)?;
+        let family = self.threads[&thread].family;
+        for (key, value) in &set {
+            if !silt_log::is_valid_label_key(key) {
+                return Err(CoreError::Invalid(format!(
+                    "invalid label key {key:?}; use 1-32 chars of [a-z0-9._-] starting with [a-z0-9]"
+                )));
+            }
+            if !silt_log::is_valid_label_value(value) {
+                return Err(CoreError::Invalid(format!(
+                    "invalid label value {value:?}; use 1-64 non-whitespace chars without commas"
+                )));
+            }
+        }
+        for key in &remove {
+            if !silt_log::is_valid_label_key(key) {
+                return Err(CoreError::Invalid(format!("invalid label key {key:?}")));
+            }
+        }
+        let mut current = self
+            .thread_summaries()
+            .into_iter()
+            .find(|summary| summary.id == thread.to_string())
+            .map(|summary| summary.labels)
+            .unwrap_or_default();
+        for key in &remove {
+            current.remove(key);
+        }
+        for (key, value) in &set {
+            current.insert(key.clone(), value.clone());
+        }
+        if current.len() > silt_log::MAX_LABELS {
+            return Err(CoreError::Invalid(format!("at most {} labels per thread", silt_log::MAX_LABELS)));
+        }
+        for key in remove {
+            self.append_conv(family, thread, silt_log::Author::User, silt_log::ConvOp::Label { key, value: None }).await?;
+        }
+        for (key, value) in set {
+            self.append_conv(family, thread, silt_log::Author::User, silt_log::ConvOp::Label { key, value: Some(value) }).await?;
+        }
+        self.announce(crate::protocol::BusEvent::Threads);
+        Ok(current)
     }
 
     pub(crate) async fn acp_event(&mut self, thread: ThreadId, run: u64, event: AcpEvent) {

@@ -399,8 +399,21 @@ fn history_tools() -> Value {
         },
         {
             "name": "silt_thread_search",
-            "description": "Search the conversations of every thread on this machine, yours and your team's.",
-            "inputSchema": query(" in all threads")
+            "description": "Search the conversations of every thread on this machine, yours and your team's. Omit query when filtering by labels or dates (e.g. labels: [\"origin=nuc-watcher\"], since: \"7d\").",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Words to look for in all threads; optional when labels or dates are given"},
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Label filters (key=value or key), all must match"
+                    },
+                    "since": {"type": "string", "description": "Only threads active since YYYY-MM-DD or e.g. 7d"},
+                    "until": {"type": "string", "description": "Only threads active up to YYYY-MM-DD or e.g. 1d"},
+                    "limit": {"type": "integer"}
+                }
+            }
         },
         {
             "name": "silt_fork_read",

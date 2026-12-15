@@ -153,6 +153,7 @@ pub(crate) struct NewThread {
     pub(crate) visibility: Option<Visibility>,
     pub(crate) workspace: Option<String>,
     pub(crate) title: Option<String>,
+    pub(crate) labels: Vec<(String, String)>,
     pub(crate) prompt: Option<String>,
     pub(crate) prompt_file: Option<PathBuf>,
     pub(crate) plan: bool,
@@ -185,9 +186,10 @@ pub(crate) fn new(args: NewThread) -> Result<(), Exn<CliError>> {
         chat: args.chat,
         workspace: args.workspace,
         title: args.title,
+        labels: args.labels,
         ..StartOptions::default()
     };
-    let request = Request::AcpStart { thread: None, clone, agent: args.agent, options };
+    let request = Request::AcpStart { thread: None, clone, agent: args.agent, options: Box::new(options) };
     let thread_id: String = match commands::call(&request) {
         Ok(id) => id,
         Err(error) => {
@@ -445,6 +447,24 @@ pub(crate) fn settle(thread: String, unsettle: bool, as_json: bool) -> Result<()
         println!("thread {thread} settled");
     } else {
         println!("thread {thread} unsettled");
+    }
+    Ok(())
+}
+
+pub(crate) fn label(thread: String, set: Vec<(String, String)>, remove: Vec<String>, as_json: bool) -> Result<(), Exn<CliError>> {
+    if set.is_empty() && remove.is_empty() {
+        return Err(commands::fail("give at least one <key>=<value> label or --remove <key>"));
+    }
+    commands::ensure_daemon()?;
+    let labels: std::collections::BTreeMap<String, String> =
+        commands::call(&Request::ThreadLabel { thread: thread.clone(), set, remove })?;
+    if as_json {
+        println!("{}", json!({ "thread": thread, "labels": labels }));
+    } else if labels.is_empty() {
+        println!("{thread}  (no labels)");
+    } else {
+        let pairs: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        println!("{thread}  {}", pairs.join(" "));
     }
     Ok(())
 }

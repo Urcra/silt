@@ -245,3 +245,107 @@ fn agent_settles_its_own_thread_via_mcp_and_syncs_to_other_device() {
         other.daemon_log()
     );
 }
+
+#[test]
+fn thread_labels_filter_in_log_search_and_sync_across_devices() {
+    let world = world();
+    let laptop = &world.laptop;
+    let other = &world.other;
+    let clone = laptop.repo.to_string_lossy().into_owned();
+
+    let watcher = run_silt(
+        laptop,
+        &[
+            "thread",
+            "new",
+            "--clone",
+            &clone,
+            "--agent",
+            "v1",
+            "--preset",
+            "full",
+            "--title",
+            "Daily watcher",
+            "--label",
+            "origin=nuc-watcher",
+            "--label",
+            "day=2026-12-15",
+            "--prompt",
+            "Which model",
+            "--print-id",
+        ],
+        None,
+    );
+    assert!(watcher.status.success(), "watcher failed: {}", String::from_utf8_lossy(&watcher.stderr));
+    let watcher_id = String::from_utf8_lossy(&watcher.stdout).trim().to_owned();
+
+    let triage = run_silt(
+        laptop,
+        &[
+            "thread",
+            "new",
+            "--clone",
+            &clone,
+            "--agent",
+            "v1",
+            "--preset",
+            "full",
+            "--title",
+            "Storage full",
+            "--label",
+            "origin=nuc-triage",
+            "--label",
+            "key=storage",
+            "--prompt",
+            "Which model",
+            "--print-id",
+        ],
+        None,
+    );
+    assert!(triage.status.success(), "triage failed: {}", String::from_utf8_lossy(&triage.stderr));
+    let triage_id = String::from_utf8_lossy(&triage.stdout).trim().to_owned();
+
+    // Mutate labels with `silt thread label`.
+    let labeled = run_silt(laptop, &["thread", "label", &triage_id, "severity=high", "--json"], None);
+    assert!(labeled.status.success(), "label add failed: {}", String::from_utf8_lossy(&labeled.stderr));
+    let labeled_json: serde_json::Value = serde_json::from_slice(&labeled.stdout).expect("label json");
+    assert_eq!(labeled_json["labels"]["severity"], "high");
+
+    let removed = run_silt(laptop, &["thread", "label", &triage_id, "--remove", "severity", "--json"], None);
+    assert!(removed.status.success());
+    let removed_json: serde_json::Value = serde_json::from_slice(&removed.stdout).expect("remove json");
+    assert!(removed_json["labels"].get("severity").is_none());
+
+    // Filter via `silt log --label ... --unsettled --json`.
+    let log_out =
+        run_silt(laptop, &["log", "--label", "origin=nuc-triage", "--label", "key=storage", "--unsettled", "--json"], None);
+    assert!(log_out.status.success(), "log failed: {}", String::from_utf8_lossy(&log_out.stderr));
+    let listed: Vec<serde_json::Value> = serde_json::from_slice(&log_out.stdout).expect("log json");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"].as_str(), Some(triage_id.as_str()));
+    assert_eq!(listed[0]["labels"]["origin"], "nuc-triage");
+    assert_eq!(listed[0]["labels"]["key"], "storage");
+
+    // Settle triage -> excluded by --unsettled.
+    assert!(run_silt(laptop, &["thread", "settle", &triage_id], None).status.success());
+    let after_settle =
+        run_silt(laptop, &["log", "--label", "origin=nuc-triage", "--label", "key=storage", "--unsettled", "--json"], None);
+    let listed_after: Vec<serde_json::Value> = serde_json::from_slice(&after_settle.stdout).expect("log json");
+    assert!(listed_after.is_empty(), "settled thread should be excluded by --unsettled");
+
+    // Wait for labels to sync to the server and be searchable from the other device with no text query!
+    assert!(
+        eventually(|| {
+            let out = run_silt(other, &["search", "--label", "origin=nuc-watcher", "--since", "7d"], None);
+            if !out.status.success() {
+                return false;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains(&watcher_id[watcher_id.len() - 12..]) && !stdout.contains(&triage_id[triage_id.len() - 12..])
+        }),
+        "other machine did not find watcher thread via label-only search\nlaptop:\n{}\nother:\n{}",
+        laptop.daemon_log(),
+        other.daemon_log()
+    );
+}
+
