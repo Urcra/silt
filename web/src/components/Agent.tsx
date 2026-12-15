@@ -47,6 +47,7 @@ import { ChipSelect } from './ChipSelect'
 import { ComposerBox, RoundButton } from './Composer'
 import { LargeScanCard } from './LargeScan'
 import { DeepResearchChip } from './DeepResearchChip'
+import { isChat } from '../chats'
 import { type DeepResearchConfig, defaultDeepResearchConfig } from '../research'
 import { Markdown, StreamingMarkdown } from './Markdown'
 import { PromptQueue } from './Queue'
@@ -725,6 +726,7 @@ export function AgentDock({
   const workspaces = useQuery({ queryKey: keys.workspaces, queryFn: api.workspaces, enabled: !hosted() })
   const summary = threads.data?.find((candidate) => candidate.id === thread)
   const workspace = summary ? workspaceOf(workspaces.data, summary.repo, summary.workspace) : undefined
+  const hasRepo = !isChat(summary?.repo)
   const live = status !== null && running(status.state)
   // Stopped, the daemon still has the agent the thread ran and how it left it, until the daemon restarts.
   const stopped = !live && status?.agent_id ? status : null
@@ -1011,22 +1013,7 @@ export function AgentDock({
     </>
   )
 
-  const below = (
-    <>
-      {deepResearch && (
-        <div className="mb-1.5 flex items-center">
-          <DeepResearchChip
-            config={deepResearch}
-            onChange={setDeepResearch}
-            onRemove={() => setDeepResearch(null)}
-            hasRepo
-            workspace={workspace}
-          />
-        </div>
-      )}
-      <AttachedFiles files={attached} onRemove={remove} />
-    </>
-  )
+  const below = <AttachedFiles files={attached} onRemove={remove} />
   const attachable = (live || startable) && !hosted()
   const attach = (files: File[], pasted = false) => act(add(files, pasted))
 
@@ -1039,6 +1026,15 @@ export function AgentDock({
     <>
       {/* The same row as New thread's: Silt's sandbox (ADR 0140), which agent, the permissions with its own modes, then
           its model and settings (ADR 0118). Another agent here takes the thread over. */}
+      {deepResearch && (
+        <DeepResearchChip
+          config={deepResearch}
+          onChange={setDeepResearch}
+          onRemove={() => setDeepResearch(null)}
+          hasRepo={hasRepo}
+          workspace={workspace}
+        />
+      )}
       {!elsewhere && (live || agents.length > 0) && (
         <SandboxChip
           workspace={workspace}
@@ -1205,21 +1201,23 @@ export function AgentDock({
         voice={!hosted() && { thread }}
         suggestion={live && ready(status) ? (status.suggestion ?? undefined) : undefined}
         placeholder={
-          !live
-            ? startable
-              ? 'Ask for the next step; sending starts the agent'
-              : 'Draft the next prompt; everyone here sees it'
-            : status.state === 'awaiting_input'
-              ? 'Or say what to change in the plan'
-              : status.sign_in
-                ? 'Sign in above; a prompt waits for it'
-                : (status.questions?.length ?? 0) > 0
-                  ? 'Answer above, or steer it'
-                  : turning
-                    ? narrow
-                      ? 'Steer, or queue a prompt'
-                      : 'Steer it now, or queue a prompt for when this turn ends'
-                    : `Ask ${status.agent}, or attach files for context`
+          deepResearch
+            ? 'Ask a question to research; sending starts the run'
+            : !live
+              ? startable
+                ? 'Ask for the next step; sending starts the agent'
+                : 'Draft the next prompt; everyone here sees it'
+              : status.state === 'awaiting_input'
+                ? 'Or say what to change in the plan'
+                : status.sign_in
+                  ? 'Sign in above; a prompt waits for it'
+                  : (status.questions?.length ?? 0) > 0
+                    ? 'Answer above, or steer it'
+                    : turning
+                      ? narrow
+                        ? 'Steer, or queue a prompt'
+                        : 'Steer it now, or queue a prompt for when this turn ends'
+                      : `Ask ${status.agent}, or attach files for context`
         }
         above={above}
         below={below}
@@ -1241,7 +1239,7 @@ export function AgentDock({
                   checked: Boolean(deepResearch),
                   onSelect: () =>
                     setDeepResearch((cur) =>
-                      cur ? null : defaultDeepResearchConfig(true, Boolean(workspace?.effective.local_only)),
+                      cur ? null : defaultDeepResearchConfig(hasRepo, Boolean(workspace?.effective.local_only)),
                     ),
                 },
               ]),

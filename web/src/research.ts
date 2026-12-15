@@ -27,15 +27,25 @@ export function runsOfThread(runs: ResearchRunView[], thread: string): ResearchR
   return runs.filter((run) => run.thread === thread)
 }
 
-/** Set of child worker thread IDs across all runs, so the sidebar can fold them under their parent thread. */
-export function researchWorkerThreads(runs: ResearchRunView[]): Map<string, { run: ResearchRunView; workerId: string }> {
-  const map = new Map<string, { run: ResearchRunView; workerId: string }>()
+/** The runs' own threads: their workers', planners', writers' and critics', which lists leave to the run's card. */
+export function researchOwnThreads(runs: ResearchRunView[]): Set<string> {
+  const own = new Set<string>()
   for (const run of runs) {
-    for (const worker of run.workers) {
-      if (worker.thread) map.set(worker.thread, { run, workerId: worker.id })
-    }
+    for (const worker of run.workers) if (worker.thread) own.add(worker.thread)
+    for (const thread of run.stage_threads ?? []) own.add(thread)
   }
-  return map
+  return own
+}
+
+/**
+ * The runs whose cards a thread's conversation ends with: those still going or waiting, and one that ended since the
+ * last thing said. An older one is in the conversation already, as its report's card.
+ */
+export function runsToShow(runs: ResearchRunView[], lastSaidMs: number): ResearchRunView[] {
+  return runs.filter((run) => {
+    if (isResearchActive(run.stage) || run.stage === 'awaiting_plan') return true
+    return (run.ended_ms ?? run.started_ms) >= lastSaidMs
+  })
 }
 
 export function isResearchActive(stage: ResearchStage): boolean {
@@ -56,11 +66,26 @@ export function effortLabel(effort: Effort): string {
 export function effortHint(effort: Effort): string {
   switch (effort) {
     case 'quick':
-      return '1–2 workers · deterministic checks'
+      return '1–2 sub-questions; its links and quotes are checked. A few minutes.'
     case 'standard':
-      return '3–5 workers · counter-evidence + Critic'
+      return '3–5 sub-questions, one looking for counter-evidence; a second agent checks each claim.'
     case 'thorough':
-      return '6–8 workers · deep cross-model audit'
+      return '6–8 sub-questions and the same checks. Takes the longest and the most tokens.'
+  }
+}
+
+export function scopeHint(scope: SourceScope): string {
+  switch (scope) {
+    case 'web':
+      return 'Public pages, fetched and kept by Silt.'
+    case 'repo':
+      return "This thread's checkout, read offline."
+    case 'attachments':
+      return "The files in this chat's folder, read offline."
+    case 'past_reports':
+      return 'Reports already made in this workspace, for the plan.'
+    case 'plugins':
+      return 'The search plugin the workspace chose.'
   }
 }
 
@@ -69,9 +94,9 @@ export function scopeLabel(scope: SourceScope): string {
     case 'web':
       return 'Web'
     case 'repo':
-      return 'Repo'
+      return 'Repository'
     case 'attachments':
-      return 'Attachments'
+      return 'Attached files'
     case 'past_reports':
       return 'Past reports'
     case 'plugins':
@@ -251,7 +276,6 @@ export interface DeepResearchConfig {
 export function defaultDeepResearchConfig(hasRepo: boolean, offline: boolean): DeepResearchConfig {
   const sources: SourceScope[] = []
   if (!offline) sources.push('web')
-  if (hasRepo) sources.push('repo')
-  sources.push('attachments', 'past_reports')
+  sources.push(hasRepo ? 'repo' : 'attachments', 'past_reports')
   return { effort: 'standard', sources, reviewPlan: true }
 }

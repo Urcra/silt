@@ -214,24 +214,18 @@ export function NewChat() {
             onFiles={attach}
             onRefused={setError}
             commands={seen?.commands}
-            below={
-              <>
-                {deepResearch && (
-                  <div className="mb-1.5 flex items-center">
-                    <DeepResearchChip
-                      config={deepResearch}
-                      onChange={setDeepResearch}
-                      onRemove={() => setDeepResearch(null)}
-                      hasRepo={false}
-                      workspace={workspace}
-                    />
-                  </div>
-                )}
-                <AttachedFiles files={attached} onRemove={remove} />
-              </>
-            }
+            below={<AttachedFiles files={attached} onRemove={remove} />}
             tools={
               <>
+                {deepResearch && (
+                  <DeepResearchChip
+                    config={deepResearch}
+                    onChange={setDeepResearch}
+                    onRemove={() => setDeepResearch(null)}
+                    hasRepo={false}
+                    workspace={workspace}
+                  />
+                )}
                 {agents.length > 0 && (
                   <SandboxChip
                     scope="chat"

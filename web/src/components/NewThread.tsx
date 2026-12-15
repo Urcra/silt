@@ -1015,27 +1015,19 @@ export function NewThread() {
             onRefused={setError}
             commands={chosenWhere === 'cloud' ? undefined : seen?.commands}
             voice={!hosted() && { workspace: workspace?.workspace.id }}
-            below={
-              chosenWhere !== 'cloud' && (
-                <>
-                  {deepResearch && (
-                    <div className="mb-1.5 flex items-center">
-                      <DeepResearchChip
-                        config={deepResearch}
-                        onChange={setDeepResearch}
-                        onRemove={() => setDeepResearch(null)}
-                        hasRepo
-                        workspace={workspace}
-                      />
-                    </div>
-                  )}
-                  <AttachedFiles files={attached} onRemove={remove} />
-                </>
-              )
-            }
+            below={chosenWhere !== 'cloud' && <AttachedFiles files={attached} onRemove={remove} />}
             tools={
               chosenWhere !== 'cloud' && (
                 <>
+                  {deepResearch && (
+                    <DeepResearchChip
+                      config={deepResearch}
+                      onChange={setDeepResearch}
+                      onRemove={() => setDeepResearch(null)}
+                      hasRepo
+                      workspace={workspace}
+                    />
+                  )}
                   {agents.length > 0 && (
                     <SandboxChip
                       workspace={workspace}
