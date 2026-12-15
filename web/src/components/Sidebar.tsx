@@ -962,7 +962,10 @@ export const Sidebar = memo(function Sidebar() {
   const machines = useAllMachines(threads.data ?? [])
   const researchRuns = useResearchRuns()
   const workerIds = researchOwnThreads(researchRuns)
-  const awaitingPlanThreads = new Set(researchRuns.filter((run) => run.stage === 'awaiting_plan').map((run) => run.thread))
+  // A run waits on the person at its plan, and while one of its agents needs signing in.
+  const awaitingPlanThreads = new Set(
+    researchRuns.filter((run) => run.stage === 'awaiting_plan' || run.sign_in_thread).map((run) => run.thread),
+  )
   // Hide isolated deep-research worker threads from top-level lists; their parent card links to each worker.
   const mine = machines.threads.filter((thread) => shown(thread) && !workerIds.has(thread.id))
   const grouped = sections(mine, now)

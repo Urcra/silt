@@ -44,7 +44,14 @@ import { type Backend, newThreadOn, useBackends, useListings, useMachinesView } 
 import { countsOf, machineName } from '../elsewhere'
 import { ComposerBox } from './Composer'
 import { DeepResearchChip } from './DeepResearchChip'
-import { type DeepResearchConfig, defaultDeepResearchConfig } from '../research'
+import {
+  type DeepResearchConfig,
+  NO_QUESTION,
+  defaultDeepResearchConfig,
+  researchItem,
+  researchOwnThreads,
+  useResearchRuns,
+} from '../research'
 import { Page } from './Page'
 import { CloneHere } from './Projects'
 import { ThreadMark } from './ThreadMark'
@@ -633,8 +640,10 @@ function pickUpSays(thread: ThreadSummary): string {
 function PickUp({ repo, drafts, onDraft }: { repo: string; drafts: Draft[]; onDraft: (draft: Draft) => void }) {
   const now = useNow()
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
+  // A research run's own threads are picked up from its card, not here.
+  const ofRuns = researchOwnThreads(useResearchRuns())
   const recent = (threads.data ?? [])
-    .filter((thread) => thread.repo === repo && !thread.mine.settled && !thread.merged)
+    .filter((thread) => thread.repo === repo && !thread.mine.settled && !thread.merged && !ofRuns.has(thread.id))
     .sort(byActivity)
     .slice(0, 4)
   const mine = drafts.filter((draft) => !draft.project || draft.project === repo)
@@ -866,7 +875,7 @@ export function NewThread() {
     if (!agent || !project) return
     if (deepResearch) {
       if (!prompt.trim()) {
-        setError('Enter a research question to start Deep Research.')
+        setError(NO_QUESTION)
         return
       }
       setStarting(true)
@@ -1100,15 +1109,11 @@ export function NewThread() {
               ...(chosenWhere === 'cloud'
                 ? []
                 : [
-                    {
-                      label: 'Deep research',
-                      icon: 'compass' as const,
-                      checked: Boolean(deepResearch),
-                      onSelect: () =>
-                        setDeepResearch((cur) =>
-                          cur ? null : defaultDeepResearchConfig(true, Boolean(workspace?.effective.local_only)),
-                        ),
-                    },
+                    ...researchItem(Boolean(deepResearch), () =>
+                      setDeepResearch((on) =>
+                        on ? null : defaultDeepResearchConfig(true, Boolean(workspace?.effective.local_only)),
+                      ),
+                    ),
                     {
                       label: 'Start in the background',
                       icon: 'clock' as const,

@@ -29,8 +29,10 @@ Deep research (ADR 0164) was built without ever being run on a real machine. Run
 - **The writer is shown the report's shape** by example, and asked once more when what it sent doesn't fit, saying why. Only then is its text made a report as prose.
 - **A report is never lost to an artifact's limits:** its title, summary and note are cut to fit. Recorded in a thread no agent has run in, it goes under a session of ACP's kind, which every reader knows. A run that failed after its workers finished offers to write the report again from what they found.
 - **A report names its verifier only once its verdicts are in.**
-- **The pill is a chip in the composer's own row,** beside the sandbox and agent chips and drawn as they are, with its × beside it. Its panel is a popover like theirs: effort, sources, review plan first, and what reads the web. Plugins and, in a project, attached files are not offered as sources, as nothing reads them.
-- **The run's card ends the conversation while it matters:** while the run goes or waits, and once ended until something is said after it. Then the report's own card is what the conversation keeps. The strip over the composer is gone, as it repeated the card beside it.
+- **The pill is a chip in the composer's own row,** beside the sandbox and agent chips and drawn as they are, with its × beside it. Its panel is a popover like theirs: effort, sources, review plan first, and whether this machine can sandbox what reads the web. Plugins and, in a project, attached files are not offered as sources, as nothing reads them.
+- **The + menu's item stays as it was,** checked while the next prompt is a research question; picked again, or with the chip's ×, the prompt is an ordinary one.
+- **The run's card ends the conversation while it matters:** while the run goes or waits, and once ended until something is said after it. Done, it folds to a line with the report's checks and **Open report**, as the report's own card above it names the report; how the run went unfolds. The strip over the composer is gone, as it repeated the card beside it.
+- **A run that waits on the person says so as a plan does:** its card takes the amber border and its thread is in Needs you, for a plan to approve and for an agent to sign in.
 
 ## Consequences
 - A run reaches its report on a real machine: checked with Claude Code planning, investigating on the web and in the repository, and writing, and Antigravity verifying.

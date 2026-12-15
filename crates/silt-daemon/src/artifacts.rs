@@ -327,6 +327,11 @@ impl Core {
         report_json: String,
         note: Option<String>,
     ) -> Result<ArtifactPut, CoreError> {
+        // A report the thread's history doesn't hold, as one an earlier build
+        // recorded where nothing reads it, is made anew rather than refused.
+        let existing_id = existing_id.filter(|id| {
+            self.history_entries(thread).iter().any(|(_, entry)| entry.artifact.as_ref().is_some_and(|kept| &kept.id == id))
+        });
         let reference = if let Some((session_id, _)) = self.acp_run_place(thread)
             && let Some(session) = self.session_mut(&session_id)
         {

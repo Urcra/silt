@@ -10,6 +10,7 @@ import {
 } from './api'
 import { keys } from './query'
 import { hosted } from './served'
+import type { MenuItem } from './ui'
 
 /** All deep research runs known to this daemon; empty in hosted mode. */
 export function useResearchRuns(): ResearchRunView[] {
@@ -66,26 +67,26 @@ export function effortLabel(effort: Effort): string {
 export function effortHint(effort: Effort): string {
   switch (effort) {
     case 'quick':
-      return '1–2 sub-questions; its links and quotes are checked. A few minutes.'
+      return '1–2 sub-questions, links and quotes checked'
     case 'standard':
-      return '3–5 sub-questions, one looking for counter-evidence; a second agent checks each claim.'
+      return '3–5 sub-questions, claims checked by a second agent'
     case 'thorough':
-      return '6–8 sub-questions and the same checks. Takes the longest and the most tokens.'
+      return '6–8 sub-questions, the same checks'
   }
 }
 
 export function scopeHint(scope: SourceScope): string {
   switch (scope) {
     case 'web':
-      return 'Public pages, fetched and kept by Silt.'
+      return 'public pages'
     case 'repo':
-      return "This thread's checkout, read offline."
+      return "this thread's checkout"
     case 'attachments':
-      return "The files in this chat's folder, read offline."
+      return "the files in this chat's folder"
     case 'past_reports':
-      return 'Reports already made in this workspace, for the plan.'
+      return 'earlier reports here, for the plan'
     case 'plugins':
-      return 'The search plugin the workspace chose.'
+      return "the workspace's search plugin"
   }
 }
 
@@ -271,6 +272,23 @@ export interface DeepResearchConfig {
   effort: Effort
   sources: SourceScope[]
   reviewPlan: boolean
+}
+
+/** What a composer says when a research question is sent empty. */
+export const NO_QUESTION = 'Type the question to research first.'
+
+/** +'s item that makes the next prompt a research question, checked while it is one; picked again, it's ordinary again. */
+export function researchItem(added: boolean, onToggle: () => void): MenuItem[] {
+  if (hosted()) return []
+  return [
+    {
+      label: 'Deep research',
+      icon: 'compass',
+      checked: added,
+      title: 'Plans your next prompt as sub-questions, investigates them in parallel and writes one report',
+      onSelect: onToggle,
+    },
+  ]
 }
 
 export function defaultDeepResearchConfig(hasRepo: boolean, offline: boolean): DeepResearchConfig {

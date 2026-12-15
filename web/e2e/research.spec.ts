@@ -57,6 +57,9 @@ test("Deep research is added from the + menu, as a chip in the composer's own ro
   await panel.getByRole('checkbox', { name: 'Web' }).uncheck()
   await panel.getByRole('checkbox', { name: 'Past reports' }).uncheck()
   await expect(panel.getByRole('checkbox', { name: 'Repository' })).toBeDisabled()
+  // The panel opens clear of its chip, which says what was chosen.
+  const [chipBox, panelBox] = [await chip.boundingBox(), await panel.boundingBox()]
+  expect(panelBox!.y + panelBox!.height).toBeLessThanOrEqual(chipBox!.y)
   await page.keyboard.press('Escape')
   await expect(panel).toBeHidden()
 
@@ -99,6 +102,9 @@ test('a research question is planned, investigated and written up as a report th
 
   const card = page.getByTestId('research-progress-card')
   await expect(card).toHaveAttribute('data-stage', 'done')
+  // Done, the report's own card names it; how the run went unfolds.
+  await expect(card.getByRole('list', { name: 'Workers' })).toHaveCount(0)
+  await card.getByRole('button', { name: 'How the run went' }).click()
   await expect(card.getByRole('list', { name: 'Workers' }).getByRole('listitem')).toHaveCount(1)
   // Its workers' and writer's threads stay under the run, out of the lists.
   await expect(page.getByRole('navigation', { name: 'projects' }).getByText(/^Research/)).toHaveCount(0)
@@ -107,7 +113,8 @@ test('a research question is planned, investigated and written up as a report th
   await expect(page.getByTestId('report-view')).toBeVisible()
   await expect(page.getByTestId('report-view')).toContainText('How does this repository start up?')
 
-  // Said after, the run's card gives way to the report's own in the conversation.
+  // The report is the thread's own artifact, there after a reload with no agent ever run in the thread.
   await page.reload()
+  await expect(page.getByText(/Report · v1/).first()).toBeVisible()
   await expect(page.getByTestId('research-progress-card')).toBeVisible()
 })

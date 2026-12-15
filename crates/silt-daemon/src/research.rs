@@ -492,7 +492,7 @@ fn default_fallback_plan(question: &str, sources: &[SourceScope], effort: Effort
     ResearchPlan {
         refined_question: question.trim().to_owned(),
         sub_questions,
-        notes: Some("Fallback plan generated after scoping turn.".into()),
+        notes: Some("The planner sent no plan that could be read, so this is a plain one: edit it, or ask for another.".into()),
         related_reports: Vec::new(),
     }
 }
@@ -867,6 +867,8 @@ impl Core {
         if let Some(run) = self.research.get_mut(run_id) {
             run.stage_threads.push(target_thread.to_string());
         }
+        // Kept at once: a daemon stopped mid-stage still knows the thread as the run's.
+        self.research.save_run(&self.data_dir, run_id);
         if let Some(internal) = self.research.internal.get_mut(run_id) {
             match role {
                 StageRole::Planner | StageRole::Writer => internal.lead_thread = Some(target_thread),
@@ -1896,7 +1898,7 @@ impl Core {
                 report.title.clone(),
                 report.summary.clone(),
                 report_json,
-                Some("Synthesized report (deterministic checks complete)".into()),
+                Some("Written, its links and quotes checked".into()),
             )
             .await
         {
@@ -1996,7 +1998,7 @@ impl Core {
                     report.title.clone(),
                     report.summary.clone(),
                     report_json,
-                    Some(format!("Verified report ({}/{} claims verified)", stats.verified, stats.total_claims)),
+                    Some(format!("Checked by a second agent: {} of {} claims verified", stats.verified, stats.total_claims)),
                 )
                 .await
             && let Some(r) = self.research.get_mut(run_id)

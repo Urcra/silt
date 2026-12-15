@@ -10,7 +10,7 @@ In New chat, New thread or any thread, open the composer's **+** menu and pick *
 
 Then type your question and send it. The chip's × makes the prompt an ordinary one again. From the terminal, `silt research "<question>"` does the same.
 
-The run shows as a card at the end of the thread. Its planner, workers, writer and checking agent each work in a thread of their own, so your thread holds the card and none of their prompts; **Open its thread** on a worker's row shows what it did.
+The run shows as a card at the end of the thread. Its planner, workers, writer and checking agent each work in a thread of their own, so your thread holds the card and none of their prompts; **Open thread** on a worker's row shows what it did. Once the run is done the card folds to a line, and **How the run went** unfolds it.
 
 With **Review plan first**, the run stops at its plan: you can edit, turn off or add sub-questions, change the effort, or ask for another plan, then **Start research**. Workers show in the card as they go; what you type in its steering box reaches them, **Synthesize now** writes the report with what they found so far, and **Stop** ends the run.
 

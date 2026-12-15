@@ -8,8 +8,9 @@ import { Button, Dot, Icon, Input, Pill, SectionLabel, Select, Spinner, Tag, but
 
 const STAGES = ['Plan', 'Investigate', 'Synthesize', 'Verify'] as const
 
-function stageIndex(stage: ResearchRunView['stage']): number {
-  switch (stage) {
+/** How many of the stages are behind the run; one that failed or was stopped keeps those it got through. */
+function stagesDone(run: ResearchRunView): number {
+  switch (run.stage) {
     case 'scoping':
     case 'awaiting_plan':
       return 0
@@ -21,8 +22,12 @@ function stageIndex(stage: ResearchRunView['stage']): number {
       return 3
     case 'done':
       return 4
-    default:
-      return 1
+    case 'failed':
+    case 'stopped': {
+      if (run.report_artifact_id) return 3
+      if (run.workers.length === 0) return 0
+      return run.workers.every((worker) => worker.state === 'done') ? 2 : 1
+    }
   }
 }
 
@@ -43,8 +48,14 @@ function isolationBadge(
     case 'local_offline':
       return sandboxed
         ? { label: 'Your files · offline', icon: 'lock', tone: 'text-fg-2' }
-        : { label: 'Your files · no sandbox', icon: 'folder', tone: 'text-fg-2' }
+        : { label: 'Your files', icon: 'folder', tone: 'text-fg-2' }
   }
+}
+
+/** Whose sign-in the run waits for: the agent of the thread that asked. */
+function waitsOn(run: ResearchRunView): string {
+  if (run.workers.some((worker) => worker.thread === run.sign_in_thread)) return run.worker_agent_name
+  return run.stage === 'verifying' ? (run.verifier_agent_name ?? run.lead_agent_name) : run.lead_agent_name
 }
 
 function workerDotTone(state: WorkerView['state']): 'ok' | 'accent' | 'danger' | 'idle' {
@@ -99,6 +110,8 @@ function useRunChange(): [boolean, (change: () => Promise<unknown>) => void] {
 }
 
 const CARD = 'flex flex-col gap-3 rounded-md border bg-elevated px-3.5 py-3'
+/** A row inside a card: outlined as well as filled, as the fill alone is the card's own in the dark theme. */
+const ROW = 'rounded-md border border-line-subtle bg-surface-1'
 
 /** A run's card at the end of its thread's conversation, in each state it goes through (ADR 0164). */
 export function ResearchRunCard({
@@ -136,8 +149,8 @@ function SignInWaits({ run }: { run: ResearchRunView }) {
       <span className="flex min-w-0 flex-1 basis-64 items-start gap-2">
         <Icon name="alert" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn-fg" />
         <span>
-          An agent of this run needs you to sign in{sandboxed ? " for Silt's sandbox, which hides the sign-in it has" : ''}. Its
-          part waits, and goes on once you have; signing in once serves the others.
+          {waitsOn(run)} needs signing in{sandboxed ? " inside Silt's sandbox, which hides the sign-in it has" : ''}. Its part of
+          the run waits; one sign-in serves all of them.
         </span>
       </span>
       <Link to="/t/$id" params={{ id: run.sign_in_thread }} className={buttonClass('primary', 'sm')}>
@@ -150,7 +163,11 @@ function SignInWaits({ run }: { run: ResearchRunView }) {
 function ScopingCard({ run }: { run: ResearchRunView }) {
   const [busy, change] = useRunChange()
   return (
-    <section data-testid="research-scoping-card" aria-label="Drafting research plan" className={cx(CARD, 'border-line')}>
+    <section
+      data-testid="research-scoping-card"
+      aria-label="Drafting research plan"
+      className={cx(CARD, run.sign_in_thread ? 'border-warn' : 'border-line')}
+    >
       <div className="flex items-start justify-between gap-3">
         <Asked run={run}>
           <Spinner className="h-3.5 w-3.5 shrink-0 text-accent-fg" />
@@ -228,7 +245,7 @@ function PlanApprovalCard({
     <section data-testid="research-plan-card" aria-label="Research plan to approve" className={cx(CARD, 'border-warn')}>
       <Asked run={run}>
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
-        Research plan to approve · nothing is investigated until you start it
+        Deep research · plan to approve · nothing is investigated until you start it
       </Asked>
       {run.plan?.notes && <p className="m-0 text-xs text-fg-2">{run.plan.notes}</p>}
       <div className="flex flex-wrap items-center gap-1.5">
@@ -238,15 +255,17 @@ function PlanApprovalCard({
       </div>
 
       {related.length > 0 && (
-        <div className="flex flex-col gap-1 rounded-md bg-surface-1 px-2.5 py-2 text-xs">
+        <div className="flex flex-col gap-1.5 text-xs">
           <SectionLabel>Past reports on this</SectionLabel>
           {related.map((rel) => (
-            <div key={rel.artifact_id} className="flex items-center justify-between gap-2">
+            <div key={rel.artifact_id} className={cx(ROW, 'flex items-center justify-between gap-2 px-2.5 py-1.5')}>
               <span className="truncate text-fg-1">{rel.title}</span>
               <span className="flex shrink-0 items-center gap-2 font-mono text-2xs text-fg-3">
-                <span>
-                  {rel.verified_claims}/{rel.total_claims} verified
-                </span>
+                {rel.total_claims > 0 && (
+                  <span>
+                    {rel.verified_claims}/{rel.total_claims} verified
+                  </span>
+                )}
                 {rel.thread === run.thread && onOpenArtifact ? (
                   <button
                     type="button"
@@ -257,7 +276,7 @@ function PlanApprovalCard({
                   </button>
                 ) : (
                   <Link to="/t/$id" params={{ id: rel.thread }} className="text-accent-fg hover:underline">
-                    View thread
+                    Open thread
                   </Link>
                 )}
               </span>
@@ -314,10 +333,7 @@ function PlanApprovalCard({
         <SectionLabel aside={<span className="text-fg-3">{enabledCount} to investigate</span>}>Sub-questions</SectionLabel>
         <ul className="m-0 flex list-none flex-col gap-1 p-0">
           {questions.map((sq, idx) => (
-            <li
-              key={sq.id}
-              className={cx('flex items-start gap-2 rounded-md bg-surface-1 px-2.5 py-2 text-sm', !sq.enabled && 'opacity-55')}
-            >
+            <li key={sq.id} className={cx(ROW, 'flex items-start gap-2 px-2.5 py-2 text-sm', !sq.enabled && 'opacity-55')}>
               <input
                 type="checkbox"
                 aria-label={`Include sub-question ${idx + 1}`}
@@ -337,7 +353,7 @@ function PlanApprovalCard({
                   {sq.sources.map((scope) => (
                     <Tag key={scope}>{scopeLabel(scope)}</Tag>
                   ))}
-                  {sq.counter_check && <Tag tone="warn">Counter-evidence</Tag>}
+                  {sq.counter_check && <Tag tone="warn">Looks for counter-evidence</Tag>}
                 </div>
               </div>
               <button
@@ -375,7 +391,7 @@ function PlanApprovalCard({
       <div className="flex gap-1.5">
         <Input
           aria-label="Ask to revise plan"
-          placeholder="Or say what to change, and the plan is drafted again"
+          placeholder="Or say what to change"
           value={reviseNote}
           onChange={(event) => setReviseNote(event.target.value)}
           onKeyDown={(event) => {
@@ -407,7 +423,7 @@ function PlanApprovalCard({
             </Select>
           </label>
           <label className="flex items-center gap-1.5">
-            At once
+            In parallel
             <Select
               aria-label="Parallel workers"
               className="text-xs"
@@ -452,7 +468,10 @@ function ProgressCard({
   const [showSources, setShowSources] = useState(false)
   const [steerNote, setSteerNote] = useState('')
 
-  const currentStep = stageIndex(run.stage)
+  // Done, its report's own card says what it is: how the run went is a click away.
+  const [unfolded, setUnfolded] = useState(false)
+  const folded = run.stage === 'done' && !unfolded
+  const currentStep = stagesDone(run)
   const active = isResearchActive(run.stage)
   const failedWorkers = run.workers.filter((w) => w.state === 'failed')
   const doneWorkers = run.workers.filter((w) => w.state === 'done')
@@ -482,7 +501,7 @@ function ProgressCard({
       data-testid="research-progress-card"
       data-stage={run.stage}
       aria-label={`Deep research: ${run.title}`}
-      className={cx(CARD, run.stage === 'failed' ? 'border-danger' : 'border-line')}
+      className={cx(CARD, run.stage === 'failed' ? 'border-danger' : run.sign_in_thread ? 'border-warn' : 'border-line')}
     >
       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
         <div className="flex min-w-0 flex-1 basis-64 flex-col gap-1">
@@ -500,11 +519,15 @@ function ProgressCard({
             )}
             Deep research · {stageLabel(run.stage)}
           </span>
-          <h3 className="m-0 text-sm font-medium break-words text-fg-1">{run.title}</h3>
+          {run.stage !== 'done' && (
+            <h3 className="m-0 text-sm font-medium break-words text-fg-1">
+              {run.report_artifact_id ? run.title : run.plan?.refined_question || run.question}
+            </h3>
+          )}
           <p className="m-0 font-mono text-2xs text-fg-2">
             {effortLabel(run.effort)} · {formatDuration(run.started_ms, run.ended_ms)} · {run.sources.length}{' '}
-            {run.sources.length === 1 ? 'source' : 'sources'}
-            {unread.length > 0 ? `, ${unread.length} couldn't be read` : ''}
+            {run.sources.length === 1 ? 'source' : 'sources'} read
+            {unread.length > 0 ? `, ${unread.length} more couldn't be` : ''}
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -542,7 +565,19 @@ function ProgressCard({
         </div>
       </div>
 
-      <ol aria-label="Research stages" className="m-0 grid list-none grid-cols-4 gap-1 p-0">
+      {run.stage === 'done' && (
+        <button
+          type="button"
+          aria-expanded={unfolded}
+          onClick={() => setUnfolded((was) => !was)}
+          className="inline-flex items-center gap-1 self-start rounded-sm text-xs text-fg-2 hover:text-fg-1 max-md:min-h-11"
+        >
+          <Icon name="chevronDown" className={cx('h-3 w-3 transition-transform', !unfolded && '-rotate-90')} />
+          How the run went
+        </button>
+      )}
+
+      <ol aria-label="Research stages" hidden={folded} className={cx('m-0 list-none grid-cols-4 gap-1 p-0', !folded && 'grid')}>
         {STAGES.map((label, idx) => {
           const completed = currentStep > idx
           const current = currentStep === idx && active
@@ -599,13 +634,13 @@ function ProgressCard({
         </div>
       )}
 
-      {run.workers.length > 0 && (
+      {run.workers.length > 0 && !folded && (
         <ul aria-label="Workers" className="m-0 flex list-none flex-col gap-1 p-0">
           {run.workers.map((worker) => {
             const iso = isolationBadge(worker.isolation, run.sandbox_available)
             const open = expandedWorker === worker.id
             return (
-              <li key={worker.id} className="overflow-hidden rounded-md bg-surface-1">
+              <li key={worker.id} className={cx(ROW, 'overflow-hidden')}>
                 <div className="flex items-start gap-2.5 px-2.5 py-1.5 text-xs">
                   <Dot tone={workerDotTone(worker.state)} label={workerSays(worker.state)} className="mt-1.5" />
                   <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -615,38 +650,32 @@ function ProgressCard({
                       disabled={!worker.brief}
                       title={worker.brief ? 'What it found' : undefined}
                       onClick={() => setExpandedWorker(open ? null : worker.id)}
-                      className="flex min-w-0 items-center gap-1.5 text-left text-fg-1 enabled:hover:text-accent-fg"
+                      className="min-w-0 text-left text-fg-1 enabled:hover:text-accent-fg"
                     >
-                      <span className={cx('min-w-0', !open && 'truncate')}>{worker.question}</span>
-                      {worker.counter_check && (
-                        <Tag tone="warn" className="shrink-0 whitespace-nowrap">
-                          Counter-evidence
-                        </Tag>
-                      )}
+                      <span className={cx(!open && 'line-clamp-2')}>{worker.question}</span>
                     </button>
-                    <span className="flex flex-wrap items-center gap-x-2 font-mono text-2xs text-fg-3">
-                      <span className={cx('inline-flex items-center gap-1', iso.tone)}>
-                        <Icon name={iso.icon} className="h-3 w-3" />
+                    <span className="font-mono text-2xs text-fg-3">
+                      <span className={cx('whitespace-nowrap', iso.tone)}>
+                        <Icon name={iso.icon} className="mr-1 inline h-3 w-3 align-[-2px]" />
                         {iso.label}
                       </span>
-                      <span>
-                        {worker.agent_name}
-                        {worker.isolation !== 'local_offline' &&
-                          ` · ${worker.sources_count} ${worker.sources_count === 1 ? 'page' : 'pages'}`}
-                        {worker.started_ms ? ` · ${formatDuration(worker.started_ms, worker.ended_ms)}` : ''}
-                      </span>
-                      {worker.thread && (
-                        <Link
-                          to="/t/$id"
-                          params={{ id: worker.thread }}
-                          title="Open this worker's own thread"
-                          className="font-sans text-accent-fg hover:underline"
-                        >
-                          Open its thread
-                        </Link>
-                      )}
+                      {` · ${worker.agent_name}`}
+                      {worker.isolation !== 'local_offline' &&
+                        ` · ${worker.sources_count} ${worker.sources_count === 1 ? 'page' : 'pages'}`}
+                      {worker.started_ms ? ` · ${formatDuration(worker.started_ms, worker.ended_ms)}` : ''}
+                      {worker.counter_check && ' · looks for counter-evidence'}
                     </span>
                   </div>
+                  {worker.thread && (
+                    <Link
+                      to="/t/$id"
+                      params={{ id: worker.thread }}
+                      title="Open this worker's own thread"
+                      className="shrink-0 text-xs text-accent-fg hover:underline max-md:py-2"
+                    >
+                      Open thread
+                    </Link>
+                  )}
                   {(worker.state === 'failed' || worker.state === 'stopped') && run.stage === 'investigating' && (
                     <Button size="sm" disabled={busy} onClick={() => change(() => api.researchRetryWorker(run.id, worker.id))}>
                       Retry
@@ -688,7 +717,7 @@ function ProgressCard({
         </div>
       )}
 
-      {run.sources.length > 0 && (
+      {run.sources.length > 0 && !folded && (
         <div>
           <button
             type="button"

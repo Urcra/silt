@@ -48,7 +48,7 @@ import { ComposerBox, RoundButton } from './Composer'
 import { LargeScanCard } from './LargeScan'
 import { DeepResearchChip } from './DeepResearchChip'
 import { isChat } from '../chats'
-import { type DeepResearchConfig, defaultDeepResearchConfig } from '../research'
+import { type DeepResearchConfig, NO_QUESTION, defaultDeepResearchConfig, researchItem } from '../research'
 import { Markdown, StreamingMarkdown } from './Markdown'
 import { PromptQueue } from './Queue'
 import { dropSending } from '../sending'
@@ -891,7 +891,7 @@ export function AgentDock({
     if (deepResearch) {
       const question = draft.trim()
       if (!question) {
-        setError('Enter a research question to start Deep Research.')
+        setError(NO_QUESTION)
         return
       }
       setError(undefined)
@@ -1230,19 +1230,9 @@ export function AgentDock({
           ...(!elsewhere && (live || agents.length > 0)
             ? addComputerItem(workspace, computer.added, () => act(computer.set(true)))
             : []),
-          ...(hosted()
-            ? []
-            : [
-                {
-                  label: 'Deep research',
-                  icon: 'compass' as const,
-                  checked: Boolean(deepResearch),
-                  onSelect: () =>
-                    setDeepResearch((cur) =>
-                      cur ? null : defaultDeepResearchConfig(hasRepo, Boolean(workspace?.effective.local_only)),
-                    ),
-                },
-              ]),
+          ...researchItem(Boolean(deepResearch), () =>
+            setDeepResearch((on) => (on ? null : defaultDeepResearchConfig(hasRepo, Boolean(workspace?.effective.local_only)))),
+          ),
         ]}
       />
       {statusLine}
