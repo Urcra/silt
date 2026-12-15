@@ -29,15 +29,79 @@ const A11Y_CONFIGS: [&str; 2] = ["/etc/at-spi2/accessibility.conf", "/usr/share/
 const A11Y_ON: [(&str, &str); 3] =
     [("GNOME_ACCESSIBILITY", "1"), ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1"), ("ACCESSIBILITY_ENABLED", "1")];
 
+/// The package that has Xvfb, as each distribution family names it.
+pub const XVFB_PACKAGES: &str = "the `xvfb` package on Debian and Ubuntu, `xorg-server-xvfb` on Arch, \
+`xorg-x11-server-Xvfb` on Fedora";
+/// The most bytes of a Unix socket's path that Linux takes.
+const SOCKET_PATH_MOST: usize = 107;
+
+/// One thing the virtual desktop needs here, for `silt access doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    pub met: bool,
+    /// Without it no desktop starts; the others only take a feature away.
+    pub required: bool,
+    pub said: String,
+}
+
+/// What the virtual desktop needs on this machine besides Silt's sandbox,
+/// each found or what to install.
+pub fn needs() -> Vec<Need> {
+    let path = silt_os::program_path();
+    let found = |program: &str| silt_os::find_program(program, &path);
+    let need = |met: bool, required: bool, said: String| Need { met, required, said };
+    let xvfb = found("Xvfb");
+    let dbus = found("dbus-daemon");
+    let a11y = A11Y_CONFIGS.into_iter().find(|config| Path::new(config).exists());
+    vec![
+        match &xvfb {
+            Some(xvfb) => need(true, true, format!("Xvfb, the virtual desktop's X server: {}", xvfb.display())),
+            None => need(false, true, DesktopError::NoXvfb.to_string()),
+        },
+        match (&dbus, a11y) {
+            (Some(_), Some(_)) => need(true, false, "D-Bus and AT-SPI2, for the accessibility tree".into()),
+            (None, _) => need(false, false, format!("{NO_DBUS}: agents get screenshots only, no accessibility tree")),
+            (_, None) => need(false, false, format!("{NO_AT_SPI}: agents get screenshots only")),
+        },
+    ]
+}
+
+const NO_DBUS: &str = "dbus-daemon isn't installed (the `dbus` package on Debian, Ubuntu and Arch, `dbus-daemon` on Fedora)";
+const NO_AT_SPI: &str = "at-spi2-core isn't installed, so programs publish no accessibility tree (the `at-spi2-core` package \
+on Debian, Ubuntu, Arch and Fedora)";
+
+/// What Xvfb last said that tells why it failed: its keymap compiler's
+/// warnings, which every start prints, left out.
+fn last_said(log: &str) -> String {
+    let noise = |line: &str| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with('>')
+            || line.contains("xkbcomp")
+            || line.contains("XKEYBOARD keymap compiler")
+            || line.contains("Could not resolve keysym")
+    };
+    let told: Vec<&str> = log.lines().filter(|line| !noise(line)).collect();
+    let last = told[told.len().saturating_sub(6)..].join("; ");
+    if last.is_empty() { "it said nothing".to_owned() } else { last }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopError {
     #[error("{0:?} isn't a thread id a desktop can be kept under")]
     BadThread(String),
-    #[error("Xvfb isn't installed, so there's no virtual desktop; install it (the xvfb package on Debian and Ubuntu)")]
+    #[error("the virtual desktop needs Xvfb, which isn't installed on this machine. Install {XVFB_PACKAGES}, then try again")]
     NoXvfb,
+    #[error("the virtual desktop runs in Silt's sandbox, which can't be made on this machine: {0}")]
+    NoSandbox(String),
+    #[error(
+        "the virtual desktop's socket would be at {path}, which at {length} bytes is longer than the {SOCKET_PATH_MOST} a \
+         Unix socket's path may be; keep Silt's data in a shorter folder (SILT_HOME)"
+    )]
+    LongSocket { path: PathBuf, length: usize },
     #[error("the desktop's files: {0}")]
     Io(#[from] std::io::Error),
-    #[error("the desktop's X server didn't start: {0}")]
+    #[error("the virtual desktop's X server (Xvfb, as display :0 in its own sandbox) didn't start: {0}")]
     NotStarted(String),
     #[error(transparent)]
     X11(#[from] X11Error),
@@ -83,12 +147,21 @@ impl Desktop {
     pub async fn start(start: DesktopStart<'_>) -> Result<Self, DesktopError> {
         let dir = desktop_dir(start.data_dir, start.thread)?;
         let xvfb = silt_os::find_program("Xvfb", &silt_os::program_path()).ok_or(DesktopError::NoXvfb)?;
+        // Found before the X server is started in it, so that a machine
+        // without a sandbox isn't told its X server failed.
+        if let Some(why) = crate::sandbox::unavailable(silt_workspace::Backend::Bubblewrap) {
+            return Err(DesktopError::NoSandbox(why.to_owned()));
+        }
         let dbus = silt_os::find_program("dbus-daemon", &silt_os::program_path());
         let (sockets, desktop_home, buses) = (dir.join("x11"), dir.join("home"), dir.join("bus"));
+        let socket = sockets.join("X0");
+        let length = socket.as_os_str().len();
+        if length > SOCKET_PATH_MOST {
+            return Err(DesktopError::LongSocket { path: socket, length });
+        }
         for folder in [&sockets, &desktop_home, &buses] {
             std::fs::create_dir_all(folder)?;
         }
-        let socket = sockets.join("X0");
         // Sockets left by an earlier desktop that wasn't stopped.
         for stale in [socket.clone(), buses.join(SESSION_BUS), buses.join(A11Y_BUS)] {
             let _ = std::fs::remove_file(stale);
@@ -122,14 +195,24 @@ impl Desktop {
             .kill_on_drop(true)
             .spawn()?;
         let began = Instant::now();
-        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        let log = dir.join("xvfb.log");
+        let said = || last_said(&std::fs::read_to_string(&log).unwrap_or_default());
+        while let Err(refused) = std::os::unix::net::UnixStream::connect(&socket) {
             if let Some(status) = server.try_wait()? {
-                let said = std::fs::read_to_string(dir.join("xvfb.log")).unwrap_or_default();
-                let last = said.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("; ");
-                return Err(DesktopError::NotStarted(format!("it exited ({status}): {last}")));
+                return Err(DesktopError::NotStarted(format!(
+                    "it exited ({status}), saying: {}. Its log is {}",
+                    said(),
+                    log.display()
+                )));
             }
             if began.elapsed() > READY {
-                return Err(DesktopError::NotStarted(format!("it didn't answer within {}s", READY.as_secs())));
+                return Err(DesktopError::NotStarted(format!(
+                    "it didn't answer on {} within {}s ({refused}), saying: {}. Its log is {}",
+                    socket.display(),
+                    READY.as_secs(),
+                    said(),
+                    log.display()
+                )));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -147,7 +230,7 @@ impl Desktop {
         };
         desktop.accessibility = match dbus {
             Some(dbus) => desktop.start_buses(&dbus, &server_plan, &buses).await,
-            None => Err("dbus-daemon isn't installed (the dbus package on Debian and Ubuntu)".to_owned()),
+            None => Err(NO_DBUS.to_owned()),
         };
         Ok(desktop)
     }
@@ -165,10 +248,7 @@ impl Desktop {
             &session,
         )?);
         self.buses.extend(session.iter().map(|(name, value)| (*name, value.clone())));
-        let config = A11Y_CONFIGS
-            .into_iter()
-            .find(|config| Path::new(config).exists())
-            .ok_or("at-spi2-core isn't installed, so programs publish no accessibility tree (the at-spi2-core package on Debian and Ubuntu)")?;
+        let config = A11Y_CONFIGS.into_iter().find(|config| Path::new(config).exists()).ok_or(NO_AT_SPI)?;
         // The registry it starts finds its bus by these.
         let a11y = [("AT_SPI_BUS_ADDRESS", address(A11Y_BUS)), session[0].clone()];
         let args = [format!("--config-file={config}"), format!("--address={}", address(A11Y_BUS))];
@@ -446,6 +526,27 @@ pub(crate) fn keysym(key: silt_computer::Key) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_start_says_what_xvfb_said_not_its_keymap_warnings() {
+        let log = "The XKEYBOARD keymap compiler (xkbcomp) reports:\n> Warning:          Could not resolve keysym XF86Sos\n\
+                   Errors from xkbcomp are not fatal to the X server\n\n(EE)\nFatal server error:\n\
+                   (EE) Server is already active for display 0\n";
+        assert_eq!(last_said(log), "(EE); Fatal server error:; (EE) Server is already active for display 0");
+        assert_eq!(last_said("> Warning: x\n"), "it said nothing");
+        let long: String = (0..20).map(|line| format!("line {line}\n")).collect();
+        assert_eq!(last_said(&long).split("; ").count(), 6, "only its last lines");
+    }
+
+    #[test]
+    fn a_missing_xvfb_names_its_package_on_each_family() {
+        let said = DesktopError::NoXvfb.to_string();
+        for package in ["`xvfb`", "`xorg-server-xvfb`", "`xorg-x11-server-Xvfb`"] {
+            assert!(said.contains(package), "{package} in {said}");
+        }
+        let no_sandbox = DesktopError::NoSandbox("bwrap: No permissions to create a new namespace".into()).to_string();
+        assert!(no_sandbox.contains("sandbox") && !no_sandbox.contains("X server"), "{no_sandbox}");
+    }
 
     #[test]
     fn keys_press_their_x_keysyms() {

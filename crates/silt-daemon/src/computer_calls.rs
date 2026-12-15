@@ -104,11 +104,16 @@ impl Core {
             }
             None => {}
         }
+        let may_ask_for_host = from.allowed.is_ok();
         let started = self.desktop_for(found);
         tokio::spawn(async move {
             let answer = match started {
                 Ok(start) => match start.await {
                     Ok(driven) => call(driven, &profile, &tool, arguments).await,
+                    Err(CoreError::Invalid(why)) if may_ask_for_host => Err(CoreError::Invalid(format!(
+                        "{why}. This run may use the person's own desktop instead: call `{}` with `host` to ask them.",
+                        crate::computer_host::DESKTOP_TOOL
+                    ))),
                     Err(error) => Err(error),
                 },
                 Err(error) => Err(error),
@@ -479,7 +484,16 @@ async fn start(
 ) -> Result<Driven, CoreError> {
     let silt = crate::acp::silt_exe();
     let start = crate::computer::DesktopStart { data_dir, thread, checkout, reach, silt: &silt };
-    let desktop = crate::computer::Desktop::start(start).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
+    let began = std::time::Instant::now();
+    let desktop = crate::computer::Desktop::start(start).await.map_err(|error| {
+        tracing::warn!(thread, "the thread's virtual desktop didn't start: {error}");
+        CoreError::Invalid(error.to_string())
+    })?;
+    let took_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match desktop.accessibility() {
+        Ok(_) => tracing::info!(thread, took_ms, "the thread's virtual desktop started"),
+        Err(why) => tracing::info!(thread, took_ms, "the thread's virtual desktop started, without an accessibility tree: {why}"),
+    }
     Ok(Driven { desktop, sessions: std::sync::Mutex::default(), taken_over: std::sync::atomic::AtomicBool::new(false) })
 }
 
