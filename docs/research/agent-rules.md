@@ -104,6 +104,35 @@ Keeping one text for several agents, as people do it now:
   - what Gemini CLI or Antigravity write to the global `GEMINI.md` in a Silt run goes to the copy, deleted after;
   - Claude Code since 2.1.277 reads a root `AGENTS.md` that Silt also hands it.
 
+## How other front ends manage them
+Read 2026-12-15: T3 Code, ruler and rulesync in their source; the rest from their docs and source by way of a second reading, not opened again here. None of them shows what an agent it runs will get, maps a file to an agent it doesn't read it for, or reads the agents' syntaxes as one.
+
+| Tool | Its own rules | How they reach an agent | Shows what loaded | Warns on size |
+| --- | --- | --- | --- | --- |
+| T3 Code | none a person writes; its own text for every thread | a channel an agent: the Claude SDK's append, Codex's `additionalContext`, Antigravity's `_meta` append, a text block in the prompt for other ACP agents, OpenCode's session instructions | no | its own text only, in CI |
+| Zed | a global `AGENTS.md`, and the first of nine names at the root | the system prompt of its own agent; ACP agents get nothing | a tooltip, its own agent only | no |
+| Cursor | user, project and team rules, `.mdc` with `globs` and `alwaysApply` | its own agent | no | advice only |
+| VS Code | files an agent kind | each kind's own | found, included in a reply, and sent, as three views | no |
+| Warp | global, and `AGENTS.md` or `WARP.md` | its own agent | under a reply's references | no |
+| Nimbalyst | "Core instructions", a text an agent | a channel a protocol, as T3 Code | no | no |
+| Conductor, Sculptor, Vibe Kanban | a text a repository or profile | appended to the system prompt or the first prompt | no | no |
+| ruler | `.ruler/*.md`, joined | written into each agent's file in the repository | no | no |
+| rulesync | `.rulesync/rules/*.md` with `targets`, `globs` and a section a tool | written into each agent's file | `doctor` | yes: each root-to-folder chain against Codex's limit, read from its config |
+
+What's worth taking:
+- **A channel an agent, with a fallback** (T3 Code, Nimbalyst): the system prompt where the protocol has one, a text block in the prompt otherwise.
+- **Found, handed over and followed are three things** (VS Code): say which the page shows, and what's worked out against what the agent confirmed.
+- **A limit is on the chain, not the file** (rulesync): measure what an agent would join from the root to a folder, against the limit its own config sets.
+- **One reading of frontmatter** (Amp, rulesync): `paths`, `globs` and `applyTo` mean the same, and what one tool alone understands is kept as it is.
+
+What went wrong for them:
+- **How the front end starts an agent changes what it finds,** unseen: a config home of its own, `settingSources`, a sandbox, or worktrees outside the repository dropped rules (T3 Code #40502, #35605, #27656, #41138). Silt's copied homes and managed checkouts are the same risk.
+- **Text the front end adds outranks the person's files,** can't be seen or turned off, and replaces another append (T3 Code #39560, #26973).
+- **An override that reaches one agent only** (Nimbalyst #2098).
+- **Imports don't travel:** Codex doesn't expand `@`, and Claude Code skips an import outside the folder when nothing can ask (T3 Code #46669). Reading them one way means expanding them before handing over.
+- **Written-out copies drift** (VS Code's migration, ruler, rulesync), and a page that owns files it didn't make can lose them (Cursor's list deleted a `CLAUDE.md`).
+- **Scope is lost** where an agent has no scoped rules: rulesync folds a rule with `globs` into Codex's root file, always on.
+
 ## What each agent lets Silt do for a run, leaving its own files alone
 | Agent | Read another name | Add text | Skip its own reading |
 | --- | --- | --- | --- |
