@@ -74,7 +74,12 @@ fn a_thread_that_adds_computer_use_gives_its_agent_the_computer_tools() {
     laptop.silt(&["claude", "--computer"]);
     let listed = servers(&laptop);
     if !cfg!(target_os = "linux") {
-        assert!(listed["computer"].is_null(), "only Linux has a desktop to drive so far: {listed}");
+        assert!(listed["computer"].is_null(), "only Linux has a virtual desktop so far: {listed}");
+        let policy = ["workspace", "policy", "Default", "--computer", "host", "--silt-sandbox", "off"];
+        assert!(laptop.silt(&policy).status.success());
+        laptop.silt(&["claude", "--computer"]);
+        let own = args(&servers(&laptop)["computer"]);
+        assert!(own.contains(&"--host".to_owned()), "macOS and Windows have the person's own desktop: {own:?}");
         return;
     }
     let computer = args(&listed["computer"]);
