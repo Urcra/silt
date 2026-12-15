@@ -131,7 +131,7 @@ In Rust these are `x11rb` (XTest, SHM; no `unsafe` needed), `atspi` (on zbus), `
 - **Screenshots can't be redacted** the way text is. They stay on the machine that took them unless a workspace opts in.
 
 ## Live checks
-Run on 2026-12-15 on one machine: Ubuntu under WSL2 (kernel 5.15), Xvfb, bubblewrap, pasta, D-Bus and AT-SPI2 installed, a workspace with `--computer virtual` and the public network. Each agent was asked to take a screenshot, launch `xmessage` with two buttons, click one and look again. Nothing here was run on macOS, native Windows, or a Wayland or X11 desktop session.
+Run on 2026-12-15 on one machine: Ubuntu under WSL2 (kernel 5.15), Xvfb, bubblewrap, pasta, D-Bus and AT-SPI2 installed, a workspace with `--computer virtual` and the public network. Each agent was asked to take a screenshot, launch `xmessage` with two buttons, click one and look again. Nothing here was run on macOS, or on a Wayland or X11 desktop session. [Native Windows](#on-native-windows) was run without an agent.
 
 | Agent | How it ran | Result |
 |---|---|---|
@@ -149,6 +149,15 @@ What the runs found, and what was done about each:
 - **Copilot's format follows the agent, not its model** ([#921](https://github.com/Urcra/silt/issues/921)).
 - **Under WSL, `host` reaches WSLg's X11 display,** which shows Linux programs' windows only ([#545](https://github.com/Urcra/silt/issues/545)). An agent asking for a Windows app is now told so at once.
 - **Screenshots from ACP agents aren't kept apart** from the transcript yet ([#534](https://github.com/Urcra/silt/issues/534)): only `silt claude`'s transcripts are stubbed.
+
+### On native Windows
+Run the same day on Windows 11, with a build of the same branch, a throwaway daemon and Character Map as the one granted app. The tool calls were made by hand, as the tests make them, so no model drove a person's real desktop; whether a CLI on Windows passes the image on wasn't checked.
+- **No run got the computer tools on Windows** until this was fixed: the daemon gave them only on Linux and, for the person's desktop, macOS.
+- **The grant works.** The card listed the 11 apps open, never offering Explorer, Silt or the terminal. With Character Map alone granted, the screenshot was black everywhere but its window, and a click outside it was refused.
+- **Pixels work.** On a 5120×1440 screen the screenshot comes at 1280×360; a click on a text field found by its place and `type` arrived in it.
+- **The accessibility tree reads, but no action on it works:** every ref is refused as gone, because a node's handle changes with each read ([#927](https://github.com/Urcra/silt/issues/927)).
+- **Stop works:** the next calls are refused. Esc held on a real keyboard wasn't tried.
+- The rest is in [#928](https://github.com/Urcra/silt/issues/928).
 
 ## Open questions
 - Does Codex pass MCP image results to the model? Which Copilot version is the minimum in practice? ([#494](https://github.com/Urcra/silt/issues/494))

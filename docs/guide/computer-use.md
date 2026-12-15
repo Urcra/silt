@@ -116,11 +116,11 @@ On macOS 14 or later, your own desktop is the only one: there's no virtual deskt
 - **The main display.** Only the display with the menu bar is captured and driven.
 
 ### On Windows
-Silt's daemon must run in your desktop session, as it does when you start `silt` or the app yourself. Windows 10 version 1703 or later is needed.
+On Windows, as on a Mac, your own desktop is the only one: agents there get the computer tools only when a workspace allows `host` and the thread adds computer use. Silt's daemon must run in your desktop session, as it does when you start `silt` or the app yourself. Windows 10 version 1703 or later is needed.
 
 - **Apps by executable.** The card lists apps by their executable without `.exe`, such as `firefox` or `notepad`. Terminals, PowerShell, Explorer, the Start menu and Silt are never offered.
 - **What Windows keeps out of reach.** Windows doesn't let Silt's input reach an app run as administrator, the lock screen, or a User Account Control prompt. Silt tells the agent so instead of clicking into nothing: do those steps yourself.
-- **Accessibility, app by app.** The agent can also read the accessibility trees of the allowed apps' windows, and act on them.
+- **Accessibility, app by app.** The agent can also read the accessibility trees of the allowed apps' windows. Acting on a ref from one doesn't work on Windows yet, so the agent clicks and types by position.
 - **The main display.** Only the primary monitor is captured and driven. Windows draws a yellow border around it while Silt captures it.
 
 ## Each model's own format

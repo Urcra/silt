@@ -104,7 +104,8 @@ impl Core {
             }
             None => {}
         }
-        let may_ask_for_host = from.allowed.is_ok();
+        // Where there's no virtual desktop at all, the refusal says so itself.
+        let may_ask_for_host = from.allowed.is_ok() && cfg!(target_os = "linux");
         let started = self.desktop_for(found);
         tokio::spawn(async move {
             let answer = match started {
