@@ -68,7 +68,7 @@ test('the running strip names a named subagent', () => {
   expect(within(strip).getByText('Map the lexer')).toBeTruthy()
 })
 
-test("the running strip leaves out what a subagent started, which its card shows", () => {
+test('the running strip leaves out what a subagent started, which its card shows', () => {
   const nested = { ...agentCall('c2', { subject: 'Critique the screens' }), index: 3, side: 'c1' } as HistoryEntry
   const entries = [
     agentCall('c1', { subject: 'Map the lexer' }),
