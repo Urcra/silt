@@ -16,8 +16,10 @@ import { Avatar, EmptyState, Icon, Input, Skeleton, Tabs, Tag, type Tone, button
 import { inWorkspace, useWorkspace } from '../workspace'
 import { observeRect, observedSize, windowRect } from '../virtualRows'
 import { Page } from './Page'
+import { allLabelOptions, matchesLabelFilters } from '../threadLabels'
 import { ThreadActions } from './RowActions'
 import { useRowActions } from './rowActions'
+import { LabelFilterPopover, ThreadLabelChip, ThreadLabelChips } from './ThreadLabels'
 import { ThreadMark } from './ThreadMark'
 
 type Filter = 'all' | 'needs_you' | 'working' | 'mine' | 'shared' | 'elsewhere'
@@ -68,6 +70,8 @@ const ThreadRow = memo(function ThreadRow({
   depth,
   index,
   measure,
+  activeLabels,
+  onToggleLabel,
 }: {
   thread: ThreadSummary
   now: number
@@ -82,6 +86,8 @@ const ThreadRow = memo(function ThreadRow({
   /** Its place in the list, which the virtualizer measures it by. */
   index: number
   measure: (row: HTMLTableRowElement | null) => void
+  activeLabels: string[]
+  onToggleLabel: (spec: string) => void
 }) {
   const state = threadState(thread, fromIt, recovered)
   const to = recovered ? ('/t/$id/reconcile' as const) : ('/t/$id' as const)
@@ -123,6 +129,7 @@ const ThreadRow = memo(function ThreadRow({
               )}
               {` · ${thread.messages} ${thread.messages === 1 ? 'message' : 'messages'} · ${thread.edits} ${thread.edits === 1 ? 'edit' : 'edits'}`}
             </span>
+            <ThreadLabelChips labels={thread.labels} limit={3} active={activeLabels} onToggle={onToggleLabel} className="mt-1" />
           </span>
         </span>
       </td>
@@ -246,11 +253,17 @@ export function ThreadList() {
   const nameOf = (repo: string) => named.data?.find((project) => project.repo === repo)?.name ?? projectName(repo)
   const [filter, setFilter] = useState<Filter>('all')
   const [text, setText] = useState('')
+  const [selectedLabels, setSelectedLabels] = useState<string[]>([])
   const [sort, setSort] = useState<Sort>('last')
   const [descending, setDescending] = useState(true)
   const workspace = useWorkspace()
   const me = status.data?.servers?.[0]?.user ?? ''
   const all = useMemo(() => (threads.data ?? []).filter((thread) => inWorkspace(thread, workspace)), [threads.data, workspace])
+  const labelOptions = useMemo(() => allLabelOptions(all), [all])
+  const toggleLabel = (spec: string) =>
+    setSelectedLabels((prev) => (prev.includes(spec) ? prev.filter((item) => item !== spec) : [...prev, spec]))
+  const addLabel = (spec: string) => setSelectedLabels((prev) => (prev.includes(spec) ? prev : [...prev, spec]))
+  const clearLabels = () => setSelectedLabels([])
   const matches = useMemo(() => matchers(me), [me])
   const count = (id: Filter, label: string, accent = false) => ({
     id,
@@ -275,10 +288,13 @@ export function ThreadList() {
   ]
   const wanted = text.trim().toLowerCase()
   const lines = useMemo(() => {
-    const filtered = all.filter(
-      (thread) =>
-        matches[filter](thread) && (!wanted || (thread.title ?? '').toLowerCase().includes(wanted) || thread.id.includes(wanted)),
-    )
+    const filtered = all.filter((thread) => {
+      if (!matches[filter](thread)) return false
+      if (!matchesLabelFilters(thread.labels, selectedLabels)) return false
+      if (!wanted) return true
+      if ((thread.title ?? '').toLowerCase().includes(wanted) || thread.id.includes(wanted)) return true
+      return Object.entries(thread.labels ?? {}).some(([k, v]) => `${k}=${v}`.toLowerCase().includes(wanted))
+    })
     const order = (a: ThreadSummary, b: ThreadSummary) => {
       const by = sort === 'title' ? (a.title ?? '').localeCompare(b.title ?? '') : a.last_ms - b.last_ms
       return descending ? -by : by
@@ -287,7 +303,7 @@ export function ThreadList() {
       { kind: 'project', repo, inRepo },
       ...forksUnderSources(inRepo, order).map(([thread, depth]): Line => ({ kind: 'thread', repo, thread, depth })),
     ])
-  }, [all, matches, filter, wanted, sort, descending])
+  }, [all, matches, filter, selectedLabels, wanted, sort, descending])
   const onSort = (id: Sort) => {
     if (id === sort) setDescending(!descending)
     else {
@@ -307,6 +323,15 @@ export function ThreadList() {
       }
       actions={
         <>
+          {(labelOptions.length > 0 || selectedLabels.length > 0) && (
+            <LabelFilterPopover
+              options={labelOptions}
+              selected={selectedLabels}
+              onToggle={toggleLabel}
+              onAdd={addLabel}
+              onClear={clearLabels}
+            />
+          )}
           <Input
             aria-label="filter threads"
             placeholder="Filter threads"
@@ -328,6 +353,29 @@ export function ThreadList() {
       }
     >
       <div data-testid="threads" className="w-full overflow-x-auto px-4 py-4 md:pr-6 md:pl-5">
+        {selectedLabels.length > 0 && (
+          <div
+            aria-label="Active label filters"
+            className="mb-3 flex flex-wrap items-center gap-1.5 rounded-sm border border-line-subtle bg-surface-1 px-3 py-1.5 text-xs text-fg-2"
+          >
+            <span>Filtered by</span>
+            {selectedLabels.map((spec) => {
+              const eq = spec.indexOf('=')
+              const key = eq === -1 ? spec : spec.slice(0, eq)
+              const value = eq === -1 ? undefined : spec.slice(eq + 1)
+              return (
+                <ThreadLabelChip key={spec} labelKey={key} value={value} active removable onClick={() => toggleLabel(spec)} />
+              )
+            })}
+            <button
+              type="button"
+              onClick={clearLabels}
+              className="ml-auto text-xs text-fg-2 underline-offset-2 hover:text-fg-1 hover:underline"
+            >
+              Clear
+            </button>
+          </div>
+        )}
         {threads.error && <p className="py-3 text-danger">{message(threads.error)}</p>}
         {threads.isPending && <Skeleton className="mt-3 h-24" />}
         {threads.isSuccess && lines.length === 0 && (
@@ -336,6 +384,10 @@ export function ThreadList() {
               <>
                 Run <code className="font-mono">silt claude</code> in a repository, or start an agent from New thread.
               </>
+            ) : selectedLabels.length > 0 ? (
+              <button type="button" onClick={clearLabels} className="text-accent-fg underline-offset-2 hover:underline">
+                Clear label filters
+              </button>
             ) : (
               'Try another filter.'
             )}
@@ -377,7 +429,15 @@ export function ThreadList() {
                 </SortHeading>
               </tr>
             </thead>
-            <Lines lines={lines} now={now} nameOf={nameOf} mrs={mrs.data} recoveries={status.data?.recoveries} />
+            <Lines
+              lines={lines}
+              now={now}
+              nameOf={nameOf}
+              mrs={mrs.data}
+              recoveries={status.data?.recoveries}
+              activeLabels={selectedLabels}
+              onToggleLabel={toggleLabel}
+            />
           </table>
         )}
       </div>
@@ -406,12 +466,16 @@ function Lines({
   nameOf,
   mrs,
   recoveries,
+  activeLabels,
+  onToggleLabel,
 }: {
   lines: Line[]
   now: number
   nameOf: (repo: string) => string
   mrs: MrSummary[] | undefined
   recoveries: { recovery: string }[] | undefined
+  activeLabels: string[]
+  onToggleLabel: (spec: string) => void
 }) {
   const scroll = useContext(MainScroll)
   const top = useRef<HTMLTableSectionElement>(null)
@@ -432,7 +496,11 @@ function Lines({
     count: lines.length,
     getScrollElement: () => scroll.current,
     getItemKey: (index) => lineKey(lines[index]!),
-    estimateSize: (index) => (lines[index]!.kind === 'project' ? 36 : 49),
+    estimateSize: (index) => {
+      const line = lines[index]!
+      if (line.kind === 'project') return 36
+      return line.thread.labels && Object.keys(line.thread.labels).length > 0 ? 68 : 49
+    },
     overscan: 12,
     scrollMargin: margin,
     initialRect: windowRect(),
@@ -494,6 +562,8 @@ function Lines({
                 recovered={recovered.has(line.thread.id)}
                 index={index}
                 measure={virtual.measureElement}
+                activeLabels={activeLabels}
+                onToggleLabel={onToggleLabel}
               />
             ),
           )}
