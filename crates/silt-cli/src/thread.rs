@@ -259,7 +259,7 @@ fn print_started(thread_id: &str, status: Option<&ThreadStatusView>, print_id: b
 }
 
 fn wait_until_started(thread_id: &str, timeout: Duration) -> Result<ThreadStatusView, Exn<CliError>> {
-    let (mut events, _topics) = client::events(&paths::socket_path(), vec![thread_id.to_owned()])
+    let (mut events, _topics) = client::events(&paths::socket_path(), vec![format!("thread:{thread_id}"), "threads".to_owned()])
         .or_raise(|| CliError("could not subscribe to daemon events".into()))?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -361,8 +361,9 @@ pub(crate) fn status(
         None => initial,
         Some(target) if target.matches(&initial) => initial,
         Some(target) => {
-            let (mut events, _topics) = client::events(&paths::socket_path(), vec![canonical.clone()])
-                .or_raise(|| CliError("could not subscribe to daemon events".into()))?;
+            let (mut events, _topics) =
+                client::events(&paths::socket_path(), vec![format!("thread:{canonical}"), "threads".to_owned()])
+                    .or_raise(|| CliError("could not subscribe to daemon events".into()))?;
             let deadline = Instant::now() + timeout;
             loop {
                 let current: ThreadStatusView = commands::call(&Request::ThreadStatus { thread: canonical.clone() })?;
