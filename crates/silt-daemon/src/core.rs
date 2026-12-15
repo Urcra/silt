@@ -1382,6 +1382,26 @@ impl Core {
                 let _ = reply.send(answer);
                 return;
             }
+            if let Request::ThreadSettle { settled } = *asking {
+                let answer = match self.run_thread(&token).await {
+                    Ok(thread) => self
+                        .change_thread_state(
+                            &thread,
+                            crate::protocol::StateChange {
+                                pinned: None,
+                                snooze: None,
+                                settled: Some(settled),
+                                seen: false,
+                                reviewed_turn: None,
+                            },
+                        )
+                        .await
+                        .map(|_| if settled { "Thread settled." } else { "Thread reopened." }),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(to_response(answer));
+                return;
+            }
             if let Request::PutArtifact { artifact } = *asking {
                 let _ = reply.send(to_response(self.put_artifact(&token, *artifact).await));
                 return;
@@ -2317,6 +2337,21 @@ impl Core {
             }
             Request::LeaveOrg { server } => to_response(self.leave_org(server).await),
             Request::PeopleChange { change } => return answer_later(reply, self.people_change(change)),
+            Request::ThreadPrompt { thread, text, steer, plan, unsettle, agent } => {
+                let outcome = match self.prepare_thread_prompt(&thread, text, steer, plan, unsettle, agent).await {
+                    Ok(crate::acp::PreparedPrompt::Done(reply)) => Ok(reply),
+                    Ok(crate::acp::PreparedPrompt::Start { thread, agent, options }) => self
+                        .acp_start(Some(&thread), None, &agent, options)
+                        .await
+                        .map(|started| crate::protocol::ThreadPromptReply { thread: started, delivery: "started".to_owned() }),
+                    Err(error) => Err(error),
+                };
+                to_response(outcome)
+            }
+            Request::ThreadStatus { thread } => to_response(self.thread_status(&thread).await),
+            Request::ThreadSettle { .. } => {
+                Response::error("only an agent's run settles its own thread with its token; use ThreadState")
+            }
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),

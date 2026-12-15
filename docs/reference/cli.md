@@ -246,6 +246,60 @@ Show which servers this machine syncs with
 
 Delete, restore, purge or share a thread, or add computer use to it
 
+### `silt thread new`
+
+Start a new thread and its agent from a script or terminal (ADR 0220)
+
+- `--clone <CLONE>`: Clone to start the thread in; defaults to the current directory unless --chat is set
+- `--chat`: Start a chat in a folder of its own rather than a clone
+- `--agent <AGENT>`: Agent id or short name (e.g. claude, agy, codex, copilot, gemini, local)
+- `--setting <SETTINGS>`: Agent setting as key=value (repeatable, e.g. --setting model=opus)
+- `--mode <MODE>`: Initial agent mode
+- `--preset <PRESET>`: Permissions preset: ask, auto, plan, or full
+- `--isolated`: Work in a managed isolated checkout (default)
+- `--here`: Work in the clone itself instead of a managed checkout
+- `--base <BASE>`: Branch, tag, or commit for the new checkout to start from
+- `--visibility <VISIBILITY>`: Visibility on the server: private or org
+- `--workspace <WORKSPACE>`: Workspace id (for chats or disambiguation)
+- `--title <TITLE>`: Title to record for the thread immediately
+- `--prompt <PROMPT>`: First prompt text to send once the agent is ready
+- `--prompt-file <PROMPT_FILE>`: Read the first prompt from a file, or `-` for stdin
+- `--plan`: Send the first prompt as Plan first
+- `--print-id`: Print only the new thread's id on stdout
+- `--json`: Emit machine-readable JSON on stdout
+- `--start-timeout <START_TIMEOUT>`: How long to wait for the agent to leave the starting state (e.g. 60s, 2m)
+- `--no-wait`: Return immediately after spawning without waiting for initialization
+
+### `silt thread prompt`
+
+Post a prompt into an open thread, restarting its agent if stopped (ADR 0220)
+
+- `<THREAD>`
+- `--text <TEXT>`: Prompt text to send
+- `--file <FILE>`: Read the prompt from a file, or `-` for stdin
+- `--steer`: Steer a mid-turn agent instead of queueing behind its current turn
+- `--plan`: Send as Plan first
+- `--unsettle`: Reopen a settled thread before sending; without this, settled threads are refused
+- `--agent <AGENT>`: Agent id or short name to start if the thread has never run an ACP agent
+- `--json`: Emit machine-readable JSON on stdout
+
+### `silt thread status`
+
+Read a thread's agent and settled state, optionally waiting for a transition (ADR 0220)
+
+- `<THREAD>`
+- `--json`: Emit machine-readable JSON on stdout
+- `--wait-until <WAIT_UNTIL>`: Wait until the thread reaches this state: active, idle, working, waiting, stopped, settled, or terminal
+- `--timeout <TIMEOUT>`: Maximum time to wait with --wait-until (e.g. 2m, 30s)
+
+### `silt thread settle`
+
+Mark a thread as settled (done), or reopen it with --unsettle (ADR 0220)
+
+- `<THREAD>`
+- `--unsettle`: Reopen a settled thread instead of settling it
+- `--json`: Emit machine-readable JSON on stdout
+
 ### `silt thread delete`
 
 Move a thread of yours to the trash, on every device

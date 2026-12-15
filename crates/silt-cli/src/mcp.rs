@@ -893,6 +893,12 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 let (call, why) = (text_arg(arguments, "call")?, text_arg(arguments, "why")?);
                 self.ask_within(Request::Escalate { thread: self.thread.clone(), call, why }, ASK_TIMEOUT)
             }
+            "silt_settle" => {
+                if self.token.is_none() {
+                    return Err("silt_settle is only available to a Silt-started agent run".into());
+                }
+                self.ask_within(Request::ThreadSettle { settled: true }, REQUEST_TIMEOUT)
+            }
             "silt_ask_wait" => {
                 let ask = text_arg(arguments, "ask")?;
                 let view: AskView = self.ask_within(Request::AskWait { thread: self.thread.clone(), ask }, ASK_TIMEOUT)?;

@@ -409,6 +409,18 @@ async fn agent() -> Result<()> {
                         state.lock().expect("lock").said.entry(session.to_string()).or_default().extend([(true, prompt), (false, reply)]);
                         return responder.respond(PromptResponse::new(StopReason::EndTurn));
                     }
+                    if newest(&prompt).contains("Settle now") {
+                        let servers = state.lock().expect("lock").mcp.get(&session.to_string()).cloned().unwrap_or_default();
+                        let place = cwd.clone();
+                        let answer = tokio::task::spawn_blocking(move || mcp::call(&servers, &place, "silt_settle", serde_json::json!({})))
+                            .await
+                            .unwrap_or_else(|error| Err(error.to_string()))
+                            .unwrap_or_else(|error| format!("failed: {error}"));
+                        let reply = format!("Settled: {answer}");
+                        notify(&worker, &session, SessionUpdate::AgentMessageChunk(text(reply.clone())))?;
+                        state.lock().expect("lock").said.entry(session.to_string()).or_default().extend([(true, prompt), (false, reply)]);
+                        return responder.respond(PromptResponse::new(StopReason::EndTurn));
+                    }
                     if prompt.contains("Ask two") {
                         let asked: CreateElicitationRequest = serde_json::from_value(serde_json::json!({
                             "mode": "form",

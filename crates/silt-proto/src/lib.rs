@@ -1360,6 +1360,99 @@ impl std::fmt::Display for AgentState {
     }
 }
 
+/// Why an agent could not start, for scripts and clients to act on (ADR 0220).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum StartErrorKind {
+    UnknownAgent,
+    NotInstalled,
+    SignInRequired,
+    PlanLimit,
+    WorkspaceRefused,
+    SandboxFailed,
+    StartTimeout,
+    ProcessFailed,
+}
+
+impl StartErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownAgent => "unknown_agent",
+            Self::NotInstalled => "not_installed",
+            Self::SignInRequired => "sign_in_required",
+            Self::PlanLimit => "plan_limit",
+            Self::WorkspaceRefused => "workspace_refused",
+            Self::SandboxFailed => "sandbox_failed",
+            Self::StartTimeout => "start_timeout",
+            Self::ProcessFailed => "process_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for StartErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classifies an agent start error string into a machine-readable kind.
+pub fn classify_start_error(error: &str, sign_in: bool) -> StartErrorKind {
+    if sign_in {
+        return StartErrorKind::SignInRequired;
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("no agent called") || lower.contains("unknown agent") {
+        return StartErrorKind::UnknownAgent;
+    }
+    if lower.contains("plan limit")
+        || lower.contains("rate limit")
+        || lower.contains("usage limit")
+        || lower.contains("quota")
+        || lower.contains("credit balance")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+    {
+        return StartErrorKind::PlanLimit;
+    }
+    if lower.contains("sign in")
+        || lower.contains("signed in")
+        || lower.contains("not logged in")
+        || lower.contains("log in")
+        || lower.contains("authenticate")
+        || lower.contains("authentication")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("expired token")
+        || lower.contains("401")
+    {
+        return StartErrorKind::SignInRequired;
+    }
+    if lower.contains("sandbox")
+        || lower.contains("bubblewrap")
+        || lower.contains("bwrap")
+        || lower.contains("seatbelt")
+        || lower.contains("pasta")
+    {
+        return StartErrorKind::SandboxFailed;
+    }
+    if lower.contains("workspace") || lower.contains("does not allow") || lower.contains("refuses") {
+        return StartErrorKind::WorkspaceRefused;
+    }
+    if lower.contains("not installed")
+        || lower.contains("no such file or directory")
+        || lower.contains("command not found")
+        || lower.contains("not found")
+        || lower.contains("enoent")
+    {
+        return StartErrorKind::NotInstalled;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return StartErrorKind::StartTimeout;
+    }
+    StartErrorKind::ProcessFailed
+}
+
 /// Someone's place in the org: every account on the server is a member,
 /// and its admins change it (ADR 0172).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -32,6 +32,23 @@ mod transcript;
 
 pub(crate) use lifecycle::without_urls;
 
+/// Outcome of [`Core::prepare_thread_prompt`]: either delivered to a running
+/// agent or ready to restart the thread's stopped agent via `start_agent`.
+pub(crate) enum PreparedPrompt {
+    Done(crate::protocol::ThreadPromptReply),
+    Start { thread: String, agent: String, options: StartOptions },
+}
+
+fn run_start_error(run: &AcpRun) -> Option<silt_proto::StartErrorKind> {
+    if run.sign_in.is_some() {
+        return Some(silt_proto::StartErrorKind::SignInRequired);
+    }
+    if run.state == AgentState::Error || (!run.ready_once && run.state == AgentState::Stopped && run.error.is_some()) {
+        return run.error.as_deref().map(|err| silt_proto::classify_start_error(err, false));
+    }
+    None
+}
+
 pub(crate) struct AcpRun {
     run: u64,
     pub(crate) info: AgentInfo,
@@ -80,6 +97,8 @@ pub(crate) struct AcpRun {
     /// When each of `asking` and `questions` was put to the person.
     waits: lifecycle::Waits,
     context: Option<ContextUse>,
+    /// Whether this run has completed ACP initialization at least once (ADR 0220).
+    ready_once: bool,
     error: Option<String>,
     /// Each running tool call's output so far, to tell browsers what's new.
     tool_output: HashMap<String, String>,
@@ -782,6 +801,21 @@ impl Core {
         self.acp_start_placed(plan, placed).await
     }
 
+    /// Finds an ACP agent by exact registry id, CLI alias (e.g. `claude`,
+    /// `agy`, `codex`), or display name (ADR 0220).
+    pub(crate) fn resolve_acp_agent(&self, wanted: &str) -> Option<registry::AgentInfo> {
+        let all: Vec<registry::AgentInfo> =
+            std::iter::once(registry::local_agent(&silt_exe())).chain(registry::all(&self.data_dir)).collect();
+        let trimmed = wanted.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        all.iter()
+            .find(|candidate| candidate.id == trimmed)
+            .or_else(|| all.iter().find(|candidate| candidate.id.eq_ignore_ascii_case(&lower)))
+            .or_else(|| all.iter().find(|candidate| candidate.clis.iter().any(|cli| cli.eq_ignore_ascii_case(&lower))))
+            .or_else(|| all.iter().find(|candidate| candidate.name.eq_ignore_ascii_case(&lower)))
+            .cloned()
+    }
+
     /// The agent's side's first part of starting an agent: what's asked is
     /// checked, and where the agent is to run is named for the files' side
     /// to make ready (ADR 0169).
@@ -792,10 +826,7 @@ impl Core {
         agent: &str,
         mut options: StartOptions,
     ) -> Result<StartPlan, CoreError> {
-        let info = std::iter::once(registry::local_agent(&silt_exe()))
-            .chain(registry::all(&self.data_dir))
-            .find(|candidate| candidate.id == agent)
-            .ok_or_else(|| CoreError::Invalid(format!("no agent called {agent}")))?;
+        let info = self.resolve_acp_agent(agent).ok_or_else(|| CoreError::Invalid(format!("no agent called {agent}")))?;
         if options.prompt.as_ref().is_some_and(|prompt| prompt.trim().is_empty()) {
             return Err(CoreError::Invalid("the first prompt is empty".into()));
         }
@@ -911,6 +942,11 @@ impl Core {
     pub(crate) async fn acp_start_placed(&mut self, plan: StartPlan, placed: AgentPlaced) -> Result<String, CoreError> {
         let StartPlan { info, mut options, workspace, attachments, continues, copy_to, reach, place } = plan;
         let AgentPlaced { thread, checkout_id, checkout } = placed;
+        if let Some(title) = options.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
+            && let Some(family) = self.threads.get(&thread).map(|record| record.family)
+        {
+            self.append_conv(family, thread, silt_log::Author::User, silt_log::ConvOp::Title(title.to_owned())).await?;
+        }
         let isolated = self.research.role(thread).isolated();
         if let (Place::Clone { clone, .. }, Some(visibility)) = (&place, options.visibility.clone()) {
             self.register_thread_now(thread).await?;
@@ -1026,6 +1062,7 @@ impl Core {
                 questions: Vec::new(),
                 waits: lifecycle::Waits::default(),
                 context: None,
+                ready_once: false,
                 error: None,
                 tool_output: HashMap::new(),
                 tool_images: HashMap::new(),
@@ -2016,6 +2053,7 @@ impl Core {
             questions: run.questions.iter().map(question_asked).collect(),
             sign_in: run.sign_in.as_ref().map(sign_in::SignIn::asked),
             context: run.context,
+            start_error: run_start_error(run),
             error: run.error.clone(),
             modes: run.modes.as_ref().map(Into::into),
             settings: run.settings.iter().map(Into::into).collect(),
@@ -2037,6 +2075,113 @@ impl Core {
                 Vec::new()
             },
         })
+    }
+
+    /// Machine-readable snapshot of a thread's agent and settled state (ADR 0220).
+    pub(crate) async fn thread_status(&self, selector: &str) -> Result<crate::protocol::ThreadStatusView, CoreError> {
+        let thread = self.find_thread(selector)?;
+        let thread_id = thread.to_string();
+        let settled = self.personal.mine(thread).settled;
+        let queued = self.queue(thread).await.map_or(0, |items| items.len());
+        let has_plugin_approvals = !self.approvals_view(Some(&thread_id), false).await.unwrap_or_default().is_empty();
+        if let Some(status) = self.shown_status(thread) {
+            let waiting_on_owner = has_plugin_approvals
+                || !status.permissions.is_empty()
+                || !status.questions.is_empty()
+                || status.sign_in.is_some()
+                || !status.escalations.is_empty()
+                || matches!(status.state, AgentState::AwaitingPermission | AgentState::AwaitingInput);
+            return Ok(crate::protocol::ThreadStatusView {
+                thread: thread_id,
+                running: status.state.running(),
+                agent: Some(status.agent),
+                agent_id: (!status.agent_id.is_empty()).then_some(status.agent_id),
+                state: status.state,
+                waiting_on_owner,
+                start_error: status.start_error,
+                error: status.error,
+                queued,
+                settled,
+            });
+        }
+        let record = self.agent_runs.get(&thread);
+        let state = record
+            .and_then(|record| AgentState::parse(&record.state))
+            .filter(|state| !state.running())
+            .unwrap_or(AgentState::Stopped);
+        let agent = record.filter(|record| !record.agent.is_empty()).map(|record| record.agent.clone());
+        let agent_id = agent.as_deref().and_then(|name| self.resolve_acp_agent(name)).map(|info| info.id);
+        let error = record.and_then(|record| record.error.clone());
+        let start_error = if state == AgentState::Error {
+            error.as_deref().map(|err| silt_proto::classify_start_error(err, false))
+        } else {
+            None
+        };
+        Ok(crate::protocol::ThreadStatusView {
+            thread: thread_id,
+            running: false,
+            agent,
+            agent_id,
+            state,
+            waiting_on_owner: has_plugin_approvals,
+            start_error,
+            error,
+            queued,
+            settled,
+        })
+    }
+
+    /// First step of `Request::ThreadPrompt`: checks the settled guard, sends
+    /// directly when the agent is running, or returns the start plan needed to
+    /// wake a stopped thread's agent with its kept settings (ADR 0220).
+    pub(crate) async fn prepare_thread_prompt(
+        &mut self,
+        selector: &str,
+        text: String,
+        steer: bool,
+        plan: bool,
+        unsettle: bool,
+        agent: Option<String>,
+    ) -> Result<PreparedPrompt, CoreError> {
+        let thread = self.find_thread(selector)?;
+        if text.trim().is_empty() {
+            return Err(CoreError::Invalid("there is nothing to send".into()));
+        }
+        if self.personal.mine(thread).settled {
+            if !unsettle {
+                return Err(CoreError::Invalid(
+                    "thread_settled: thread is settled; pass --unsettle or start a new thread".into(),
+                ));
+            }
+            self.change_thread_state(
+                &thread.to_string(),
+                crate::protocol::StateChange {
+                    pinned: None,
+                    snooze: None,
+                    settled: Some(false),
+                    seen: false,
+                    reviewed_turn: None,
+                },
+            )
+            .await?;
+        }
+        let thread_id = thread.to_string();
+        if self.acp.get(&thread).is_some_and(|run| run.state.running()) {
+            let delivery = if steer {
+                self.acp_steer(thread, &text, Given::default()).await?
+            } else {
+                self.acp_prompt_with(&thread_id, &text, plan, Given::default()).await?
+            };
+            return Ok(PreparedPrompt::Done(crate::protocol::ThreadPromptReply {
+                thread: thread_id,
+                delivery: delivery.to_owned(),
+            }));
+        }
+        let chosen = agent
+            .or_else(|| self.agent_runs.get(&thread).filter(|record| !record.agent.is_empty()).map(|record| record.agent.clone()))
+            .ok_or_else(|| CoreError::Invalid("no agent has run in this thread yet; pass --agent".into()))?;
+        let options = StartOptions { prompt: Some(text), plan, ..StartOptions::default() };
+        Ok(PreparedPrompt::Start { thread: thread_id, agent: chosen, options })
     }
 
     pub(crate) async fn acp_event(&mut self, thread: ThreadId, run: u64, event: AcpEvent) {
@@ -2311,6 +2456,7 @@ impl Core {
     /// new one starts its own, primed with the thread's conversation.
     async fn acp_ready(&mut self, thread: ThreadId, native: &str, loaded: bool) -> Result<(), CoreError> {
         let run = self.acp.get_mut(&thread).expect("caller checked");
+        run.ready_once = true;
         run.state = AgentState::Idle;
         if run.info.id == registry::CLAUDE_AGENT {
             run.transcript = Some(transcript::Transcript::of(&run.checkout, native));

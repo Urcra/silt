@@ -96,7 +96,7 @@ version. silt_artifact_read gives back a version's source, to revise it after a 
 /// agent then hears (ADR 0090), asking another agent (ADR 0120), and asking
 /// the person to allow a call Auto refused (ADR 0132).
 pub const WRITING_TOOLS: &[&str] =
-    &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate", "silt_research"];
+    &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate", "silt_research", "silt_settle"];
 
 /// The tools only a run watched in the web UI gets.
 pub const SHOW_TOOLS: &[&str] = &[
@@ -485,6 +485,11 @@ fn history_tools() -> Value {
             "name": "silt_ask_take",
             "description": "Take the changes an ask made in its own checkout into yours, by its id, as a pull. Asks in your working tree need nothing taken.",
             "inputSchema": {"type": "object", "properties": {"ask": {"type": "string"}}, "required": ["ask"]}
+        },
+        {
+            "name": "silt_settle",
+            "description": "Mark this thread as settled (done), syncing that state to every device so it leaves active lists. Does not stop your current turn; call it when your work is complete.",
+            "inputSchema": {"type": "object", "properties": {}}
         }
     ]);
     // Each only reads, which a client such as a page connector relies on
@@ -789,7 +794,7 @@ mod tests {
 
     #[test]
     fn every_tool_only_reads_but_messages_and_asks_to_other_agents() {
-        let writing = ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_research"];
+        let writing = ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_research", "silt_settle"];
         for tool in tools(false).as_array().expect("a list").iter().chain(&every_research_tool()) {
             let name = tool["name"].as_str().expect("a name");
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(!writing.contains(&name)), "{name}");
@@ -885,8 +890,8 @@ mod tests {
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(15),
-            "the history tools, the peer tools and the ask tools"
+            Some(16),
+            "the history tools, the peer tools, the ask tools and silt_settle"
         );
         assert_eq!(replies[2]["result"]["content"][0]["text"], "searched \"lexer\"");
         assert_eq!(replies[3]["result"]["isError"], true);

@@ -9,6 +9,8 @@ streaming: string, };
 
 export type AgentState = "starting" | "idle" | "working" | "awaiting_permission" | "awaiting_input" | "error" | "stopped";
 
+export type StartErrorKind = "unknown_agent" | "not_installed" | "sign_in_required" | "plan_limit" | "workspace_refused" | "sandbox_failed" | "start_timeout" | "process_failed";
+
 export type Capabilities = { answer_permissions: boolean, send_prompts: boolean, run_agents: boolean, review: boolean, 
 /**
  * Ask one of the person's computers' agents a page's question (ADR 0072).
@@ -349,7 +351,7 @@ sign_in: SignInAsked | null,
 /**
  * How much of its context window the session uses, when it says.
  */
-context: ContextUse | null, error: string | null, 
+context: ContextUse | null, start_error?: StartErrorKind | null, error: string | null, 
 /**
  * The agent's modes, when it has any.
  */
@@ -2563,7 +2565,11 @@ sandbox: SandboxChoice | null,
  * Whether the thread has computer use, kept for its later runs; what
  * it chose before, else none, when unset (ADR 0161).
  */
-computer: boolean | null, };
+computer: boolean | null, 
+/**
+ * Title recorded for a new thread immediately via `ConvOp::Title` (ADR 0220).
+ */
+title: string | null, };
 
 export type ChatSettings = { 
 /**
