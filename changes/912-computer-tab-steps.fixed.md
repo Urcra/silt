@@ -1,1 +1,1 @@
-- A thread's Computer tab names the format the agent really gets (Claude Agent has Claude's, not Silt's own), lists each of an agent's steps once rather than twice, and lists GitHub Copilot's steps, which it left out.
+- A thread's Computer tab names the format the agent really gets (Claude Agent has Claude's, not Silt's own), lists each of an agent's steps once rather than twice, and lists GitHub Copilot's steps, which it left out. **Start it now** starts the desktop of a thread whose agent has stopped, where it answered "has no checkout here".

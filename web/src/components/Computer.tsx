@@ -409,7 +409,7 @@ export function ComputerPanel({
             </span>
           </span>
         </div>
-        <pre className="max-h-64 overflow-y-auto rounded-sm border border-line bg-bg px-2.5 py-2 font-mono text-xs whitespace-pre-wrap text-fg-2">
+        <pre className="max-h-64 overflow-y-auto rounded-sm border border-line bg-bg px-2.5 py-2 font-mono text-xs break-words whitespace-pre-wrap text-fg-2">
           {view.error}
         </pre>
         <span className="flex flex-wrap items-center gap-1.5">

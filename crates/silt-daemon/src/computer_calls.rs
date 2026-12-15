@@ -183,8 +183,18 @@ impl Core {
         if !self.computer_added(thread) {
             return Err(CoreError::Invalid(NOT_ADDED.into()));
         }
-        let checkout =
-            self.checkout_of(thread).ok_or_else(|| CoreError::Invalid(format!("thread {thread} has no checkout here")))?;
+        // A thread that works in its clone keeps no checkout of its own
+        // once its agent has stopped.
+        let clone = || {
+            let record = self.threads.get(&thread)?;
+            let root = (!record.repo_root.as_os_str().is_empty()).then(|| record.repo_root.clone());
+            self.clones.get(&record.repo).cloned().or(root).filter(|clone| clone.is_dir())
+        };
+        let checkout = self.checkout_of(thread).or_else(clone).ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "thread {thread} has no checkout on this machine for its desktop to show; start its agent here first"
+            ))
+        })?;
         Ok(Starting {
             data_dir: self.data_dir.clone(),
             thread: thread.to_string(),
