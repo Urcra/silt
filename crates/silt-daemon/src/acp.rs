@@ -3321,7 +3321,7 @@ async fn ask_agent(
         instructions: None,
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    let handle = silt_acp::start(start, sender);
+    let handle = silt_acp::start(start.for_agent(&info.id), sender);
     let ready = tokio::time::timeout(PROBE_WAIT, async {
         let mut probe = Probe::NothingOffered;
         while let Some(event) = receiver.recv().await {
