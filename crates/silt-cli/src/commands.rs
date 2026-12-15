@@ -197,13 +197,23 @@ pub fn daemon_restart(if_replaced: bool, now: bool) -> Result<(), Exn<CliError>>
         return Ok(());
     }
     let build = call::<DaemonBuild>(&Request::DaemonBuild)?;
-    if if_replaced && !build.replaced {
-        println!("the daemon runs the build installed");
-        return Ok(());
-    }
-    if if_replaced && !runs_this_program(&build) {
-        println!("the daemon runs another program; `silt daemon restart` restarts it on this one");
-        return Ok(());
+    let same_program = runs_this_program(&build);
+    if if_replaced {
+        if build.supervised {
+            if !build.replaced && same_program {
+                println!("the daemon runs the build installed");
+                return Ok(());
+            }
+        } else {
+            if !build.replaced {
+                println!("the daemon runs the build installed");
+                return Ok(());
+            }
+            if !same_program {
+                println!("the daemon runs another program; `silt daemon restart` restarts it on this one");
+                return Ok(());
+            }
+        }
     }
     if build.working > 0 && !now {
         restart_when_idle()?;
@@ -211,8 +221,12 @@ pub fn daemon_restart(if_replaced: bool, now: bool) -> Result<(), Exn<CliError>>
         return Ok(());
     }
     stop_daemon()?;
-    ensure_daemon()?;
-    println!("restarted");
+    if build.supervised {
+        println!("restarting under supervisor");
+    } else {
+        ensure_daemon()?;
+        println!("restarted");
+    }
     Ok(())
 }
 

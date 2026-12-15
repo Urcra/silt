@@ -32,6 +32,7 @@ To share threads between machines and people, set up a server: see [Self-hosting
 - [Deep research](deep-research.md)
 - [Auto for every agent](auto.md)
 - [Windows and WSL](windows.md)
+- [Running Silt on NixOS](nixos.md)
 - [Machines over SSH](machines.md)
 - [What Silt sends over the network](network.md)
 - [The web UI](web-ui.md)

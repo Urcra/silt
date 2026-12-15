@@ -15,7 +15,7 @@ NixOS also creates an upgrade hazard: `nixos-rebuild switch` restarts systemd un
 **Ship a Nix flake with package and NixOS modules, plus supervised idle-restart support in `silt-daemon`.**
 
 1. **Flake outputs (`flake.nix`):**
-   - `packages.<system>.silt` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`): builds `silt` reproducibly with embedded `web/dist` and `silt-shipped` wasm32-wasip2 plugins, setting `SILT_BUILD_CHANNEL=stable` and `SILT_BUILD_COMMIT` from the flake revision.
+   - `packages.<system>.silt` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`): builds `silt` reproducibly with `SILT_BUILD_CHANNEL=stable` and `SILT_BUILD_COMMIT` from the flake revision, accepting optional `prebuiltWeb` / `prebuiltPlugins` (`SILT_PREBUILT_PLUGINS_DIR` in `silt-shipped/build.rs`) so sandboxed Nix builds work cleanly offline.
    - `nixosModules.silt-daemon`, `nixosModules.silt-server`, `nixosModules.default`, and `overlays.default`.
 
 2. **Supervised idle restart (`silt-daemon`, `silt-cli`):**
@@ -25,7 +25,7 @@ NixOS also creates an upgrade hazard: `nixos-rebuild switch` restarts systemd un
    - `silt daemon restart --if-replaced` returns `0` immediately after arming a supervised idle restart.
 
 3. **NixOS modules (`packaging/nix/`):**
-   - **`services.silt-server`:** system service mirroring `packaging/systemd/silt-server.service` hardening, with options for `package`, `listen`, `publicUrl`, `dataDir`, `environmentFile`, and `extraArgs`.
+   - **`services.silt-server`:** system service mirroring `packaging/systemd/silt-server.service` hardening, with options for `package`, `user`, `group`, `dataDir`, `environmentFile`, and `extraArgs` (runtime `listen` / `public_url` stay in `server.toml` under `dataDir`).
    - **`services.silt-daemon`:** lingering systemd user service for a configured `user` (`users.users.<user>.linger = true`), with `Restart = "always"`, `Environment = [ "SILT_SUPERVISED=systemd" ]`, `restartIfChanged = false`, configurable `dataDir` / `extraPackages` / `environmentFile`, and an activation hook running `silt daemon restart --if-replaced` so upgrades happen immediately when idle or as soon as active turns finish.
 
 4. **Headless SSH sign-in documentation (`docs/guide/nixos.md`, `docs/self-hosting.md`):**

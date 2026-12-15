@@ -5432,6 +5432,12 @@ impl Core {
         let Some(exe) = self.front.take_restart() else {
             return;
         };
+        if self.front.supervised() {
+            tracing::info!("no agent works now; exiting cleanly for supervisor restart");
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let _ = self.events.send(Event::Request(crate::protocol::Request::Shutdown, tx));
+            return;
+        }
         let mut command = std::process::Command::new(&exe);
         command.args(["daemon", "restart"]).current_dir("/").stdin(std::process::Stdio::null());
         match silt_os::spawn_detached(&mut command) {

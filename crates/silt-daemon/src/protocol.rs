@@ -2630,6 +2630,11 @@ pub struct DaemonBuild {
     /// The agents working in it, which stopping it would end: those the web
     /// UI started, unless idle.
     pub working: usize,
+    /// Running under a service supervisor such as systemd (`SILT_SUPERVISED` or
+    /// `NOTIFY_SOCKET`): idle restarts exit cleanly rather than spawning a
+    /// detached daemon (ADR 0222).
+    #[serde(default)]
+    pub supervised: bool,
 }
 
 /// Settings › Daemons: this daemon, and whether restarting it now would end

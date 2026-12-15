@@ -1,0 +1,1 @@
+- NixOS flake, `services.silt-server` and `services.silt-daemon` NixOS modules, supervised idle-aware daemon upgrades (`SILT_SUPERVISED=systemd`), and headless SSH sign-in guide ([ADR 0222](docs/adr/0222-nixos-packaging-and-idle-upgrades.md), [NixOS guide](docs/guide/nixos.md)).

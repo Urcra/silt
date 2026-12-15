@@ -13,10 +13,23 @@ fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("../../plugins");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets it"));
     println!("cargo::rerun-if-env-changed=SILT_SKIP_PLUGIN_BUILD");
+    println!("cargo::rerun-if-env-changed=SILT_PREBUILT_PLUGINS_DIR");
     println!("cargo::rerun-if-changed={}", root.join("Cargo.toml").display());
     println!("cargo::rerun-if-changed={}", root.join("Cargo.lock").display());
     println!("cargo::rerun-if-changed={}", root.join("../crates/silt-plugin-api").display());
     println!("cargo::rerun-if-changed={}", root.join("../crates/silt-plugin/src").display());
+    if let Some(prebuilt) = env::var_os("SILT_PREBUILT_PLUGINS_DIR").filter(|val| !val.is_empty()) {
+        let dir = PathBuf::from(prebuilt);
+        for name in SHIPPED {
+            let file = format!("{}.wasm", name.replace('-', "_"));
+            let from = dir.join(&file);
+            let fallback = dir.join(format!("silt_plugin_{file}"));
+            let source = if from.is_file() { from } else { fallback };
+            std::fs::copy(&source, out.join(&file))
+                .unwrap_or_else(|error| panic!("could not copy prebuilt plugin {}: {error}", source.display()));
+        }
+        return;
+    }
     let skip = env::var_os("SILT_SKIP_PLUGIN_BUILD").is_some_and(|skip| skip != "0");
     let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command

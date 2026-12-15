@@ -156,12 +156,16 @@ impl FrontDoor {
         }
     }
 
+    pub(crate) fn supervised(&self) -> bool {
+        std::env::var_os("SILT_SUPERVISED").is_some_and(|val| !val.is_empty()) || std::env::var_os("NOTIFY_SOCKET").is_some()
+    }
+
     pub(crate) fn build(&self) -> DaemonBuild {
         let replaced = self.0.exe.as_ref().is_some_and(|(exe, at)| ExeStamp::of(exe).is_some_and(|now| now != *at));
         // Sessions it records live on through a restart, as their wrappers
         // record them meanwhile and hand them to the next daemon (ADR 0018).
         let working = self.0.working.load(Ordering::Relaxed);
-        DaemonBuild { exe: self.exe().map(Path::to_owned), replaced, working }
+        DaemonBuild { exe: self.exe().map(Path::to_owned), replaced, working, supervised: self.supervised() }
     }
 
     pub(crate) fn restart_when_idle(&self, exe: PathBuf) {
@@ -212,6 +216,12 @@ impl FrontDoor {
             RestartPlan::WhenIdle => self.restart_when_idle(exe),
             RestartPlan::Now => {
                 self.cancel_restart();
+                if self.supervised() {
+                    tracing::info!("exiting cleanly for supervisor restart, as Settings › Daemons asked");
+                    let (tx, _rx) = tokio::sync::oneshot::channel();
+                    let _ = self.0.doors.send(Request::Shutdown, tx);
+                    return Ok(());
+                }
                 let mut command = std::process::Command::new(&exe);
                 command.args(["daemon", "restart", "--now"]).current_dir("/").stdin(std::process::Stdio::null());
                 silt_os::spawn_detached(&mut command)?;

@@ -5,6 +5,7 @@ mod common;
 
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
 use common::{Machine, Server, eventually, origin};
@@ -349,3 +350,72 @@ fn thread_labels_filter_in_log_search_and_sync_across_devices() {
     );
 }
 
+#[test]
+fn supervised_daemon_exits_cleanly_once_idle_instead_of_spawning_detached() {
+    let root = common::temp_root("silt-supervised");
+    let silt_home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&silt_home).expect("home");
+    fs::create_dir_all(&repo).expect("repo");
+    common::git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("src_main.rs"), "fn main() {}\n").expect("write");
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-m", "init"]);
+
+    let fake =
+        PathBuf::from(env!("CARGO_BIN_EXE_silt")).with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let agents = serde_json::json!([{"id": "v1", "name": "Fake v1", "command": fake}]);
+    fs::write(silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+
+    // Run daemon in foreground as systemd does, with SILT_SUPERVISED=systemd.
+    let mut daemon = common::silt_command();
+    daemon
+        .args(["daemon", "run"])
+        .env("SILT_HOME", &silt_home)
+        .env("SILT_SUPERVISED", "systemd")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = daemon.spawn().expect("spawn supervised daemon");
+
+    let run = |args: &[&str]| {
+        common::silt_command()
+            .args(args)
+            .current_dir(&repo)
+            .env("SILT_HOME", &silt_home)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run silt")
+    };
+
+    assert!(
+        eventually(|| {
+            let out = run(&["daemon", "status"]);
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim().starts_with("running")
+        }),
+        "supervised daemon did not come up"
+    );
+
+    // While idle, `silt daemon restart` asks the supervised daemon to exit cleanly without spawning another.
+    let restarted = run(&["daemon", "restart"]);
+    assert!(
+        restarted.status.success(),
+        "supervised restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&restarted.stdout),
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&restarted.stdout).contains("restarting under supervisor"),
+        "expected supervisor message: {}",
+        String::from_utf8_lossy(&restarted.stdout)
+    );
+
+    // The foreground daemon exits cleanly with status 0, and no rogue detached daemon is left behind.
+    let exited = eventually(|| child.try_wait().expect("try_wait").is_some());
+    assert!(exited, "supervised daemon did not exit cleanly");
+    let status = child.wait().expect("wait daemon");
+    assert!(status.success(), "supervised daemon exited with {status}");
+    let after = run(&["daemon", "status"]);
+    let after_out = String::from_utf8_lossy(&after.stdout);
+    assert_eq!(after_out.trim(), "not running", "no detached daemon should have been spawned: {after_out}");
+}
