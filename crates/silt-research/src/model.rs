@@ -354,6 +354,14 @@ pub struct ResearchRunView {
     pub error: Option<String>,
     #[serde(default)]
     pub sandbox_blocked: bool,
+    /// The run's planner, writer and critic threads other than `thread`,
+    /// which belong under the run as its workers' do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_threads: Vec<String>,
+    /// A thread of the run whose agent waits to be signed in: the run goes
+    /// on once the person signs it in there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_thread: Option<String>,
     pub started_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_ms: Option<i64>,

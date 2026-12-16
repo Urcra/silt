@@ -1,0 +1,6 @@
+- Deep research reaches its report. No run got past its plan before: its web workers, writer and checking agent never started, and the report, once written, could fail to save or to show ([Deep research](docs/guide/deep-research.md), [ADR 0219](docs/adr/0219-a-research-runs-threads-are-its-own-and-never-wait-unseen.md)).
+  - A run's planner, workers, writer and checking agent each work in a thread of their own, so your thread holds the run's card and neither their prompts nor their answers, and keeps the permissions it had.
+  - An agent of a run that needs signing in, as Claude Code does the first time it runs in Silt's sandbox, no longer fails the run: its part waits, the card says so and links to where you sign in, and signing in once serves the run's other agents.
+  - An agent of a run that asks for a permission is refused at once and goes on, rather than waiting on a card nobody sees.
+  - A sub-question no longer starts an agent with nothing to read, and a page from an API that answers only JSON, such as GitHub's, is read.
+  - A run that failed after its workers finished offers **Write the report again**, from what they found.

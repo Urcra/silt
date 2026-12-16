@@ -95,9 +95,22 @@ pub(crate) fn decide_with<'a>(
         .find_map(|wanted| option_kinds.iter().find(|(_, kind)| kind == wanted).map(|(id, _)| id.as_str()))
 }
 
+/// The option that refuses a call, for a thread nobody is there to answer.
+pub(crate) fn refusal(option_kinds: &[(String, String)]) -> Option<&str> {
+    ["reject_once", "reject_always"]
+        .iter()
+        .find_map(|wanted| option_kinds.iter().find(|(_, kind)| kind == wanted).map(|(id, _)| id.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_nobody_is_there_to_answer_is_refused_by_its_own_option() {
+        assert_eq!(refusal(&options()), Some("no"));
+        assert_eq!(refusal(&[("yes".to_owned(), "allow_once".to_owned())]), None);
+    }
 
     fn options() -> Vec<(String, String)> {
         [("yes", "allow_once"), ("always", "allow_always"), ("no", "reject_once")]

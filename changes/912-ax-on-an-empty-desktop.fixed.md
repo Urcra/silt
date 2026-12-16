@@ -1,0 +1,1 @@
+- [Computer use](docs/guide/computer-use.md): the `ax` tool reads an empty tree on a desktop where no program publishes one yet, instead of failing with `NameHasNoOwner` for the accessibility registry, which Silt now starts.

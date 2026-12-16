@@ -33,6 +33,16 @@ fn xvfb() -> Option<Xvfb> {
         eprintln!("skipped: no Xvfb");
         return None;
     }
+    // WSLg mounts the X sockets' folder read-only: an Xvfb there finds no
+    // display it can take, and never writes one.
+    let sockets = std::path::Path::new("/tmp/.X11-unix");
+    let probe = sockets.join(format!(".silt-test-{}", std::process::id()));
+    if sockets.exists() && std::fs::write(&probe, b"").is_err() {
+        assert!(std::env::var_os("SILT_REQUIRE_XVFB").is_none(), "CI's X sockets can be written");
+        eprintln!("skipped: /tmp/.X11-unix can't be written, as under WSLg");
+        return None;
+    }
+    let _ = std::fs::remove_file(&probe);
     // Xvfb takes a free display itself and writes its number once it
     // answers there: tests run as processes of their own, so a number picked
     // here could be another test's server.
