@@ -65,7 +65,11 @@ async fn a_desktop_runs_in_its_own_sandbox_and_is_driven_from_outside() {
         checkout.path().join("new").display(),
         data.path().join("desktops").display(),
     );
-    desktop.launch(&command).expect("launches");
+    let launched = desktop.launch(&command).await.expect("launches");
+    assert!(
+        matches!(&launched, silt_daemon::computer::Launched::Ended { status, said } if status.success() && said.contains("done")),
+        "a command that ends at once is said to have, with what it printed: {launched:?}"
+    );
     let log = wait_for(&data.path().join("desktops/t1/launched.log"), "done");
     for seen in ["display=:0", "X0", "built", "read-only", "no-data"] {
         assert!(log.contains(seen), "{seen:?} in: {log}");

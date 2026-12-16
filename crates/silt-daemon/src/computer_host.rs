@@ -206,7 +206,15 @@ impl HostDesktop {
             .collect();
         let why =
             arguments["why"].as_str().map(str::trim).filter(|why| !why.is_empty()).map(|why| why.chars().take(500).collect());
-        let open = open_apps().await.map_err(CoreError::Invalid)?;
+        let open = open_apps().await.map_err(|why| {
+            tracing::warn!(thread = %run.thread.0, "an agent asked for the person's desktop, which can't be reached: {why}");
+            CoreError::Invalid(why)
+        })?;
+        let wslg = on_wslg();
+        if let Some(nothing) = wslg.then(|| nothing_on_wslg(&wanted, &open)).flatten() {
+            return Ok(told(&nothing));
+        }
+        let on_host_now = |apps: &[App]| if wslg { format!("{} {WSLG_REACH}", on_host_now(apps)) } else { on_host_now(apps) };
         let waiting = {
             let mut host = self.0.lock().await;
             host.drop_old_asks(crate::core::now_ms());
@@ -313,7 +321,10 @@ impl HostDesktop {
             // A Wayland portal's dialog waits for the person: other calls
             // mustn't wait behind it.
             drop(host);
-            let driver = Driver::start(run.clone(), self.clone(), &data_dir, &apps).await.map_err(CoreError::Invalid)?;
+            let driver = Driver::start(run.clone(), self.clone(), &data_dir, &apps).await.map_err(|why| {
+                tracing::warn!(thread = %run.thread.0, "the person's desktop couldn't be driven: {why}");
+                CoreError::Invalid(why)
+            })?;
             host = self.0.lock().await;
             if host.driver.is_some() {
                 driver.stop();
@@ -409,6 +420,35 @@ async fn wait_for(mut waiting: watch::Receiver<Option<Answer>>) -> Option<Answer
     }
 }
 
+/// Whether WSLg's display is the only desktop this daemon reaches.
+fn on_wslg() -> bool {
+    #[cfg(target_os = "linux")]
+    return matches!(silt_os::session::SessionEnv::of_process().session(), silt_os::session::Session::Wslg(_));
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// What of the person's computer a daemon inside WSL reaches.
+const WSLG_REACH: &str = "Silt runs inside WSL here, so this desktop is WSLg's: only the windows of Linux programs \
+started in this distribution. Windows' own apps can't be seen or driven from WSL; for those the person runs Silt's Windows \
+build.";
+
+/// What an agent inside WSL is told at once when nothing it asked for is
+/// on WSLg's display, rather than a card the person can only grant in vain.
+fn nothing_on_wslg(wanted: &[App], open: &[(String, Vec<String>)]) -> Option<String> {
+    let is_open = |app: &App| open.iter().any(|(class, _)| App::new(class) == *app);
+    if !open.is_empty() && (wanted.is_empty() || wanted.iter().any(is_open)) {
+        return None;
+    }
+    let there = if open.is_empty() {
+        "No Linux program has a window open there now".to_owned()
+    } else {
+        let classes: Vec<&str> = open.iter().map(|(class, _)| class.as_str()).collect();
+        format!("None of the apps you asked for has a window there now; open there: {}", classes.join(", "))
+    };
+    Some(format!("{WSLG_REACH} {there}. Use your virtual desktop, or ask the person to open the Linux app first."))
+}
+
 fn on_host_now(apps: &[App]) -> String {
     let names: Vec<&str> = apps.iter().map(App::as_str).collect();
     format!(
@@ -442,11 +482,12 @@ fn ask_view(id: u64, from: &HostRun, why: Option<String>, wanted: &[App], open: 
 /// their windows' titles.
 #[cfg(target_os = "linux")]
 async fn open_apps() -> Result<Vec<(String, Vec<String>)>, String> {
-    if silt_os::wayland::is_session() {
-        return tokio::task::spawn_blocking(crate::computer_wayland::open_apps).await.map_err(|error| error.to_string());
-    }
-    tokio::task::spawn_blocking(|| {
-        let display = silt_os::x11::Display::open(None).map_err(|error| unreachable_display(&error))?;
+    let name = match x11_display()? {
+        Some(name) => name,
+        None => return tokio::task::spawn_blocking(crate::computer_wayland::open_apps).await.map_err(|error| error.to_string()),
+    };
+    tokio::task::spawn_blocking(move || {
+        let display = silt_os::x11::Display::open(Some(&name)).map_err(|error| unreachable_display(&name, &error))?;
         let titled = display.windows().map_err(|error| error.to_string())?;
         let mut apps: Vec<(String, Vec<String>)> = Vec::new();
         for window in display.stack().map_err(|error| error.to_string())? {
@@ -484,12 +525,24 @@ async fn open_apps() -> Result<Vec<(String, Vec<String>)>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn unreachable_display(error: &silt_os::x11::X11Error) -> String {
-    match std::env::var_os("DISPLAY") {
-        None => "Silt's daemon has no DISPLAY or WAYLAND_DISPLAY, so it can't reach this machine's desktop; start it from \
-                 your desktop session"
-            .into(),
-        Some(display) => format!("can't reach this machine's desktop ({}): {error}", display.to_string_lossy()),
+fn unreachable_display(display: &str, error: &silt_os::x11::X11Error) -> String {
+    format!(
+        "can't reach this machine's X11 desktop (DISPLAY={display}): {error}. Silt's daemon reaches the display it was \
+         started with; if that one is gone, start the daemon again from your desktop session (`silt daemon restart`)."
+    )
+}
+
+/// The X11 display the person's desktop is on, or none in a Wayland
+/// session, which its portal drives; an error says why the daemon reaches
+/// no desktop at all.
+#[cfg(target_os = "linux")]
+fn x11_display() -> Result<Option<String>, String> {
+    use silt_os::session::Session;
+    let env = silt_os::session::SessionEnv::of_process();
+    match env.session() {
+        Session::Wayland => Ok(None),
+        Session::X11(display) | Session::Wslg(display) => Ok(Some(display.to_string_lossy().into_owned())),
+        Session::None => Err(env.why_none()),
     }
 }
 
@@ -546,16 +599,16 @@ impl Driver {
 
     #[cfg(target_os = "linux")]
     async fn start(run: RunRef, host: HostDesktop, data_dir: &std::path::Path, apps: &[App]) -> Result<Self, String> {
-        if silt_os::wayland::is_session() {
+        let Some(name) = x11_display()? else {
             return Self::start_wayland(run, host, data_dir, apps).await;
-        }
+        };
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let on_escape = stopped.clone();
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let lock = machine_lock()?;
-            let display = silt_os::x11::Display::open(None).map_err(|error| unreachable_display(&error))?;
-            let watch = silt_os::x11::EscapeWatch::start(None, move || {
+            let display = silt_os::x11::Display::open(Some(&name)).map_err(|error| unreachable_display(&name, &error))?;
+            let watch = silt_os::x11::EscapeWatch::start(Some(&name), move || {
                 on_escape.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _entered = handle.enter();
                 host.held_escape();
@@ -658,7 +711,7 @@ static STOP_SHORTCUT_WATCHED: std::sync::OnceLock<()> = std::sync::OnceLock::new
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn machine_lock() -> Result<std::fs::File, String> {
     #[cfg(target_os = "linux")]
-    let variable = if silt_os::wayland::is_session() { "WAYLAND_DISPLAY" } else { "DISPLAY" };
+    let variable = if matches!(x11_display(), Ok(None)) { "WAYLAND_DISPLAY" } else { "DISPLAY" };
     #[cfg(target_os = "macos")]
     let variable = "DISPLAY";
     let display = std::env::var(variable).unwrap_or_default();
@@ -926,5 +979,17 @@ mod tests {
         .unwrap();
         assert_eq!(view.apps[0].hash.as_deref(), Some(ledger.hash().as_str()), "bound to this run and app");
         assert_eq!(view.thread, silt_types::ThreadId(7).to_string());
+    }
+
+    /// A card for Notepad inside WSL could only be granted in vain.
+    #[test]
+    fn inside_wsl_an_ask_for_what_wslg_doesn_t_show_is_answered_at_once() {
+        let open = vec![("Gedit".to_owned(), vec!["notes.txt".to_owned()])];
+        let windows = nothing_on_wslg(&[App::new("notepad")], &[]).expect("nothing is open");
+        assert!(windows.contains("Windows build") && windows.contains("No Linux program has a window open"), "{windows}");
+        let other = nothing_on_wslg(&[App::new("notepad")], &open).expect("not what's open");
+        assert!(other.contains("open there: Gedit"), "{other}");
+        assert_eq!(nothing_on_wslg(&[App::new("gedit"), App::new("notepad")], &open), None, "one of them is there");
+        assert_eq!(nothing_on_wslg(&[], &open), None, "the person picks from what's open");
     }
 }

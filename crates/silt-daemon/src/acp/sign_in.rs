@@ -360,6 +360,7 @@ impl Core {
                 }
                 run.sign_in = None;
                 self.restart_agent(thread, None).await;
+                self.research_signed_in(thread).await;
             }
             LoginEvent::Exited { .. } => {
                 let cancelled = running.cancelled;
@@ -403,6 +404,17 @@ impl Core {
             isolated,
         };
         self.agent_start(thread, &run.checkout, load, started_as).await
+    }
+
+    /// Starts again an agent that waits to be signed in, now that another
+    /// thread's sign-in serves it too.
+    pub(crate) async fn signed_in_elsewhere(&mut self, thread: ThreadId) {
+        let Some(run) = self.acp.get_mut(&thread) else { return };
+        if run.sign_in.as_ref().is_none_or(|sign_in| sign_in.running.is_some()) {
+            return;
+        }
+        run.sign_in = None;
+        self.restart_agent(thread, None).await;
     }
 
     /// Starts the thread's agent again, loading its session, now that it

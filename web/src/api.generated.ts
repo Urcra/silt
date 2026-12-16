@@ -3109,7 +3109,17 @@ started_by_agent: boolean,
  * Nothing of this run may leave Silt's sandbox: the workspace's rules
  * require it, or an agent started the run.
  */
-sandbox_required: boolean, sandbox_available: boolean, offline: boolean, plan?: ResearchPlan | null, workers: Array<WorkerView>, sources: Array<SourceRecord>, notes: Array<EvidenceNote>, steers?: Array<string>, report_artifact_id?: string | null, report_version?: number | null, verification?: VerificationStats | null, error?: string | null, sandbox_blocked: boolean, started_ms: number, ended_ms?: number | null, };
+sandbox_required: boolean, sandbox_available: boolean, offline: boolean, plan?: ResearchPlan | null, workers: Array<WorkerView>, sources: Array<SourceRecord>, notes: Array<EvidenceNote>, steers?: Array<string>, report_artifact_id?: string | null, report_version?: number | null, verification?: VerificationStats | null, error?: string | null, sandbox_blocked: boolean, 
+/**
+ * The run's planner, writer and critic threads other than `thread`,
+ * which belong under the run as its workers' do.
+ */
+stage_threads?: Array<string>, 
+/**
+ * A thread of the run whose agent waits to be signed in: the run goes
+ * on once the person signs it in there.
+ */
+sign_in_thread?: string | null, started_ms: number, ended_ms?: number | null, };
 
 export type ResearchStartInput = { question: string, effort: Effort, sources: Array<SourceScope>, review_plan: boolean, max_parallel?: number | null, lead_agent?: string | null, lead_model?: string | null, worker_agent?: string | null, worker_model?: string | null, verifier_agent?: string | null, verifier_model?: string | null, 
 /**

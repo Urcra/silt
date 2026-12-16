@@ -51,6 +51,11 @@ pub enum AtspiError {
     Socket(#[from] std::io::Error),
     #[error("the accessibility bus failed: {0}")]
     Bus(#[from] zbus::Error),
+    #[error(
+        "the accessibility registry (at-spi2-registryd, in the at-spi2-core package) didn't start, so no program's tree can \
+         be read: {0}"
+    )]
+    NoRegistry(zbus::Error),
     #[error("{0:?} isn't an accessibility handle")]
     BadHandle(String),
     #[error("this node can't {0}")]
@@ -214,6 +219,17 @@ impl Accessibility {
     }
 
     fn registry(&self) -> Result<Handle, AtspiError> {
+        // The bus starts the registry for the first accessible program;
+        // on a desktop with none yet, its name would have no owner.
+        self.conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "StartServiceByName",
+                &(REGISTRY, 0u32),
+            )
+            .map_err(AtspiError::NoRegistry)?;
         let bus = self.conn.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
