@@ -815,6 +815,13 @@ Set up an MCP server: a remote one by its URL, or a local one by the command aft
 
 List the MCP servers set up here, and the workspaces each is on in
 
+### `silt mcp-server import`
+
+Set up servers your agent CLIs' own configuration names, without their secrets; with no names, list them and where each was found
+
+- `<NAMES>`: The servers to set up, by the names listed
+- `--workspace <WORKSPACE>`: Turn them on in this workspace, whose agents then get their tools; may be given more than once
+
 ### `silt mcp-server tools`
 
 List a server's tools and what an agent's call of each does

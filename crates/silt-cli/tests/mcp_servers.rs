@@ -131,3 +131,25 @@ fn an_agent_gets_a_servers_tools_under_its_name_through_silt() {
     laptop.silt(&["claude"]);
     assert!(servers(&laptop)["history"].is_null(), "and its next start goes without");
 }
+
+#[test]
+fn servers_in_an_agents_configuration_are_listed_and_imported_without_their_secrets() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let origin = origin(root.path());
+    let server = Server::start(&root.path().join("server"));
+    let laptop = Machine::new(root.path(), "laptop", &origin, &server);
+    let config = laptop.agents.join("codex/config.toml");
+    std::fs::create_dir_all(config.parent().expect("its folder")).expect("folder");
+    std::fs::write(&config, "[mcp_servers.docs]\ncommand = \"docs-mcp\"\nenv = { DOCS_TOKEN = \"hunter2\" }\n").expect("written");
+
+    let said = |args: &[&str]| String::from_utf8_lossy(&laptop.silt(args).stdout).into_owned();
+    let listed = said(&["mcp-server", "import"]);
+    assert!(listed.contains("docs\tdocs-mcp\tCodex: ") && listed.contains("config.toml"), "{listed}");
+
+    let imported = said(&["mcp-server", "import", "docs", "--workspace", "Default"]);
+    assert!(imported.contains("docs is set up: docs-mcp") && imported.contains("DOCS_TOKEN"), "{imported}");
+    assert!(said(&["mcp-server", "list"]).contains("docs\tdocs-mcp\tdefault"));
+    assert!(said(&["mcp-server", "import"]).contains("set up here already"));
+    let kept = std::fs::read_to_string(laptop.silt_home.join("mcp-servers.json")).expect("kept");
+    assert!(!kept.contains("hunter2"), "{kept}");
+}

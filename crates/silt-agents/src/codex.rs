@@ -601,6 +601,11 @@ impl Agent for Codex {
         vec![crate::home_from(home, env, "CODEX_HOME", ".codex").join("config.toml")]
     }
 
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let path = crate::home_from(home, env, "CODEX_HOME", ".codex").join("config.toml");
+        vec![crate::McpConfig { path, format: crate::McpFormat::CodexToml }]
+    }
+
     fn id(&self) -> &'static str {
         AGENT
     }

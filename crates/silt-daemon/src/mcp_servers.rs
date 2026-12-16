@@ -5,7 +5,7 @@
 //! action is confirmed by the viewer in the page holding it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -323,40 +323,6 @@ pub fn update(data_dir: &Path, name: &str, change: impl FnOnce(&mut McpServer)) 
     Ok(changed)
 }
 
-/// The servers Claude Code's configuration lists, every tool off, their
-/// secrets left where they are.
-pub(crate) fn from_claude(config: &Path) -> Vec<McpServer> {
-    let Some(json) = read_capped(config, 4 << 20) else { return Vec::new() };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else { return Vec::new() };
-    let Some(servers) = value.get("mcpServers").and_then(serde_json::Value::as_object) else { return Vec::new() };
-    servers
-        .iter()
-        .filter_map(|(name, server)| {
-            let text = |key: &str| server.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
-            let args = server
-                .get("args")
-                .and_then(serde_json::Value::as_array)
-                .map(|args| args.iter().filter_map(|arg| arg.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default();
-            // The variables Claude Code sets for it, by name only: their values stay there.
-            let pass_env = server
-                .get("env")
-                .and_then(serde_json::Value::as_object)
-                .map(|env| env.keys().cloned().collect())
-                .unwrap_or_default();
-            let connector = McpServer {
-                name: name.clone(),
-                command: text("command"),
-                args,
-                url: text("url"),
-                pass_env,
-                ..McpServer::default()
-            };
-            (connector.command.is_some() != connector.url.is_some()).then_some(connector)
-        })
-        .collect()
-}
-
 /// The name a connector's header's secret has in the keyring.
 fn secret_name(connector: &str, header: &str) -> String {
     format!("page-connector/{connector}/{}", header.to_ascii_lowercase())
@@ -409,14 +375,6 @@ pub fn set_connector_secret(data_dir: &Path, name: &str, header: &str, value: Op
         connector.header_secret.push(header.to_owned());
     }
     set_servers(data_dir, &list)
-}
-
-/// Where Claude Code keeps its MCP servers for this person.
-pub(crate) fn claude_config() -> PathBuf {
-    match std::env::var_os("CLAUDE_CONFIG_DIR") {
-        Some(dir) => PathBuf::from(dir).join(".claude.json"),
-        None => silt_os::home_dir().unwrap_or_default().join(".claude.json"),
-    }
 }
 
 /// How long a connector has to start, and a call to answer.
@@ -689,12 +647,12 @@ impl Core {
         Ok(async move { clients.tools(&connector).await.map_err(CoreError::Invalid) })
     }
 
-    /// Adds the servers Claude Code lists that aren't here yet, every tool off.
+    /// Adds the servers agent CLIs list that aren't here yet, every tool off.
     pub(crate) fn import_page_connectors(&self) -> Result<Vec<McpServer>, CoreError> {
         let mut list = servers(&self.data_dir);
-        for imported in from_claude(&claude_config()) {
-            if !list.iter().any(|connector| connector.name == imported.name) {
-                list.push(imported);
+        for imported in self.mcp_importable()? {
+            if !list.iter().any(|connector| connector.name == imported.server.name) {
+                list.push(imported.server);
             }
         }
         set_servers(&self.data_dir, &list)?;
@@ -820,13 +778,10 @@ mod tests {
         set_servers(dir.path(), std::slice::from_ref(&stdio)).expect("kept");
         assert_eq!(servers(dir.path()), [stdio]);
 
-        let config = dir.path().join(".claude.json");
-        std::fs::write(
-            &config,
+        let imported = crate::mcp_import::parse(
+            silt_agents::McpFormat::McpServers,
             r#"{"mcpServers": {"gh": {"url": "https://api.example.com/mcp", "headers": {"Authorization": "Bearer x"}}, "fs": {"command": "fs-mcp", "args": ["--root", "."], "env": {"FS_TOKEN": "secret"}}}}"#,
-        )
-        .expect("write");
-        let imported = from_claude(&config);
+        );
         assert_eq!(imported.len(), 2);
         assert!(
             imported.iter().all(|connector| connector.pages.is_empty() && connector.header_env.is_empty()),

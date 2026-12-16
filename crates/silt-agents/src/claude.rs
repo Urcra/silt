@@ -263,6 +263,11 @@ impl Agent for ClaudeCode {
             .collect()
     }
 
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let path = crate::home_from(home, env, "CLAUDE_CONFIG_DIR", "").join(".claude.json");
+        vec![crate::McpConfig { path, format: crate::McpFormat::McpServers }]
+    }
+
     fn memory(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>, cwd: &Path) -> Option<PathBuf> {
         // Claude Code keys its memory by the git root, joining worktrees to
         // their clone but not a managed checkout, whose git dir is its own.

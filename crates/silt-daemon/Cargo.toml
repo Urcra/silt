@@ -68,6 +68,7 @@ web-push-native = "0.6.0"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+toml = "1.2.1"
 tokio = { version = "1.54.0", features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs", "io-util", "process"] }
 tracing = "0.1.44"
 uuid = { version = "1.28.0", features = ["v4", "v7"] }

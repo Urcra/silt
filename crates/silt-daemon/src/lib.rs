@@ -66,7 +66,7 @@ mod loading;
 pub mod log_files;
 mod log_hub;
 mod mcp_admin;
-mod mcp_import;
+pub mod mcp_import;
 pub mod mcp_oauth;
 mod mcp_proposals;
 pub mod mcp_servers;
