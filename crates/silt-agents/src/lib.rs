@@ -221,6 +221,26 @@ pub struct McpServer {
     pub args: Vec<String>,
 }
 
+/// A file an agent CLI names the person's MCP servers in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpConfig {
+    pub path: PathBuf,
+    pub format: McpFormat,
+}
+
+/// How an agent CLI's file names MCP servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpFormat {
+    /// JSON's `mcpServers`: each a `command` with `args` and `env`, or a
+    /// `url`, `httpUrl` or `serverUrl`.
+    McpServers,
+    /// TOML's `[mcp_servers.<name>]`, Codex's.
+    CodexToml,
+    /// JSON with comments, `mcp`: a `local` server's `command` array, or a
+    /// `remote` one's `url`. OpenCode's.
+    OpenCode,
+}
+
 /// The name agents see Silt's tools under: `mcp__silt__…`.
 pub const SILT_SERVER: &str = "silt";
 /// The name agents see the computer tools under, so they read as the
@@ -572,6 +592,11 @@ pub trait Agent: Send + Sync {
     /// first, so pinning it closes the gap either way. Its sessions and other
     /// state stay writable. `env` reads the run's variables.
     fn read_only_home(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// The files its CLI names the person's MCP servers in, for Silt to
+    /// import them from (ADR 0224). `env` reads the variables.
+    fn mcp_configs(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<McpConfig> {
         Vec::new()
     }
     /// What in its homes belongs to every project, which a run in `cwd`

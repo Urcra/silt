@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use silt_plugin::{Block, Card, Context, Decision, Effect, Prepared, Rule, RuleSource, Rules, Tool, decide, environment_for};
+use silt_plugin::{
+    Block, Card, Context, Decision, Effect, PluginKind, Prepared, Rule, RuleSource, Rules, Tool, decide, environment_for,
+};
 use silt_plugin_host::{Env, Host, Limits, Loaded, Scope};
 use silt_workspace::{FolderAnswer, Policy};
 
@@ -93,13 +95,20 @@ impl Wasm {
         Ok(self.tools_of(data_dir, installed)?.into_iter().map(|tool| tool.name).collect())
     }
 
-    /// The tools of the plugins on in `workspace`, as agents see them.
-    pub(crate) fn tools(&self, data_dir: &Path, workspace: &str, policy: Option<&Policy>) -> Vec<PluginTool> {
+    /// What `installed` is for; one that doesn't load reaches no run anyway.
+    pub(crate) fn kind(&self, data_dir: &Path, installed: &Installed) -> PluginKind {
+        self.loaded(data_dir, installed).map(|loaded| loaded.manifest.kind).unwrap_or_default()
+    }
+
+    /// The tools of the plugins on in `workspace` that reach a run,
+    /// `sandboxed` or not, as agents see them.
+    pub(crate) fn tools(&self, data_dir: &Path, workspace: &str, policy: Option<&Policy>, sandboxed: bool) -> Vec<PluginTool> {
         let mut offered = Vec::new();
-        for installed in installed::load(data_dir)
-            .into_iter()
-            .filter(|installed| installed.on_in(workspace) && org_refusal(data_dir, policy, installed).is_none())
-        {
+        for installed in installed::load(data_dir).into_iter().filter(|installed| {
+            installed.on_in(workspace)
+                && org_refusal(data_dir, policy, installed).is_none()
+                && self.kind(data_dir, installed).reaches(sandboxed)
+        }) {
             match self.tools_of(data_dir, &installed) {
                 Ok(tools) => offered.extend(tools.into_iter().map(|tool| PluginTool {
                     name: installed::tool_name(&installed.id, &tool.name),

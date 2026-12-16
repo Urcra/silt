@@ -226,6 +226,8 @@ pub struct PluginView {
     pub installed: Installed,
     /// `None` when its files can't be read here.
     pub manifest: Option<Manifest>,
+    /// Its manifest's, which Settings groups plugins by.
+    pub kind: silt_plugin::PluginKind,
     pub readme: Option<String>,
     pub trusted: bool,
     /// Its hosts, those its settings name included.
@@ -297,6 +299,7 @@ pub fn views(data_dir: &Path) -> Vec<PluginView> {
                 update: updates.iter().find(|update| update.id == installed.id).cloned(),
                 readme: readme(data_dir, &installed.id),
                 trusted: manifest.as_ref().is_some_and(|manifest| trusted.contains(&manifest.publisher)),
+                kind: manifest.as_ref().map(|manifest| manifest.kind).unwrap_or_default(),
                 manifest,
                 hosts,
                 installed,

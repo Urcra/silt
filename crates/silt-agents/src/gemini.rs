@@ -592,6 +592,11 @@ impl Agent for Gemini {
         self.homes(home, env).into_iter().map(|dir| dir.join("settings.json")).collect()
     }
 
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let path = crate::home_from(home, env, "GEMINI_CLI_HOME", "").join(".gemini/settings.json");
+        vec![crate::McpConfig { path, format: crate::McpFormat::McpServers }]
+    }
+
     fn id(&self) -> &'static str {
         AGENT
     }

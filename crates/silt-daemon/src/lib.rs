@@ -67,7 +67,7 @@ pub mod log_files;
 mod log_hub;
 mod mcp_admin;
 pub mod mcp_from_plugins;
-mod mcp_import;
+pub mod mcp_import;
 pub mod mcp_oauth;
 mod mcp_proposals;
 mod mcp_sandbox;

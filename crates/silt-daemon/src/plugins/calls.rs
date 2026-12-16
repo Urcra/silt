@@ -324,6 +324,17 @@ fn outcome_of(call: &PluginCallRecord) -> Option<Outcome> {
     call.outcome.as_deref().and_then(|outcome| serde_json::from_str(outcome).ok())
 }
 
+/// A run's calls and grants are kept with its thread, so a run that has
+/// none can't make any.
+fn bound(thread: ThreadId) -> Result<(), CoreError> {
+    if thread == ThreadId(0) {
+        return Err(CoreError::Invalid(
+            "this run started before its workspace had plugins; start the agent again to use them".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn id_of(id: i64) -> u64 {
     u64::try_from(id).unwrap_or_default()
 }
@@ -348,24 +359,30 @@ impl Core {
     /// The thread and workspace a run's token was made for, and the token's
     /// hash.
     pub(crate) async fn run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>), CoreError> {
-        let hash = blake3::hash(token.as_bytes()).as_bytes().to_vec();
-        let silt_store::RunToken { thread, workspace, .. } =
-            self.store.run_token(&hash).await?.ok_or_else(|| CoreError::Invalid("this run's token isn't known here".into()))?;
-        // Its calls and grants are kept with its thread, so a run that has
-        // none can't make any.
-        if thread == ThreadId(0) {
-            return Err(CoreError::Invalid(
-                "this run started before its workspace had plugins; start the agent again to use them".into(),
-            ));
-        }
-        Ok((thread, workspace, hash))
+        self.sandboxed_run_of(token).await.map(|(thread, workspace, hash, _)| (thread, workspace, hash))
     }
 
-    /// The tools of the plugins on in the run's workspace, an MCP plugin's
-    /// as its server lists them now, which it does outside the core.
+    /// [`Core::run_of`], and whether the run is in Silt's sandbox.
+    async fn sandboxed_run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>, bool), CoreError> {
+        let found = self.unbound_run_of(token).await?;
+        bound(found.0)?;
+        Ok(found)
+    }
+
+    /// [`Core::sandboxed_run_of`], even for a run with no thread.
+    async fn unbound_run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>, bool), CoreError> {
+        let hash = blake3::hash(token.as_bytes()).as_bytes().to_vec();
+        let silt_store::RunToken { thread, workspace, sandboxed, .. } =
+            self.store.run_token(&hash).await?.ok_or_else(|| CoreError::Invalid("this run's token isn't known here".into()))?;
+        Ok((thread, workspace, hash, sandboxed))
+    }
+
+    /// The tools of the plugins on in the run's workspace that reach it, an
+    /// MCP plugin's as its server lists them now, which it does outside the
+    /// core.
     pub(crate) async fn plugin_tools(&self, token: &str, reply: oneshot::Sender<Response>) {
-        let (thread, workspace) = match self.run_of(token).await {
-            Ok((thread, workspace, _)) => (thread, workspace),
+        let (thread, workspace, sandboxed) = match self.sandboxed_run_of(token).await {
+            Ok((thread, workspace, _, sandboxed)) => (thread, workspace, sandboxed),
             Err(error) => {
                 let _ = reply.send(to_response::<()>(Err(error)));
                 return;
@@ -381,8 +398,9 @@ impl Core {
         let policy = self.workspace_policy(&workspace);
         tokio::spawn(async move {
             // Listing may run a plugin, as one wrapping an MCP server lists its server's tools.
-            let mut offered =
-                tokio::task::spawn_blocking(move || wasm.tools(&data_dir, &workspace, policy.as_ref())).await.unwrap_or_default();
+            let mut offered = tokio::task::spawn_blocking(move || wasm.tools(&data_dir, &workspace, policy.as_ref(), sandboxed))
+                .await
+                .unwrap_or_default();
             if let Some(Some(allowed_id)) = restricted {
                 let prefix = super::installed::tool_name(&allowed_id, "");
                 offered.retain(|tool| tool.name.starts_with(&prefix));
@@ -419,14 +437,28 @@ impl Core {
         tool: &str,
         input: Value,
     ) -> Result<(i64, Arc<watch::Sender<Option<Outcome>>>), CoreError> {
-        let (thread, workspace, run_hash) = self.run_of(token).await?;
+        let (thread, workspace, run_hash, sandboxed) = self.unbound_run_of(token).await?;
         let found = {
             let (wasm, data_dir, workspace, tool) =
                 (self.approvals.wasm.clone(), self.data_dir.clone(), workspace.clone(), tool.to_owned());
             let policy = self.workspace_policy(&workspace);
-            tokio::task::spawn_blocking(move || wasm.find(&data_dir, &workspace, &tool, policy.as_ref())).await.ok().flatten()
+            tokio::task::spawn_blocking(move || {
+                let found = wasm.find(&data_dir, &workspace, &tool, policy.as_ref())?;
+                let kind = wasm.kind(&data_dir, &found.0);
+                Some((found, kind))
+            })
+            .await
+            .ok()
+            .flatten()
         };
-        if let Some((installed, plugin_tool)) = found {
+        if let Some(((installed, plugin_tool), kind)) = found {
+            if !kind.reaches(sandboxed) {
+                return Err(CoreError::Invalid(format!(
+                    "{tool} is {}'s, a sandbox extension, which only agents in Silt's sandbox use; this run isn't sandboxed, so it reaches what the plugin would directly",
+                    installed.id
+                )));
+            }
+            bound(thread)?;
             if let Some(allowed) = self.research.plugin_restriction(thread)
                 && allowed != Some(installed.id.as_str())
             {
@@ -1014,6 +1046,7 @@ mod tests {
             .add_run_token(blake3::hash(b"other-thread").as_bytes(), ThreadId(8), "personal", None, true, 1)
             .await
             .expect("token");
+        store.add_run_token(blake3::hash(b"unsandboxed").as_bytes(), ThreadId(7), "work", None, false, 1).await.expect("token");
         let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
         Core::load(store, ActorId(1), data, events).await.expect("loads")
     }
@@ -1026,7 +1059,10 @@ mod tests {
     }
 
     fn probe_installed(data: &std::path::Path) {
-        let manifest_text = silt_plugin_host::testing::PROBE_MANIFEST.to_owned();
+        probe_installed_as(data, silt_plugin_host::testing::PROBE_MANIFEST.to_owned());
+    }
+
+    fn probe_installed_as(data: &std::path::Path, manifest_text: String) {
         let package = super::super::install::Package {
             manifest: silt_plugin::Manifest::parse(&manifest_text).expect("the probe's manifest"),
             manifest_text,
@@ -1047,6 +1083,41 @@ mod tests {
         let (reply, answer) = oneshot::channel();
         core.plugin_call(token, tool, json!({"name": "ada"}), reply).await;
         answer
+    }
+
+    async fn tool_names(core: &Core, token: &str) -> Vec<String> {
+        let (reply, tools) = oneshot::channel();
+        core.plugin_tools(token, reply).await;
+        let Response::Ok { data: offered } = tools.await.expect("tools") else { panic!("no tools") };
+        offered.as_array().expect("a list").iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sandbox_extension_reaches_only_sandboxed_runs() {
+        let data = tempfile::tempdir().expect("temp dir");
+        probe_installed(data.path());
+        let mut core = core(data.path()).await;
+        assert!(tool_names(&core, "work-run").await.contains(&"probe_files".to_owned()), "a sandboxed run gets its tools");
+        assert!(tool_names(&core, "unsandboxed").await.is_empty(), "an unsandboxed run reaches it all directly");
+
+        let refused = call_tool(&mut core, "unsandboxed", "probe_files").await.await.expect("answers");
+        let Response::Error { message } = refused else { panic!("an unsandboxed run's call ran: {refused:?}") };
+        assert!(message.contains("sandbox extension") && message.contains("isn't sandboxed"), "{message}");
+        assert!(core.approvals_view(None, false).await.expect("approvals").is_empty(), "nothing was asked");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_mcp_server_plugin_reaches_every_run() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let licensed = "license = \"AGPL-3.0-only\"\n";
+        let manifest =
+            silt_plugin_host::testing::PROBE_MANIFEST.replacen(licensed, &format!("{licensed}kind = \"mcp-server\"\n"), 1);
+        assert_ne!(manifest, silt_plugin_host::testing::PROBE_MANIFEST);
+        probe_installed_as(data.path(), manifest);
+        let mut core = core(data.path()).await;
+        assert!(tool_names(&core, "unsandboxed").await.contains(&"probe_files".to_owned()));
+        let _waiting = call_tool(&mut core, "unsandboxed", "probe_files").await;
+        assert_eq!(core.approvals_view(None, false).await.expect("approvals").len(), 1, "its call goes through Silt");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1520,7 +1591,7 @@ mod tests {
         // Not allowed, or not at the version pinned, it's off: no tools, and no calls.
         let allow_silt =
             org(silt_workspace::PluginPolicy { allow: Some(["publisher:silt".into()].into()), ..Default::default() });
-        let offered = wasm.tools(data.path(), "work", Some(&allow_silt));
+        let offered = wasm.tools(data.path(), "work", Some(&allow_silt), true);
         assert!(!offered.iter().any(|tool| tool.name.starts_with("probe_")), "{offered:?}");
         let refused = prepare(parts("test.probe", "look", allow_silt), json!({})).await.expect("ran").unwrap_err();
         assert!(refused.contains("isn't among the plugins your org allows"), "{refused}");

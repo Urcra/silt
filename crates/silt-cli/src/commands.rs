@@ -681,11 +681,13 @@ impl Run<'_> {
         attempt: u32,
     ) -> Result<Launched, Exn<CliError>> {
         let held = self.held;
-        // Only a run whose workspace has plugins calls them, which are kept
-        // with its thread; and a desktop is its thread's.
-        let any_on = silt_daemon::plugins::installed::load(&paths::data_dir())
-            .iter()
-            .any(|installed| installed.on_in(held.workspace.id.as_str()));
+        // Only a run some plugin reaches calls them, which are kept with its
+        // thread; and a desktop is its thread's.
+        let any_on = silt_daemon::plugins::installed::load(&paths::data_dir()).iter().any(|installed| {
+            installed.on_in(held.workspace.id.as_str())
+                && silt_daemon::plugins::installed::manifest(&paths::data_dir(), &installed.id)
+                    .is_ok_and(|manifest| manifest.kind.reaches(reach.is_some()))
+        });
         let computer =
             silt_daemon::workspaces::terminal_computer(held.policy.as_ref(), self.agent, args, reach.is_some(), held.computer);
         let computer_profile = silt_daemon::workspaces::computer_profile(computer).filter(|_| !held.token.is_empty());

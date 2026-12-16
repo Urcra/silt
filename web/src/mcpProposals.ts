@@ -67,5 +67,5 @@ export function addServerLink(name: string, target: string | null | undefined): 
 
 /** A server's own page in Settings. */
 export function serverLink(name: string): string {
-  return `/settings/plugins?${new URLSearchParams({ server: name }).toString()}`
+  return `/settings/plugins/mcp?${new URLSearchParams({ name }).toString()}`
 }

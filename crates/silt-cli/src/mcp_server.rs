@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use clap::{Subcommand, ValueEnum};
 use exn::{Exn, ResultExt as _};
 use silt_daemon::mcp_from_plugins;
+use silt_daemon::mcp_import;
 use silt_daemon::mcp_oauth::sign_in_state;
-use silt_daemon::mcp_servers::{self, ConnectorTool, McpServer, OAuthSetup, ServerSignIn};
+use silt_daemon::mcp_servers::{self, ConnectorTool, Importable, McpServer, OAuthSetup, ServerSignIn};
 use silt_daemon::paths;
 use silt_daemon::protocol::Request;
 
@@ -57,6 +58,14 @@ pub enum McpServerCommand {
     },
     /// Forget this machine's sign-in to a server
     SignOut { name: String },
+    /// Set up servers your agent CLIs' own configuration names, without their secrets; with no names, list them and where each was found
+    Import {
+        /// The servers to set up, by the names listed
+        names: Vec<String>,
+        /// Turn them on in this workspace, whose agents then get their tools; may be given more than once
+        #[arg(long, requires = "names")]
+        workspace: Vec<String>,
+    },
     /// List a server's tools and what an agent's call of each does
     Tools { name: String },
     /// Remove an MCP server
@@ -176,6 +185,34 @@ pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
             call::<String>(&Request::McpServerSignOut { name: name.clone() })?;
             println!("Signed out of {name} on this machine");
         }
+        McpServerCommand::Import { names, workspace } => {
+            let found = mcp_import::importable(&data, silt_os::home_dir().as_deref(), &|name| std::env::var(name).ok());
+            if names.is_empty() {
+                list_importable(&found);
+                return Ok(());
+            }
+            let workspaces = workspace.iter().map(|asked| known_workspace(&data, asked)).collect::<Result<Vec<_>, _>>()?;
+            for server in mcp_import::import(&data, &found, &names, &workspaces).map_err(core_error)? {
+                let name = &server.name;
+                println!("{name} is set up: {}", server.target());
+                if !server.pass_env.is_empty() {
+                    println!(
+                        "  It gets {} from Silt's environment, by name; their values stayed where they were",
+                        server.pass_env.join(", ")
+                    );
+                }
+                if server.url.is_some() {
+                    println!(
+                        "  If it takes a token, keep it in this machine's keyring: silt mcp-server secret {name} Authorization"
+                    );
+                }
+                if server.workspaces.is_empty() {
+                    println!(
+                        "  Turn it on where agents should get its tools: silt mcp-server enable {name} --workspace <workspace>"
+                    );
+                }
+            }
+        }
         McpServerCommand::Tools { name } => {
             let server = find(&data, &name)?;
             let tools: Vec<ConnectorTool> = call(&Request::ConnectorTools { name: name.clone() })?;
@@ -291,6 +328,21 @@ fn sign_in(data: &std::path::Path, name: &str, no_browser: bool) -> Result<(), E
         std::thread::sleep(Duration::from_millis(500));
     }
     Err(fail(format!("the sign-in to {name} didn't finish within 15 minutes; run `silt mcp-server sign-in {name}` again")))
+}
+
+fn list_importable(found: &[Importable]) {
+    if found.is_empty() {
+        println!("No agent CLI's configuration here names an MCP server.");
+        return;
+    }
+    for importable in found {
+        let already = if importable.already { "\tset up here already" } else { "" };
+        let Importable { server, agent, path, .. } = importable;
+        println!("{}\t{}\t{agent}: {path}{already}", server.name, server.target());
+    }
+    if found.iter().any(|importable| !importable.already) {
+        println!("Set them up with `silt mcp-server import <name>… --workspace <workspace>`.");
+    }
 }
 
 fn find(data: &std::path::Path, name: &str) -> Result<McpServer, Exn<CliError>> {

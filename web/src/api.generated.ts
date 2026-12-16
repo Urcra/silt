@@ -659,7 +659,11 @@ export type PluginView = { installed: Installed,
 /**
  * `None` when its files can't be read here.
  */
-manifest: Manifest | null, readme: string | null, trusted: boolean, 
+manifest: Manifest | null, 
+/**
+ * Its manifest's, which Settings groups plugins by.
+ */
+kind: PluginKind, readme: string | null, trusted: boolean, 
 /**
  * Its hosts, those its settings name included.
  */
@@ -709,6 +713,8 @@ id: string, name: string, version: string, publisher: string, description: strin
  * The WIT world it was built for, such as `silt:plugin@1`.
  */
 world: string, build: Build, capabilities: Array<Capability>, actions: Array<ActionSpec>, environments?: Environments | null, settings: Array<SettingSpec>, credentials: Array<CredentialSpec>, docs: Docs, };
+
+export type PluginKind = "mcp-server" | "sandbox-extension";
 
 export type Build = { "cargo": { package: string, toolchain: string, } } | { "asset": { url: string, sha256: string, } } | "shipped";
 
