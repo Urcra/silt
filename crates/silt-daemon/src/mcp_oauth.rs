@@ -90,16 +90,19 @@ fn rename_in(vault: &dyn Vault, data_dir: &Path, old: &str, new: &str) -> Result
     if old == new {
         return Ok(());
     }
+    let mut all = known(data_dir);
+    // Never signed in to here: the keyring isn't asked, so a machine without
+    // one can still rename it.
+    let Some(moved) = all.remove(old) else {
+        return Ok(());
+    };
     if let Some(kept) = vault.read(&secret_name(old))? {
         vault.write(&secret_name(new), Some(&kept))?;
         vault.write(&secret_name(old), None)?;
     }
-    let mut all = known(data_dir);
-    if let Some(moved) = all.remove(old) {
-        all.insert(new.to_owned(), moved);
-        let json = serde_json::to_vec_pretty(&all).map_err(|error| error.to_string())?;
-        write_atomically(&data_dir.join(KNOWN_FILE), &json).map_err(|error| error.to_string())?;
-    }
+    all.insert(new.to_owned(), moved);
+    let json = serde_json::to_vec_pretty(&all).map_err(|error| error.to_string())?;
+    write_atomically(&data_dir.join(KNOWN_FILE), &json).map_err(|error| error.to_string())?;
     Ok(())
 }
 
