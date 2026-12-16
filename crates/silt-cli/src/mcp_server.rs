@@ -354,12 +354,10 @@ fn known_workspace(data: &std::path::Path, asked: &str) -> Result<String, Exn<Cl
     if asked == "*" {
         return Ok(asked.to_owned());
     }
-    let all = silt_daemon::workspaces::load(data).map(|all| all.workspaces).unwrap_or_default();
-    if all.is_empty() && asked == "default" {
-        return Ok(asked.to_owned());
-    }
+    // With no workspaces.json, the one workspace there is is the implicit Default.
+    let all = silt_daemon::workspaces::load(data).unwrap_or_else(|| silt_workspace::Workspaces::single(None)).workspaces;
     all.iter()
-        .find(|workspace| workspace.id.as_str() == asked || workspace.name == asked)
+        .find(|workspace| workspace.id.as_str() == asked || workspace.name.to_lowercase() == asked.to_lowercase())
         .map(|workspace| workspace.id.as_str().to_owned())
         .ok_or_else(|| fail(format!("no workspace {asked}; `silt workspace list` names them")))
 }

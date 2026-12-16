@@ -83,6 +83,21 @@ fn a_local_server_runs_as_you_or_in_its_own_sandbox_and_local_mcp_became_one() {
 }
 
 #[test]
+fn a_server_is_turned_on_in_the_implicit_default_workspace_by_its_name() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let laptop = Machine::without_server(root.path(), "laptop", &origin(root.path()));
+    assert!(!laptop.silt_home.join("workspaces.json").exists(), "only the implicit workspace");
+    laptop.silt(&["mcp-server", "add", "blender", "--", "uvx", "blender-mcp"]);
+    for asked in ["Default", "default", "DEFAULT"] {
+        laptop.silt(&["mcp-server", "disable", "blender", "--workspace", asked]);
+        laptop.silt(&["mcp-server", "enable", "blender", "--workspace", asked]);
+        let listed = laptop.stdout(&["mcp-server", "list"]);
+        assert!(listed.lines().any(|line| line.starts_with("blender\t") && line.ends_with("\tdefault")), "{asked}: {listed}");
+    }
+    assert!(!laptop.run(&["mcp-server", "enable", "blender", "--workspace", "Work"]).status.success(), "no workspace Work");
+}
+
+#[test]
 fn an_agent_gets_a_servers_tools_under_its_name_through_silt() {
     let root = tempfile::tempdir().expect("temp dir");
     let origin = origin(root.path());
