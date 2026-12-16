@@ -74,7 +74,12 @@ fn a_thread_that_adds_computer_use_gives_its_agent_the_computer_tools() {
     laptop.silt(&["claude", "--computer"]);
     let listed = servers(&laptop);
     if !cfg!(target_os = "linux") {
-        assert!(listed["computer"].is_null(), "only Linux has a desktop to drive so far: {listed}");
+        assert!(listed["computer"].is_null(), "only Linux has a virtual desktop so far: {listed}");
+        let policy = ["workspace", "policy", "Default", "--computer", "host", "--silt-sandbox", "off"];
+        assert!(laptop.silt(&policy).status.success());
+        laptop.silt(&["claude", "--computer"]);
+        let own = args(&servers(&laptop)["computer"]);
+        assert!(own.contains(&"--host".to_owned()), "macOS and Windows have the person's own desktop: {own:?}");
         return;
     }
     let computer = args(&listed["computer"]);
@@ -178,6 +183,12 @@ fn an_agent_drives_a_window_on_its_thread_s_desktop() {
     assert_eq!(launched["isError"], false, "{launched}");
     let log = home.join("fake-window.log");
     wait_for(&log, "ready");
+    let mistyped = mcp("launch", json!({"command": "no-such-program --flag"}));
+    assert_eq!(mistyped["isError"], true, "a program that ends at once is said to have: {mistyped}");
+    assert!(mistyped.to_string().contains("no-such-program") && mistyped.to_string().contains("not found"), "{mistyped}");
+    let gone = mcp("launch", json!({"command": "echo done"}));
+    assert_eq!(gone["isError"], false, "{gone}");
+    assert!(gone.to_string().contains("ended at once") && gone.to_string().contains("done"), "{gone}");
 
     let refused = mcp("left_click", json!({"coordinate": [10, 10]}));
     assert_eq!(refused["isError"], true, "input before a look is refused: {refused}");
@@ -203,6 +214,17 @@ fn an_agent_drives_a_window_on_its_thread_s_desktop() {
     wait_for(&log, "key 0x69");
     let said = fs::read_to_string(&log).expect("log");
     assert!(said.contains("key 0x68\nkey 0x69"), "h then i: {said}");
+
+    // The window publishes no accessibility tree: the desktop's reads as
+    // empty, where the registry no program had started used to be an error.
+    let configs = ["/etc/at-spi2/accessibility.conf", "/usr/share/defaults/at-spi2/accessibility.conf"];
+    if silt_os::find_program("dbus-daemon", &silt_os::program_path()).is_some()
+        && configs.iter().any(|config| std::path::Path::new(config).exists())
+    {
+        let tree = mcp("ax", json!({"mode": "observe"}));
+        assert_eq!(tree["isError"], false, "{tree}");
+        assert!(tree.to_string().contains("desktop frame"), "{tree}");
+    }
 
     // Each family's format drives it too, each in its own coordinates.
     let clicks = || fs::read_to_string(&log).unwrap_or_default().lines().filter(|line| line.starts_with("click ")).count();
@@ -298,6 +320,70 @@ fn an_agent_drives_a_window_on_its_thread_s_desktop() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     laptop.web("POST", &panel, Some(json!({"control": "stop"})));
+}
+
+/// A desktop that can't start says what failed: Xvfb's own last words when
+/// it dies, and the sandbox when that is what's missing, to the agent, the
+/// Computer tab and the daemon's log alike.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desktop_that_can_t_start_says_what_failed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if let Some(why) = silt_daemon::sandbox::unavailable(silt_workspace::Backend::Bubblewrap) {
+        assert!(std::env::var_os("SILT_REQUIRE_XVFB").is_none(), "CI has the desktop's tools: {why}");
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let root = tempfile::tempdir().expect("temp dir");
+    let origin = origin(root.path());
+    let server = Server::start(&root.path().join("server"));
+    let laptop = Machine::new(root.path(), "laptop", &origin, &server);
+    let policy = ["workspace", "policy", "Default", "--computer", "host", "--silt-sandbox", "off", "--network", "none"];
+    assert!(laptop.silt(&policy).status.success());
+
+    // An Xvfb that dies as a real one does when its display is taken.
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let xvfb = bin.join("Xvfb");
+    let dying = "#!/bin/sh\necho '> Warning:          Could not resolve keysym XF86Sos' >&2\n\
+                 echo '(EE) Fatal server error:' >&2\necho '(EE) Server is already active for display 0' >&2\nexit 1\n";
+    fs::write(&xvfb, dying).expect("the stand-in");
+    fs::set_permissions(&xvfb, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .expect("a PATH");
+    let path = path.to_string_lossy();
+    assert!(laptop.silt(&["daemon", "stop"]).status.success());
+    assert!(laptop.silt_with(&["daemon", "start"], &[("PATH", &path)]).status.success());
+    laptop.silt(&["claude", "--computer"]);
+    let computer = args(&servers(&laptop)["computer"]);
+    let after = |flag: &str| computer.iter().skip_while(|arg| *arg != flag).nth(1).cloned().expect(flag);
+    let (thread, token) = (after("--thread"), after("--token"));
+    let screenshot = || {
+        let args = ["mcp", "--thread", &thread, "--computer", "claude", "--token", &token, "--host"];
+        let call = json!({"method": "tools/call", "params": {"name": "screenshot", "arguments": {}}});
+        let result = exchange(&laptop, &args, &[call])[0]["result"].clone();
+        assert_eq!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap_or_default().to_owned()
+    };
+    let said = screenshot();
+    assert!(said.contains("X server (Xvfb") && said.contains("Server is already active for display 0"), "{said}");
+    assert!(!said.contains("keysym") && said.contains("xvfb.log"), "its own words, without the keymap's noise: {said}");
+    assert!(said.contains("call `desktop` with `host`"), "a run that may ask for the person's desktop is told so: {said}");
+    let view = laptop.web("GET", &format!("/api/threads/{thread}/computer"), None);
+    assert_eq!(view["state"], "failed", "{view}");
+    assert!(view["error"].as_str().unwrap_or_default().contains("Server is already active"), "{view}");
+    let logged = fs::read_to_string(laptop.silt_home.join("logs/daemon.jsonl")).unwrap_or_default();
+    assert!(logged.contains("virtual desktop didn't start") && logged.contains("Server is already active"), "{logged}");
+
+    // Without a sandbox, the X server isn't what's blamed.
+    assert!(laptop.silt(&["daemon", "stop"]).status.success());
+    assert!(laptop.silt_with(&["daemon", "start"], &[("SILT_BWRAP", "/bin/false")]).status.success());
+    let said = screenshot();
+    assert!(said.contains("Silt's sandbox, which can't be made on this machine"), "{said}");
+    assert!(!said.contains("X server"), "{said}");
 }
 
 /// With `--computer-builtin on`, a CLI that has computer use of its own
@@ -529,9 +615,19 @@ fn png_pixel(png: &[u8], x: u32, y: u32) -> [u8; 3] {
 fn an_agent_drives_only_the_apps_the_person_grants_on_their_desktop() {
     use base64::Engine as _;
 
-    if silt_os::find_program("Xvfb", &silt_os::program_path()).is_none() {
-        assert!(std::env::var_os("SILT_REQUIRE_XVFB").is_none(), "CI has Xvfb");
-        eprintln!("skipped: no Xvfb");
+    // WSLg mounts the X sockets' folder read-only, so no X server of the
+    // test's own starts outside a sandbox there.
+    let sockets = std::path::Path::new("/tmp/.X11-unix");
+    let missing = if silt_os::find_program("Xvfb", &silt_os::program_path()).is_none() {
+        Some("no Xvfb")
+    } else if sockets.exists() && tempfile::tempfile_in(sockets).is_err() {
+        Some("/tmp/.X11-unix can't be written, as under WSLg")
+    } else {
+        None
+    };
+    if let Some(why) = missing {
+        assert!(std::env::var_os("SILT_REQUIRE_XVFB").is_none(), "CI has Xvfb: {why}");
+        eprintln!("skipped: {why}");
         return;
     }
     let root = tempfile::tempdir().expect("temp dir");

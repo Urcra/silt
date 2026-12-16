@@ -1,7 +1,7 @@
 //! Clean SSRF-safe HTTP(S) fetcher and DOI/arXiv verifier for Deep Research
 //! (ADR 0164).
 //!
-//! Sends `Accept: text/markdown, text/html;q=0.9`, blocks private/loopback/
+//! Asks for Markdown before HTML, text and JSON, blocks private/loopback/
 //! metadata addresses, caps body size and timeout, converts HTML to clean
 //! Markdown, and records paywalls or bot challenges honestly without bypassing
 //! them.
@@ -251,24 +251,24 @@ async fn fetch_checked(raw: &str, offline: bool, literal_loopback: bool, named_l
         }
     };
 
-    let response =
-        match client.get(parsed).header(reqwest::header::ACCEPT, "text/markdown, text/html;q=0.9, text/plain;q=0.8").send().await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return FetchResult {
-                    url: url_str,
-                    final_url: None,
-                    domain,
-                    title: String::new(),
-                    status: SourceStatus::Broken,
-                    http_status: None,
-                    markdown: String::new(),
-                    excerpt: String::new(),
-                    reason: Some(format!("network error: {error}")),
-                };
-            }
-        };
+    // An API that answers only JSON, such as GitHub's, refuses a request that accepts none of it.
+    const ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.7, */*;q=0.1";
+    let response = match client.get(parsed).header(reqwest::header::ACCEPT, ACCEPT).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return FetchResult {
+                url: url_str,
+                final_url: None,
+                domain,
+                title: String::new(),
+                status: SourceStatus::Broken,
+                http_status: None,
+                markdown: String::new(),
+                excerpt: String::new(),
+                reason: Some(format!("network error: {error}")),
+            };
+        }
+    };
 
     let final_url_str = response.url().as_str().to_owned();
     let final_domain = extract_domain(&final_url_str);
