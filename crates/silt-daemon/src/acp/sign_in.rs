@@ -59,7 +59,7 @@ impl SignIn {
                 let screen = LoginScreen::read(&running.output);
                 // Claude can open the browser without leaving a readable prompt in the terminal.
                 let claude_code = (running.keeps_token || matches!(running.method.as_str(), "claude-ai-login" | "console-login"))
-                    && screen.link.is_some()
+                    && !running.output.is_empty()
                     && screen.code.is_none()
                     && running.typed_at.is_none();
                 SignInShown {
@@ -559,6 +559,8 @@ mod tests {
             }),
             ..SignIn::default()
         };
+        assert!(sign_in.asked().running.unwrap().asks_code);
+        sign_in.running.as_mut().unwrap().output = b"Opening browser to sign in".to_vec();
         assert!(sign_in.asked().running.unwrap().asks_code);
         let running = sign_in.running.as_mut().unwrap();
         running.typed_at = Some(running.output.len());
