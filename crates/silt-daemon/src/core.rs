@@ -555,6 +555,8 @@ pub struct Core {
     /// The running clients of the person's MCP servers, for agents and
     /// pages (ADR 0224, ADR 0080).
     pub(crate) mcp_clients: std::sync::Arc<crate::mcp_servers::Clients>,
+    /// Agents' proposals of MCP servers (ADR 0224).
+    pub(crate) mcp_proposals: crate::mcp_proposals::Proposals,
     /// When each artifact's page last asked `sample`, for its rate.
     pub(crate) samples: HashMap<String, Vec<Instant>>,
     /// How many page questions this machine's agent answers now, across pages.
@@ -1215,6 +1217,7 @@ impl Core {
                 data_dir,
                 crate::mcp_oauth::OAuth::new(data_dir, bus.clone()),
             )),
+            mcp_proposals: crate::mcp_proposals::Proposals::load(data_dir),
             rooms: silt_proto::rooms::Hub::default(),
             bus,
             listing,

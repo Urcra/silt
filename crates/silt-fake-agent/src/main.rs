@@ -13,7 +13,7 @@
 //! optional box for an answer of one's own, and none required. A prompt saying `Ponder` makes it think for a while between its
 //! edit and a read, `Ponder long` for half a minute. A prompt saying `Later` makes it say more once the prompt was
 //! answered, as an agent going on by itself, without saying it works or
-//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Detached` makes it leave a shell running and read
+//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Propose server <name> <url>` proposes an MCP server with `silt_mcp_add`, `List servers` names the MCP servers its session has, and `Use tool <name>` makes a call of that name. `Detached` makes it leave a shell running and read
 //! it once the turn is over, as Copilot does (once `FAKE_GO_ON_WHEN`'s file is there, when set); `Forgotten` leaves a real process,
 //! `silt-fake-agent keep-running <cwd>`, in one it never reads. With `FAKE_ACP_CRASH` set it dies on a prompt; with
 //! `FAKE_ACP_HANG` it never answers at all, as an agent stuck starting.
@@ -517,7 +517,7 @@ async fn agent() -> Result<()> {
                         let taken = ToolCallUpdateFields::new().status(ToolCallStatus::Completed).content(content);
                         notify(&worker, &session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("shot-1", taken)))?;
                     }
-                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Ask agent ") {
+                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Ask agent ") || newest(&prompt).contains("Propose server ") {
                         show(&worker, &session, &state, &cwd, &prompt).await?;
                     }
                     let mut reply = if allowed { format!("Done: {prompt}") } else { "I was not allowed to edit.".to_owned() };
@@ -528,6 +528,18 @@ async fn agent() -> Result<()> {
                             .unwrap_or_default();
                         names.sort();
                         reply = format!("{reply}: {}", if names.is_empty() { "nothing there".to_owned() } else { names.join(", ") });
+                    }
+                    if let Some(tool) = newest(&prompt).split_once("Use tool ").and_then(|(_, rest)| rest.split_whitespace().next()) {
+                        let used = ToolCall::new("used-1", tool).kind(ToolKind::Other).raw_input(serde_json::json!({}));
+                        notify(&worker, &session, SessionUpdate::ToolCall(used))?;
+                        let done = ToolCallUpdateFields::new().status(ToolCallStatus::Completed).raw_output(serde_json::json!("used"));
+                        notify(&worker, &session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("used-1", done)))?;
+                    }
+                    if newest(&prompt).contains("List servers") {
+                        // The MCP servers its session was given (ADR 0224).
+                        let servers = state.lock().expect("lock").mcp.get(&session.to_string()).cloned().unwrap_or_default();
+                        let names: Vec<&str> = servers.iter().filter_map(server_name).collect();
+                        reply = format!("{reply}: servers {}", names.join(", "));
                     }
                     notify(&worker, &session, SessionUpdate::AgentMessageChunk(text(reply.clone())))?;
                     let later = prompt.contains("Later");
@@ -679,6 +691,10 @@ async fn show(
             arguments["wait"] = serde_json::json!(false);
         }
         ("silt_ask", arguments)
+    } else if let Some((_, rest)) = newest(prompt).split_once("Propose server ") {
+        let mut words = rest.split_whitespace();
+        let (name, url) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+        ("silt_mcp_add", serde_json::json!({"name": name, "url": url, "why": "To try its tools."}))
     } else if let Some(path) = newest(prompt).split_once("Folder ").and_then(|(_, rest)| rest.split_whitespace().next()) {
         ("folders_request", serde_json::json!({"path": path, "reason": "the app uses it"}))
     } else if prompt.contains("Show me the video") {
@@ -965,6 +981,16 @@ const SCREENSHOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADU
 
 /// A prompt's last paragraph: what was asked, past a conversation primed
 /// before it.
+fn server_name(server: &agent_client_protocol::v1::schema::McpServer) -> Option<&str> {
+    use agent_client_protocol::v1::schema::McpServer;
+    match server {
+        McpServer::Stdio(stdio) => Some(&stdio.name),
+        McpServer::Http(http) => Some(&http.name),
+        McpServer::Sse(sse) => Some(&sse.name),
+        _ => None,
+    }
+}
+
 fn newest(prompt: &str) -> &str {
     prompt.trim_end().rsplit("\n\n").next().unwrap_or(prompt)
 }

@@ -347,7 +347,7 @@ pub(super) async fn end(
 impl Core {
     /// The thread and workspace a run's token was made for, and the token's
     /// hash.
-    pub(super) async fn run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>), CoreError> {
+    pub(crate) async fn run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>), CoreError> {
         let hash = blake3::hash(token.as_bytes()).as_bytes().to_vec();
         let silt_store::RunToken { thread, workspace, .. } =
             self.store.run_token(&hash).await?.ok_or_else(|| CoreError::Invalid("this run's token isn't known here".into()))?;

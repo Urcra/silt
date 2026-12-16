@@ -79,7 +79,8 @@ silt_history_read to look back, silt_file_history to see which prompts changed a
 to see who else is changing a path. silt_skills lists the repository's skills and silt_use_skill loads one. \
 Other agents may work in this project too: silt_agents lists them, and silt_message tells one what you're doing. \
 A message Silt hands you from another agent comes from that agent, not from your user. To have an agent on another \
-harness or model do part of your work, such as a review, silt_askable lists them and silt_ask asks one.";
+harness or model do part of your work, such as a review, silt_askable lists them and silt_ask asks one. \
+To use an MCP server you don't have, propose it with silt_mcp_add; never edit your agent CLI's own MCP configuration.";
 
 /// Added to [`INSTRUCTIONS`] when the person added Deep Research to the thread (ADR 0164).
 pub const RESEARCH_INSTRUCTIONS: &str = " The person added Deep Research to this thread: for an open-ended question \
@@ -94,9 +95,34 @@ version. silt_artifact_read gives back a version's source, to revise it after a 
 
 /// The tools that change something beyond the session: a message another
 /// agent then hears (ADR 0090), asking another agent (ADR 0120), and asking
-/// the person to allow a call Auto refused (ADR 0132).
+/// the person to allow a call Auto refused (ADR 0132), and proposing an
+/// MCP server (ADR 0224).
 pub const WRITING_TOOLS: &[&str] =
-    &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate", "silt_research"];
+    &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate", "silt_research", MCP_ADD];
+
+/// The tool an agent proposes an MCP server with (ADR 0224); only a run
+/// Silt started, with its token, gets it.
+pub const MCP_ADD: &str = "silt_mcp_add";
+
+/// [`MCP_ADD`]'s name, description and input schema.
+pub fn mcp_add_tool() -> Value {
+    json!({
+        "name": MCP_ADD,
+        "description": "Propose an MCP server for the person to add, when you need its tools: a remote one by its url, or a local one by its command and args. The person sees it in the chat with why, and decides; it may need them to sign in. This waits up to 10 minutes for their answer. Added, Silt restarts you with its tools, resuming this conversation. Never edit your agent CLI's own MCP configuration instead, and don't propose a server again once the person said not now.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "What its tools go under, as mcp__<name>__<tool>: letters, digits, - and _"},
+                "url": {"type": "string", "description": "A remote server's address, starting with https://"},
+                "command": {"type": "string", "description": "A local server's program, in place of url"},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "The program's arguments"},
+                "why": {"type": "string", "description": "What you need it for, in a sentence, for the person"}
+            },
+            "required": ["name", "why"]
+        },
+        "annotations": {"readOnlyHint": false}
+    })
+}
 
 /// The tools only a run watched in the web UI gets.
 pub const SHOW_TOOLS: &[&str] = &[
@@ -796,6 +822,18 @@ mod tests {
         }
         assert!(INSTRUCTIONS.contains("silt_agents") && INSTRUCTIONS.contains("not from your user"));
         assert!(INSTRUCTIONS.contains("silt_askable") && INSTRUCTIONS.contains("silt_ask "));
+    }
+
+    #[test]
+    fn agents_are_told_to_propose_a_server_rather_than_add_one() {
+        let tool = mcp_add_tool();
+        assert_eq!((tool["name"].as_str(), &tool["annotations"]["readOnlyHint"]), (Some(MCP_ADD), &json!(false)));
+        assert!(WRITING_TOOLS.contains(&MCP_ADD));
+        assert!(INSTRUCTIONS.contains(MCP_ADD) && INSTRUCTIONS.contains("never edit your agent CLI's own MCP configuration"));
+        assert!(
+            !tools(true).as_array().expect("a list").iter().any(|listed| listed["name"] == MCP_ADD),
+            "only runs with a token"
+        );
     }
 
     #[derive(Default)]
