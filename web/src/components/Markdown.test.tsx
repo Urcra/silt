@@ -30,7 +30,8 @@ test("a message's Markdown renders, and its HTML and scripts don't", () => {
   expect(screen.getByText('rust')).toBeInTheDocument()
   expect(container.querySelector('script')).toBeNull()
   expect(container.querySelector('img')).toBeNull()
-  expect(screen.getByText('bad').getAttribute('href') ?? '').not.toContain('javascript')
+  expect(screen.getByText('bad').tagName).toBe('SPAN')
+  expect(screen.getByText('bad').getAttribute('href')).toBeNull()
   expect((window as unknown as { hacked?: boolean }).hacked).toBeUndefined()
 })
 
@@ -68,7 +69,36 @@ test('a link to a file of the thread opens it beside the conversation, and a mod
   expect(screen.getByRole('link', { name: 'the site' })).toHaveAttribute('href', 'https://example.com')
 })
 
-test('without a thread, a relative link stays as written', () => {
-  const { container } = render(<Markdown text="[the ADR](docs/adr/0164-deep-research.md)" />)
+test('a file:// link in Markdown survives sanitization and opens in the thread file viewer', () => {
+  const open = vi.fn()
+  render(
+    <FileLinks.Provider
+      value={{ thread: 'abc123', repo: '/home/ann/code/silt-work', remote: 'github.com/Urcra/silt', base: '', open }}
+    >
+      <Markdown text="See [hosted-app-and-phones.md](file:///home/ann/code/silt-work/docs/guide/hosted-app-and-phones.md) and [Markdown.tsx](file:///home/ann/code/silt-work/web/src/components/Markdown.tsx#L10-L20)." />
+    </FileLinks.Provider>,
+  )
+  const guide = screen.getByRole('link', { name: 'hosted-app-and-phones.md' })
+  expect(guide).toHaveAttribute('href', '/t/abc123/files/docs/guide/hosted-app-and-phones.md')
+  fireEvent.click(guide)
+  expect(open).toHaveBeenLastCalledWith({ path: 'docs/guide/hosted-app-and-phones.md', lines: null, outside: false })
+
+  const code = screen.getByRole('link', { name: 'Markdown.tsx' })
+  expect(code).toHaveAttribute('href', '/t/abc123/files/web/src/components/Markdown.tsx#L10-L20')
+  fireEvent.click(code)
+  expect(open).toHaveBeenLastCalledWith({
+    path: 'web/src/components/Markdown.tsx',
+    lines: { start: 10, end: 20 },
+    outside: false,
+  })
+})
+
+test('without a thread, a relative link stays as written and a file:// link renders as plain text', () => {
+  const { container } = render(
+    <Markdown text="[the ADR](docs/adr/0164-deep-research.md) and [local](file:///home/ann/silt/README.md)" />,
+  )
   expect(within(container).getByRole('link', { name: 'the ADR' })).toHaveAttribute('href', 'docs/adr/0164-deep-research.md')
+  const local = within(container).getByText('local')
+  expect(local.tagName).toBe('SPAN')
+  expect(local.getAttribute('href')).toBeNull()
 })

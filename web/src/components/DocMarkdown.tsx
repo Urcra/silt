@@ -4,6 +4,7 @@ import { type ReactElement, type ReactNode, Suspense, lazy, useEffect, useId, us
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { svgUrl } from '../artifacts'
+import { markdownUrlTransform } from '../fileLinks'
 import { mermaidSvg } from '../mermaid'
 import { useShownTheme } from '../theme'
 import { cx } from '../ui'
@@ -84,7 +85,7 @@ export function DocMarkdown({ text, className }: { text: string; className?: str
     <div
       className={cx('min-w-0 text-sm leading-[1.6] break-words text-fg-1 [&>:first-child]:mt-0 [&>:last-child]:mb-0', className)}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={DOC_COMPONENTS} skipHtml>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={DOC_COMPONENTS} urlTransform={markdownUrlTransform} skipHtml>
         {docMarkdown(text)}
       </ReactMarkdown>
     </div>

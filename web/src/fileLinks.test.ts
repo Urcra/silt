@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { fileLinkOf, folderOf } from './fileLinks'
+import { fileLinkOf, folderOf, markdownUrlTransform } from './fileLinks'
 
 const REPO = '/home/ann/code/silt'
 
@@ -50,6 +50,47 @@ test('an absolute path is found in the clone, a checkout of it, or the same fold
   })
   expect(fileLinkOf('/home/ann/code/silt/.silt/checkouts/fork-1/src/lib.rs', REPO)?.path).toBe('src/lib.rs')
   expect(fileLinkOf('/home/user/silt/crates/silt-crdt/src/lib.rs', REPO)?.path).toBe('crates/silt-crdt/src/lib.rs')
+  // A local clone folder named differently from the remote still resolves both local and cross-machine links.
+  expect(
+    fileLinkOf(
+      'file:///home/ann/code/silt-work/docs/guide/hosted-app-and-phones.md',
+      '/home/ann/code/silt-work',
+      '',
+      'github.com/Urcra/silt',
+    ),
+  ).toEqual({
+    path: 'docs/guide/hosted-app-and-phones.md',
+    lines: null,
+    outside: false,
+  })
+  expect(
+    fileLinkOf(
+      'file:///Users/alice/silt/docs/guide/hosted-app-and-phones.md',
+      '/home/ann/code/silt-work',
+      '',
+      'github.com/Urcra/silt',
+    ),
+  ).toEqual({
+    path: 'docs/guide/hosted-app-and-phones.md',
+    lines: null,
+    outside: false,
+  })
+  // Windows file:// URIs match a Windows clone path regardless of drive-letter case.
+  expect(fileLinkOf('file:///c:/Users/me/silt/src/lib.rs#L7', 'C:\\Users\\me\\silt')).toEqual({
+    path: 'src/lib.rs',
+    lines: { start: 7, end: 7 },
+    outside: false,
+  })
+})
+
+test('markdownUrlTransform keeps file:// URLs and still strips unsafe schemes', () => {
+  expect(markdownUrlTransform('file:///home/ann/code/silt/README.md')).toBe('file:///home/ann/code/silt/README.md')
+  expect(markdownUrlTransform('file://localhost/home/ann/code/silt/README.md#L3')).toBe(
+    'file://localhost/home/ann/code/silt/README.md#L3',
+  )
+  expect(markdownUrlTransform('https://example.com')).toBe('https://example.com')
+  expect(markdownUrlTransform('javascript:alert(1)')).toBe('')
+  expect(markdownUrlTransform('data:text/html,hi')).toBe('')
 })
 
 test('a path outside the repository is still a file link, but one the thread lacks', () => {

@@ -1861,15 +1861,17 @@ type InspectorTab = 'design' | 'changes' | 'artifacts' | 'computer' | 'details'
 function ThreadFileLinks({
   thread,
   repo,
+  remote,
   open,
   children,
 }: {
   thread: string
   repo: string | null
+  remote?: string | null
   open: (link: FileLink) => void
   children: ReactNode
 }) {
-  const links = useMemo(() => ({ thread, repo, base: '', open }), [thread, repo, open])
+  const links = useMemo(() => ({ thread, repo, remote, base: '', open }), [thread, repo, remote, open])
   return <FileLinks.Provider value={links}>{children}</FileLinks.Provider>
 }
 
@@ -2152,6 +2154,8 @@ function ThreadBody({
   const turns = useQuery({ queryKey: keys.turns(id), queryFn: () => api.turns(id) })
   const comments = useQuery({ queryKey: keys.comments(id), queryFn: () => api.comments(id) })
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
+  const projects = useQuery({ queryKey: keys.projects, queryFn: api.projects })
+  const choices = useQuery({ queryKey: keys.agents, queryFn: api.agents, enabled: !hosted() })
   // The thread's files and counts, without their lines: a thread that took in thousands of files must still open.
   // They leave out what the Changes panel's boxes hide, so the counts match the diff below them.
   const [hideGit] = useHideGit()
@@ -2294,7 +2298,13 @@ function ThreadBody({
     setSheet(false)
     setPanel(false)
   }, [])
-  const repo = summary?.repo ?? null
+  const remote = summary?.repo ?? null
+  const clone =
+    (remote &&
+      (projects.data?.find((project) => project.repo === remote)?.clone ??
+        choices.data?.clones.find((candidate) => candidate.repo === remote)?.path)) ||
+    null
+  const repo = clone ?? remote
   const openArtifact = useCallback(
     (id: string, version: number | null = null) => {
       const group = groups.find((candidate) => candidate.id === id)
@@ -2521,6 +2531,7 @@ function ThreadBody({
                                     key={`${file.link.path}#${file.times}`}
                                     thread={thread}
                                     repo={repo}
+                                    remote={remote}
                                     file={file.link}
                                     onOpen={openFile}
                                     back={backTo}
@@ -2805,7 +2816,7 @@ function ThreadBody({
     </ArtifactActions.Provider>
   )
   return (
-    <ThreadFileLinks thread={thread} repo={repo} open={openFile}>
+    <ThreadFileLinks thread={thread} repo={repo} remote={remote} open={openFile}>
       {page}
     </ThreadFileLinks>
   )

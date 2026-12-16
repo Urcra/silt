@@ -1,6 +1,7 @@
 import { type ReactElement, memo, useDeferredValue, useState } from 'react'
 import parseMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { markdownUrlTransform } from '../fileLinks'
 import { languageOf, useHighlighted } from '../highlight'
 import { COMPONENTS } from './markdownParts'
 import { healed, markdownBlocks } from '../markdownBlocks'
@@ -101,6 +102,7 @@ function parsed(text: string, keep = true): ReactElement {
     children: text,
     remarkPlugins: PLUGINS,
     components: COMPONENTS,
+    urlTransform: markdownUrlTransform,
     skipHtml: true,
   })
   if (!keep || text.length > KEPT_CHARS / 4) return tree
