@@ -19,7 +19,7 @@ With **Review plan first**, the run stops at its plan: you can edit, turn off or
 The report opens beside the conversation. Its claims link to the sources they cite, with a quote from each, and the verification pill shows how many held up.
 
 ## When a run waits or fails
-- **An agent needs signing in.** The card says so, with **Sign in**, which opens the thread that waits: sign in on its card there, and the run goes on. If Claude gives you a code in the browser, paste it into the sign-in card, not the chat. Silt's sandbox hides the sign-in an agent keeps in its own folder, so Claude Code on a subscription asks for this the first time it runs sandboxed, as [the sandbox's page](sandbox.md#where-it-stops) says; once is enough for every run after.
+- **An agent needs signing in.** The card says so, with **Sign in**, which opens the thread that waits: sign in on its card there, and the run goes on. For Antigravity, choose **Log in from the terminal** to sign in with a code. If Claude or Antigravity gives you a code in the browser, paste it into the sign-in card, not the chat. Silt's sandbox hides the sign-in an agent keeps in its own folder, so Claude Code on a subscription asks for this the first time it runs sandboxed, as [the sandbox's page](sandbox.md#where-it-stops) says; once is enough for every run after.
 - **A worker failed.** Its row says why. **Retry** runs it again, or the card offers to write the report from what the others found.
 - **The writer failed.** **Write the report again** starts it over from what the workers found, which is kept.
 - **An agent asks for a permission.** Nobody watches a run's own threads, so what the Plan preset doesn't let through is refused and the agent goes on without it.

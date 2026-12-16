@@ -1,1 +1,1 @@
-- Claude's sign-in card accepts the code from the browser even when the terminal doesn't show a paste prompt.
+- Claude and Antigravity sign-in cards accept the code from the browser even when the terminal doesn't show a paste prompt.
