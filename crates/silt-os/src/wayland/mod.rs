@@ -27,17 +27,6 @@ use self::tiles::Placement;
 /// How long a capture waits for every shared window's first frame.
 const FIRST_FRAMES: Duration = Duration::from_secs(5);
 
-/// Whether this is a Wayland session, which the X11 desktop can't drive:
-/// `WAYLAND_DISPLAY` is set and the session doesn't say it's X11. XWayland
-/// sets `DISPLAY` too, but XTest there reaches only X11 windows.
-pub fn is_session() -> bool {
-    session_is_wayland(std::env::var_os("WAYLAND_DISPLAY").as_deref(), std::env::var("XDG_SESSION_TYPE").ok().as_deref())
-}
-
-fn session_is_wayland(wayland_display: Option<&std::ffi::OsStr>, session_type: Option<&str>) -> bool {
-    wayland_display.is_some_and(|display| !display.is_empty()) && session_type != Some("x11")
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum WaylandError {
     #[error(transparent)]
@@ -154,20 +143,5 @@ impl Desktop {
     pub fn text(&mut self, text: &str) -> Result<(), WaylandError> {
         self.unlocked()?;
         Ok(self.input.text(text)?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_wayland_session_is_told_from_an_x11_one() {
-        let display = Some(std::ffi::OsStr::new("wayland-0"));
-        assert!(session_is_wayland(display, Some("wayland")));
-        assert!(session_is_wayland(display, None), "a compositor started by hand sets no session type");
-        assert!(!session_is_wayland(display, Some("x11")), "a nested compositor in an X11 session");
-        assert!(!session_is_wayland(None, Some("wayland")));
-        assert!(!session_is_wayland(Some(std::ffi::OsStr::new("")), None));
     }
 }
