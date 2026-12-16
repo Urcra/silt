@@ -28,7 +28,7 @@ The person chose one family.
 
 A member's path is one plain segment (`api`, `web`, `sdk`), checked as an id is before it becomes a file name (ADR 0016): no `/`, `\`, `..`, control characters, `.git` or `.silt`, unique in the project, case-insensitively. A member's path can be renamed until a thread uses it. From then on it never changes, since every path in that thread's history starts with it.
 
-**Its key is `multi/<id>`**, with a random `ProjectId` (a `u128` newtype in `silt-types`). It takes the place of the normalized remote wherever a project is keyed by a string: `ThreadRecord.repo`, the server's `projects`, `threads` and `families`, `project_homes` and `project_workspaces`. Nothing reads that string as a URL except for repository projects. Its members go in a table of their own, on the server and in the daemon's store.
+**Its key is `silt:multi/<id>`**, with a random `ProjectId` (a `u128` newtype in `silt-types`). It takes the place of the normalized remote wherever a project is keyed by a string: `ThreadRecord.repo`, the server's `projects`, `threads` and `families`, `project_homes` and `project_workspaces`. Nothing reads that string as a URL except for repository projects. Its members go in a table of their own, on the server and in the daemon's store.
 
 **The project's own folder.** A multi-repo project has a folder the person picks when making it, empty or new, as New project does (ADR 0053). Silt records it as a folder without git (ADR 0147), with `silt.project` set to the key in its git directory's config. Files the agent writes at its top, such as a plan across the repositories, are captured and synced with the thread, and belong to no repository. The members appear in it as subfolders, as the next part says.
 

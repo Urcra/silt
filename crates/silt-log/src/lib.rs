@@ -14,7 +14,7 @@ pub use blame::{LineOrigin, Origins};
 pub use commits::{ThreadCommit, commits_in};
 pub use delta::{
     Author, Axis, CommentOp, CommentTarget, Content, ConvOp, Delta, GitOp, MrOp, Op, PageOp, SessionFile, SessionRef, ShapeError,
-    TurnMark,
+    TurnMark, is_subfolder,
 };
 pub use family::{
     Applied, Base, BaseText, ChangesRequested, Comment, CommitMark, EndMark, Family, FileApart, FileView, FilesApart,

@@ -394,6 +394,7 @@ fn project(repo: &str) -> Project {
         workspace: None,
         workspace_why: None,
         no_git: false,
+        members: Vec::new(),
     }
 }
 
@@ -475,6 +476,7 @@ fn merged(servers: Vec<(String, Vec<ProjectInfo>)>, local: Vec<Project>) -> Vec<
                 workspace: None,
                 workspace_why: None,
                 no_git: false,
+                members: Vec::new(),
             });
         }
     }

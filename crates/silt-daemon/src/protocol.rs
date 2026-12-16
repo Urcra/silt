@@ -4365,6 +4365,8 @@ mod tests {
             EscalationAsked::decl(&config),
             Preset::decl(&config),
             Project::decl(&config),
+            silt_proto::project::Member::decl(&config),
+            silt_proto::project::MemberSource::decl(&config),
             PromptAttachment::decl(&config),
             Queued::decl(&config),
             ReplyView::decl(&config),

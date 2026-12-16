@@ -2399,7 +2399,16 @@ workspace: string | null, workspace_why: string | null,
  * through a git directory of Silt's own, whose threads work in it
  * (ADR 0147).
  */
-no_git: boolean, };
+no_git: boolean, 
+/**
+ * A multi-repo project's members; none for a project that is one
+ * repository or folder (ADR 0225).
+ */
+members: Array<Member>, };
+
+export type Member = { path: string, source: MemberSource, };
+
+export type MemberSource = { "kind": "repository", project: string, } | { "kind": "folder", path: string, } | { "kind": "subfolder", project: string, subfolder: string, };
 
 export type PromptAttachment = { name: string, mime: string, 
 /**

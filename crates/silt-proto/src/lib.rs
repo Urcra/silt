@@ -10,6 +10,7 @@ pub mod artifact_types;
 pub mod edited;
 pub mod frames;
 pub mod page;
+pub mod project;
 pub mod rooms;
 pub mod svg;
 pub mod theme;
@@ -44,7 +45,9 @@ pub mod view;
 /// until Hand off, told the server after the push naming them (ADR 0146).
 /// 32: a computer's screenshot synced as a stub naming the machine that
 /// keeps it, which every machine must read back as words (ADR 0161).
-pub const PROTOCOL: u32 = 32;
+/// 33: multi-repo projects, whose threads hold a member's commits in
+/// `GitOp::MemberGenesis`, `MemberCommitted` and `MemberBundle` (ADR 0225).
+pub const PROTOCOL: u32 = 33;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 /// The server's version of its threads, sent with each listing: a listing

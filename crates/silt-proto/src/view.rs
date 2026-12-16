@@ -1056,6 +1056,10 @@ pub struct Project {
     /// (ADR 0147).
     #[serde(default)]
     pub no_git: bool,
+    /// A multi-repo project's members; none for a project that is one
+    /// repository or folder (ADR 0225).
+    #[serde(default)]
+    pub members: Vec<crate::project::Member>,
 }
 
 /// Where a new comment goes.

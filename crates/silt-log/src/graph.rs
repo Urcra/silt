@@ -58,7 +58,7 @@ pub fn graph_of(log: &[Delta]) -> Vec<GraphItem> {
                 *number += 1;
                 GraphEvent::Turn { thread, number: *number }
             }
-            Op::Git(GitOp::Committed { commit, .. }) => {
+            Op::Git(GitOp::Committed { commit, .. } | GitOp::MemberCommitted { commit, .. }) => {
                 GraphEvent::Commit { thread, commit: *commit, turn: turns.get(&thread).copied() }
             }
             Op::Fork { from } => GraphEvent::Fork { thread, from: *from },
