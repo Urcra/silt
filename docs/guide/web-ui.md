@@ -48,7 +48,7 @@ In the composer:
 Under it, where the agent works:
 - **Local**, the default: in your clone as it is.
 - **Worktree:** a checkout of its own under `.silt/checkouts`, from a base branch.
-- **Cloud:** a Claude Code cloud session (see [cloud sessions](cloud.md)).
+- **Cloud:** a Claude Code cloud session or a Codex Cloud thread, through your own `claude` or `codex` (see [cloud sessions](cloud.md)).
 
 The project can suggest the agent and permissions (`silt project set`). The agent's model and thinking level are offered as it last ran. **Commands:** typing `/` at the start offers the agent's own commands, such as Claude Code's and your skills, or Copilot's, as it lists them over ACP: ↑ and ↓ move, ⏎ or Tab fills one in, Esc closes the list. The prompt goes to the agent as you wrote it, which runs the command. ⏎ starts the thread and opens it; ⇧⏎ starts a new line. The composer's **+** attaches files, offers the commands, starts the thread in the background, or saves the prompt as a draft. On a touch screen, where ⏎ starts a new line, an arrow starts it. Drafts and the project's recent threads are listed under the composer to pick up. Every composer grows with what you write, up to half the page, and keeps it when you go elsewhere and come back, in that browser tab ([ADR 0063](../adr/0063-the-composer-grows-and-keeps-its-draft.md)).
 

@@ -264,6 +264,7 @@ impl Core {
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         };
         let token = run.token.clone();
         let sandbox = run.sandbox.as_ref().map(|(reach, token, workspace)| AcpSandbox {

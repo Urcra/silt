@@ -73,7 +73,8 @@ pub(crate) struct ThreadDigest {
     pub(crate) active_ms: Option<i64>,
     /// Its latest delta of any kind.
     pub(crate) moved_ms: Option<i64>,
-    pub(crate) cloud: Option<String>,
+    /// The agent whose cloud it runs in, and its id there.
+    pub(crate) cloud: Option<(String, String)>,
     /// It pulled from another thread.
     pub(crate) pulled: bool,
     /// Its turns so far.
@@ -332,8 +333,10 @@ impl Digest {
                 own.title = Some(title.clone());
                 None
             }
-            Op::Conv(ConvOp::CloudSession { id, .. }) => {
-                own.cloud.get_or_insert_with(|| id.to_string());
+            Op::Conv(conv @ (ConvOp::CloudSession { .. } | ConvOp::CloudThread { .. })) => {
+                if own.cloud.is_none() {
+                    own.cloud = silt_proto::view::cloud_of(conv);
+                }
                 None
             }
             Op::Conv(ConvOp::Merged { title, summary, .. }) => {

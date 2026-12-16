@@ -1223,6 +1223,23 @@ pub fn track_from_hook(agent: &str) -> Result<(), Exn<CliError>> {
 /// Forwards an agent hook to the daemon, and prints any context the daemon
 /// has for the agent in Claude Code's hook output format. Never fails, so a
 /// missing daemon can't break the agent session.
+/// Appends the status agy gives its status line to `file`, which the daemon
+/// reads while it starts a remote conversation (ADR 0216). It prints a
+/// status line too, should anyone look at that terminal.
+pub fn agy_status(file: &Path) {
+    let mut input = String::new();
+    if io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    if let Some(line) = silt_agents::antigravity_remote::status_line(&input) {
+        let appended = OpenOptions::new().create(true).append(true).open(file);
+        if let Ok(mut appended) = appended {
+            let _ = io::Write::write_all(&mut appended, format!("{line}\n").as_bytes());
+        }
+    }
+    println!("Started from Silt");
+}
+
 pub fn hook(agent: Option<&str>, event: &str) {
     let mut input = String::new();
     if io::stdin().read_to_string(&mut input).is_err() {

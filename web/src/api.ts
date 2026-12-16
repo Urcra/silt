@@ -9,6 +9,7 @@ import { apiUrl, hosted } from './served'
 import { askedServer } from './workspace'
 import type {
   AskView,
+  CloudCallView,
   RecordLimitView,
   SetRecordLimit,
   Judge,
@@ -148,8 +149,16 @@ import type {
 
 /** Who views a thread's pages: their id in page data, their level, and the names of the people the thread knows. */
 /** A tool a page offers the agent answering its question; the page runs it (ADR 0072). */
-export type SampleTool = { name: string; description: string; input_schema?: unknown }
-export type PageViewer = { id: string; level: 'read' | 'comment' | 'collaborator' | 'owner'; people: Record<string, string> }
+export type SampleTool = {
+  name: string
+  description: string
+  input_schema?: unknown
+}
+export type PageViewer = {
+  id: string
+  level: 'read' | 'comment' | 'collaborator' | 'owner'
+  people: Record<string, string>
+}
 
 export type * from './api.generated'
 
@@ -218,7 +227,10 @@ function either(signals: (AbortSignal | undefined)[]): AbortSignal {
   const both = new AbortController()
   for (const signal of given) {
     if (signal.aborted) both.abort(signal.reason)
-    else signal.addEventListener('abort', () => both.abort(signal.reason), { once: true })
+    else
+      signal.addEventListener('abort', () => both.abort(signal.reason), {
+        once: true,
+      })
   }
   return both.signal
 }
@@ -244,7 +256,11 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
   })
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
-    const said = data as { error?: string; message?: string; refusal?: string | null }
+    const said = data as {
+      error?: string
+      message?: string
+      refusal?: string | null
+    }
     const failure = new ApiError(said.error ?? said.message ?? `request failed (${response.status})`)
     failure.refusal = typeof said.refusal === 'string' ? said.refusal : null
     failure.status = response.status
@@ -256,7 +272,10 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
 /** A file the API answers with, as bytes. */
 async function requestBlob(path: string): Promise<Blob> {
   const response = await fetch(apiUrl(path), {
-    headers: { Authorization: `Bearer ${sessionStorage.getItem(TOKEN_KEY) ?? ''}`, 'X-Silt-Request': '1' },
+    headers: {
+      Authorization: `Bearer ${sessionStorage.getItem(TOKEN_KEY) ?? ''}`,
+      'X-Silt-Request': '1',
+    },
   })
   if (!response.ok) throw new ApiError(`request failed (${response.status})`)
   return response.blob()
@@ -265,10 +284,16 @@ async function requestBlob(path: string): Promise<Blob> {
 /** A file the API answers with as a download: its bytes and the name it gives them. */
 async function requestDownload(path: string): Promise<{ blob: Blob; name: string | null }> {
   const response = await fetch(apiUrl(path), {
-    headers: { Authorization: `Bearer ${sessionStorage.getItem(TOKEN_KEY) ?? ''}`, 'X-Silt-Request': '1' },
+    headers: {
+      Authorization: `Bearer ${sessionStorage.getItem(TOKEN_KEY) ?? ''}`,
+      'X-Silt-Request': '1',
+    },
   })
   if (!response.ok) {
-    const said = (await response.json().catch(() => ({}))) as { error?: string; message?: string }
+    const said = (await response.json().catch(() => ({}))) as {
+      error?: string
+      message?: string
+    }
     throw new ApiError(said.error ?? said.message ?? `request failed (${response.status})`)
   }
   const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? null
@@ -326,7 +351,12 @@ export function historyImageUrl(id: string, index: number, time: number): string
 
 /** What the daemon reads of each file a prompt carries, and nothing the page keeps beside it. */
 function sentFiles(files: PromptAttachment[]): PromptAttachment[] {
-  return files.map(({ name, mime, data, upload }) => ({ name, mime, data, upload: upload ?? null }))
+  return files.map(({ name, mime, data, upload }) => ({
+    name,
+    mime,
+    data,
+    upload: upload ?? null,
+  }))
 }
 
 /** What an upload answered: the file, by the name a prompt then gives it. */
@@ -393,7 +423,10 @@ const hiddenParams = (params: URLSearchParams, hidden: Hidden) => {
 }
 
 /** The same, as a comment's or its anchors' lines say how they're numbered. */
-export const hiddenLines = (hidden: Hidden) => ({ hide_git: hidden.hideGit ?? false, hide_others: hidden.hideOthers ?? false })
+export const hiddenLines = (hidden: Hidden) => ({
+  hide_git: hidden.hideGit ?? false,
+  hide_others: hidden.hideOthers ?? false,
+})
 
 /** Which of a thread's changes a diff shows: those of `turn`, or of turns `turn` to `toTurn`, else since `base`. */
 export interface DiffSpec extends Hidden {
@@ -442,7 +475,10 @@ export const api = {
   setVoiceSettings: (settings: VoiceSettings) => request<string>('PUT', '/api/voice/settings', settings),
   /** Keeps Scribe's key, once ElevenLabs takes it, for the machine or `workspace`; `null` forgets it. */
   setVoiceKey: (key: string | null, workspace?: string) =>
-    request<string>('PUT', '/api/voice/key', { key, workspace: workspace ?? null }),
+    request<string>('PUT', '/api/voice/key', {
+      key,
+      workspace: workspace ?? null,
+    }),
   /** The local models here, and the llama-server that runs them (ADR 0092); a daemon's only. */
   models: () => request<LocalModels>('GET', '/api/models'),
   /** Starts a download: `owner/repo:file.gguf`, or a GGUF file's path. Answers with the model's name. */
@@ -482,7 +518,11 @@ export const api = {
     request<Record<string, 'granted' | 'refused'>>('GET', `${thread(id)}/artifacts/${artifact}/grants`),
   /** Kept for what `version`, the one the person saw, declares of `capability`. */
   setArtifactGrant: (id: string, artifact: string, capability: string, state: 'granted' | 'refused' | null, version?: number) =>
-    request<unknown>('PUT', `${thread(id)}/artifacts/${artifact}/grants`, { capability, state, version: version ?? null }),
+    request<unknown>('PUT', `${thread(id)}/artifacts/${artifact}/grants`, {
+      capability,
+      state,
+      version: version ?? null,
+    }),
   /** A version an HTML artifact's page saves itself as; refused as a conflict unless `base` is the latest (ADR 0072). */
   publishArtifact: (id: string, artifact: string, html: string, base: number) =>
     request<{ id: string; version: number }>('POST', `${thread(id)}/artifacts/${artifact}/publish`, { html, base }),
@@ -501,10 +541,14 @@ export const api = {
   artifactThumbnail: (id: string, artifact: string) =>
     request<ArtifactContent>('GET', `${thread(id)}/artifacts/${artifact}/thumbnail`),
   pinArtifact: (id: string, artifact: string, pinned: boolean) =>
-    request<unknown>('PUT', `${thread(id)}/artifacts/${artifact}/pin`, { pinned }),
+    request<unknown>('PUT', `${thread(id)}/artifacts/${artifact}/pin`, {
+      pinned,
+    }),
   /** Hides an artifact for everyone, or shows it again; the thread's owner's to do. */
   archiveArtifact: (id: string, artifact: string, archived: boolean) =>
-    request<unknown>('PUT', `${thread(id)}/artifacts/${artifact}/archive`, { archived }),
+    request<unknown>('PUT', `${thread(id)}/artifacts/${artifact}/archive`, {
+      archived,
+    }),
   /** A page's call of the viewer's page connectors (ADR 0080). */
   pageMcp: (id: string, artifact: string, asked: Record<string, unknown>) =>
     request<unknown>('POST', `${thread(id)}/artifacts/${artifact}/mcp`, asked),
@@ -538,7 +582,13 @@ export const api = {
   docData: (
     id: string,
     artifact: string,
-    asked: { op: 'read' } | { op: 'edit'; edits: { pos: number; delete: number; insert: string }[]; base?: string | null },
+    asked:
+      | { op: 'read' }
+      | {
+          op: 'edit'
+          edits: { pos: number; delete: number; insert: string }[]
+          base?: string | null
+        },
   ) => request<{ text: string; base?: string }>('POST', `${thread(id)}/artifacts/${artifact}/doc`, asked),
   /** A sheet's cells and values, or changes to it (ADR 0077). */
   sheetData: (id: string, artifact: string, asked: Record<string, unknown>) =>
@@ -569,10 +619,10 @@ export const api = {
   ) => request<null>('POST', `${thread(id)}/artifacts/${artifact}/sample/${encodeURIComponent(ask)}/tools/${call}`, result),
   /** What the agent has said so far of a page's question in the hosted app, which a device answers. */
   sampleSoFar: (id: string, artifact: string, ask: string) =>
-    request<{ text: string; calls?: { call: number; name: string; input: unknown }[] }>(
-      'GET',
-      `${thread(id)}/artifacts/${artifact}/sample/${encodeURIComponent(ask)}`,
-    ),
+    request<{
+      text: string
+      calls?: { call: number; name: string; input: unknown }[]
+    }>('GET', `${thread(id)}/artifacts/${artifact}/sample/${encodeURIComponent(ask)}`),
   sample: (
     id: string,
     artifact: string,
@@ -593,7 +643,12 @@ export const api = {
   artifactFrame: (
     id: string,
     artifact: string,
-    ask: { version: number; theme: 'light' | 'dark'; parent: string; boot?: unknown },
+    ask: {
+      version: number
+      theme: 'light' | 'dark'
+      parent: string
+      boot?: unknown
+    },
   ) => request<{ path: string; expires_in_ms: number }>('POST', `${thread(id)}/artifacts/${artifact}/frame`, ask),
   /** A thread's history; with `limit`, only that many entries from the `offset`th, or from where it changed since
    * the version `known`; with `tail`, the last that many before entry `before` (else the end), from the start of
@@ -602,7 +657,13 @@ export const api = {
     id: string,
     offset?: number,
     limit?: number,
-    options: { known?: number | null; whole?: boolean; tail?: number; before?: number; signal?: AbortSignal } = {},
+    options: {
+      known?: number | null
+      whole?: boolean
+      tail?: number
+      before?: number
+      signal?: AbortSignal
+    } = {},
   ) => {
     const query = new URLSearchParams()
     if (limit !== undefined) query.set('offset', String(offset ?? 0))
@@ -702,7 +763,15 @@ export const api = {
   /** A text base of the thread's, by the blob route, as it names its blobs (ADR 0146). */
   blobText: (id: string, blob: string) => requestBlob(`${thread(id)}/blobs/${blob}`).then((bytes) => bytes.text()),
   sendDeltas: (id: string, deltas: string) => request<number>('POST', `${thread(id)}/replica`, { deltas }),
-  presence: (id: string, state: { file: string | null; line: number | null; draft: string; leaving?: boolean }) =>
+  presence: (
+    id: string,
+    state: {
+      file: string | null
+      line: number | null
+      draft: string
+      leaving?: boolean
+    },
+  ) =>
     // The heartbeat sends again every few seconds, so one that hangs is given up rather than holding a connection.
     request<PresenceReply>('POST', `${thread(id)}/presence`, state, AbortSignal.timeout(PRESENCE_MS)),
   live: (id: string) => fromOpened(id, 'live', () => request<LiveState>('GET', `${thread(id)}/live`)),
@@ -732,8 +801,17 @@ export const api = {
   /** Makes a chat's folder a project of its own; answers with the project. */
   makeProject: (id: string) => request<string>('POST', `${thread(id)}/make-project`),
   // Claude Code cloud sessions, through the person's own `claude` (ADR 0040).
-  cloudStart: (clone: string, task: string) => request<CloudLaunch>('POST', '/api/cloud', { clone, task }),
+  cloudStart: (clone: string, task: string, agent?: string, environment?: string) =>
+    request<CloudLaunch>('POST', '/api/cloud', { clone, task, agent, environment }),
   cloudLaunches: () => request<CloudLaunch[]>('GET', '/api/cloud'),
+  // Antigravity Remote Agents, through the person's own `agy --remote-agent` (ADR 0216).
+  antigravityRemoteStart: (clone: string, task: string, project: string | null, newProject: boolean) =>
+    request<CloudLaunch>('POST', '/api/cloud/antigravity', {
+      clone,
+      task,
+      project,
+      new_project: newProject,
+    }),
   cloudSend: (thread: string, text: string) => request<null>('POST', `/api/threads/${thread}/cloud/send`, { text }),
   branches: (clone: string) => request<string[]>('GET', `/api/clones/branches?path=${encodeURIComponent(clone)}`),
   projects: () => request<Project[]>('GET', '/api/projects'),
@@ -777,7 +855,11 @@ export const api = {
   designStart: (start: DesignStart) => request<string>('POST', '/api/design-systems/start', start),
   threadDesign: (id: string) =>
     fromOpened(id, 'design', () => request<ThreadDesign | null>('GET', `${thread(id)}/design-system`)),
-  designKeep: (thread: string, name: string) => request<DesignSummary>('POST', '/api/design-systems/keep', { thread, name }),
+  designKeep: (thread: string, name: string) =>
+    request<DesignSummary>('POST', '/api/design-systems/keep', {
+      thread,
+      name,
+    }),
   themes: () => request<ThemeCatalog>('GET', '/api/themes'),
   themeDetail: (id: string) => request<ThemeDetail>('GET', `/api/themes/detail?id=${encodeURIComponent(id)}`),
   themeCss: (pick: { light?: string; dark?: string; text?: TextSettings } = {}) => {
@@ -822,7 +904,11 @@ export const api = {
   /** Scans that took in so much that a directory most likely isn't ignored yet, and what projects are meant to record (#221). */
   largeScans: () => request<LargeScans>('GET', '/api/large-scans'),
   ignoreLargeScan: (thread: string, dir: string, place: IgnorePlace) =>
-    request<LargeScanIgnored>('POST', '/api/large-scans/ignore', { thread, dir, place }),
+    request<LargeScanIgnored>('POST', '/api/large-scans/ignore', {
+      thread,
+      dir,
+      place,
+    }),
   /** With `dir`, the project is meant to record it and isn't warned about it again; without, hides the warning. */
   dismissLargeScan: (repo: string, dir: string | null) => request<null>('POST', '/api/large-scans/dismiss', { repo, dir }),
   warnAgain: (repo: string, dir: string) => request<null>('POST', '/api/large-scans/warn-again', { repo, dir }),
@@ -830,7 +916,10 @@ export const api = {
   setArtifactSettings: (settings: ArtifactSettings) => request<string>('PUT', '/api/artifact-settings', settings),
   projectDesignSystems: () => request<Record<string, string>>('GET', '/api/projects/design-systems'),
   setProjectDesignSystem: (repo: string, design_system: string | null) =>
-    request<string>('PUT', '/api/projects/design-systems', { repo, design_system }),
+    request<string>('PUT', '/api/projects/design-systems', {
+      repo,
+      design_system,
+    }),
   setWorkspaces: (workspaces: Workspaces) => request<string>('PUT', '/api/workspaces', workspaces),
   /** A project's record limit and what sets it; without one, the default workspace's (ADR 0146). */
   recordLimit: (repo?: string) =>
@@ -860,13 +949,24 @@ export const api = {
     request<string>('POST', `/api/threads/${encodeURIComponent(thread)}/devices/release`, { device }),
   plugins: () => request<PluginView[]>('GET', '/api/plugins'),
   setPluginRule: (id: string, action: string, rule: Rule | null, matching: { field: string; pattern: string } | null) =>
-    request<string>('PUT', `/api/plugins/${encodeURIComponent(id)}/rules`, { action, rule, ...matching }),
+    request<string>('PUT', `/api/plugins/${encodeURIComponent(id)}/rules`, {
+      action,
+      rule,
+      ...matching,
+    }),
   setPluginSetting: (id: string, key: string, value: unknown, environment: string | null, workspace: string | null) =>
-    request<string>('PUT', `/api/plugins/${encodeURIComponent(id)}/settings`, { key, value, environment, workspace }),
+    request<string>('PUT', `/api/plugins/${encodeURIComponent(id)}/settings`, {
+      key,
+      value,
+      environment,
+      workspace,
+    }),
   setPluginEnvironment: (id: string, name: string, patterns: string[]) =>
     request<string>('PUT', `/api/plugins/${encodeURIComponent(id)}/environments/${encodeURIComponent(name)}`, { patterns }),
   trustPublisher: (publisher: string, trusted: boolean) =>
-    request<string>('PUT', `/api/publishers/${encodeURIComponent(publisher)}`, { trusted }),
+    request<string>('PUT', `/api/publishers/${encodeURIComponent(publisher)}`, {
+      trusted,
+    }),
   previewPlugin: (url: string) => request<Preview>('POST', '/api/plugins/preview', { url }),
   addPlugin: (url: string, commit: string) => request<Installed>('POST', '/api/plugins/add', { url, commit }),
   checkPluginUpdates: () => request<GitUpdate[]>('POST', '/api/plugins/check'),
@@ -878,25 +978,42 @@ export const api = {
     request<string>('PUT', `/api/plugins/${encodeURIComponent(id)}/workspaces/${encodeURIComponent(workspace)}`, { on }),
   status: () => request<DaemonStatus>('GET', '/api/status'),
   prompt: (id: string, text: string, plan = false, attachments: PromptAttachment[] = []) =>
-    request<string>('POST', `${thread(id)}/agent/prompt`, { text, plan, attachments: sentFiles(attachments) }),
+    request<string>('POST', `${thread(id)}/agent/prompt`, {
+      text,
+      plan,
+      attachments: sentFiles(attachments),
+    }),
   setMode: (id: string, mode: string) => request<string>('POST', `${thread(id)}/agent/mode`, { mode }),
   setSetting: (id: string, setting: string, value: string) =>
-    request<string>('POST', `${thread(id)}/agent/setting`, { id: setting, value }),
+    request<string>('POST', `${thread(id)}/agent/setting`, {
+      id: setting,
+      value,
+    }),
   cancelTurn: (id: string) => request<string>('POST', `${thread(id)}/agent/cancel`),
   /** Stops the turn only: what the agent left running in the background goes on. */
   interruptTurn: (id: string) => request<string>('POST', `${thread(id)}/agent/interrupt`),
   /** Ends a command the agent left running in the background, by the call that started it. */
   stopTask: (id: string, call: string) => request<string>('POST', `${thread(id)}/agent/tasks/${encodeURIComponent(call)}/stop`),
   answer: (id: string, permission: number, option: string | null) =>
-    request<string>('POST', `${thread(id)}/agent/answer`, { id: permission, option }),
+    request<string>('POST', `${thread(id)}/agent/answer`, {
+      id: permission,
+      option,
+    }),
   /** The person's answer to a call Auto refused that the agent asks them to allow, with words for it (ADR 0132). */
   answerEscalation: (id: string, escalation: number, allow: boolean, words: string | null) =>
-    request<string>('POST', `${thread(id)}/agent/escalation`, { id: escalation, allow, words }),
+    request<string>('POST', `${thread(id)}/agent/escalation`, {
+      id: escalation,
+      allow,
+      words,
+    }),
   /** Who checks the thread's commands on Auto; `null` for its workspace's default (ADR 0132). */
   setJudge: (id: string, judge: Judge | null) => request<string>('POST', `${thread(id)}/agent/judge`, { judge }),
   /** Answers a question the agent waits on, each field by its chosen values; none declines it. */
   answerQuestion: (id: string, question: number, answers: Record<string, string[]> | null) =>
-    request<string>('POST', `${thread(id)}/agent/reply`, { id: question, answers }),
+    request<string>('POST', `${thread(id)}/agent/reply`, {
+      id: question,
+      answers,
+    }),
   /** Signs the thread's agent in by one of the ways it lists; the sign-in runs on the agent's machine (ADR 0056). */
   signIn: (id: string, method: string) => request<string>('POST', `${thread(id)}/agent/sign-in`, { method }),
   /** Passes a code from the sign-in's page on to the sign-in. */
@@ -917,7 +1034,10 @@ export const api = {
     return api.startAgent(agent, { thread: id }, options)
   },
   steer: (id: string, text: string, attachments: PromptAttachment[] = []) =>
-    request<string>('POST', `${thread(id)}/agent/steer`, { text, attachments: sentFiles(attachments) }),
+    request<string>('POST', `${thread(id)}/agent/steer`, {
+      text,
+      attachments: sentFiles(attachments),
+    }),
   setPreset: (id: string, preset: Preset) => request<string>('POST', `${thread(id)}/agent/preset`, { preset }),
   /** The thread's own choice of Silt's sandbox from its agent's next start, or null for its workspace's (ADR 0140). */
   setSandbox: (id: string, sandbox: SandboxChoice | null) => request<string>('POST', `${thread(id)}/agent/sandbox`, { sandbox }),
@@ -936,7 +1056,10 @@ export const api = {
   lan: () => request<LanView>('GET', '/api/lan'),
   lanTurn: (on: boolean) => request<LanView>('PUT', '/api/lan', { on }),
   lanPair: (capabilities: Capabilities) => request<LanView>('POST', '/api/lan/pair', { capabilities }),
-  lanAnswer: (ask: string, allow: boolean) => request<LanView>('POST', `/api/lan/asks/${encodeURIComponent(ask)}`, { allow }),
+  lanAnswer: (ask: string, allow: boolean) =>
+    request<LanView>('POST', `/api/lan/asks/${encodeURIComponent(ask)}`, {
+      allow,
+    }),
   lanPhoneChange: (phone: string, change: { name?: string; capabilities?: Capabilities }) =>
     request<LanView>('PATCH', `/api/lan/phones/${encodeURIComponent(phone)}`, change),
   lanPhoneRevoke: (phone: string) => request<LanView>('POST', `/api/lan/phones/${encodeURIComponent(phone)}/revoke`),
@@ -965,6 +1088,10 @@ export const api = {
   asks: () => (hosted() ? Promise.resolve([]) : request<AskView[]>('GET', '/api/asks')),
   askStop: (id: string) => request<AskView>('POST', `/api/asks/${encodeURIComponent(id)}/stop`),
   askTake: (id: string) => request<string>('POST', `/api/asks/${encodeURIComponent(id)}/take`),
+  /** Agents' calls to vendors' clouds on this machine (ADR 0217); only this machine's web UI answers them. */
+  cloudCalls: () => (hosted() ? Promise.resolve([]) : request<CloudCallView[]>('GET', '/api/cloud/calls')),
+  answerCloudCall: (id: string, allow: boolean, words: string | null) =>
+    request<CloudCallView>('POST', `/api/cloud/calls/${encodeURIComponent(id)}/answer`, { allow, words }),
   /** Deep research runs on this machine (ADR 0164); hosted app has no live research runner. */
   research: () => (hosted() ? Promise.resolve([]) : request<ResearchRunView[]>('GET', '/api/research')),
   researchStart: (input: Partial<ResearchStartInput> & { question: string }) =>
@@ -1013,14 +1140,22 @@ export const api = {
     return request<string>('GET', `/api/mrs/${encodeURIComponent(id)}/diff?${params}`)
   },
   approve: (id: string, keep: Record<string, MrSide> = {}) =>
-    request<MrSummary>('POST', `/api/mrs/${encodeURIComponent(id)}/approve`, { keep }),
+    request<MrSummary>('POST', `/api/mrs/${encodeURIComponent(id)}/approve`, {
+      keep,
+    }),
   writeGuide: (id: string, text?: string) =>
     request<string>('POST', `/api/mrs/${encodeURIComponent(id)}/guide`, text === undefined ? {} : { text }),
   markSeen: (id: string, path: string, seen: boolean) =>
-    request<string>('PUT', `/api/mrs/${encodeURIComponent(id)}/seen`, { path, seen }),
+    request<string>('PUT', `/api/mrs/${encodeURIComponent(id)}/seen`, {
+      path,
+      seen,
+    }),
   requestChanges: (id: string, reason: string) =>
     request<MrSummary>('POST', `/api/mrs/${encodeURIComponent(id)}/request-changes`, { reason }),
-  decline: (id: string, reason: string) => request<MrSummary>('POST', `/api/mrs/${encodeURIComponent(id)}/decline`, { reason }),
+  decline: (id: string, reason: string) =>
+    request<MrSummary>('POST', `/api/mrs/${encodeURIComponent(id)}/decline`, {
+      reason,
+    }),
 }
 
 export function short(id: string): string {

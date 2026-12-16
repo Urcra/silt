@@ -6,6 +6,7 @@
 //! agy does; `--prompt-interactive` goes to `$FAKE_LOG_DIR/agy-prompt`.
 //! `--version` prints `$FAKE_AGY_VERSION`, and `-p /usage` prints
 //! `$FAKE_AGY_USAGE`, counting each ask in `$FAKE_AGY_USAGE_COUNT`.
+//! `--remote-agent` plays a Remote Agents session: see [`remote`].
 
 use std::env;
 use std::fs;
@@ -20,6 +21,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Step {
+    if env::args().any(|arg| arg == "--remote-agent") {
+        return remote(env::args().skip(1).collect());
+    }
     let (mut gemini, mut resume, mut prompt, mut headless) = (None, None, None, None);
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -65,6 +69,67 @@ fn run() -> Step {
         }
         None => turn(&transcript, &cwd, "Please add a farewell line to main", "fn farewell() {}"),
     }
+}
+
+/// A Remote Agents session, as `agy --remote-agent` 1.4.12+ is documented:
+/// it needs a terminal, runs the `statusLine` command `--settings` gives
+/// with its state on stdin, first with no conversation and then with one,
+/// and stays, as an interactive session does. Its arguments, one a line,
+/// and `tty` go to `$FAKE_LOG_DIR/agy-remote`, and the conversation to
+/// `agy-remote-conversation`. `$FAKE_AGY_REMOTE` makes it `ineligible`
+/// (it says so and exits), `asking` (a tool waits for the person) or
+/// `failing` (its state turns to `error`).
+fn remote(args: Vec<String>) -> Step {
+    use std::io::IsTerminal as _;
+    let tty = std::io::stdin().is_terminal();
+    if let Ok(log) = env_dir("FAKE_LOG_DIR") {
+        let mut logged: String = args.iter().map(|arg| format!("{arg}\n")).collect();
+        if tty {
+            logged.push_str("tty\n");
+        }
+        write(&log.join("agy-remote"), logged.as_bytes())?;
+    }
+    if !tty {
+        return Err(Failed(9, "agy --remote-agent needs a terminal".into()));
+    }
+    println!("\u{1b}[2J\u{1b}[1;1HAntigravity CLI · Remote Agents\r");
+    let mode = env_or("FAKE_AGY_REMOTE", "");
+    if mode == "ineligible" {
+        println!("Remote Agents aren't available for this account yet.\r");
+        return Err(Failed(1, "not eligible".into()));
+    }
+    let settings = args.iter().position(|arg| arg == "--settings").and_then(|at| args.get(at + 1));
+    let command = settings
+        .and_then(|settings| serde_json::from_str::<Value>(settings).ok())
+        .and_then(|settings| settings.pointer("/statusLine/command")?.as_str().map(str::to_owned))
+        .ok_or_else(|| Failed(2, "no statusLine command in --settings".into()))?;
+    if !args.iter().any(|arg| arg.starts_with("--prompt-interactive=")) {
+        return Err(Failed(2, "no --prompt-interactive=<task>".into()));
+    }
+    status_line(&command, &json!({"conversation_id": "", "agent_state": "initializing", "email": "person@example.com"}))?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Ok(log) = env_dir("FAKE_LOG_DIR") {
+        write(&log.join("agy-remote-conversation"), id.as_bytes())?;
+    }
+    let state = if mode == "failing" { "error" } else { "working" };
+    status_line(
+        &command,
+        &json!({"conversation_id": id, "session_id": id, "agent_state": state, "tool_confirmation_pending": mode == "asking"}),
+    )?;
+    println!("Working remotely in CLI Project (fake)\r");
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    Ok(())
+}
+
+/// Runs the status line's command with `state` on stdin, as agy does.
+fn status_line(command: &str, state: &Value) -> Step {
+    use std::io::Write as _;
+    let mut child =
+        silt_os::shell(command).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().map_err(io)?;
+    child.stdin.take().expect("piped").write_all(state.to_string().as_bytes()).map_err(io)?;
+    let status = child.wait().map_err(io)?;
+    if status.success() { Ok(()) } else { Err(Failed(4, format!("the status line failed: {status}"))) }
 }
 
 fn transcript(app: &Path, id: &str) -> PathBuf {

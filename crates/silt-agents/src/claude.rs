@@ -263,8 +263,8 @@ impl Agent for ClaudeCode {
         self.homes(home, env).first().map(|dir| dir.join(".credentials.json")).into_iter().collect()
     }
 
-    fn kept_sign_in(&self) -> Option<&'static str> {
-        Some("CLAUDE_CODE_OAUTH_TOKEN")
+    fn own_config(&self) -> Option<&'static str> {
+        Some("CLAUDE_CONFIG_DIR")
     }
 
     fn read_only_home(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {

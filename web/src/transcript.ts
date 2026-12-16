@@ -3,7 +3,7 @@
 // elsewhere.
 
 import type { AutoView, HistoryEntry, TurnInfo } from './api'
-import { askOfCall } from './askCall'
+import { askOfCall, cloudOfCall } from './askCall'
 import { proposedInCall } from './mcpProposals'
 import { NO_TASKS, type Tasks } from './tasks'
 
@@ -156,6 +156,8 @@ export function tasked(step: ToolStep, tasks: Tasks): boolean {
   if (!call) return false
   // A call that asked another agent stands on its own, as a subagent's does (ADR 0120).
   if (askOfCall(call)) return true
+  // So does one that started or steered a cloud session (ADR 0217).
+  if (cloudOfCall(call)) return true
   return kindOf(call) === 'subagent' || (call.tool !== null && call.tool !== undefined && tasks.byCall.has(call.tool.id))
 }
 

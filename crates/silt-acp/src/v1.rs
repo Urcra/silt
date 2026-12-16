@@ -225,7 +225,7 @@ impl ConnectTo<Agent> for V1 {
                             .send_request(
                                 LoadSessionRequest::new(SessionId::new(id.clone()), start.cwd.clone())
                                     .mcp_servers(mcp_servers.clone())
-                                    .meta(crate::session_meta(start.memory.as_deref(), start.instructions.as_deref())),
+                                    .meta(crate::session_meta(&start)),
                             )
                             .block_task()
                             .await;
@@ -261,7 +261,7 @@ impl ConnectTo<Agent> for V1 {
                             .send_request(
                                 NewSessionRequest::new(start.cwd.clone())
                                     .mcp_servers(mcp_servers.clone())
-                                    .meta(crate::session_meta(start.memory.as_deref(), start.instructions.as_deref())),
+                                    .meta(crate::session_meta(&start)),
                             )
                             .block_task()
                             .await

@@ -855,7 +855,7 @@ mod tests {
             { "id": "copilot-acp", "name": "GitHub Copilot", "description": "" },
         ]))
         .unwrap();
-        let choices = silt_daemon::protocol::AgentChoices { agents, clones: Vec::new() };
+        let choices = silt_daemon::protocol::AgentChoices { agents, clones: Vec::new(), cloud_agents: Vec::new() };
         let effects = app.update(Msg::Answer(Ask::Agents, Ok(Reply::Choices(Box::new(choices)))));
         let start = Ask::Start { thread: "t1".to_owned(), agent: "copilot-acp".to_owned(), text: "fix it".to_owned() };
         assert_eq!(effects, [Effect::Ask(start.clone())]);
