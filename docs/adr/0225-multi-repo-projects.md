@@ -1,6 +1,6 @@
 # 0225: Multi-repo projects: one thread across several repositories and folders
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-16
 - Amends: [ADR 0023](0023-projects.md) (a project is no longer always one repository), [ADR 0102](0102-agents-ask-for-folders.md) (folder grants are for reading, not for work across repositories)
 - Builds on: [ADR 0002](0002-git-strategy.md), [ADR 0009](0009-sync-and-handoff.md), [ADR 0016](0016-untrusted-peer-content.md), [ADR 0018](0018-daemon-optional-capture.md), [ADR 0032](0032-several-servers-and-local-projects.md), [ADR 0053](0053-projects-without-a-remote.md), [ADR 0065](0065-workspaces.md), [ADR 0147](0147-folders-without-git-through-a-git-directory-of-silts-own.md)
@@ -26,7 +26,7 @@ The person chose one family.
 - a folder without git (ADR 0147), by its path;
 - a subfolder of a repository: the repository's key and the subfolder in it.
 
-A member's path is one plain segment (`api`, `web`, `sdk`), checked as an id is before it becomes a file name (ADR 0016): no `/`, `\`, `..`, control characters, `.git` or `.silt`, unique in the project, case-insensitively. Once a thread of the project exists, a path never changes, since every path in its history starts with it.
+A member's path is one plain segment (`api`, `web`, `sdk`), checked as an id is before it becomes a file name (ADR 0016): no `/`, `\`, `..`, control characters, `.git` or `.silt`, unique in the project, case-insensitively. A member's path can be renamed until a thread uses it. From then on it never changes, since every path in that thread's history starts with it.
 
 **Its key is `multi/<id>`**, with a random `ProjectId` (a `u128` newtype in `silt-types`). It takes the place of the normalized remote wherever a project is keyed by a string: `ThreadRecord.repo`, the server's `projects`, `threads` and `families`, `project_homes` and `project_workspaces`. Nothing reads that string as a URL except for repository projects. Its members go in a table of their own, on the server and in the daemon's store.
 
@@ -41,7 +41,7 @@ A member's path is one plain segment (`api`, `web`, `sdk`), checked as an id is 
 
 The existing ops keep meaning what they did, for families of one repository. The new ones change the wire format, so `PROTOCOL` bumps.
 
-**Members can be added to a thread later.** A `MemberGenesis` appended to a running thread brings in a member added to the project since, from its clone's head. Forks and resumes read the members from the log, so they see the same set. A member removed from the project stays in the threads that have it; new threads start without it.
+**Members can be added to a thread later.** A member added to the project reaches new threads. A running thread adds it from its Details panel, which appends a `MemberGenesis` from the member's clone at its head, and the agent gets the new folder at its next restart, as a granted folder does (ADR 0102). Forks and resumes read the members from the log, so they see the same set. A member removed from the project stays in the threads that have it; new threads start without it.
 
 **A path's member is its first segment.** Everything that asks git about a path asks the member that owns it, with the path relative to the member's folder, or to the subfolder in its repository: bases, blame, attributes and filters, ignores, file modes, and the commits a diff leaves out (ADR 0069). A path in no member is the project folder's own.
 
@@ -94,5 +94,5 @@ Folder grants (ADR 0102) stay for what an agent reads beside its work, such as a
 - Two links per member, the clone and its mount, mean a Local thread without a sandbox depends on agents following links in the project's folder. Tools that report real paths name the clone rather than the member's folder; capture maps them back by the clone's root.
 - A person who can see one member but not another can't see the project's threads at all, even the part in the member they can see.
 - A subfolder member's commits touch only that subfolder. Another thread's uncommitted edits elsewhere in the same clone aren't this thread's, as with any Local thread.
-- The web UI groups a thread's Changes, a merge request and review by member. Mockups come before that code.
+- The web UI groups a thread's Changes, a merge request and review by member, as the mockups on #952 show: the project picker's New tab chooses between one folder and several repositories, the sidebar marks a multi-repo project and names its members, and Settings › Projects lists the members as a table.
 - Cloud threads for multi-repo projects wait for a cloud mode that takes several repositories.
