@@ -465,6 +465,9 @@ pub enum Event {
     TurnUsage {
         input: u64,
         output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: u64,
     },
     /// How much of its context window the session uses, in tokens.
     Context {

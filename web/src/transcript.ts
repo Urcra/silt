@@ -2,10 +2,24 @@
 // followed it, between dividers for compaction and for what came from
 // elsewhere.
 
-import type { AutoView, HistoryEntry, TurnInfo } from './api'
+import type { AutoView, HistoryEntry, TurnInfo, UsageView } from './api'
 import { askOfCall, cloudOfCall } from './askCall'
 import { proposedInCall } from './mcpProposals'
 import { NO_TASKS, type Tasks } from './tasks'
+
+/** Aggregated token usage for a single turn, deduplicated per assistant message id. */
+export interface TurnUsage {
+  input: number
+  cacheRead: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  total: number
+  models: string[]
+  /** Agent-reported USD cost when available; null otherwise. */
+  costUsd: number | null
+  local: boolean
+}
 
 export type Row =
   /** Where the history moves to another thread's part, or back to this fork's own; `folded` turns of it hidden behind it. */
@@ -21,6 +35,8 @@ export type Row =
       turn: TurnInfo | null
       /** What the agent's messages in the turn wrote, in tokens. */
       tokens: number
+      /** Full token breakdown for the turn's own side, when usage entries exist. */
+      usage: TurnUsage | null
     }
 
 /** Which part of the history a row is from: this thread's own, inherited before a fork, or pulled upstream. */
@@ -67,20 +83,85 @@ function isMarker(entry: HistoryEntry): boolean {
   return entry.kind === 'compaction' && entry.text.startsWith('(context compacted')
 }
 
+function mergeUsage(prev: UsageView | undefined, next: UsageView): UsageView {
+  if (!prev) return next
+  return {
+    message: next.message,
+    input: Math.max(prev.input, next.input),
+    output: Math.max(prev.output, next.output),
+    cache_read: Math.max(prev.cache_read ?? 0, next.cache_read ?? 0),
+    cache_write: Math.max(prev.cache_write ?? 0, next.cache_write ?? 0),
+    cache_write_1h: Math.max(prev.cache_write_1h ?? 0, next.cache_write_1h ?? 0),
+    reasoning: Math.max(prev.reasoning ?? 0, next.reasoning ?? 0),
+    model: next.model ?? prev.model ?? null,
+    cost_micros: next.cost_micros ?? prev.cost_micros ?? null,
+    local: Boolean(prev.local || next.local),
+  }
+}
+
+function summarizeTurnUsage(messages: Map<string, UsageView>): TurnUsage | null {
+  if (messages.size === 0) return null
+  let input = 0
+  let cacheRead = 0
+  let cacheWrite = 0
+  let output = 0
+  let reasoning = 0
+  let costMicros = 0
+  let hasCost = false
+  let local = true
+  const models: string[] = []
+  for (const u of messages.values()) {
+    input += u.input
+    cacheRead += u.cache_read ?? 0
+    cacheWrite += (u.cache_write ?? 0) + (u.cache_write_1h ?? 0)
+    output += u.output
+    reasoning += u.reasoning ?? 0
+    if (u.model && !models.includes(u.model)) models.push(u.model)
+    if (u.cost_micros !== undefined && u.cost_micros !== null) {
+      costMicros += u.cost_micros
+      hasCost = true
+    }
+    if (!u.local) local = false
+  }
+  const total = input + cacheRead + cacheWrite + output
+  if (total === 0) return null
+  return {
+    input,
+    cacheRead,
+    cacheWrite,
+    output,
+    reasoning,
+    total,
+    models,
+    costUsd: hasCost ? costMicros / 1_000_000 : null,
+    local,
+  }
+}
+
 export function rowsOf(entries: HistoryEntry[], turns: TurnInfo[]): Row[] {
   const turnAt = new Map(turns.filter((turn) => turn.entry !== null).map((turn) => [turn.entry, turn]))
   const rows: Row[] = []
   let current: Extract<Row, { kind: 'turn' }> | null = null
   let origin = 'own'
-  // An agent may record one message over several lines, each with its cost.
-  const counted = new Set<string>()
+  // An agent may record one message over several lines, each updating its final usage.
+  const turnUsageByRow = new Map<Extract<Row, { kind: 'turn' }>, Map<string, UsageView>>()
+  const ownerOfMessage = new Map<string, Extract<Row, { kind: 'turn' }>>()
   for (const entry of entries) {
     // A subagent's entries show inside the call that started it, not as the thread's own turns.
     if (entry.side) continue
     if (entry.kind === 'usage') {
-      if (current && entry.usage && !counted.has(entry.usage.message)) {
-        counted.add(entry.usage.message)
-        current.tokens += entry.usage.output
+      if (entry.usage) {
+        const key = entry.usage.message || `#${entry.index}`
+        const target = ownerOfMessage.get(key) ?? current
+        if (target) {
+          ownerOfMessage.set(key, target)
+          let map = turnUsageByRow.get(target)
+          if (!map) {
+            map = new Map()
+            turnUsageByRow.set(target, map)
+          }
+          map.set(key, mergeUsage(map.get(key), entry.usage))
+        }
       }
       continue
     }
@@ -117,11 +198,17 @@ export function rowsOf(entries: HistoryEntry[], turns: TurnInfo[]): Row[] {
         entries: opensTurn(entry) ? [] : [entry],
         turn: turnAt.get(entry.index) ?? null,
         tokens: 0,
+        usage: null,
       }
       rows.push(current)
       continue
     }
     current.entries.push(entry)
+  }
+  for (const [turnRow, messages] of turnUsageByRow) {
+    const summary = summarizeTurnUsage(messages)
+    turnRow.usage = summary
+    turnRow.tokens = summary?.output ?? 0
   }
   return rows
 }
@@ -520,6 +607,22 @@ function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
   return a.length === b.length && a.every((item, index) => item === b[index])
 }
 
+function sameTurnUsage(a: TurnUsage | null, b: TurnUsage | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.input === b.input &&
+    a.cacheRead === b.cacheRead &&
+    a.cacheWrite === b.cacheWrite &&
+    a.output === b.output &&
+    a.reasoning === b.reasoning &&
+    a.total === b.total &&
+    a.costUsd === b.costUsd &&
+    a.local === b.local &&
+    sameList(a.models, b.models)
+  )
+}
+
 function sameRow(a: Row, b: Row): boolean {
   if (a.kind === 'origin') return b.kind === 'origin' && a.origin === b.origin && a.thread === b.thread && a.folded === b.folded
   if (a.kind === 'compaction') return b.kind === 'compaction' && a.marker === b.marker && a.summary === b.summary
@@ -528,6 +631,7 @@ function sameRow(a: Row, b: Row): boolean {
     a.prompt === b.prompt &&
     a.turn === b.turn &&
     a.tokens === b.tokens &&
+    sameTurnUsage(a.usage, b.usage) &&
     sameList(a.entries, b.entries) &&
     sameList(a.images, b.images)
   )

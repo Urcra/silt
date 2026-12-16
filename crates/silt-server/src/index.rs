@@ -27,6 +27,8 @@ struct Placement {
 pub(crate) struct FamilyIndex {
     placements: HashMap<InodeId, Placement>,
     transcripts: HistoryReader,
+    /// ACP session id -> resolved agent id from `"t":"session"` records.
+    acp_agents: HashMap<String, String>,
     /// Each fork's source.
     forks: HashMap<ThreadId, ThreadId>,
     /// Each thread's own history, as the hosted app pages through it.
@@ -222,6 +224,28 @@ pub(crate) enum Row {
     },
     /// A turn, commit, fork, merge request or merge, as the graph shows it.
     Graph(Box<GraphEvent>),
+    /// Per-message token usage derived from an agent transcript (ADR 0223).
+    Usage(Box<UsageRow>),
+}
+
+/// One message's token usage as written to the server's `usage_rows` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UsageRow {
+    pub(crate) thread: ThreadId,
+    pub(crate) message_key: String,
+    pub(crate) family: FamilyId,
+    pub(crate) side: String,
+    pub(crate) time_ms: i64,
+    pub(crate) agent: String,
+    pub(crate) model: Option<String>,
+    pub(crate) input_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_write_tokens: u64,
+    pub(crate) cache_write_1h_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) reasoning_tokens: u64,
+    pub(crate) cost_micros: Option<u64>,
+    pub(crate) is_local: bool,
 }
 
 /// One event of the history graph (ADR 0029), as `silt_log::graph_of` finds
@@ -295,11 +319,23 @@ impl Digest {
                 Some(*inode)
             }
             Op::Conv(ConvOp::Native { session, file, line }) => {
+                if session.agent == silt_agents::acp::AGENT
+                    && let Some((agent_id, _)) = silt_agents::acp::session_of(line)
+                    && !agent_id.is_empty()
+                {
+                    held.acp_agents.insert(session.id.clone(), agent_id);
+                }
                 let side = match file {
                     silt_log::SessionFile::Main => None,
                     silt_log::SessionFile::Subagent(name) => Some(name.as_str()),
                 };
+                let effective_agent = if session.agent == silt_agents::acp::AGENT {
+                    held.acp_agents.get(&session.id).cloned().unwrap_or_else(|| session.agent.clone())
+                } else {
+                    session.agent.clone()
+                };
                 own.agent = Some(session.agent.clone());
+                let usage_time_ms = silt_agents::time::line_time(line).unwrap_or(time_ms);
                 let shown = held.transcripts.line_with(&session.agent, &session.id, side, line, |entry| {
                     // A subagent's prompts and replies aren't the thread's own.
                     if side.is_none() {
@@ -320,6 +356,28 @@ impl Digest {
                 });
                 let history = held.histories.entry(thread).or_default();
                 for shown in shown {
+                    if emit && let Some(usage) = shown.usage.as_ref() {
+                        let side_str = shown.side.as_deref().unwrap_or("");
+                        let msg_part =
+                            if usage.message.is_empty() { delta.span.first().to_string() } else { usage.message.clone() };
+                        rows.push(Row::Usage(Box::new(UsageRow {
+                            thread,
+                            message_key: format!("{}:{}:{}", session.id, side_str, msg_part),
+                            family,
+                            side: side_str.to_owned(),
+                            time_ms: usage_time_ms,
+                            agent: effective_agent.clone(),
+                            model: usage.model.clone(),
+                            input_tokens: usage.input,
+                            cache_read_tokens: usage.cache_read,
+                            cache_write_tokens: usage.cache_write,
+                            cache_write_1h_tokens: usage.cache_write_1h,
+                            output_tokens: usage.output,
+                            reasoning_tokens: usage.reasoning,
+                            cost_micros: usage.cost_micros,
+                            is_local: usage.local,
+                        })));
+                    }
                     let entry = crate::browse::history_entry(shown, thread, time_ms);
                     if let Some(artifact) = entry.artifact.as_ref().filter(|artifact| !artifact.inline) {
                         self.artifacts = true;
@@ -637,6 +695,7 @@ struct Folded<'a> {
     entries: Vec<(ThreadId, usize, DeltaId, &'a silt_proto::view::HistoryEntry, usize)>,
     rewound: Vec<(ThreadId, DeltaId, usize)>,
     graph: Vec<&'a GraphEvent>,
+    usage: BTreeMap<(ThreadId, &'a str), UsageRow>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -669,6 +728,36 @@ fn fold(rows: &[Row]) -> Folded<'_> {
                 folded.rewound.extend(deltas.iter().map(|delta| (*thread, *delta, *changed)));
             }
             Row::Graph(event) => folded.graph.push(event),
+            Row::Usage(usage) => {
+                let key = (usage.thread, usage.message_key.as_str());
+                match folded.usage.get_mut(&key) {
+                    Some(existing) => {
+                        if !usage.side.is_empty() {
+                            existing.side.clone_from(&usage.side);
+                        }
+                        existing.time_ms = existing.time_ms.max(usage.time_ms);
+                        if !usage.agent.is_empty() {
+                            existing.agent.clone_from(&usage.agent);
+                        }
+                        if usage.model.is_some() {
+                            existing.model.clone_from(&usage.model);
+                        }
+                        existing.input_tokens = existing.input_tokens.max(usage.input_tokens);
+                        existing.cache_read_tokens = existing.cache_read_tokens.max(usage.cache_read_tokens);
+                        existing.cache_write_tokens = existing.cache_write_tokens.max(usage.cache_write_tokens);
+                        existing.cache_write_1h_tokens = existing.cache_write_1h_tokens.max(usage.cache_write_1h_tokens);
+                        existing.output_tokens = existing.output_tokens.max(usage.output_tokens);
+                        existing.reasoning_tokens = existing.reasoning_tokens.max(usage.reasoning_tokens);
+                        if usage.cost_micros.is_some() {
+                            existing.cost_micros = usage.cost_micros;
+                        }
+                        existing.is_local |= usage.is_local;
+                    }
+                    None => {
+                        folded.usage.insert(key, (**usage).clone());
+                    }
+                }
+            }
         }
     }
     folded
@@ -751,6 +840,49 @@ pub(crate) async fn write(tx: &mut Transaction<'_, Sqlite>, rows: &[Row]) -> Res
         });
         insert.build().execute(&mut **tx).await?;
     }
+    let usage: Vec<UsageRow> = folded.usage.into_values().collect();
+    for chunk in usage.chunks(ROWS_PER_INSERT / 4) {
+        let mut insert = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO usage_rows (
+                 thread_id, message_key, family_id, side, time_ms, agent, model,
+                 input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                 output_tokens, reasoning_tokens, cost_micros, is_local
+             ) ",
+        );
+        insert.push_values(chunk, |mut row, usage| {
+            row.push_bind(crate::id_bytes(usage.thread.0))
+                .push_bind(&usage.message_key)
+                .push_bind(crate::id_bytes(usage.family.0))
+                .push_bind(&usage.side)
+                .push_bind(usage.time_ms)
+                .push_bind(&usage.agent)
+                .push_bind(usage.model.as_deref())
+                .push_bind(i64::try_from(usage.input_tokens).unwrap_or(i64::MAX))
+                .push_bind(i64::try_from(usage.cache_read_tokens).unwrap_or(i64::MAX))
+                .push_bind(i64::try_from(usage.cache_write_tokens).unwrap_or(i64::MAX))
+                .push_bind(i64::try_from(usage.cache_write_1h_tokens).unwrap_or(i64::MAX))
+                .push_bind(i64::try_from(usage.output_tokens).unwrap_or(i64::MAX))
+                .push_bind(i64::try_from(usage.reasoning_tokens).unwrap_or(i64::MAX))
+                .push_bind(usage.cost_micros.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+                .push_bind(usage.is_local);
+        });
+        insert.push(
+            " ON CONFLICT (thread_id, message_key) DO UPDATE SET
+                 side = CASE WHEN excluded.side != '' THEN excluded.side ELSE usage_rows.side END,
+                 time_ms = MAX(usage_rows.time_ms, excluded.time_ms),
+                 agent = CASE WHEN excluded.agent != '' THEN excluded.agent ELSE usage_rows.agent END,
+                 model = COALESCE(excluded.model, usage_rows.model),
+                 input_tokens = MAX(usage_rows.input_tokens, excluded.input_tokens),
+                 cache_read_tokens = MAX(usage_rows.cache_read_tokens, excluded.cache_read_tokens),
+                 cache_write_tokens = MAX(usage_rows.cache_write_tokens, excluded.cache_write_tokens),
+                 cache_write_1h_tokens = MAX(usage_rows.cache_write_1h_tokens, excluded.cache_write_1h_tokens),
+                 output_tokens = MAX(usage_rows.output_tokens, excluded.output_tokens),
+                 reasoning_tokens = MAX(usage_rows.reasoning_tokens, excluded.reasoning_tokens),
+                 cost_micros = COALESCE(excluded.cost_micros, usage_rows.cost_micros),
+                 is_local = MAX(usage_rows.is_local, excluded.is_local)",
+        );
+        insert.build().execute(&mut **tx).await?;
+    }
     for (thread, delta, changed) in &folded.rewound {
         let (thread, delta, changed) =
             (crate::id_bytes(thread.0), delta.to_string(), i64::try_from(*changed).unwrap_or(i64::MAX));
@@ -828,10 +960,12 @@ pub(crate) async fn forget(
         sqlx::query!("DELETE FROM touches WHERE thread_id = ?", thread).execute(&mut **tx).await?;
         sqlx::query!("DELETE FROM thread_activity WHERE thread_id = ?", thread).execute(&mut **tx).await?;
         sqlx::query!("DELETE FROM history_entries WHERE thread_id = ?", thread).execute(&mut **tx).await?;
+        sqlx::query!("DELETE FROM usage_rows WHERE thread_id = ?", thread).execute(&mut **tx).await?;
     }
     let family = crate::id_bytes(family.0);
     sqlx::query!("DELETE FROM blob_refs WHERE family_id = ?", family).execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM graph_events WHERE family_id = ?", family).execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM usage_rows WHERE family_id = ?", family).execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM family_digests WHERE family_id = ?", family).execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM room_snapshots WHERE family_id = ?", family).execute(&mut **tx).await?;
     Ok(())
@@ -847,6 +981,7 @@ pub(crate) async fn clear(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sqlx::
     sqlx::query!("DELETE FROM room_snapshots").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM history_entries").execute(&mut **tx).await?;
     sqlx::query!("DELETE FROM graph_events").execute(&mut **tx).await?;
+    sqlx::query!("DELETE FROM usage_rows").execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -988,5 +1123,50 @@ mod tests {
         assert!(rows.contains(&Row::Touch { thread: ThreadId(1), path: "src/lexer.rs".into(), time_ms: 5 }));
         let (_, rows) = add(&mut family, Op::Move { inode: InodeId(file), parent: Parent::Root, name: "lexer.rs".into() });
         assert!(rows.contains(&Row::Touch { thread: ThreadId(1), path: "lexer.rs".into(), time_ms: 5 }));
+    }
+
+    #[test]
+    fn usage_rows_emit_and_fold_streaming_updates_and_acp_agent() {
+        let family = Family::new();
+        let (mut digest, mut index) = (Digest::default(), FamilyIndex::default());
+        let claude = silt_log::SessionRef { agent: "claude-code".into(), id: "s1".into() };
+        let acp = silt_log::SessionRef { agent: "acp".into(), id: "a1".into() };
+        let ops = [
+            Op::Conv(ConvOp::Native {
+                session: claude.clone(),
+                file: silt_log::SessionFile::Main,
+                line: r#"{"type":"assistant","message":{"id":"m1","model":"claude-opus-4-6","role":"assistant","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":50,"cache_read_input_tokens":100,"output_tokens":10}}}"#.into(),
+            }),
+            Op::Conv(ConvOp::Native {
+                session: claude,
+                file: silt_log::SessionFile::Main,
+                line: r#"{"type":"assistant","message":{"id":"m1","model":"claude-opus-4-6","role":"assistant","content":[{"type":"text","text":"hi there"}],"usage":{"input_tokens":50,"cache_read_input_tokens":100,"output_tokens":45}}}"#.into(),
+            }),
+            Op::Conv(ConvOp::Native {
+                session: acp.clone(),
+                file: silt_log::SessionFile::Main,
+                line: silt_agents::acp::session("codex-acp", "Codex", "nat"),
+            }),
+            Op::Conv(ConvOp::Native {
+                session: acp,
+                file: silt_log::SessionFile::Main,
+                line: silt_agents::acp::usage_detailed("u1", 200, 30, 80, 0, 10, Some("gpt-5.2-codex"), false),
+            }),
+        ];
+        let mut rows = Vec::new();
+        for op in ops {
+            let delta = family.delta(ActorId(1), ThreadId(1), Author::User, 100, family.thread_head(ThreadId(1)), op);
+            rows.extend(digest.observe(&mut index, FamilyId(1), &delta, true));
+        }
+        let folded = fold(&rows);
+        assert_eq!(folded.usage.len(), 2);
+        let claude_row = &folded.usage[&(ThreadId(1), "s1::m1")];
+        assert_eq!(claude_row.output_tokens, 45);
+        assert_eq!(claude_row.cache_read_tokens, 100);
+        assert_eq!(claude_row.model.as_deref(), Some("claude-opus-4-6"));
+        let acp_row = &folded.usage[&(ThreadId(1), "a1::u1")];
+        assert_eq!(acp_row.agent, "codex-acp");
+        assert_eq!(acp_row.model.as_deref(), Some("gpt-5.2-codex"));
+        assert_eq!(acp_row.reasoning_tokens, 10);
     }
 }

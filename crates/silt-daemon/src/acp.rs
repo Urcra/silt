@@ -2259,11 +2259,18 @@ impl Core {
                 self.research_needs_sign_in(thread);
             }
             AcpEvent::Agent(silt_acp::Event::Context { used, size }) => run.context = Some(ContextUse { used, size }),
-            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output }) => {
+            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output, cache_read, cache_write, reasoning }) => {
+                let model =
+                    run.local_model.as_ref().map(|model| model.as_str().to_owned()).or_else(|| run.model().map(|(id, _)| id));
+                let local = run.info.id == "local" || run.local_model.is_some();
                 // What the turn cost comes after what it said.
                 self.flush_acp(thread).await?;
                 let id = uuid::Uuid::now_v7().simple().to_string();
-                self.record_acp(thread, &acp::usage(&id, input, output)).await?;
+                self.record_acp(
+                    thread,
+                    &acp::usage_detailed(&id, input, output, cache_read, cache_write, reasoning, model.as_deref(), local),
+                )
+                .await?;
             }
             AcpEvent::Agent(silt_acp::Event::TurnEnded { reason }) => {
                 self.flush_acp(thread).await?;

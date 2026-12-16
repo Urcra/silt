@@ -675,7 +675,16 @@ impl Reading {
                 self.said.clear();
                 let mut events = Vec::new();
                 if let Some(usage) = idle.usage {
-                    events.push(Event::TurnUsage { input: usage.input_tokens, output: usage.output_tokens });
+                    let cache_read = usage.cached_read_tokens.unwrap_or(0);
+                    let cache_write = usage.cached_write_tokens.unwrap_or(0);
+                    let reasoning = usage.thought_tokens.unwrap_or(0);
+                    events.push(Event::TurnUsage {
+                        input: usage.input_tokens,
+                        output: usage.output_tokens.max(reasoning),
+                        cache_read,
+                        cache_write,
+                        reasoning,
+                    });
                 }
                 if let Some(v2::StopReason::Error(stopped)) = &idle.stop_reason
                     && stopped.error.as_deref().is_some_and(crate::sign_in::needed)
@@ -1038,7 +1047,10 @@ mod tests {
         );
         assert!(matches!(
             &ended[..],
-            [Event::TurnUsage { input: 6, output: 217 }, Event::TurnEnded { reason: StopReason::EndTurn }]
+            [
+                Event::TurnUsage { input: 6, output: 217, cache_read: 0, cache_write: 0, reasoning: 0 },
+                Event::TurnEnded { reason: StopReason::EndTurn }
+            ]
         ));
 
         assert!(matches!(

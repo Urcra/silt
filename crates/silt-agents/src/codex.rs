@@ -239,6 +239,14 @@ fn started_name(path: &Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().chars().take(27).collect()).unwrap_or_default()
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CodexTokenTotals {
+    input: u64,
+    cached_input: u64,
+    output: u64,
+    reasoning: u64,
+}
+
 /// Reads rollout lines, remembering which background session each
 /// `write_stdin` call wrote to, as its output doesn't say, and what it takes
 /// to tell a subagent set running again from a message to one still at work.
@@ -255,6 +263,12 @@ pub struct CodexReader {
     /// `item.completed` adds only their result (ADR 0218).
     #[serde(default)]
     exec_started: HashSet<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    totals: Option<CodexTokenTotals>,
+    #[serde(default)]
+    usage_seq: u64,
 }
 
 impl Reader for CodexReader {
@@ -332,14 +346,20 @@ impl Reader for CodexReader {
                 _ => {}
             }
         }
-        if line.contains("\"interacted\"")
+        if (line.contains("\"interacted\"")
+            || line.contains("\"turn_context\"")
+            || line.contains("\"session_meta\"")
+            || line.contains("\"token_count\""))
             && let Ok(value) = serde_json::from_str::<Value>(line)
-            && let Some(activity) = value.get("payload").and_then(activity)
-            && activity.kind == "interacted"
-            && let Some(call) = activity.call
-            && self.resuming.remove(call).is_some()
         {
-            news.extend(self.resumed(activity.agent, call));
+            if let Some(activity) = value.get("payload").and_then(activity)
+                && activity.kind == "interacted"
+                && let Some(call) = activity.call
+                && self.resuming.remove(call).is_some()
+            {
+                news.extend(self.resumed(activity.agent, call));
+            }
+            self.read_usage(&value, &mut read);
         }
         read.entries.extend(news.into_iter().map(Entry::Task));
         for entry in &read.entries {
@@ -356,6 +376,81 @@ impl Reader for CodexReader {
 }
 
 impl CodexReader {
+    fn read_usage(&mut self, value: &Value, read: &mut Read) {
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        let Some(payload) = value.get("payload") else {
+            return;
+        };
+        if kind == "turn_context" || kind == "session_meta" {
+            if let Some(model) =
+                payload.get("model").or_else(|| payload.pointer("/info/model")).and_then(Value::as_str).filter(|m| !m.is_empty())
+            {
+                self.model = Some(model.to_owned());
+            }
+            return;
+        }
+        if kind != "event_msg" || payload.get("type").and_then(Value::as_str) != Some("token_count") {
+            return;
+        }
+        let Some(info) = payload.get("info").filter(|v| v.is_object()) else {
+            return;
+        };
+        if let Some(model) = info.get("model").or_else(|| payload.get("model")).and_then(Value::as_str).filter(|m| !m.is_empty())
+        {
+            self.model = Some(model.to_owned());
+        }
+        let parse_counts = |obj: &Value| -> Option<CodexTokenTotals> {
+            let map = obj.as_object()?;
+            let get = |k: &str| map.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Some(CodexTokenTotals {
+                input: get("input_tokens"),
+                cached_input: get("cached_input_tokens").max(get("cache_read_input_tokens")),
+                output: get("output_tokens"),
+                reasoning: get("reasoning_output_tokens"),
+            })
+        };
+        let delta = if let Some(total) = info.get("total_token_usage").and_then(parse_counts) {
+            let prev = self.totals.unwrap_or_default();
+            if total == prev {
+                return;
+            }
+            self.totals = Some(total);
+            if total.input >= prev.input && total.output >= prev.output && total.cached_input >= prev.cached_input {
+                CodexTokenTotals {
+                    input: total.input.saturating_sub(prev.input),
+                    cached_input: total.cached_input.saturating_sub(prev.cached_input),
+                    output: total.output.saturating_sub(prev.output),
+                    reasoning: total.reasoning.saturating_sub(prev.reasoning),
+                }
+            } else {
+                // Counter reset (e.g. compaction/new session): use last_token_usage or current total.
+                info.get("last_token_usage").and_then(parse_counts).unwrap_or(total)
+            }
+        } else if let Some(last) = info.get("last_token_usage").and_then(parse_counts) {
+            last
+        } else {
+            return;
+        };
+        // Codex's `input_tokens` includes `cached_input_tokens`.
+        let uncached_input = delta.input.saturating_sub(delta.cached_input);
+        let output = delta.output.max(delta.reasoning);
+        if uncached_input + delta.cached_input + output == 0 {
+            return;
+        }
+        self.usage_seq += 1;
+        read.entries.push(Entry::Usage {
+            message: format!("codex-{}", self.usage_seq),
+            input: uncached_input,
+            output,
+            cache_read: delta.cached_input,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: delta.reasoning,
+            model: self.model.clone(),
+            cost_micros: None,
+            local: false,
+        });
+    }
     /// News that `call` set `agent` running again, if it had ended: a
     /// message to a subagent still at work only adds to what it does.
     fn resumed(&self, agent: &str, call: &str) -> Option<Task> {

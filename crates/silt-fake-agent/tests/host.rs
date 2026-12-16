@@ -88,7 +88,7 @@ async fn a_session_streams_asks_permission_and_loads_again() {
     loop {
         match next(&mut events).await {
             Event::Context { used, size } => context = Some((used, size)),
-            Event::TurnUsage { input, output } => used = Some((input, output)),
+            Event::TurnUsage { input, output, .. } => used = Some((input, output)),
             Event::Permission(permission) => {
                 assert_eq!(permission.title, "Edit src/main.rs");
                 assert!(agent.send(Command::Answer { id: permission.id, option: Some("allow".into()) }));
@@ -199,7 +199,7 @@ async fn an_agent_speaking_v2_says_when_it_works_also_on_what_it_takes_up_by_its
     assert!(turn.iter().any(|event| matches!(event, Event::Update(Update::AgentText(text)) if text == "Done: add acp Later")));
     assert!(matches!(
         &turn[turn.len() - 2..],
-        [Event::TurnUsage { input: 1_600, output: 240 }, Event::TurnEnded { reason: StopReason::EndTurn }]
+        [Event::TurnUsage { input: 1_600, output: 240, .. }, Event::TurnEnded { reason: StopReason::EndTurn }]
     ));
     assert_eq!(std::fs::read_to_string(dir.path().join("src/main.rs")).expect("read"), "fn main() {}\nfn acp() {}\n");
 

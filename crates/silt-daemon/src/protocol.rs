@@ -2,10 +2,13 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 pub use silt_proto::view::{
-    AnswerView, BinaryConflict, ChoiceView, CommentLocation, CommentOn, CommentView, CommitView, CutView, DaemonStatus,
-    DeviceAgent, DeviceChange, DeviceView, FileEdit, HistoryEntry, HistoryPage, ImageView, InboxEntry, LineSpan, Mine, MrDetails,
-    MrFile, MrGuide, MrSide, MrSummary, NewLink, PlanStepView, Project, QuestionView, ReplyView, SearchFilters, SearchResult,
-    ShowLine, StateChange, TaskView, ThreadLink, ThreadSummary, ToolOutcome, ToolView, TurnInfo, UsageView,
+    AgentUsageRow, AnswerView, BinaryConflict, ChoiceView, CommentLocation, CommentOn, CommentView, CommitView, CostBreakdown,
+    CostSource, CutView, DaemonStatus, DeviceAgent, DeviceChange, DeviceView, FileEdit, HistoryEntry, HistoryPage, ImageView,
+    InboxEntry, LineSpan, Mine, ModelPrice, ModelProjectShare, ModelUsageRow, MrDetails, MrFile, MrGuide, MrSide, MrSummary,
+    NewLink, PlanStepView, PriceOverride, PriceOverrides, Project, ProjectUsageRow, QuestionView, ReplyView, Resolution,
+    SearchFilters, SearchResult, ShowLine, StateChange, TaskView, ThreadLink, ThreadModelUsage, ThreadSummary, ThreadUsageRow,
+    ThreadUsageView, TokenCounts, ToolOutcome, ToolView, TurnInfo, UnpricedModel, UsageBucket, UsageOverview, UsagePricesView,
+    UsageProjectOption, UsageView,
 };
 pub use silt_proto::{ChoiceAsked, QuestionAsked, QuestionFieldAsked, SignInAsked, SignInChoice, SignInShown};
 
@@ -15,6 +18,14 @@ fn default_research_search_limit() -> u32 {
 
 fn default_research_read_limit() -> usize {
     12_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_resolution() -> Resolution {
+    Resolution::Day
 }
 
 impl Request {
@@ -51,6 +62,7 @@ impl Request {
                 | Request::FilesBehind { .. }
                 | Request::Approvals { .. }
                 | Request::ThreadDesignSystem { .. }
+                | Request::ThreadUsage { .. }
         )
     }
 
@@ -98,6 +110,9 @@ impl Request {
                 | Request::Recording { .. }
                 | Request::StopRecording { .. }
                 | Request::Show { .. }
+                | Request::UsageOverview { .. }
+                | Request::ThreadUsage { .. }
+                | Request::UsagePrices
         )
     }
 }
@@ -1517,6 +1532,35 @@ pub enum Request {
         thread: Option<String>,
         #[serde(default)]
         refresh: bool,
+    },
+    /// Aggregated token usage and estimated API costs across threads (ADR 0223).
+    UsageOverview {
+        #[serde(default)]
+        since_ms: Option<i64>,
+        #[serde(default)]
+        until_ms: Option<i64>,
+        #[serde(default)]
+        tz_offset_minutes: i32,
+        #[serde(default = "default_resolution")]
+        resolution: Resolution,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default = "default_true")]
+        include_subagents: bool,
+    },
+    /// Token usage and estimated API cost for one thread and its family (ADR 0223).
+    ThreadUsage {
+        thread: String,
+    },
+    /// Bundled model API prices, user overrides/aliases, and unpriced models (ADR 0223).
+    UsagePrices,
+    /// Replaces custom model API price overrides and aliases on this machine (ADR 0223).
+    SetUsagePrices {
+        overrides: PriceOverrides,
     },
     /// Starts an ACP agent in `thread`, or in a new thread of `clone`
     /// (ADR 0014). Answers with the thread.
@@ -4762,6 +4806,25 @@ mod tests {
             LocalModels::decl(&config),
             AgentUsage::decl(&config),
             UsageLimit::decl(&config),
+            Resolution::decl(&config),
+            TokenCounts::decl(&config),
+            ModelPrice::decl(&config),
+            PriceOverride::decl(&config),
+            PriceOverrides::decl(&config),
+            CostSource::decl(&config),
+            CostBreakdown::decl(&config),
+            UsageProjectOption::decl(&config),
+            UnpricedModel::decl(&config),
+            UsageBucket::decl(&config),
+            AgentUsageRow::decl(&config),
+            ProjectUsageRow::decl(&config),
+            ModelProjectShare::decl(&config),
+            ModelUsageRow::decl(&config),
+            ThreadUsageRow::decl(&config),
+            UsageOverview::decl(&config),
+            ThreadModelUsage::decl(&config),
+            ThreadUsageView::decl(&config),
+            UsagePricesView::decl(&config),
             ModelDevice::decl(&config),
             LocalModel::decl(&config),
             FoundModel::decl(&config),

@@ -16,6 +16,7 @@ mod render;
 mod sandbox;
 mod theme;
 mod update;
+mod usage;
 mod workspace;
 
 use std::path::PathBuf;
@@ -290,6 +291,27 @@ enum Command {
     },
     /// Show a thread's conversation and the files each tool call changed
     Show { thread: String },
+    /// Show token usage and estimated API-equivalent costs across agents, projects and models
+    Usage {
+        /// Window in days (e.g. 7, 30, 90, 24h) or "all"
+        #[arg(long, default_value = "30")]
+        days: String,
+        /// Breakdown dimension to display
+        #[arg(long, value_enum, default_value_t = usage::UsageBy::Models)]
+        by: usage::UsageBy,
+        /// Filter to a project name, repository id, or "chats"
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter to an agent (claude-code, codex, antigravity-cli, gemini-cli, opencode, copilot-cli, local)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Exclude subagent runs from totals and breakdowns
+        #[arg(long)]
+        no_subagents: bool,
+        /// Print raw JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
     /// Show what a thread, or one of its turns, changed
     Diff {
         thread: String,
@@ -1392,6 +1414,9 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Log { commit: None } => commands::log(),
         Command::Log { commit: Some(commit) } => commands::find_commit(&commit),
         Command::Show { thread } => commands::show(&thread),
+        Command::Usage { days, by, project, agent, no_subagents, json } => {
+            usage::run(usage::UsageArgs { days, by, project, agent, no_subagents, json })
+        }
         Command::Diff { thread, turn, to_turn, base, hide_git, hide_others } => {
             commands::diff(&thread, turn, to_turn, base, Hide { git: hide_git, others: hide_others })
         }

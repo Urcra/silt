@@ -74,6 +74,9 @@ pub(crate) fn routes() -> Router<Server> {
         .route("/app/api/me/notifications", get(notification_settings).put(change_notification_setting))
         .route("/app/api/org", get(org))
         .route("/app/api/projects", get(projects))
+        .route("/app/api/usage", get(usage_overview))
+        .route("/app/api/threads/{id}/usage", get(thread_usage))
+        .route("/app/api/usage/prices", get(usage_prices))
 }
 
 impl Browser {
@@ -2739,6 +2742,188 @@ pub(crate) async fn projected_files(
     })
     .await
     .map_err(|_| bad_request("the files couldn't be read"))?
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_resolution() -> silt_proto::view::Resolution {
+    silt_proto::view::Resolution::Day
+}
+
+#[derive(Deserialize)]
+struct UsageOverviewQuery {
+    #[serde(default)]
+    since_ms: Option<i64>,
+    #[serde(default)]
+    until_ms: Option<i64>,
+    #[serde(default)]
+    tz_offset_minutes: i32,
+    #[serde(default = "default_resolution")]
+    resolution: silt_proto::view::Resolution,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default = "default_true")]
+    include_subagents: bool,
+}
+
+type ServerUsageRowRead =
+    (Vec<u8>, Vec<u8>, String, i64, String, Option<String>, i64, i64, i64, i64, i64, i64, Option<i64>, bool);
+
+macro_rules! select_server_usage {
+    () => {
+        "SELECT thread_id, family_id, side, time_ms, agent, model,
+            input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+            output_tokens, reasoning_tokens, cost_micros, is_local
+         FROM usage_rows"
+    };
+    ($clause:literal) => {
+        concat!(
+            "SELECT thread_id, family_id, side, time_ms, agent, model,
+                input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                output_tokens, reasoning_tokens, cost_micros, is_local
+             FROM usage_rows ",
+            $clause
+        )
+    };
+}
+
+fn server_usage_record(
+    raw: ServerUsageRowRead,
+    visible: &HashMap<ThreadId, &Row>,
+    digests: &HashMap<ThreadId, ThreadDigest>,
+) -> Option<silt_usage::UsageRecord> {
+    let (
+        thread_bytes,
+        _family_bytes,
+        side,
+        time_ms,
+        agent,
+        model,
+        input,
+        cache_read,
+        cache_write,
+        cache_write_1h,
+        output,
+        reasoning,
+        cost_micros,
+        is_local,
+    ) = raw;
+    let thread_id = ThreadId(id_from(&thread_bytes));
+    let row = *visible.get(&thread_id)?;
+    let personal = silt_types::is_personal(&row.repo);
+    let (project_id, project_name) =
+        if personal { (None, None) } else { (Some(row.repo.clone()), Some(silt_proto::project_name(&row.repo))) };
+    let title = digests.get(&thread_id).and_then(ThreadDigest::title);
+    let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
+    Some(silt_usage::UsageRecord {
+        thread_id: thread_id.to_string(),
+        family_id: row.family.to_string(),
+        thread_title: title,
+        project_id,
+        project_name,
+        workspace_name: None,
+        agent,
+        model,
+        is_subagent: !side.is_empty(),
+        time_ms,
+        tokens: silt_proto::view::TokenCounts {
+            input: to_u64(input),
+            cache_read: to_u64(cache_read),
+            cache_write: to_u64(cache_write),
+            cache_write_1h: to_u64(cache_write_1h),
+            output: to_u64(output),
+            reasoning: to_u64(reasoning),
+        },
+        reported_cost_usd: cost_micros.map(|m| to_u64(m) as f64 / 1_000_000.0),
+        local: is_local,
+    })
+}
+
+async fn usage_overview(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+    Query(query): Query<UsageOverviewQuery>,
+) -> Result<Json<silt_proto::view::UsageOverview>, ApiError> {
+    let readable = Readable::load(&server, browser.user).await?;
+    let digests = readable.digests(&server).await;
+    let visible: HashMap<ThreadId, &Row> = readable.rows.iter().map(|row| (row.id, row)).collect();
+    let rows: Vec<ServerUsageRowRead> = match (query.since_ms, query.until_ms) {
+        (Some(since), Some(until)) => {
+            sqlx::query_as(select_server_usage!("WHERE time_ms >= ? AND time_ms <= ?"))
+                .bind(since)
+                .bind(until)
+                .fetch_all(server.db())
+                .await?
+        }
+        (Some(since), None) => {
+            sqlx::query_as(select_server_usage!("WHERE time_ms >= ?")).bind(since).fetch_all(server.db()).await?
+        }
+        (None, Some(until)) => {
+            sqlx::query_as(select_server_usage!("WHERE time_ms <= ?")).bind(until).fetch_all(server.db()).await?
+        }
+        (None, None) => sqlx::query_as(select_server_usage!()).fetch_all(server.db()).await?,
+    };
+    let records: Vec<silt_usage::UsageRecord> =
+        rows.into_iter().filter_map(|raw| server_usage_record(raw, &visible, &digests)).collect();
+    let behind = server.shared.index.lock().await.pending().len() as u64;
+    let prices = silt_usage::PriceBook::new(silt_proto::view::PriceOverrides::default());
+    let q = silt_usage::Query {
+        since_ms: query.since_ms,
+        until_ms: query.until_ms.unwrap_or_else(now_ms),
+        tz_offset_minutes: query.tz_offset_minutes,
+        resolution: query.resolution,
+        project: query.project,
+        agent: query.agent,
+        include_subagents: query.include_subagents,
+        indexing: behind > 0,
+        indexing_behind: behind,
+    };
+    Ok(Json(silt_usage::aggregate(&records, &q, &prices)))
+}
+
+async fn thread_usage(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+    Path(id): Path<String>,
+) -> Result<Json<silt_proto::view::ThreadUsageView>, ApiError> {
+    let readable = Readable::load(&server, browser.user).await?;
+    let target = readable.row(&id)?;
+    let digests = readable.digests(&server).await;
+    let visible: HashMap<ThreadId, &Row> = readable.rows.iter().map(|row| (row.id, row)).collect();
+    let rows: Vec<ServerUsageRowRead> = sqlx::query_as(select_server_usage!("WHERE family_id = ?"))
+        .bind(crate::id_bytes(target.family.0))
+        .fetch_all(server.db())
+        .await?;
+    let records: Vec<silt_usage::UsageRecord> =
+        rows.into_iter().filter_map(|raw| server_usage_record(raw, &visible, &digests)).collect();
+    let prices = silt_usage::PriceBook::new(silt_proto::view::PriceOverrides::default());
+    Ok(Json(silt_usage::summarize_thread(&records, &target.id.to_string(), &target.family.to_string(), &prices)))
+}
+
+async fn usage_prices(
+    State(server): State<Server>,
+    Extension(browser): Extension<Browser>,
+) -> Result<Json<silt_proto::view::UsagePricesView>, ApiError> {
+    let readable = Readable::load(&server, browser.user).await?;
+    let digests = readable.digests(&server).await;
+    let visible: HashMap<ThreadId, &Row> = readable.rows.iter().map(|row| (row.id, row)).collect();
+    let rows: Vec<ServerUsageRowRead> = sqlx::query_as(select_server_usage!()).fetch_all(server.db()).await?;
+    let records: Vec<silt_usage::UsageRecord> =
+        rows.into_iter().filter_map(|raw| server_usage_record(raw, &visible, &digests)).collect();
+    let overrides = silt_proto::view::PriceOverrides::default();
+    let prices = silt_usage::PriceBook::new(overrides.clone());
+    let unpriced = silt_usage::unpriced_models(&records, &prices);
+    Ok(Json(silt_proto::view::UsagePricesView {
+        snapshot: prices.snapshot().to_owned(),
+        editable: false,
+        bundled: prices.bundled().clone(),
+        overrides,
+        unpriced,
+    }))
 }
 
 #[cfg(test)]

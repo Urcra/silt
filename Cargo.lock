@@ -6884,6 +6884,7 @@ dependencies = [
  "silt-tui",
  "silt-types",
  "silt-update",
+ "silt-usage",
  "silt-workspace",
  "tar",
  "tempfile",
@@ -6976,6 +6977,7 @@ dependencies = [
  "silt-theme",
  "silt-types",
  "silt-update",
+ "silt-usage",
  "silt-vendor",
  "silt-web",
  "silt-workspace",
@@ -7258,6 +7260,7 @@ dependencies = [
  "silt-sheet",
  "silt-theme",
  "silt-types",
+ "silt-usage",
  "silt-workspace",
  "thiserror 2.0.21",
  "ts-rs",
@@ -7317,6 +7320,7 @@ dependencies = [
  "silt-store",
  "silt-sync",
  "silt-types",
+ "silt-usage",
  "silt-vendor",
  "silt-web",
  "silt-workspace",
@@ -7446,6 +7450,15 @@ dependencies = [
  "silt-os",
  "tempfile",
  "thiserror 2.0.21",
+ "ts-rs",
+]
+
+[[package]]
+name = "silt-usage"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
  "ts-rs",
 ]
 

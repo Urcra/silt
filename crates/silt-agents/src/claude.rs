@@ -559,6 +559,10 @@ struct Fields {
     #[serde(rename = "isMeta")]
     meta: Option<Value>,
     subtype: Option<Value>,
+    #[serde(rename = "requestId")]
+    request_id: Option<String>,
+    #[serde(rename = "costUSD")]
+    cost_usd: Option<f64>,
     message: Option<Message>,
     /// What a tool's result says beside its text: the subagent or
     /// background command it started, or the subagent it resumed.
@@ -655,6 +659,7 @@ fn started<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<S
 struct Message {
     content: Option<Value>,
     id: Option<String>,
+    model: Option<String>,
     usage: Option<Value>,
 }
 
@@ -665,9 +670,12 @@ impl Fields {
             compact_summary: value.get("isCompactSummary").cloned(),
             meta: value.get("isMeta").cloned(),
             subtype: value.get("subtype").cloned(),
+            request_id: value.get("requestId").and_then(Value::as_str).map(str::to_owned),
+            cost_usd: value.get("costUSD").and_then(Value::as_f64),
             message: value.get("message").map(|message| Message {
                 content: message.get("content").cloned(),
                 id: message.get("id").and_then(Value::as_str).map(str::to_owned),
+                model: message.get("model").and_then(Value::as_str).map(str::to_owned),
                 usage: message.get("usage").cloned(),
             }),
             started: value.get("toolUseResult").and_then(|result| started(result).ok().flatten()),
@@ -685,7 +693,7 @@ fn entries(fields: Fields) -> Vec<Entry> {
     let flag = |value: &Option<Value>| value.as_ref().and_then(Value::as_bool) == Some(true);
     let kind = fields.kind.as_ref().and_then(Value::as_str).unwrap_or("unknown").to_owned();
     let (content, usage) = match fields.message {
-        Some(message) => (message.content, message.id.zip(message.usage)),
+        Some(message) => (message.content, message.id.zip(message.usage).map(|(id, u)| (id, message.model, u))),
         None => (None, None),
     };
     match kind.as_str() {
@@ -714,12 +722,66 @@ fn entries(fields: Fields) -> Vec<Entry> {
                 entries.extend(reported.map(Entry::Task));
                 entries.extend(fields.started.and_then(|started| started_task(started, &entries)).map(Entry::Task));
             }
-            if let Some((message, usage)) = usage.filter(|_| role == "assistant") {
-                let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-                let input = count("input_tokens") + count("cache_read_input_tokens") + count("cache_creation_input_tokens");
-                let output = count("output_tokens");
-                if input + output > 0 {
-                    entries.push(Entry::Usage { message, input, output });
+            if let Some((message, model, usage)) = usage.filter(|_| role == "assistant")
+                && model.as_deref() != Some("<synthetic>")
+            {
+                let message_key = match &fields.request_id {
+                    Some(req) if !req.is_empty() => format!("{message}:{req}"),
+                    _ => message,
+                };
+                let count = |obj: &Value, key: &str| obj.get(key).and_then(Value::as_u64).unwrap_or(0);
+                let cache_write_split = |obj: &Value| -> (u64, u64) {
+                    let w1h = obj.pointer("/cache_creation/ephemeral_1h_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let w5m = obj.pointer("/cache_creation/ephemeral_5m_input_tokens").and_then(Value::as_u64);
+                    let total = count(obj, "cache_creation_input_tokens");
+                    let w5m = w5m.unwrap_or_else(|| total.saturating_sub(w1h));
+                    (w5m, w1h)
+                };
+                let input = count(&usage, "input_tokens");
+                let cache_read = count(&usage, "cache_read_input_tokens");
+                let (cache_write, cache_write_1h) = cache_write_split(&usage);
+                let output = count(&usage, "output_tokens");
+                let reasoning = usage.pointer("/output_tokens_details/thinking_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cost_micros = fields.cost_usd.and_then(crate::entry::usd_to_micros);
+                if input + cache_read + cache_write + cache_write_1h + output > 0 {
+                    entries.push(Entry::Usage {
+                        message: message_key.clone(),
+                        input,
+                        output: output.max(reasoning),
+                        cache_read,
+                        cache_write,
+                        cache_write_1h,
+                        reasoning,
+                        model: model.clone(),
+                        cost_micros,
+                        local: false,
+                    });
+                }
+                if let Some(iterations) = usage.get("iterations").and_then(Value::as_array) {
+                    for (idx, iter) in iterations.iter().enumerate() {
+                        if iter.get("type").and_then(Value::as_str) != Some("advisor_message") {
+                            continue;
+                        }
+                        let i_in = count(iter, "input_tokens");
+                        let i_cr = count(iter, "cache_read_input_tokens");
+                        let (i_cw, i_cw1h) = cache_write_split(iter);
+                        let i_out = count(iter, "output_tokens");
+                        let i_model = iter.get("model").and_then(Value::as_str).map(str::to_owned).or_else(|| model.clone());
+                        if i_in + i_cr + i_cw + i_cw1h + i_out > 0 {
+                            entries.push(Entry::Usage {
+                                message: format!("{message_key}:advisor-{idx}"),
+                                input: i_in,
+                                output: i_out,
+                                cache_read: i_cr,
+                                cache_write: i_cw,
+                                cache_write_1h: i_cw1h,
+                                reasoning: 0,
+                                model: i_model,
+                                cost_micros: None,
+                                local: false,
+                            });
+                        }
+                    }
                 }
             }
             entries

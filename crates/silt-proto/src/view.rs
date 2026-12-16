@@ -808,15 +808,57 @@ pub struct ImageView {
     pub stored: Option<StoredMedia>,
 }
 
+pub use silt_usage::{
+    AgentUsageRow, CostBreakdown, CostSource, ModelPrice, ModelProjectShare, ModelUsageRow, PriceOverride, PriceOverrides,
+    ProjectUsageRow, Resolution, ThreadModelUsage, ThreadUsageRow, ThreadUsageView, TokenCounts, UnpricedModel, UsageBucket,
+    UsageOverview, UsagePricesView, UsageProjectOption,
+};
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct UsageView {
     /// The message it counts; one message may be recorded more than once.
     pub message: String,
+    /// Uncached input tokens read.
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub input: u64,
+    /// Output tokens written (includes `reasoning`).
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub output: u64,
+    /// Tokens served from prompt cache.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub cache_read: u64,
+    /// Tokens written to prompt cache (5-minute / standard tier).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub cache_write: u64,
+    /// Tokens written to 1-hour prompt cache tier.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub cache_write_1h: u64,
+    /// Subset of `output` spent on thinking / reasoning.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub reasoning: u64,
+    /// Model identifier reported by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Agent-reported cost in micro-USD (`$1.00 = 1_000_000`), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub cost_micros: Option<u64>,
+    /// True when the run used a local model (`$0.00`, not unpriced).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local: bool,
 }
 
 /// A question an agent asked, with the choices it offered.

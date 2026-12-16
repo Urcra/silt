@@ -44,6 +44,9 @@ export const keys = {
   thread: (id: string) => ['thread', id] as const,
   // Not under the thread, whose every event would ask the agent's provider again.
   usage: (agent: string, thread: string | undefined) => ['usage', agent, thread ?? ''] as const,
+  usageOverview: (params: object) => ['usage-overview', params] as const,
+  usagePrices: ['usage-prices'] as const,
+  threadUsage: (id: string) => ['thread', id, 'usage'] as const,
   history: (id: string) => ['thread', id, 'history'] as const,
   // Not under the thread: what a blob holds never changes, so a thread event needn't fetch it again.
   artifact: (id: string, blob: string) => ['artifact', id, blob] as const,

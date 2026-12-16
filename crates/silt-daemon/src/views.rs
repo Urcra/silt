@@ -143,6 +143,10 @@ impl LoggedSummary {
     pub(crate) fn last_ms(&self) -> Option<i64> {
         self.last_ms
     }
+
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
 }
 
 impl Core {
