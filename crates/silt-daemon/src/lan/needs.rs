@@ -132,6 +132,9 @@ impl Request {
             | Self::Live { .. }
             | Self::AcpAgents { .. }
             | Self::AgentUsage { .. }
+            | Self::UsageOverview { .. }
+            | Self::ThreadUsage { .. }
+            | Self::UsagePrices
             | Self::Branches { .. }
             | Self::CloudLaunches { .. }
             | Self::Projects { .. }
@@ -275,6 +278,7 @@ impl Request {
             | Self::DuplicateTheme { .. }
             | Self::SetArtifactSettings { .. }
             | Self::SetNetworkSettings { .. }
+            | Self::SetUsagePrices { .. }
             | Self::SetVoiceSettings { .. }
             | Self::SetVoiceKey { .. }
             | Self::SetMemory { .. }

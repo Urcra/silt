@@ -30,6 +30,7 @@ import { WorkspacesSettings } from './Workspaces'
 import { PluginsSettings } from './Plugins'
 import { AutoSettings } from './AutoSettings'
 import { ResearchSettings } from './ResearchSettings'
+import { UsageSettings } from './UsageSettings'
 
 const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
   {
@@ -59,6 +60,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       ...(hosted() ? [] : [{ id: 'update', label: 'Updates' }]),
       ...(hosted() ? [] : [{ id: 'daemons', label: 'Daemons' }]),
       ...(hosted() ? [] : [{ id: 'network', label: 'Network' }]),
+      { id: 'usage', label: 'Usage' },
       ...(hosted() ? [] : [{ id: 'storage', label: 'Storage' }]),
       ...(hosted() ? [] : [{ id: 'logs', label: 'Logs' }]),
     ],
@@ -421,6 +423,7 @@ export function Settings() {
     update: <UpdatesSettings />,
     daemons: <DaemonsSettings />,
     network: <NetworkSettingsSection />,
+    usage: <UsageSettings />,
     storage: <StorageSettings />,
     logs: <LogsSettings />,
     memory: <MemorySettings />,
@@ -456,7 +459,7 @@ export function Settings() {
             </div>
           ))}
         </nav>
-        <div className="min-w-0 flex-1 md:max-w-[760px]">
+        <div className={cx('min-w-0 flex-1', chosen === 'usage' ? 'md:max-w-[920px]' : 'md:max-w-[760px]')}>
           <InSettings.Provider value>{bodies[chosen]}</InSettings.Provider>
         </div>
       </div>

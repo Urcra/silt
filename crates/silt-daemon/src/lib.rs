@@ -114,6 +114,8 @@ mod transcripts;
 mod turn_compared;
 pub mod updates;
 mod usage;
+mod usage_analytics;
+mod usage_rows;
 mod views;
 mod voice;
 mod watch;

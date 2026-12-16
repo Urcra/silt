@@ -894,6 +894,17 @@ Show a thread's conversation and the files each tool call changed
 
 - `<THREAD>`
 
+## `silt usage`
+
+Show token usage and estimated API-equivalent costs across agents, projects and models
+
+- `--days <DAYS>`: Window in days (e.g. 7, 30, 90, 24h) or "all"
+- `--by <BY>`: Breakdown dimension to display
+- `--project <PROJECT>`: Filter to a project name, repository id, or "chats"
+- `--agent <AGENT>`: Filter to an agent (claude-code, codex, antigravity-cli, gemini-cli, opencode, copilot-cli, local)
+- `--no-subagents`: Exclude subagent runs from totals and breakdowns
+- `--json`: Print raw JSON instead of a table
+
 ## `silt diff`
 
 Show what a thread, or one of its turns, changed

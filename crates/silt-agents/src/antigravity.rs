@@ -280,7 +280,22 @@ impl Reader for AntigravityReader {
                 }
                 let tokens = |key: &str| step.get(key).and_then(Value::as_u64);
                 if let (Some(input), Some(output)) = (tokens("input_tokens"), tokens("output_tokens")) {
-                    read.entries.push(Entry::Usage { message: format!("step-{index}"), input, output });
+                    let cache_read = tokens("cache_read_tokens").or_else(|| tokens("cached_tokens")).unwrap_or(0);
+                    let cache_write = tokens("cache_write_tokens").unwrap_or(0);
+                    let reasoning = tokens("thinking_tokens").or_else(|| tokens("reasoning_tokens")).unwrap_or(0);
+                    let model = step.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned);
+                    read.entries.push(Entry::Usage {
+                        message: format!("step-{index}"),
+                        input,
+                        output: output.max(reasoning),
+                        cache_read,
+                        cache_write,
+                        cache_write_1h: 0,
+                        reasoning,
+                        model,
+                        cost_micros: None,
+                        local: false,
+                    });
                 }
                 let calls = step.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
                 for (number, call) in calls.iter().enumerate() {
@@ -654,7 +669,18 @@ mod tests {
                 Entry::User { text: "make some changes".into() },
                 Entry::Thinking { text: "pondering".into() },
                 Entry::Assistant { text: "Two at once.".into() },
-                Entry::Usage { message: "step-1".into(), input: 10, output: 5 },
+                Entry::Usage {
+                    message: "step-1".into(),
+                    input: 10,
+                    output: 5,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cache_write_1h: 0,
+                    reasoning: 0,
+                    model: None,
+                    cost_micros: None,
+                    local: false,
+                },
                 Entry::ToolCall {
                     id: "step-1-0".into(),
                     name: "edit_file".into(),

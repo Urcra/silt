@@ -2112,7 +2112,43 @@ export type UsageView = {
 /**
  * The message it counts; one message may be recorded more than once.
  */
-message: string, input: number, output: number, };
+message: string, 
+/**
+ * Uncached input tokens read.
+ */
+input: number, 
+/**
+ * Output tokens written (includes `reasoning`).
+ */
+output: number, 
+/**
+ * Tokens served from prompt cache.
+ */
+cache_read?: number, 
+/**
+ * Tokens written to prompt cache (5-minute / standard tier).
+ */
+cache_write?: number, 
+/**
+ * Tokens written to 1-hour prompt cache tier.
+ */
+cache_write_1h?: number, 
+/**
+ * Subset of `output` spent on thinking / reasoning.
+ */
+reasoning?: number, 
+/**
+ * Model identifier reported by the agent.
+ */
+model?: string | null, 
+/**
+ * Agent-reported cost in micro-USD (`$1.00 = 1_000_000`), if reported.
+ */
+cost_micros?: number | null, 
+/**
+ * True when the run used a local model (`$0.00`, not unpriced).
+ */
+local?: boolean, };
 
 export type PlanStepView = { text: string, 
 /**
@@ -3625,6 +3661,84 @@ name: string,
  * 0 to 100.
  */
 used_percent: number, resets_at_ms: number | null, };
+
+export type Resolution = "hour" | "day";
+
+export type TokenCounts = { 
+/**
+ * Uncached input tokens read.
+ */
+input: number, 
+/**
+ * Tokens read from prompt cache.
+ */
+cache_read: number, 
+/**
+ * Tokens written to prompt cache (5-minute / standard tier).
+ */
+cache_write: number, 
+/**
+ * Tokens written to 1-hour prompt cache tier.
+ */
+cache_write_1h: number, 
+/**
+ * Output tokens written (includes `reasoning`).
+ */
+output: number, 
+/**
+ * Subset of `output` spent on thinking / reasoning.
+ */
+reasoning: number, };
+
+export type ModelPrice = { input: number, cache_read?: number | null, cache_write?: number | null, cache_write_1h?: number | null, output: number, input_above_200k?: number | null, cache_read_above_200k?: number | null, cache_write_above_200k?: number | null, cache_write_1h_above_200k?: number | null, output_above_200k?: number | null, };
+
+export type PriceOverride = { input: number, cache_read?: number | null, cache_write?: number | null, output: number, };
+
+export type PriceOverrides = { overrides: { [key in string]: PriceOverride }, aliases: { [key in string]: string }, };
+
+export type CostSource = "bundled" | "override" | "reported" | "local" | "unpriced";
+
+export type CostBreakdown = { input: number, cache_read: number, cache_write: number, output: number, total: number, };
+
+export type UsageProjectOption = { id: string, name: string, workspace?: string | null, };
+
+export type UnpricedModel = { model: string, tokens: number, };
+
+export type UsageBucket = { 
+/**
+ * Sortable key (`YYYY-MM-DD` or `YYYY-MM-DDTHH`).
+ */
+key: string, 
+/**
+ * Human label (`Dec 15` or `14:00`).
+ */
+label: string, total_cost_usd: number, total_tokens: number, cost_by_agent: { [key in string]: number }, tokens_by_agent: Record<string, number>, cost_by_project: { [key in string]: number }, tokens_by_project: Record<string, number>, };
+
+export type AgentUsageRow = { agent: string, cost_usd: number, tokens: TokenCounts, total_tokens: number, threads: number, turns: number, local: boolean, };
+
+export type ProjectUsageRow = { id: string, name: string, workspace?: string | null, is_chat: boolean, agents: Array<string>, cost_usd: number, tokens: TokenCounts, total_tokens: number, threads: number, };
+
+export type ModelProjectShare = { id: string, name: string, workspace?: string | null, is_chat: boolean, cost_usd: number, total_tokens: number, };
+
+export type ModelUsageRow = { model: string, agent: string, cost_usd: number, cost_by_type: CostBreakdown, cache_savings_usd: number, tokens: TokenCounts, total_tokens: number, threads: number, turns: number, cost_source: CostSource, local: boolean, projects: Array<ModelProjectShare>, };
+
+export type ThreadUsageRow = { id: string, title?: string | null, project: string, agent: string, models: Array<string>, cost_usd: number, tokens: TokenCounts, total_tokens: number, turns: number, subagent_runs: number, local: boolean, };
+
+export type UsageOverview = { total_cost_usd: number, cost_by_type: CostBreakdown, cache_savings_usd: number, tokens: TokenCounts, total_tokens: number, unpriced_tokens: number, unpriced_models: Array<UnpricedModel>, threads: number, turns: number, resolution: Resolution, series: Array<UsageBucket>, agents: Array<AgentUsageRow>, projects: Array<ProjectUsageRow>, models: Array<ModelUsageRow>, top_threads: Array<ThreadUsageRow>, 
+/**
+ * Distinct projects available in the unfiltered scope (for the project dropdown).
+ */
+available_projects: Array<UsageProjectOption>, 
+/**
+ * Distinct agents available in the unfiltered scope (for the agent filter chips).
+ */
+available_agents: Array<string>, price_snapshot: string, bundled_model_count: number, indexing: boolean, indexing_behind: number, };
+
+export type ThreadModelUsage = { model: string, cost_usd: number, tokens: TokenCounts, total_tokens: number, cost_source: CostSource, local: boolean, };
+
+export type ThreadUsageView = { thread_id: string, family_id: string, cost_usd: number, cost_by_type: CostBreakdown, cache_savings_usd: number, tokens: TokenCounts, total_tokens: number, unpriced_tokens: number, local: boolean, models: Array<ThreadModelUsage>, subagent_runs: number, subagent_cost_usd: number, subagent_tokens: number, family_threads: number, family_cost_usd: number, family_tokens: number, };
+
+export type UsagePricesView = { snapshot: string, editable: boolean, bundled: { [key in string]: ModelPrice }, overrides: PriceOverrides, unpriced: Array<UnpricedModel>, };
 
 export type ModelDevice = { name: string, description: string, total: number, free: number, };
 

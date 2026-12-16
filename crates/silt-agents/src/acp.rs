@@ -216,7 +216,38 @@ pub fn plan(steps: &[(String, String)]) -> String {
 
 /// What a turn took, in tokens; `id` names the record, as one message's.
 pub fn usage(id: &str, input: u64, output: u64) -> String {
-    json!({"t": "usage", "id": id, "input": input, "output": output}).to_string()
+    usage_detailed(id, input, output, 0, 0, 0, None, false)
+}
+
+/// What a turn took, in tokens, with cache/reasoning split and model metadata.
+#[expect(clippy::too_many_arguments)]
+pub fn usage_detailed(
+    id: &str,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+    model: Option<&str>,
+    local: bool,
+) -> String {
+    let mut record = json!({"t": "usage", "id": id, "input": input, "output": output});
+    if cache_read > 0 {
+        record["cache_read"] = json!(cache_read);
+    }
+    if cache_write > 0 {
+        record["cache_write"] = json!(cache_write);
+    }
+    if reasoning > 0 {
+        record["reasoning"] = json!(reasoning);
+    }
+    if let Some(model) = model.filter(|m| !m.is_empty()) {
+        record["model"] = json!(model);
+    }
+    if local {
+        record["local"] = json!(true);
+    }
+    record.to_string()
 }
 
 /// A record of what a subagent did, inside the tool call `parent` that
@@ -357,6 +388,13 @@ pub fn read_line(line: &str) -> Read {
             message: field("id"),
             input: record["input"].as_u64().unwrap_or(0),
             output: record["output"].as_u64().unwrap_or(0),
+            cache_read: record["cache_read"].as_u64().unwrap_or(0),
+            cache_write: record["cache_write"].as_u64().unwrap_or(0),
+            cache_write_1h: record["cache_write_1h"].as_u64().unwrap_or(0),
+            reasoning: record["reasoning"].as_u64().unwrap_or(0),
+            model: record["model"].as_str().filter(|m| !m.is_empty()).map(str::to_owned),
+            cost_micros: record["cost_micros"].as_u64(),
+            local: record["local"].as_bool().unwrap_or(false),
         }),
         "auto" => read.entries.push(Entry::Auto(silt_proto::view::AutoView {
             call: field("call"),
@@ -541,7 +579,21 @@ mod tests {
         assert_eq!(entries[0], Entry::User { text: "add acp".into() });
         assert_eq!(entries[1], Entry::Thinking { text: "planning".into() });
         assert_eq!(entries[4], Entry::Assistant { text: "Done".into() });
-        assert_eq!(entries[5], Entry::Usage { message: "u1".into(), input: 1600, output: 240 });
+        assert_eq!(
+            entries[5],
+            Entry::Usage {
+                message: "u1".into(),
+                input: 1600,
+                output: 240,
+                cache_read: 0,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: 0,
+                model: None,
+                cost_micros: None,
+                local: false,
+            }
+        );
         let marks: Vec<Mark> = reads.into_iter().flat_map(|read| read.marks).collect();
         assert_eq!(marks.first(), Some(&Mark::PromptSubmitted));
         assert_eq!(marks.last(), Some(&Mark::Stopped));

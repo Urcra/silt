@@ -1648,6 +1648,12 @@ pub fn show(thread: &str) -> Result<(), Exn<CliError>> {
     ensure_daemon()?;
     let lines: Vec<ShowLine> = call(&Request::Show { thread: thread.into() })?;
     print!("{}", render::safe(&render::show(&lines)));
+    if let Ok(usage) = call::<silt_daemon::protocol::ThreadUsageView>(&Request::ThreadUsage { thread: thread.into() }) {
+        let summary = crate::usage::render_thread_usage(&usage);
+        if !summary.is_empty() {
+            print!("{}", render::safe(&summary));
+        }
+    }
     Ok(())
 }
 

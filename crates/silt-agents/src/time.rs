@@ -37,12 +37,34 @@ pub fn line_time(line: &str) -> Option<i64> {
     /// is skipped over rather than read into values. Reading every line
     /// whole for it took longer than reading the history itself.
     #[derive(serde::Deserialize)]
+    struct NestedTime {
+        created: Option<i64>,
+        end: Option<i64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct NestedRecord {
+        time: Option<NestedTime>,
+    }
+    #[derive(serde::Deserialize)]
     struct Stamped<'a> {
         #[serde(borrow)]
         timestamp: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        created_at: Option<std::borrow::Cow<'a, str>>,
+        message: Option<NestedRecord>,
+        part: Option<NestedRecord>,
     }
     let stamped: Stamped<'_> = serde_json::from_str(line).ok()?;
-    parse_timestamp(&stamped.timestamp?)
+    if let Some(ts) = stamped.timestamp.as_deref() {
+        return parse_timestamp(ts);
+    }
+    if let Some(ts) = stamped.created_at.as_deref() {
+        return parse_timestamp(ts);
+    }
+    if let Some(ms) = stamped.message.and_then(|m| m.time).and_then(|t| t.created.or(t.end)) {
+        return Some(ms);
+    }
+    stamped.part.and_then(|p| p.time).and_then(|t| t.end.or(t.created))
 }
 
 /// Milliseconds since the epoch of an RFC 3339 time in UTC, such as

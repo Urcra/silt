@@ -275,9 +275,32 @@ pub fn shown(entry: crate::Entry) -> Option<Shown> {
             let text = artifact.title.clone();
             Shown { artifact: Some(*artifact), ..Shown::plain("artifact", text) }
         }
-        Entry::Usage { message, input, output } => {
-            Shown { usage: Some(UsageView { message, input, output }), ..Shown::plain("usage", String::new()) }
-        }
+        Entry::Usage {
+            message,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h,
+            reasoning,
+            model,
+            cost_micros,
+            local,
+        } => Shown {
+            usage: Some(UsageView {
+                message,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cache_write_1h,
+                reasoning,
+                model,
+                cost_micros,
+                local,
+            }),
+            ..Shown::plain("usage", String::new())
+        },
         Entry::Plan { steps } => {
             let text = steps.iter().map(|(step, _)| step.as_str()).collect::<Vec<_>>().join("\n");
             let plan = steps.into_iter().map(|(text, status)| PlanStepView { text, status }).collect();

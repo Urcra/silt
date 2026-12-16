@@ -98,6 +98,8 @@ import { CommentThread } from './CommentThread'
 import { CopyLink } from './CopyLink'
 import { DiffPanel } from './DiffPanel'
 import { RecordingNote } from './RecordingNote'
+import { ShareBar } from './UsageSettings'
+import { TOKEN_COLORS, cacheHitRatio, fmtPct, fmtTok, fmtUsd } from '../usageFormat'
 import { DiffView } from './DiffView'
 import { FilesByStats } from './StatDiff'
 import { HandoffBody, OnlyHereNote } from './Handoff'
@@ -1088,7 +1090,29 @@ function TurnBar({
             </>
           )}
           {took && <> · {took}</>}
-          {row.tokens > 0 && <> · {tokens(row.tokens)} tokens</>}
+          {row.usage ? (
+            <span title={turnUsageTooltip(row.usage)}>
+              {' · '}
+              {tokens(row.usage.total)} tokens
+              {row.usage.cacheRead > 0 && (
+                <>
+                  {' '}
+                  (
+                  {Math.round(
+                    cacheHitRatio({
+                      input: row.usage.input,
+                      cache_read: row.usage.cacheRead,
+                      cache_write: row.usage.cacheWrite,
+                    }) * 100,
+                  )}
+                  % cached)
+                </>
+              )}
+              {row.usage.local ? ' · $0.00 (local)' : row.usage.costUsd !== null ? ` · ~${fmtUsd(row.usage.costUsd)}` : null}
+            </span>
+          ) : (
+            row.tokens > 0 && <> · {tokens(row.tokens)} tokens</>
+          )}
         </span>
         {files && files.files > 0 && (
           <button
@@ -1693,6 +1717,118 @@ function ThreadCommits({ thread }: { thread: string }) {
   )
 }
 
+function turnUsageTooltip(usage: NonNullable<Extract<Row, { kind: 'turn' }>['usage']>): string {
+  const parts = [`Input: ${fmtTok(usage.input)}`]
+  if (usage.cacheRead > 0) {
+    const hit = cacheHitRatio({ input: usage.input, cache_read: usage.cacheRead, cache_write: usage.cacheWrite })
+    parts.push(`Cache read: ${fmtTok(usage.cacheRead)} (${fmtPct(hit)} hit)`)
+  }
+  if (usage.cacheWrite > 0) parts.push(`Cache write: ${fmtTok(usage.cacheWrite)}`)
+  parts.push(
+    usage.reasoning > 0
+      ? `Output: ${fmtTok(usage.output)} (${fmtTok(usage.reasoning)} thinking)`
+      : `Output: ${fmtTok(usage.output)}`,
+  )
+  if (usage.models.length > 0) parts.push(`Model: ${usage.models.join(', ')}`)
+  return parts.join(' · ')
+}
+
+/** Per-thread and family token usage & estimated API cost in the Details inspector (ADR 0223). */
+function ThreadUsageSection({ thread }: { thread: string }) {
+  const usage = useQuery({
+    queryKey: keys.threadUsage(thread),
+    queryFn: () => api.threadUsage(thread),
+    retry: false,
+  })
+  const data = usage.data
+  if (!data || data.total_tokens === 0) return null
+  const hit = cacheHitRatio(data.tokens)
+  const cacheWrite = data.tokens.cache_write + data.tokens.cache_write_1h
+  const costText = data.local
+    ? '$0.00 (local)'
+    : data.cost_usd === 0 && data.unpriced_tokens > 0
+      ? 'Unpriced'
+      : `${fmtUsd(data.cost_usd)} · API estimate`
+  const rows: [ReactNode, ReactNode][] = [
+    ['Est. cost', costText],
+    [
+      'Tokens',
+      <span key="tokens" className="font-mono tabular-nums">
+        {fmtTok(data.total_tokens)}
+        {data.tokens.cache_read > 0 && <span className="ml-1.5 text-ok">({fmtPct(hit)} cached)</span>}
+      </span>,
+    ],
+    ...(data.cache_savings_usd > 0
+      ? ([
+          [
+            'Cache savings',
+            <span key="savings" className="font-mono text-ok tabular-nums">
+              {fmtUsd(data.cache_savings_usd)}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+    ...(data.models.length > 0
+      ? ([
+          [
+            data.models.length === 1 ? 'Model' : 'Models',
+            <span key="models" className="font-mono text-2xs">
+              {data.models.map((m) => m.model).join(', ')}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+    ...(data.subagent_runs > 0
+      ? ([
+          [
+            'Subagents',
+            <span key="subagents" className="font-mono tabular-nums">
+              {data.subagent_runs} {data.subagent_runs === 1 ? 'run' : 'runs'} · {fmtTok(data.subagent_tokens)}
+              {data.subagent_cost_usd > 0 && ` · ${fmtUsd(data.subagent_cost_usd)}`}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+    ...(data.family_threads > 1
+      ? ([
+          [
+            'Family total',
+            <span key="family" className="font-mono tabular-nums">
+              {data.family_threads} threads · {fmtTok(data.family_tokens)}
+              {data.family_cost_usd > 0 && ` · ${fmtUsd(data.family_cost_usd)}`}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+  ]
+  return (
+    <InspectorSection
+      title="Usage"
+      aside={
+        <Link to="/settings/$section" params={{ section: 'usage' }} className="text-accent-fg hover:text-fg-1">
+          Open Usage
+        </Link>
+      }
+    >
+      <KeyValue rows={rows} />
+      <ShareBar
+        segments={[
+          { label: 'Input', value: data.tokens.input, color: TOKEN_COLORS.input },
+          { label: 'Cache read', value: data.tokens.cache_read, color: TOKEN_COLORS.cacheRead },
+          { label: 'Cache write', value: cacheWrite, color: TOKEN_COLORS.cacheWrite },
+          { label: 'Thinking', value: data.tokens.reasoning, color: TOKEN_COLORS.thinking },
+          {
+            label: data.tokens.reasoning > 0 ? 'Other output' : 'Output',
+            value: Math.max(0, data.tokens.output - data.tokens.reasoning),
+            color: TOKEN_COLORS.output,
+          },
+        ]}
+        format={fmtTok}
+      />
+    </InspectorSection>
+  )
+}
+
 /** The Thread board's inspector: handoff, lineage, files, commits and comments on code. */
 function Details({
   thread,
@@ -1732,6 +1868,7 @@ function Details({
           : device
   return (
     <div className="flex flex-col gap-6 px-5 py-5">
+      <ThreadUsageSection thread={thread} />
       <InspectorSection title="Handoff">
         <KeyValue
           rows={[

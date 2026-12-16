@@ -138,7 +138,12 @@ import type {
   OrgPeople,
   PeopleChange,
   PeopleReply,
+  PriceOverrides,
   Published,
+  Resolution,
+  ThreadUsageView,
+  UsageOverview,
+  UsagePricesView,
 } from './api.generated'
 
 /** Who views a thread's pages: their id in page data, their level, and the names of the people the thread knows. */
@@ -692,6 +697,35 @@ export const api = {
     const suffix = query.size > 0 ? `?${query}` : ''
     return request<AgentUsage>('GET', `/api/agents/${encodeURIComponent(agent)}/usage${suffix}`)
   },
+  /** Aggregated token usage and estimated API costs across threads (ADR 0223). */
+  usageOverview: (params: {
+    since_ms?: number
+    until_ms?: number
+    tz_offset_minutes?: number
+    resolution?: Resolution
+    workspace?: string
+    project?: string
+    agent?: string
+    include_subagents?: boolean
+  }) => {
+    const query = new URLSearchParams()
+    if (params.since_ms !== undefined) query.set('since_ms', String(params.since_ms))
+    if (params.until_ms !== undefined) query.set('until_ms', String(params.until_ms))
+    if (params.tz_offset_minutes !== undefined) query.set('tz_offset_minutes', String(params.tz_offset_minutes))
+    if (params.resolution) query.set('resolution', params.resolution)
+    if (params.workspace) query.set('workspace', params.workspace)
+    if (params.project) query.set('project', params.project)
+    if (params.agent) query.set('agent', params.agent)
+    if (params.include_subagents !== undefined) query.set('include_subagents', String(params.include_subagents))
+    const suffix = query.size > 0 ? `?${query}` : ''
+    return request<UsageOverview>('GET', `/api/usage${suffix}`)
+  },
+  /** Token usage and estimated API cost for one thread and its family (ADR 0223). */
+  threadUsage: (id: string) => request<ThreadUsageView>('GET', `${thread(id)}/usage`),
+  /** Bundled model API prices, user overrides/aliases, and unpriced models (ADR 0223). */
+  usagePrices: () => request<UsagePricesView>('GET', '/api/usage/prices'),
+  /** Replaces custom model API price overrides and aliases on this machine (ADR 0223). */
+  setUsagePrices: (overrides: PriceOverrides) => request<UsagePricesView>('PUT', '/api/usage/prices', overrides),
   /** Starts `agent` in a thread, a clone, or with neither a new chat (`options.chat`, ADR 0059). */
   startAgent: (
     agent: string,

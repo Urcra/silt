@@ -1160,4 +1160,81 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).expect("reads"), "one\ntwo\nthree\n");
         assert_eq!(backups(dir.path()), 1, "the lines Silt never saw are kept");
     }
+
+    #[test]
+    fn extracts_detailed_usage_from_every_agent_adapter() {
+        // Claude Code: uncached input, cache read, 5m + 1h cache write, thinking, model, costUSD, skips <synthetic>
+        let claude_line = r#"{"type":"assistant","requestId":"req_1","costUSD":0.42,"message":{"id":"msg_1","model":"claude-opus-4-6","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":100,"cache_read_input_tokens":500,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":100},"output_tokens":80,"output_tokens_details":{"thinking_tokens":30}}}}"#;
+        let entries = claude::normalize(claude_line);
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 100, output: 80, cache_read: 500, cache_write: 200, cache_write_1h: 100, reasoning: 30, model: Some(m), cost_micros: Some(420_000), local: false }
+            if message == "msg_1:req_1" && m == "claude-opus-4-6"
+        )));
+        let synthetic = r#"{"type":"assistant","message":{"id":"msg_s","model":"<synthetic>","content":[],"usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        assert!(!claude::normalize(synthetic).iter().any(|e| matches!(e, Entry::Usage { .. })));
+
+        // Codex: tracks turn_context model, computes deltas from total_token_usage, subtracts cached_input_tokens
+        let mut codex = codex::CodexReader::default();
+        codex.push(r#"{"type":"turn_context","payload":{"model":"gpt-5.4-codex"}}"#);
+        let r1 = codex.push(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":120,"reasoning_output_tokens":40}}}}"#);
+        assert!(r1.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { input: 200, output: 120, cache_read: 800, reasoning: 40, model: Some(m), .. }
+            if m == "gpt-5.4-codex"
+        )));
+        // Duplicate total_token_usage produces no second entry; advancing emits only the delta
+        let dup = codex.push(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":120,"reasoning_output_tokens":40}}}}"#);
+        assert!(!dup.entries.iter().any(|e| matches!(e, Entry::Usage { .. })));
+        let r2 = codex.push(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":1200,"output_tokens":170,"reasoning_output_tokens":50}}}}"#);
+        assert!(r2.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { input: 100, output: 50, cache_read: 400, reasoning: 10, model: Some(m), .. }
+            if m == "gpt-5.4-codex"
+        )));
+
+        // Gemini: extracts model, cached input, thoughts added into output
+        let mut gemini = gemini::GeminiReader::default();
+        let g = gemini.push(r#"{"id":"g1","type":"gemini","model":"gemini-3.1-pro","content":"ok","tokens":{"input":1000,"cached":700,"output":90,"thoughts":30,"tool":20}}"#);
+        assert!(g.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 320, output: 120, cache_read: 700, reasoning: 30, model: Some(m), .. }
+            if message == "g1" && m == "gemini-3.1-pro"
+        )));
+
+        // OpenCode: extracts modelID, providerID (local vs remote), reasoning separate from output, cache
+        let mut oc = opencode::OpenCodeReader::default();
+        let o1 = oc.push(r#"{"message":{"id":"m1","role":"assistant","modelID":"qwen3-coder-30b","providerID":"ollama","time":{"created":1767323045000},"tokens":{"input":400,"output":60,"reasoning":20,"cache":{"read":300,"write":50}}}}"#);
+        assert!(o1.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 400, output: 80, cache_read: 300, cache_write: 50, reasoning: 20, model: Some(m), local: true, .. }
+            if message == "m1" && m == "qwen3-coder-30b"
+        )));
+        assert_eq!(time::line_time(r#"{"message":{"id":"m1","time":{"created":1767323045000}}}"#), Some(1_767_323_045_000));
+        assert_eq!(
+            time::line_time(r#"{"type":"PLANNER_RESPONSE","created_at":"2026-01-02T03:04:05.250Z"}"#),
+            time::parse_timestamp("2026-01-02T03:04:05.250Z")
+        );
+
+        // Copilot: tracks selectedModel and reads assistant.usage
+        let mut copilot = copilot::CopilotReader::default();
+        copilot.push(r#"{"type":"session.start","data":{"selectedModel":"claude-sonnet-4-6"}}"#);
+        let c = copilot.push(
+            r#"{"type":"assistant.usage","data":{"messageId":"c1","inputTokens":900,"cacheReadTokens":600,"outputTokens":100}}"#,
+        );
+        assert!(c.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 300, output: 100, cache_read: 600, model: Some(m), .. }
+            if message == "c1" && m == "claude-sonnet-4-6"
+        )));
+
+        // ACP detailed usage round-trips
+        let line = acp::usage_detailed("a1", 500, 120, 400, 80, 30, Some("qwen3-coder"), true);
+        let r = acp::read_line(&line);
+        assert!(matches!(
+            &r.entries[..],
+            [Entry::Usage { message, input: 500, output: 120, cache_read: 400, cache_write: 80, reasoning: 30, model: Some(m), local: true, .. }]
+            if message == "a1" && m == "qwen3-coder"
+        ));
+    }
 }

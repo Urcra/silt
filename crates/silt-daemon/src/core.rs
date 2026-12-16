@@ -610,6 +610,9 @@ pub struct Core {
     /// Threads' histories kept as rows, which a page reads without the
     /// family (ADR 0214): the daemon's agent's side only.
     pub(crate) history_rows: Option<crate::history_rows::HistoryRows>,
+    /// Per-message token usage rows kept in SQLite for fast Usage analytics
+    /// without loading full families (ADR 0223): agent's side only.
+    pub(crate) usage_rows: Option<crate::usage_rows::UsageRows>,
     /// The comments of each family being loaded, read with its histories
     /// from its snapshot before it's decoded (#843); let go of once it's
     /// held.
@@ -1232,6 +1235,7 @@ impl Core {
             draining: HashSet::new(),
             history_cache: Mutex::default(),
             history_rows: None,
+            usage_rows: None,
             early_comments: HashMap::new(),
             views,
             ahead_later: std::collections::VecDeque::new(),
@@ -1260,16 +1264,19 @@ impl Core {
             let rows = crate::history_rows::HistoryRows::start(core.store.clone());
             core.log.tell_grown(rows.grew_sender()).await;
             core.history_rows = Some(rows);
+            let usage = crate::usage_rows::UsageRows::start(core.store.clone());
+            core.log.tell_grown(usage.grew_sender()).await;
+            core.usage_rows = Some(usage);
         }
         Ok(core)
     }
 
-    /// Has the families whose history rows are behind their deltas taken in,
-    /// the most recently active first.
+    /// Has the families whose history and usage rows are behind their deltas
+    /// taken in, the most recently active first.
     pub(crate) fn take_in_history_rows(&self) {
-        let Some(rows) = &self.history_rows else {
+        if self.history_rows.is_none() && self.usage_rows.is_none() {
             return;
-        };
+        }
         let mut families: HashMap<FamilyId, i64> = HashMap::new();
         for record in self.threads.values() {
             let active = self
@@ -1283,7 +1290,13 @@ impl Core {
         }
         let mut ordered: Vec<(FamilyId, i64)> = families.into_iter().collect();
         ordered.sort_by_key(|(_, active)| std::cmp::Reverse(*active));
-        rows.take_in_behind(ordered.into_iter().map(|(family, _)| family).collect());
+        let ordered: Vec<FamilyId> = ordered.into_iter().map(|(family, _)| family).collect();
+        if let Some(rows) = &self.history_rows {
+            rows.take_in_behind(ordered.clone());
+        }
+        if let Some(usage) = &self.usage_rows {
+            usage.take_in_behind(ordered);
+        }
     }
 
     /// What `silt status` and the page's status read: the servers signed
@@ -2255,6 +2268,33 @@ impl Core {
                 let off = crate::network::allowed(&self.data_dir).no_plan_usage();
                 return answer_later(reply, Ok(async move { usage.of(&agent, cwd.as_deref(), off, refresh).await }));
             }
+            Request::UsageOverview {
+                since_ms,
+                until_ms,
+                tz_offset_minutes,
+                resolution,
+                workspace,
+                project,
+                agent,
+                include_subagents,
+            } => {
+                return answer_later(
+                    reply,
+                    Ok(self.usage_overview(crate::usage_analytics::UsageOverviewParams {
+                        since_ms,
+                        until_ms,
+                        tz_offset_minutes,
+                        resolution,
+                        workspace,
+                        project,
+                        agent,
+                        include_subagents,
+                    })),
+                );
+            }
+            Request::ThreadUsage { thread } => return answer_later(reply, self.thread_usage(&thread)),
+            Request::UsagePrices => return answer_later(reply, Ok(self.usage_prices())),
+            Request::SetUsagePrices { overrides } => return answer_later(reply, Ok(self.set_usage_prices(overrides))),
             Request::AcpStart { thread, clone, agent, options } => {
                 to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, options).await)
             }
