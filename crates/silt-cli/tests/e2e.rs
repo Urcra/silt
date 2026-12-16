@@ -1216,6 +1216,41 @@ fn subagents_and_background_commands_of_an_agent_speaking_v2_are_tasks() {
     assert_eq!(turns.as_array().map(Vec::len), Some(2), "the subagent's prompt opens no turn: {turns}");
 }
 
+/// What a subagent started, a subagent of its own and a command left in the
+/// background, is news inside the call that started that subagent, each of
+/// its own call and each ended; a call that failed before any subagent
+/// existed is news of nothing.
+#[test]
+fn what_a_subagent_started_is_news_inside_it_and_a_failed_call_is_news_of_nothing() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_fake_acp(&env, &api, "v2", "add acp Nested");
+    settled_history(&api, &thread, "The nested work ended.");
+    let entries = history_entries(&api, &thread);
+    let news: Vec<(&str, &str, Option<&str>)> = entries
+        .iter()
+        .filter_map(|entry| Some((entry["task"]["call"].as_str()?, entry["task"]["status"].as_str()?, entry["side"].as_str())))
+        .collect();
+    let mut expected = [
+        ("nest-1", "running", None),
+        ("nest-bg", "running", Some("nest-1")),
+        ("nest-2", "running", Some("nest-1")),
+        ("nest-own", "running", None),
+        ("nest-2", "completed", Some("nest-1")),
+        ("nest-bg", "completed", Some("nest-1")),
+        ("nest-1", "completed", None),
+        ("nest-own", "completed", None),
+    ];
+    let mut told = news.clone();
+    told.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(told, expected, "in the order told: {news:?}");
+    let failed = entries.iter().find(|entry| entry["outcome"]["call"] == "nest-failed").expect("the failed call's result");
+    assert_eq!(failed["outcome"]["failed"], true);
+    let own_words = entries.iter().find(|entry| entry["text"] == "Reading the screens.").expect("the nested subagent's words");
+    assert_eq!(own_words["side"], "nest-2");
+}
+
 /// Over v1 an agent such as Copilot names a shell it detached only in its
 /// answers, and goes on by itself by reading it once it ended: the shell is
 /// a task of the call that started it, and the turn it set off names it.

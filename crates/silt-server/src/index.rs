@@ -87,7 +87,7 @@ pub(crate) struct ThreadDigest {
 
 /// The version of what [`Digest`] holds; a digest of another is worked out
 /// again from its family's deltas.
-pub(crate) const DIGEST_VERSION: i64 = 5;
+pub(crate) const DIGEST_VERSION: i64 = 6;
 
 /// What a title shows of a first prompt.
 pub(crate) fn first_line(prompt: &str) -> String {
