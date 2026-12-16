@@ -6,7 +6,7 @@ import { api, type ThreadSummary } from '../api'
 import type { AskView } from '../api.generated'
 import { type Caller, type FoldSaid, byCaller, foldListed, foldSaid, useAsksOpen } from '../askFold'
 import { askedIn, useAsks } from '../asks'
-import { researchWorkerThreads, useResearchRuns } from '../research'
+import { researchOwnThreads, useResearchRuns } from '../research'
 import { isChat } from '../chats'
 import { useTopic } from '../bus'
 import {
@@ -961,8 +961,11 @@ export const Sidebar = memo(function Sidebar() {
   const shown = useInWorkspace()
   const machines = useAllMachines(threads.data ?? [])
   const researchRuns = useResearchRuns()
-  const workerIds = researchWorkerThreads(researchRuns)
-  const awaitingPlanThreads = new Set(researchRuns.filter((run) => run.stage === 'awaiting_plan').map((run) => run.thread))
+  const workerIds = researchOwnThreads(researchRuns)
+  // A run waits on the person at its plan, and while one of its agents needs signing in.
+  const awaitingPlanThreads = new Set(
+    researchRuns.filter((run) => run.stage === 'awaiting_plan' || run.sign_in_thread).map((run) => run.thread),
+  )
   // Hide isolated deep-research worker threads from top-level lists; their parent card links to each worker.
   const mine = machines.threads.filter((thread) => shown(thread) && !workerIds.has(thread.id))
   const grouped = sections(mine, now)

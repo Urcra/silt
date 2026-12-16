@@ -89,8 +89,8 @@ import {
 import { RunningStrip, TaskCard } from './Tasks'
 import { AskCard, AskStrip, AskedNote } from './Asks'
 import { askFor, askOfCall, askedIn, useAsks } from '../asks'
-import { ResearchRunCard, ResearchStrip } from './ResearchCards'
-import { runsOfThread, useResearchRuns } from '../research'
+import { ResearchRunCard } from './ResearchCards'
+import { runsOfThread, runsToShow, useResearchRuns } from '../research'
 import { Avatar, Button, Counts, Dot, Icon, Input, Kbd, KeyValue, Popover, Skeleton, Tabs, buttonClass, cx, toast } from '../ui'
 import { AgentDock, AgentTail, EscalationCard, PermissionCard, PlanCard, SignInCard } from './Agent'
 import { AccessPanel, Approvals } from './Sandbox'
@@ -2163,7 +2163,7 @@ function ThreadBody({
   const reloadComments = useCallback(() => queries.invalidateQueries({ queryKey: keys.comments(id) }), [queries, id])
   const summary = threads.data?.find((candidate) => candidate.id === thread)
   const askedHere = askedIn(useAsks(), thread)
-  const researchRuns = runsOfThread(useResearchRuns(), thread)
+  const researchRuns = runsToShow(runsOfThread(useResearchRuns(), thread), entries.at(-1)?.time_ms ?? 0)
   const [tab, setTab] = useState<InspectorTab>('changes')
   // A thread started to make or change a design system shows it beside the conversation first (ADR 0088).
   const design = useQuery({
@@ -2772,10 +2772,6 @@ function ThreadBody({
                                 <div className="mb-2 flex flex-col gap-2 empty:hidden">
                                   <RunningStrip labels={taskLabels} />
                                   <AskStrip thread={thread} />
-                                  <ResearchStrip
-                                    runs={researchRuns}
-                                    onOpenArtifact={(artifactId, version) => openArtifact(artifactId, version ?? null)}
-                                  />
                                 </div>
                                 <ThreadComposer
                                   thread={thread}

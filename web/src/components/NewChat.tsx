@@ -21,7 +21,7 @@ import { ComposerBox } from './Composer'
 import { DeepResearchChip } from './DeepResearchChip'
 import { WorkspaceLine } from './NewThread'
 import { Page } from './Page'
-import { type DeepResearchConfig, defaultDeepResearchConfig } from '../research'
+import { type DeepResearchConfig, NO_QUESTION, defaultDeepResearchConfig, researchItem } from '../research'
 
 /**
  * A new chat (ADR 0059): New thread's composer with only what a chat needs. It works in a folder of its own, so there's
@@ -102,7 +102,7 @@ export function NewChat() {
     if (!agent) return
     if (deepResearch) {
       if (!prompt.trim()) {
-        setError('Enter a research question to start Deep Research.')
+        setError(NO_QUESTION)
         return
       }
       setStarting(true)
@@ -214,24 +214,18 @@ export function NewChat() {
             onFiles={attach}
             onRefused={setError}
             commands={seen?.commands}
-            below={
-              <>
-                {deepResearch && (
-                  <div className="mb-1.5 flex items-center">
-                    <DeepResearchChip
-                      config={deepResearch}
-                      onChange={setDeepResearch}
-                      onRemove={() => setDeepResearch(null)}
-                      hasRepo={false}
-                      workspace={workspace}
-                    />
-                  </div>
-                )}
-                <AttachedFiles files={attached} onRemove={remove} />
-              </>
-            }
+            below={<AttachedFiles files={attached} onRemove={remove} />}
             tools={
               <>
+                {deepResearch && (
+                  <DeepResearchChip
+                    config={deepResearch}
+                    onChange={setDeepResearch}
+                    onRemove={() => setDeepResearch(null)}
+                    hasRepo={false}
+                    workspace={workspace}
+                  />
+                )}
                 {agents.length > 0 && (
                   <SandboxChip
                     scope="chat"
@@ -283,15 +277,9 @@ export function NewChat() {
             enter="start"
             send={{ label: 'Start', title: 'Start and open it', disabled: !ready, busy: starting, submit: true }}
             menu={[
-              {
-                label: 'Deep research',
-                icon: 'compass' as const,
-                checked: Boolean(deepResearch),
-                onSelect: () =>
-                  setDeepResearch((cur) =>
-                    cur ? null : defaultDeepResearchConfig(false, Boolean(workspace?.effective.local_only)),
-                  ),
-              },
+              ...researchItem(Boolean(deepResearch), () =>
+                setDeepResearch((on) => (on ? null : defaultDeepResearchConfig(false, Boolean(workspace?.effective.local_only)))),
+              ),
               { label: 'Start in the background', icon: 'clock' as const, onSelect: () => start(true), disabled: !ready },
             ]}
           />

@@ -47,6 +47,8 @@ struct RunInternal {
     critic_thread: Option<ThreadId>,
     pending_tasks: Vec<PartitionedTask>,
     draft_report: Option<ReportDocument>,
+    /// The writer was asked once already for a report that fits the schema.
+    report_asked_again: bool,
     search_plugin: Option<String>,
     sandbox_required_by_policy: bool,
     has_repo: bool,
@@ -75,6 +77,8 @@ pub(crate) struct ResearchState {
     stage_threads: HashMap<ThreadId, (String, StageRole)>,
     /// Forked planner threads, which start without their parent's conversation.
     unprimed: HashSet<ThreadId>,
+    /// A run's threads whose agent waits to be signed in, and their run.
+    awaiting_sign_in: BTreeMap<ThreadId, String>,
     threads: ThreadRoles,
 }
 
@@ -194,6 +198,14 @@ impl ResearchState {
 
     fn get_mut(&mut self, id: &str) -> Option<&mut ResearchRunView> {
         self.runs.iter_mut().find(|r| r.id == id)
+    }
+
+    /// Names on `id`'s view a thread to sign in from, while any of its threads waits for that.
+    fn sign_in_changed(&mut self, id: &str) {
+        let waiting = self.awaiting_sign_in.iter().find(|(_, run)| *run == id).map(|(thread, _)| thread.to_string());
+        if let Some(run) = self.get_mut(id) {
+            run.sign_in_thread = waiting;
+        }
     }
 
     fn notify(&self, id: &str) {
@@ -334,6 +346,15 @@ fn model_setting_pair(agent: &AgentChoice, model: Option<&str>) -> Vec<(String, 
     vec![("model".into(), wanted.to_owned())]
 }
 
+/// Whether a chat's folder holds anything but its own git directory.
+fn holds_files(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() != ".git"))
+}
+
+fn no_run(id: &str) -> CoreError {
+    CoreError::Invalid(format!("no research run {id}"))
+}
+
 fn short_title(question: &str) -> String {
     let line = question.lines().find(|l| !l.trim().is_empty()).unwrap_or("Deep research").trim();
     let mut out: String = line.chars().take(76).collect();
@@ -471,7 +492,7 @@ fn default_fallback_plan(question: &str, sources: &[SourceScope], effort: Effort
     ResearchPlan {
         refined_question: question.trim().to_owned(),
         sub_questions,
-        notes: Some("Fallback plan generated after scoping turn.".into()),
+        notes: Some("The planner sent no plan that could be read, so this is a plain one: edit it, or ask for another.".into()),
         related_reports: Vec::new(),
     }
 }
@@ -707,6 +728,8 @@ impl Core {
             verification: None,
             error: None,
             sandbox_blocked: false,
+            stage_threads: Vec::new(),
+            sign_in_thread: None,
             started_ms: now_ms(),
             ended_ms: None,
         };
@@ -724,6 +747,7 @@ impl Core {
                 critic_thread: None,
                 pending_tasks: Vec::new(),
                 draft_report: None,
+                report_asked_again: false,
                 search_plugin,
                 sandbox_required_by_policy,
                 has_repo,
@@ -794,11 +818,13 @@ impl Core {
         });
     }
 
-    /// Launches a Planner, Writer, or Critic ACP turn. The planner works from
-    /// the question alone, so it runs in the parent thread when that agent is
-    /// idle, else in a fork that starts without the parent's conversation. The
-    /// writer and critic read what workers brought back from the web: each
-    /// runs in an isolated fork of its own, offline in Silt's sandbox (ADR 0164).
+    /// Launches a Planner, Writer, or Critic ACP turn, each in a thread of
+    /// its own, so the person's thread holds the run's cards and neither its
+    /// prompts nor their JSON answers. The planner works from the question
+    /// alone: it runs in a fork that starts without the parent's conversation,
+    /// where the parent is checked out. The writer and critic read what
+    /// workers brought back from the web: each runs in an isolated thread,
+    /// offline in Silt's sandbox (ADR 0164).
     async fn start_stage_turn(
         &mut self,
         run_id: &str,
@@ -816,33 +842,33 @@ impl Core {
         let isolated = role != StageRole::Planner;
         let sandbox = if isolated { self.stage_sandbox(run_id)? } else { None };
 
-        let use_parent = !isolated && !self.acp.get(&parent_thread).is_some_and(|r| r.working());
-        let target_thread = if use_parent {
-            parent_thread
+        let label = match role {
+            StageRole::Planner => "Research planner",
+            StageRole::Writer => "Research synthesizer",
+            StageRole::Critic => "Research verifier",
+        };
+        let target_thread = if isolated {
+            let folder = format!("stage-{role:?}").to_lowercase();
+            let child = self.isolated_thread(run_id, &folder, label.into()).await?;
+            self.research.isolate(&self.data_dir, child, run_id, ResearchRole::Stage);
+            child
         } else {
             let child = self.fork_thread_at(parent_thread, None, None).await?;
             let family = self.threads[&child].family;
-            let label = match role {
-                StageRole::Planner => "Research planner",
-                StageRole::Writer => "Research synthesizer",
-                StageRole::Critic => "Research verifier",
-            };
             self.append_conv(family, child, silt_log::Author::User, silt_log::ConvOp::Title(label.into())).await?;
             self.register_thread_now(child).await?;
             self.take_lease(child).await?;
-            let scratch = self.data_dir.join(RESEARCH_DIR).join(run_id).join(format!("stage-{role:?}").to_lowercase());
-            std::fs::create_dir_all(&scratch)?;
-            let record = self.bind_checkout(child, &scratch, false).await?;
-            self.start_checkout(record, BTreeMap::new())?;
-            if isolated {
-                self.research.isolate(&self.data_dir, child, run_id, ResearchRole::Stage);
-            } else {
-                self.research.unprimed.insert(child);
-            }
+            self.share_checkout(child, parent_thread).await?;
+            self.research.unprimed.insert(child);
             child
         };
 
         self.research.stage_threads.insert(target_thread, (run_id.to_owned(), role));
+        if let Some(run) = self.research.get_mut(run_id) {
+            run.stage_threads.push(target_thread.to_string());
+        }
+        // Kept at once: a daemon stopped mid-stage still knows the thread as the run's.
+        self.research.save_run(&self.data_dir, run_id);
         if let Some(internal) = self.research.internal.get_mut(run_id) {
             match role {
                 StageRole::Planner | StageRole::Writer => internal.lead_thread = Some(target_thread),
@@ -850,18 +876,37 @@ impl Core {
             }
         }
 
-        // Send prompt if ACP is already running and idle on target_thread; otherwise start ACP.
-        let running_idle = self.acp.get(&target_thread).is_some_and(|r| !r.working())
-            && self.agent_state(target_thread) == Some(silt_proto::AgentState::Idle);
-        if running_idle {
-            self.send_prompt(target_thread, "Silt", &prompt, crate::acp::Given::default()).await?;
-        } else {
-            let options =
-                StartOptions { settings, preset: Some(Preset::Plan), sandbox, prompt: Some(prompt), ..StartOptions::default() };
-            self.acp_start(Some(&target_thread.to_string()), None, &agent.id, options).await?;
-            self.first_from(target_thread, "Silt Deep Research".into());
-        }
+        let options =
+            StartOptions { settings, preset: Some(Preset::Plan), sandbox, prompt: Some(prompt), ..StartOptions::default() };
+        self.acp_start(Some(&target_thread.to_string()), None, &agent.id, options).await?;
+        self.first_from(target_thread, "Silt Deep Research".into());
         Ok(target_thread)
+    }
+
+    /// A thread of its own for a run's web worker, writer or critic: a chat
+    /// in an empty folder under the run's, in the run's workspace, so it
+    /// holds none of the parent thread's files or conversation (ADR 0164).
+    async fn isolated_thread(&mut self, run_id: &str, folder: &str, title: String) -> Result<ThreadId, CoreError> {
+        let workspace = self.research.get(run_id).map(|run| run.workspace.clone()).ok_or_else(|| no_run(run_id))?;
+        // A folder each time: a worker tried again starts from nothing too.
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
+        let scratch = self.data_dir.join(RESEARCH_DIR).join(run_id).join(format!("{folder}-{suffix}"));
+        let repo = silt_git::Repo::init_chat(&scratch)?;
+        repo.set_chat_workspace(&workspace)?;
+        let created = self.create_thread(repo.root(), false, false, None).await?;
+        let family = self.threads[&created.thread].family;
+        self.append_conv(family, created.thread, silt_log::Author::User, silt_log::ConvOp::Title(title)).await?;
+        Ok(created.thread)
+    }
+
+    /// Has `thread`, a fork of `parent`, work where `parent` is checked out,
+    /// beside it. `bind_checkout` would hand it the checkout of a thread
+    /// whose agent is idle, which the parent's is between a run's stages.
+    async fn share_checkout(&mut self, thread: ThreadId, parent: ThreadId) -> Result<(), CoreError> {
+        let path = self.checkout_of(parent).unwrap_or_else(|| self.threads[&parent].repo_root.clone());
+        let actor = silt_types::ActorId(uuid::Uuid::new_v4().as_u128());
+        let record = self.store.add_checkout(thread, &path, actor, false, now_ms()).await?;
+        self.start_checkout(record, BTreeMap::new())
     }
 
     /// The sandbox a run's writer or critic starts in: Silt's, offline. Where
@@ -909,8 +954,10 @@ impl Core {
             sandbox_required_by_policy: sandbox_required_by_policy || run.started_by_agent,
             allow_unisolated_web: input.allow_unisolated_web,
             local_only: policy.local_only || input.local_only_fallback,
-            offline: run.offline,
+            // The web the person left out of the run's sources is as good as unreachable.
+            offline: run.offline || !run.sources_enabled.contains(&SourceScope::Web),
             has_repo,
+            has_attachments: self.chat_folder_here(parent).is_some_and(|folder| holds_files(&folder)),
         };
         let tasks = match partition_sub_questions(&sub_questions, iso_input) {
             Ok(tasks) => tasks,
@@ -1029,51 +1076,37 @@ impl Core {
             .clone();
         let settings = model_setting_pair(&agent, worker.model.as_deref());
 
-        let child = self.fork_thread_at(parent, None, None).await?;
-        let family = self.threads[&child].family;
-        self.append_conv(
-            family,
-            child,
-            silt_log::Author::User,
-            silt_log::ConvOp::Title(format!("Research: {}", short_title(&worker.question))),
-        )
-        .await?;
-        self.register_thread_now(child).await?;
-        self.take_lease(child).await?;
-
+        let title = format!("Research: {}", short_title(&worker.question));
         let search_plugin = self.research.internal.get(run_id).and_then(|i| i.search_plugin.clone());
 
         // CaMeL-inspired isolation boundary (ADR 0164):
-        // - Public web workers get an empty scratch folder in Silt's sandbox, with the
-        //   web but none of the workspace: no repository, folders, devices, credentials,
-        //   memory or private plugins, and of Silt only the ledger's tools.
+        // - Public web workers get a thread of their own in an empty folder, in Silt's
+        //   sandbox, with the web but none of the workspace: no repository, folders,
+        //   devices, credentials, memory or private plugins, and of Silt only the ledger's tools.
         // - Local/repo workers read the parent checkout under `Preset::Plan`, offline
         //   in the sandbox, and never see what came from the web.
         let role = if worker.isolation.is_web() { ResearchRole::WebWorker } else { ResearchRole::LocalWorker };
-        let sandbox = match worker.isolation {
-            WorkerIsolation::WebSandboxed | WorkerIsolation::WebUnsandboxed => {
-                let scratch = self.data_dir.join(RESEARCH_DIR).join(run_id).join(format!("web-{}", worker.id));
-                std::fs::create_dir_all(&scratch)?;
-                let record = self.bind_checkout(child, &scratch, false).await?;
-                self.start_checkout(record, BTreeMap::new())?;
-                if worker.isolation == WorkerIsolation::WebSandboxed {
-                    Some(SandboxChoice { on: true, network: Network::Full, ..SandboxChoice::default() })
-                } else if run.unisolated_web {
-                    None
-                } else {
-                    return Err(CoreError::Invalid(IsolationError::SandboxRequiredForWeb.to_string()));
-                }
+        let (child, sandbox) = match worker.isolation {
+            WorkerIsolation::WebSandboxed => {
+                let child = self.isolated_thread(run_id, &format!("web-{}", worker.id), title).await?;
+                (child, Some(SandboxChoice { on: true, network: Network::Full, ..SandboxChoice::default() }))
+            }
+            WorkerIsolation::WebUnsandboxed if run.unisolated_web => {
+                (self.isolated_thread(run_id, &format!("web-{}", worker.id), title).await?, None)
+            }
+            WorkerIsolation::WebUnsandboxed => {
+                return Err(CoreError::Invalid(IsolationError::SandboxRequiredForWeb.to_string()));
             }
             WorkerIsolation::LocalOffline => {
-                let parent_checkout = self
-                    .acp
-                    .get(&parent)
-                    .map(|r| r.checkout.clone())
-                    .or_else(|| self.checkouts.values().find(|c| c.record.thread == parent).map(|c| c.record.path.clone()))
-                    .unwrap_or_else(|| self.threads[&parent].repo_root.clone());
-                let record = self.bind_checkout(child, &parent_checkout, false).await?;
-                self.start_checkout(record, BTreeMap::new())?;
-                run.sandbox_available.then(|| SandboxChoice { on: true, network: Network::None, ..SandboxChoice::default() })
+                let child = self.fork_thread_at(parent, None, None).await?;
+                let family = self.threads[&child].family;
+                self.append_conv(family, child, silt_log::Author::User, silt_log::ConvOp::Title(title)).await?;
+                self.register_thread_now(child).await?;
+                self.take_lease(child).await?;
+                self.share_checkout(child, parent).await?;
+                let sandbox =
+                    run.sandbox_available.then(|| SandboxChoice { on: true, network: Network::None, ..SandboxChoice::default() });
+                (child, sandbox)
             }
         };
 
@@ -1255,7 +1288,9 @@ impl Core {
         if let Some(critic) = critic {
             let _ = self.acp_command(&critic.to_string(), Command::Cancel).await;
         }
+        self.research.awaiting_sign_in.retain(|_, run| run != id);
         if let Some(r) = self.research.get_mut(id) {
+            r.sign_in_thread = None;
             r.stage = ResearchStage::Stopped;
             r.ended_ms = Some(now_ms());
             for w in &mut r.workers {
@@ -1528,6 +1563,20 @@ impl Core {
         _stopped: bool,
         said: String,
     ) {
+        let failed = matches!(reason, silt_acp::StopReason::Error);
+        if self.research.awaiting_sign_in.contains_key(&thread) {
+            // The turn that failed for want of a sign-in goes again once the agent has one.
+            if failed {
+                return;
+            }
+            if let Some(run_id) = self.research.awaiting_sign_in.remove(&thread) {
+                self.research.sign_in_changed(&run_id);
+            }
+        }
+        if failed {
+            let why = self.acp.get(&thread).and_then(|run| run.error()).unwrap_or("its turn failed").to_owned();
+            return self.research_ended_early(thread, why).await;
+        }
         if let Some((run_id, role)) = self.research.stage_threads.remove(&thread) {
             match role {
                 StageRole::Planner => self.planner_finished(&run_id, reason, said).await,
@@ -1541,7 +1590,56 @@ impl Core {
         }
     }
 
+    /// A run's agent asked to be signed in. Its part waits rather than fails:
+    /// its prompt goes again once it is signed in (ADR 0056), and the run's
+    /// card says where to do that.
+    pub(crate) fn research_needs_sign_in(&mut self, thread: ThreadId) {
+        let run_id = self
+            .research
+            .stage_threads
+            .get(&thread)
+            .map(|(run_id, _)| run_id)
+            .or_else(|| self.research.worker_threads.get(&thread).map(|(run_id, _)| run_id))
+            .cloned();
+        let Some(run_id) = run_id.filter(|id| self.research.get(id).is_some_and(|run| run.stage.is_active())) else {
+            return;
+        };
+        self.research.awaiting_sign_in.insert(thread, run_id.clone());
+        self.research.sign_in_changed(&run_id);
+        self.research.save_run(&self.data_dir, &run_id);
+        self.research.notify(&run_id);
+        self.announce(BusEvent::Research);
+    }
+
+    /// `thread`'s agent was signed in. A sign-in kept for one sandboxed run
+    /// serves the rest (ADR 0167), so the run's other threads waiting on the
+    /// same agent start again rather than each asking for a sign-in of its own.
+    pub(crate) async fn research_signed_in(&mut self, thread: ThreadId) {
+        let Some(run_id) = self.research.awaiting_sign_in.remove(&thread) else {
+            return;
+        };
+        let agent = self.acp.get(&thread).map(|run| run.info.id.clone());
+        let others: Vec<ThreadId> = self
+            .research
+            .awaiting_sign_in
+            .iter()
+            .filter(|(other, of)| **of == run_id && self.acp.get(other).map(|run| &run.info.id) == agent.as_ref())
+            .map(|(other, _)| *other)
+            .collect();
+        for other in others {
+            self.research.awaiting_sign_in.remove(&other);
+            self.signed_in_elsewhere(other).await;
+        }
+        self.research.sign_in_changed(&run_id);
+        self.research.save_run(&self.data_dir, &run_id);
+        self.research.notify(&run_id);
+        self.announce(BusEvent::Research);
+    }
+
     pub(crate) async fn research_ended_early(&mut self, thread: ThreadId, why: String) {
+        if let Some(run_id) = self.research.awaiting_sign_in.remove(&thread) {
+            self.research.sign_in_changed(&run_id);
+        }
         if let Some((run_id, role)) = self.research.stage_threads.remove(&thread) {
             match role {
                 StageRole::Critic => {
@@ -1681,9 +1779,11 @@ impl Core {
             }
         }
 
+        self.research.internal.entry(run_id.to_owned()).or_default().report_asked_again = false;
         if let Some(r) = self.research.get_mut(run_id) {
             r.stage = ResearchStage::Synthesizing;
             r.error = None;
+            r.ended_ms = None;
         }
         self.research.save_run(&self.data_dir, run_id);
         self.research.notify(run_id);
@@ -1691,6 +1791,25 @@ impl Core {
 
         self.start_stage_turn(run_id, parent, StageRole::Writer, &run.lead_agent, run.lead_model.as_deref(), prompt).await?;
         Ok(())
+    }
+
+    /// Asks the writer, once, for its report again when what it sent can't
+    /// be read as one. A report made of that as prose would show its JSON.
+    async fn ask_for_the_report_again(&mut self, run_id: &str, why: &str) -> bool {
+        let internal = self.research.internal.entry(run_id.to_owned()).or_default();
+        let Some(writer) = internal.lead_thread.filter(|_| !internal.report_asked_again) else {
+            return false;
+        };
+        internal.report_asked_again = true;
+        let again = format!(
+            "Silt can't read that as a report: {why}. Send the whole report again as ONE ```json code block in exactly the shape of the example, with the same findings and citations."
+        );
+        if let Err(error) = self.acp_prompt_with(&writer.to_string(), &again, false, crate::acp::Given::default()).await {
+            warn!(%error, run = %run_id, "could not ask the writer for its report again");
+            return false;
+        }
+        self.research.stage_threads.insert(writer, (run_id.to_owned(), StageRole::Writer));
+        true
     }
 
     async fn writer_finished(&mut self, run_id: &str, reason: &silt_acp::StopReason, said: String) {
@@ -1701,19 +1820,24 @@ impl Core {
             return;
         }
         let plan_questions = run.plan.as_ref().map(|p| p.sub_questions.as_slice()).unwrap_or(&[]);
-        let mut report = extract_json_block(&said)
-            .and_then(|json_str| validate_report(json_str).ok())
-            .unwrap_or_else(|| fallback_report_from_prose(&run.title, &said, run.effort, &run.sources, plan_questions));
+        let read = extract_json_block(&said).ok_or_else(|| "it holds no ```json block".to_owned()).and_then(validate_report);
+        let mut report = match read {
+            Ok(report) => report,
+            Err(why) => {
+                if self.ask_for_the_report_again(run_id, &why).await {
+                    return;
+                }
+                fallback_report_from_prose(&run.title, &said, run.effort, &run.sources, plan_questions)
+            }
+        };
 
         report.effort = run.effort;
         report.duration_ms = now_ms().saturating_sub(run.started_ms).max(0) as u64;
         report.lead_model = Some(
             run.lead_model.as_ref().map_or_else(|| run.lead_agent_name.clone(), |m| format!("{} ({m})", run.lead_agent_name)),
         );
-        report.verifier_model = run
-            .verifier_agent_name
-            .as_ref()
-            .map(|name| run.verifier_model.as_ref().map_or_else(|| name.clone(), |m| format!("{name} ({m})")));
+        // Named once its verdicts are in: a quick run has no critic, and one may fail.
+        report.verifier_model = None;
         report.run_id = Some(run.id.clone());
 
         if report.plan_coverage.is_empty() {
@@ -1774,7 +1898,7 @@ impl Core {
                 report.title.clone(),
                 report.summary.clone(),
                 report_json,
-                Some("Synthesized report (deterministic checks complete)".into()),
+                Some("Written, its links and quotes checked".into()),
             )
             .await
         {
@@ -1860,6 +1984,10 @@ impl Core {
         let mut stats = run.verification.clone().unwrap_or_default();
         if let Some(critic) = extract_json_block(&said).and_then(|s| serde_json::from_str::<CriticOutput>(s).ok()) {
             apply_critic_verdicts(&mut report, critic, &mut stats);
+            report.verifier_model = run
+                .verifier_agent_name
+                .as_ref()
+                .map(|name| run.verifier_model.as_ref().map_or_else(|| name.clone(), |m| format!("{name} ({m})")));
         }
         if let Ok(parent) = self.find_thread(&run.thread)
             && let Ok(report_json) = serde_json::to_string_pretty(&report)
@@ -1870,7 +1998,7 @@ impl Core {
                     report.title.clone(),
                     report.summary.clone(),
                     report_json,
-                    Some(format!("Verified report ({}/{} claims verified)", stats.verified, stats.total_claims)),
+                    Some(format!("Checked by a second agent: {} of {} claims verified", stats.verified, stats.total_claims)),
                 )
                 .await
             && let Some(r) = self.research.get_mut(run_id)
@@ -2144,6 +2272,8 @@ mod tests {
             verification: None,
             error: None,
             sandbox_blocked: false,
+            stage_threads: Vec::new(),
+            sign_in_thread: None,
             started_ms: 1,
             ended_ms: None,
         }

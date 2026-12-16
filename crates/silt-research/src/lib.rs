@@ -60,6 +60,7 @@ mod tests {
                 local_only: false,
                 offline: false,
                 has_repo: true,
+                has_attachments: false,
             },
         )
         .expect("partition succeeds");
@@ -74,6 +75,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_persons_files_get_a_local_worker() {
+        let sqs = vec![
+            sample_sq("q1", "Benchmarks", vec![SourceScope::Web, SourceScope::PastReports, SourceScope::Attachments], false),
+            sample_sq("q2", "What we wrote before", vec![SourceScope::PastReports], false),
+        ];
+        let input = |has_attachments| IsolationInput {
+            sandbox_available: true,
+            sandbox_required_by_policy: false,
+            allow_unisolated_web: false,
+            local_only: false,
+            offline: false,
+            has_repo: false,
+            has_attachments,
+        };
+        let isolations = |input| -> Vec<WorkerIsolation> {
+            partition_sub_questions(&sqs, input).expect("partitions").iter().map(|task| task.isolation).collect()
+        };
+        assert_eq!(
+            isolations(input(false)),
+            [WorkerIsolation::WebSandboxed, WorkerIsolation::WebSandboxed],
+            "past reports and attachments there are none of start no agent with nothing to read"
+        );
+        assert_eq!(
+            isolations(input(true)),
+            [WorkerIsolation::LocalOffline, WorkerIsolation::WebSandboxed, WorkerIsolation::WebSandboxed],
+            "a chat's files are read apart from the web"
+        );
+    }
+
+    #[test]
     fn local_only_and_offline_strip_web_automatically() {
         let sqs = vec![sample_sq("q1", "Audit CRDT performance", vec![SourceScope::Web, SourceScope::Repo], false)];
         let tasks = partition_sub_questions(
@@ -85,6 +116,7 @@ mod tests {
                 local_only: true,
                 offline: false,
                 has_repo: true,
+                has_attachments: false,
             },
         )
         .expect("local_only drops web without failing sandbox check");
@@ -104,6 +136,7 @@ mod tests {
             local_only: false,
             offline: false,
             has_repo: false,
+            has_attachments: false,
         };
         let isolation = |input| partition_sub_questions(&sqs, input).map(|tasks| tasks[0].isolation);
         assert_eq!(isolation(input(true, false, true)), Ok(WorkerIsolation::WebSandboxed), "the sandbox wins where there is one");
