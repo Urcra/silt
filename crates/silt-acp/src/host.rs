@@ -76,7 +76,7 @@ impl Start {
     /// it takes only HTTP servers from an ACP client in `session/new` and
     /// drops a stdio one with a warning.
     pub fn for_agent(mut self, agent: &str) -> Self {
-        if agent != "github-copilot-cli" {
+        if agent != crate::registry::COPILOT_AGENT {
             return self;
         }
         self.args.push("--no-auto-update".to_owned());

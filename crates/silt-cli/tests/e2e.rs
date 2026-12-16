@@ -1356,6 +1356,32 @@ fn a_command_left_running_that_ended_unheard_is_marked_stopped_when_stopped() {
     assert_eq!(listed_background(&api, &thread), 0, "{live}");
 }
 
+/// ACP has no update for a compaction: Silt reads it in Claude Code's
+/// transcript and records it, with its summary, so the thread shows it.
+#[test]
+fn a_compaction_claude_s_transcript_tells_reaches_the_thread() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let agents = serde_json::json!([{"id": "claude-acp", "name": "Fake Claude", "command": fake, "env": {"FAKE_ACP_V2": "1"}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let start = serde_json::json!({"clone": env.repo, "agent": "claude-acp", "prompt": "add acp Compacted"});
+    let started = api.ok("POST", "/api/agents/start", Some(start));
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
+    let compactions = || -> Vec<String> {
+        history_entries(&api, &thread)
+            .iter()
+            .filter(|entry| entry["kind"] == "compaction")
+            .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert!(eventually(|| compactions().len() == 2), "{:?}", compactions());
+    let told = compactions();
+    assert!(told[0].starts_with("(context compacted"), "the boundary first: {told:?}");
+    assert_eq!(told[1], "We were adding acp.");
+}
+
 /// Claude's adapter never says when a command Claude's PowerShell tool left
 /// running ends, only Claude Code's transcript does: Silt reads it there,
 /// rather than showing the command running for good.
@@ -1492,6 +1518,33 @@ fn an_agent_started_again_keeps_the_threads_model() {
     let threads = api.ok("GET", "/api/threads", None);
     let listed = threads.as_array().expect("a list").iter().find(|listed| listed["id"] == thread.as_str()).expect("listed");
     assert_eq!(listed["agent_settings"], serde_json::json!({"agent": "Fake v1", "settings": {"model": "smart"}}), "{listed}");
+}
+
+/// A revert is refused while the thread's agent works, and ends it once it
+/// waits for a prompt: its session holds the turns the revert rewinds, which
+/// it would otherwise go on with, as an agent whose context those turns
+/// filled would go on failing.
+#[test]
+fn a_revert_waits_for_the_agents_turn_and_ends_the_agent() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_fake_acp(&env, &api, "v1", "add acp One");
+    settled_history(&api, &thread, "Done: add acp One");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": "add acp Two"})));
+    settled_history(&api, &thread, "Done: add acp Two");
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None);
+    let revert = || api.call("POST", &format!("/api/threads/{thread}/revert"), Some(serde_json::json!({"turn": 1})));
+
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": "Ponder"})));
+    assert!(eventually(|| ["working", "awaiting_permission"].contains(&live()["agent"]["state"].as_str().unwrap_or_default())));
+    let (reverted, refused) = revert();
+    assert!(!reverted, "reverted under a working agent: {refused}");
+    assert!(refused.to_string().contains("stop it before reverting"), "{refused}");
+    settled_history(&api, &thread, "Done: Ponder");
+
+    let (reverted, answer) = revert();
+    assert!(reverted, "{answer}\n{}", api.daemon_log());
+    assert!(eventually(|| live()["agent"]["state"] == "stopped"), "the idle agent goes on: {}", live());
 }
 
 /// What the agent left running goes with it, whether the person stops the

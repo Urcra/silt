@@ -13,8 +13,8 @@ export interface ComputerStep {
   failed: boolean
 }
 
-// Claude Code's `mcp__computer__left_click`, and the `computer` server's tools as other agents name them.
-const TOOL = /^(?:mcp__computer__|computer[./:_]{1,2})(.+)$/
+// Claude Code's `mcp__computer__left_click`, and the `computer` server's tools as other agents name them: Copilot's `computer-gui`.
+const TOOL = /^(?:mcp__computer__|computer[-./:_]{1,2})(.+)$/
 
 function asText(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value)
@@ -44,10 +44,13 @@ export function actionTarget(input: Record<string, unknown>): string {
 /** The agent's computer calls in `entries`, oldest first, with whether each failed. */
 export function computerSteps(entries: HistoryEntry[]): ComputerStep[] {
   const failed = new Set(entries.flatMap((entry) => (entry.outcome?.failed ? [entry.outcome.call] : [])))
+  // An ACP agent's call is recorded as it's asked for and again once its input is whole: the last says what it did.
+  const whole = new Map<string, number>()
+  for (const entry of entries) if (entry.kind === 'tool_call' && entry.tool) whole.set(entry.tool.id, entry.index)
   return entries.flatMap((entry) => {
     const name = entry.kind === 'tool_call' ? entry.tool?.name : undefined
     const action = name ? TOOL.exec(name)?.[1] : undefined
-    if (!entry.tool || !action) return []
+    if (!entry.tool || !action || whole.get(entry.tool.id) !== entry.index) return []
     let input: Record<string, unknown> = {}
     try {
       const parsed: unknown = JSON.parse(entry.text.slice(entry.tool.name.length).trim())

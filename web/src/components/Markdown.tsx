@@ -2,7 +2,7 @@ import { type ReactElement, memo, useDeferredValue, useState } from 'react'
 import parseMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { languageOf, useHighlighted } from '../highlight'
-import { COMPONENTS } from './markdownParts'
+import { COMPONENTS, urlTransform } from './markdownParts'
 import { healed, markdownBlocks } from '../markdownBlocks'
 import { Icon, cx } from '../ui'
 
@@ -102,6 +102,7 @@ function parsed(text: string, keep = true): ReactElement {
     remarkPlugins: PLUGINS,
     components: COMPONENTS,
     skipHtml: true,
+    urlTransform,
   })
   if (!keep || text.length > KEPT_CHARS / 4) return tree
   KEPT.set(text, tree)

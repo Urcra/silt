@@ -24,13 +24,23 @@ function normalized(path: string, base: string): string | null {
   return parts.join('/')
 }
 
+/** A Windows path from its drive's root: `C:\Users\…` or `C:/Users/…`, its `\` encoded as Markdown hands it on. */
+const DRIVE = /^[a-z]:(?:[\\/]|%5c)/i
+
+/** Whether `href` names a file on a machine rather than a URL: a `file:` URL or a Windows path. */
+export function isLocalPath(href: string): boolean {
+  return /^file:/i.test(href) || DRIVE.test(href)
+}
+
 /** An absolute path within `repo`, its clone or one of its managed checkouts, as a path in the repository. */
 function inRepo(path: string, repo: string | null): string | null {
   const checkout = /\/\.silt\/checkouts\/[^/]+\/(.+)$/.exec(path)
   if (checkout) return checkout[1]
   if (!repo) return null
-  const root = repo.replace(/\/+$/, '')
-  if (path.startsWith(`${root}/`)) return path.slice(root.length + 1)
+  const root = repo.replace(/\\/g, '/').replace(/\/+$/, '')
+  // Windows doesn't tell `C:/Users` from `c:/users`.
+  const within = DRIVE.test(path) ? path.toLowerCase().startsWith(`${root.toLowerCase()}/`) : path.startsWith(`${root}/`)
+  if (within) return path.slice(root.length + 1)
   // An agent on another machine names the clone where it is there; its folder's name is usually the same.
   const name = root.slice(root.lastIndexOf('/') + 1)
   const at = name ? path.indexOf(`/${name}/`) : -1
@@ -39,15 +49,15 @@ function inRepo(path: string, repo: string | null): string | null {
 
 /**
  * The file `href` names, as an agent writes a link to one: `docs/a.md`, `./src/lib.rs#L12`, `src/lib.rs:12-16`, or an
- * absolute path in the thread's clone (`repo`) or a checkout of it. `base` is the folder a relative link starts from,
+ * absolute path in the thread's clone (`repo`) or a checkout of it, Windows' (`C:\…`) and a home's (`~/…`) too. `base` is the folder a relative link starts from,
  * the repository's root for a reply. Null for anything else: a URL, an anchor in the page, a query.
  */
 export function fileLinkOf(href: string | undefined, repo: string | null, base = ''): FileLink | null {
   if (!href) return null
   let rest = href.trim()
   const file = /^file:\/\/(?:localhost)?(\/.*)$/i.exec(rest)
-  if (file) rest = file[1]
-  else if (/^[a-z][a-z0-9+.-]*:/i.test(rest) || /^(#|\/\/|\?)/.test(rest)) return null
+  if (file) rest = file[1].replace(/^\/([a-z]:\/)/i, '$1')
+  else if (!DRIVE.test(rest) && (/^[a-z][a-z0-9+.-]*:/i.test(rest) || /^(#|\/\/|\?)/.test(rest))) return null
   const hash = rest.indexOf('#')
   let lines = hash < 0 ? null : parseLines(rest.slice(hash + 1).replace(/^L(\d+)-(\d+)$/, 'L$1-L$2'))
   rest = (hash < 0 ? rest : rest.slice(0, hash)).replace(/\?.*$/, '')
@@ -64,8 +74,10 @@ export function fileLinkOf(href: string | undefined, repo: string | null, base =
   }
   rest = rest.replace(/\\/g, '/')
   if (!rest || rest.endsWith('/')) return null
-  if (rest.startsWith('/')) {
-    const found = inRepo(rest, repo)
+  const home = rest.startsWith('~/')
+  if (rest.startsWith('/') || DRIVE.test(rest) || home) {
+    // A home's own folder is unknown here, but the clone's folder's name usually finds the repository in it.
+    const found = inRepo(home ? rest.slice(1) : rest, repo)
     const path = found === null ? null : normalized(found, '')
     return path ? { path, lines, outside: false } : { path: rest, lines, outside: true }
   }

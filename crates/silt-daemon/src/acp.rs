@@ -178,9 +178,12 @@ pub(crate) struct AcpRun {
     /// Background commands the person stopped, by the call that started
     /// each: the agent's later news of their end is no news.
     stopped_tasks: HashSet<String>,
-    /// Claude Code's transcript of the session, where Claude's adapter runs
-    /// it, for the ends of background commands it doesn't report.
+    /// The agent's own log of the session, where Silt reads that agent's:
+    /// for compactions, and the ends of background commands Claude's
+    /// adapter doesn't report.
     transcript: Option<transcript::Transcript>,
+    /// When the transcript was last read.
+    transcript_read: Instant,
     /// Background commands whose end the transcript told, by the call that
     /// started each: the agent's later news of it is no news.
     read_ended: HashSet<String>,
@@ -555,6 +558,11 @@ impl AcpRun {
                 self.state,
                 AgentState::Starting | AgentState::Working | AgentState::AwaitingPermission | AgentState::AwaitingInput
             )
+    }
+
+    /// Why its last turn failed, if it did.
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 }
 
@@ -1070,6 +1078,7 @@ impl Core {
                 subagents: HashMap::new(),
                 background_listed: 0,
                 background_checked: Instant::now(),
+                transcript_read: Instant::now(),
                 stopped_tasks: HashSet::new(),
                 transcript: None,
                 read_ended: HashSet::new(),
@@ -1565,6 +1574,11 @@ impl Core {
             .ok_or_else(|| CoreError::Invalid("no agent is running in this thread".into()))
     }
 
+    /// The session of the thread's agent while it waits for a prompt.
+    pub(crate) fn idle_agent(&self, thread: ThreadId) -> Option<&str> {
+        self.acp.get(&thread).filter(|run| run.state == AgentState::Idle).and_then(|run| run.session.as_deref())
+    }
+
     /// How the thread's agent stands: as it runs here, or as last stored.
     pub(crate) fn agent_state(&self, thread: ThreadId) -> Option<AgentState> {
         match self.acp.get(&thread) {
@@ -1632,6 +1646,7 @@ impl Core {
             warn!(%error, "could not read the files a tool call asks to change");
         }
         let preset = self.capped_preset(thread, self.preset(thread));
+        let unattended = self.research.is_isolated_thread(thread);
         let run = self.acp.get_mut(&thread).expect("caller checked");
         if !run.presents_plans && plan_put(run, &permission.tool_call_id).is_some() {
             run.presents_plans = true;
@@ -1650,6 +1665,12 @@ impl Core {
             .or_else(|| run.tool_kinds.get(&permission.tool_call_id).cloned());
         match crate::presets::decide_with(preset, kind.as_deref(), asks, &permission.option_kinds) {
             Some(option) => send(run, Command::Answer { id: permission.id, option: Some(option.to_owned()) }),
+            // Nobody watches a Deep Research run's own thread: what it may not
+            // do by itself is refused, and its agent goes on without (ADR 0164).
+            None if unattended => {
+                let option = crate::presets::refusal(&permission.option_kinds).map(str::to_owned);
+                send(run, Command::Answer { id: permission.id, option });
+            }
             None if preset == Preset::Auto && !run.has_own_auto() => {
                 let (title, input) =
                     run.tool_said.get(&permission.tool_call_id).cloned().unwrap_or_else(|| (permission.title.clone(), None));
@@ -1677,6 +1698,13 @@ impl Core {
         let input = question_input(&question);
         self.record_acp(thread, &acp::tool_call(&question_call(question.id), "AskUserQuestion", "other", Some(&input), &[]))
             .await?;
+        if self.research.is_isolated_thread(thread) {
+            let id = question.id;
+            send(self.acp.get_mut(&thread).expect("caller checked"), Command::AnswerQuestion { id, answers: None });
+            let declined = "The question was declined: nobody answers in a research run's own thread.";
+            self.record_acp(thread, &acp::tool_result(&question_call(id), "completed", Some(declined), &[])).await?;
+            return Ok(());
+        }
         self.acp.get_mut(&thread).expect("caller checked").ask_question(question);
         Ok(())
     }
@@ -2219,8 +2247,8 @@ impl Core {
                 let name = run.info.name.clone();
                 self.sign_in_needed(thread, methods).await?;
                 let why = format!("{name} needs you to sign in to it on this machine");
-                self.ask_ended_early(thread, why.clone()).await;
-                self.research_ended_early(thread, why).await;
+                self.ask_ended_early(thread, why).await;
+                self.research_needs_sign_in(thread);
             }
             AcpEvent::Agent(silt_acp::Event::Context { used, size }) => run.context = Some(ContextUse { used, size }),
             AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output }) => {
@@ -2333,9 +2361,7 @@ impl Core {
     async fn acp_ready(&mut self, thread: ThreadId, native: &str, loaded: bool) -> Result<(), CoreError> {
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.state = AgentState::Idle;
-        if run.info.id == registry::CLAUDE_AGENT {
-            run.transcript = Some(transcript::Transcript::of(&run.checkout, native));
-        }
+        run.transcript = transcript::Transcript::of(&run.info.id, &run.checkout, native);
         // The registry's name, as the picker shows it; the agent's own is often its package's.
         let (checkout_id, checkout, agent_id, name) =
             (run.checkout_id, run.checkout.clone(), run.info.id.clone(), run.info.name.clone());
@@ -2596,7 +2622,7 @@ impl Core {
     /// more: Copilot hears of a detached shell's end and may never read it,
     /// which is all Silt would hear.
     pub(crate) async fn notice_ended_background(&mut self) {
-        self.read_ended_background().await;
+        self.read_transcripts().await;
         let mut due = Vec::new();
         for (thread, run) in &mut self.acp {
             if run.reports_work || run.background.is_empty() || run.background_checked.elapsed() < BACKGROUND_CHECK {
@@ -2641,35 +2667,42 @@ impl Core {
         }
     }
 
-    /// Marks ended what Claude's adapter left running and its transcript
-    /// says ended, as the adapter doesn't say so of a PowerShell command.
-    async fn read_ended_background(&mut self) {
+    /// Records what agents' own logs told since last read and ACP doesn't
+    /// say: compactions, and the ends of what Claude's adapter left running,
+    /// as it doesn't say so of a PowerShell command.
+    async fn read_transcripts(&mut self) {
         let mut due = Vec::new();
         for (thread, run) in &mut self.acp {
             let Some(transcript) = run.transcript.clone() else { continue };
-            if run.in_background() == 0 || run.background_checked.elapsed() < BACKGROUND_CHECK {
+            if run.transcript_read.elapsed() < BACKGROUND_CHECK {
                 continue;
             }
-            run.background_checked = Instant::now();
+            run.transcript_read = Instant::now();
             due.push((*thread, run.checkout.clone(), transcript));
         }
         for (thread, checkout, mut transcript) in due {
-            let read = tokio::task::spawn_blocking(move || transcript.read_ended(&checkout).map(|ended| (transcript, ended)));
-            let (transcript, ended) = match read.await {
+            let read = tokio::task::spawn_blocking(move || transcript.read(&checkout).map(|told| (transcript, told)));
+            let (transcript, told) = match read.await {
                 Ok(Ok(read)) => read,
                 Ok(Err(error)) => {
-                    warn!(%error, %thread, "could not read Claude Code's transcript");
+                    warn!(%error, %thread, "could not read the agent's transcript");
                     continue;
                 }
                 Err(error) => {
-                    warn!(%error, %thread, "could not read Claude Code's transcript");
+                    warn!(%error, %thread, "could not read the agent's transcript");
                     continue;
                 }
             };
             let Some(run) = self.acp.get_mut(&thread) else { continue };
             run.transcript = Some(transcript);
             let mut changed = false;
-            for ended in ended {
+            for summary in told.compactions {
+                changed = true;
+                if let Err(error) = self.compacted(thread, summary.as_deref()).await {
+                    warn!(%error, %thread, "could not record the agent's compaction");
+                }
+            }
+            for ended in told.ended {
                 let run = self.acp.get_mut(&thread).expect("looked up above");
                 let recorded = if let Some(kept) = run.background.get(&ended.id) {
                     run.read_ended.insert(kept.call.clone());
@@ -2689,6 +2722,13 @@ impl Core {
                 self.agent_changed(thread).await;
             }
         }
+    }
+
+    /// Records that the agent compacted its context, after what it said
+    /// before.
+    async fn compacted(&mut self, thread: ThreadId, summary: Option<&str>) -> Result<(), CoreError> {
+        self.flush_acp(thread).await?;
+        self.record_acp(thread, &acp::compaction(summary)).await
     }
 
     /// Records that the background command `task` ended: as `status` where

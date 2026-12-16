@@ -48,6 +48,28 @@ fn transcript_in(app: &Path, id: &str) -> PathBuf {
     app.join("brain").join(id).join(".system_generated/logs/transcript_full.jsonl")
 }
 
+/// The transcript of conversation `id`, which agy also names its ACP
+/// session by.
+pub fn transcript_of(id: &str) -> Option<PathBuf> {
+    crate::is_safe_id(id).then(|| Some(transcript_in(&app_dir(&gemini_dir()?), id))).flatten()
+}
+
+/// The compactions `lines` of a transcript record, each with the summary
+/// agy resumed from: a `CHECKPOINT` step.
+pub fn compactions(lines: &str) -> Vec<Option<String>> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"CHECKPOINT\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|step| step.get("type").and_then(Value::as_str) == Some("CHECKPOINT"))
+        .map(|step| checkpoint_summary(&step))
+        .collect()
+}
+
+fn checkpoint_summary(step: &Value) -> Option<String> {
+    step.get("content").and_then(Value::as_str).filter(|content| !content.trim().is_empty()).map(str::to_owned)
+}
+
 /// The conversation a transcript belongs to: `brain/<id>/.system_generated/logs/…`.
 fn transcript_id(transcript: &Path) -> Option<String> {
     let id = transcript.ancestors().nth(3)?.file_name()?.to_string_lossy().into_owned();
@@ -364,6 +386,8 @@ impl Reader for AntigravityReader {
                     read.entries.push(Entry::Other { kind: "system".into() });
                 }
             }
+            // agy compacted, and goes on from the summary it holds.
+            "CHECKPOINT" => read.entries.push(Entry::Compaction { summary: checkpoint_summary(&step) }),
             other => read.entries.push(Entry::Other { kind: other.to_ascii_lowercase() }),
         }
         read
@@ -559,8 +583,7 @@ impl Agent for Antigravity {
     }
 
     fn transcript(&self, _cwd: &Path, id: &str) -> Option<PathBuf> {
-        let app = app_dir(&gemini_dir()?);
-        crate::is_safe_id(id).then(|| transcript_in(&app, id))
+        transcript_of(id)
     }
 
     /// `brain/<id>/.system_generated`, which the steps name files under.
@@ -853,5 +876,20 @@ mod tests {
         assert!(!uses_api_key(&gemini));
         fs::write(app_dir(&gemini).join("settings.json"), r#"{"modelProvider":"gemini"}"#).expect("write");
         assert!(uses_api_key(&gemini));
+    }
+
+    #[test]
+    fn a_checkpoint_is_a_compaction_with_the_summary_agy_resumes_from() {
+        let summary = "# Resuming from a compaction\n\nYou are continuing work on the lexer.";
+        let checkpoint = json!({"step_index": 9, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": summary});
+        let (entries, _) = read_all(std::slice::from_ref(&checkpoint));
+        assert_eq!(entries, [Entry::Compaction { summary: Some(summary.to_owned()) }]);
+        let lines = [json!({"step_index": 8, "type": "USER_INPUT", "content": "CHECKPOINT"}), checkpoint]
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(compactions(&lines), [Some(summary.to_owned())]);
+        assert_eq!(transcript_of("../x"), None);
     }
 }

@@ -1,0 +1,1 @@
+- [Computer use](docs/guide/computer-use.md): `launch` tells the agent when its program ended at once, with what it printed, instead of "Started": a mistyped command, a program put in the background with `&`, or a public network without pasta, which is named before anything starts. Stopping a desktop ends what was launched on it too.
