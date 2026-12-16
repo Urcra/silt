@@ -23,11 +23,26 @@ impl Core {
             self.project_homes.iter().map(|(repo, home)| (repo.clone(), home.shown().to_owned())).collect();
         let workspaces = self.workspaces();
         let chosen = self.project_workspaces.clone();
+        let events = self.events.clone();
         async move {
             let mut listed = Vec::new();
             for remote in remotes {
                 match remote.projects().await {
-                    Ok(reply) => listed.push((remote.config.url.clone(), reply.projects)),
+                    Ok(reply) => {
+                        // What a listing learns of multi-repo projects is kept
+                        // here, so a project made elsewhere can be continued.
+                        let multi: Vec<_> =
+                            reply.projects.iter().filter(|info| silt_types::is_multi(&info.repo)).cloned().collect();
+                        if !multi.is_empty() {
+                            let projects = reply.projects.iter().map(|info| (info.repo.clone(), info.git_notes)).collect();
+                            let _ = events.send(crate::core::Event::NotesSettings {
+                                server: remote.config.url.clone(),
+                                projects,
+                                multi,
+                            });
+                        }
+                        listed.push((remote.config.url.clone(), reply.projects));
+                    }
                     Err(error) => warn!(%error, server = remote.config.url, "could not list a server's projects"),
                 }
             }

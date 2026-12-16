@@ -1571,6 +1571,11 @@ pub enum Request {
     },
     /// Changes a multi-repo project's name and members.
     SetMultiMembers(silt_proto::project::SetMembers),
+    /// Gives a multi-repo project made elsewhere its folder on this machine.
+    SetMultiFolder {
+        repo: String,
+        folder: PathBuf,
+    },
     /// The folders in `dir`, for completing a path as it's typed.
     Subfolders {
         dir: PathBuf,

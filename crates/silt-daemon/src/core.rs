@@ -2335,6 +2335,7 @@ impl Core {
                 return answer_later(reply, self.make_multi_project(&name, &folder, members).await);
             }
             Request::SetMultiMembers(set) => return answer_later(reply, self.set_multi_members(set).await),
+            Request::SetMultiFolder { repo, folder } => to_response(self.set_multi_folder(&repo, &folder).await),
             Request::Subfolders { dir } => return answer_later(reply, Ok(crate::projects::subfolders(dir))),
             Request::CloneProject { url, path } => return answer_later(reply, self.clone_project(&url, &path)),
             Request::ProjectHome { repo, home } => to_response(self.set_project_home(&repo, &home).await),

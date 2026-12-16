@@ -330,6 +330,7 @@ impl Request {
             | Self::NewProject { .. }
             | Self::MakeMultiProject { .. }
             | Self::SetMultiMembers(_)
+            | Self::SetMultiFolder { .. }
             | Self::Subfolders { .. }
             | Self::RunRules { .. }
             | Self::SetWorkspaces { .. }

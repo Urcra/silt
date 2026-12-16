@@ -335,6 +335,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/projects/clone", post(clone_project))
         .route("/api/projects/new", post(new_project))
         .route("/api/projects/multi", post(make_multi_project).put(set_multi_members))
+        .route("/api/projects/multi/folder", put(set_multi_folder))
         .route("/api/found", get(found_folders))
         .route("/api/found/import", post(import_found))
         .route("/api/folders", get(subfolders))
@@ -2975,6 +2976,17 @@ async fn make_multi_project(State(web): State<Web>, Json(body): Json<MakeMulti>)
 
 async fn set_multi_members(State(web): State<Web>, Json(body): Json<silt_proto::project::SetMembers>) -> HttpResponse {
     ask(&web, Request::SetMultiMembers(body)).await
+}
+
+/// Where a multi-repo project made elsewhere goes on this machine.
+#[derive(serde::Deserialize)]
+struct MultiFolder {
+    repo: String,
+    folder: PathBuf,
+}
+
+async fn set_multi_folder(State(web): State<Web>, Json(body): Json<MultiFolder>) -> HttpResponse {
+    ask(&web, Request::SetMultiFolder { repo: body.repo, folder: body.folder }).await
 }
 
 async fn found_folders(State(web): State<Web>) -> HttpResponse {

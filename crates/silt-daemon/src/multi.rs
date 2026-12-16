@@ -156,6 +156,29 @@ impl Core {
         }
     }
 
+    /// Gives a multi-repo project made elsewhere its folder here: a new or
+    /// empty one, recorded without git, with each member whose clone is here
+    /// linked in it.
+    pub(crate) async fn set_multi_folder(&mut self, project: &str, folder: &Path) -> Result<String, CoreError> {
+        let mut record = self
+            .multi_projects
+            .get(project)
+            .cloned()
+            .ok_or_else(|| CoreError::Invalid(format!("this machine doesn't know the multi-repo project {project}")))?;
+        if record.folder.as_deref().is_some_and(Path::is_dir) {
+            return Err(CoreError::Invalid(format!("{} already has its folder here", record.name)));
+        }
+        crate::projects::check_new_folder(folder)?;
+        std::fs::create_dir_all(folder)?;
+        let repo = self.record_folder(folder)?;
+        repo.git(&["config", "silt.project", project], None)?;
+        record.folder = Some(repo.root().to_owned());
+        self.store.set_multi_project(&record).await?;
+        self.lay_out_multi(&record)?;
+        self.hold_multi(record).await;
+        Ok(project.to_owned())
+    }
+
     /// Keeps the members on the server the project's members sync with, if
     /// any: a project of members kept on this machine stays here.
     fn push_members(&self, set: SetMembers, project: String) -> impl Future<Output = Result<String, CoreError>> + Send + 'static {
@@ -384,7 +407,17 @@ impl Core {
         } else {
             folder.clone()
         };
-        let places = place_members(&checkout_path, &thread.to_string(), &starting, isolated)?;
+        let placing: Vec<Placing> = starting
+            .iter()
+            .map(|start| Placing {
+                path: start.member.path.clone(),
+                is_folder: matches!(start.member.source, MemberSource::Folder { .. }),
+                repo_root: start.repo_root.clone(),
+                within: start.within.clone(),
+                commit: start.commit,
+            })
+            .collect();
+        let places = place_members(&checkout_path, &thread.to_string(), &placing, isolated)?;
         silt_git::write_members(&checkout_path, &places)?;
         let checkout = self.bind_checkout(thread, &checkout_path, isolated).await?;
         let checkout_id = checkout.id;
@@ -505,39 +538,49 @@ impl Core {
     }
 }
 
+/// A member as it's put in a checkout.
+pub(crate) struct Placing {
+    pub(crate) path: silt_types::MemberPath,
+    /// A folder without git, worked in where it is (ADR 0147).
+    pub(crate) is_folder: bool,
+    /// The repository's worktree, or the folder.
+    pub(crate) repo_root: PathBuf,
+    pub(crate) within: Option<String>,
+    pub(crate) commit: silt_types::GitOid,
+}
+
 /// Puts each member at its folder in `checkout`: with `isolated`, a
 /// repository's own managed checkout there, else a link to its clone; a
 /// subfolder's link goes to the folder in its repository, and a folder's
 /// to the folder itself, as a folder is worked in where it is (ADR 0147).
-fn place_members(
+pub(crate) fn place_members(
     checkout: &Path,
     thread: &str,
-    starting: &[Starting],
+    members: &[Placing],
     isolated: bool,
 ) -> Result<Vec<silt_git::MemberPlace>, CoreError> {
     let mut places = Vec::new();
-    for start in starting {
-        let at = checkout.join(start.member.path.as_str());
-        let is_folder = matches!(start.member.source, MemberSource::Folder { .. });
-        let dir = if isolated && !is_folder {
-            let clone = silt_git::Repo::discover(&start.repo_root)?;
-            let id = format!("{thread}-{}", start.member.path);
-            let place = match &start.within {
+    for member in members {
+        let at = checkout.join(member.path.as_str());
+        let dir = if isolated && !member.is_folder {
+            let clone = silt_git::Repo::discover(&member.repo_root)?;
+            let id = format!("{thread}-{}", member.path);
+            let place = match &member.within {
                 None => at.clone(),
-                Some(_) => checkout.join(silt_git::MEMBER_CHECKOUTS).join(start.member.path.as_str()),
+                Some(_) => checkout.join(silt_git::MEMBER_CHECKOUTS).join(member.path.as_str()),
             };
-            clone.create_managed_checkout(&id, start.commit, Some(place))?.path
+            clone.create_managed_checkout(&id, member.commit, Some(place))?.path
         } else {
-            start.repo_root.clone()
+            member.repo_root.clone()
         };
-        let shown = match &start.within {
+        let shown = match &member.within {
             Some(within) => dir.join(within),
             None => dir.clone(),
         };
         if shown != at {
             link_member(&shown, &at)?;
         }
-        places.push(silt_git::MemberPlace { path: start.member.path.clone(), dir, within: start.within.clone() });
+        places.push(silt_git::MemberPlace { path: member.path.clone(), dir, within: member.within.clone() });
     }
     Ok(places)
 }
