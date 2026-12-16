@@ -49,6 +49,9 @@ impl Request {
             // Its checkout's files are checked out between the files'
             // side's turns.
             Self::Fork { .. } => Routed::Carried,
+            // Its agents run on the agent's side, which makes way for it
+            // before the files' side writes its turn's files.
+            Self::Revert { .. } => Routed::Carried,
             Self::AcpPrompt { .. } => Routed::Prompt,
             Self::Record { .. }
             | Self::Recording { .. }
@@ -71,8 +74,7 @@ impl Request {
             | Self::DiffStats { turn: None, .. }
             | Self::FileAt { .. }
             | Self::BrowserDeltas { .. }
-            | Self::Pull { .. }
-            | Self::Revert { .. } => Routed::Files,
+            | Self::Pull { .. } => Routed::Files,
             Self::Resume { .. } => Routed::PulledFirst,
             _ => Routed::Agent,
         }
@@ -311,6 +313,21 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
             }
             .await;
             to_response(merged)
+        }
+        Request::Revert { thread, cwd, turn } => {
+            let reverted = async {
+                let (selector, at) = (thread.clone(), cwd.clone());
+                agents
+                    .call("route: make way for revert", move |core| {
+                        Box::pin(async move { core.make_way_for_revert(selector.as_deref(), &at).await })
+                    })
+                    .await??;
+                files
+                    .call("route: revert", move |core| Box::pin(async move { core.revert(thread.as_deref(), &cwd, turn).await }))
+                    .await?
+            }
+            .await;
+            to_response(reverted)
         }
         request => Response::error(format!("no side answers {request:?} alone")),
     }
