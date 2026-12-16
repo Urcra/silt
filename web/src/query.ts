@@ -18,6 +18,7 @@ const KEPT_BY_EVENTS = new Set([
   'graph',
   'status',
   'plugins',
+  'mcp-servers',
   'large-scans',
 ])
 
@@ -80,6 +81,10 @@ export const keys = {
   // Apart from `plugins`, so a change to one doesn't ask every repository again.
   pluginUpdates: ['pluginUpdates'] as const,
   pluginActivity: (id: string) => ['pluginActivity', id] as const,
+  mcpServers: ['mcp-servers'] as const,
+  // Apart from `mcp-servers`: listing a server's tools starts it, so a change to the list mustn't start every one.
+  mcpTools: (name: string) => ['mcp-tools', name] as const,
+  mcpImportable: ['mcp-importable'] as const,
   artifacts: ['artifacts'] as const,
   mr: (id: string) => ['mrs', id] as const,
   mrBrief: (id: string) => ['mrs', id, 'brief'] as const,

@@ -505,6 +505,9 @@ export function useBusInvalidation() {
       case 'plugins':
         refetch(keys.plugins)
         break
+      case 'mcp_servers':
+        refetch(keys.mcpServers)
+        break
       case 'large_scans':
         refetch(keys.largeScans)
         break

@@ -1,0 +1,5 @@
+- **Settings › Plugins › MCP servers**: add an MCP server by its URL or command, and Silt asks it what it needs, signs in or keeps its token, lists its tools and turns it on in the workspaces you pick ([Plugins](docs/guide/plugins.md#mcp-servers)).
+  - **Import from your agents** sets up a server Claude Code, Antigravity, Gemini, Codex or Copilot already names, without its secrets.
+  - A local server runs in its own sandbox, or as you, outside it, marked "runs as you".
+  - A server's page sets each tool's rule and what artifact pages may use, signs out, signs in again when it expired, and removes it.
+  - Plugins' other kind, sandbox extensions, has its own tab. Settings › Appearance's Connectors for pages moved here.

@@ -433,6 +433,7 @@ export function Dialog({
   children,
   bare = false,
   wide = false,
+  aside,
 }: {
   open: boolean
   onClose: () => void
@@ -441,6 +442,8 @@ export function Dialog({
   /** No heading or padding, near the top, as the palette is. */
   bare?: boolean
   wide?: boolean
+  /** Beside the heading, such as which step this is. */
+  aside?: ReactNode
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const heading = useId()
@@ -478,11 +481,15 @@ export function Dialog({
             <h2 id={heading} className="min-w-0 truncate text-dialog font-medium">
               {title}
             </h2>
+            {aside && <div className="ml-auto min-w-0">{aside}</div>}
             <button
               type="button"
               aria-label="close"
               onClick={onClose}
-              className="ml-auto inline-flex items-center justify-center rounded-sm p-1 text-fg-2 hover:bg-surface-2 max-md:min-h-11 max-md:min-w-11"
+              className={cx(
+                'inline-flex items-center justify-center rounded-sm p-1 text-fg-2 hover:bg-surface-2 max-md:min-h-11 max-md:min-w-11',
+                !aside && 'ml-auto',
+              )}
             >
               <Icon name="x" />
             </button>
