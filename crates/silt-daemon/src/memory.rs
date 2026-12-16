@@ -164,7 +164,7 @@ impl Core {
     /// Lets go of a family's log, read again from the store when next read,
     /// if the store holds just the deltas the log does: it keeps those that
     /// no longer applied when the family was loaded, which the log doesn't.
-    async fn release_log(&mut self, family: FamilyId) {
+    pub(crate) async fn release_log(&mut self, family: FamilyId) {
         let Some(len) = self.families.loaded(&family).map(Family::log_len).filter(|len| *len > 0) else {
             return;
         };

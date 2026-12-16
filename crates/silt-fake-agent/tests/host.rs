@@ -398,3 +398,149 @@ async fn attachments_reach_the_agent_as_it_takes_them() {
     }
     agent.send(Command::Stop);
 }
+
+/// The agent as Copilot 1.0.126 was recorded, its session open.
+async fn copilot(dir: &std::path::Path) -> (silt_acp::AgentHandle, mpsc::UnboundedReceiver<Event>) {
+    let env = vec![("FAKE_ACP_COPILOT".to_owned(), "1".to_owned()), ("FAKE_ACP_STEERING".to_owned(), "injected".to_owned())];
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let agent = start(options(dir, env), sender);
+    let Event::Ready { agent: name, steers: true, reports_work: false, .. } = next(&mut events).await else {
+        panic!("its session opens over v1, taking steers");
+    };
+    assert_eq!(name, "Copilot");
+    (agent, events)
+}
+
+/// What a tool call's update says of work left running: the call, the
+/// work's id, its kind and its status.
+fn left_running(event: &Event) -> Option<(&str, &str, &str, &str)> {
+    match event {
+        Event::Update(Update::ToolUpdate { id, task: Some(task), .. }) => {
+            Some((id, task.id.as_deref()?, task.kind.as_deref()?, task.status.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// The events up to the next that `ends`, it included.
+async fn until(events: &mut mpsc::UnboundedReceiver<Event>, ends: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let event = next(events).await;
+        let ended = ends(&event);
+        seen.push(event);
+        if ended {
+            return seen;
+        }
+    }
+}
+
+/// Copilot answers Silt's v2 `initialize` in v1 without reading what it
+/// asks for, so Silt asks again as v1 names it: for its session's events,
+/// and for the questions it asks as forms.
+#[tokio::test]
+async fn copilot_is_asked_again_in_v1_for_its_events_and_its_forms() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (agent, mut events) = copilot(dir.path()).await;
+    assert!(agent.send(prompt("Copilot asked")));
+    let turn = until(&mut events, |event| matches!(event, Event::TurnEnded { .. })).await;
+    let said = turn.iter().find_map(|event| match event {
+        Event::Update(Update::AgentText(text)) => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(
+        said,
+        Some("Asked for: subagent.started, subagent.completed, subagent.failed, system.notification, session.idle; forms: true")
+    );
+    assert!(matches!(&turn[turn.len() - 2..], [Event::Settled, Event::TurnEnded { reason: StopReason::EndTurn }]), "{turn:?}");
+    agent.send(Command::Stop);
+}
+
+/// A steer takes the turn from the command Copilot runs, which runs on in
+/// the background until Copilot's read of it gives its exit.
+#[tokio::test]
+async fn a_steer_moves_copilot_s_command_to_the_background_where_it_runs_to_its_exit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (agent, mut events) = copilot(dir.path()).await;
+    assert!(agent.send(prompt("Copilot build")));
+    until(&mut events, |event| matches!(event, Event::Update(Update::ToolCall { id, .. }) if id == "build-1")).await;
+    assert!(agent.send(Command::Steer("use the release profile".into())));
+    let turn = until(&mut events, |event| matches!(event, Event::TurnEnded { .. })).await;
+    assert!(turn.iter().any(|event| matches!(event, Event::Steered { outcome: silt_acp::Steered::Injected, .. })), "{turn:?}");
+    let left: Vec<_> = turn.iter().filter_map(left_running).collect();
+    assert_eq!(left, [("build-1", "0", "background", "running"), ("build-1", "0", "background", "failed")], "{turn:?}");
+    let moved = turn.iter().position(|event| left_running(event).is_some_and(|left| left.3 == "running"));
+    let read = turn.iter().position(|event| matches!(event, Event::Update(Update::ToolCall { id, .. }) if id == "read-1"));
+    assert!(moved < read, "the command is in the background before Copilot reads it: {turn:?}");
+    assert!(turn.iter().any(|event| matches!(event, Event::Update(Update::AgentText(text)) if text.contains("Heard while the command ran: use the release profile"))));
+    agent.send(Command::Stop);
+}
+
+/// Copilot's subagents in the background run until its events say each
+/// ended, each one's calls and words inside the call that started it,
+/// whichever acts first.
+#[tokio::test]
+async fn copilot_s_background_subagents_run_until_its_events_say_they_ended() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (agent, mut events) = copilot(dir.path()).await;
+    assert!(agent.send(prompt("Copilot agents")));
+    let turn = until(&mut events, |event| matches!(event, Event::TurnEnded { .. })).await;
+    let left: Vec<_> = turn.iter().filter_map(left_running).map(|(call, _, kind, status)| (call, kind, status)).collect();
+    assert_eq!(
+        left,
+        [
+            ("task-alpha", "subagent", "running"),
+            ("task-beta", "subagent", "running"),
+            ("task-alpha", "subagent", "completed"),
+            ("task-beta", "subagent", "completed"),
+        ],
+        "{turn:?}"
+    );
+    let inside = |wanted: &str| {
+        turn.iter().find_map(|event| match event {
+            Event::Update(Update::Within { parent, update }) => match &**update {
+                Update::ToolCall { id, .. } if id == wanted => Some(parent.as_str()),
+                Update::AgentText(text) if text == wanted => Some(parent.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    assert_eq!(inside("run-beta"), Some("task-beta"), "{turn:?}");
+    assert_eq!(inside("run-alpha"), Some("task-alpha"));
+    assert_eq!(inside("It printed alpha."), Some("task-alpha"));
+    assert_eq!(inside("It printed beta."), Some("task-beta"));
+    let ran = turn.iter().position(
+        |event| matches!(event, Event::Update(Update::Within { update, .. }) if matches!(&**update, Update::ToolCall { .. })),
+    );
+    let ended = turn.iter().position(|event| left_running(event).is_some_and(|left| left.3 == "completed"));
+    assert!(ran < ended, "they ran before they ended: {turn:?}");
+    for own in ["started", "Both finished: alpha and beta."] {
+        assert!(turn.iter().any(|event| matches!(event, Event::Update(Update::AgentText(text)) if text == own)), "{own}");
+    }
+    agent.send(Command::Stop);
+}
+
+/// A shell Copilot detached ends when its event says so, which gives no
+/// exit code: the read Copilot makes of it next does. Its turn of its own
+/// about it ends when Copilot says its session is idle.
+#[tokio::test]
+async fn copilot_s_detached_shell_ends_when_its_event_says_so() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (agent, mut events) = copilot(dir.path()).await;
+    assert!(agent.send(prompt("Copilot detached")));
+    let turn = until(&mut events, |event| matches!(event, Event::TurnEnded { .. })).await;
+    assert_eq!(turn.iter().filter_map(left_running).collect::<Vec<_>>(), [("shell-1", "0", "background", "running")]);
+    let own = until(&mut events, |event| matches!(event, Event::Settled)).await;
+    assert_eq!(
+        own.iter().filter_map(left_running).collect::<Vec<_>>(),
+        [("shell-1", "0", "background", "completed"), ("shell-1", "0", "background", "failed")],
+        "{own:?}"
+    );
+    assert!(left_running(&own[0]).is_some(), "told before Copilot reads it: {own:?}");
+    assert!(
+        own.iter()
+            .any(|event| matches!(event, Event::Update(Update::AgentText(text)) if text.contains("failed with exit code 2")))
+    );
+    agent.send(Command::Stop);
+}

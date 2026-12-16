@@ -337,6 +337,13 @@ mod tests {
         let (moved, newer) = (b"moved".as_slice(), b"newer".as_slice());
         legacy.put(moved).await.expect("stores");
         legacy.put(newer).await.expect("stores");
+        // Written well before the store's own: a file's time can be a few
+        // milliseconds ahead of the clock read just after, under load.
+        let long_ago = SystemTime::now() - Duration::from_secs(60);
+        for kept in [moved, newer] {
+            let (path, _) = crate::blobs::stored_for_tests(legacy.root(), BlobStore::hash(kept)).expect("a file");
+            std::fs::File::options().write(true).open(path).and_then(|file| file.set_modified(long_ago)).expect("ages");
+        }
         let written = legacy.list().await.expect("lists");
         let store = store(dir.path()).await;
         assert_eq!(store.file_states().read(BlobStore::hash(moved)).expect("read from files/"), moved);
@@ -349,7 +356,7 @@ mod tests {
         let time = |hash| listed.iter().find(|(stored, _)| *stored == hash).map(|(_, time)| *time).expect("listed");
         let was = written.iter().find(|(hash, _)| *hash == BlobStore::hash(moved)).map(|(_, time)| *time).expect("listed");
         assert_eq!(millis(time(BlobStore::hash(moved))), millis(was), "it keeps when it was written");
-        assert!(time(BlobStore::hash(newer)) >= was, "a state stored since keeps its own time");
+        assert!(time(BlobStore::hash(newer)) > was, "a state stored since keeps its own time");
         assert_eq!(store.move_in_file_states().await.expect("nothing left"), 0);
     }
 }

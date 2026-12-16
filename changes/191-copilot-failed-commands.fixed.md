@@ -1,0 +1,1 @@
+- A command GitHub Copilot ran that exited with an error shows as failed, with its exit code, in threads recorded already too. Copilot doesn't mark such a result an error, so it showed as having gone well.

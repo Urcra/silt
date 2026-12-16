@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { DiffStat, DiffStatsPage } from '../api'
-import { FilesByStats } from './StatDiff'
+import { FilesByStats, PendingFiles } from './StatDiff'
 
 beforeEach(() => {
   // jsdom lays nothing out: a view is 400 px tall and a row 30, so the list draws the rows that fit in one.
@@ -142,4 +142,18 @@ test('a filter that matches none says so', async () => {
     </QueryClientProvider>,
   )
   expect(await screen.findByText('No files match “nothing.rs”.')).toBeInTheDocument()
+})
+
+test('a diff read whole lists its files from their stats while their lines are on their way', () => {
+  const stats: DiffStat[] = [
+    { path: 'src/new.rs', old_path: 'src/old.rs', added: 2, removed: 1, binary: false, size: 120 },
+    { path: 'README.md', old_path: null, added: 40, removed: 0, binary: false, size: 900 },
+  ]
+  render(<PendingFiles stats={stats} />)
+  const pending = screen.getByTestId('diff-pending')
+  expect(pending).toHaveAttribute('aria-busy', 'true')
+  expect(screen.getByText('src/new.rs')).toBeInTheDocument()
+  expect(screen.getByText('renamed from src/old.rs')).toBeInTheDocument()
+  expect(screen.getByText('README.md')).toBeInTheDocument()
+  expect(pending.querySelectorAll('section')).toHaveLength(2)
 })

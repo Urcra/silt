@@ -1,0 +1,27 @@
+# groma labels pull requests and keeps one summary comment on each
+# (.github/workflows/groma-analyze.yml, groma-publish.yml). Each list
+# replaces groma's default, which is repeated first. Run `groma dry-run`
+# to see what a branch would get.
+schema_version = 1
+
+[paths]
+# Lockfiles, and the files a command writes (CLAUDE.md, Generated files).
+ignore_for_size = [
+    "**/Cargo.lock",
+    "**/pnpm-lock.yaml",
+    ".sqlx/**",
+    "web/src/api.generated.ts",
+    "web/src/frame.generated.ts",
+    "docs/reference/cli.md",
+    "docs/reference/theme.schema.json",
+    "web/e2e/**/*.png",
+]
+tests = [
+    "**/tests/**",
+    "**/tests.rs",
+    "web/e2e/**",
+    "web/**/*.test.ts",
+    "web/**/*.test.tsx",
+]
+docs = ["docs/**", "**/*.md", "changes/**"]
+tooling = ["scripts/**", "justfile", "web/scripts/**", ".github/scripts/**"]

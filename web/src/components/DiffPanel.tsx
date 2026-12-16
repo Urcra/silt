@@ -9,13 +9,13 @@ import { message } from '../query'
 import { keptView } from '../reviewView'
 import { itemOf, useReview } from '../review'
 import { useActions } from '../shortcuts'
-import { useThreadDiff } from '../threadDiff'
+import { FILES_PAGE, useThreadDiff } from '../threadDiff'
 import { Button, Counts, Icon, Input, Popover, Select, Skeleton, Tabs, buttonClass, cx } from '../ui'
 import { type DiffLayout, DiffView } from './DiffView'
 import { useTextSettings } from '../text'
 import { FinishReview } from './FinishReview'
 import { OutdatedDrafts } from './OutdatedDrafts'
-import { FilesByStats } from './StatDiff'
+import { FilesByStats, PendingFiles } from './StatDiff'
 
 const LAYOUTS: { id: DiffLayout; label: string }[] = [
   { id: 'unified', label: 'Unified' },
@@ -205,7 +205,8 @@ export const DiffPanel = memo(function DiffPanel({
         </p>
       )}
       {error && <p className="text-sm text-danger">{message(error)}</p>}
-      {drawing && <Skeleton className="h-32" />}
+      {served && stats.isPending && <Skeleton className="h-32" />}
+      {served && whole && diff.isPending && stats.data && <PendingFiles stats={stats.data.stats.slice(0, FILES_PAGE)} />}
       <HiddenNote hidden={of} />
       {whole === false && <FilesByStats thread={thread} of={of} commenting={commenting} />}
       {whole && text !== undefined && (
