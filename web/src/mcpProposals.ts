@@ -18,6 +18,12 @@ export function proposedInCall(call: HistoryEntry): ProposedServer | null {
   }
 }
 
+/** What a `silt_mcp_add` call's step says of the server: its name, and its URL or command line. */
+export function proposedLine(proposed: ProposedServer): string {
+  const target = proposed.url ?? [proposed.command ?? '', ...(proposed.args ?? [])].join(' ').trim()
+  return target ? `${proposed.name} · ${target}` : proposed.name
+}
+
 /** The proposal a call made: the first of its name kept after it, or else the last of its name. */
 export function proposalOfCall(proposals: McpProposal[], call: HistoryEntry): McpProposal | undefined {
   const proposed = proposedInCall(call)

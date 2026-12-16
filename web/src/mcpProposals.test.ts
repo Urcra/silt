@@ -1,6 +1,21 @@
 import { expect, test } from 'vitest'
 import type { HistoryEntry, McpProposal } from './api'
-import { addServerLink, needsLine, proposalOfCall, proposedInCall, restartedWith, signsInWith, targetOf } from './mcpProposals'
+import {
+  addServerLink,
+  needsLine,
+  proposalOfCall,
+  proposedInCall,
+  proposedLine,
+  restartedWith,
+  signsInWith,
+  targetOf,
+} from './mcpProposals'
+
+test('a proposed server is named with its URL or command line', () => {
+  expect(proposedLine({ name: 'linear', url: 'https://mcp.linear.app/mcp' })).toBe('linear · https://mcp.linear.app/mcp')
+  expect(proposedLine({ name: 'fetch', command: 'uvx', args: ['mcp-server-fetch'] })).toBe('fetch · uvx mcp-server-fetch')
+  expect(proposedLine({ name: 'bare' })).toBe('bare')
+})
 
 test('the notice Silt resumes an agent with after adding servers names them, and no other notice does', () => {
   expect(

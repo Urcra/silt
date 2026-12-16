@@ -9,6 +9,7 @@ import {
   needsLine,
   proposalOfCall,
   proposedInCall,
+  proposedLine,
   serverLink,
   settled,
   signsInWith,
@@ -241,17 +242,13 @@ export function ProposedServerStep({ step, thread }: { step: ToolStep; thread: s
   const proposals = useMcpProposals(thread)
   const proposal = step.call ? proposalOfCall(proposals.data ?? [], step.call) : undefined
   const proposed = step.call ? proposedInCall(step.call) : null
-  const target = proposed ? (proposed.url ?? [proposed.command ?? '', ...(proposed.args ?? [])].join(' ').trim()) : ''
   return (
     <div className="flex flex-col gap-2">
       {proposed ? (
         <span className="flex min-w-0 items-center gap-1.5 font-mono text-xs text-fg-2" title={step.call?.text}>
           <Icon name="plug" className="shrink-0" />
           <span className="shrink-0">silt_mcp_add</span>
-          <span className="min-w-0 truncate text-fg-3">
-            {proposed.name}
-            {target && ` · ${target}`}
-          </span>
+          <span className="min-w-0 truncate text-fg-3">{proposedLine(proposed)}</span>
         </span>
       ) : (
         <StepRow step={step} />
