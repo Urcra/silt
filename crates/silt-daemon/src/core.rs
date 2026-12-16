@@ -900,7 +900,12 @@ impl Core {
             // The agent's side holds a checkout to know where it is, not
             // what's recorded of it.
             let entries = if files { stored_entries(&core.store, record.id).await? } else { BTreeMap::new() };
-            core.start_checkout(record, entries)?;
+            // One that can't be held, as a folder left without its git,
+            // mustn't keep the daemon from starting.
+            let (id, path) = (record.id, record.path.clone());
+            if let Err(error) = core.start_checkout(record, entries) {
+                warn!(%error, checkout = %id, path = %path.display(), "could not take on a checkout; passing it over");
+            }
         }
         if files {
             steps.then("parked_writes");

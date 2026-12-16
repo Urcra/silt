@@ -116,7 +116,10 @@ impl Core {
             let ours = self.threads.get(&record.thread).is_some_and(|thread| thread.family == family_id);
             if ours && record.path.exists() {
                 let entries = stored_entries(&self.store, record.id).await?;
-                self.start_checkout(record, entries)?;
+                let id = record.id;
+                if let Err(error) = self.start_checkout(record, entries) {
+                    tracing::warn!(%error, checkout = %id, "could not take on one of the family's checkouts");
+                }
             }
         }
         let state = self.store.sync_state(family_id).await?;
