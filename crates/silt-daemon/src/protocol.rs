@@ -4253,6 +4253,7 @@ mod tests {
             crate::plugins::updates::GitUpdate::decl(&config),
             crate::plugins::install::Preview::decl(&config),
             silt_plugin::Manifest::decl(&config),
+            silt_plugin::PluginKind::decl(&config),
             silt_plugin::Build::decl(&config),
             silt_plugin::Capability::decl(&config),
             silt_plugin::ActionSpec::decl(&config),
