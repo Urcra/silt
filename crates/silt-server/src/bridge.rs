@@ -97,38 +97,59 @@ async fn sync_family(server: &Server, family: FamilyId) -> Result<(), BridgeErro
         if !shown.contains(&thread) {
             continue;
         }
-        let Some((host, path)) = forge::split_repo(&row.repo) else {
-            continue;
-        };
-        let Some(config) = server.config().forges.iter().find(|forge| forge.host.eq_ignore_ascii_case(host)) else {
-            continue;
-        };
-        // Only the thread's own commits: a fork that hasn't committed would
-        // otherwise take its source's branch and comment on its pull request.
-        let own = |delta: &&Delta| delta.thread == thread && seen.contains(delta.span.first());
+        let comment = comment_of(&log, thread, &shown, &link);
+        for (repo, branch) in pull_request_branches(&log, thread, &seen, &row.repo) {
+            let Some((host, path)) = forge::split_repo(&repo) else {
+                continue;
+            };
+            let Some(config) = server.config().forges.iter().find(|forge| forge.host.eq_ignore_ascii_case(host)) else {
+                continue;
+            };
+            let api = Api {
+                kind: config.kind,
+                base: config
+                    .api_url
+                    .clone()
+                    .unwrap_or_else(|| forge::default_api(config.kind, host))
+                    .trim_end_matches('/')
+                    .to_owned(),
+                path: path.to_owned(),
+            };
+            if let Err(error) = post(server, config, &api, &branch, &comment).await {
+                warn!(error, thread = %thread, host, "could not comment on the thread's pull request");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each repository whose pull request from the thread's branch gets the
+/// thread's comment, with that branch: the project's own, or each member's
+/// of a multi-repo project, which forges know only one by one (ADR 0225).
+/// Only the thread's own commits count: a fork that hasn't committed would
+/// otherwise take its source's branch and comment on its pull request.
+fn pull_request_branches(log: &[Delta], thread: ThreadId, seen: &silt_crdt::VersionVector, project: &str) -> Vec<(String, String)> {
+    let own = |delta: &&Delta| delta.thread == thread && seen.contains(delta.span.first());
+    if !silt_types::is_multi(project) {
         let branch = log.iter().rev().filter(own).find_map(|delta| match &delta.op {
             Op::Git(GitOp::Committed { branch, .. } | GitOp::Genesis { branch, .. }) => branch.clone(),
             _ => None,
         });
-        let Some(branch) = branch else {
-            continue;
-        };
-        let comment = comment_of(&log, thread, &shown, &link);
-        let api = Api {
-            kind: config.kind,
-            base: config
-                .api_url
-                .clone()
-                .unwrap_or_else(|| forge::default_api(config.kind, host))
-                .trim_end_matches('/')
-                .to_owned(),
-            path: path.to_owned(),
-        };
-        if let Err(error) = post(server, config, &api, &branch, &comment).await {
-            warn!(error, thread = %thread, host, "could not comment on the thread's pull request");
-        }
+        return branch.map(|branch| vec![(project.to_owned(), branch)]).unwrap_or_default();
     }
-    Ok(())
+    let members = log.iter().filter(|delta| seen.contains(delta.span.first())).filter_map(|delta| match &delta.op {
+        Op::Git(GitOp::MemberGenesis { member, source, .. }) => Some((member.clone(), source.clone())),
+        _ => None,
+    });
+    members
+        .filter_map(|(member, source)| {
+            let branch = log.iter().rev().filter(own).find_map(|delta| match &delta.op {
+                Op::Git(GitOp::MemberCommitted { member: of, branch, .. }) if *of == member => branch.clone(),
+                _ => None,
+            })?;
+            Some((source, branch))
+        })
+        .collect()
 }
 
 /// What the comment on `thread`'s pull request says, naming only what
@@ -241,5 +262,40 @@ fn call_name(method: Method) -> &'static str {
         Method::Post => "POST",
         Method::Patch => "PATCH",
         Method::Put => "PUT",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silt_log::{Author, Family};
+    use silt_types::{ActorId, GitOid, MemberPath};
+
+    use super::*;
+
+    #[test]
+    fn a_multi_repo_threads_comment_goes_to_each_member_it_committed_in() {
+        let (thread, fork) = (ThreadId(1), ThreadId(2));
+        let mut family = Family::new();
+        let member = |name: &str| MemberPath::new(name).expect("valid");
+        let mut write = |family: &mut Family, thread: ThreadId, op: GitOp| {
+            let delta = family.delta(ActorId(1), thread, Author::User, 0, family.thread_head(thread), Op::Git(op));
+            family.apply(delta, &mut std::collections::HashMap::new()).expect("applies");
+        };
+        for (name, source) in [("api", "github.com/acme/api"), ("web", "github.com/acme/web")] {
+            let genesis = GitOp::MemberGenesis {
+                member: member(name),
+                source: source.into(),
+                commit: GitOid([1; 20]),
+                branch: Some("main".into()),
+                subfolder: None,
+            };
+            write(&mut family, thread, genesis);
+        }
+        write(&mut family, thread, GitOp::MemberCommitted { member: member("api"), commit: GitOid([2; 20]), branch: Some("silt/pay".into()) });
+        let seen = |family: &Family, thread| family.graph().version_vector(&family.thread_head(thread));
+        let branches = pull_request_branches(family.log(), thread, &seen(&family, thread), "silt:multi/0123456789abcdef0123456789abcdef");
+        assert_eq!(branches, [("github.com/acme/api".to_owned(), "silt/pay".to_owned())], "web has no commit of the thread's");
+        let none = pull_request_branches(family.log(), fork, &seen(&family, fork), "silt:multi/0123456789abcdef0123456789abcdef");
+        assert!(none.is_empty(), "a fork that hasn't committed comments nowhere");
     }
 }

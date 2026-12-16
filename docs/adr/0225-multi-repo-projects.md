@@ -63,11 +63,11 @@ Starting a second Local thread where any member's clone has an agent working say
 **The sandbox** mounts what each member's link points to as a writable extra folder, through the checks ADR 0102 gives every folder, so git's config and hooks in it stay read-only: a repository member's whole clone, and only the folder a subfolder member shows. A managed checkout's git directory and the objects it borrows are mounted the same way. A subfolder member's repository is above its folder, so git doesn't run in it inside the sandbox.
 
 ### Git
-**Commits go to each member's own repository.** A thread's branch keeps one name in every member it commits in. Notes are written in the member that has the commit, with its own paths (ADR 0042).
+**Commits go to each member's own repository.** A thread's branch keeps one name in every member it commits in. Git notes for a member's commits, written in the member's repository with its own paths (ADR 0042), are left for later: notes are off unless a project turns them on.
 
-**The server's mirror** stays one bare repository per family (ADR 0009), with a ref per thread and member, `refs/silt/threads/<thread>/<member>`. Members' histories are unrelated in it, which git doesn't mind.
+**A member's commits travel as bundles.** Each new commit of a member is recorded as `MemberCommitted`, and what its origin lacks as a `MemberBundle`, which a machine continuing the thread fetches into its own clone of the member. The server's mirror stays one bare repository per family, for the project folder's own refs (ADR 0009).
 
-**Forge pull requests are one per repository,** since forges have nothing wider. The bridge posts its comment on each member's pull request from the thread's branch, and the comment lists the other members' pull requests beside the thread's summary.
+**Forge pull requests are one per repository,** since forges have nothing wider. The bridge posts the thread's comment on each member's pull request from the branch the thread committed on in that member, and the comment links the thread, which shows them all.
 
 ### The server
 **Every member must be in one org, one workspace, and the project's home server.** Making the project refuses otherwise, and says which member doesn't fit. Registering a thread checks the org's claim for each repository member (`takes_thread`), not just one.
@@ -96,3 +96,4 @@ Folder grants (ADR 0102) stay for what an agent reads beside its work, such as a
 - A subfolder member's commits touch only that subfolder. Another thread's uncommitted edits elsewhere in the same clone aren't this thread's, as with any Local thread.
 - The web UI groups a thread's Changes, a merge request and review by member, as the mockups on #952 show: the project picker's New tab chooses between one folder and several repositories, the sidebar marks a multi-repo project and names its members, and Settings › Projects lists the members as a table.
 - Cloud threads for multi-repo projects wait for a cloud mode that takes several repositories.
+- Watching a member's folder between turns is left for later: a person's edits there are recorded at the next rescan, as a turn starts, rather than as they're made.
