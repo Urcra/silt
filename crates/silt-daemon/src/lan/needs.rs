@@ -328,6 +328,8 @@ impl Request {
             | Self::AddClone { .. }
             | Self::CloneProject { .. }
             | Self::NewProject { .. }
+            | Self::MakeMultiProject { .. }
+            | Self::SetMultiMembers(_)
             | Self::Subfolders { .. }
             | Self::RunRules { .. }
             | Self::SetWorkspaces { .. }

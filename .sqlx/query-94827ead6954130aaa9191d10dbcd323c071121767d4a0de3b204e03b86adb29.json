@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM multi_members WHERE project = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "94827ead6954130aaa9191d10dbcd323c071121767d4a0de3b204e03b86adb29"
+}

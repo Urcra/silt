@@ -1562,6 +1562,15 @@ pub enum Request {
     NewProject {
         path: PathBuf,
     },
+    /// Makes a multi-repo project in the new folder `folder` from members
+    /// on this machine (ADR 0225).
+    MakeMultiProject {
+        name: String,
+        folder: PathBuf,
+        members: Vec<silt_proto::project::Member>,
+    },
+    /// Changes a multi-repo project's name and members.
+    SetMultiMembers(silt_proto::project::SetMembers),
     /// The folders in `dir`, for completing a path as it's typed.
     Subfolders {
         dir: PathBuf,

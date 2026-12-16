@@ -228,6 +228,8 @@ pub enum Event {
     NotesSettings {
         server: String,
         projects: Vec<(String, silt_proto::GitNotes)>,
+        /// Its multi-repo projects, with their members (ADR 0225).
+        multi: Vec<silt_proto::ProjectInfo>,
     },
 }
 
@@ -364,6 +366,8 @@ pub struct Core {
     /// Clones this machine knows by repository, for projecting families
     /// that started elsewhere.
     pub(crate) clones: HashMap<String, PathBuf>,
+    /// The multi-repo projects this machine knows, by key (ADR 0225).
+    pub(crate) multi_projects: std::collections::BTreeMap<String, silt_store::MultiProjectRecord>,
     /// The cloud sessions started here, newest last (ADR 0040).
     pub(crate) cloud_launches: Vec<crate::protocol::CloudLaunch>,
     /// Families whose next pull waits until then, after a delta that
@@ -847,6 +851,8 @@ impl Core {
             .into_iter()
             .filter(|(_, path)| path.join(".git").exists() || silt_git::is_recorded_folder(path))
             .collect();
+        core.multi_projects =
+            core.store.multi_projects().await?.into_iter().map(|record| (record.project.clone(), record)).collect();
         steps.then("homes");
         core.homes =
             core.store.family_homes().await?.into_iter().map(|(family, home)| (family, Home::from_stored(home))).collect();
@@ -1127,6 +1133,7 @@ impl Core {
             collaborators,
             visibility: HashMap::new(),
             clones: HashMap::new(),
+            multi_projects: std::collections::BTreeMap::new(),
             cloud_launches: Vec::new(),
             pull_paused: HashMap::new(),
             acp: HashMap::new(),
@@ -2320,6 +2327,10 @@ impl Core {
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),
+            Request::MakeMultiProject { name, folder, members } => {
+                return answer_later(reply, self.make_multi_project(&name, &folder, members).await);
+            }
+            Request::SetMultiMembers(set) => return answer_later(reply, self.set_multi_members(set).await),
             Request::Subfolders { dir } => return answer_later(reply, Ok(crate::projects::subfolders(dir))),
             Request::CloneProject { url, path } => return answer_later(reply, self.clone_project(&url, &path)),
             Request::ProjectHome { repo, home } => to_response(self.set_project_home(&repo, &home).await),

@@ -2609,7 +2609,7 @@ async fn projects(State(server): State<Server>, Extension(browser): Extension<Br
                     workspace: None,
                     workspace_why: None,
                     no_git: false,
-                    members: Vec::new(),
+                    members: info.members,
                 }
             })
             .collect(),

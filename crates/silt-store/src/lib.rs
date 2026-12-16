@@ -9,6 +9,7 @@ mod folder_dirs;
 mod folder_files;
 mod histories;
 mod history_rows;
+mod multi;
 mod named;
 mod not_kept;
 mod packed;
@@ -42,6 +43,7 @@ pub use histories::StoredHistory;
 pub use history_rows::{
     HistoryBatch, HistoryRewind, HistoryRow, HistoryRowsAsked, HistoryRowsPage, HistoryThreadRow, HistoryTurnRow,
 };
+pub use multi::{MemberRecord, MultiProjectRecord};
 pub use named::Naming;
 pub use not_kept::NotKeptNote;
 pub use plugin_calls::{GrantRecord, PluginCallRecord};

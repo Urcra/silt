@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT project, path, kind, source, subfolder, fixed AS \"fixed: bool\"\n            FROM multi_members ORDER BY project, position",
+  "describe": {
+    "columns": [
+      {
+        "name": "project",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "multi_members",
+            "name": "project"
+          }
+        }
+      },
+      {
+        "name": "path",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "multi_members",
+            "name": "path"
+          }
+        }
+      },
+      {
+        "name": "kind",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "multi_members",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "source",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "multi_members",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "subfolder",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "multi_members",
+            "name": "subfolder"
+          }
+        }
+      },
+      {
+        "name": "fixed: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "multi_members",
+            "name": "fixed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "850021b29984da3f8ea93317300ed3c11f724559a4185248ba77e9e5194c7588"
+}

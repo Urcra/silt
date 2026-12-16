@@ -76,6 +76,7 @@ impl Core {
             project.no_git =
                 project.clone.as_deref().is_some_and(|clone| !clone.join(".git").exists() && silt_git::is_recorded_folder(clone));
         }
+        projects.extend(self.local_multi_projects());
         projects.sort_by(|a, b| a.name.cmp(&b.name));
         projects
     }
@@ -376,7 +377,7 @@ impl Core {
     }
 }
 
-fn project(repo: &str) -> Project {
+pub(crate) fn project(repo: &str) -> Project {
     Project {
         repo: repo.to_owned(),
         name: project_name(repo),
@@ -414,7 +415,7 @@ fn check_clone_target(url: &str, path: &Path) -> Result<(), CoreError> {
 
 /// Where a new folder may go: an absolute path whose parent exists, not over
 /// something already there.
-fn check_new_folder(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn check_new_folder(path: &Path) -> Result<(), CoreError> {
     if !path.is_absolute() {
         return Err(CoreError::Invalid("give the folder an absolute path".into()));
     }
@@ -476,7 +477,11 @@ fn merged(servers: Vec<(String, Vec<ProjectInfo>)>, local: Vec<Project>) -> Vec<
                 workspace: None,
                 workspace_why: None,
                 no_git: false,
-                members: Vec::new(),
+                members: if info.members.is_empty() {
+                    mine.map(|mine| mine.members.clone()).unwrap_or_default()
+                } else {
+                    info.members
+                },
             });
         }
     }
