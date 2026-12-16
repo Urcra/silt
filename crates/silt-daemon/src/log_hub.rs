@@ -108,14 +108,14 @@ struct State {
     /// Whether any family's log grew since [`LogHub::grew`] was last asked:
     /// what syncs it has something to push (#780).
     grew: bool,
-    /// Told of each family a commit grew or replaced: the history rows,
-    /// which take it in (ADR 0214).
-    grown_to: Option<mpsc::UnboundedSender<FamilyId>>,
+    /// Told of each family a commit grew or replaced: background indexers such
+    /// as history_rows (ADR 0214) and usage_rows (ADR 0223).
+    grown_to: Vec<mpsc::UnboundedSender<FamilyId>>,
 }
 
 impl State {
     fn tell_grown(&self, family: FamilyId) {
-        if let Some(grown_to) = &self.grown_to {
+        for grown_to in &self.grown_to {
             let _ = grown_to.send(family);
         }
     }
@@ -140,7 +140,7 @@ impl LogHub {
     }
 
     pub(crate) async fn tell_grown(&self, to: mpsc::UnboundedSender<FamilyId>) {
-        self.0.state.lock().await.grown_to = Some(to);
+        self.0.state.lock().await.grown_to.push(to);
     }
 
     /// Starts from what the store holds now: whoever loads a family after

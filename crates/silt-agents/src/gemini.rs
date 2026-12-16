@@ -223,6 +223,8 @@ struct Seen {
     thoughts: usize,
     calls: HashSet<String>,
     stopped: bool,
+    #[serde(default)]
+    usage_total: u64,
 }
 
 /// Folds a session file's records.
@@ -341,6 +343,32 @@ impl GeminiReader {
                 // only once they ran, so a reply without calls ends the turn
                 // only once its tokens, which come at the end, are counted.
                 let requests_tools = !calls.is_empty() || parts(content).iter().any(|part| part.get("functionCall").is_some());
+                if let Some(tokens) = value.get("tokens").filter(|t| t.is_object()) {
+                    let count = |key: &str| tokens.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    let raw_input = count("input");
+                    let cached = count("cached");
+                    let tool = count("tool");
+                    let uncached_input = raw_input.saturating_sub(cached).saturating_add(tool);
+                    let thoughts = count("thoughts");
+                    let output = count("output").saturating_add(thoughts);
+                    let sum = uncached_input.saturating_add(cached).saturating_add(output);
+                    if sum > 0 && sum != seen.usage_total {
+                        seen.usage_total = sum;
+                        let model = value.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned);
+                        read.entries.push(Entry::Usage {
+                            message: id.to_owned(),
+                            input: uncached_input,
+                            output,
+                            cache_read: cached,
+                            cache_write: 0,
+                            cache_write_1h: 0,
+                            reasoning: thoughts,
+                            model,
+                            cost_micros: None,
+                            local: false,
+                        });
+                    }
+                }
                 if seen.text && !requests_tools && value.get("tokens").is_some() && !seen.stopped {
                     seen.stopped = true;
                     read.marks.push(Mark::Stopped);

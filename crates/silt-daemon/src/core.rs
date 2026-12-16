@@ -366,6 +366,9 @@ pub struct Core {
     pub(crate) clones: HashMap<String, PathBuf>,
     /// The cloud sessions started here, newest last (ADR 0040).
     pub(crate) cloud_launches: Vec<crate::protocol::CloudLaunch>,
+    /// The Codex Cloud threads whose turn a `codex` this daemon runs is
+    /// streaming, by id (ADR 0218).
+    pub(crate) cloud_turns: crate::cloud::CloudTurns,
     /// Families whose next pull waits until then, after a delta that
     /// couldn't apply yet, and how long they waited this time.
     pub(crate) pull_paused: HashMap<FamilyId, (Instant, Duration)>,
@@ -574,6 +577,8 @@ pub struct Core {
     pub(crate) agent_runs: HashMap<ThreadId, silt_store::AgentRunRecord>,
     /// Agents asking other agents (ADR 0120).
     pub(crate) asks: crate::asks::Asks,
+    /// Agents' calls to vendors' clouds (ADR 0217).
+    pub(crate) cloud_calls: crate::cloud_calls::CloudCalls,
     /// Deep research runs on this machine (ADR 0164).
     pub(crate) research: crate::research::ResearchState,
     /// The judges threads chose for Auto's check (ADR 0132).
@@ -613,6 +618,9 @@ pub struct Core {
     /// Threads' histories kept as rows, which a page reads without the
     /// family (ADR 0214): the daemon's agent's side only.
     pub(crate) history_rows: Option<crate::history_rows::HistoryRows>,
+    /// Per-message token usage rows kept in SQLite for fast Usage analytics
+    /// without loading full families (ADR 0223): agent's side only.
+    pub(crate) usage_rows: Option<crate::usage_rows::UsageRows>,
     /// The comments of each family being loaded, read with its histories
     /// from its snapshot before it's decoded (#843); let go of once it's
     /// held.
@@ -1131,6 +1139,7 @@ impl Core {
             visibility: HashMap::new(),
             clones: HashMap::new(),
             cloud_launches: Vec::new(),
+            cloud_turns: crate::cloud::CloudTurns::default(),
             pull_paused: HashMap::new(),
             acp: HashMap::new(),
             events,
@@ -1223,6 +1232,7 @@ impl Core {
             listing,
             agent_runs: HashMap::new(),
             asks: crate::asks::Asks::load(data_dir),
+            cloud_calls: crate::cloud_calls::CloudCalls::load(data_dir),
             research: crate::research::ResearchState::load(data_dir),
             judges: crate::judges::Judges::load(data_dir),
             summary_folds: Mutex::new(HashMap::new()),
@@ -1239,6 +1249,7 @@ impl Core {
             draining: HashSet::new(),
             history_cache: Mutex::default(),
             history_rows: None,
+            usage_rows: None,
             early_comments: HashMap::new(),
             views,
             ahead_later: std::collections::VecDeque::new(),
@@ -1267,16 +1278,19 @@ impl Core {
             let rows = crate::history_rows::HistoryRows::start(core.store.clone());
             core.log.tell_grown(rows.grew_sender()).await;
             core.history_rows = Some(rows);
+            let usage = crate::usage_rows::UsageRows::start(core.store.clone());
+            core.log.tell_grown(usage.grew_sender()).await;
+            core.usage_rows = Some(usage);
         }
         Ok(core)
     }
 
-    /// Has the families whose history rows are behind their deltas taken in,
-    /// the most recently active first.
+    /// Has the families whose history and usage rows are behind their deltas
+    /// taken in, the most recently active first.
     pub(crate) fn take_in_history_rows(&self) {
-        let Some(rows) = &self.history_rows else {
+        if self.history_rows.is_none() && self.usage_rows.is_none() {
             return;
-        };
+        }
         let mut families: HashMap<FamilyId, i64> = HashMap::new();
         for record in self.threads.values() {
             let active = self
@@ -1290,7 +1304,13 @@ impl Core {
         }
         let mut ordered: Vec<(FamilyId, i64)> = families.into_iter().collect();
         ordered.sort_by_key(|(_, active)| std::cmp::Reverse(*active));
-        rows.take_in_behind(ordered.into_iter().map(|(family, _)| family).collect());
+        let ordered: Vec<FamilyId> = ordered.into_iter().map(|(family, _)| family).collect();
+        if let Some(rows) = &self.history_rows {
+            rows.take_in_behind(ordered.clone());
+        }
+        if let Some(usage) = &self.usage_rows {
+            usage.take_in_behind(ordered);
+        }
     }
 
     /// What `silt status` and the page's status read: the servers signed
@@ -1431,6 +1451,16 @@ impl Core {
                 // An agent the web UI runs asks for its own thread only.
                 match self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread)) {
                     Ok(thread) => self.ask_request(Some(thread), *asking, reply).await,
+                    Err(error) => {
+                        let _ = reply.send(to_response::<()>(Err(error)));
+                    }
+                }
+                return;
+            }
+            if let Request::Cloud { .. } | Request::CloudFollow { .. } | Request::CloudWait { .. } = &*asking {
+                // An agent the web UI runs calls for its own thread only.
+                match self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread)) {
+                    Ok(thread) => self.cloud_request(thread, *asking, reply).await,
                     Err(error) => {
                         let _ = reply.send(to_response::<()>(Err(error)));
                     }
@@ -1630,6 +1660,16 @@ impl Core {
             }
             return;
         }
+        if let Request::Cloud { thread, .. } | Request::CloudFollow { thread, .. } | Request::CloudWait { thread, .. } = &request
+        {
+            match self.find_thread(thread) {
+                Ok(thread) => self.cloud_request(thread, request, reply).await,
+                Err(error) => {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
+            }
+            return;
+        }
         if let Request::Escalate { thread, call, why } = &request {
             match self.find_thread(thread) {
                 Ok(thread) => self.escalate(thread, call, why, reply).await,
@@ -1657,6 +1697,11 @@ impl Core {
                 Err(error) => Response::error(error),
             },
             Request::Asks => Response::ok(self.asks_view()),
+            Request::Cloud { .. } | Request::CloudFollow { .. } | Request::CloudWait { .. } => {
+                Response::error("a cloud call is answered above")
+            }
+            Request::CloudAnswer { id, allow, words } => to_response(self.cloud_answer(&id, allow, words.as_deref()).await),
+            Request::CloudCalls => Response::ok(self.cloud_calls_view()),
             Request::ResearchList
             | Request::ResearchStart { .. }
             | Request::ResearchMcpStart { .. }
@@ -2305,12 +2350,47 @@ impl Core {
                 let off = crate::network::allowed(&self.data_dir).no_plan_usage();
                 return answer_later(reply, Ok(async move { usage.of(&agent, cwd.as_deref(), off, refresh).await }));
             }
+            Request::UsageOverview {
+                since_ms,
+                until_ms,
+                tz_offset_minutes,
+                resolution,
+                workspace,
+                project,
+                agent,
+                include_subagents,
+            } => {
+                return answer_later(
+                    reply,
+                    Ok(self.usage_overview(crate::usage_analytics::UsageOverviewParams {
+                        since_ms,
+                        until_ms,
+                        tz_offset_minutes,
+                        resolution,
+                        workspace,
+                        project,
+                        agent,
+                        include_subagents,
+                    })),
+                );
+            }
+            Request::ThreadUsage { thread } => return answer_later(reply, self.thread_usage(&thread)),
+            Request::UsagePrices => return answer_later(reply, Ok(self.usage_prices())),
+            Request::SetUsagePrices { overrides } => return answer_later(reply, Ok(self.set_usage_prices(overrides))),
             Request::AcpStart { thread, clone, agent, options } => {
                 to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, options).await)
             }
             Request::DesignStart(start) => to_response(self.design_start(start).await),
             Request::Branches { clone } => to_response(self.branches(&clone)),
-            Request::CloudStart { clone, task } => return answer_later(reply, self.cloud_start(&clone, &task)),
+            Request::CloudStart { clone, task, agent, environment } => {
+                return answer_later(reply, self.cloud_start(&clone, &task, agent.as_deref(), environment.as_deref()));
+            }
+            Request::CloudThreadStarted { clone, session_id, transcript } => {
+                to_response(self.cloud_thread_started(&clone, &session_id, transcript).await)
+            }
+            Request::AntigravityRemoteStart { clone, task, project, new_project } => {
+                return answer_later(reply, self.antigravity_remote_start(&clone, &task, project.as_deref(), new_project));
+            }
             Request::CloudLaunched { launch } => {
                 self.cloud_launched(launch);
                 Response::ok(())

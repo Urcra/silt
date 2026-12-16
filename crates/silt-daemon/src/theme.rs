@@ -162,7 +162,10 @@ pub fn entries(data_dir: &Path) -> (Vec<ThemeEntry>, Vec<ThemeProblem>) {
 pub fn font(data_dir: &Path, id: &str, file: &str) -> Option<(Vec<u8>, &'static str)> {
     let file = FontFile::parse(file)?;
     let (entries, _) = entries(data_dir);
-    let entry = entries.iter().find(|entry| entry.theme.id.as_str() == id && entry.source != ThemeSource::Bundled)?;
+    let entry = entries.iter().find(|entry| entry.theme.id.as_str() == id)?;
+    if entry.source == ThemeSource::Bundled {
+        return silt_theme::bundled_font(id, &file).map(|bytes| (bytes.to_vec(), file.format().media_type()));
+    }
     entry.theme.fonts.faces.iter().find(|face| face.file == file)?;
     let source = sources(data_dir).into_iter().find(|source| source.label() == entry.file.as_deref().unwrap_or_default())?;
     let path = font_path(source.root.as_deref()?, &file)?;
@@ -171,19 +174,43 @@ pub fn font(data_dir: &Path, id: &str, file: &str) -> Option<(Vec<u8>, &'static 
     Some((bytes, format.media_type()))
 }
 
-/// The file or folder the person's theme `id` is in.
-pub fn source_of(data_dir: &Path, id: &str) -> Option<Source> {
-    sources(data_dir)
-        .into_iter()
-        .find(|source| read_source(source).is_ok_and(|(family, _)| family.themes.iter().any(|theme| theme.id.as_str() == id)))
+/// Where a theme's fonts are copied from.
+pub enum FontsFrom {
+    /// The folder of a theme of the person's.
+    Folder(PathBuf),
+    /// Silt's own, for the bundled theme of this id.
+    Bundled(String),
 }
 
-/// Copies the faces `theme` ships from `from`'s fonts to `to`'s.
-pub fn copy_fonts(from: &Path, to: &Path, faces: &[silt_theme::model::FontFace]) -> Result<(), CoreError> {
+/// Where `entry`'s fonts are, when it ships any: a copy of it is then a
+/// folder too.
+pub fn fonts_from(data_dir: &Path, entry: &ThemeEntry) -> Option<FontsFrom> {
+    if entry.theme.fonts.faces.is_empty() {
+        return None;
+    }
+    if entry.source == ThemeSource::Bundled {
+        return Some(FontsFrom::Bundled(entry.theme.id.to_string()));
+    }
+    let found = sources(data_dir).into_iter().find(|found| Some(found.label()) == entry.file)?;
+    found.root.map(FontsFrom::Folder)
+}
+
+/// Copies `faces` from `from` to `to`'s fonts.
+pub fn copy_fonts(from: &FontsFrom, to: &Path, faces: &[silt_theme::model::FontFace]) -> Result<(), CoreError> {
     fs::create_dir_all(to.join("fonts"))?;
     for face in faces {
-        if let Some(path) = font_path(from, &face.file) {
-            fs::copy(path, to.join("fonts").join(face.file.name()))?;
+        let target = to.join("fonts").join(face.file.name());
+        match from {
+            FontsFrom::Folder(root) => {
+                if let Some(path) = font_path(root, &face.file) {
+                    fs::copy(path, target)?;
+                }
+            }
+            FontsFrom::Bundled(id) => {
+                if let Some(bytes) = silt_theme::bundled_font(id, &face.file) {
+                    fs::write(target, bytes)?;
+                }
+            }
         }
     }
     Ok(())
@@ -290,12 +317,7 @@ pub fn duplicate(data_dir: &Path, from: &str) -> Result<ThemeSaved, CoreError> {
     theme.name = format!("{} (mine)", source.theme.name);
     let faces = theme.fonts.faces.clone();
     let family = Family::new(theme.name.clone(), vec![theme]);
-    let from_root = sources(data_dir)
-        .into_iter()
-        .find(|found| Some(found.label()) == source.file)
-        .and_then(|found| found.root)
-        .filter(|_| !faces.is_empty());
-    let path = match from_root {
+    let path = match fonts_from(data_dir, source) {
         Some(from) => {
             let to = themes_dir(data_dir).join(&id);
             copy_fonts(&from, &to, &faces)?;
@@ -524,6 +546,20 @@ mod tests {
         assert!(std::path::Path::new(&copy.file).ends_with("harbour-mine/theme.json"), "{}", copy.file);
         assert!(themes_dir(data.path()).join("harbour-mine/fonts/sans.woff2").is_file());
         assert!(font(data.path(), "harbour-mine", "sans.woff2").is_some());
+    }
+
+    #[test]
+    fn a_bundled_theme_serves_its_own_faces_and_a_copy_takes_them() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let (bytes, media_type) = font(data.path(), "evangelion-original", "share-tech-mono-400.woff2").expect("shipped");
+        assert!(bytes.starts_with(b"wOF2") && media_type == "font/woff2");
+        assert_eq!(font(data.path(), "evangelion-original", "geist.woff2"), None, "another theme's face");
+
+        let copy = duplicate(data.path(), "evangelion-original").expect("copied");
+        assert!(std::path::Path::new(&copy.file).ends_with("evangelion-original-mine/theme.json"), "{}", copy.file);
+        let mine = catalog(data.path()).themes.into_iter().find(|theme| theme.id == "evangelion-original-mine").expect("listed");
+        assert!(mine.warnings.is_empty(), "{:?}", mine.warnings);
+        assert_eq!(font(data.path(), "evangelion-original-mine", "share-tech-mono-400.woff2"), Some((bytes, media_type)));
     }
 
     #[test]

@@ -328,9 +328,15 @@ fn api_routes() -> Router<Web> {
         .route("/api/agents", get(agents))
         .route("/api/agents/start", post(agent_start).layer(DefaultBodyLimit::max(PROMPT_BODY_BYTES)))
         .route("/api/agents/{agent}/usage", get(agent_usage))
+        .route("/api/usage", get(usage_overview))
+        .route("/api/threads/{id}/usage", get(thread_usage))
+        .route("/api/usage/prices", get(usage_prices).put(set_usage_prices))
         .route("/api/clones/branches", get(branches))
         .route("/api/cloud", get(cloud_launches).post(cloud_start))
+        .route("/api/cloud/antigravity", post(antigravity_remote_start))
         .route("/api/threads/{id}/cloud/send", post(cloud_send))
+        .route("/api/cloud/calls", get(cloud_calls))
+        .route("/api/cloud/calls/{id}/answer", post(cloud_answer))
         .route("/api/projects", get(projects).post(add_clone))
         .route("/api/org", get(org))
         .route("/api/org/change", post(org_change))
@@ -2669,6 +2675,63 @@ async fn agent_usage(State(web): State<Web>, Path(agent): Path<String>, Query(qu
     ask(&web, Request::AgentUsage { agent, thread: query.thread, refresh: query.refresh }).await
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_resolution() -> crate::protocol::Resolution {
+    crate::protocol::Resolution::Day
+}
+
+#[derive(Deserialize)]
+struct UsageOverviewQuery {
+    #[serde(default)]
+    since_ms: Option<i64>,
+    #[serde(default)]
+    until_ms: Option<i64>,
+    #[serde(default)]
+    tz_offset_minutes: i32,
+    #[serde(default = "default_resolution")]
+    resolution: crate::protocol::Resolution,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default = "default_true")]
+    include_subagents: bool,
+}
+
+async fn usage_overview(State(web): State<Web>, Query(query): Query<UsageOverviewQuery>) -> HttpResponse {
+    ask(
+        &web,
+        Request::UsageOverview {
+            since_ms: query.since_ms,
+            until_ms: query.until_ms,
+            tz_offset_minutes: query.tz_offset_minutes,
+            resolution: query.resolution,
+            workspace: query.workspace,
+            project: query.project,
+            agent: query.agent,
+            include_subagents: query.include_subagents,
+        },
+    )
+    .await
+}
+
+async fn thread_usage(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::ThreadUsage { thread }).await
+}
+
+async fn usage_prices(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::UsagePrices).await
+}
+
+async fn set_usage_prices(State(web): State<Web>, Json(overrides): Json<crate::protocol::PriceOverrides>) -> HttpResponse {
+    ask(&web, Request::SetUsagePrices { overrides }).await
+}
+
 #[derive(Deserialize)]
 struct AgentStart {
     #[serde(default)]
@@ -2892,10 +2955,29 @@ async fn agent_start(State(web): State<Web>, Json(body): Json<AgentStart>) -> Ht
 struct CloudStart {
     clone: std::path::PathBuf,
     task: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 async fn cloud_start(State(web): State<Web>, Json(body): Json<CloudStart>) -> HttpResponse {
-    ask(&web, Request::CloudStart { clone: body.clone, task: body.task }).await
+    ask(&web, Request::CloudStart { clone: body.clone, task: body.task, agent: body.agent, environment: body.environment }).await
+}
+
+#[derive(Deserialize)]
+struct AntigravityRemoteStart {
+    clone: std::path::PathBuf,
+    task: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    new_project: bool,
+}
+
+async fn antigravity_remote_start(State(web): State<Web>, Json(body): Json<AntigravityRemoteStart>) -> HttpResponse {
+    let AntigravityRemoteStart { clone, task, project, new_project } = body;
+    ask(&web, Request::AntigravityRemoteStart { clone, task, project, new_project }).await
 }
 
 async fn cloud_launches(State(web): State<Web>) -> HttpResponse {
@@ -2909,6 +2991,21 @@ struct CloudSend {
 
 async fn cloud_send(State(web): State<Web>, Path(thread): Path<String>, Json(body): Json<CloudSend>) -> HttpResponse {
     ask(&web, Request::CloudSend { thread, text: body.text }).await
+}
+
+async fn cloud_calls(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::CloudCalls).await
+}
+
+#[derive(Deserialize)]
+struct CloudAnswer {
+    allow: bool,
+    #[serde(default)]
+    words: Option<String>,
+}
+
+async fn cloud_answer(State(web): State<Web>, Path(id): Path<String>, Json(body): Json<CloudAnswer>) -> HttpResponse {
+    ask(&web, Request::CloudAnswer { id, allow: body.allow, words: body.words }).await
 }
 
 #[derive(Deserialize)]

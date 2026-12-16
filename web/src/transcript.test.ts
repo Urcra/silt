@@ -249,3 +249,70 @@ test("a call's name is its title, spaces and all, and an input that says nothing
     input: '{"file_path":"src/a.rs"}',
   })
 })
+
+test('rowsOf deduplicates streaming usage updates and aggregates full turn token breakdown', () => {
+  const entries = [
+    entry(0, 'user', 'fix the bug'),
+    {
+      ...entry(1, 'usage', ''),
+      usage: {
+        message: 'msg_1',
+        input: 120,
+        cache_read: 800,
+        cache_write: 200,
+        output: 15,
+        reasoning: 5,
+        model: 'claude-opus-4-6',
+        cost_micros: null,
+        local: false,
+      },
+    },
+    entry(2, 'assistant', 'Fixed it.'),
+    {
+      ...entry(3, 'usage', ''),
+      usage: {
+        message: 'msg_1',
+        input: 120,
+        cache_read: 800,
+        cache_write: 200,
+        output: 95,
+        reasoning: 40,
+        model: 'claude-opus-4-6',
+        cost_micros: 12_500,
+        local: false,
+      },
+    },
+    {
+      ...entry(4, 'usage', ''),
+      usage: {
+        message: 'msg_2',
+        input: 50,
+        cache_read: 200,
+        cache_write: 0,
+        output: 30,
+        reasoning: 0,
+        model: 'claude-sonnet-4-6',
+        cost_micros: 2_500,
+        local: false,
+      },
+    },
+  ]
+  const rows = rowsOf(entries, [])
+  expect(rows).toHaveLength(1)
+  const turn = rows[0]!
+  expect(turn.kind).toBe('turn')
+  if (turn.kind === 'turn') {
+    expect(turn.tokens).toBe(125)
+    expect(turn.usage).toEqual({
+      input: 170,
+      cacheRead: 1000,
+      cacheWrite: 200,
+      output: 125,
+      reasoning: 40,
+      total: 1495,
+      models: ['claude-opus-4-6', 'claude-sonnet-4-6'],
+      costUsd: 0.015,
+      local: false,
+    })
+  }
+})

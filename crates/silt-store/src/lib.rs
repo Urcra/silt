@@ -17,6 +17,7 @@ mod queue;
 mod read_budget;
 mod rows;
 mod snapshot_files;
+mod usage_rows;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,7 @@ pub use plugin_calls::{GrantRecord, PluginCallRecord};
 pub use queue::{QueuedFile, QueuedPrompt};
 pub use read_budget::ReadBudget;
 pub use rows::ROW_MAX;
+pub use usage_rows::{UsageBatch, UsageFamilyState, UsageRow};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -1244,6 +1246,7 @@ impl Store {
         sqlx::query!("DELETE FROM thread_state WHERE thread_id = ?1", id).execute(&mut *tx).await?;
         histories::forget_thread_in(&mut tx, thread).await?;
         history_rows::forget_thread_in(&mut tx, thread).await?;
+        usage_rows::forget_thread_in(&mut tx, thread).await?;
         sqlx::query!("DELETE FROM threads WHERE id = ?1", id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -2614,6 +2617,7 @@ async fn set_session_offset_in(
 async fn clear_deltas_in(tx: &mut sqlx::SqliteConnection, family: FamilyId) -> Result<(), StoreError> {
     histories::forget_in(tx, family).await?;
     history_rows::forget_family_in(tx, family).await?;
+    usage_rows::forget_family_in(tx, family).await?;
     let family = id_bytes(family.0);
     sqlx::query!(
         "DELETE FROM search WHERE rowid IN (SELECT row_id FROM search_threads

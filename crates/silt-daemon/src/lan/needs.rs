@@ -72,6 +72,7 @@ impl Request {
             | Self::Agents { .. }
             | Self::Askable { .. }
             | Self::Asks
+            | Self::CloudCalls
             | Self::ResearchList
             | Self::ResearchStatus { .. }
             | Self::ResearchSearch { .. }
@@ -132,6 +133,9 @@ impl Request {
             | Self::Live { .. }
             | Self::AcpAgents { .. }
             | Self::AgentUsage { .. }
+            | Self::UsageOverview { .. }
+            | Self::ThreadUsage { .. }
+            | Self::UsagePrices
             | Self::Branches { .. }
             | Self::CloudLaunches { .. }
             | Self::Projects { .. }
@@ -154,7 +158,11 @@ impl Request {
             | Self::ComputerFrame { .. }
             | Self::HostDesktop { .. }
             | Self::LanPush { .. } => Read,
-            Self::AcpAnswer { .. } | Self::AcpReply { .. } | Self::ApprovalAnswer { .. } | Self::EscalationAnswer { .. } => {
+            Self::AcpAnswer { .. }
+            | Self::AcpReply { .. }
+            | Self::ApprovalAnswer { .. }
+            | Self::EscalationAnswer { .. }
+            | Self::CloudAnswer { .. } => {
                 AnswerPermissions
             }
             Self::AcpPrompt { .. }
@@ -194,6 +202,7 @@ impl Request {
             | Self::AcpSignInCancel { .. }
             | Self::Resume { .. }
             | Self::CloudStart { .. }
+            | Self::AntigravityRemoteStart { .. }
             | Self::CloudSend { .. }
             | Self::ComputerControl { .. }
             | Self::ComputerInput { .. }
@@ -258,6 +267,9 @@ impl Request {
             | Self::OpenWeb { .. }
             | Self::Message { .. }
             | Self::Ask { .. }
+            | Self::Cloud { .. }
+            | Self::CloudFollow { .. }
+            | Self::CloudWait { .. }
             | Self::AskWait { .. }
             | Self::Escalate { .. }
             | Self::AskStop { .. }
@@ -275,6 +287,7 @@ impl Request {
             | Self::DuplicateTheme { .. }
             | Self::SetArtifactSettings { .. }
             | Self::SetNetworkSettings { .. }
+            | Self::SetUsagePrices { .. }
             | Self::SetVoiceSettings { .. }
             | Self::SetVoiceKey { .. }
             | Self::SetMemory { .. }
@@ -329,6 +342,7 @@ impl Request {
             | Self::BrowserDeltas { .. }
             | Self::ThreadShare { .. }
             | Self::CloudLaunched { .. }
+            | Self::CloudThreadStarted { .. }
             | Self::PairPhone { .. }
             | Self::ThreadLink { .. }
             | Self::ThreadLinkRevoke { .. }

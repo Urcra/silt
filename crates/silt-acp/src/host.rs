@@ -58,6 +58,9 @@ pub struct Start {
     /// What Claude Code is told beside its own prompt, such as the memory
     /// everywhere's index.
     pub instructions: Option<String>,
+    /// Files Claude Code's tools are denied, such as the sign-in it keeps in
+    /// Silt's sandbox (ADR 0215).
+    pub deny_read: Vec<PathBuf>,
 }
 
 impl Start {
@@ -462,6 +465,9 @@ pub enum Event {
     TurnUsage {
         input: u64,
         output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: u64,
     },
     /// How much of its context window the session uses, in tokens.
     Context {
@@ -778,6 +784,7 @@ mod tests {
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         }
     }
 

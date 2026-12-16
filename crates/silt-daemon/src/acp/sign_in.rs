@@ -4,7 +4,7 @@
 
 use silt_acp::registry::{self, AgentCommand};
 use silt_acp::{SignInHow, SignInMethod};
-use silt_agents::sign_in::{Login, LoginEvent, LoginScreen, long_lived_token};
+use silt_agents::sign_in::{Login, LoginEvent, LoginScreen};
 use silt_proto::{AgentState, SignInAsked, SignInChoice, SignInShown};
 use std::collections::BTreeMap;
 
@@ -22,6 +22,11 @@ pub(super) struct SignIn {
     methods: Vec<SignInMethod>,
     running: Option<Running>,
     failed: Option<String>,
+    /// The agent runs in Silt's sandbox, and signs in to the folder of its
+    /// own there (ADR 0215).
+    sandboxed: bool,
+    /// Silt removed a token it kept for the agent, so it asks again.
+    asked_again: bool,
 }
 
 #[derive(Debug)]
@@ -37,9 +42,6 @@ struct Running {
     /// What it printed before the last code was typed into it.
     typed_at: Option<usize>,
     cancelled: bool,
-    /// It prints a long-lived token for Silt to keep, rather than storing a
-    /// sign-in of its own.
-    keeps_token: bool,
 }
 
 impl SignIn {
@@ -67,6 +69,8 @@ impl SignIn {
                 }
             }),
             failed: self.failed.clone(),
+            sandboxed: self.sandboxed,
+            asked_again: self.asked_again,
         }
     }
 
@@ -152,33 +156,39 @@ fn followable(agent_id: &str, methods: Vec<SignInMethod>) -> Vec<SignInMethod> {
     followable
 }
 
-/// What Claude's adapter runs to make a long-lived token, after the same
-/// sign-in as `auth login`, printed rather than stored.
-const SETUP_TOKEN: [&str; 2] = ["--cli", "setup-token"];
-
-/// The methods for an agent in Silt's sandbox, which hides its stored
-/// sign-in: Claude's subscription signs in with a token Silt keeps outside
-/// it, which the gateway adds (ADR 0167).
+/// The methods for an agent in Silt's sandbox, which signs in to the folder
+/// of its own there: said so, as the agent's commands can read it (ADR 0215).
 fn in_sandbox(agent_id: &str, methods: Vec<SignInMethod>) -> Vec<SignInMethod> {
-    if !super::native_agent(agent_id).is_some_and(|agent| agent.kept_sign_in().is_some()) {
+    if !super::native_agent(agent_id).is_some_and(|agent| agent.own_config().is_some()) {
         return methods;
     }
     methods
         .into_iter()
         .map(|mut method| {
-            if method.id == "claude-ai-login"
-                && let SignInHow::Terminal { args, .. } = &mut method.how
-            {
-                *args = SETUP_TOKEN.map(str::to_owned).to_vec();
-                method.description = Some("Use Claude subscription, through a token Silt keeps outside the sandbox".to_owned());
+            if let Some(description) = &method.description {
+                method.description = Some(format!("{description}, signed in inside the sandbox"));
             }
             method
         })
         .collect()
 }
 
-fn keeps_token(how: &SignInHow) -> bool {
-    matches!(how, SignInHow::Terminal { args, .. } if *args == SETUP_TOKEN)
+/// What a sign-in for an agent in the sandbox is told, so it signs in to the
+/// folder the agent has there rather than the person's own.
+fn sandbox_env(data_dir: &std::path::Path, agent_id: &str) -> std::io::Result<Vec<(String, String)>> {
+    let Some((variable, folder)) =
+        super::native_agent(agent_id).and_then(|agent| crate::sandbox_sign_ins::folder(data_dir, agent))
+    else {
+        return Ok(Vec::new());
+    };
+    std::fs::create_dir_all(&folder)?;
+    Ok(vec![(variable.to_owned(), folder.to_string_lossy().into_owned())])
+}
+
+/// Whether Silt removed a token it kept for the agent (ADR 0167), so its
+/// card says why it asks again.
+fn asked_again(data_dir: &std::path::Path, agent_id: &str) -> bool {
+    super::native_agent(agent_id).is_some_and(|agent| crate::sandbox_sign_ins::asked_again(data_dir, agent.id()))
 }
 
 impl Core {
@@ -196,8 +206,10 @@ impl Core {
             run.resend = run.last_prompt.take();
         }
         let methods = followable(&run.info.id, methods);
-        let methods = if run.sandbox.is_some() { in_sandbox(&run.info.id, methods) } else { methods };
-        run.sign_in = Some(SignIn { methods, running: None, failed });
+        let sandboxed = run.sandbox.is_some();
+        let methods = if sandboxed { in_sandbox(&run.info.id, methods) } else { methods };
+        let asked_again = sandboxed && asked_again(&self.data_dir, &run.info.id);
+        run.sign_in = Some(SignIn { methods, running: None, failed, sandboxed, asked_again });
         run.error = None;
         Ok(())
     }
@@ -225,7 +237,7 @@ impl Core {
             .find(|offered| offered.id == method)
             .cloned()
             .ok_or_else(|| CoreError::Invalid(format!("the agent lists no sign-in called {method}")))?;
-        let (info, cwd) = (run.info.clone(), run.checkout.clone());
+        let (info, cwd, sandboxed) = (run.info.clone(), run.checkout.clone(), run.sandbox.is_some());
         self.next_token += 1;
         let token = self.next_token;
         if chosen.how == SignInHow::Agent {
@@ -241,15 +253,20 @@ impl Core {
                 code_sent: false,
                 typed_at: None,
                 cancelled: false,
-                keeps_token: false,
             });
             self.restart_agent(thread, Some(chosen.id)).await;
             return Ok("signing in");
         }
         let command = registry::command(&info, &self.data_dir).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
         let LoginCommand { program, args, env } = program_for(&info.id, &chosen.how, &command).expect("a terminal method");
+        let own = if sandboxed {
+            sandbox_env(&self.data_dir, &info.id)
+                .map_err(|error| CoreError::Invalid(format!("couldn't make the sandbox's folder for {}: {error}", info.name)))?
+        } else {
+            Vec::new()
+        };
         let env: Vec<(String, String)> =
-            registry::agent_environment(&info.id, &self.data_dir).into_iter().chain(command.env).chain(env).collect();
+            registry::agent_environment(&info.id, &self.data_dir).into_iter().chain(command.env).chain(env).chain(own).collect();
         let (events, run_token) = (self.events.clone(), self.acp[&thread].run);
         let report = move |event| {
             let _ = events.send(Event::Acp { thread, run: run_token, event: AcpEvent::Login { token, event } });
@@ -267,7 +284,6 @@ impl Core {
             code_sent: false,
             typed_at: None,
             cancelled: false,
-            keeps_token: keeps_token(&chosen.how),
         });
         self.agent_changed(thread).await;
         Ok("signing in")
@@ -323,10 +339,6 @@ impl Core {
                 let over = running.output.len().saturating_sub(KEPT_OUTPUT);
                 running.output.drain(..over);
                 running.typed_at = running.typed_at.map(|at| at.saturating_sub(over));
-                if let Some(token) = running.keeps_token.then(|| long_lived_token(&running.output)).flatten() {
-                    self.keep_token(thread, &token).await;
-                    return;
-                }
                 let screen = LoginScreen::read(&running.output);
                 // A code pasted back was taken once the program says more.
                 running.code_sent &= screen.asks_code;
@@ -340,8 +352,12 @@ impl Core {
                 }
                 self.announce_agent(thread);
             }
-            // One that keeps a token is done only once it printed it.
-            LoginEvent::Exited { success: true } if !running.keeps_token => {
+            LoginEvent::Exited { success: true } => {
+                if sign_in.sandboxed
+                    && let Some(agent) = super::native_agent(&run.info.id)
+                {
+                    crate::sandbox_sign_ins::signed_in_again(&self.data_dir, agent.id());
+                }
                 run.sign_in = None;
                 self.restart_agent(thread, None).await;
                 self.research_signed_in(thread).await;
@@ -354,29 +370,6 @@ impl Core {
                     Some(last) => format!("the sign-in ended without signing {name} in: {last}"),
                     None => format!("the sign-in ended without signing {name} in"),
                 });
-                self.agent_changed(thread).await;
-            }
-        }
-    }
-
-    /// Keeps the token the thread's sign-in printed, ending it, and starts
-    /// the agent again to use it.
-    async fn keep_token(&mut self, thread: ThreadId, token: &str) {
-        let run = self.acp.get_mut(&thread).expect("caller checked");
-        let kept = super::native_agent(&run.info.id)
-            .ok_or_else(|| std::io::Error::other("Silt has no token to keep for this agent"))
-            .and_then(|agent| crate::kept_sign_ins::keep(&self.data_dir, agent, token));
-        match kept {
-            Ok(()) => {
-                run.sign_in = None;
-                self.restart_agent(thread, None).await;
-                self.research_signed_in(thread).await;
-            }
-            Err(error) => {
-                if let Some(sign_in) = run.sign_in.as_mut() {
-                    sign_in.running = None;
-                    sign_in.failed = Some(format!("couldn't keep {}'s sign-in: {error}", run.info.name));
-                }
                 self.agent_changed(thread).await;
             }
         }
@@ -571,24 +564,33 @@ mod tests {
     }
 
     #[test]
-    fn claude_s_subscription_in_a_sandbox_makes_a_token_for_silt_to_keep() {
+    fn claude_in_a_sandbox_signs_in_as_it_lists_saying_where() {
         let terminal =
             |args: &[&str]| SignInHow::Terminal { args: args.iter().map(|arg| (*arg).to_owned()).collect(), env: vec![] };
-        let method = |id: &str, how: SignInHow| SignInMethod { id: id.into(), name: id.into(), description: None, how };
+        let method = |id: &str, how: SignInHow| SignInMethod {
+            id: id.into(),
+            name: id.into(),
+            description: Some("Use Claude subscription".into()),
+            how,
+        };
         let listed = vec![
             method("claude-ai-login", terminal(&["--cli", "auth", "login", "--claudeai"])),
             method("console-login", terminal(&["--cli", "auth", "login", "--console"])),
         ];
         let sandboxed = in_sandbox("claude-acp", listed.clone());
-        assert_eq!(sandboxed[0].how, terminal(&SETUP_TOKEN));
-        assert!(keeps_token(&sandboxed[0].how));
-        assert_eq!(sandboxed[1], listed[1], "a Console key isn't a token Silt keeps");
-        assert!(!keeps_token(&sandboxed[1].how));
-        assert_eq!(
-            in_sandbox("github-copilot-cli", listed.clone()),
-            listed,
-            "an agent with no token to keep signs in as it lists"
-        );
+        assert_eq!(sandboxed[0].how, listed[0].how, "Claude Code's own sign-in, never a token for Silt");
+        assert_eq!(sandboxed[0].description.as_deref(), Some("Use Claude subscription, signed in inside the sandbox"));
+        assert_eq!(in_sandbox("github-copilot-cli", listed.clone()), listed);
+    }
+
+    #[test]
+    fn a_sign_in_in_the_sandbox_goes_to_the_agent_s_own_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let env = sandbox_env(data.path(), "claude-acp").unwrap();
+        let folder = data.path().join("sandbox-sign-ins").join(silt_agents::claude::AGENT);
+        assert_eq!(env, [("CLAUDE_CONFIG_DIR".to_owned(), folder.to_string_lossy().into_owned())]);
+        assert!(folder.is_dir());
+        assert!(sandbox_env(data.path(), "github-copilot-cli").unwrap().is_empty());
     }
 
     #[test]

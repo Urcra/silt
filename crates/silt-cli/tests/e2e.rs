@@ -30,7 +30,6 @@ struct Env {
     /// The stand-in's `FAKE_SCRIPT`.
     script: &'static str,
     /// For a test's own stand-in.
-    #[cfg_attr(not(unix), expect(dead_code, reason = "only the cloud test, which needs a Unix terminal, writes one"))]
     bin: PathBuf,
 }
 
@@ -639,7 +638,14 @@ struct Api {
 
 impl Api {
     fn open(env: &Env) -> Self {
-        let url = env.stdout(&["open", "--no-browser"]);
+        Self::open_with(env, &[])
+    }
+
+    /// With `envs` set on the daemon it starts.
+    fn open_with(env: &Env, envs: &[(&str, &str)]) -> Self {
+        let opened = env.run_with(&["open", "--no-browser"], envs);
+        assert!(opened.status.success(), "silt open failed: {}", String::from_utf8_lossy(&opened.stderr));
+        let url = String::from_utf8_lossy(&opened.stdout).into_owned();
         let (base, token) = web_ui(&url);
         Self { base: base.to_owned(), token: token.to_owned(), log: env.silt_home.join("logs").join("daemon.jsonl") }
     }
@@ -1214,6 +1220,41 @@ fn subagents_and_background_commands_of_an_agent_speaking_v2_are_tasks() {
     assert_eq!(wake["text"], "`sleep 1 && echo BG` finished in the background, and the agent went on by itself.");
     let turns = api.ok("GET", &format!("/api/threads/{thread}/turns"), None);
     assert_eq!(turns.as_array().map(Vec::len), Some(2), "the subagent's prompt opens no turn: {turns}");
+}
+
+/// What a subagent started, a subagent of its own and a command left in the
+/// background, is news inside the call that started that subagent, each of
+/// its own call and each ended; a call that failed before any subagent
+/// existed is news of nothing.
+#[test]
+fn what_a_subagent_started_is_news_inside_it_and_a_failed_call_is_news_of_nothing() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_fake_acp(&env, &api, "v2", "add acp Nested");
+    settled_history(&api, &thread, "The nested work ended.");
+    let entries = history_entries(&api, &thread);
+    let news: Vec<(&str, &str, Option<&str>)> = entries
+        .iter()
+        .filter_map(|entry| Some((entry["task"]["call"].as_str()?, entry["task"]["status"].as_str()?, entry["side"].as_str())))
+        .collect();
+    let mut expected = [
+        ("nest-1", "running", None),
+        ("nest-bg", "running", Some("nest-1")),
+        ("nest-2", "running", Some("nest-1")),
+        ("nest-own", "running", None),
+        ("nest-2", "completed", Some("nest-1")),
+        ("nest-bg", "completed", Some("nest-1")),
+        ("nest-1", "completed", None),
+        ("nest-own", "completed", None),
+    ];
+    let mut told = news.clone();
+    told.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(told, expected, "in the order told: {news:?}");
+    let failed = entries.iter().find(|entry| entry["outcome"]["call"] == "nest-failed").expect("the failed call's result");
+    assert_eq!(failed["outcome"]["failed"], true);
+    let own_words = entries.iter().find(|entry| entry["text"] == "Reading the screens.").expect("the nested subagent's words");
+    assert_eq!(own_words["side"], "nest-2");
 }
 
 /// Over v1 an agent such as Copilot names a shell it detached only in its
@@ -1946,6 +1987,130 @@ fn the_web_ui_starts_and_steers_a_cloud_session_through_claude() {
     api.ok("POST", &format!("/api/threads/{thread}/cloud/send"), Some(serde_json::json!({ "text": "--and the docs" })));
     let sent = fs::read_to_string(env.claude_dir.join("cloud-sent")).expect("claude -p --cloud ran");
     assert_eq!(sent, "-p --output-format json --cloud session_01FakeCloud\n--and the docs", "the message on stdin");
+}
+
+/// The web UI starts a Codex Cloud thread through the person's own
+/// `codex`, records it from what `codex exec --cloud --json` prints, and
+/// sends it follow-ups as its next turns (ADR 0218).
+#[test]
+fn the_web_ui_starts_and_steers_a_codex_cloud_thread() {
+    let env = Env::new();
+    let codex_home = env.bin.join("codex-home");
+    fs::create_dir_all(&codex_home).expect("mkdir");
+    let codex = env.fake.with_file_name(format!("silt-fake-codex{}", std::env::consts::EXE_SUFFIX));
+    let opened = env.run_with(
+        &["open", "--no-browser"],
+        &[("SILT_CODEX_BIN", &codex.to_string_lossy()), ("CODEX_HOME", &codex_home.to_string_lossy())],
+    );
+    assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
+    let (base, token) = web_ui(std::str::from_utf8(&opened.stdout).expect("a URL"));
+    let api = Api { base: base.to_owned(), token: token.to_owned(), log: env.silt_home.join("logs").join("daemon.jsonl") };
+    let start = serde_json::json!({ "clone": env.repo, "task": "-p fix the tests", "agent": "codex" });
+
+    let (ok, refused) = api.call("POST", "/api/cloud", Some(start.clone()));
+    assert!(!ok && refused.to_string().contains("GitHub"), "Codex Cloud starts from a GitHub repository: {refused}");
+    git(&env.repo, &["remote", "add", "origin", "git@github.com:example/app.git"]);
+    fs::write(codex_home.join("fake-cloud-error"), "Sign in with ChatGPT and reopen Codex to use Cloud.").expect("write");
+    let (ok, refused) = api.call("POST", "/api/cloud", Some(start.clone()));
+    assert!(!ok && refused.to_string().contains("Sign in with ChatGPT"), "codex's own reason: {refused}");
+    fs::remove_file(codex_home.join("fake-cloud-error")).expect("remove");
+
+    let launch = api.ok("POST", "/api/cloud", Some(start));
+    assert_eq!(launch["agent"], "codex", "{launch}");
+    assert_eq!(launch["url"], serde_json::Value::Null, "Codex prints no link");
+    let id = launch["id"].as_str().expect("the thread's id").to_owned();
+    let thread = launch["thread"].as_str().expect("recorded from the start").to_owned();
+    let args = fs::read_to_string(codex_home.join("last-cloud-args")).expect("codex ran");
+    assert_eq!(args.lines().last(), Some("exec --cloud --json -"), "the task on stdin");
+    assert!(
+        eventually(|| env.stdout(&["show", &thread]).contains("Codex Cloud did: -p fix the tests")),
+        "{}",
+        env.stdout(&["show", &thread])
+    );
+    let shown = env.stdout(&["show", &thread]);
+    assert!(shown.contains("-p fix the tests") && shown.contains("cargo test"), "the prompt and the command: {shown}");
+    let threads = api.ok("GET", "/api/threads", None);
+    let summary = threads.as_array().into_iter().flatten().find(|summary| summary["id"].as_str() == Some(thread.as_str()));
+    let summary = summary.expect("the thread is listed");
+    assert_eq!((summary["cloud_agent"].as_str(), summary["cloud"].as_str()), (Some("codex"), Some(id.as_str())), "{summary}");
+
+    let send =
+        |text: &str| api.call("POST", &format!("/api/threads/{thread}/cloud/send"), Some(serde_json::json!({ "text": text })));
+    assert!(eventually(|| send("--and the docs").0), "sent once the first turn ended");
+    assert!(eventually(|| env.stdout(&["show", &thread]).contains("Codex Cloud did: --and the docs")));
+    let args = fs::read_to_string(codex_home.join("last-cloud-args")).expect("codex ran");
+    assert_eq!(args.lines().last(), Some(format!("exec --cloud --json resume {id} -").as_str()), "no model or environment");
+
+    fs::write(codex_home.join("fake-cloud-wait"), "1").expect("write");
+    assert!(eventually(|| send("and deploy it").0));
+    assert!(
+        eventually(|| env.stdout(&["show", &thread]).contains(&format!("codex resume --cloud {id}"))),
+        "a thread waiting for approval says how to go on: {}",
+        env.stdout(&["show", &thread])
+    );
+}
+
+/// A daemon whose `agy` is the stand-in playing Remote Agents as `mode`
+/// says, logging to `logs`.
+fn open_with_remote_agy(env: &Env, logs: &Path, mode: &str) -> Api {
+    let agy = common::fake_agent("agy");
+    let (agy, logs) = (agy.to_string_lossy(), logs.to_string_lossy());
+    Api::open_with(env, &[("SILT_AGY_BIN", &agy), ("FAKE_LOG_DIR", &logs), ("FAKE_AGY_REMOTE", mode)])
+}
+
+/// The web UI starts an Antigravity Remote Agents conversation through the
+/// person's own `agy --remote-agent`, in a terminal, and knows its id from
+/// the status line agy runs, not from the screen (ADR 0216).
+#[test]
+fn the_web_ui_starts_a_remote_antigravity_conversation_through_agy() {
+    let env = Env::new();
+    let logs = tempfile::tempdir().expect("temp dir");
+    let api = open_with_remote_agy(&env, logs.path(), "asking");
+    let started = std::time::Instant::now();
+    let body = serde_json::json!({ "clone": env.repo, "task": "-p fix the tests", "project": "My project" });
+    let launch = api.ok("POST", "/api/cloud/antigravity", Some(body));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "agy was let go once the conversation was named");
+    let conversation = fs::read_to_string(logs.path().join("agy-remote-conversation")).expect("agy started one");
+    assert_eq!(launch["agent"], "antigravity", "{launch}");
+    assert_eq!(launch["id"], conversation.as_str());
+    assert_eq!(launch["url"], serde_json::Value::Null);
+    assert_eq!(launch["project"], "My project");
+    assert_eq!(launch["resume"], format!("agy --remote-agent --conversation={conversation}").as_str());
+    assert!(launch["warnings"][0].as_str().is_some_and(|said| said.contains("asking you to allow a tool")), "{launch}");
+
+    let ran = fs::read_to_string(logs.path().join("agy-remote")).expect("agy --remote-agent ran");
+    let ran: Vec<&str> = ran.lines().collect();
+    assert_eq!(ran[..3], ["--remote-agent", "--project=My project", "--settings"], "{ran:?}");
+    let settings: serde_json::Value = serde_json::from_str(ran[3]).expect("the settings as JSON");
+    let command = settings["statusLine"]["command"].as_str().expect("a status line");
+    assert!(command.contains(" agy-status "), "{command}");
+    assert_eq!(ran[4..], ["--prompt-interactive=-p fix the tests", "tty"], "the task as one argument, in a terminal");
+
+    let both = serde_json::json!({ "clone": env.repo, "task": "x", "project": "p", "new_project": true });
+    let (ok, refused) = api.call("POST", "/api/cloud/antigravity", Some(both));
+    assert!(!ok, "a project or a new one: {refused}");
+    let elsewhere = tempfile::tempdir().expect("temp dir");
+    let (ok, refused) =
+        api.call("POST", "/api/cloud/antigravity", Some(serde_json::json!({ "clone": elsewhere.path(), "task": "x" })));
+    assert!(!ok, "only a known clone: {refused}");
+    let launches = api.ok("GET", "/api/cloud", None);
+    assert_eq!(launches[0]["id"], conversation.as_str(), "{launches}");
+    assert_eq!(launches[0]["thread"], serde_json::Value::Null);
+}
+
+/// When agy can't start a remote conversation, the start fails with what
+/// agy last showed, rather than waiting out its time.
+#[test]
+fn a_remote_antigravity_start_agy_refuses_says_why() {
+    let env = Env::new();
+    let logs = tempfile::tempdir().expect("temp dir");
+    let api = open_with_remote_agy(&env, logs.path(), "ineligible");
+    let started = std::time::Instant::now();
+    let (ok, answer) =
+        api.call("POST", "/api/cloud/antigravity", Some(serde_json::json!({ "clone": env.repo, "task": "fix it" })));
+    assert!(!ok && answer.to_string().contains("aren't available for this account"), "{answer}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "it didn't wait out the timeout");
+    assert_eq!(api.ok("GET", "/api/cloud", None), serde_json::json!([]));
 }
 
 /// A session longer than one read is taken in whole, each line once.
