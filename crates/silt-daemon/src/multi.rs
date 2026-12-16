@@ -222,6 +222,13 @@ impl Core {
                 name: record.name.clone(),
                 clone: record.folder.clone(),
                 members: members_of(record),
+                threads: u32::try_from(
+                    self.threads
+                        .values()
+                        .filter(|thread| thread.repo == record.project && !self.deleted.contains(&thread.id))
+                        .count(),
+                )
+                .unwrap_or(u32::MAX),
                 ..crate::projects::project(&record.project)
             })
             .collect()

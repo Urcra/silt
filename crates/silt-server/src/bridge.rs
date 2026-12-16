@@ -128,7 +128,12 @@ async fn sync_family(server: &Server, family: FamilyId) -> Result<(), BridgeErro
 /// of a multi-repo project, which forges know only one by one (ADR 0225).
 /// Only the thread's own commits count: a fork that hasn't committed would
 /// otherwise take its source's branch and comment on its pull request.
-fn pull_request_branches(log: &[Delta], thread: ThreadId, seen: &silt_crdt::VersionVector, project: &str) -> Vec<(String, String)> {
+fn pull_request_branches(
+    log: &[Delta],
+    thread: ThreadId,
+    seen: &silt_crdt::VersionVector,
+    project: &str,
+) -> Vec<(String, String)> {
     let own = |delta: &&Delta| delta.thread == thread && seen.contains(delta.span.first());
     if !silt_types::is_multi(project) {
         let branch = log.iter().rev().filter(own).find_map(|delta| match &delta.op {
@@ -291,9 +296,14 @@ mod tests {
             };
             write(&mut family, thread, genesis);
         }
-        write(&mut family, thread, GitOp::MemberCommitted { member: member("api"), commit: GitOid([2; 20]), branch: Some("silt/pay".into()) });
+        write(
+            &mut family,
+            thread,
+            GitOp::MemberCommitted { member: member("api"), commit: GitOid([2; 20]), branch: Some("silt/pay".into()) },
+        );
         let seen = |family: &Family, thread| family.graph().version_vector(&family.thread_head(thread));
-        let branches = pull_request_branches(family.log(), thread, &seen(&family, thread), "silt:multi/0123456789abcdef0123456789abcdef");
+        let branches =
+            pull_request_branches(family.log(), thread, &seen(&family, thread), "silt:multi/0123456789abcdef0123456789abcdef");
         assert_eq!(branches, [("github.com/acme/api".to_owned(), "silt/pay".to_owned())], "web has no commit of the thread's");
         let none = pull_request_branches(family.log(), fork, &seen(&family, fork), "silt:multi/0123456789abcdef0123456789abcdef");
         assert!(none.is_empty(), "a fork that hasn't committed comments nowhere");

@@ -660,6 +660,12 @@ impl Core {
         }
         let mut clones: Vec<CloneInfo> =
             self.clones.iter().map(|(repo, path)| CloneInfo { repo: repo.clone(), path: path.clone() }).collect();
+        // A multi-repo project starts its threads in its folder (ADR 0225).
+        clones.extend(
+            self.multi_projects
+                .values()
+                .filter_map(|record| Some(CloneInfo { repo: record.project.clone(), path: record.folder.clone()? })),
+        );
         clones.sort_by(|a, b| a.repo.cmp(&b.repo));
         let mut seen = read_seen(&self.data_dir);
         let now = now_ms();

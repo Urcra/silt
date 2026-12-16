@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMembers } from '../members'
 import { Link, useParams, useRouterState } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import {
@@ -768,6 +769,7 @@ export function MergeRequest({ id }: { id: string }) {
   const hidden = { hideGit, hideOthers }
   const details = useQuery({ queryKey: keys.mrShown(id, hidden), queryFn: () => api.mergeRequest(id, hidden) })
   const shared = useShared(details.data?.mr.fork)
+  const members = useMembers(details.data?.mr.fork ?? '')
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
   const queries = useQueryClient()
   const [error, setError] = useState<string>()
@@ -1135,6 +1137,7 @@ export function MergeRequest({ id }: { id: string }) {
                 anchors
                 picked={picked}
                 viewFiles={mr.fork}
+                members={members}
                 actions={(file) => (
                   <CopyLink
                     path={`/mr/${id}#file-${file.path}`}
