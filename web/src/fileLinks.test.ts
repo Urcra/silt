@@ -52,6 +52,29 @@ test('an absolute path is found in the clone, a checkout of it, or the same fold
   expect(fileLinkOf('/home/user/silt/crates/silt-crdt/src/lib.rs', REPO)?.path).toBe('crates/silt-crdt/src/lib.rs')
 })
 
+test("a Windows path is found in a Windows clone, whatever its slashes and its drive's case", () => {
+  const repo = 'C:\\Users\\ann\\code\\silt'
+  expect(fileLinkOf('C:\\Users\\ann\\code\\silt\\web\\src\\api.ts', repo)?.path).toBe('web/src/api.ts')
+  expect(fileLinkOf('c:/users/ann/code/silt/web/src/api.ts:3', repo)).toEqual({
+    path: 'web/src/api.ts',
+    lines: { start: 3, end: 3 },
+    outside: false,
+  })
+  expect(fileLinkOf('file:///C:/Users/ann/code/silt/web/src/api.ts#L3', repo)?.path).toBe('web/src/api.ts')
+  expect(fileLinkOf('C:\\Users\\ann\\code\\silt\\.silt\\checkouts\\fork-1\\src\\lib.rs', repo)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('D:\\work\\silt\\src\\lib.rs', repo)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('C:\\Windows\\win.ini', repo)).toEqual({ path: 'C:/Windows/win.ini', lines: null, outside: true })
+})
+
+test("a macOS path, a file: URL or a home's path is found in the clone", () => {
+  const repo = '/Users/ann/code/silt'
+  expect(fileLinkOf('/Users/ann/code/silt/src/lib.rs:12', repo)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('file:///Users/ann/code/silt/src/lib.rs', repo)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('~/code/silt/src/lib.rs', repo)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('~/code/silt/src/lib.rs', REPO)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('~/.zshrc', repo)).toEqual({ path: '~/.zshrc', lines: null, outside: true })
+})
+
 test('a path outside the repository is still a file link, but one the thread lacks', () => {
   expect(fileLinkOf('/etc/passwd', REPO)).toEqual({
     path: '/etc/passwd',
