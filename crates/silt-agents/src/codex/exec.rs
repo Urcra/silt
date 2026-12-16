@@ -21,10 +21,19 @@ pub(super) fn read(value: &Value, started: &mut HashSet<String>) -> Option<Read>
         "turn.completed" => {
             if let Some(usage) = value.get("usage") {
                 let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
+                let (cached, reasoning) = (count("cached_input_tokens"), count("reasoning_output_tokens"));
                 read.entries.push(Entry::Usage {
                     message: "turn".into(),
-                    input: count("input_tokens"),
-                    output: count("output_tokens"),
+                    // As in a rollout, `input_tokens` includes the cached ones.
+                    input: count("input_tokens").saturating_sub(cached),
+                    output: count("output_tokens").max(reasoning),
+                    cache_read: cached,
+                    cache_write: 0,
+                    cache_write_1h: 0,
+                    reasoning,
+                    model: None,
+                    cost_micros: None,
+                    local: false,
                 });
             }
             read.marks.push(Mark::Stopped);
@@ -184,7 +193,7 @@ mod tests {
             r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc 'cargo test'","aggregated_output":"1 failed","exit_code":101,"status":"failed"}}"#.to_owned(),
             r#"{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"src/lib.rs","kind":"update"}],"status":"completed"}}"#.to_owned(),
             r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Fixed it and pushed codex/fix-flaky."}}"#.to_owned(),
-            r#"{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":0,"output_tokens":300,"reasoning_output_tokens":0}}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":200,"output_tokens":300,"reasoning_output_tokens":0}}"#.to_owned(),
         ];
         let (entries, marks) = entries(&lines);
         assert!(matches!(&entries[1], Entry::User { text } if text == "Fix the flaky test"));
@@ -194,7 +203,7 @@ mod tests {
         assert!(matches!(&entries[5], Entry::ToolCall { name, paths, .. } if name == "apply_patch" && paths == &["src/lib.rs"]));
         assert!(matches!(&entries[6], Entry::ToolResult { text, .. } if text == "update src/lib.rs"));
         assert!(matches!(&entries[7], Entry::Assistant { text } if text.starts_with("Fixed it")));
-        assert!(matches!(&entries[8], Entry::Usage { input: 1200, output: 300, .. }));
+        assert!(matches!(&entries[8], Entry::Usage { input: 1000, cache_read: 200, output: 300, .. }));
         assert_eq!(marks.first(), Some(&Mark::PromptSubmitted));
         assert_eq!(marks.last(), Some(&Mark::Stopped));
         assert_eq!(marks.iter().filter(|mark| matches!(mark, Mark::ToolStarted { .. })).count(), 2, "one call per item");

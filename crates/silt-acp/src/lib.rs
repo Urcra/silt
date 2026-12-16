@@ -63,6 +63,7 @@ mod meta_tests {
             cwd: "/c".into(),
             mcp: None,
             computer: None,
+            servers: Vec::new(),
             load: None,
             sign_in_first: None,
             memory: memory.map(Into::into),

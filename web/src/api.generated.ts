@@ -583,7 +583,7 @@ export type BusEvent = { "event": "threads" } | { "event": "thread", thread: str
  * when the words these pieces add to began, as `AgentStatus`'s
  * `said_after`.
  */
-after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "cloud_calls" } | { "event": "research" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
+after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "cloud_calls" } | { "event": "research" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "mcp_proposals", thread: string, } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "mcp_servers" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
 
 export type DataClass = "location";
 
@@ -619,7 +619,15 @@ effects: Array<Effect>,
 /**
  * What decided it, such as a rule or an untrusted publisher.
  */
-why: string | null, };
+why: string | null, 
+/**
+ * The name of the workspace its run is in.
+ */
+workspace: string, 
+/**
+ * Approving may also set the tool's rule to allow ([`GrantScope::Always`]).
+ */
+allows_always: boolean, };
 
 export type Card = { title: string, blocks: Array<Block>, };
 
@@ -752,7 +760,11 @@ export type PluginView = { installed: Installed,
 /**
  * `None` when its files can't be read here.
  */
-manifest: Manifest | null, readme: string | null, trusted: boolean, 
+manifest: Manifest | null, 
+/**
+ * Its manifest's, which Settings groups plugins by.
+ */
+kind: PluginKind, readme: string | null, trusted: boolean, 
 /**
  * Its hosts, those its settings name included.
  */
@@ -797,11 +809,13 @@ export type Manifest = {
 /**
  * `publisher.name`, such as `silt.github` or `acme.deploys`.
  */
-id: string, name: string, version: string, publisher: string, description: string, license: string, repository?: string | null, 
+id: string, name: string, version: string, publisher: string, description: string, license: string, kind: PluginKind, repository?: string | null, 
 /**
  * The WIT world it was built for, such as `silt:plugin@1`.
  */
 world: string, build: Build, capabilities: Array<Capability>, actions: Array<ActionSpec>, environments?: Environments | null, settings: Array<SettingSpec>, credentials: Array<CredentialSpec>, docs: Docs, };
+
+export type PluginKind = "mcp-server" | "sandbox-extension";
 
 export type Build = { "cargo": { package: string, toolchain: string, } } | { "asset": { url: string, sha256: string, } } | "shipped";
 
@@ -1685,7 +1699,11 @@ time_ms: number, pinned: boolean,
  */
 archived: boolean, };
 
-export type PageConnector = { name: string, 
+export type McpServer = { 
+/**
+ * What agents see its tools under, as `mcp__<name>__<tool>`.
+ */
+name: string, 
 /**
  * A stdio server's program, with `args`.
  */
@@ -1713,7 +1731,32 @@ pass_env: Array<string>,
 /**
  * The tools pages may call, by name; every one is off until ticked.
  */
-tools: { [key in string]: boolean }, };
+pages: { [key in string]: boolean }, 
+/**
+ * The workspaces whose agents get its tools, by id, or `*` for every
+ * one; none until the person picks.
+ */
+workspaces: Array<string>, 
+/**
+ * What an agent's call of each tool does, by name. A tool not named is
+ * allowed when the server marks it as only reading, and asked
+ * otherwise: its annotations set the default, never more.
+ */
+rules: { [key in string]: Rule }, 
+/**
+ * A remote server Silt signs in to with OAuth; its tokens are in this
+ * machine's keyring, never here (ADR 0224).
+ */
+oauth: OAuthSetup | null, 
+/**
+ * A local server runs in a sandbox of its own, reaching only `hosts`,
+ * rather than as the person.
+ */
+sandboxed: boolean, 
+/**
+ * The hosts a sandboxed local server reaches, through the gateway.
+ */
+hosts: Array<string>, };
 
 export type ConnectorTool = { name: string, description: string | null, 
 /**
@@ -1721,6 +1764,86 @@ export type ConnectorTool = { name: string, description: string | null,
  * viewer confirms each time.
  */
 read_only: boolean, input_schema: unknown, };
+
+export type OAuthSetup = { 
+/**
+ * A client ID the service gave the person, for an authorization server
+ * that takes neither Silt's client document nor registering one.
+ */
+client_id: string | null, };
+
+export type ServerSignIn = { "state": "not_needed" } | { "state": "signed_in", 
+/**
+ * Who it's signed in as, when the server says.
+ */
+account: string | null, refreshed_ms: number | null, } | { "state": "needed" } | { "state": "expired", why: string, };
+
+export type McpServerView = { server: McpServer, sign_in: ServerSignIn, 
+/**
+ * Silt can't run it here, such as a sandboxed one where Silt has no sandbox.
+ */
+unavailable: string | null, 
+/**
+ * How many tools it listed last, while the daemon has run; listing
+ * them starts it, so this view never does.
+ */
+tools: number | null, 
+/**
+ * When it listed them.
+ */
+listed_ms: number | null, };
+
+export type ProbeNeeds = { "needs": "nothing" } | { "needs": "token" } | { "needs": "o_auth", issuer: string, scopes: Array<string>, };
+
+export type Probe = { 
+/**
+ * A remote server, by URL, rather than a local one by its command.
+ */
+remote: boolean, 
+/**
+ * A name to offer for it, from its host or its program.
+ */
+name: string, needs: ProbeNeeds, 
+/**
+ * Why it couldn't be asked, with what to do.
+ */
+error: string | null, };
+
+export type Importable = { 
+/**
+ * As it would be set up: its secrets left where they are.
+ */
+server: McpServer, 
+/**
+ * The agent whose configuration names it, such as `Antigravity`.
+ */
+agent: string, 
+/**
+ * The file it's in.
+ */
+path: string, 
+/**
+ * A server by that name is set up here already.
+ */
+already: boolean, };
+
+export type McpProposal = { id: number, thread: string, 
+/**
+ * The agent that proposed it, as the person knows it.
+ */
+agent: string, 
+/**
+ * The workspace it would be on in: the thread's.
+ */
+workspace: string, server: McpServer, why: string, needs: ProbeNeeds, state: ProposalState, created_ms: number, };
+
+export type ProposalState = { "state": "asking" } | { "state": "signing_in" } | { "state": "added" } | { "state": "declined" } | { "state": "failed", why: string, };
+
+export type MissingServer = { name: string, 
+/**
+ * How it was set up where it was used, when the thread says.
+ */
+target: string | null, };
 
 export type DesignSource = "project" | "personal";
 
