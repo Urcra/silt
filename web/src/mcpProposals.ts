@@ -65,6 +65,15 @@ export function addServerLink(name: string, target: string | null | undefined): 
   return `/settings/plugins?${search.toString()}`
 }
 
+/**
+ * The servers Silt restarted the agent with, from the notice it resumed the agent with once they were added
+ * (`resume_note` in the daemon's `mcp_proposals.rs`), or null for any other notice.
+ */
+export function restartedWith(notice: string): string[] | null {
+  const match = /^The person added the MCP servers? you proposed, (.+?): their tools are now yours/.exec(notice)
+  return match ? match[1].split(' and ') : null
+}
+
 /** A server's own page in Settings. */
 export function serverLink(name: string): string {
   return `/settings/plugins/mcp?${new URLSearchParams({ name }).toString()}`

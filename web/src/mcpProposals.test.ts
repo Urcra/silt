@@ -1,6 +1,20 @@
 import { expect, test } from 'vitest'
 import type { HistoryEntry, McpProposal } from './api'
-import { addServerLink, needsLine, proposalOfCall, proposedInCall, signsInWith, targetOf } from './mcpProposals'
+import { addServerLink, needsLine, proposalOfCall, proposedInCall, restartedWith, signsInWith, targetOf } from './mcpProposals'
+
+test('the notice Silt resumes an agent with after adding servers names them, and no other notice does', () => {
+  expect(
+    restartedWith(
+      "The person added the MCP server you proposed, elevenlabs: their tools are now yours, elevenlabs's as mcp__elevenlabs__<tool>. You were restarted for this; carry on where you left off.",
+    ),
+  ).toEqual(['elevenlabs'])
+  expect(
+    restartedWith(
+      "The person added the MCP servers you proposed, a and b: their tools are now yours, a's as mcp__a__<tool>, b's as mcp__b__<tool>.",
+    ),
+  ).toEqual(['a', 'b'])
+  expect(restartedWith('The person gave you the folder /data.')).toBeNull()
+})
 
 function call(text: string, time_ms = 1_000): HistoryEntry {
   const name = text.split(' ')[0]

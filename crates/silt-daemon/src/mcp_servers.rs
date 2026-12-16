@@ -119,6 +119,13 @@ pub struct McpServerView {
     pub sign_in: ServerSignIn,
     /// Silt can't run it here, such as a sandboxed one where Silt has no sandbox.
     pub unavailable: Option<String>,
+    /// How many tools it listed last, while the daemon has run; listing
+    /// them starts it, so this view never does.
+    #[serde(default)]
+    pub tools: Option<usize>,
+    /// When it listed them.
+    #[serde(default)]
+    pub listed_ms: Option<i64>,
 }
 
 /// What a server needs, found by asking it before it's added.
@@ -426,9 +433,19 @@ pub(crate) struct Clients {
     data_dir: PathBuf,
     running: Mutex<HashMap<String, (Arc<Client>, Instant)>>,
     listed: Mutex<HashMap<String, (Instant, Vec<ConnectorTool>)>>,
+    // Beside `listed`, so Settings' list reads them without waiting on a
+    // server being listed.
+    counts: std::sync::Mutex<HashMap<String, Listed>>,
     // The results' map is held only to put and take, never across an await.
     results: std::sync::Mutex<HashMap<i64, (Instant, serde_json::Value)>>,
     pub(crate) oauth: Arc<crate::mcp_oauth::OAuth>,
+}
+
+/// How many tools a server listed, and when.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Listed {
+    pub tools: usize,
+    pub at_ms: i64,
 }
 
 /// A running connection to one MCP server.
@@ -440,6 +457,7 @@ impl Clients {
             data_dir: data_dir.to_owned(),
             running: Mutex::default(),
             listed: Mutex::default(),
+            counts: std::sync::Mutex::default(),
             results: std::sync::Mutex::default(),
             oauth: Arc::new(oauth),
         }
@@ -532,7 +550,17 @@ impl Clients {
             })
             .collect();
         self.listed.lock().await.insert(connector.name.clone(), (Instant::now(), tools.clone()));
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(connector.name.clone(), Listed { tools: tools.len(), at_ms: crate::core::now_ms() });
         Ok(tools)
+    }
+
+    /// How many tools server `name` listed last, and when; `None` while
+    /// it hasn't listed them since the daemon started.
+    pub(crate) fn listed(&self, name: &str) -> Option<Listed> {
+        self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).copied()
     }
 
     pub(crate) async fn call(

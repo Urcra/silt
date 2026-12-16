@@ -9,10 +9,15 @@ impl Core {
     pub(crate) fn mcp_servers_list(&self) -> Result<Vec<McpServerView>, CoreError> {
         Ok(servers(&self.data_dir)
             .into_iter()
-            .map(|server| McpServerView {
-                sign_in: crate::mcp_oauth::sign_in_state(&self.data_dir, &server),
-                unavailable: crate::mcp_servers::unavailable(&server),
-                server,
+            .map(|server| {
+                let listed = self.mcp_clients.listed(&server.name);
+                McpServerView {
+                    sign_in: crate::mcp_oauth::sign_in_state(&self.data_dir, &server),
+                    unavailable: crate::mcp_servers::unavailable(&server),
+                    tools: listed.map(|listed| listed.tools),
+                    listed_ms: listed.map(|listed| listed.at_ms),
+                    server,
+                }
             })
             .collect())
     }

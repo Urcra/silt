@@ -143,6 +143,7 @@ const PATHS = {
   arrowUp: <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" />,
   mic: <path d="M8 1.5a2 2 0 0 0-2 2v4a2 2 0 0 0 4 0v-4a2 2 0 0 0-2-2zM3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5M5.5 14.5h5" />,
   external: <path d="M9.5 2.5h4v4M13.5 2.5 7.5 8.5M12 9.5v4H2.5V4h4" />,
+  plug: <path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2a3.5 3.5 0 0 1-7 0zM8 11v2.5" />,
   edit: <path d="M2.5 13.5h3l7.5-7.5-3-3-7.5 7.5zM9 4l3 3" />,
   image: (
     <>

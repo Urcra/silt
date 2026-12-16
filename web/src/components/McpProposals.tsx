@@ -4,7 +4,16 @@ import { type MouseEvent, type ReactNode, useState } from 'react'
 import { api, type McpProposal, type ProposalState } from '../api'
 import { useBackends } from '../desktop'
 import { machineName } from '../elsewhere'
-import { addServerLink, needsLine, proposalOfCall, serverLink, settled, signsInWith, targetOf } from '../mcpProposals'
+import {
+  addServerLink,
+  needsLine,
+  proposalOfCall,
+  proposedInCall,
+  serverLink,
+  settled,
+  signsInWith,
+  targetOf,
+} from '../mcpProposals'
 import { keys, message } from '../query'
 import { hosted } from '../served'
 import { useShortcut } from '../shortcuts'
@@ -40,10 +49,13 @@ function AppLink({ href, className, children }: { href: string; className?: stri
   )
 }
 
+/** A text link in a card, as the app's others look; on a phone, tall enough to tap. */
+const LINK = 'inline-flex items-center gap-1 text-accent-fg hover:text-fg-1 max-md:min-h-11'
+
 function Row({ term, children, prose = false }: { term: string; children: ReactNode; prose?: boolean }) {
   return (
     <>
-      <dt className="text-2xs tracking-[0.04em] text-fg-2 uppercase">{term}</dt>
+      <dt className="text-sm text-fg-2">{term}</dt>
       <dd className={cx('m-0 min-w-0 [overflow-wrap:anywhere] text-fg-1', prose ? 'text-sm' : 'font-mono text-xs')}>
         {children}
       </dd>
@@ -131,17 +143,19 @@ export function McpProposalCard({ proposal, first, restarts }: { proposal: McpPr
             <Spinner />
             Finish signing in in your browser.
             {page ? (
-              <a href={page} target="_blank" rel="noopener noreferrer" className="text-accent-fg hover:text-fg-1">
+              <a href={page} target="_blank" rel="noopener noreferrer" className={LINK}>
+                <Icon name="external" className="h-3.5 w-3.5" />
                 Open the page again
               </a>
             ) : (
               <button
                 type="button"
-                className="text-accent-fg hover:text-fg-1"
+                className={cx(LINK, 'cursor-pointer')}
                 onClick={() =>
                   void signIn(window.open('about:blank', '_blank')).catch((failure: unknown) => setError(message(failure)))
                 }
               >
+                <Icon name="external" className="h-3.5 w-3.5" />
                 Open the page again
               </button>
             )}
@@ -182,8 +196,9 @@ export function McpProposalCard({ proposal, first, restarts }: { proposal: McpPr
 export function McpProposalSettled({ proposal }: { proposal: McpProposal }) {
   const workspace = useWorkspaceName(proposal.workspace)
   const name = <b className="font-medium text-fg-1">{proposal.server.name}</b>
-  const link = 'text-accent-fg hover:text-fg-1'
   const state = proposal.state
+  const servers = useQuery({ queryKey: keys.mcpServers, queryFn: api.mcpServers, enabled: !hosted() && state.state === 'added' })
+  const tools = servers.data?.find((view) => view.server.name === proposal.server.name)?.tools
   return (
     <div
       role="group"
@@ -195,8 +210,9 @@ export function McpProposalSettled({ proposal }: { proposal: McpProposal }) {
           <Icon name="check" className="shrink-0 text-ok" />
           <span className="min-w-0">
             Added {name} · on in {workspace}
+            {tools !== undefined && tools !== null && ` · ${tools === 1 ? '1 tool' : `${tools} tools`}`}
           </span>
-          <AppLink href={serverLink(proposal.server.name)} className={cx(link, 'ml-auto')}>
+          <AppLink href={serverLink(proposal.server.name)} className={cx(LINK, 'ml-auto')}>
             Its page
           </AppLink>
         </>
@@ -204,7 +220,7 @@ export function McpProposalSettled({ proposal }: { proposal: McpProposal }) {
         <>
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-fg-3" />
           <span className="min-w-0">You said not now to {name}</span>
-          <AppLink href={addServerLink(proposal.server.name, targetOf(proposal.server))} className={cx(link, 'ml-auto')}>
+          <AppLink href={addServerLink(proposal.server.name, targetOf(proposal.server))} className={cx(LINK, 'ml-auto')}>
             Add it anyway
           </AppLink>
         </>
@@ -224,10 +240,38 @@ export function McpProposalSettled({ proposal }: { proposal: McpProposal }) {
 export function ProposedServerStep({ step, thread }: { step: ToolStep; thread: string }) {
   const proposals = useMcpProposals(thread)
   const proposal = step.call ? proposalOfCall(proposals.data ?? [], step.call) : undefined
+  const proposed = step.call ? proposedInCall(step.call) : null
+  const target = proposed ? (proposed.url ?? [proposed.command ?? '', ...(proposed.args ?? [])].join(' ').trim()) : ''
   return (
     <div className="flex flex-col gap-2">
-      <StepRow step={step} />
+      {proposed ? (
+        <span className="flex min-w-0 items-center gap-1.5 font-mono text-xs text-fg-2" title={step.call?.text}>
+          <Icon name="plug" className="shrink-0" />
+          <span className="shrink-0">silt_mcp_add</span>
+          <span className="min-w-0 truncate text-fg-3">
+            {proposed.name}
+            {target && ` · ${target}`}
+          </span>
+        </span>
+      ) : (
+        <StepRow step={step} />
+      )}
       {proposal && settled(proposal.state) && <McpProposalSettled proposal={proposal} />}
+    </div>
+  )
+}
+
+/** Where Silt restarted the agent with the servers the person added from its proposals, as a line across the chat. */
+export function RestartedWith({ thread, servers }: { thread: string; servers: string[] }) {
+  const proposals = useMcpProposals(thread)
+  const agent = proposals.data?.find((proposal) => servers.includes(proposal.server.name))?.agent ?? 'The agent'
+  return (
+    <div role="separator" className="flex items-center gap-2.5 py-1 text-xs text-fg-2">
+      <span className="h-px flex-1 bg-line" />
+      <span className="min-w-0 text-center">
+        {agent} restarted with {servers.join(' and ')} · conversation kept
+      </span>
+      <span className="h-px flex-1 bg-line" />
     </div>
   )
 }

@@ -526,7 +526,15 @@ effects: Array<Effect>,
 /**
  * What decided it, such as a rule or an untrusted publisher.
  */
-why: string | null, };
+why: string | null, 
+/**
+ * The name of the workspace its run is in.
+ */
+workspace: string, 
+/**
+ * Approving may also set the tool's rule to allow ([`GrantScope::Always`]).
+ */
+allows_always: boolean, };
 
 export type Card = { title: string, blocks: Array<Block>, };
 
@@ -1662,7 +1670,16 @@ export type McpServerView = { server: McpServer, sign_in: ServerSignIn,
 /**
  * Silt can't run it here, such as a sandboxed one where Silt has no sandbox.
  */
-unavailable: string | null, };
+unavailable: string | null, 
+/**
+ * How many tools it listed last, while the daemon has run; listing
+ * them starts it, so this view never does.
+ */
+tools: number | null, 
+/**
+ * When it listed them.
+ */
+listed_ms: number | null, };
 
 export type ProbeNeeds = { "needs": "nothing" } | { "needs": "token" } | { "needs": "o_auth", issuer: string, scopes: Array<string>, };
 

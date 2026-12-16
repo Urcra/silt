@@ -25,6 +25,7 @@ import {
   type DotTone,
   EmptyState,
   Icon,
+  type IconName,
   Input,
   Kbd,
   Select,
@@ -152,6 +153,7 @@ function WorkspaceChips({ on, onChange, label }: { on: string[]; onChange: (next
           <Chip
             key={workspace.id}
             selected={selected}
+            className="max-md:min-h-11 max-md:px-3"
             aria-label={`${label} in ${workspace.name}`}
             onClick={() => {
               const ids = every ? all.map((each) => each.id) : on
@@ -349,6 +351,7 @@ function ServerRow({ view }: { view: McpServerView }) {
   const server = view.server
   // Only what's known already: listing a server's tools starts it.
   const tools = useQuery({ queryKey: keys.mcpTools(server.name), queryFn: () => api.mcpServerTools(server.name), enabled: false })
+  const toolCount = view.tools ?? tools.data?.length
   const { tone, said, action } = status(view)
   const remote = Boolean(server.url)
   const ticked = Object.values(server.pages).filter(Boolean).length
@@ -361,7 +364,11 @@ function ServerRow({ view }: { view: McpServerView }) {
     >
       <span className="flex flex-wrap items-center gap-2">
         <Dot tone={tone} label={said} />
-        <Link to="/settings/plugins/mcp" search={{ name: server.name }} className="font-medium text-fg-1 hover:text-accent-fg">
+        <Link
+          to="/settings/plugins/mcp"
+          search={{ name: server.name }}
+          className="font-medium text-fg-1 hover:text-accent-fg max-md:inline-flex max-md:min-h-11 max-md:items-center"
+        >
           {server.name}
         </Link>
         <Tag tone={remote ? 'info' : 'neutral'}>{remote ? 'Remote' : 'Local'}</Tag>
@@ -373,7 +380,7 @@ function ServerRow({ view }: { view: McpServerView }) {
               {action}
             </Button>
           )}
-          {tools.data && <span className="font-mono text-2xs text-fg-2">{count(tools.data.length)}</span>}
+          {toolCount !== undefined && <span className="font-mono text-2xs text-fg-2">{count(toolCount)}</span>}
         </span>
       </span>
       <span className="truncate font-mono text-2xs text-fg-2">
@@ -442,7 +449,7 @@ function ToolRow({
       className={cx(
         'grid items-center gap-3 border-b border-line-subtle px-4 py-[7px] last:border-b-0',
         pages
-          ? 'grid-cols-[minmax(0,1fr)_auto_110px_40px] md:grid-cols-[minmax(0,1fr)_60px_110px_52px]'
+          ? 'grid-cols-[minmax(0,1fr)_auto_110px_44px] md:grid-cols-[minmax(0,1fr)_60px_110px_52px]'
           : 'grid-cols-[minmax(0,1fr)_auto_110px] md:grid-cols-[minmax(0,1fr)_60px_110px]',
       )}
     >
@@ -455,13 +462,15 @@ function ToolRow({
       </Tag>
       <RuleSelect tool={tool} rule={rule} onChange={onRule} />
       {pages && (
-        <input
-          type="checkbox"
-          aria-label={`${tool.name} for pages`}
-          className="justify-self-end accent-[var(--accent)] max-md:h-5 max-md:w-5"
-          checked={pages.on}
-          onChange={(event) => pages.onChange(event.target.checked)}
-        />
+        <label className="flex justify-self-end max-md:size-11 max-md:items-center max-md:justify-center">
+          <input
+            type="checkbox"
+            aria-label={`${tool.name} for pages`}
+            className="accent-[var(--accent)] max-md:h-5 max-md:w-5"
+            checked={pages.on}
+            onChange={(event) => pages.onChange(event.target.checked)}
+          />
+        </label>
       )}
     </div>
   )
@@ -512,16 +521,18 @@ function Primary({
   busy,
   disabled = false,
   submit = false,
+  icon,
   onClick,
 }: {
   children: ReactNode
   busy: boolean
   disabled?: boolean
   submit?: boolean
+  icon?: IconName
   onClick?: () => void
 }) {
   return (
-    <Button variant="primary" type={submit ? 'submit' : 'button'} disabled={busy || disabled} onClick={onClick}>
+    <Button variant="primary" type={submit ? 'submit' : 'button'} icon={icon} disabled={busy || disabled} onClick={onClick}>
       {children}
       {!disabled && !busy && <Kbd onAccent>⏎</Kbd>}
     </Button>
@@ -922,6 +933,7 @@ function AddServer({ seed, onClose }: { seed: Seed; onClose: () => void }) {
               <span className={SUB}>{issuer}’s page opened in a new tab. This waits until you approve or close it.</span>
               <span className="flex flex-wrap items-center gap-1.5">
                 <a href={waiting} target="_blank" rel="noopener noreferrer" className={buttonClass('secondary', 'sm')}>
+                  <Icon name="external" />
                   Open the page again
                 </a>
                 <Button
@@ -986,7 +998,7 @@ function AddServer({ seed, onClose }: { seed: Seed; onClose: () => void }) {
               {waiting ? (
                 <Primary busy disabled>{`Waiting for ${issuer}…`}</Primary>
               ) : (
-                <Primary busy={busy} disabled={Boolean(refused) && !clientId.trim()} onClick={startSignIn}>
+                <Primary busy={busy} icon="external" disabled={Boolean(refused) && !clientId.trim()} onClick={startSignIn}>
                   Sign in with {issuer}
                 </Primary>
               )}
@@ -1046,7 +1058,7 @@ function AddServer({ seed, onClose }: { seed: Seed; onClose: () => void }) {
       {step === 'tools' && kept && (
         <form className="flex flex-col gap-3" onSubmit={finish}>
           {signedIn !== undefined && (
-            <Banner tone="ok">
+            <Banner tone="ok" icon="check">
               Signed in to <b className="font-medium">{kept.name}</b>
               {signedIn ? ` as ${signedIn}` : ''}.
             </Banner>
@@ -1135,7 +1147,7 @@ export function McpServerPage() {
           {view && <Tag tone={remote ? 'info' : 'neutral'}>{remote ? 'Remote MCP' : 'Local MCP'}</Tag>}
         </span>
       }
-      meta="this machine only"
+      actions={<span className="font-mono text-2xs text-fg-2">this machine only</span>}
       label="mcp-server"
     >
       {servers.isPending && <Skeleton className="h-40" />}
@@ -1154,6 +1166,10 @@ function ServerDetail({ view }: { view: McpServerView }) {
   const [changing, setChanging] = useState(false)
   const server = view.server
   const tools = useQuery({ queryKey: keys.mcpTools(server.name), queryFn: () => api.mcpServerTools(server.name) })
+  // Listing them is what dates the list and counts it in Settings' rows.
+  useEffect(() => {
+    if (tools.dataUpdatedAt) void queries.invalidateQueries({ queryKey: keys.mcpServers })
+  }, [tools.dataUpdatedAt, queries])
   const ticked = Object.values(server.pages).some(Boolean)
   const signOut = () =>
     api.mcpSignOut(server.name).then(
@@ -1180,10 +1196,10 @@ function ServerDetail({ view }: { view: McpServerView }) {
       {state.state === 'expired' && (
         <Banner tone="warn" urgent>
           <span className="flex flex-wrap items-center gap-2">
-            <span>
+            <span className="min-w-0 flex-1">
               {state.why} Agents’ calls to <code className="font-mono">{server.name}</code> fail until you sign in again.
             </span>
-            <Button size="sm" variant="primary" onClick={() => signIn(server.name)}>
+            <Button size="sm" variant="primary" icon="external" className="ml-auto" onClick={() => signIn(server.name)}>
               Sign in again
             </Button>
           </span>
@@ -1268,7 +1284,12 @@ function ServerDetail({ view }: { view: McpServerView }) {
         label="Tools"
         aside={
           <>
-            {tools.data && <span className={SUB}>{tools.data.length}</span>}
+            {tools.data && (
+              <span className={SUB}>
+                {tools.data.length}
+                {view.listed_ms !== null && ` · listed ${agoWithSuffix(view.listed_ms, now)}`}
+              </span>
+            )}
             <span className={cx(SUB, 'ml-auto max-md:hidden')}>When an agent calls it</span>
             <span className={cx(SUB, 'w-[52px] text-right max-md:hidden')}>Pages</span>
           </>

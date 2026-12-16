@@ -79,6 +79,11 @@ impl Proposals {
         self.list.iter().find(|proposal| proposal.id == id)
     }
 
+    /// Whether a proposal of the thread's waits on the person.
+    pub(crate) fn waiting_in(&self, thread: &str) -> bool {
+        self.list.iter().any(|proposal| proposal.thread == thread && !settled(&proposal.state))
+    }
+
     /// The thread's proposal of `name` that waits on the person.
     fn open(&self, thread: &str, name: &str) -> Option<u64> {
         self.list
@@ -175,7 +180,9 @@ fn said(proposal: &McpProposal, restarts: bool) -> String {
     }
 }
 
-/// What the agent is told when it starts again with `names`.
+/// What the agent is told when it starts again with `names`. The web UI
+/// reads it back to draw the restart in the chat (`restartedWith` in
+/// `web/src/mcpProposals.ts`): keep the two alike.
 fn resume_note(names: &[String]) -> String {
     let tools: Vec<String> = names.iter().map(|name| format!("{name}'s as mcp__{name}__<tool>")).collect();
     format!(
@@ -355,6 +362,7 @@ impl Core {
         });
         self.mcp_proposals.save(&self.data_dir);
         self.announce(BusEvent::McpProposals { thread });
+        self.announce(BusEvent::Threads);
         self.answer_when_decided(id, reply);
     }
 
@@ -424,6 +432,7 @@ impl Core {
         self.mcp_proposals.save(&self.data_dir);
         let Some(proposal) = self.mcp_proposals.get(id).cloned() else { return };
         self.announce(BusEvent::McpProposals { thread: proposal.thread.clone() });
+        self.announce(BusEvent::Threads);
         if state == ProposalState::Added {
             self.restart_with_server(&proposal).await;
         }

@@ -94,8 +94,8 @@ import { runsOfThread, useResearchRuns } from '../research'
 import { Avatar, Button, Counts, Dot, Icon, Input, Kbd, KeyValue, Popover, Skeleton, Tabs, buttonClass, cx, toast } from '../ui'
 import { AgentDock, AgentTail, EscalationCard, PermissionCard, PlanCard, SignInCard } from './Agent'
 import { AccessPanel, Approvals } from './Sandbox'
-import { McpMissing, McpProposals, ProposedServerStep } from './McpProposals'
-import { proposedInCall } from '../mcpProposals'
+import { McpMissing, McpProposals, ProposedServerStep, RestartedWith } from './McpProposals'
+import { proposedInCall, restartedWith } from '../mcpProposals'
 import { CommentThread } from './CommentThread'
 import { CopyLink } from './CopyLink'
 import { DiffPanel } from './DiffPanel'
@@ -1342,6 +1342,7 @@ const TranscriptRow = memo(function TranscriptRow({
     grouping === 'turn' && running ? sinceWrote(pieces, tasks) : { wrote: -1, since: [], carded: [], activity: [] }
   const final = row.entries[row.entries.length - 1]
   const worked = row.prompt && final ? duration(row.prompt.time_ms, final.time_ms) : null
+  const restarted = row.prompt?.kind === 'notice' ? restartedWith(row.prompt.text) : null
   const drawn = (piece: Piece) =>
     piece.kind === 'tools' ? (
       <RunFold key={piece.entries[0].index} entries={piece.entries} until={piece.until} live={running} {...props} />
@@ -1361,6 +1362,7 @@ const TranscriptRow = memo(function TranscriptRow({
   return (
     <div id={row.turn ? `turn-${row.turn.number}` : undefined} className="group/turn py-[calc(12px*var(--density))]">
       <div className="flex min-w-0 flex-col gap-[calc(14px*var(--density))]">
+        {restarted && <RestartedWith thread={props.thread} servers={restarted} />}
         {row.prompt?.kind === 'user' && (
           <Entry entry={row.prompt} turn={row.turn?.number} {...props}>
             <EntryText entry={row.prompt} />

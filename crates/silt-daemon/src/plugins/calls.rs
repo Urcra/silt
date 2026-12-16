@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use silt_store::{GrantRecord, PluginCallRecord, Store};
 use silt_types::ThreadId;
+use silt_workspace::WorkspaceId;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use super::Outcome;
@@ -67,6 +68,12 @@ pub struct ApprovalView {
     pub effects: Vec<silt_plugin::Effect>,
     /// What decided it, such as a rule or an untrusted publisher.
     pub why: Option<String>,
+    /// The name of the workspace its run is in.
+    #[serde(default)]
+    pub workspace: String,
+    /// Approving may also set the tool's rule to allow ([`GrantScope::Always`]).
+    #[serde(default)]
+    pub allows_always: bool,
 }
 
 /// What an approval may also allow from then on.
@@ -580,13 +587,23 @@ impl Core {
         let thread = thread.map(|thread| self.find_thread(thread)).transpose()?;
         let calls = self.store.plugin_calls(thread, (!all).then_some("pending"), LISTED).await?;
         let now = now_ms();
+        let workspaces = self.workspaces();
+        let workspace_name = |id: &str| {
+            WorkspaceId::new(id)
+                .ok()
+                .and_then(|id| workspaces.get(&id).map(|workspace| workspace.name.clone()))
+                .unwrap_or_default()
+        };
         Ok(calls
             .into_iter()
             .filter(|call| call.asked && (all || state_of(call, now) == ApprovalState::Pending))
             .map(|call| {
                 let seen = described(&call);
                 let once = seen.once.unwrap_or(true);
+                let allows_always = seen.card.is_some() || call.kind == super::servers::KIND;
                 ApprovalView {
+                    workspace: workspace_name(&call.workspace),
+                    allows_always,
                     id: id_of(call.id),
                     thread: call.thread.to_string(),
                     plugin: seen.plugin,
