@@ -21,6 +21,22 @@ fn thread_in(machine: &Machine, workspace: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("a thread in {workspace}: {:?}", threads(machine)))
 }
 
+/// The arguments Claude Code's last run got for Silt's MCP server.
+fn silt_args(machine: &Machine) -> Vec<String> {
+    let config = fs::read_to_string(machine.claude_dir.join("mcp-config.json")).expect("Claude got Silt's MCP server");
+    let config: serde_json::Value = serde_json::from_str(&config).expect("json");
+    config["mcpServers"]["silt"]["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .filter_map(|arg| arg.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn run_token(machine: &Machine) -> String {
+    silt_args(machine).into_iter().skip_while(|arg| arg != "--token").nth(1).expect("a run token")
+}
+
 /// What `silt mcp` answers a history tool called with `arguments`.
 fn mcp_answer(machine: &Machine, thread: &str, token: &str, tool: &str, arguments: serde_json::Value) -> String {
     mcp_answer_with(machine, &["mcp", "--thread", thread, "--token", token], tool, arguments)
@@ -123,6 +139,7 @@ fn a_work_workspace_holds_its_agents_to_its_rules_and_keeps_its_history_apart() 
     let settings = fs::read_to_string(laptop.agents.join("logs/claude-settings")).expect("Claude got settings");
     let settings: serde_json::Value = serde_json::from_str(&settings).expect("json");
     assert_eq!(settings["permissions"]["disableBypassPermissionsMode"], "disable", "{settings}");
+    let unsandboxed = run_token(&laptop);
     assert!(!said.contains("sandboxed: "), "hiding other workspaces asks only for the agent's own sandbox: {said}");
     assert_eq!(settings["sandbox"]["enabled"], true, "{settings}");
     assert_eq!(settings["sandbox"]["failIfUnavailable"], true, "{settings}");
@@ -137,7 +154,8 @@ fn a_work_workspace_holds_its_agents_to_its_rules_and_keeps_its_history_apart() 
     fs::write(laptop.silt_home.join("agent-env"), "FAKE_LOG_DIR\n").expect("writes agent-env");
     let ran = in_work(&["claude"]);
     let said = String::from_utf8_lossy(&ran.stderr).into_owned();
-    if ran.status.success() {
+    let sandboxed = ran.status.success();
+    if sandboxed {
         // Silt's own sandbox is the wall (ADR 0093); the agent's own isn't forced on inside it.
         assert!(said.contains("sandboxed: no network"), "{said}");
         let settings = fs::read_to_string(laptop.agents.join("logs/claude-settings")).expect("Claude got settings");
@@ -154,15 +172,8 @@ fn a_work_workspace_holds_its_agents_to_its_rules_and_keeps_its_history_apart() 
     assert!(personal["server"].is_string(), "the default workspace syncs as before: {personal}");
 
     // The work agent's history tools, with its run's token, don't reach the personal thread.
-    let config = fs::read_to_string(laptop.claude_dir.join("mcp-config.json")).expect("Claude got Silt's MCP server");
-    let config: serde_json::Value = serde_json::from_str(&config).expect("json");
-    let args: Vec<String> = config["mcpServers"]["silt"]["args"]
-        .as_array()
-        .expect("args")
-        .iter()
-        .filter_map(|arg| arg.as_str().map(str::to_owned))
-        .collect();
-    let token = args.iter().skip_while(|arg| *arg != "--token").nth(1).cloned().expect("a run token");
+    let args = silt_args(&laptop);
+    let token = run_token(&laptop);
     let work_id = work_thread["id"].as_str().expect("id");
     let personal_id = personal["id"].as_str().expect("id");
     let own = mcp_answer(&laptop, work_id, &token, "silt_history_read", serde_json::json!({}));
@@ -199,8 +210,15 @@ fn a_work_workspace_holds_its_agents_to_its_rules_and_keeps_its_history_apart() 
     let forged = mcp_answer_with(&laptop, &["mcp", "--thread", work_id, "--token", "not-a-token", "--ui"], "silt_artifact", page);
     assert!(forged.contains("this run's token isn't known here"), "{forged}");
 
-    // The plugin on in Work waits for the person on a change, and its run hears how they answered (ADR 0093).
+    // The plugin on in Work is a sandbox extension: a run outside the sandbox
+    // reaches the car itself (#555).
     let arguments = serde_json::json!({"target": "car-1.fleet.test", "command": "uptime"});
+    let outside = mcp_answer(&laptop, work_id, &unsandboxed, "ssh_commands_run", arguments.clone());
+    assert!(outside.contains("isn't sandboxed"), "{outside}");
+    if !sandboxed {
+        return;
+    }
+    // In the sandbox, it waits for the person on a change, and its run hears how they answered (ADR 0093).
     let said = std::thread::scope(|scope| {
         let call = scope.spawn(|| mcp_answer(&laptop, work_id, &token, "ssh_commands_run", arguments.clone()));
         let mut waiting = None;

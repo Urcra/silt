@@ -1362,6 +1362,32 @@ fn a_command_left_running_that_ended_unheard_is_marked_stopped_when_stopped() {
     assert_eq!(listed_background(&api, &thread), 0, "{live}");
 }
 
+/// ACP has no update for a compaction: Silt reads it in Claude Code's
+/// transcript and records it, with its summary, so the thread shows it.
+#[test]
+fn a_compaction_claude_s_transcript_tells_reaches_the_thread() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let agents = serde_json::json!([{"id": "claude-acp", "name": "Fake Claude", "command": fake, "env": {"FAKE_ACP_V2": "1"}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let start = serde_json::json!({"clone": env.repo, "agent": "claude-acp", "prompt": "add acp Compacted"});
+    let started = api.ok("POST", "/api/agents/start", Some(start));
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
+    let compactions = || -> Vec<String> {
+        history_entries(&api, &thread)
+            .iter()
+            .filter(|entry| entry["kind"] == "compaction")
+            .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert!(eventually(|| compactions().len() == 2), "{:?}", compactions());
+    let told = compactions();
+    assert!(told[0].starts_with("(context compacted"), "the boundary first: {told:?}");
+    assert_eq!(told[1], "We were adding acp.");
+}
+
 /// Claude's adapter never says when a command Claude's PowerShell tool left
 /// running ends, only Claude Code's transcript does: Silt reads it there,
 /// rather than showing the command running for good.
@@ -1498,6 +1524,33 @@ fn an_agent_started_again_keeps_the_threads_model() {
     let threads = api.ok("GET", "/api/threads", None);
     let listed = threads.as_array().expect("a list").iter().find(|listed| listed["id"] == thread.as_str()).expect("listed");
     assert_eq!(listed["agent_settings"], serde_json::json!({"agent": "Fake v1", "settings": {"model": "smart"}}), "{listed}");
+}
+
+/// A revert is refused while the thread's agent works, and ends it once it
+/// waits for a prompt: its session holds the turns the revert rewinds, which
+/// it would otherwise go on with, as an agent whose context those turns
+/// filled would go on failing.
+#[test]
+fn a_revert_waits_for_the_agents_turn_and_ends_the_agent() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_fake_acp(&env, &api, "v1", "add acp One");
+    settled_history(&api, &thread, "Done: add acp One");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": "add acp Two"})));
+    settled_history(&api, &thread, "Done: add acp Two");
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None);
+    let revert = || api.call("POST", &format!("/api/threads/{thread}/revert"), Some(serde_json::json!({"turn": 1})));
+
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": "Ponder"})));
+    assert!(eventually(|| ["working", "awaiting_permission"].contains(&live()["agent"]["state"].as_str().unwrap_or_default())));
+    let (reverted, refused) = revert();
+    assert!(!reverted, "reverted under a working agent: {refused}");
+    assert!(refused.to_string().contains("stop it before reverting"), "{refused}");
+    settled_history(&api, &thread, "Done: Ponder");
+
+    let (reverted, answer) = revert();
+    assert!(reverted, "{answer}\n{}", api.daemon_log());
+    assert!(eventually(|| live()["agent"]["state"] == "stopped"), "the idle agent goes on: {}", live());
 }
 
 /// What the agent left running goes with it, whether the person stops the
@@ -3378,6 +3431,90 @@ fn output_once_released(command: &mut Command) -> std::process::Output {
 fn web_ui(url: &str) -> (&str, &str) {
     let (page, token) = url.trim().split_once("#token=").expect("a URL with a token");
     (page.split_once("/?").map_or(page.trim_end_matches('/'), |(base, _project)| base), token)
+}
+
+/// An agent proposes an MCP server with `silt_mcp_add`, and the person
+/// decides in the chat (ADR 0224). Not now tells the agent so, and it may
+/// not propose that server again in the thread. Added, the server is set up
+/// on in the thread's workspace, and the agent starts again with it,
+/// resuming. A server the thread's agent used that isn't set up here is
+/// named as missing.
+#[test]
+fn an_agent_proposes_an_mcp_server_and_the_person_decides_in_the_chat() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_fake_acp(&env, &api, "v1", "Hello");
+    settled_history(&api, &thread, "Done: Hello");
+    let prompt = |text: &str| {
+        api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": text})));
+    };
+    let asking = |name: &str| {
+        let mut found = serde_json::Value::Null;
+        let asked = eventually(|| {
+            let listed = api.ok("GET", &format!("/api/mcp-proposals?thread={thread}"), None);
+            let open = listed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|proposal| proposal["server"]["name"] == name && proposal["state"]["state"] == "asking");
+            found = open.cloned().unwrap_or_default();
+            open.is_some()
+        });
+        assert!(asked, "{name} was never proposed\n{}", api.daemon_log());
+        found
+    };
+    let answer = |proposal: &serde_json::Value, accept: bool| {
+        api.ok("POST", &format!("/api/mcp-proposals/{}", proposal["id"]), Some(serde_json::json!({"accept": accept})))
+    };
+
+    let nope = "Propose server nope http://127.0.0.1:9/mcp";
+    prompt(nope);
+    let proposal = asking("nope");
+    assert_eq!((&proposal["why"], &proposal["agent"]), (&serde_json::json!("To try its tools."), &serde_json::json!("Fake v1")));
+    assert_eq!(proposal["server"]["url"], "http://127.0.0.1:9/mcp", "{proposal}");
+    let waiting = api.ok("GET", "/api/mcp-proposals", None);
+    assert!(waiting.as_array().is_some_and(|open| open.iter().any(|open| open["id"] == proposal["id"])), "{waiting}");
+    assert_eq!(answer(&proposal, false)["state"], "declined");
+    let entries = settled_history(&api, &thread, &format!("Done: {nope}"));
+    assert!(entries.iter().any(|(_, text)| text.contains("said not now to nope")), "the agent hears no: {entries:?}");
+    prompt(&format!("Again: {nope}"));
+    let entries = settled_history(&api, &thread, &format!("Done: Again: {nope}"));
+    assert!(
+        entries.iter().filter(|(_, text)| text.contains("said not now to nope")).count() >= 2,
+        "proposed again, it's refused at once: {entries:?}"
+    );
+
+    let tools = "Propose server tools http://127.0.0.1:9/mcp";
+    prompt(tools);
+    let proposal = asking("tools");
+    assert_eq!(answer(&proposal, true)["state"], "added");
+    let set_up = api.ok("GET", "/api/page-connectors", None);
+    let server = set_up.as_array().into_iter().flatten().find(|server| server["name"] == "tools").cloned().unwrap_or_default();
+    assert_eq!(server["url"], "http://127.0.0.1:9/mcp", "{set_up}");
+    assert_eq!(server["workspaces"], serde_json::json!([proposal["workspace"]]), "on in the thread's workspace: {server}");
+    let restarted = eventually(|| {
+        let history = api.ok("GET", &format!("/api/threads/{thread}/history?whole=true"), None);
+        let idle = api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "idle";
+        idle && history["entries"].as_array().into_iter().flatten().any(|entry| {
+            entry["kind"] == "notice"
+                && entry["text"].as_str().is_some_and(|text| text.contains("added the MCP server you proposed, tools"))
+        })
+    });
+    assert!(restarted, "the agent never restarted with tools\n{}", api.daemon_log());
+    let listed = api.ok("GET", &format!("/api/mcp-proposals?thread={thread}"), None);
+    let states: Vec<&serde_json::Value> =
+        listed.as_array().into_iter().flatten().map(|proposal| &proposal["state"]["state"]).collect();
+    assert_eq!(states, [&serde_json::json!("declined"), &serde_json::json!("added")], "newest last: {listed}");
+    prompt("List servers");
+    let entries = settled_history(&api, &thread, "Done: List servers: servers silt, tools");
+    assert!(entries.iter().any(|(_, text)| text.contains("restarts you with its tools")), "{entries:?}");
+
+    prompt("Use tool mcp__elsewhere__render");
+    settled_history(&api, &thread, "Done: Use tool mcp__elsewhere__render");
+    prompt("Use tool mcp__tools__list");
+    settled_history(&api, &thread, "Done: Use tool mcp__tools__list");
+    let missing = api.ok("GET", &format!("/api/threads/{thread}/mcp-missing"), None);
+    assert_eq!(missing, serde_json::json!([{"name": "elsewhere", "target": null}]), "tools is set up here");
 }
 
 /// A sandboxed agent the web UI runs asks for a folder its workspace's

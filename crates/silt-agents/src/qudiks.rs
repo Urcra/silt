@@ -42,6 +42,12 @@ fn home_in(cwd: &Path) -> Option<PathBuf> {
     resolve(|variable| crate::workspace_home(variable, cwd).or_else(|| process_value(variable)), crate::home())
 }
 
+/// The rollout of session `session` in `cwd`'s Qudiks home, as
+/// [`codex::rollout_of`] finds Codex's.
+pub fn rollout_of(cwd: &Path, session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
+    codex::rollout_in(&home_in(cwd)?, session, since_ms)
+}
+
 /// The homes to import from: this process's and each workspace's own,
 /// leaving out those that are a Codex home too, whose sessions Codex's
 /// adapter imports, as nothing in a rollout says which of the two wrote it.
@@ -171,6 +177,7 @@ mod tests {
             cwd: "/w".into(),
             mcp: crate::McpServer { command: "silt".into(), args: vec!["mcp".into()] },
             computer: None,
+            servers: Vec::new(),
             hook_command: String::new(),
             hook_program: "silt".into(),
             instructions: None,
@@ -200,6 +207,7 @@ mod tests {
             cwd: "/w".into(),
             mcp: crate::McpServer { command: "silt".into(), args: vec!["mcp".into()] },
             computer: None,
+            servers: Vec::new(),
             hook_command: String::new(),
             hook_program: "silt".into(),
             instructions: None,

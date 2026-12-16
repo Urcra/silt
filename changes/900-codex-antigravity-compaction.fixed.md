@@ -1,0 +1,1 @@
+- Antigravity's compactions show in its threads, with the summary it resumed from, whether it ran in a terminal or from the web UI. Codex's and Qudiks' do too when they run from the web UI, as they already did in a terminal.

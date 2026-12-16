@@ -1,8 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useSearch } from '@tanstack/react-router'
-import { type ReactNode, useState } from 'react'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { type KeyboardEvent, type ReactNode, useState } from 'react'
 import { api, type ActionSpec, type GitUpdate, type PluginView, type Rule, type SettingSpec } from '../api'
 import { keys, message } from '../query'
+import type { SettingsSearch } from '../router'
+import { McpServersTab } from './McpServers'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { Banner, Button, Chip, Dialog, EmptyState, Icon, Input, Select, Skeleton, Tag, cx, toast } from '../ui'
 import { Markdown } from './Markdown'
@@ -94,8 +96,86 @@ function OnIn({ view }: { view: PluginView }) {
   )
 }
 
-/** Settings › Plugins (ADR 0104): every plugin installed here, by where it came from. */
+type Kind = 'mcp' | 'extensions'
+
+/** Settings › Plugins (ADR 0104, ADR 0224): a tab for each kind, MCP servers first. */
 export function PluginsSettings() {
+  const search = useSearch({ strict: false }) as SettingsSearch
+  const navigate = useNavigate()
+  const kind: Kind = search.kind === 'extensions' ? 'extensions' : 'mcp'
+  const servers = useQuery({ queryKey: keys.mcpServers, queryFn: api.mcpServers })
+  const plugins = useQuery({ queryKey: keys.plugins, queryFn: api.plugins })
+  const pick = (next: Kind) =>
+    void navigate({
+      to: '/settings/$section',
+      params: { section: 'plugins' },
+      search: next === 'extensions' ? { kind: 'extensions' } : {},
+      replace: true,
+    })
+  return (
+    <section aria-label="Plugins" className="flex flex-col gap-4">
+      <h2 className={SETTINGS_HEADING}>Plugins</h2>
+      <p className="text-sm text-fg-2">
+        What your agents get beyond their own tools, through Silt. Each workspace chooses which plugins its agents get.
+      </p>
+      <KindTabs
+        value={kind}
+        onChange={pick}
+        tabs={[
+          { id: 'mcp', label: 'MCP servers', count: servers.data?.length },
+          { id: 'extensions', label: 'Sandbox extensions', count: plugins.data?.length },
+        ]}
+      />
+      {kind === 'mcp' ? <McpServersTab /> : <SandboxExtensions />}
+    </section>
+  )
+}
+
+/** Tabs under a line, as a page's kinds of one thing are; arrow keys move between them. */
+function KindTabs({
+  value,
+  onChange,
+  tabs,
+}: {
+  value: Kind
+  onChange: (kind: Kind) => void
+  tabs: { id: Kind; label: string; count: number | undefined }[]
+}) {
+  const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const to = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[event.key]
+    if (to === undefined) return
+    event.preventDefault()
+    const target = tabs[(to + tabs.length) % tabs.length]!
+    onChange(target.id)
+    event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-kind="${target.id}"]`)?.focus()
+  }
+  return (
+    <div role="tablist" aria-label="Kinds of plugin" className="flex gap-0.5 border-b border-line">
+      {tabs.map((tab, index) => (
+        <button
+          key={tab.id}
+          type="button"
+          role="tab"
+          data-kind={tab.id}
+          aria-selected={tab.id === value}
+          tabIndex={tab.id === value ? 0 : -1}
+          onClick={() => onChange(tab.id)}
+          onKeyDown={(event) => move(event, index)}
+          className={cx(
+            '-mb-px inline-flex items-center gap-1.5 border-b-2 px-2.5 py-1.5 text-sm max-md:min-h-11',
+            tab.id === value ? 'border-accent font-medium text-fg-1' : 'border-transparent text-fg-2 hover:text-fg-1',
+          )}
+        >
+          {tab.label}
+          <span className="font-mono text-2xs text-fg-3">{tab.count ?? '·'}</span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** Sandbox extensions (ADR 0104): every plugin installed here, by where it came from. */
+function SandboxExtensions() {
   const queries = useQueryClient()
   const plugins = useQuery({ queryKey: keys.plugins, queryFn: api.plugins })
   // Opening the list asks each git plugin's repository whether a newer version is out.
@@ -116,12 +196,11 @@ export function PluginsSettings() {
     groups.set(group, [...(groups.get(group) ?? []), view])
   }
   return (
-    <section aria-label="Plugins" className="flex flex-col gap-4">
-      <h2 className={SETTINGS_HEADING}>Plugins</h2>
-      <p className="text-sm text-fg-2">
-        What your sandboxed agents reach beyond their checkout, through Silt. A plugin's calls run outside the sandbox with
-        credentials the agent never sees; each workspace chooses which plugins its agents get.
-      </p>
+    <>
+      <Banner>
+        Only agents in Silt’s sandbox get these: they’re how it reaches what its sandbox keeps out. An agent outside it already
+        reaches all of it.
+      </Banner>
       <div>
         <Button onClick={() => setAdding(true)}>Add from git…</Button>
       </div>
@@ -149,7 +228,7 @@ export function PluginsSettings() {
         </EmptyState>
       )}
       <AddFromGit open={adding} onClose={() => setAdding(false)} />
-    </section>
+    </>
   )
 }
 

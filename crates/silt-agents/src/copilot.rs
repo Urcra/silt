@@ -215,13 +215,45 @@ pub fn read_line(line: &str) -> Read {
             read.marks.push(Mark::ToolFinished { tool_use_id: text("toolCallId") });
             read.entries.push(Entry::ToolResult { tool_use_id: text("toolCallId"), text: result, is_error: !success });
         }
-        "session.compaction_complete" => {
-            let summary = text("summaryContent");
-            read.entries.push(Entry::Compaction { summary: (!summary.is_empty()).then_some(summary) });
-        }
+        "session.compaction_complete" => match applied_compaction(&data) {
+            Some(summary) => read.entries.push(Entry::Compaction { summary }),
+            None => read.entries.push(Entry::Other { kind: kind.to_owned() }),
+        },
         other => read.entries.push(Entry::Other { kind: other.to_owned() }),
     }
     read
+}
+
+/// The summary a `session.compaction_complete` kept, where the compaction
+/// was applied: one that failed, or was dropped, left the context as it was.
+fn applied_compaction(data: &Value) -> Option<Option<String>> {
+    let failed = data.get("success").and_then(Value::as_bool) == Some(false);
+    let outcome = data.get("outcome").and_then(Value::as_str);
+    if failed || outcome.is_some_and(|outcome| outcome != "applied") {
+        return None;
+    }
+    let summary = data.get("summaryContent").and_then(Value::as_str).filter(|summary| !summary.is_empty());
+    Some(summary.map(str::to_owned))
+}
+
+/// The compactions `lines` of a session's `events.jsonl` record, applied,
+/// in order.
+pub fn compactions(lines: &str) -> Vec<Option<String>> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"session.compaction_complete\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.compaction_complete"))
+        .filter_map(|event| applied_compaction(event.get("data")?))
+        .collect()
+}
+
+/// The `events.jsonl` of session `session` in `cwd`, where Copilot keeps it.
+pub fn events_of(cwd: &Path, session: &str) -> Option<PathBuf> {
+    if !crate::is_safe_id(session) {
+        return None;
+    }
+    Some(session_dir(&home_in(cwd)?, session).join("events.jsonl"))
 }
 
 /// What a `system.notification` says ended: a shell left running, or a
@@ -411,6 +443,11 @@ impl Agent for Copilot {
     fn sign_in(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         let config = crate::home_from(home, env, "COPILOT_HOME", ".copilot");
         ["apps.json", "hosts.json"].iter().map(|file| config.join(file)).collect()
+    }
+
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let path = crate::home_from(home, env, "COPILOT_HOME", ".copilot").join("mcp-config.json");
+        vec![crate::McpConfig { path, format: crate::McpFormat::McpServers }]
     }
 
     fn id(&self) -> &'static str {
@@ -860,5 +897,28 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].cwd.as_deref(), Some(Path::new("/w/repo")));
         assert!(found[0].started_ms.is_some());
+    }
+
+    #[test]
+    fn only_an_applied_compaction_counts() {
+        let event = |data: &str| format!(r#"{{"type":"session.compaction_complete","data":{data},"id":"1","timestamp":"t"}}"#);
+        let applied = event(r#"{"success":true,"outcome":"applied","summaryContent":"<overview>lexer</overview>"}"#);
+        let failed = event(r#"{"success":false,"summaryContent":""}"#);
+        let dropped = event(r#"{"success":true,"outcome":"discarded","summaryContent":"x"}"#);
+        let older = event(r#"{"summaryContent":""}"#);
+        let started = r#"{"type":"session.compaction_start","data":{"trigger":"threshold"}}"#;
+        let lines = [applied.as_str(), started, failed.as_str(), dropped.as_str(), older.as_str()].join("\n");
+        assert_eq!(compactions(&lines), [Some("<overview>lexer</overview>".to_owned()), None]);
+        assert_eq!(read_line(&applied).entries, [Entry::Compaction { summary: Some("<overview>lexer</overview>".into()) }]);
+        assert!(matches!(&read_line(&failed).entries[..], [Entry::Other { .. }]), "a failed one changed nothing");
+    }
+
+    #[test]
+    fn a_session_s_events_are_found_by_a_safe_id_only() {
+        let cwd = Path::new("/w");
+        assert!(events_of(cwd, "b9271e00-3a45-4c06-bfab-55c3216f36a9").is_some_and(|path| {
+            path.ends_with(Path::new("session-state").join("b9271e00-3a45-4c06-bfab-55c3216f36a9").join("events.jsonl"))
+        }));
+        assert_eq!(events_of(cwd, "../escape"), None);
     }
 }

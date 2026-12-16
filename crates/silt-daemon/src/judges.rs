@@ -259,6 +259,7 @@ impl Core {
             cwd: run.checkout.clone(),
             mcp: None,
             computer: None,
+            servers: Vec::new(),
             load: None,
             sign_in_first: None,
             memory: None,

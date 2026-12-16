@@ -502,6 +502,20 @@ impl Core {
         true
     }
 
+    /// Restarts the thread's agent, resuming its session, and tells it
+    /// `note` once it's up, as for an MCP server added to it (ADR 0224).
+    /// Answers whether it did.
+    pub(crate) async fn restart_resuming(&mut self, thread: ThreadId, note: String) -> bool {
+        if !self.acp.contains_key(&thread) {
+            return false;
+        }
+        self.restart_agent(thread, None).await;
+        if let Some(run) = self.acp.get_mut(&thread) {
+            run.resume_note = Some(note);
+        }
+        true
+    }
+
     /// Sends a prompt the agent refused for want of a sign-in, as it was:
     /// the log has it already.
     pub(super) fn resend(&mut self, thread: ThreadId) -> bool {

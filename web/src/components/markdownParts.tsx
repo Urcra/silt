@@ -1,7 +1,8 @@
 // What chat's Markdown and a doc's read view share: how each piece of Markdown is drawn, and a doc's blocks as Markdown.
 
 import { type ReactElement, type ReactNode, isValidElement } from 'react'
-import { type Components } from 'react-markdown'
+import { type Components, defaultUrlTransform } from 'react-markdown'
+import { isLocalPath } from '../fileLinks'
 import { cx } from '../ui'
 import { CodeBlock } from './Markdown'
 import { MarkdownLink } from './MarkdownLink'
@@ -11,6 +12,14 @@ export function textOf(node: ReactNode): string {
   if (Array.isArray(node)) return node.map(textOf).join('')
   if (isValidElement<{ children?: ReactNode }>(node)) return textOf(node.props.children)
   return ''
+}
+
+/**
+ * A link's URL as Markdown keeps it: react-markdown's own rule, which blanks a Windows path or a `file:` URL along with
+ * `javascript:`, but those name files of the thread, which `MarkdownLink` opens.
+ */
+export function urlTransform(url: string): string {
+  return isLocalPath(url) ? url : defaultUrlTransform(url)
 }
 
 export const COMPONENTS: Components = {

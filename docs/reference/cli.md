@@ -797,6 +797,90 @@ Turn a plugin off in a workspace
 - `<NAME>`
 - `--workspace <WORKSPACE>`
 
+## `silt mcp-server`
+
+MCP servers: tools agents in the workspaces you choose get under each server's own name, through Silt
+
+### `silt mcp-server add`
+
+Set up an MCP server: a remote one by its URL, or a local one by the command after `--`
+
+- `<NAME>`: What agents see its tools under, as `mcp__<name>__<tool>`
+- `--url <URL>`: A remote server's Streamable HTTP address
+- `--workspace <WORKSPACE>`: Turn it on in this workspace, whose agents then get its tools; may be given more than once
+- `--env <NAME>`: An environment variable a local server gets, by name; may be given more than once
+- `--sandboxed`: Run a local server in a sandbox of its own: its own folder, and no network but to the hosts given with `--host`
+- `--host <HOST>`: A host a sandboxed server reaches, through Silt's gateway; may be given more than once
+- `--oauth`: A remote server Silt signs in to with OAuth; sign in with `silt mcp-server sign-in`
+- `--client-id <CLIENT_ID>`: The client ID the service gave you, for one that takes neither Silt's client document nor registering Silt
+- `<COMMAND>`: A local server's command and its arguments
+
+### `silt mcp-server list`
+
+List the MCP servers set up here, the workspaces each is on in, and whether it's signed in to
+
+### `silt mcp-server sign-in`
+
+Sign in to a server that takes OAuth, in the browser, and wait until it's done
+
+- `<NAME>`
+- `--no-browser`: Print the page to open rather than opening it
+
+### `silt mcp-server sign-out`
+
+Forget this machine's sign-in to a server
+
+- `<NAME>`
+
+### `silt mcp-server import`
+
+Set up servers your agent CLIs' own configuration names, without their secrets; with no names, list them and where each was found
+
+- `<NAMES>`: The servers to set up, by the names listed
+- `--workspace <WORKSPACE>`: Turn them on in this workspace, whose agents then get their tools; may be given more than once
+
+### `silt mcp-server tools`
+
+List a server's tools and what an agent's call of each does
+
+- `<NAME>`
+
+### `silt mcp-server remove`
+
+Remove an MCP server
+
+- `<NAME>`
+
+### `silt mcp-server enable`
+
+Turn a server on in a workspace, whose agents then get its tools
+
+- `<NAME>`
+- `--workspace <WORKSPACE>`
+
+### `silt mcp-server disable`
+
+Turn a server off in a workspace
+
+- `<NAME>`
+- `--workspace <WORKSPACE>`
+
+### `silt mcp-server rule`
+
+Choose what an agent's call of one of a server's tools does
+
+- `<NAME>`
+- `<TOOL>`
+- `<RULE>`
+
+### `silt mcp-server secret`
+
+Keep a header a remote server is sent in this machine's keyring, read from stdin
+
+- `<NAME>`
+- `<HEADER>`: The header, such as `Authorization`
+- `--remove`: Forget it
+
 ## `silt approvals`
 
 Plugin calls waiting for your approval
@@ -1178,6 +1262,7 @@ Serve Silt's history tools to an agent over MCP on stdio
 - `--ui`: A person watches the run in the web UI: offer the tools that show them images and artifacts
 - `--computer <PROFILE>`: Serve the computer tools instead, in this format: claude, openai, gemini, agnostic, qwen or qwen-pixels
 - `--host`: With --computer: the run may ask for the person's own desktop too
+- `--server <NAME>`: Serve the tools of this MCP server set up with `silt mcp-server` instead, each call through Silt; needs the run's token
 
 ### `silt sample-tools`
 

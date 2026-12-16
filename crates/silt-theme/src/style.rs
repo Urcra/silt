@@ -72,6 +72,7 @@ pub const ICON_NAMES: &[&str] = &[
     "arrowUp",
     "mic",
     "external",
+    "plug",
     "edit",
     "image",
     "video",

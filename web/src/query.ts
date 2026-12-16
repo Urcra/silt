@@ -16,9 +16,11 @@ const KEPT_BY_EVENTS = new Set([
   'asks',
   'cloud-calls',
   'approvals',
+  'mcp-proposals',
   'graph',
   'status',
   'plugins',
+  'mcp-servers',
   'large-scans',
 ])
 
@@ -76,12 +78,20 @@ export const keys = {
   access: (thread: string) => ['approvals', 'access', thread] as const,
   /** Under approvals, so the bus's word for them refetches it too. */
   hostDesktop: (thread: string) => ['approvals', 'host-desktop', thread] as const,
+  /** Agents' proposals of MCP servers in a thread (ADR 0224). */
+  mcpProposals: (thread: string) => ['mcp-proposals', thread] as const,
+  /** Under plugins, so a server added fetches it again. */
+  mcpMissing: (thread: string) => ['plugins', 'mcp-missing', thread] as const,
   sandboxChoice: (thread: string) => ['sandbox-choice', thread] as const,
   computerChoice: (thread: string) => ['computer-choice', thread] as const,
   plugins: ['plugins'] as const,
   // Apart from `plugins`, so a change to one doesn't ask every repository again.
   pluginUpdates: ['pluginUpdates'] as const,
   pluginActivity: (id: string) => ['pluginActivity', id] as const,
+  mcpServers: ['mcp-servers'] as const,
+  // Apart from `mcp-servers`: listing a server's tools starts it, so a change to the list mustn't start every one.
+  mcpTools: (name: string) => ['mcp-tools', name] as const,
+  mcpImportable: ['mcp-importable'] as const,
   artifacts: ['artifacts'] as const,
   mr: (id: string) => ['mrs', id] as const,
   mrBrief: (id: string) => ['mrs', id, 'brief'] as const,

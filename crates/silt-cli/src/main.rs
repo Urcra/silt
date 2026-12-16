@@ -7,6 +7,7 @@ mod design;
 mod desktop;
 mod logs;
 mod mcp;
+mod mcp_server;
 mod model;
 mod plugin;
 mod recording;
@@ -243,6 +244,11 @@ enum Command {
         #[command(subcommand)]
         command: plugin::PluginCommand,
     },
+    /// MCP servers: tools agents in the workspaces you choose get under each server's own name, through Silt
+    McpServer {
+        #[command(subcommand)]
+        command: mcp_server::McpServerCommand,
+    },
     /// Plugin calls waiting for your approval
     Approvals {
         /// Answered and expired ones too
@@ -456,8 +462,8 @@ enum Command {
     /// Serve Silt's history tools to an agent over MCP on stdio
     #[command(hide = true)]
     Mcp {
-        #[arg(long)]
-        thread: String,
+        #[arg(long, required_unless_present = "server")]
+        thread: Option<String>,
         /// The checkout whose skills to offer; defaults to the current directory
         #[arg(long)]
         checkout: Option<PathBuf>,
@@ -475,6 +481,10 @@ enum Command {
         /// With --computer: the run may ask for the person's own desktop too
         #[arg(long, requires = "computer")]
         host: bool,
+        /// Serve the tools of this MCP server set up with `silt mcp-server`
+        /// instead, each call through Silt; needs the run's token
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["computer", "thread"])]
+        server: Option<String>,
     },
     /// Serve the tools a page gave its question to the agent answering it
     #[command(hide = true)]
@@ -1187,6 +1197,7 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Workspace { command } => workspace::run(command),
         Command::Credential { command } => credential::run(command),
         Command::Plugin { command } => plugin::run(command),
+        Command::McpServer { command } => mcp_server::run(command),
         Command::Approvals { all, thread } => plugin::list(all, thread),
         Command::Approve { id, reject, grant, minutes } => plugin::answer(id, reject, grant.as_deref(), minutes),
         Command::Revoke { grant } => plugin::revoke(grant),
@@ -1466,8 +1477,13 @@ fn run() -> Result<(), Exn<CliError>> {
                 commands::daemon_logs(runs, shown)
             }
         },
-        Command::Mcp { thread, computer: Some(profile), token, host, .. } => mcp::serve_computer(&thread, profile, token, host),
-        Command::Mcp { thread, checkout, token, ui, computer: None, .. } => mcp::serve(&thread, checkout, token, ui),
+        Command::Mcp { server: Some(server), token, .. } => mcp::serve_server(&server, token),
+        Command::Mcp { thread, computer: Some(profile), token, host, .. } => {
+            mcp::serve_computer(&thread.unwrap_or_default(), profile, token, host)
+        }
+        Command::Mcp { thread, checkout, token, ui, computer: None, .. } => {
+            mcp::serve(&thread.unwrap_or_default(), checkout, token, ui)
+        }
         Command::SampleTools { file } => mcp::serve_page_tools(&file),
         Command::SandboxRun { plan, in_network, command } => sandbox::run(&plan, in_network, &command),
         Command::SandboxInit { relay, command } => sandbox::init(&relay, &command),

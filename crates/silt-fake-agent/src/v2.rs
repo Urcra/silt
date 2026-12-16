@@ -19,6 +19,8 @@
 //! `Delegated` makes it run a subagent that leaves a PowerShell command
 //! running, and tells neither's end: Claude Code queues both only in the
 //! main transcript, as it does on Windows.
+//! `Compacted` makes it compact its context, as Claude Code does, which
+//! goes only to the transcript, as a boundary and the summary kept.
 //! `Present` makes it put a plan to the person, as Claude's ExitPlanMode
 //! does, by asking leave to quit its plan mode. Its session offers the commands
 //! `count` and `compact` as it opens, and drops `compact` on a prompt.
@@ -86,6 +88,19 @@ fn report_in_transcript(cwd: &std::path::Path, session: &str, task: &str, call: 
     let content = notification(task, call);
     let line = json!({"type": "user", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": content}});
     append_to_transcript(cwd, session, &line)
+}
+
+/// Appends that Claude Code compacted the session, as its boundary and
+/// the summary it kept.
+fn compact_in_transcript(cwd: &std::path::Path, session: &str) -> Result<()> {
+    append_to_transcript(
+        cwd,
+        session,
+        &json!({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"}),
+    )?;
+    let summary =
+        json!({"type": "user", "isCompactSummary": true, "message": {"role": "user", "content": "We were adding acp."}});
+    append_to_transcript(cwd, session, &summary)
 }
 
 /// Appends that Claude Code queued the report that `task` completed, as it
@@ -353,6 +368,9 @@ pub async fn main() -> Result<()> {
                         say(&worker, &session, json!({"sessionUpdate": "session_message", "messageId": "deleg-1", "senderSessionId": session.to_string(), "recipientSessionId": "fake-child-3", "content": [{"type": "text", "text": "Render the views."}]}))?;
                         say(&worker, &child, json!({"sessionUpdate": "tool_call_update", "toolCallId": "ps-2", "name": "PowerShell", "rawInput": {"command": "Start-Sleep 1", "description": "Render", "run_in_background": true}, "status": "pending", "title": "Start-Sleep 1", "kind": "execute"}))?;
                         say(&worker, &child, json!({"sessionUpdate": "tool_call_update", "toolCallId": "ps-2", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": answer}}]}))?;
+                    }
+                    if prompt.contains("Compacted") {
+                        compact_in_transcript(&cwd, &session.to_string())?;
                     }
                     let powershell = prompt.contains("PowerShell");
                     if powershell {

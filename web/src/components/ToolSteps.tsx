@@ -30,6 +30,7 @@ import { LiveTool, TranscriptDetail } from '../detail'
 import { useNow } from '../now'
 import { Button, Icon, Kbd, Spinner, Tag, type Tone, cx } from '../ui'
 import { changeOf } from '../edits'
+import { proposedInCall, proposedLine } from '../mcpProposals'
 import { EditCard } from './EditCard'
 import { Fold } from './Fold'
 import { Markdown } from './Markdown'
@@ -225,6 +226,13 @@ function Said({ call, running = false }: { call: HistoryEntry; running?: boolean
   const tool = call.tool
   if (call.plan) return <span className="text-fg-2">Updated the plan · {call.plan.length} steps</span>
   if (proposedPlan(call)) return <span className="text-fg-2">Proposed a plan</span>
+  const proposed = proposedInCall(call)
+  if (proposed)
+    return (
+      <span className="min-w-0 font-mono break-all text-fg-1" title={call.text}>
+        <span className="font-medium">silt_mcp_add</span> <span className="text-fg-3">{proposedLine(proposed)}</span>
+      </span>
+    )
   if (!tool || tool.kind === 'other' || !tool.subject) {
     const { name, file, input } = toolOf(call)
     const given = file ?? input.slice(0, 160)

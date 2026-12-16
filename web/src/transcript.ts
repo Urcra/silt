@@ -4,6 +4,7 @@
 
 import type { AutoView, HistoryEntry, TurnInfo } from './api'
 import { askOfCall, cloudOfCall } from './askCall'
+import { proposedInCall } from './mcpProposals'
 import { NO_TASKS, type Tasks } from './tasks'
 
 export type Row =
@@ -143,7 +144,9 @@ function stands(step: ToolStep, tasks: Tasks): boolean {
     Boolean(proposedPlan(step.call)) ||
     // A call Auto refused never ran: it stays in its run, its reason under it (ADR 0132).
     (kind === 'execute' && Boolean(step.result?.outcome?.failed) && step.auto?.verdict !== 'refuse') ||
-    tasked(step, tasks)
+    tasked(step, tasks) ||
+    // A proposed MCP server's card says what came of it once the agent heard (ADR 0224).
+    (Boolean(step.result) && proposedInCall(step.call) !== null)
   )
 }
 

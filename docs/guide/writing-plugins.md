@@ -17,6 +17,9 @@ silt plugin dev .
 ## The manifest
 `silt-plugin.toml` declares everything the plugin can do, and Silt holds it to that:
 - **`id`, `name`, `version`, `publisher`, `description`, `license`:** its id is `<publisher>.<name>`, such as `acme.deploys`.
+- **`kind`:** what it's for, which decides the runs that get its tools ([ADR 0224](../adr/0224-mcp-servers-are-a-kind-of-plugin.md)):
+  - `sandbox-extension`, the default: how a sandboxed agent reaches what its sandbox keeps out, as Folders, GitHub and SSH commands do. Only runs in Silt's sandbox get its tools; an agent outside it reaches all that already, and its calls are refused.
+  - `mcp-server`: the tools of an MCP server the person names. Every run in the workspaces it's on in gets them, sandboxed or not, each call going through Silt.
 - **`world`:** `silt:plugin@1`, the interface it's built for.
 - **`build`:** `{ cargo = { package = "...", toolchain = "1.99.1" } }`, the toolchain pinned, so it builds the same way on every machine that adds it.
 - **`[[capabilities]]`:** each with its `kind` and a `reason` people read before they add it:

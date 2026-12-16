@@ -1,0 +1,1 @@
+- The model chip's panel offers Copilot's context size, 200K or 1M, under Effort, for agents that let it be chosen.
