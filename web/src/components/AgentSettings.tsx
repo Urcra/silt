@@ -1,12 +1,13 @@
 import type { AgentSetting } from '../api'
-import { effortLevel, isEffort, isModel } from '../agentSettings'
+import { effortLevel, isContext, isEffort, isModel } from '../agentSettings'
 import { Icon, Popover, cx } from '../ui'
 import { EffortBars } from './AgentPickers'
 import { GHOST_CHIP } from './ChipSelect'
 
 /**
- * An agent's settings as both composers show them (ADR 0114): its model and how hard it thinks, in one chip. Its other
- * settings don't show, nor its modes: the permissions menu moves the agent between them (ADR 0118).
+ * An agent's settings as both composers show them (ADR 0114): its model and how hard it thinks, in one chip, and in its
+ * panel the context window where the agent lets it be chosen. Its other settings don't show, nor its modes: the
+ * permissions menu moves the agent between them (ADR 0118).
  */
 export function AgentSettings({
   settings,
@@ -20,6 +21,7 @@ export function AgentSettings({
 }) {
   const model = settings.find(isModel)
   const effort = settings.find(isEffort)
+  const context = settings.find(isContext)
   const modelName = model?.choices.find((choice) => choice.id === value(model))?.name
   const effortName = effort?.choices.find((choice) => choice.id === value(effort))?.name
   const level = effort && effortLevel(effort.choices, value(effort))
@@ -45,6 +47,7 @@ export function AgentSettings({
         <ModelAndEffort
           model={model}
           effort={effort}
+          context={context}
           value={value}
           onSetting={(id, chosen, done) => {
             onSetting(id, chosen)
@@ -59,15 +62,17 @@ export function AgentSettings({
 /** Beyond this many steps of effort, the steps show their names alone so the row stays a panel's width. */
 const MAX_STEPS_WITH_BARS = 6
 
-/** The model chip's panel: the agent's models to pick one, then how hard it thinks, in steps. */
+/** The model chip's panel: the agent's models to pick one, then how hard it thinks, in steps, then its context window. */
 function ModelAndEffort({
   model,
   effort,
+  context,
   value,
   onSetting,
 }: {
   model?: AgentSetting
   effort?: AgentSetting
+  context?: AgentSetting
   value: (setting: AgentSetting) => string
   /** `done` closes the panel, as picking a model does; a step of effort leaves it open. */
   onSetting: (id: string, value: string, done: boolean) => void
@@ -136,6 +141,38 @@ function ModelAndEffort({
                   )}
                 >
                   {effort.choices.length <= MAX_STEPS_WITH_BARS && <EffortBars at={at} of={of} />}
+                  {choice.name}
+                </button>
+              )
+            })}
+          </div>
+        </>
+      )}
+      {context && (
+        <>
+          <div className="my-1 h-px bg-line-subtle" />
+          <span className="px-2 pt-1 pb-1 text-2xs tracking-[0.06em] text-fg-3 uppercase">Context</span>
+          <div
+            role="radiogroup"
+            aria-label="context"
+            className="mx-1.5 mb-1.5 flex flex-wrap overflow-hidden rounded-sm border border-line"
+          >
+            {context.choices.map((choice, index) => {
+              const checked = choice.id === value(context)
+              return (
+                <button
+                  key={choice.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={checked}
+                  title={choice.description ?? undefined}
+                  onClick={() => onSetting(context.id, choice.id, false)}
+                  className={cx(
+                    'inline-flex h-7 flex-auto items-center justify-center px-2 text-xs whitespace-nowrap max-md:min-h-11',
+                    index > 0 && 'border-l border-line',
+                    checked ? 'bg-accent-tint text-accent-fg' : 'text-fg-2 hover:bg-surface-2',
+                  )}
+                >
                   {choice.name}
                 </button>
               )

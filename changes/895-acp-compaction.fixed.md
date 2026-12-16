@@ -1,0 +1,1 @@
+- A thread run from the web UI shows where Claude or Copilot compacted its context, with the summary it kept. ACP doesn't say when an agent compacts, so Silt reads it in the agent's own transcript.
