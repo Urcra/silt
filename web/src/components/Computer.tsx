@@ -343,16 +343,20 @@ export function ComputerPanel({
   thread,
   view,
   entries,
-  agent,
+  agent: named,
+  agentId,
 }: {
   thread: string
   view: ComputerView | undefined
   entries: HistoryEntry[]
   agent: string | null | undefined
+  /** The agent's registry id, which says its format where its name doesn't: Claude Agent is `claude-acp`. */
+  agentId?: string | null
 }) {
   const control = useControl(thread)
   const driving = useHostDriving(thread)
-  const name = agentName(agent ?? 'the agent')
+  const name = agentName(named ?? 'the agent')
+  const agent = agentId || named
   if (hosted() || !view) {
     return (
       <div className="flex flex-col gap-6 px-5 py-5">
@@ -405,7 +409,7 @@ export function ComputerPanel({
             </span>
           </span>
         </div>
-        <pre className="max-h-64 overflow-y-auto rounded-sm border border-line bg-bg px-2.5 py-2 font-mono text-xs whitespace-pre-wrap text-fg-2">
+        <pre className="max-h-64 overflow-y-auto rounded-sm border border-line bg-bg px-2.5 py-2 font-mono text-xs break-words whitespace-pre-wrap text-fg-2">
           {view.error}
         </pre>
         <span className="flex flex-wrap items-center gap-1.5">

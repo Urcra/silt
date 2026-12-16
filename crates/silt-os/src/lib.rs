@@ -24,6 +24,8 @@ pub mod sandbox;
 pub mod seatbelt;
 #[cfg(unix)]
 pub mod serial;
+#[cfg(any(target_os = "linux", test))]
+pub mod session;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 #[cfg(any(windows, test))]
@@ -46,7 +48,7 @@ use windows as imp;
 #[cfg(windows)]
 pub use windows::pipe;
 
-pub use wsl::{WslPath, in_wsl, is_distribution_name, linux_path, wsl_path};
+pub use wsl::{WslPath, in_wsl, is_distribution_name, linux_path, on_wsl_kernel, wsl_path};
 
 /// Makes `dir`, or an existing one, reachable by this user alone. One that
 /// isn't a plain directory of this user's is refused: in a shared place it

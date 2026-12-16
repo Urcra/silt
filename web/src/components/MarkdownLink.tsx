@@ -1,6 +1,14 @@
 import { type ReactNode, useContext } from 'react'
-import { FileLinks, fileLinkOf } from '../fileLinks'
+import { FileLinks, fileLinkOf, isLocalPath } from '../fileLinks'
 import { appHref, filePath } from '../permalink'
+
+function readable(href: string): string {
+  try {
+    return decodeURI(href)
+  } catch {
+    return href
+  }
+}
 
 const LINK = 'text-accent-fg underline decoration-line-strong underline-offset-2 hover:text-fg-1'
 
@@ -24,7 +32,15 @@ export function MarkdownLink({ href, children }: { href?: string; children?: Rea
         {children}
       </a>
     )
-  const outside = href !== undefined && /^https?:/.test(href)
+  // Blank, as react-markdown leaves an unsafe URL, it would lead to the new thread at `<base href="/">`; a path on a machine
+  // leads nowhere from a page.
+  if (!href || isLocalPath(href))
+    return (
+      <span title={href && readable(href)} className="underline decoration-line-strong decoration-dotted underline-offset-2">
+        {children}
+      </span>
+    )
+  const outside = /^https?:/.test(href)
   return (
     <a href={href} className={LINK} {...(outside ? { target: '_blank', rel: 'noreferrer noopener' } : {})}>
       {children}

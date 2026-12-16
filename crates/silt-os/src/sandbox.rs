@@ -68,7 +68,7 @@ pub fn check(tools: &Tools) -> Result<(), SandboxError> {
     if output.status.success() {
         return Ok(());
     }
-    let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let said = String::from_utf8_lossy(&output.stderr).trim().trim_end_matches('.').to_owned();
     Err(SandboxError::Refused(if said.is_empty() { format!("bwrap exited with {}", output.status) } else { said }))
 }
 
