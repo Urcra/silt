@@ -407,7 +407,7 @@ impl Core {
         self.announce_family(family_id, &deltas);
 
         let checkout_path = if isolated {
-            let checkout = folder.join(".silt/checkouts").join(thread.to_string());
+            let checkout = folder.join(".silt").join("checkouts").join(thread.to_string());
             std::fs::create_dir_all(&checkout)?;
             self.record_folder(&checkout)?;
             checkout
@@ -574,7 +574,7 @@ pub(crate) fn place_members(
             let id = format!("{thread}-{}", member.path);
             let place = match &member.within {
                 None => at.clone(),
-                Some(_) => checkout.join(silt_git::MEMBER_CHECKOUTS).join(member.path.as_str()),
+                Some(_) => silt_git::member_checkouts(checkout).join(member.path.as_str()),
             };
             clone.create_managed_checkout(&id, member.commit, Some(place))?.path
         } else {

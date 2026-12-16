@@ -30,7 +30,9 @@ pub use notes::{BlamedLine, NOTES_REF, changed_lines};
 pub use remote::{is_folder_project, normalize_remote};
 pub use watching::WatchRulesStamp;
 
-pub use members::{MEMBER_CHECKOUTS, MEMBERS_FILE, MemberPlace, MemberRepo, read_members, write_members};
+pub use members::{
+    MEMBER_CHECKOUTS, MEMBERS_FILE, MemberPlace, MemberRepo, member_checkouts, members_file, read_members, write_members,
+};
 
 #[derive(Debug, thiserror::Error)]
 

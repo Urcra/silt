@@ -129,7 +129,7 @@ fn inside(root: &Path, path: &str, create: bool) -> io::Result<PathBuf> {
 fn is_member_link(root: &Path, name: &str, link: &Path) -> bool {
     type Known = std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<silt_git::MemberPlace>)>;
     static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
-    let file = root.join(silt_git::MEMBERS_FILE);
+    let file = silt_git::members_file(root);
     let modified = fs::metadata(&file).and_then(|metadata| metadata.modified()).ok();
     if modified.is_none() {
         return false;

@@ -1,5 +1,7 @@
 //! A multi-repo project's checkout, whose members are repositories of their
-//! own (ADR 0225).
+//! own (ADR 0225). A subfolder member is a link, which these make as Unix
+//! does.
+#![cfg(unix)]
 
 use std::path::Path;
 
@@ -31,7 +33,6 @@ fn repository(dir: &Path, files: &[(&str, &str)]) {
     git(dir, &["commit", "-q", "-m", "init"]);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_checkout_routes_each_path_to_the_member_that_has_it() {
     let tmp = tempfile::tempdir().expect("temp dir");

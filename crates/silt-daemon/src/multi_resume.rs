@@ -176,7 +176,7 @@ impl Core {
             }
             prepared.folder.clone()
         } else {
-            let checkout = prepared.folder.join(".silt/checkouts").join(thread.to_string());
+            let checkout = prepared.folder.join(".silt").join("checkouts").join(thread.to_string());
             std::fs::create_dir_all(&checkout)?;
             self.record_folder(&checkout)?;
             checkout

@@ -17,6 +17,17 @@ pub const MEMBERS_FILE: &str = ".silt/members";
 /// are folders in a repository, whose folder links into one (ADR 0225).
 pub const MEMBER_CHECKOUTS: &str = ".silt/member-checkouts";
 
+/// Where `root` lists its members, joined a part at a time, so the path
+/// reads the same as others the system gives on Windows too.
+pub fn members_file(root: &Path) -> PathBuf {
+    root.join(".silt").join("members")
+}
+
+/// Where `root` keeps [`MEMBER_CHECKOUTS`], as [`members_file`].
+pub fn member_checkouts(root: &Path) -> PathBuf {
+    root.join(".silt").join("member-checkouts")
+}
+
 /// Where a member's files are: `dir` is the worktree of its repository,
 /// or the folder it is, and `within` the folder in that repository its
 /// folder in the checkout shows, for a member that is one.
@@ -30,7 +41,7 @@ pub struct MemberPlace {
 /// Writes the checkout's list of members: a line each, its folder, the
 /// folder within its repository or nothing, and where it is, by tabs.
 pub fn write_members(root: &Path, places: &[MemberPlace]) -> std::io::Result<()> {
-    let file = root.join(MEMBERS_FILE);
+    let file = members_file(root);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -45,7 +56,7 @@ pub fn write_members(root: &Path, places: &[MemberPlace]) -> std::io::Result<()>
 /// The checkout's members, if it lists any. A line that doesn't read as
 /// one is left out: the file is Silt's own, but a person may edit it.
 pub fn read_members(root: &Path) -> Option<Vec<MemberPlace>> {
-    let text = std::fs::read_to_string(root.join(MEMBERS_FILE)).ok()?;
+    let text = std::fs::read_to_string(members_file(root)).ok()?;
     let places: Vec<MemberPlace> = text
         .lines()
         .filter_map(|line| {
@@ -145,19 +156,19 @@ mod tests {
     fn the_members_file_reads_back_and_skips_what_isnt_a_member() {
         let dir = tempfile::tempdir().expect("temp dir");
         let places = vec![
-            MemberPlace { path: MemberPath::new("api").expect("valid"), dir: PathBuf::from("/code/api"), within: None },
+            MemberPlace { path: MemberPath::new("api").expect("valid"), dir: dir.path().join("api"), within: None },
             MemberPlace {
                 path: MemberPath::new("sdk").expect("valid"),
-                dir: PathBuf::from("/code/libs with\ttab"),
+                dir: dir.path().join("libs with\ttab"),
                 within: Some("packages/js-sdk".into()),
             },
         ];
         write_members(dir.path(), &places).expect("writes");
         assert_eq!(read_members(dir.path()), Some(places.clone()));
 
-        let mut text = std::fs::read_to_string(dir.path().join(MEMBERS_FILE)).expect("reads");
+        let mut text = std::fs::read_to_string(members_file(dir.path())).expect("reads");
         text.push_str("../up\t\t/x\nweb\t../etc\t/x\nrel\t\trelative/dir\n");
-        std::fs::write(dir.path().join(MEMBERS_FILE), text).expect("writes");
+        std::fs::write(members_file(dir.path()), text).expect("writes");
         assert_eq!(read_members(dir.path()), Some(places), "escapes and relative folders are left out");
     }
 
