@@ -411,8 +411,12 @@ pub fn set_environment(data_dir: &Path, id: &str, name: &str, patterns: &[String
 
 /// Puts the plugins shipped with this Silt in place: new ones installed,
 /// on everywhere if they're meant to be; those of another version replaced,
-/// keeping what the person chose for them.
+/// keeping what the person chose for them. Those Silt no longer ships
+/// become what took their place.
 pub fn ensure_shipped(data_dir: &Path) -> Result<(), CoreError> {
+    if let Err(error) = crate::mcp_from_plugins::migrate(data_dir) {
+        tracing::warn!(%error, "the Local MCP and Remote MCP plugins couldn't become servers");
+    }
     let mut all = load(data_dir);
     let mut changed = false;
     for shipped in silt_shipped::PLUGINS.iter().filter(|shipped| !shipped.wasm.is_empty()) {

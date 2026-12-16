@@ -242,8 +242,8 @@ impl McpServer {
 }
 
 /// Why Silt can't run `server` on this machine, if it can't.
-pub fn unavailable(_server: &McpServer) -> Option<String> {
-    None
+pub fn unavailable(server: &McpServer) -> Option<String> {
+    crate::mcp_sandbox::unavailable(server, crate::mcp_sandbox::no_sandbox().as_deref())
 }
 
 /// Whether `name` can name a server in an agent's configuration: every
@@ -358,7 +358,7 @@ pub(crate) fn from_claude(config: &Path) -> Vec<McpServer> {
 }
 
 /// The name a connector's header's secret has in the keyring.
-fn secret_name(connector: &str, header: &str) -> String {
+pub(crate) fn secret_name(connector: &str, header: &str) -> String {
     format!("page-connector/{connector}/{}", header.to_ascii_lowercase())
 }
 
@@ -463,8 +463,9 @@ const RESULT_FOR: Duration = Duration::from_secs(10 * 60);
 /// The running clients, by server, each with when it was last used; the
 /// tools each listed last; and the results calls ended with, by call, for
 /// the agent's proxy to pick up.
-#[derive(Default)]
 pub(crate) struct Clients {
+    /// Silt's data, where sandboxed servers keep their folders.
+    data_dir: PathBuf,
     running: Mutex<HashMap<String, (Arc<Client>, Instant)>>,
     listed: Mutex<HashMap<String, (Instant, Vec<ConnectorTool>)>>,
     // The results' map is held only to put and take, never across an await.
@@ -475,6 +476,15 @@ pub(crate) struct Clients {
 type Client = RunningService<RoleClient, ()>;
 
 impl Clients {
+    pub(crate) fn new(data_dir: &Path) -> Self {
+        Self {
+            data_dir: data_dir.to_owned(),
+            running: Mutex::default(),
+            listed: Mutex::default(),
+            results: std::sync::Mutex::default(),
+        }
+    }
+
     /// The connector's client, started if it isn't running; idle ones end.
     /// The lock is held only to look and to keep: a connector slow to
     /// start doesn't hold up every other page's calls.
@@ -491,7 +501,7 @@ impl Clients {
                 return Ok(Arc::clone(client));
             }
         }
-        let started = tokio::time::timeout(START_LIMIT, start(connector))
+        let started = tokio::time::timeout(START_LIMIT, start(&self.data_dir, connector))
             .await
             .map_err(|_| format!("{} didn't start within {} seconds", connector.name, START_LIMIT.as_secs()))??;
         let mut running = self.running.lock().await;
@@ -567,8 +577,12 @@ impl Clients {
     }
 }
 
-async fn start(connector: &McpServer) -> Result<Client, String> {
+async fn start(data_dir: &Path, connector: &McpServer) -> Result<Client, String> {
     if let Some(program) = &connector.command {
+        if connector.sandboxed {
+            let transport = crate::mcp_sandbox::start(data_dir, connector, program)?;
+            return ().serve(transport).await.map_err(|error| error.to_string());
+        }
         // On Windows `npx` and its kind are `.cmd` files, which a bare name misses.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let found = silt_os::find_program(program, &path).unwrap_or_else(|| program.into());

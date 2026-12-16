@@ -809,6 +809,8 @@ Set up an MCP server: a remote one by its URL, or a local one by the command aft
 - `--url <URL>`: A remote server's Streamable HTTP address
 - `--workspace <WORKSPACE>`: Turn it on in this workspace, whose agents then get its tools; may be given more than once
 - `--env <NAME>`: An environment variable a local server gets, by name; may be given more than once
+- `--sandboxed`: Run a local server in a sandbox of its own: its own folder, and no network but to the hosts given with `--host`
+- `--host <HOST>`: A host a sandboxed server reaches, through Silt's gateway; may be given more than once
 - `<COMMAND>`: A local server's command and its arguments
 
 ### `silt mcp-server list`

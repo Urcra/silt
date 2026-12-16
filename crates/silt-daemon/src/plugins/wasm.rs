@@ -66,7 +66,7 @@ impl Wasm {
 
     /// The tools `installed` offers, asked once per version.
     fn tools_of(&self, data_dir: &Path, installed: &Installed) -> Result<Vec<Tool>, String> {
-        // A plugin's tools may follow its settings, as Local MCP's server's do.
+        // A plugin's tools may follow its settings, as those of one wrapping an MCP server do.
         let version = format!("{}:{:?}:{:?}", installed.version, installed::built(data_dir, &installed.id), installed.settings);
         if let Some((cached, tools)) = lock(&self.tools).get(&installed.id)
             && *cached == version
