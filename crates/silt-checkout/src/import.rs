@@ -29,6 +29,8 @@ pub fn import(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberStart {
     pub member: MemberPath,
+    /// The repository project's key, or the folder's normalized path.
+    pub source: String,
     pub commit: GitOid,
     pub branch: Option<String>,
     /// The folder of the repository the member is, if it isn't all of it.
@@ -55,6 +57,7 @@ pub fn import_member(
     }
     let genesis = GitOp::MemberGenesis {
         member: start.member.clone(),
+        source: start.source,
         commit: start.commit,
         branch: start.branch,
         subfolder: start.subfolder,
@@ -161,7 +164,13 @@ mod tests {
         let mut family = Family::new();
         import(&mut family, actor, thread, Some((GitOid([1; 20]), None)), &[file("PLAN.md")], 0).expect("imports");
         let api = MemberPath::new("api").expect("valid");
-        let start = MemberStart { member: api.clone(), commit: GitOid([2; 20]), branch: Some("main".into()), subfolder: None };
+        let start = MemberStart {
+            member: api.clone(),
+            source: "github.com/acme/api".into(),
+            commit: GitOid([2; 20]),
+            branch: Some("main".into()),
+            subfolder: None,
+        };
         import_member(&mut family, actor, thread, start, &[file("src/main.rs"), file("Cargo.toml")], 0).expect("imports");
         let paths: Vec<String> = family.tree().paths().into_keys().collect();
         assert_eq!(paths, ["PLAN.md", "api", "api/Cargo.toml", "api/src", "api/src/main.rs"]);
@@ -175,6 +184,7 @@ mod tests {
         let mut family = Family::new();
         import(&mut family, actor, thread, None, &[file("Web/index.html")], 0).expect("imports");
         let start = MemberStart {
+            source: "github.com/acme/web".into(),
             member: MemberPath::new("web").expect("valid"),
             commit: GitOid([2; 20]),
             branch: None,

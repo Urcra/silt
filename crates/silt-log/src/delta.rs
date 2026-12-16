@@ -312,6 +312,8 @@ pub enum ShapeError {
     Page(&'static str),
     #[error("{0:?} is not a folder inside a repository")]
     Subfolder(String),
+    #[error("a member's source is 1 to 2048 characters, none of them control characters")]
+    Source,
 }
 
 impl Delta {
@@ -348,6 +350,11 @@ impl Delta {
             Op::Page(op) => page_shape(op),
             Op::Git(GitOp::MemberGenesis { subfolder: Some(subfolder), .. }) if !is_subfolder(subfolder) => {
                 Err(ShapeError::Subfolder(subfolder.clone()))
+            }
+            Op::Git(GitOp::MemberGenesis { source, .. })
+                if source.is_empty() || source.len() > 2048 || source.chars().any(char::is_control) =>
+            {
+                Err(ShapeError::Source)
             }
             _ => Ok(()),
         }
@@ -492,6 +499,10 @@ pub enum GitOp {
     /// its folder holds this commit's tree, or the tree of `subfolder` in it.
     MemberGenesis {
         member: MemberPath,
+        /// What the member is, so the thread finds its clone whatever the
+        /// project's members are later: a repository project's key, or a
+        /// folder's normalized path.
+        source: String,
         commit: GitOid,
         branch: Option<String>,
         subfolder: Option<String>,
@@ -596,6 +607,7 @@ mod tests {
         let genesis = |subfolder: Option<&str>| {
             let op = Op::Git(GitOp::MemberGenesis {
                 member: MemberPath::new("sdk").expect("valid"),
+                source: "github.com/acme/libs".into(),
                 commit: GitOid([1; 20]),
                 branch: None,
                 subfolder: subfolder.map(Into::into),
@@ -607,6 +619,13 @@ mod tests {
         }
         for bad in ["", "/etc", "a//b", "../up", "a/./b", "a/", "a\\b"] {
             assert!(matches!(genesis(Some(bad)).check_shape(), Err(ShapeError::Subfolder(_))), "{bad:?}");
+        }
+        for bad in ["", "a\nb"] {
+            let mut delta = genesis(None);
+            if let Op::Git(GitOp::MemberGenesis { source, .. }) = &mut delta.op {
+                *source = bad.into();
+            }
+            assert!(matches!(delta.check_shape(), Err(ShapeError::Source)), "{bad:?}");
         }
     }
 }

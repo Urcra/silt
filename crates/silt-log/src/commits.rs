@@ -81,7 +81,13 @@ mod tests {
         let ops = [
             Op::Git(GitOp::Committed { commit: GitOid([1; 20]), branch: None }),
             Op::Git(GitOp::MemberCommitted { member: api.clone(), commit: GitOid([2; 20]), branch: Some("silt/x".into()) }),
-            Op::Git(GitOp::MemberGenesis { member: api.clone(), commit: GitOid([3; 20]), branch: None, subfolder: None }),
+            Op::Git(GitOp::MemberGenesis {
+                member: api.clone(),
+                source: "github.com/acme/api".into(),
+                commit: GitOid([3; 20]),
+                branch: None,
+                subfolder: None,
+            }),
         ];
         let log: Vec<_> =
             ops.into_iter().map(|op| family.delta(ActorId(1), thread, Author::User, 0, Frontier::root(), op)).collect();

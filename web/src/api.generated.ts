@@ -2406,7 +2406,13 @@ no_git: boolean,
  */
 members: Array<Member>, };
 
-export type Member = { path: string, source: MemberSource, };
+export type Member = { path: string, source: MemberSource, 
+/**
+ * Whether a thread already holds the member under its folder, which
+ * then can't change: set by whoever lists the members, never read
+ * from whoever sends them.
+ */
+fixed: boolean, };
 
 export type MemberSource = { "kind": "repository", project: string, } | { "kind": "folder", path: string, } | { "kind": "subfolder", project: string, subfolder: string, };
 

@@ -994,6 +994,7 @@ mod tests {
                 &mut family,
                 Op::Git(GitOp::MemberGenesis {
                     member: api.clone(),
+                    source: "github.com/acme/api".into(),
                     commit: silt_types::GitOid([2; 20]),
                     branch: Some("main".into()),
                     subfolder: None,

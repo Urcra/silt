@@ -48,6 +48,40 @@ pub struct Member {
     #[cfg_attr(feature = "ts", ts(type = "string"))]
     pub path: MemberPath,
     pub source: MemberSource,
+    /// Whether a thread already holds the member under its folder, which
+    /// then can't change: set by whoever lists the members, never read
+    /// from whoever sends them.
+    #[serde(default)]
+    pub fixed: bool,
+}
+
+/// Makes a multi-repo project, or changes its name and members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SetMembers {
+    /// The project's key, `silt:multi/<id>`.
+    pub repo: String,
+    pub name: String,
+    pub members: Vec<Member>,
+}
+
+/// Why `next` can't replace the members `now`: a member a thread holds
+/// keeps its folder and what it is, though it can be removed. A removed
+/// member stays in the threads that have it (ADR 0225).
+pub fn check_change(now: &[Member], next: &[Member]) -> Result<(), MembersError> {
+    for held in now.iter().filter(|member| member.fixed) {
+        if let Some(same) = next.iter().find(|member| member.path == held.path)
+            && same.source != held.source
+        {
+            return Err(MembersError::Fixed(held.path.clone()));
+        }
+        if let Some(moved) = next.iter().find(|member| member.source == held.source)
+            && moved.path != held.path
+        {
+            return Err(MembersError::Fixed(held.path.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Why a set of members can't be a multi-repo project's.
@@ -65,6 +99,8 @@ pub enum MembersError {
     Subfolder(String),
     #[error("a member can't be another multi-repo project or chats: {0}")]
     NotARepository(String),
+    #[error("{0} is in a thread already, so its folder and what it is stay as they are; it can still be removed")]
+    Fixed(MemberPath),
 }
 
 /// Checks a multi-repo project's members: what the server and the daemon
@@ -110,7 +146,7 @@ mod tests {
     use super::*;
 
     fn member(path: &str, source: MemberSource) -> Member {
-        Member { path: MemberPath::new(path).expect("valid"), source }
+        Member { path: MemberPath::new(path).expect("valid"), source, fixed: false }
     }
 
     fn repo(project: &str) -> MemberSource {
@@ -145,5 +181,21 @@ mod tests {
         let read: Member = serde_json::from_str(json).expect("reads");
         assert_eq!(read.source.subfolder(), Some("packages/js-sdk"));
         assert!(serde_json::from_str::<Member>(r#"{"path":"../x","source":{"kind":"folder","path":"/x"}}"#).is_err());
+    }
+
+    #[test]
+    fn a_member_a_thread_holds_keeps_its_folder_and_source() {
+        let api = repo("github.com/acme/api");
+        let held = Member { fixed: true, ..member("api", api.clone()) };
+        let fresh = member("web", repo("github.com/acme/web"));
+        let now = [held.clone(), fresh.clone()];
+        assert_eq!(
+            check_change(&now, &[held.clone(), member("site", repo("github.com/acme/web"))]),
+            Ok(()),
+            "a fresh one renames"
+        );
+        assert_eq!(check_change(&now, std::slice::from_ref(&fresh)), Ok(()), "a held one is removed");
+        assert!(matches!(check_change(&now, &[member("backend", api)]), Err(MembersError::Fixed(_))));
+        assert!(matches!(check_change(&now, &[member("api", repo("github.com/acme/other"))]), Err(MembersError::Fixed(_))));
     }
 }

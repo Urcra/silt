@@ -502,6 +502,7 @@ mod tests {
             git_notes: silt_proto::GitNotes::Off,
             forge_comments: false,
             threads,
+            members: Vec::new(),
         }
     }
 

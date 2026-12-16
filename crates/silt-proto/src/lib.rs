@@ -430,6 +430,9 @@ pub struct ProjectInfo {
     pub forge_comments: bool,
     /// How many of its threads the caller can see.
     pub threads: u32,
+    /// A multi-repo project's members; none for a repository (ADR 0225).
+    #[serde(default)]
+    pub members: Vec<project::Member>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
