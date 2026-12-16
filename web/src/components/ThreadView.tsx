@@ -564,9 +564,9 @@ function StepCard({ step, ...props }: EntryProps & { step: ToolStep }) {
   const call = step.call!
   const asked = askOfCall(call)
   if (asked) return <AskCard step={step} thread={props.thread} asked={asked} />
-  if (proposedInCall(call)) return <ProposedServerStep step={step} thread={props.thread} />
   const called = cloudOfCall(call)
   if (called) return <CloudCard step={step} thread={props.thread} called={called} />
+  if (proposedInCall(call)) return <ProposedServerStep step={step} thread={props.thread} />
   if (proposedPlan(call)) return <ProposedPlan step={step} />
   if (kindOf(call) === 'question') return <QuestionCard step={step} />
   if (tasked(step, tasks)) {

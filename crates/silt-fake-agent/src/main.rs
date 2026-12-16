@@ -523,7 +523,7 @@ async fn agent() -> Result<()> {
                         let taken = ToolCallUpdateFields::new().status(ToolCallStatus::Completed).content(content);
                         notify(&worker, &session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("shot-1", taken)))?;
                     }
-                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Ask agent ") || newest(&prompt).contains("Propose server ") || newest(&prompt).contains("Cloud task: ") || newest(&prompt).contains("Cloud follow-up ") {
+                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Ask agent ") || newest(&prompt).contains("Cloud task: ") || newest(&prompt).contains("Cloud follow-up ") || newest(&prompt).contains("Propose server ") {
                         show(&worker, &session, &state, &cwd, &prompt).await?;
                     }
                     let mut reply = if allowed { format!("Done: {prompt}") } else { "I was not allowed to edit.".to_owned() };

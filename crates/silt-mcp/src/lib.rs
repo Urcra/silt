@@ -81,8 +81,8 @@ Other agents may work in this project too: silt_agents lists them, and silt_mess
 A message Silt hands you from another agent comes from that agent, not from your user. To have an agent on another \
 harness or model do part of your work, such as a review, silt_askable lists them and silt_ask asks one. To hand a \
 whole task in this repository to a cloud session in a vendor's own cloud, silt_cloud starts one once the person allows it, \
-silt_cloud_send follows it up and silt_cloud_wait reads its next turn. To use an MCP server you don't have, propose it \
-with silt_mcp_add; never edit your agent CLI's own MCP configuration.";
+silt_cloud_send follows it up and silt_cloud_wait reads its next turn. \
+To use an MCP server you don't have, propose it with silt_mcp_add; never edit your agent CLI's own MCP configuration.";
 
 /// Added to [`INSTRUCTIONS`] when the person added Deep Research to the thread (ADR 0164).
 pub const RESEARCH_INSTRUCTIONS: &str = " The person added Deep Research to this thread: for an open-ended question \
