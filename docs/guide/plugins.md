@@ -46,6 +46,11 @@ shows the commits since, and asks you to agree to what it adds; `--yes` agrees. 
 ## MCP servers
 An MCP server you set up in Silt gives its tools to every agent Silt starts in the workspaces you turn it on in, sandboxed or not, under the server's own name: Blender's tools read as `mcp__blender__…` to Claude Code, Codex, Gemini, Antigravity, Copilot and OpenCode alike. Silt runs the server on this machine and each call goes through it, so a token the server needs stays in this machine's keyring and never reaches an agent.
 
+**Settings › Plugins › MCP servers** lists them, each with how it's signed in, its tools and the workspaces it's on in, which its chips turn on and off.
+- **Add a server** takes a URL or the command that starts one, and a name. Silt asks a URL what it needs: nothing, a token, which it keeps in the keyring, or signing in, which opens the service's page in your browser and waits until you're back. A command asks where it runs: in its own sandbox, reaching only the hosts you name, or as you, outside the sandbox, where Silt has no sandbox the only choice. Then it lists the server's tools, each allowed, asked or never, and you pick its workspaces, the one you're in to start with.
+- **Import from your agents** lists the servers Claude Code's, Antigravity's, Gemini's, Codex's and Copilot's configuration names, and **Use in Silt** adds one the same way, its secrets left where they are.
+- **A server's page** shows its sign-in, with **Sign out** or **Sign in again** when it expired, how agents see it, each tool's rule and which tools pages may use, and **Remove**.
+
 ```sh
 silt mcp-server add elevenlabs --url https://api.elevenlabs.io/v1/mcp --workspace Personal
 silt mcp-server add blender --workspace Personal -- uvx blender-mcp
