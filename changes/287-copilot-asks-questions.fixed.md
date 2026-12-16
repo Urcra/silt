@@ -1,0 +1,1 @@
+- GitHub Copilot can ask you a question with choices from the web UI. Silt told it so in a form Copilot never read, so Copilot had no way to ask and guessed instead.

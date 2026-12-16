@@ -2,6 +2,7 @@
 //! (ADR 0005, ADR 0014): finding them in the ACP registry, starting one in
 //! a checkout, and relaying its session to the daemon over channels.
 
+mod copilot;
 mod host;
 mod modes;
 mod processes;

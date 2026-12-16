@@ -1,7 +1,7 @@
 //! A session with an agent that speaks ACP v1, as Copilot does: a prompt's
 //! turn ends when its request is answered.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,8 +15,10 @@ use agent_client_protocol::v1::schema::{
     SetSessionModeRequest, ToolCallContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{Agent, Client, ConnectTo};
+use agent_client_protocol::{Agent, Client, ConnectTo, UntypedMessage};
 use serde_json::Value;
+
+use crate::copilot::SessionEvent;
 
 use crate::host::{
     Changing, Command, Event, HostError, Located, Milestone, Permission, Question, Shared, StopReason, TaskNews, ToolImage,
@@ -27,6 +29,19 @@ use crate::prompt::{Accepts, blocks};
 use crate::sign_in::{SignInHow, SignInMethod};
 
 type Waiting = Arc<Mutex<HashMap<u64, Responder<RequestPermissionResponse>>>>;
+/// What the agent did before its session was ready, held until it is.
+type Early = Arc<Mutex<Option<Vec<Event>>>>;
+
+fn pass(early: &Early, events: &tokio::sync::mpsc::UnboundedSender<Event>, followed: Vec<Event>) {
+    match early.lock().expect("lock").as_mut() {
+        Some(waiting) => waiting.extend(followed),
+        None => {
+            for event in followed {
+                let _ = events.send(event);
+            }
+        }
+    }
+}
 /// Questions waiting on the person, with which of their fields take several choices.
 type Asking = Arc<Mutex<HashMap<u64, (Responder<CreateElicitationResponse>, HashMap<String, bool>)>>>;
 
@@ -101,26 +116,40 @@ impl ConnectTo<Agent> for V1 {
         let locating = located.clone();
         // An update can come before the session's answer is read, as Copilot
         // sends its commands once the session is open; it waits for Ready.
-        let early: Arc<Mutex<Option<Vec<Event>>>> = Arc::new(Mutex::new(Some(Vec::new())));
+        let early: Early = Arc::new(Mutex::new(Some(Vec::new())));
         let held_back = early.clone();
+        let (told, told_quiet, told_following, told_held_back) =
+            (events.clone(), replaying.clone(), following.clone(), early.clone());
         Client
             .v1()
             .name(crate::host::NAME)
             .on_receive_notification(
                 async move |notification: SessionNotification, _connection| {
                     note_locations(&locating, &notification.update);
+                    let exited = shell_exit_of(&notification.update);
                     if !quiet.load(Ordering::SeqCst)
                         && let Some((agent, event)) = event_of(notification.update)
                     {
-                        let followed = following.lock().expect("lock").follow(agent, event);
-                        match held_back.lock().expect("lock").as_mut() {
-                            Some(waiting) => waiting.extend(followed),
-                            None => {
-                                for event in followed {
-                                    let _ = updates.send(event);
-                                }
-                            }
-                        }
+                        let mut following = following.lock().expect("lock");
+                        let mut followed = match exited {
+                            Some((shell, code)) => following.shell_ended(&shell, code),
+                            None => Vec::new(),
+                        };
+                        followed.extend(following.follow(agent, event));
+                        pass(&held_back, &updates, followed);
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_notification(
+                async move |notification: UntypedMessage, _connection| {
+                    if notification.method == crate::copilot::EVENTS_METHOD
+                        && !told_quiet.load(Ordering::SeqCst)
+                        && let Some(event) = crate::copilot::session_event(&notification.params)
+                    {
+                        let followed = told_following.lock().expect("lock").told(event);
+                        pass(&told_held_back, &told, followed);
                     }
                     Ok(())
                 },
@@ -163,7 +192,14 @@ impl ConnectTo<Agent> for V1 {
             )
             .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
                 let request = initialize().map_err(agent_client_protocol::Error::into_internal_error)?;
-                let init = connection.send_request(request).block_task().await?;
+                let mut init = connection.send_request(request).block_task().await?;
+                // Copilot read no capabilities from the v2 `initialize` this connection began with.
+                if crate::copilot::is_copilot(&init)
+                    && let Ok(request) = crate::copilot::initialize()
+                    && let Ok(again) = connection.send_request(request).block_task().await
+                {
+                    init = again;
+                }
                 let _ = events.send(Event::Milestone(Milestone::Initialized));
                 let steers = crate::steering::supported(init.meta.as_ref());
                 let Some(mut commands) = commands.lock().expect("lock").take() else {
@@ -443,14 +479,28 @@ fn event_of(update: SessionUpdate) -> Option<(Option<String>, Event)> {
     Some((agent, event))
 }
 
-/// Work an agent on v1 names only in its own words, as Copilot does: the
-/// subagents it starts and the shells it detaches.
+/// The shell a tool call's update says exited, as Copilot's shell tools
+/// give it beside their words.
+fn shell_exit_of(update: &SessionUpdate) -> Option<(String, Option<i64>)> {
+    match update {
+        SessionUpdate::ToolCallUpdate(update) => crate::copilot::shell_exit(update.fields.raw_output.as_ref()),
+        _ => None,
+    }
+}
+
+/// Work an agent on v1 names in its own words or in events of its own, as
+/// Copilot does: the subagents it starts and the shells it leaves running.
 #[derive(Debug, Default)]
 struct Following {
     /// The call that started each detached shell, by the shell's id.
     detached: HashMap<String, String>,
+    /// Shells whose end was told without an exit code, which a read of
+    /// them gives, by the call that started each.
+    unread: HashMap<String, String>,
     /// Subagent calls still running, oldest first.
     subagents: Vec<Subagent>,
+    /// The calls of subagents that ended, which a message may wake.
+    idle: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -460,9 +510,69 @@ struct Subagent {
     agent: Option<String>,
     /// The agent waits for it, so whatever it says meanwhile is the subagent's.
     waited: bool,
+    /// A session event said it started, so one says when it ends.
+    announced: bool,
+}
+
+impl Subagent {
+    /// Whether its call's answer is its end: not for one in the background
+    /// whose end an event tells, as its call is answered as it starts.
+    fn ends_with_its_call(&self) -> bool {
+        self.waited || !self.announced
+    }
 }
 
 impl Following {
+    /// What a session event of Copilot's tells of the work followed.
+    fn told(&mut self, event: SessionEvent) -> Vec<Event> {
+        match event {
+            SessionEvent::SubagentStarted { agent, call } => {
+                if let Some(subagent) = self.subagents.iter_mut().find(|subagent| subagent.call == call) {
+                    subagent.agent = Some(agent);
+                    subagent.announced = true;
+                    return Vec::new();
+                }
+                if !self.idle.remove(&call) {
+                    return Vec::new();
+                }
+                let started = news(&call, &call, "subagent", "running");
+                self.subagents.push(Subagent { call, agent: Some(agent), waited: false, announced: true });
+                vec![started]
+            }
+            SessionEvent::SubagentEnded { call, status } => {
+                let running = self.subagents.len();
+                self.subagents.retain(|subagent| subagent.call != call);
+                if self.subagents.len() == running {
+                    return Vec::new();
+                }
+                let ended = news(&call, &call, "subagent", status);
+                self.idle.insert(call);
+                vec![ended]
+            }
+            SessionEvent::ShellEnded { shell, code } => self.shell_ended(&shell, code),
+            SessionEvent::Idle => vec![Event::Settled],
+        }
+    }
+
+    /// News that the shell `shell` ended, if it is one followed: as its
+    /// exit code says, and as done where none is given, until one is.
+    fn shell_ended(&mut self, shell: &str, code: Option<i64>) -> Vec<Event> {
+        if let Some(call) = self.detached.remove(shell) {
+            if code.is_none() {
+                self.unread.insert(shell.to_owned(), call.clone());
+            }
+            let status = if code.is_none_or(|code| code == 0) { "completed" } else { "failed" };
+            return vec![news(&call, shell, "background", status)];
+        }
+        if code.is_none() {
+            return Vec::new();
+        }
+        match self.unread.remove(shell) {
+            Some(call) if code != Some(0) => vec![news(&call, shell, "background", "failed")],
+            _ => Vec::new(),
+        }
+    }
+
     fn follow(&mut self, agent: Option<String>, event: Event) -> Vec<Event> {
         if let Some(agent) = agent {
             // The first update of a subagent comes after the call that started it.
@@ -481,7 +591,7 @@ impl Following {
         match &event {
             Event::Update(Update::ToolCall { id, input: Some(input), .. }) if input.get("agent_type").is_some() => {
                 let waited = input.get("mode").and_then(Value::as_str) != Some("background");
-                self.subagents.push(Subagent { call: id.clone(), agent: None, waited });
+                self.subagents.push(Subagent { call: id.clone(), agent: None, waited, announced: false });
                 let started = news(id, id, "subagent", "running");
                 vec![event, started]
             }
@@ -493,10 +603,11 @@ impl Following {
             }
             Event::Update(Update::ToolUpdate { id, status: Some(status), task: None, .. })
                 if matches!(status.as_str(), "completed" | "failed")
-                    && self.subagents.iter().any(|subagent| subagent.call == *id) =>
+                    && self.subagents.iter().any(|subagent| subagent.call == *id && subagent.ends_with_its_call()) =>
             {
                 self.subagents.retain(|subagent| subagent.call != *id);
                 let ended = news(id, id, "subagent", status);
+                self.idle.insert(id.clone());
                 vec![event, ended]
             }
             _ => self.follow_detached(event),
@@ -504,12 +615,14 @@ impl Following {
     }
 
     /// News of shells an agent left running: "<command started in detached
-    /// background with shellId: 0>", or "<command started in background
-    /// with shellId: 0>" for an async one, and, when it reads one that
-    /// ended, "<detached command with shellId: 0 completed with exit code
-    /// 0>" or "<command with id: 0 exited with exit code 0>", or "<command
-    /// with id: 0 stopped>" when it ends one. The news of its end is the
-    /// call's that started it.
+    /// background with shellId: 0>", "<command started in background
+    /// with shellId: 0>" for an async one, or "<command with shellId: 0
+    /// moved to background for a new user message. …>" for one a steer took
+    /// the turn from, and, when it reads one that ended, "<detached command
+    /// with shellId: 0 completed with exit code 0>", "<shellId: 0 completed
+    /// with exit code 0>" or "<command with id: 0 exited with exit code 0>",
+    /// or "<command with id: 0 stopped>" when it ends one. The news of its
+    /// end is the call's that started it.
     fn follow_detached(&mut self, mut event: Event) -> Vec<Event> {
         let Event::Update(Update::ToolUpdate { id, status: Some(status), output: Some(output), task, .. }) = &mut event else {
             return vec![event];
@@ -519,7 +632,9 @@ impl Following {
         }
         if let Some(shell) = shell_id(output, "started in detached background with shellId: ")
             .or_else(|| shell_id(output, "<command started in background with shellId: "))
+            .or_else(|| shell_id(output, "<command with shellId: ").filter(|_| output.contains(" moved to background")))
         {
+            self.unread.remove(&shell);
             self.detached.insert(shell.clone(), id.clone());
             *task =
                 Some(Box::new(TaskNews { id: Some(shell), kind: Some("background".to_owned()), status: "running".to_owned() }));
@@ -532,17 +647,23 @@ impl Following {
         {
             return vec![news(&call, &shell, "background", "stopped"), event];
         }
-        let Some(shell) = shell_id(output, "detached command with shellId: ").or_else(|| {
-            shell_id(output, "<command with id: ").filter(|shell| output.contains(&format!("id: {shell} exited with")))
-        }) else {
+        let Some(shell) = shell_id(output, "detached command with shellId: ")
+            .or_else(|| {
+                shell_id(output, "<shellId: ").filter(|shell| output.contains(&format!("<shellId: {shell} completed with")))
+            })
+            .or_else(|| {
+                shell_id(output, "<command with id: ").filter(|shell| output.contains(&format!("id: {shell} exited with")))
+            })
+        else {
             return vec![event];
         };
-        let Some(call) = self.detached.remove(&shell) else {
-            return vec![event];
-        };
-        let ended = output.split_once(" with exit code ").and_then(|(_, code)| code.split(|c: char| !c.is_ascii_digit()).next());
-        let status = if ended == Some("0") { "completed" } else { "failed" };
-        vec![news(&call, &shell, "background", status), event]
+        let code = output
+            .split_once(" with exit code ")
+            .and_then(|(_, code)| code.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+        // An end that names no code it can be read from didn't go well.
+        let mut ended = self.shell_ended(&shell, Some(code.unwrap_or(1)));
+        ended.push(event);
+        ended
     }
 }
 
@@ -822,6 +943,153 @@ mod tests {
         let (agent, own) =
             update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "lines counted"}}));
         assert!(matches!(&following.follow(agent, own)[..], [Event::Update(Update::AgentText(text))] if text == "lines counted"));
+    }
+
+    fn task_news(event: &Event) -> Option<(&str, &str, &str)> {
+        match event {
+            Event::Update(Update::ToolUpdate { id, task: Some(task), .. }) => {
+                Some((id.as_str(), task.kind.as_deref().unwrap_or_default(), task.status.as_str()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Copilot (1.0.126) running two subagents in the background, as
+    /// recorded: each call is answered at once, the subagents' calls and
+    /// words are tagged with their ids, and session events say which call
+    /// started each and when each ended.
+    #[test]
+    fn subagents_copilot_runs_in_the_background_run_until_its_events_say_they_ended() {
+        let mut following = Following::default();
+        let update = |json: Value| event_of(serde_json::from_value(json).expect("an update")).expect("an event");
+        let told = |json: Value| crate::copilot::session_event(&json).expect("an event followed");
+        let within = |events: &[Event]| match events {
+            [Event::Update(Update::Within { parent, .. })] => Some(parent.clone()),
+            _ => None,
+        };
+        for (call, name) in [("toolu_alpha", "alpha"), ("toolu_beta", "beta")] {
+            let (agent, event) = update(
+                json!({"sessionUpdate": "tool_call", "toolCallId": call, "title": name, "kind": "other", "status": "pending", "rawInput": {"agent_type": "explore", "mode": "background", "name": name, "prompt": "Run it"}}),
+            );
+            assert_eq!(task_news(&following.follow(agent, event)[1]), Some((call, "subagent", "running")));
+        }
+        // Beta's event comes first: by their order alone, it would be taken for alpha.
+        for (call, agent) in [("toolu_beta", "315fbf7e"), ("toolu_alpha", "960d1d26")] {
+            let started = told(
+                json!({"type": "subagent.started", "agentId": agent, "data": {"toolCallId": call, "agentName": "explore", "executionMode": "background"}}),
+            );
+            assert!(following.told(started).is_empty());
+        }
+        for call in ["toolu_alpha", "toolu_beta"] {
+            let (agent, event) = update(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "Agent started in background with agent_id: 960d1d26. You'll be notified when it completes."}}]}),
+            );
+            let answered = following.follow(agent, event);
+            assert!(answered.iter().all(|event| task_news(event).is_none()), "it runs on: {answered:?}");
+        }
+        let (agent, ran) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "call_b", "title": "sleep 7 && echo BETA", "kind": "execute", "status": "pending", "rawInput": {"command": "sleep 7 && echo BETA"}, "_meta": {"github.com/copilot": {"agentId": "315fbf7e"}}}),
+        );
+        assert_eq!(within(&following.follow(agent, ran)).as_deref(), Some("toolu_beta"));
+        let (agent, said) = update(
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ALPHA"}, "_meta": {"github.com/copilot": {"agentId": "960d1d26"}}}),
+        );
+        assert_eq!(within(&following.follow(agent, said)).as_deref(), Some("toolu_alpha"));
+        let (agent, own) =
+            update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "started"}}));
+        assert!(matches!(&following.follow(agent, own)[..], [Event::Update(Update::AgentText(_))]), "the agent's own words");
+        let completed = told(json!({"type": "subagent.completed", "agentId": "960d1d26", "data": {"toolCallId": "toolu_alpha"}}));
+        assert_eq!(task_news(&following.told(completed.clone())[0]), Some(("toolu_alpha", "subagent", "completed")));
+        assert!(following.told(completed).is_empty(), "it ends once");
+        let failed =
+            told(json!({"type": "subagent.failed", "agentId": "315fbf7e", "data": {"toolCallId": "toolu_beta", "error": "no"}}));
+        assert_eq!(task_news(&following.told(failed)[0]), Some(("toolu_beta", "subagent", "failed")));
+        // A message wakes alpha, which runs again under the call that started it.
+        let woken = told(json!({"type": "subagent.started", "agentId": "960d1d26", "data": {"toolCallId": "toolu_alpha"}}));
+        assert_eq!(task_news(&following.told(woken)[0]), Some(("toolu_alpha", "subagent", "running")));
+        let unknown = told(json!({"type": "subagent.started", "agentId": "x", "data": {"toolCallId": "toolu_nested"}}));
+        assert!(following.told(unknown).is_empty(), "a call Silt never saw start a subagent");
+    }
+
+    /// Copilot (1.0.126) waiting on a subagent, as recorded: its event says
+    /// it ended just before its call is answered.
+    #[test]
+    fn a_subagent_copilot_waits_for_ends_once_by_its_event() {
+        let mut following = Following::default();
+        let update = |json: Value| event_of(serde_json::from_value(json).expect("an update")).expect("an event");
+        let (agent, call) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "toolu_1", "title": "Count", "kind": "other", "status": "pending", "rawInput": {"agent_type": "explore", "mode": "sync", "prompt": "How many?"}}),
+        );
+        following.follow(agent, call);
+        let started = json!({"type": "subagent.started", "agentId": "276d7f78", "data": {"toolCallId": "toolu_1"}});
+        following.told(crate::copilot::session_event(&started).expect("followed"));
+        let completed = json!({"type": "subagent.completed", "agentId": "276d7f78", "data": {"toolCallId": "toolu_1"}});
+        let ended = following.told(crate::copilot::session_event(&completed).expect("followed"));
+        assert_eq!(task_news(&ended[0]), Some(("toolu_1", "subagent", "completed")));
+        let (agent, answered) = update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "toolu_1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "1 line"}}]}),
+        );
+        let answered = following.follow(agent, answered);
+        assert!(matches!(&answered[..], [event] if task_news(event).is_none()), "{answered:?}");
+
+        // Should no event say it ended, its call's answer does.
+        let (agent, call) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "toolu_2", "title": "Count", "kind": "other", "status": "pending", "rawInput": {"agent_type": "explore", "mode": "sync", "prompt": "How many?"}}),
+        );
+        following.follow(agent, call);
+        let started = json!({"type": "subagent.started", "agentId": "8a1", "data": {"toolCallId": "toolu_2"}});
+        following.told(crate::copilot::session_event(&started).expect("followed"));
+        let (agent, failed) = update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "toolu_2", "status": "failed"}));
+        assert_eq!(task_news(&following.follow(agent, failed)[1]), Some(("toolu_2", "subagent", "failed")));
+    }
+
+    /// Copilot (1.0.126), as recorded: a steer takes the turn from the
+    /// command it runs, which runs on in the background until a read of it
+    /// says how it exited; and a detached shell's end is told by a session
+    /// event with no exit code, which the read Copilot makes next gives.
+    #[test]
+    fn a_shell_copilot_leaves_running_ends_as_its_exit_or_its_notice_says() {
+        let mut following = Following::default();
+        let completed = |id: &str, output: &str, raw: Value| {
+            let update = json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": output}}], "rawOutput": raw});
+            let update: SessionUpdate = serde_json::from_value(update).expect("an update");
+            (shell_exit_of(&update), event_of(update).expect("an event").1)
+        };
+        let follow = |following: &mut Following, (exited, event): (Option<(String, Option<i64>)>, Event)| {
+            let mut followed = exited.map(|(shell, code)| following.shell_ended(&shell, code)).unwrap_or_default();
+            followed.extend(following.follow(None, event));
+            followed
+        };
+        let moved = "<command with shellId: 0 moved to background for a new user message. It is still running. You will be automatically notified when it completes. Read the new message and act on it; use read_bash with shellId 0 if you need this command's output.>";
+        let steered =
+            follow(&mut following, completed("t1", moved, json!({"content": moved, "structuredContent": {"shellId": "0"}})));
+        assert_eq!(task_news(&steered[0]), Some(("t1", "background", "running")));
+        let exit = |shell: &str, code: i64| json!({"contents": [{"type": "shell_exit", "shellId": shell, "exitCode": code}]});
+        let read = follow(&mut following, completed("r1", "FIRST_DONE\n<shellId: 0 completed with exit code 0>", exit("0", 0)));
+        assert_eq!(task_news(&read[0]), Some(("t1", "background", "completed")));
+        assert_eq!(read.len(), 2, "told once, by what the tool gives beside its words: {read:?}");
+        let plain = follow(&mut following, completed("t2", "ok\n<shellId: 1 completed with exit code 0>", exit("1", 0)));
+        assert_eq!(plain.len(), 1, "a command the turn waited for was never left running");
+        // Without the structured result, its words say the same.
+        follow(&mut following, completed("t3", "<command started in background with shellId: 2>", Value::Null));
+        let read = follow(&mut following, completed("r3", "no\n<shellId: 2 completed with exit code 3>", Value::Null));
+        assert_eq!(task_news(&read[0]), Some(("t3", "background", "failed")));
+
+        follow(&mut following, completed("t4", "<command started in detached background with shellId: 3>", Value::Null));
+        let notice =
+            json!({"type": "system.notification", "data": {"kind": {"type": "shell_detached_completed", "shellId": "3"}}});
+        let ended = following.told(crate::copilot::session_event(&notice).expect("followed"));
+        assert_eq!(task_news(&ended[0]), Some(("t4", "background", "completed")), "done, until something says how");
+        let output = "Output:\nno\n<detached command with shellId: 3 completed with exit code 2>";
+        let read = follow(&mut following, completed("r4", output, exit("3", 2)));
+        assert_eq!(task_news(&read[0]), Some(("t4", "background", "failed")));
+        assert_eq!(follow(&mut following, completed("r5", output, exit("3", 2))).len(), 1, "it ends once");
+        follow(&mut following, completed("t5", "<command started in background with shellId: 4>", Value::Null));
+        let notice =
+            json!({"type": "system.notification", "data": {"kind": {"type": "shell_completed", "shellId": "4", "exitCode": 1}}});
+        let ended = following.told(crate::copilot::session_event(&notice).expect("followed"));
+        assert_eq!(task_news(&ended[0]), Some(("t5", "background", "failed")));
     }
 
     #[test]
