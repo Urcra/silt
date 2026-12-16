@@ -57,11 +57,16 @@ impl SignIn {
                 .collect(),
             running: self.running.as_ref().map(|running| {
                 let screen = LoginScreen::read(&running.output);
+                // Claude can open the browser without leaving a readable prompt in the terminal.
+                let claude_code = (running.keeps_token || matches!(running.method.as_str(), "claude-ai-login" | "console-login"))
+                    && screen.link.is_some()
+                    && screen.code.is_none()
+                    && running.typed_at.is_none();
                 SignInShown {
                     method: running.method.clone(),
                     link: screen.link,
                     code: screen.code,
-                    asks_code: screen.asks_code && !running.code_sent,
+                    asks_code: (screen.asks_code || claude_code) && !running.code_sent,
                     code_sent: running.code_sent,
                     tail: screen.tail,
                 }
@@ -538,6 +543,27 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_accepts_a_browser_code_even_without_a_terminal_prompt() {
+        let mut sign_in = SignIn {
+            running: Some(Running {
+                method: "claude-ai-login".into(),
+                token: 1,
+                login: None,
+                output: b"https://claude.com/cai/oauth/authorize?code=true\r\nWaiting for browser".to_vec(),
+                code_sent: false,
+                typed_at: None,
+                cancelled: false,
+                keeps_token: true,
+            }),
+            ..SignIn::default()
+        };
+        assert!(sign_in.asked().running.unwrap().asks_code);
+        let running = sign_in.running.as_mut().unwrap();
+        running.typed_at = Some(running.output.len());
+        assert!(!sign_in.asked().running.unwrap().asks_code);
+    }
 
     fn command() -> AgentCommand {
         AgentCommand { program: "npx".into(), args: vec!["-y".into(), "adapter@1".into()], env: vec![("A".into(), "1".into())] }
