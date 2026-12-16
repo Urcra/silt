@@ -10,6 +10,7 @@ import {
 } from './api'
 import { keys } from './query'
 import { hosted } from './served'
+import type { MenuItem } from './ui'
 
 /** All deep research runs known to this daemon; empty in hosted mode. */
 export function useResearchRuns(): ResearchRunView[] {
@@ -27,15 +28,25 @@ export function runsOfThread(runs: ResearchRunView[], thread: string): ResearchR
   return runs.filter((run) => run.thread === thread)
 }
 
-/** Set of child worker thread IDs across all runs, so the sidebar can fold them under their parent thread. */
-export function researchWorkerThreads(runs: ResearchRunView[]): Map<string, { run: ResearchRunView; workerId: string }> {
-  const map = new Map<string, { run: ResearchRunView; workerId: string }>()
+/** The runs' own threads: their workers', planners', writers' and critics', which lists leave to the run's card. */
+export function researchOwnThreads(runs: ResearchRunView[]): Set<string> {
+  const own = new Set<string>()
   for (const run of runs) {
-    for (const worker of run.workers) {
-      if (worker.thread) map.set(worker.thread, { run, workerId: worker.id })
-    }
+    for (const worker of run.workers) if (worker.thread) own.add(worker.thread)
+    for (const thread of run.stage_threads ?? []) own.add(thread)
   }
-  return map
+  return own
+}
+
+/**
+ * The runs whose cards a thread's conversation ends with: those still going or waiting, and one that ended since the
+ * last thing said. An older one is in the conversation already, as its report's card.
+ */
+export function runsToShow(runs: ResearchRunView[], lastSaidMs: number): ResearchRunView[] {
+  return runs.filter((run) => {
+    if (isResearchActive(run.stage) || run.stage === 'awaiting_plan') return true
+    return (run.ended_ms ?? run.started_ms) >= lastSaidMs
+  })
 }
 
 export function isResearchActive(stage: ResearchStage): boolean {
@@ -56,11 +67,26 @@ export function effortLabel(effort: Effort): string {
 export function effortHint(effort: Effort): string {
   switch (effort) {
     case 'quick':
-      return '1–2 workers · deterministic checks'
+      return '1–2 sub-questions, links and quotes checked'
     case 'standard':
-      return '3–5 workers · counter-evidence + Critic'
+      return '3–5 sub-questions, claims checked by a second agent'
     case 'thorough':
-      return '6–8 workers · deep cross-model audit'
+      return '6–8 sub-questions, the same checks'
+  }
+}
+
+export function scopeHint(scope: SourceScope): string {
+  switch (scope) {
+    case 'web':
+      return 'public pages'
+    case 'repo':
+      return "this thread's checkout"
+    case 'attachments':
+      return "the files in this chat's folder"
+    case 'past_reports':
+      return 'earlier reports here, for the plan'
+    case 'plugins':
+      return "the workspace's search plugin"
   }
 }
 
@@ -69,9 +95,9 @@ export function scopeLabel(scope: SourceScope): string {
     case 'web':
       return 'Web'
     case 'repo':
-      return 'Repo'
+      return 'Repository'
     case 'attachments':
-      return 'Attachments'
+      return 'Attached files'
     case 'past_reports':
       return 'Past reports'
     case 'plugins':
@@ -248,10 +274,26 @@ export interface DeepResearchConfig {
   reviewPlan: boolean
 }
 
+/** What a composer says when a research question is sent empty. */
+export const NO_QUESTION = 'Type the question to research first.'
+
+/** +'s item that makes the next prompt a research question, checked while it is one; picked again, it's ordinary again. */
+export function researchItem(added: boolean, onToggle: () => void): MenuItem[] {
+  if (hosted()) return []
+  return [
+    {
+      label: 'Deep research',
+      icon: 'compass',
+      checked: added,
+      title: 'Plans your next prompt as sub-questions, investigates them in parallel and writes one report',
+      onSelect: onToggle,
+    },
+  ]
+}
+
 export function defaultDeepResearchConfig(hasRepo: boolean, offline: boolean): DeepResearchConfig {
   const sources: SourceScope[] = []
   if (!offline) sources.push('web')
-  if (hasRepo) sources.push('repo')
-  sources.push('attachments', 'past_reports')
+  sources.push(hasRepo ? 'repo' : 'attachments', 'past_reports')
   return { effort: 'standard', sources, reviewPlan: true }
 }

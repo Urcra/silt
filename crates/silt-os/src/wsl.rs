@@ -17,6 +17,17 @@ pub fn in_wsl() -> Option<String> {
     interop.iter().any(|path| std::path::Path::new(path).exists()).then_some(distribution)
 }
 
+/// Whether this runs on WSL's kernel, whatever started it: a daemon a
+/// service manager started has no `WSL_DISTRO_NAME`.
+pub fn on_wsl_kernel() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| is_wsl_release(&release))
+}
+
+fn is_wsl_release(release: &str) -> bool {
+    let release = release.to_ascii_lowercase();
+    release.contains("microsoft") || release.contains("wsl")
+}
+
 /// The distribution and Linux path a `\\wsl.localhost\<distro>\…` or
 /// `\\wsl$\<distro>\…` path names, with either slash and with or without
 /// the `\\?\UNC\` prefix.
@@ -72,6 +83,13 @@ pub fn is_distribution_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_s_kernel_is_told_by_its_release() {
+        assert!(is_wsl_release("5.15.167.4-microsoft-standard-WSL2+\n"));
+        assert!(is_wsl_release("4.4.0-19041-Microsoft"), "WSL 1");
+        assert!(!is_wsl_release("6.12.1-2-cachyos"));
+    }
 
     fn at(distribution: &str, linux: &str) -> Option<WslPath> {
         Some(WslPath { distribution: distribution.to_owned(), linux: linux.to_owned() })

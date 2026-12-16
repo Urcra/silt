@@ -327,6 +327,11 @@ impl Core {
         report_json: String,
         note: Option<String>,
     ) -> Result<ArtifactPut, CoreError> {
+        // A report the thread's history doesn't hold, as one an earlier build
+        // recorded where nothing reads it, is made anew rather than refused.
+        let existing_id = existing_id.filter(|id| {
+            self.history_entries(thread).iter().any(|(_, entry)| entry.artifact.as_ref().is_some_and(|kept| &kept.id == id))
+        });
         let reference = if let Some((session_id, _)) = self.acp_run_place(thread)
             && let Some(session) = self.session_mut(&session_id)
         {
@@ -336,15 +341,18 @@ impl Core {
         {
             reference
         } else {
-            SessionRef { agent: "silt".into(), id: format!("research-{}", thread.short()) }
+            // A session of Silt's own, for a thread no agent has run in. Its lines are ACP's:
+            // one under an agent no reader knows is kept and read as nothing.
+            SessionRef { agent: silt_agents::acp::AGENT.into(), id: format!("research-{}", thread.short()) }
         };
+        // A writer's title and summary run as long as it likes: the run isn't lost to an artifact's limits.
         let new = NewArtifact {
-            title,
+            title: clipped(title, TITLE_CHARS),
             kind: "report".into(),
             content: Some(report_json),
             id: existing_id,
-            note,
-            description,
+            note: note.map(|note| clipped(note, silt_proto::artifact::NOTE_CHARS)),
+            description: description.map(|said| clipped(said, silt_proto::artifact::DESCRIPTION_CHARS)),
             ..NewArtifact::default()
         };
         let checkout = Some(self.threads[&thread].repo_root.clone()).filter(|root| !root.as_os_str().is_empty());
@@ -1151,9 +1159,27 @@ impl Core {
     }
 }
 
+/// `text` in at most `chars` characters, ending in an ellipsis where it was longer.
+fn clipped(text: String, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text;
+    }
+    let mut cut: String = text.chars().take(chars.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reports_long_summary_is_clipped_to_what_an_artifact_takes() {
+        assert_eq!(clipped("short".into(), 300), "short");
+        let long = clipped("é".repeat(400), 300);
+        assert_eq!(long.chars().count(), 300);
+        assert!(long.ends_with('…'));
+    }
 
     fn new(kind: &str, content: Option<&str>) -> NewArtifact {
         NewArtifact {

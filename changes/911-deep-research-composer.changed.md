@@ -1,0 +1,1 @@
+- Deep research, added from the composer's + menu, is a chip in the composer's own row beside the sandbox and agent chips, rather than a pill over the prompt's text. Its panel says what each effort does and what each source is, and the run's cards in the thread are drawn as the app's other cards are ([Deep research](docs/guide/deep-research.md)).
