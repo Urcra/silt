@@ -1563,6 +1563,11 @@ impl Core {
             .ok_or_else(|| CoreError::Invalid("no agent is running in this thread".into()))
     }
 
+    /// The session of the thread's agent while it waits for a prompt.
+    pub(crate) fn idle_agent(&self, thread: ThreadId) -> Option<&str> {
+        self.acp.get(&thread).filter(|run| run.state == AgentState::Idle).and_then(|run| run.session.as_deref())
+    }
+
     /// How the thread's agent stands: as it runs here, or as last stored.
     pub(crate) fn agent_state(&self, thread: ThreadId) -> Option<AgentState> {
         match self.acp.get(&thread) {

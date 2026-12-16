@@ -1494,6 +1494,33 @@ fn an_agent_started_again_keeps_the_threads_model() {
     assert_eq!(listed["agent_settings"], serde_json::json!({"agent": "Fake v1", "settings": {"model": "smart"}}), "{listed}");
 }
 
+/// A revert is refused while the thread's agent works, and ends it once it
+/// waits for a prompt: its session holds the turns the revert rewinds, which
+/// it would otherwise go on with, as an agent whose context those turns
+/// filled would go on failing.
+#[test]
+fn a_revert_waits_for_the_agents_turn_and_ends_the_agent() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_fake_acp(&env, &api, "v1", "add acp One");
+    settled_history(&api, &thread, "Done: add acp One");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": "add acp Two"})));
+    settled_history(&api, &thread, "Done: add acp Two");
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None);
+    let revert = || api.call("POST", &format!("/api/threads/{thread}/revert"), Some(serde_json::json!({"turn": 1})));
+
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": "Ponder"})));
+    assert!(eventually(|| ["working", "awaiting_permission"].contains(&live()["agent"]["state"].as_str().unwrap_or_default())));
+    let (reverted, refused) = revert();
+    assert!(!reverted, "reverted under a working agent: {refused}");
+    assert!(refused.to_string().contains("stop it before reverting"), "{refused}");
+    settled_history(&api, &thread, "Done: Ponder");
+
+    let (reverted, answer) = revert();
+    assert!(reverted, "{answer}\n{}", api.daemon_log());
+    assert!(eventually(|| live()["agent"]["state"] == "stopped"), "the idle agent goes on: {}", live());
+}
+
 /// What the agent left running goes with it, whether the person stops the
 /// agent or the daemon stops, and the history says so, also after the
 /// daemon starts again.

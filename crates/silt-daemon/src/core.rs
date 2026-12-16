@@ -2143,7 +2143,14 @@ impl Core {
                 to_response(self.fork(&thread, &cwd, here, agent.as_deref(), private, turn).await)
             }
             Request::Pull { thread, cwd } => to_response(self.pull(thread.as_deref(), &cwd).await),
-            Request::Revert { thread, cwd, turn } => to_response(self.revert(thread.as_deref(), &cwd, turn).await),
+            // A daemon with one side; one with two carries it from side to side.
+            Request::Revert { thread, cwd, turn } => {
+                let reverted = match self.make_way_for_revert(thread.as_deref(), &cwd).await {
+                    Ok(()) => self.revert(thread.as_deref(), &cwd, turn).await,
+                    Err(error) => Err(error),
+                };
+                to_response(reverted)
+            }
             Request::Unrestorable { thread, cwd, turn } => to_response(self.unrestorable(thread.as_deref(), &cwd, turn)),
             Request::Record { thread, cwd, path } => return self.record(thread.as_deref(), &cwd, &path, reply),
             Request::Recording { thread, path } => to_response(self.recording(&thread, &path)),
