@@ -2,9 +2,12 @@
 //! agents in the workspaces each is on in get under its own name, each call
 //! through Silt (ADR 0224).
 
+use std::time::{Duration, Instant};
+
 use clap::{Subcommand, ValueEnum};
 use exn::{Exn, ResultExt as _};
-use silt_daemon::mcp_servers::{self, ConnectorTool, McpServer};
+use silt_daemon::mcp_oauth::sign_in_state;
+use silt_daemon::mcp_servers::{self, ConnectorTool, McpServer, OAuthSetup, ServerSignIn};
 use silt_daemon::paths;
 use silt_daemon::protocol::Request;
 
@@ -26,12 +29,27 @@ pub enum McpServerCommand {
         /// An environment variable a local server gets, by name; may be given more than once
         #[arg(long = "env", value_name = "NAME")]
         pass_env: Vec<String>,
+        /// A remote server Silt signs in to with OAuth; sign in with `silt mcp-server sign-in`
+        #[arg(long, requires = "url")]
+        oauth: bool,
+        /// The client ID the service gave you, for one that takes neither Silt's client document nor registering Silt
+        #[arg(long, requires = "oauth")]
+        client_id: Option<String>,
         /// A local server's command and its arguments
         #[arg(last = true, required_unless_present = "url")]
         command: Vec<String>,
     },
-    /// List the MCP servers set up here, and the workspaces each is on in
+    /// List the MCP servers set up here, the workspaces each is on in, and whether it's signed in to
     List,
+    /// Sign in to a server that takes OAuth, in the browser, and wait until it's done
+    SignIn {
+        name: String,
+        /// Print the page to open rather than opening it
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Forget this machine's sign-in to a server
+    SignOut { name: String },
     /// List a server's tools and what an agent's call of each does
     Tools { name: String },
     /// Remove an MCP server
@@ -80,7 +98,7 @@ fn core_error(error: silt_daemon::CoreError) -> Exn<CliError> {
 pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
     let data = paths::data_dir();
     match command {
-        McpServerCommand::Add { name, url, workspace, pass_env, command } => {
+        McpServerCommand::Add { name, url, workspace, pass_env, oauth, client_id, command } => {
             let mut list = mcp_servers::servers(&data);
             if list.iter().any(|server| server.name == name) {
                 return Err(fail(format!("there's an MCP server {name} already; remove it first to set it up again")));
@@ -90,10 +108,16 @@ pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
                 Some((program, args)) => (Some(program.clone()), args.to_vec()),
                 None => (None, Vec::new()),
             };
-            let server = McpServer { name: name.clone(), command, args, url, pass_env, workspaces, ..McpServer::default() };
+            let oauth = oauth.then_some(OAuthSetup { client_id });
+            std::fs::create_dir_all(&data).or_raise(|| CliError(format!("cannot create {}", data.display())))?;
+            let server =
+                McpServer { name: name.clone(), command, args, url, pass_env, workspaces, oauth, ..McpServer::default() };
             list.push(server.clone());
             mcp_servers::set_servers(&data, &list).map_err(core_error)?;
             println!("{name} is set up: {}", server.target());
+            if server.oauth.is_some() {
+                println!("Sign in to it: silt mcp-server sign-in {name}");
+            }
             if server.workspaces.is_empty() {
                 println!("Turn it on where agents should get its tools: silt mcp-server enable {name} --workspace <workspace>");
             } else {
@@ -108,8 +132,22 @@ pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
             for server in list {
                 let on =
                     if server.workspaces.is_empty() { "on in no workspace".to_owned() } else { server.workspaces.join(", ") };
-                println!("{}\t{}\t{on}", server.name, server.target());
+                let signed_in = match sign_in_state(&data, &server) {
+                    ServerSignIn::NotNeeded => String::new(),
+                    ServerSignIn::Needed => "\tneeds signing in".to_owned(),
+                    ServerSignIn::SignedIn { account: Some(account), .. } => format!("\tsigned in as {account}"),
+                    ServerSignIn::SignedIn { account: None, .. } => "\tsigned in".to_owned(),
+                    ServerSignIn::Expired { why } => format!("\tsign in again: {why}"),
+                };
+                println!("{}\t{}\t{on}{signed_in}", server.name, server.target());
             }
+        }
+        McpServerCommand::SignIn { name, no_browser } => sign_in(&data, &name, no_browser)?,
+        McpServerCommand::SignOut { name } => {
+            find(&data, &name)?;
+            crate::commands::ensure_daemon()?;
+            call::<String>(&Request::McpServerSignOut { name: name.clone() })?;
+            println!("Signed out of {name} on this machine");
         }
         McpServerCommand::Tools { name } => {
             let server = find(&data, &name)?;
@@ -130,12 +168,14 @@ pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
         }
         McpServerCommand::Remove { name } => {
             let mut list = mcp_servers::servers(&data);
-            let before = list.len();
+            let removed = find(&data, &name)?;
             list.retain(|server| server.name != name);
-            if list.len() == before {
-                return Err(fail(format!("no MCP server {name}")));
-            }
             mcp_servers::set_servers(&data, &list).map_err(core_error)?;
+            if removed.oauth.is_some()
+                && let Err(error) = silt_daemon::mcp_oauth::forget(&data, &name)
+            {
+                eprintln!("couldn't forget {name}'s sign-in: {error}");
+            }
             println!("{name} is removed");
         }
         McpServerCommand::Enable { name, workspace } => {
@@ -192,6 +232,38 @@ pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
         }
     }
     Ok(())
+}
+
+/// Has the daemon start signing in to server `name`, opens the page, and
+/// waits until the browser has come back to the daemon.
+fn sign_in(data: &std::path::Path, name: &str, no_browser: bool) -> Result<(), Exn<CliError>> {
+    const WAIT: Duration = Duration::from_secs(15 * 60);
+    let server = find(data, name)?;
+    if server.oauth.is_none() {
+        return Err(fail(format!("{name} doesn't sign in with OAuth; add it with --oauth to sign in to it")));
+    }
+    let before = match sign_in_state(data, &server) {
+        ServerSignIn::SignedIn { refreshed_ms, .. } => refreshed_ms,
+        _ => None,
+    };
+    crate::commands::ensure_daemon()?;
+    let page: String = call(&Request::McpServerSignIn { name: name.to_owned() })?;
+    println!("Sign in to {name} at: {page}");
+    if !no_browser && !crate::commands::open_in_browser(&page) {
+        println!("Couldn't open a browser here: open the address above.");
+    }
+    println!("Waiting for the sign-in to finish…");
+    let started = Instant::now();
+    while started.elapsed() < WAIT {
+        if let ServerSignIn::SignedIn { account, refreshed_ms } = sign_in_state(data, &server)
+            && refreshed_ms != before
+        {
+            println!("Signed in to {name}{}", account.map(|account| format!(" as {account}")).unwrap_or_default());
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(fail(format!("the sign-in to {name} didn't finish within 15 minutes; run `silt mcp-server sign-in {name}` again")))
 }
 
 fn find(data: &std::path::Path, name: &str) -> Result<McpServer, Exn<CliError>> {

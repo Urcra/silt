@@ -809,11 +809,26 @@ Set up an MCP server: a remote one by its URL, or a local one by the command aft
 - `--url <URL>`: A remote server's Streamable HTTP address
 - `--workspace <WORKSPACE>`: Turn it on in this workspace, whose agents then get its tools; may be given more than once
 - `--env <NAME>`: An environment variable a local server gets, by name; may be given more than once
+- `--oauth`: A remote server Silt signs in to with OAuth; sign in with `silt mcp-server sign-in`
+- `--client-id <CLIENT_ID>`: The client ID the service gave you, for one that takes neither Silt's client document nor registering Silt
 - `<COMMAND>`: A local server's command and its arguments
 
 ### `silt mcp-server list`
 
-List the MCP servers set up here, and the workspaces each is on in
+List the MCP servers set up here, the workspaces each is on in, and whether it's signed in to
+
+### `silt mcp-server sign-in`
+
+Sign in to a server that takes OAuth, in the browser, and wait until it's done
+
+- `<NAME>`
+- `--no-browser`: Print the page to open rather than opening it
+
+### `silt mcp-server sign-out`
+
+Forget this machine's sign-in to a server
+
+- `<NAME>`
 
 ### `silt mcp-server tools`
 

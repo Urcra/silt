@@ -1211,7 +1211,10 @@ impl Core {
             sampling: std::sync::Arc::default(),
             sample_calls: HashMap::new(),
             sample_stops: HashMap::new(),
-            mcp_clients: std::sync::Arc::default(),
+            mcp_clients: std::sync::Arc::new(crate::mcp_servers::Clients::new(crate::mcp_oauth::OAuth::new(
+                data_dir,
+                bus.clone(),
+            ))),
             rooms: silt_proto::rooms::Hub::default(),
             bus,
             listing,

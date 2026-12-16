@@ -131,3 +131,91 @@ fn an_agent_gets_a_servers_tools_under_its_name_through_silt() {
     laptop.silt(&["claude"]);
     assert!(servers(&laptop)["history"].is_null(), "and its next start goes without");
 }
+
+/// A remote server that takes only an authorization server's tokens, and
+/// that authorization server, which takes Silt's client document; on a
+/// thread of its own, as long as the test runs.
+fn authorization_server() -> String {
+    use axum::routing::{get, post};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("non-blocking");
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().expect("address").port());
+    let (resource, issuer) = (format!("{base}/.well-known/oauth-protected-resource/mcp"), format!("{base}/as"));
+    let app = axum::Router::new()
+        .route(
+            "/mcp",
+            post(move || async move {
+                (axum::http::StatusCode::UNAUTHORIZED, [("www-authenticate", format!("Bearer resource_metadata=\"{resource}\""))])
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get({
+                let issuer = issuer.clone();
+                move || async move { axum::Json(json!({"authorization_servers": [issuer], "scopes_supported": ["read"]})) }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/as",
+            get(move || async move {
+                axum::Json(json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "client_id_metadata_document_supported": true,
+                }))
+            }),
+        );
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            let _ = axum::serve(listener, app).await;
+        });
+    });
+    format!("{base}/mcp")
+}
+
+#[test]
+fn signing_in_to_a_server_opens_its_authorization_page_coming_back_to_the_daemon() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let origin = origin(root.path());
+    let laptop = Machine::without_server(root.path(), "laptop", &origin);
+    let url = authorization_server();
+
+    laptop.silt(&["mcp-server", "add", "tracker", "--url", &url, "--oauth"]);
+    let listed = laptop.stdout(&["mcp-server", "list"]);
+    assert!(listed.contains("needs signing in"), "{listed}");
+
+    let mut signing_in = laptop
+        .command(&["mcp-server", "sign-in", "tracker", "--no-browser"], &[])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("sign-in runs");
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(signing_in.stdout.take().expect("stdout")), &mut first)
+        .expect("the page to open");
+    let _ = signing_in.kill();
+    let _ = signing_in.wait();
+    let page = first.trim().strip_prefix("Sign in to tracker at: ").unwrap_or_else(|| panic!("{first}\n{}", laptop.daemon_log()));
+
+    let opened = laptop.stdout(&["open", "--no-browser"]);
+    let (base, _token) = common::web_ui(&opened);
+    let query = page.split_once('?').expect("a query").1;
+    let param = |name: &str| {
+        query.split('&').find_map(|pair| pair.strip_prefix(&format!("{name}="))).map(str::to_owned).unwrap_or_default()
+    };
+    assert!(page.starts_with(&url.replace("/mcp", "/as/authorize")), "{page}");
+    assert_eq!(param("client_id"), "https%3A%2F%2Furcra.github.io%2Fsilt%2Foauth%2Fclient.json");
+    let callback = format!("{base}/oauth/callback").replace(':', "%3A").replace('/', "%2F");
+    assert_eq!(param("redirect_uri"), callback, "back to the daemon's own web server");
+    assert_eq!(param("code_challenge_method"), "S256");
+
+    let refused = std::process::Command::new("curl")
+        .arg("-s")
+        .arg(format!("{base}/oauth/callback?state=made-up&code=stolen"))
+        .output()
+        .expect("curl runs");
+    let refused = String::from_utf8_lossy(&refused.stdout);
+    assert!(refused.contains("isn't a sign-in Silt is waiting for"), "a state Silt didn't make is refused: {refused}");
+}

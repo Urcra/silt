@@ -461,20 +461,45 @@ const BASE_ENV: &[&str] = &[
 const RESULT_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// The running clients, by server, each with when it was last used; the
-/// tools each listed last; and the results calls ended with, by call, for
-/// the agent's proxy to pick up.
-#[derive(Default)]
+/// tools each listed last; the results calls ended with, by call, for the
+/// agent's proxy to pick up; and the sign-ins servers take.
 pub(crate) struct Clients {
     running: Mutex<HashMap<String, (Arc<Client>, Instant)>>,
     listed: Mutex<HashMap<String, (Instant, Vec<ConnectorTool>)>>,
     // The results' map is held only to put and take, never across an await.
     results: std::sync::Mutex<HashMap<i64, (Instant, serde_json::Value)>>,
+    pub(crate) oauth: Arc<crate::mcp_oauth::OAuth>,
 }
 
 /// A running connection to one MCP server.
-type Client = RunningService<RoleClient, ()>;
+pub(crate) type Client = RunningService<RoleClient, ()>;
 
 impl Clients {
+    pub(crate) fn new(oauth: crate::mcp_oauth::OAuth) -> Self {
+        Self { running: Mutex::default(), listed: Mutex::default(), results: std::sync::Mutex::default(), oauth: Arc::new(oauth) }
+    }
+
+    /// Ends `connector`'s client, so the next call starts it again.
+    pub(crate) async fn forget(&self, connector: &McpServer) {
+        self.running.lock().await.remove(&connector.launch_key());
+    }
+
+    /// `failed` as the agent or the person should read it: a server that
+    /// needs signing in says so, and starts again once it's signed in to.
+    async fn explained<T>(&self, connector: &McpServer, failed: Result<T, String>) -> Result<T, String> {
+        let error = match failed {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        match self.oauth.signed_out(connector) {
+            Some(why) => {
+                self.forget(connector).await;
+                Err(why)
+            }
+            None => Err(error),
+        }
+    }
+
     /// The connector's client, started if it isn't running; idle ones end.
     /// The lock is held only to look and to keep: a connector slow to
     /// start doesn't hold up every other page's calls.
@@ -491,7 +516,7 @@ impl Clients {
                 return Ok(Arc::clone(client));
             }
         }
-        let started = tokio::time::timeout(START_LIMIT, start(connector))
+        let started = tokio::time::timeout(START_LIMIT, start(connector, &self.oauth))
             .await
             .map_err(|_| format!("{} didn't start within {} seconds", connector.name, START_LIMIT.as_secs()))??;
         let mut running = self.running.lock().await;
@@ -521,6 +546,11 @@ impl Clients {
     }
 
     pub(crate) async fn tools(&self, connector: &McpServer) -> Result<Vec<ConnectorTool>, String> {
+        let listed = self.list_tools(connector).await;
+        self.explained(connector, listed).await
+    }
+
+    async fn list_tools(&self, connector: &McpServer) -> Result<Vec<ConnectorTool>, String> {
         let client = self.client(connector).await?;
         let tools = tokio::time::timeout(CALL_LIMIT, client.list_all_tools())
             .await
@@ -545,6 +575,11 @@ impl Clients {
         tool: &str,
         input: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        let called = self.call_tool(connector, tool, input).await;
+        self.explained(connector, called).await
+    }
+
+    async fn call_tool(&self, connector: &McpServer, tool: &str, input: serde_json::Value) -> Result<serde_json::Value, String> {
         let client = self.client(connector).await?;
         let arguments = match input {
             serde_json::Value::Object(object) => Some(object),
@@ -567,7 +602,7 @@ impl Clients {
     }
 }
 
-async fn start(connector: &McpServer) -> Result<Client, String> {
+async fn start(connector: &McpServer, oauth: &Arc<crate::mcp_oauth::OAuth>) -> Result<Client, String> {
     if let Some(program) = &connector.command {
         // On Windows `npx` and its kind are `.cmd` files, which a bare name misses.
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -594,6 +629,9 @@ async fn start(connector: &McpServer) -> Result<Client, String> {
     }
     let http = reqwest::Client::builder().default_headers(headers).build().map_err(|error| error.to_string())?;
     let config = rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url);
+    if connector.oauth.is_some() {
+        return crate::mcp_oauth::serve(http, config, connector, Arc::clone(oauth)).await;
+    }
     let transport = rmcp::transport::StreamableHttpClientTransport::with_client(http, config);
     ().serve(transport).await.map_err(|error| error.to_string())
 }
