@@ -86,8 +86,36 @@ fn doctor() -> bool {
             "! Silt runs as root: in some containers pasta then can't lock full internet down, and a workspace needs another network"
         );
     }
+    computer_use();
     credentials();
     ok
+}
+
+/// What computer use finds on this machine (ADR 0161). It doesn't decide
+/// the doctor's answer: a machine without it still runs agents.
+#[cfg(target_os = "linux")]
+fn computer_use() {
+    use silt_os::session::{Session, SessionEnv};
+
+    println!("Computer use:");
+    for need in silt_daemon::computer::needs() {
+        line(need.met, &need.said);
+    }
+    let env = SessionEnv::of_process();
+    let reached = "as this terminal sees it; Silt's daemon reaches the session it was started in";
+    match env.session() {
+        Session::Wayland => {
+            line(true, &format!("your own desktop: a Wayland session, driven through its portal (xdg-desktop-portal), {reached}"))
+        }
+        Session::X11(display) => {
+            line(true, &format!("your own desktop: X11 on {}, {reached}", display.to_string_lossy()));
+        }
+        Session::Wslg(display) => println!(
+            "! your own desktop: WSLg's display {}, which shows Linux programs' windows only; Windows' own apps need Silt's Windows build",
+            display.to_string_lossy()
+        ),
+        Session::None => println!("! your own desktop: {}", env.why_none()),
+    }
 }
 
 #[cfg(target_os = "macos")]
