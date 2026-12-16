@@ -358,7 +358,7 @@ pub(crate) fn from_claude(config: &Path) -> Vec<McpServer> {
 }
 
 /// The name a connector's header's secret has in the keyring.
-fn secret_name(connector: &str, header: &str) -> String {
+pub(crate) fn secret_name(connector: &str, header: &str) -> String {
     format!("page-connector/{connector}/{}", header.to_ascii_lowercase())
 }
 

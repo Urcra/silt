@@ -4058,6 +4058,8 @@ pub enum BusEvent {
     Workspaces,
     /// The plugins installed, their settings or their updates changed.
     Plugins,
+    /// The MCP servers set up here, or a sign-in to one, changed (ADR 0224).
+    McpServers,
     /// The large scans to warn of changed.
     LargeScans,
     /// The themes or the pick changed: a file in `themes/` was saved, or
@@ -4112,6 +4114,7 @@ impl BusEvent {
             | Self::Status
             | Self::Workspaces
             | Self::Plugins
+            | Self::McpServers
             | Self::LargeScans
             | Self::Appearance
             | Self::Lan
