@@ -63,7 +63,14 @@ Adding a server doesn't install anything: the plugin is shipped once, and a serv
 **Silt signs in.** A Remote MCP server may take OAuth instead of a token. Silt runs MCP's authorization flow from the daemon:
 1. **Discovery.** The server's 401 names its protected resource metadata, which names its authorization server.
 2. **The client.** An authorization server only lets in a client it knows. Silt tries three ways to become one, in order:
-   - **A client ID metadata document.** The client ID is an HTTPS address, and the authorization server fetches the JSON there: the client's name and the addresses it may redirect to. Every install of Silt shares one such document, a file in this repository published by GitHub Pages at a fixed address. It names Silt and allows only loopback redirects, so no secret is in it, and nobody can sign in through it to anything but their own machine. A fork or an org can publish its own and point Silt at it in Settings. ElevenLabs takes only this way.
+   - **A client ID metadata document.** The client ID is an HTTPS address, and the authorization server fetches the JSON there: the client's name and the addresses it may redirect to. ElevenLabs takes only this way.
+     - **One for every install:** `https://urcra.github.io/silt/oauth/client.json`, published by GitHub Pages from the repository's `gh-pages` branch, which holds nothing else Silt needs.
+     - **Nothing secret in it.** It names Silt and allows only loopback redirects, so a sign-in through it can only come back to the person's own machine. An authorization server allows any port on a loopback address (RFC 8252), so the daemon's port isn't listed.
+     - **Others' own:** a fork or an org can publish its own and point Silt at it in Settings.
+     - **Moving it, for a site of Silt's own later:**
+       - Silt keeps, with each sign-in, the client ID it was made with, and refreshes with that ID.
+       - A new address therefore only changes which ID new sign-ins use.
+       - The old document stays published as long as sign-ins made with it may still be refreshed.
    - **Dynamic registration,** where the authorization server offers it: Silt registers itself on this machine and keeps the client ID it gets.
    - **A client ID the person pastes,** given to them by the service.
 3. **Signing in.**
@@ -110,8 +117,8 @@ A token pasted into the keyring stays as it is today, for servers that take one.
 - **Any agent on any system gets an MCP server the same way**, Windows included, and signs in once in Silt rather than once per CLI.
 - **A token never reaches an agent,** sandboxed or not. Even an unsandboxed agent can't read a sign-in Silt holds.
 - **Silt is an OAuth client.**
-  - It publishes a client ID metadata document with GitHub Pages, and keeps refresh tokens in the keyring.
-  - Moving that document breaks sign-ins already made with it, so its address stays fixed.
+  - It publishes a client ID metadata document from the `gh-pages` branch, and keeps refresh tokens in the keyring.
+  - That document is never deleted. Taking it down would break every sign-in made with it, so a site of Silt's own adds a second document rather than replacing it.
   - A service that accepts neither those documents nor dynamic registration needs a client ID from the person.
 - **Every call to an MCP server runs through the daemon.** A slow server holds the call, not the daemon's turn: calls run outside the core, as plugin calls do.
 - **A local server that runs as the person is as trusted as the agent outside the sandbox.**
