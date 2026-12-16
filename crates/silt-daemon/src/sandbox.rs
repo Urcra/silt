@@ -498,8 +498,12 @@ fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relay
     // The agent's own model key goes on at the gateway too, so the sandbox
     // holds a placeholder rather than the key.
     if matches!(run.reach.network, Network::Gateway | Network::Full) {
-        let (mut model_credentials, mut model_placeholders) = model_keys(run.agent, &|name| {
+        let set = |name: &str| {
             run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
+        };
+        let stored = keyring_keys(run.agent, &set);
+        let (mut model_credentials, mut model_placeholders) = model_keys(run.agent, &|name| {
+            set(name).or_else(|| stored.iter().find(|(variable, _)| *variable == name).map(|(_, key)| key.clone()))
         });
         if model_credentials.is_empty()
             && let Some((variable, token)) = run.agent.and_then(|agent| crate::kept_sign_ins::kept(run.data_dir, agent))
@@ -588,22 +592,57 @@ fn model_keys(
     let mut credentials = Vec::new();
     let mut placeholders = Vec::new();
     for api in agent.map(|agent| agent.model_apis()).unwrap_or_default() {
-        let Some(key) = lookup(api.variable).filter(|key| !key.is_empty() && key != PLACEHOLDER) else { continue };
+        let Some(key) = lookup(api.variable).filter(|key| !is_placeholder(agent, key)) else { continue };
         let value = if api.scheme.is_empty() { key } else { format!("{} {key}", api.scheme) };
         credentials.push(silt_gateway::Credential {
             host: api.host.to_owned(),
-            path: "/".to_owned(),
+            path: api.path.to_owned(),
             header: api.header.to_owned(),
             value,
         });
-        placeholders.push((api.variable.to_owned(), PLACEHOLDER.to_owned()));
+        placeholders.push((api.variable.to_owned(), placeholder(agent).to_owned()));
     }
     (credentials, placeholders)
+}
+
+/// The model keys `agent`'s stored sign-in keeps in the system's keyring,
+/// which the sandbox can't reach, for those variables the run doesn't set.
+#[cfg(unix)]
+fn keyring_keys(agent: Option<&dyn silt_agents::Agent>, set: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let (Some(agent), Some(home)) = (agent, silt_os::home_dir()) else { return Vec::new() };
+    let unset = |name: &str| set(name).is_none_or(|key| is_placeholder(Some(agent), &key));
+    agent
+        .keyring_keys(&home, set)
+        .into_iter()
+        .filter(|key| unset(key.variable))
+        .filter_map(|key| {
+            let found = key.users.iter().find_map(|user| match silt_os::keyring_secret(key.service, user) {
+                Ok(secret) => secret.filter(|secret| !secret.trim().is_empty()),
+                Err(error) => {
+                    tracing::debug!(service = key.service, %error, "an agent's stored sign-in couldn't be read");
+                    None
+                }
+            });
+            found.map(|secret| (key.variable, secret.trim().to_owned()))
+        })
+        .collect()
 }
 
 /// What a sandbox holds in place of a key the gateway adds.
 #[cfg(unix)]
 const PLACEHOLDER: &str = "silt-placeholder";
+
+/// What `agent`'s sandbox holds in place of a model key.
+#[cfg(unix)]
+fn placeholder(agent: Option<&dyn silt_agents::Agent>) -> &'static str {
+    agent.and_then(|agent| agent.key_placeholder()).unwrap_or(PLACEHOLDER)
+}
+
+/// Whether `key` is no key at all, but a placeholder or empty.
+#[cfg(unix)]
+fn is_placeholder(agent: Option<&dyn silt_agents::Agent>, key: &str) -> bool {
+    key.is_empty() || key == PLACEHOLDER || key == placeholder(agent)
+}
 
 /// What a sandbox gets of a relayed device.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -646,8 +685,18 @@ fn trust(
     all.push('\n');
     all.push_str(authority);
     std::fs::write(&bundle, all)?;
-    for store in TRUST_STORES.iter().map(Path::new).filter(|store| store.is_file()) {
-        plan.mounts.push(Mount { kind: MountKind::ReadOnly, path: store.to_owned(), source: Some(bundle.clone()) });
+    // Over what a store links to, as on Arch, since bubblewrap can't mount
+    // on a link; the links still lead there.
+    let mut stores: Vec<PathBuf> = TRUST_STORES
+        .iter()
+        .map(Path::new)
+        .filter(|store| store.is_file())
+        .map(|store| silt_os::canonicalize(store).unwrap_or_else(|_| store.to_owned()))
+        .collect();
+    stores.sort();
+    stores.dedup();
+    for store in stores {
+        plan.mounts.push(Mount { kind: MountKind::ReadOnly, path: store, source: Some(bundle.clone()) });
     }
     let bundle = bundle.to_string_lossy().into_owned();
     for name in
@@ -1249,6 +1298,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn copilot_s_token_goes_to_its_models_and_its_account_lookup_alone() {
+        let copilot: &dyn silt_agents::Agent = &silt_agents::copilot::Copilot;
+        let (credentials, placeholders) =
+            model_keys(Some(copilot), &|name| (name == "COPILOT_GITHUB_TOKEN").then(|| "gho_real".to_owned()));
+        let github: Vec<&str> =
+            credentials.iter().filter(|credential| credential.host == "api.github.com").map(|c| c.path.as_str()).collect();
+        assert_eq!(github, ["/copilot_internal/", "/copilot/mcp_registry"], "never the rest of GitHub's API");
+        assert!(credentials.iter().any(|credential| credential.host == "api.business.githubcopilot.com"));
+        assert!(credentials.iter().all(|credential| credential.value == "Bearer gho_real"));
+        let placeholder = copilot.key_placeholder().expect("Copilot's own");
+        assert!(placeholder.starts_with("gho_"), "Copilot ignores a token of another form");
+        assert!(placeholders.iter().all(|(name, value)| name == "COPILOT_GITHUB_TOKEN" && value == placeholder));
+        let (again, _) = model_keys(Some(copilot), &|_| Some(placeholder.to_owned()));
+        assert!(again.is_empty(), "a placeholder is no key");
+    }
+
+    #[test]
     fn under_seatbelt_the_gateway_is_on_the_loopback_behind_a_password() {
         let data = tempfile::tempdir().unwrap();
         let checkout = tempfile::tempdir().unwrap();
@@ -1418,7 +1484,11 @@ mod tests {
         let env = |name: &str| sandboxed.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
         assert!(!sandboxed.env.iter().any(|(_, value)| value.starts_with("ghp_")), "{:?}", sandboxed.env);
         assert_eq!(env("GH_TOKEN"), None, "the workspace's GitHub credential is left out where the plugin is on");
-        assert_eq!(env("COPILOT_GITHUB_TOKEN").as_deref(), Some(PLACEHOLDER), "Copilot's key goes on at the gateway");
+        assert_eq!(
+            env("COPILOT_GITHUB_TOKEN").as_deref(),
+            silt_agents::Agent::key_placeholder(&silt_agents::copilot::Copilot),
+            "Copilot's key goes on at the gateway, its placeholder shaped as Copilot accepts"
+        );
         let plan: silt_workspace::SandboxPlan =
             serde_json::from_slice(&std::fs::read(scratch.join("sandbox.json")).unwrap()).unwrap();
         assert_eq!(plan.sees(Path::new("/silt/work")), Some(true), "its work area is writable");

@@ -54,7 +54,7 @@ pub use wsl::{WslPath, in_wsl, is_distribution_name, linux_path, on_wsl_kernel, 
 /// isn't a plain directory of this user's is refused: in a shared place it
 /// could be a trap.
 pub use clone::{VolumeId, clone_file, clones, clones_between, volume};
-pub use secrets::{secret, set_secret};
+pub use secrets::{keyring_secret, secret, set_secret};
 
 pub fn make_private_dir(dir: &Path) -> io::Result<()> {
     imp::make_private_dir(dir)
