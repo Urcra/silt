@@ -1,0 +1,4 @@
+- An agent that needs an MCP server it doesn't have proposes it with `silt_mcp_add`, rather than editing its CLI's configuration, and you decide in the chat ([ADR 0224](docs/adr/0224-mcp-servers-are-a-kind-of-plugin.md)).
+  - The card shows the server, what it needs (signing in, a token or nothing) and why the agent wants it. Sign in and add (or Add) sets it up on in the thread's workspace, signing in first in your browser when it needs to, and restarts the agent with its tools, keeping the conversation.
+  - Not now tells the agent no, and it can't propose that server again in the thread.
+  - A thread handed to a machine without a server its agent used says so, with Add.

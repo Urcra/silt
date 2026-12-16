@@ -2261,7 +2261,7 @@ impl Core {
                 self.questions_dropped(thread).await?;
                 self.ask_turn_ended(thread, &reason, stopped, said.clone()).await;
                 self.research_turn_ended(thread, &reason, stopped, said).await;
-                if !signing_in && self.restart_for_folders(thread).await {
+                if !signing_in && (self.restart_for_servers(thread).await || self.restart_for_folders(thread).await) {
                     return Ok(());
                 }
                 // The queue waits for the sign-in, as the agent would refuse it too.

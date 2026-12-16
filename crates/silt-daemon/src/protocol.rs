@@ -4051,6 +4051,9 @@ pub enum BusEvent {
     },
     /// Plugin calls waiting for the person changed.
     Approvals,
+    /// An agent proposed an MCP server in the thread, or a proposal moved
+    /// on (ADR 0224).
+    McpProposals { thread: String },
     /// What `/api/status` answers changed: a server signed in to or out of,
     /// how syncing goes, a recovery (#716).
     Status,
@@ -4098,7 +4101,8 @@ impl BusEvent {
             | Self::Agent { thread, .. }
             | Self::AgentText { thread, .. }
             | Self::Queue { thread }
-            | Self::Files { thread } => Some(format!("thread:{thread}")),
+            | Self::Files { thread }
+            | Self::McpProposals { thread } => Some(format!("thread:{thread}")),
             Self::Inbox => Some("inbox".to_owned()),
             Self::Mrs => Some("mrs".to_owned()),
             Self::Importing { .. } => Some("import".to_owned()),

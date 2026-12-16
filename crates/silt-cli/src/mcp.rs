@@ -28,6 +28,9 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 /// A plugin's call may run its command for two minutes, or wait on the person.
 const PLUGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// A proposed MCP server waits up to 10 minutes for the person, and its
+/// probe up to 30 s before that.
+const PROPOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(11 * 60);
 
 struct DaemonTools {
     thread: String,
@@ -616,6 +619,9 @@ impl silt_mcp::Backend for DaemonTools {
                 |tool| serde_json::json!({"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}),
             ))
             .collect();
+        if !isolated {
+            listed.push(silt_mcp::mcp_add_tool());
+        }
         listed.push(serde_json::json!({
             "name": PLUGIN_WAIT,
             "description": "Wait on a plugin's or an MCP server's call that is waiting for the person's approval, by the approval number it gave.",
@@ -633,6 +639,27 @@ impl silt_mcp::Backend for DaemonTools {
 }
 
 impl DaemonTools {
+    /// Proposes an MCP server for the person to add, answered once they
+    /// decide (ADR 0224).
+    fn propose_server(&self, arguments: &Value) -> Result<String, String> {
+        let token = self.token.clone().ok_or("only a run Silt started proposes MCP servers")?;
+        let text = |name: &str| arguments.get(name).and_then(Value::as_str).map(str::to_owned);
+        let server = silt_daemon::mcp_servers::McpServer {
+            name: text_arg(arguments, "name")?,
+            url: text("url"),
+            command: text("command"),
+            args: arguments
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|args| args.iter().filter_map(|arg| arg.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let why = text("why").unwrap_or_default();
+        let asking = Request::McpServerPropose { server: Box::new(server), why };
+        ask_daemon_within(&Request::Scoped { token, asking: Box::new(asking) }, PROPOSE_TIMEOUT)
+    }
+
     /// Waits on a call the run made, a plugin's or an MCP server's, with a
     /// server's whole result when it ran.
     fn wait(&self, arguments: &Value) -> Result<silt_mcp::Answer, String> {
@@ -1036,6 +1063,7 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 let (call, why) = (text_arg(arguments, "call")?, text_arg(arguments, "why")?);
                 self.ask_within(Request::Escalate { thread: self.thread.clone(), call, why }, ASK_TIMEOUT)
             }
+            silt_mcp::MCP_ADD => self.propose_server(arguments),
             "silt_ask_wait" => {
                 let ask = text_arg(arguments, "ask")?;
                 let view: AskView = self.ask_within(Request::AskWait { thread: self.thread.clone(), ask }, ASK_TIMEOUT)?;
