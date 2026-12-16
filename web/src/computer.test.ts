@@ -46,6 +46,8 @@ test('the computer steps are the computer server’s calls, with what each acted
     call(6, 'mcp__computer__key', { text: 'ctrl+s' }),
     call(7, 'computer.computer', { actions: [{ type: 'click' }, { type: 'screenshot' }] }),
     failed(8, 'c7'),
+    call(9, 'computer-gui', { actions: [{ type: 'screenshot' }] }),
+    call(10, 'computer-launch', { command: 'xmessage hi' }),
   ])
   expect(steps.map((step) => [step.action, step.on, step.failed])).toEqual([
     ['screenshot', '', false],
@@ -54,6 +56,20 @@ test('the computer steps are the computer server’s calls, with what each acted
     ['zoom', '(340, 216) – (940, 584)', false],
     ['key', '"ctrl+s"', false],
     ['computer', 'click, screenshot', true],
+    ['gui', 'screenshot', false],
+    ['launch', 'xmessage hi', false],
+  ])
+})
+
+test('a call recorded as it’s asked for and again with its input is one step', () => {
+  const steps = computerSteps([
+    call(1, 'mcp__computer__left_click', {}, 'toolu_1'),
+    call(2, 'mcp__computer__left_click', { coordinate: [655, 417] }, 'toolu_1'),
+    call(3, 'mcp__computer__screenshot', {}, 'toolu_2'),
+  ])
+  expect(steps.map((step) => [step.index, step.action, step.on])).toEqual([
+    [2, 'left_click', '(655, 417)'],
+    [3, 'screenshot', ''],
   ])
 })
 
@@ -74,6 +90,7 @@ test('the latest run is the last turn that used the computer, timed from its pro
 
 test('the format is the workspace’s choice, else the agent’s', () => {
   expect(profileOf(null, 'claude')).toBe('claude')
+  expect(profileOf(null, 'claude-acp')).toBe('claude')
   expect(profileOf(null, 'codex')).toBe('openai')
   expect(profileOf(null, 'gemini')).toBe('gemini')
   expect(profileOf(null, 'opencode')).toBe('agnostic')

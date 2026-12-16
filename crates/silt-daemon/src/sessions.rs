@@ -1164,9 +1164,12 @@ impl Core {
             || !self.live_sessions(thread, |session| session.agent.capture() != Capture::Hooks).is_empty()
     }
 
-    /// Whether an agent works in the thread on this machine.
-    pub(crate) fn agent_live(&self, thread: ThreadId) -> bool {
-        self.running(thread).is_ok() || !self.live_sessions(thread, |_| true).is_empty()
+    /// Whether an agent works in the thread on this machine, other than
+    /// Silt's own while it waits for a prompt.
+    pub(crate) fn agent_working(&self, thread: ThreadId) -> bool {
+        let idle = self.idle_agent(thread);
+        (idle.is_none() && self.running(thread).is_ok())
+            || !self.live_sessions(thread, |session| Some(session.record.session_id.as_str()) != idle).is_empty()
     }
 
     /// The live sessions of `thread` that `keep` keeps.

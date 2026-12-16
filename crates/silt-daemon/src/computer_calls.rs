@@ -104,11 +104,17 @@ impl Core {
             }
             None => {}
         }
+        // Where there's no virtual desktop at all, the refusal says so itself.
+        let may_ask_for_host = from.allowed.is_ok() && cfg!(target_os = "linux");
         let started = self.desktop_for(found);
         tokio::spawn(async move {
             let answer = match started {
                 Ok(start) => match start.await {
                     Ok(driven) => call(driven, &profile, &tool, arguments).await,
+                    Err(CoreError::Invalid(why)) if may_ask_for_host => Err(CoreError::Invalid(format!(
+                        "{why}. This run may use the person's own desktop instead: call `{}` with `host` to ask them.",
+                        crate::computer_host::DESKTOP_TOOL
+                    ))),
                     Err(error) => Err(error),
                 },
                 Err(error) => Err(error),
@@ -178,8 +184,18 @@ impl Core {
         if !self.computer_added(thread) {
             return Err(CoreError::Invalid(NOT_ADDED.into()));
         }
-        let checkout =
-            self.checkout_of(thread).ok_or_else(|| CoreError::Invalid(format!("thread {thread} has no checkout here")))?;
+        // A thread that works in its clone keeps no checkout of its own
+        // once its agent has stopped.
+        let clone = || {
+            let record = self.threads.get(&thread)?;
+            let root = (!record.repo_root.as_os_str().is_empty()).then(|| record.repo_root.clone());
+            self.clones.get(&record.repo).cloned().or(root).filter(|clone| clone.is_dir())
+        };
+        let checkout = self.checkout_of(thread).or_else(clone).ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "thread {thread} has no checkout on this machine for its desktop to show; start its agent here first"
+            ))
+        })?;
         Ok(Starting {
             data_dir: self.data_dir.clone(),
             thread: thread.to_string(),
@@ -479,7 +495,16 @@ async fn start(
 ) -> Result<Driven, CoreError> {
     let silt = crate::acp::silt_exe();
     let start = crate::computer::DesktopStart { data_dir, thread, checkout, reach, silt: &silt };
-    let desktop = crate::computer::Desktop::start(start).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
+    let began = std::time::Instant::now();
+    let desktop = crate::computer::Desktop::start(start).await.map_err(|error| {
+        tracing::warn!(thread, "the thread's virtual desktop didn't start: {error}");
+        CoreError::Invalid(error.to_string())
+    })?;
+    let took_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match desktop.accessibility() {
+        Ok(_) => tracing::info!(thread, took_ms, "the thread's virtual desktop started"),
+        Err(why) => tracing::info!(thread, took_ms, "the thread's virtual desktop started, without an accessibility tree: {why}"),
+    }
     Ok(Driven { desktop, sessions: std::sync::Mutex::default(), taken_over: std::sync::atomic::AtomicBool::new(false) })
 }
 
@@ -489,6 +514,27 @@ async fn start(_: &std::path::Path, _: &str, _: &std::path::Path, _: &silt_works
         "only Linux has a virtual desktop so far; call `{}` with `host` to ask for the person's own",
         crate::computer_host::DESKTOP_TOOL
     )))
+}
+
+/// What a launch tells the agent, and whether it failed. A command that
+/// ended at once shows no window, whatever its status: the sandbox ends
+/// with its command, and what that left in the background with it.
+#[cfg(target_os = "linux")]
+fn launch_answer(launched: &crate::computer::Launched) -> (String, bool) {
+    use crate::computer::Launched;
+    match launched {
+        Launched::Running(pid) => (format!("Started (process {pid}). Take a screenshot to see its window once it opens."), false),
+        Launched::Ended { status, said } if status.success() => (
+            format!(
+                "The command ended at once ({status}), saying: {said}. Nothing it started is left running: a program stays on \
+                 the desktop only while its command runs, so don't put it in the background with `&`."
+            ),
+            false,
+        ),
+        Launched::Ended { status, said } => {
+            (format!("The program didn't start: it ended at once ({status}), saying: {said}"), true)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -504,9 +550,9 @@ async fn call(driven: Arc<Driven>, profile: &str, tool: &str, arguments: Value) 
         if command.trim().is_empty() {
             return Ok(json!({"content": [{"type": "text", "text": "give `command`, the program to start"}], "isError": true}));
         }
-        let pid = driven.desktop.launch(command).map_err(|error| CoreError::Invalid(error.to_string()))?;
-        let said = format!("Started (process {pid}). Take a screenshot to see its window once it opens.");
-        return Ok(json!({"content": [{"type": "text", "text": said}], "isError": false}));
+        let launched = driven.desktop.launch(command).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
+        let (said, failed) = launch_answer(&launched);
+        return Ok(json!({"content": [{"type": "text", "text": said}], "isError": failed}));
     }
     let tool = tool.to_owned();
     tokio::task::spawn_blocking(move || {

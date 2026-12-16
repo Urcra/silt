@@ -85,7 +85,7 @@ To take a thread's files back to how a turn left them:
 silt revert --turn 4
 ```
 
-The web UI does the same with "revert to turn N" on each turn. The later turns stay in the history, greyed out as rewound, so nothing is lost. An agent started afterwards picks up from that turn, and agents reading the history see what was rewound. To keep the later work going and try again from turn 4 as well, fork from it instead: `silt fork --turn 4 <thread>` (see [Forks and merge requests](forks-and-merge-requests.md)).
+The web UI does the same with "revert to turn N" on each turn. The later turns stay in the history, greyed out as rewound, so nothing is lost. A revert is refused while an agent works in the thread: stop it, or let its turn end, first. Silt's agent is then stopped, since its own context still holds the later turns, and the next prompt starts it again. An agent started afterwards picks up from that turn, and agents reading the history see what was rewound. To keep the later work going and try again from turn 4 as well, fork from it instead: `silt fork --turn 4 <thread>` (see [Forks and merge requests](forks-and-merge-requests.md)).
 
 ## Links
 "copy link" next to a turn, a comment, a file or a merge request's file copies a link that opens the page scrolled to it, highlighted:
