@@ -169,11 +169,21 @@ pub struct ToolEnd {
 
 /// Reads a result: whether the agent marked it an error, and the exit code
 /// a command's result names (Claude Code starts a failed command's with
-/// `Exit code N`).
+/// `Exit code N`, and Copilot ends every command's with `<shellId: 0
+/// completed with exit code N>`, which it doesn't mark an error).
 pub fn ended(text: &str, is_error: bool) -> ToolEnd {
-    let exit_code =
-        text.lines().take(3).find_map(|line| line.trim().strip_prefix("Exit code ").and_then(|code| code.trim().parse().ok()));
+    let exit_code = text
+        .lines()
+        .take(3)
+        .find_map(|line| line.trim().strip_prefix("Exit code ").and_then(|code| code.trim().parse().ok()))
+        .or_else(|| shell_exit_code(text));
     ToolEnd { failed: is_error || exit_code.is_some_and(|code| code != 0), exit_code }
+}
+
+fn shell_exit_code(text: &str) -> Option<i32> {
+    let last = text.trim_end().lines().next_back()?.trim();
+    let (shell, code) = last.strip_prefix("<shellId: ")?.strip_suffix('>')?.split_once(" completed with exit code ")?;
+    (!shell.contains(' ')).then(|| code.parse().ok())?
 }
 
 /// The largest picture a history page carries, base64; a larger one shows
@@ -493,5 +503,14 @@ mod tests {
         assert_eq!(ended("Exit code 101\nrunning 2 tests", true), ToolEnd { failed: true, exit_code: Some(101) });
         assert_eq!(ended("ok", false), ToolEnd { failed: false, exit_code: None });
         assert_eq!(ended("permission denied", true), ToolEnd { failed: true, exit_code: None });
+        // As Copilot (1.0.126) ends a command's result.
+        let copilot = "WAITED\n<shellId: 0 completed with exit code 3>";
+        assert_eq!(ended(copilot, false), ToolEnd { failed: true, exit_code: Some(3) });
+        assert_eq!(
+            ended("ok\n<shellId: build completed with exit code 0>\n", false),
+            ToolEnd { failed: false, exit_code: Some(0) }
+        );
+        let quoted = "<shellId: 0 completed with exit code 3>\nis how a failure reads";
+        assert_eq!(ended(quoted, false), ToolEnd { failed: false, exit_code: None });
     }
 }

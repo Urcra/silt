@@ -63,11 +63,17 @@ impl Start {
         self.mcp.iter().map(|mcp| (NAME, mcp)).chain(self.computer.iter().map(|computer| (COMPUTER, computer)))
     }
 
-    /// Moves the MCP servers onto the command line of an agent that refuses
-    /// them in `session/new`: Copilot, by its registry id, takes only HTTP
-    /// servers from an ACP client and drops a stdio one with a warning.
+    /// Starts Copilot, by its registry id, as it needs: kept at the version
+    /// it is started at, which it would otherwise replace with its newest
+    /// release (ADR 0142), and with the MCP servers on its command line, as
+    /// it takes only HTTP servers from an ACP client in `session/new` and
+    /// drops a stdio one with a warning.
     pub fn for_agent(mut self, agent: &str) -> Self {
-        if agent != "github-copilot-cli" || self.servers().next().is_none() {
+        if agent != "github-copilot-cli" {
+            return self;
+        }
+        self.args.push("--no-auto-update".to_owned());
+        if self.servers().next().is_none() {
             return self;
         }
         let servers: serde_json::Map<String, Value> = self
@@ -457,6 +463,10 @@ pub enum Event {
     TurnEnded {
         reason: StopReason,
     },
+    /// All the agent took up is done, what it left attached to its session
+    /// included: said by an agent that doesn't otherwise say when a turn it
+    /// began by itself ends, as Copilot.
+    Settled,
     Failed(Arc<HostError>),
     Milestone(Milestone),
     Exited,
@@ -766,8 +776,9 @@ mod tests {
     fn copilot_gets_silts_mcp_server_on_its_command_line() {
         let start = start().for_agent("github-copilot-cli");
         assert!(start.mcp.is_none(), "it would refuse it in session/new");
-        let [acp, flag, config] = &start.args[1..] else { panic!("{:?}", start.args) };
+        let [acp, pinned, flag, config] = &start.args[1..] else { panic!("{:?}", start.args) };
         assert_eq!((acp.as_str(), flag.as_str()), ("--acp", "--additional-mcp-config"));
+        assert_eq!(pinned, "--no-auto-update", "it stays the version Silt checked");
         let config: Value = serde_json::from_str(config).expect("json");
         assert_eq!(
             config["mcpServers"]["silt"],
