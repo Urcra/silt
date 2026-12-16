@@ -236,8 +236,12 @@ jobs:
   # The desktop app's packages, each carrying the `silt` built above, which
   # the app runs (ADR 0041). Linux's are built on the oldest runner, so the
   # AppImage runs on older distributions too.
+  # It runs when a `cli` leg failed too: `needs` would otherwise skip every
+  # leg, Linux's included, and a nightly needs Linux's. A leg whose `silt`
+  # didn't build fails at its download instead.
   desktop:
-    needs: [meta, cli]
+    needs: [meta, common, cli]
+    if: ${{ !cancelled() && needs.meta.outputs.skip != 'true' && needs.common.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
