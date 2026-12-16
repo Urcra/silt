@@ -25,7 +25,7 @@ There are two features here, and they're worth building separately:
 | --- | --- | --- | --- |
 | Codex (`codex-acp` 2.7.0) | yes, `_session/steering` | no, and not needed | every command, after at most 30 s |
 | Claude (`claude-agent-acp` 0.108.1/0.109.0) | on its ACP v1 core only; its v2 core, which Silt speaks, has none (checked in 0.109.0) | SDK has `backgroundTasks(toolUseId?)`; the adapter doesn't expose it | when the model asks, or on the Bash timeout |
-| Copilot (`@github/copilot` 1.0.114, `--acp`) | no ("Method not found") | SDK protocol only (`session.tasks.promoteToBackground`) | a `sync` command after `initial_wait` (30 s by default) |
+| Copilot (`@github/copilot` 1.0.126, `--acp`) | yes, `_session/steering`, since 1.0.125; 1.0.114 answered "Method not found" | SDK protocol only (`session.tasks.promoteToBackground`); over ACP a steer does it to the command the turn waits on | when a steer arrives; in the terminal also a `sync` command after `initial_wait` |
 
 In the terminal (`silt claude` and the others), Silt doesn't stand between you
 and the agent's TUI. Claude's Ctrl+B and Copilot's Ctrl+X b already work there.
@@ -153,6 +153,9 @@ Sources: the npx cache's `@agentclientprotocol/claude-agent-acp` 0.108.1 and
 
 ## Copilot
 
+1.0.126 was checked live on 2026-12-15, and changed much of this: see the
+subsection below.
+
 Sources: the npx cache's `@github/copilot` 1.0.114 (one 209 MB binary whose
 JavaScript is compressed inside, so plain string search finds nothing useful),
 recorded sessions in `~/.copilot/session-state/*/events.jsonl`,
@@ -198,6 +201,98 @@ recorded sessions in `~/.copilot/session-state/*/events.jsonl`,
   the SDK protocol instead of ACP would mean a second protocol for one agent, on
   experimental methods, so it isn't recommended.
 
+### Copilot 1.0.126, checked live 2026-12-15
+
+Checked on a signed-in machine (WSL2) with a script speaking ACP to
+`copilot --acp` directly, and through Silt's daemon on a temporary `SILT_HOME`
+with a stand-in `npx` keeping both directions of the connection. What follows
+replaces what the section above says of 1.0.114 where they differ.
+
+- **The version Silt named wasn't the version that ran.** Silt's registry named
+  `@github/copilot@1.0.110`, and `npx` did install it, but Copilot updates
+  itself: it had replaced the binary inside npm's `_npx` cache in place, so
+  `npx @github/copilot@1.0.110 --version` printed 1.0.126. A machine ran
+  whichever release Copilot had last fetched, so two machines on the same Silt
+  could differ in steering and in the wording Silt reads. `--no-auto-update`
+  keeps a launch on the version built into the binary it starts (the standalone
+  install here then ran its built-in 1.0.64, and a fresh
+  `npx @github/copilot@1.0.126 --no-auto-update` ran 1.0.126). Silt now names
+  1.0.126 and passes the flag (ADR 0142).
+- **`_session/steering` is served**, since 1.0.125 ("Let ACP clients send
+  follow-up messages to Copilot during an active turn without cancelling or
+  restarting it"), and documented in `copilot help acp`.
+  - `initialize` answers `_meta.steering.supported: true`, which Silt already
+    reads, so `steers` is reported and ⏎ steers.
+  - With a prompt outstanding it answers `{"outcome": "injected"}` at once; with
+    none, `{"outcome": "promptRequired", "reason": "noRunningTurn"}`, whatever
+    `idleBehavior` says. A second `session/prompt` still replaces the turn.
+  - **A steer takes the turn from the command it waits on.** The `bash` call is
+    answered `<command with shellId: 0 moved to background for a new user
+    message. It is still running. …>`, the model reads the steer, and usually
+    reads the shell again with `read_bash`, whose answer ends
+    `<shellId: 0 completed with exit code 0>`. The command isn't touched. Silt
+    took the call's answer for the command's end; it now follows the shell as
+    one left running.
+- **Hooks don't run under `--acp`.** A `--plugin-dir` plugin with `sessionStart`,
+  `userPromptSubmitted`, `preToolUse`, `postToolUse` and `agentStop` hooks ran
+  all of them under `copilot -p`, and none in any ACP session. Steering through
+  a `postToolUse` hook's `additionalContext`, as #287 proposed, isn't available
+  there, and isn't needed.
+- **Promotion on request is still SDK-only.** `session.tasks.list`,
+  `session/tasks/list`, `_session/tasks/list`, `_session.tasks.list`,
+  `session.tasks.promoteCurrentToBackground`,
+  `session/tasks/promoteCurrentToBackground`, `_copilot/tasks/list`,
+  `_github.com/copilot/tasks/list`, `session.send` and `session/send` all
+  answer `-32601` (#211).
+- **Copilot reads no capabilities from a v2 `initialize`.** Silt asks for ACP v2
+  first, whose request names the client's capabilities `capabilities`; Copilot
+  answers in v1, where they are `clientCapabilities`, and Silt went on over the
+  same connection. So Copilot never saw that Silt shows forms, and offered its
+  model no `ask_user` tool: asked to use it, it answered that it had none. A
+  second `initialize` in v1 form is taken, and Silt now sends one to Copilot.
+- **Session events.** A client whose `initialize` lists event types in
+  `clientCapabilities._meta["github.com/copilot"].events` gets them as
+  `github.com/copilot/sessionEvent` notifications
+  (`{sessionId, type, timestamp, data, agentId?}`). `copilot help acp` names
+  `assistant.turn_start`, `assistant.idle` and `session.idle`; the other types of
+  its session log came when asked for too. Silt asks for:
+  - `subagent.started`, `subagent.completed`, `subagent.failed`: `agentId`, and
+    in `data` the `toolCallId` of the `task` call that started it;
+  - `system.notification`: `data.kind` is
+    `{type: "shell_detached_completed", shellId}` with no exit code, or
+    `{type: "shell_completed", shellId, exitCode}` for an attached one
+    (`agent_idle` for a subagent);
+  - `session.idle`: nothing is under way, attached work included.
+- **A detached shell's end** (#191). The turn ends with the shell running. When
+  it exits, Copilot sends the `system.notification` above, then reads the shell
+  by itself (a `read_bash` call no model asked for, with `delay: 0`), whose
+  answer is `Output:\n…\n<detached command with shellId: 0 completed with exit
+  code 0>`, and the model says something about it, all with no prompt
+  outstanding. Copilot holds the notice back for up to a second, so Silt's own
+  look at the agent's processes often sees the end first.
+- **Shell tools answer in structure too.** `rawOutput.structuredContent.shellId`
+  names the shell, and once it has exited
+  `rawOutput.contents: [{"type": "shell_exit", "shellId", "exitCode", …}]`. Silt
+  reads the exit from that, and from the words where it's missing.
+- **A prompt is answered once attached work is done.** With an `async`,
+  undetached shell or subagents in the background, the foreground reply streams
+  and `assistant.idle` comes, and `session/prompt` stays unanswered until they
+  end and the model has spoken about them. Silt shows the agent as working all
+  that time; a steer then is taken as `injected`.
+- **Subagents in the background.** Each `task` call with `mode: "background"`
+  is answered at once: `Agent started in background with agent_id: <uuid>. …`.
+  Silt took that for the subagent's end, and with no subagent left to hold
+  them, the subagents' commands and words went into the conversation as the
+  agent's own. Their tool calls and, since some release after 1.0.104, their
+  words are tagged `_meta["github.com/copilot"].agentId`. Two started together
+  had their first calls 40 ms apart; Silt tied an id to a call by the order
+  they came in. It now ties them by `subagent.started` and ends each on
+  `subagent.completed` or `subagent.failed`.
+- **Not checked:** `write_agent` waking two idle subagents together (#102),
+  cancelling a turn with a command in the background, a `sync` command outliving
+  `initial_wait` (with `initial_wait: 5` over ACP a 14 s command was waited for
+  to its end), macOS and Windows.
+
 ## Prompts mid-turn: what other tools do, and a way in for each agent
 
 Researched 2026-11-26 and 27; it led to ADR 0138.
@@ -234,9 +329,9 @@ Checked against Claude Code 2.1.332 through its SDK input, a message sent during
 - A `BeforeModel` hook runs before every model request under ACP too. It can add a user message to that one request through `hookSpecificOutput.llm_request.messages`. The message isn't kept in history, so the hook would add it again on later calls.
 - The core has `Config.injectionService` with user-steering hints. Issue google-gemini/gemini-cli#30048 asks for steering over ACP. Two pull requests that implemented it, #29901 and #30354, were closed unmerged.
 
-**Copilot CLI** (changelog through 1.0.116).
+**Copilot CLI** (changelog through 1.0.116; 1.0.125 added `_session/steering` over ACP, see "Copilot 1.0.126, checked live" above).
 - Over ACP, a second prompt still cancels the turn.
-- A `postToolUse` hook's `additionalContext` reaches the model as a system message after each tool. Hooks run in ACP mode; for this particular hook, that's inferred.
+- A `postToolUse` hook's `additionalContext` reaches the model as a system message after each tool. That hooks run in ACP mode was inferred, and wrong: none ran there in 1.0.126.
 - Natively, its SDK protocol (`copilot --headless --stdio`) takes `session.send` with `mode: "immediate"`.
 
 ## Proposed work
