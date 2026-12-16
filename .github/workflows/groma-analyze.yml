@@ -19,6 +19,8 @@ concurrency:
 jobs:
   analyze:
     name: Analyze pull request
+    # The merge queue's batches (ADR 0227) need no labels.
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

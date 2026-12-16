@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-26
+- Amended by: [ADR 0227](0227-a-merge-queue-on-mergify.md): a merge queue on Mergify
 
 ## Context
 CI (`.github/workflows/ci.yml`) ran part of `scripts/gate.sh` on each pull request: formatting, licences, lints, clippy, the wasm32 build, the web UI's and plugins' tests and the workspace's tests. The budgets and the end-to-end tests ran only when someone with write access asked for `/claude gate` or `/claude merge` (`.github/workflows/claude.yml`). Those refuse a pull request from a fork, as Claude can't push there. So an outside contributor's change was never gated on a runner, and a maintainer had to run the rest locally before merging it by hand.

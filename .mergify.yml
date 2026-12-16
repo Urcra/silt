@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://docs.mergify.com/mergify-configuration-schema.json
+#
+# The merge queue (ADR 0227). A pull request with the `queue` label, or one
+# someone with write access commented `@mergifyio queue` on, joins the queue
+# once the whole gate passed on it. Mergify then tests it on main with the
+# pull requests ahead of it merged in, in batches of up to five, as a draft
+# pull request per batch from a `mergify/merge-queue/` branch that ci.yml
+# gates like any other. A failed batch is split until the one that broke it
+# is found, and the rest merge. `/claude merge` gates and fixes a pull request
+# first, then adds the label.
+queue_rules:
+  - name: default
+    merge_method: merge
+    batch_size: 5
+    batch_max_wait_time: 5 min
+    queue_conditions:
+      - base = main
+      - -draft
+      - -conflict
+      - "#changes-requested-reviews-by = 0"
+      - "#review-threads-unresolved = 0"
+      - "check-success = Gate (checks)"
+      - "check-success = Gate (tests)"
+      - "check-success = Gate (perf)"
+      - "check-success = Gate (e2e)"
+      # A fork's change to .github/ would run from a branch of this
+      # repository in the batch, where workflows can read its secrets.
+      - or:
+          - -from-fork
+          - -files ~= ^\.github/
+    merge_conditions:
+      - "check-success = Gate (checks)"
+      - "check-success = Gate (tests)"
+      - "check-success = Gate (perf)"
+      - "check-success = Gate (e2e)"
+
+merge_queue:
+  max_parallel_checks: 3
+  status_comments: outcomes
+
+# Auto-merge is what makes the `queue` label queue a pull request. Mergify
+# labels one it takes out of the queue `dequeued`, which keeps it out until
+# someone removes that label or comments `@mergifyio queue`.
+merge_protections_settings:
+  auto_merge_conditions:
+    - label = queue
+    - -label = dequeued
+  post_comment: false
