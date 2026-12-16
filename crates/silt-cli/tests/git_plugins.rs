@@ -139,6 +139,8 @@ fn a_plugin_from_git_is_held_to_what_it_declared_and_updates_only_with_agreement
     git(root.path(), &["clone", "-q", &origin.to_string_lossy(), &work.to_string_lossy()]);
     let work = canonical(&work);
     laptop.silt(&["workspace", "new", "Work", "--local", "--folder", &work.to_string_lossy()]);
+    // The probe is a sandbox extension, which only a sandboxed run reaches.
+    laptop.silt(&["workspace", "policy", "Work", "--silt-sandbox", "on", "--network", "none"]);
     assert!(laptop.silt(&["plugin", "enable", "test.probe", "--workspace", "work"]).status.success());
     let ran = laptop.command(&["claude"], &[]).current_dir(&work).output().expect("silt runs");
     assert!(ran.status.success(), "{}", said(&ran));

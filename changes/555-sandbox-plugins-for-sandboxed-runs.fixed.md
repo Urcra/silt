@@ -1,0 +1,1 @@
+- An agent outside Silt's sandbox is no longer offered the tools of plugins made for sandboxed agents, such as Folders' `request` or GitHub's, and its calls to them are refused saying so: it reaches folders, GitHub and the rest directly. A terminal run outside the sandbox no longer binds its token for those plugins ([Plugins](docs/guide/plugins.md)).
