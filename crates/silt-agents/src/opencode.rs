@@ -20,6 +20,16 @@ use crate::{
 
 pub const AGENT: &str = "opencode";
 
+/// Where OpenCode keeps the person's configuration: `$OPENCODE_CONFIG_DIR`,
+/// else `opencode` in the XDG config folder, on every system.
+fn config_dir(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    env("OPENCODE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("opencode")))
+        .unwrap_or_else(|| home.join(".config/opencode"))
+}
+
 /// Runs `opencode` and returns its output. The output goes through a file:
 /// OpenCode cuts its output short when writing large amounts to a pipe. It
 /// holds a conversation, so the file is private to this user, unique to
@@ -370,12 +380,17 @@ impl Agent for OpenCode {
         if project.is_some() {
             return Vec::new();
         }
-        let config = env("OPENCODE_CONFIG_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("opencode")))
-            .unwrap_or_else(|| home.join(".config/opencode"));
-        vec![Store::new(Scope::Everywhere, Kind::Rules, config.join("AGENTS.md"))]
+        vec![Store::new(Scope::Everywhere, Kind::Rules, config_dir(home, env).join("AGENTS.md"))]
+    }
+
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let dir = config_dir(home, env);
+        let given = env("OPENCODE_CONFIG").filter(|file| !file.is_empty()).map(PathBuf::from);
+        given
+            .into_iter()
+            .chain(["opencode.json", "opencode.jsonc", "config.json"].iter().map(|file| dir.join(file)))
+            .map(|path| crate::McpConfig { path, format: crate::McpFormat::OpenCode })
+            .collect()
     }
 
     fn id(&self) -> &'static str {

@@ -169,8 +169,8 @@ A sandboxed agent holds no production keys, so it reaches production, test fleet
 | `silt.github` | clones, pushes and GitHub's API (above) |
 | `silt.graphql` | `graphql_query` and `graphql_mutate` to an API you set per environment |
 | `silt.ssh-commands` | `ssh_commands_run`, one command on the hosts you set |
-| `silt.local-mcp` | a local MCP server's tools, the server in a sandbox of its own |
-| `silt.remote-mcp` | a remote MCP server's tools, over HTTP |
+
+An MCP server's tools come from [MCP servers](plugins.md#mcp-servers) rather than a plugin, whether the agent is sandboxed or not.
 
 ```bash
 silt plugin environment silt.graphql prod prod
@@ -182,7 +182,7 @@ silt plugin enable silt.graphql --workspace work
 - GraphQL API reads each document itself, so a mutation sent as `graphql_query` is refused. `data: ["location"]` keeps location out of what reaches the agent: a request selecting fields such as `lastPosition` or `lat` is refused before it's sent, and a result carrying coordinates, NMEA, GeoJSON, GPX or KML is kept, whoever approved the call. `graphql_schema` keeps the API's schema from introspection, so a field whose type carries location, a `GeoPoint` or a type of `lat` and `lng`, is refused whatever it's called.
 - Rules for GraphQL API match the root fields a document runs, never the name the client gave its operation: `silt plugin rule silt.graphql mutate allow --where root_field=addUnitDebugCommand --environment staging` lets that mutation go there however it's named or aliased, and a change goes only when every root field it runs is allowed. With the schema kept, a change to a root field it lacks is refused.
 - `silt plugin set silt.graphql direct true --environment prod` lets the workspace's sandboxes query it straight through Silt's gateway too, which reads each request: queries go, a mutation only when your rules for `mutate` allow every root field it runs, others are refused, the data rules hold both ways, and what it can't read, a persisted query's hash, an upload or a subscription's socket, is refused.
-- SSH commands runs `ssh_commands_run` on the hosts its `targets` name, through your own `ssh` in batch mode; Local MCP runs the server its `command` names; Remote MCP talks to the server its `url` names. Silt can't check what a command or a local server does, so their cards say so.
+- SSH commands runs `ssh_commands_run` on the hosts its `targets` name, through your own `ssh` in batch mode. Silt can't check what a command does, so its cards say so.
 - A plugin's credential is added by Silt to its requests, and the plugin never sees it: one of `silt credential`'s (`silt plugin credential`) or its own (`silt plugin secret`).
 - A plugin is on only in the workspaces you turn it on in, so your personal projects never get your work's.
 

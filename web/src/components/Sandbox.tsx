@@ -73,11 +73,14 @@ function alsoLine(reach: Reach): string | null {
 }
 
 /** What approving may also allow: nothing more, or calls like it for the run or the thread a while. */
-const GRANTS: { value: string; label: (change: boolean) => string; scope: GrantScope | null }[] = [
+const GRANTS: { value: string; label: (change: boolean, approval: ApprovalView) => string; scope: GrantScope | null }[] = [
   { value: 'once', label: () => 'ask again next time', scope: null },
   {
     value: 'always',
-    label: (change) => `always allow ${change ? 'changes' : 'reads'} like it, by a rule of yours`,
+    label: (change, approval) =>
+      approval.card
+        ? `always allow ${change ? 'changes' : 'reads'} like it, by a rule of yours`
+        : `allow ${approval.tool} from now on`,
     scope: { for: 'always' },
   },
   { value: 'run', label: (change) => `allow ${change ? 'changes' : 'reads'} like it for this run`, scope: { for: 'run' } },
@@ -125,6 +128,7 @@ export function ApprovalCard({ approval, first, title }: { approval: ApprovalVie
   })
   const now = useNow(1000)
   const change = approval.change
+  const scope = approval.environment || approval.workspace
   return (
     <div
       role="group"
@@ -133,10 +137,11 @@ export function ApprovalCard({ approval, first, title }: { approval: ApprovalVie
     >
       <span className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-fg-2">
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
-        The agent asks to {change ? 'change' : 'read'} {approval.environment} through{' '}
+        The agent asks to {change ? 'change' : 'read'}
+        {approval.environment && ` ${approval.environment}`} through{' '}
         <span className="font-medium text-fg-1">{approval.plugin}</span>
-        <Tag tone="warn">{approval.environment}</Tag>
-        <Tag>{approval.tool}</Tag>
+        {scope && <Tag tone="warn">{scope}</Tag>}
+        {approval.tool && <Tag>{approval.tool}</Tag>}
         {title && <span className="truncate">· {title}</span>}
       </span>
       {approval.card ? (
@@ -155,13 +160,15 @@ export function ApprovalCard({ approval, first, title }: { approval: ApprovalVie
       </span>
       <span className="flex flex-wrap items-center gap-1.5">
         <Button variant="primary" disabled={sending} onClick={() => answer(true)}>
-          {approval.card ? 'Approve once' : 'Approve and send once'} {first && <Kbd onAccent>⏎</Kbd>}
+          {approval.allows_always ? 'Approve once' : 'Approve and send once'} {first && <Kbd onAccent>⏎</Kbd>}
         </Button>
         <Button disabled={sending} onClick={() => answer(false)}>
           Reject
         </Button>
         {approval.once ? (
-          <span className="ml-auto text-xs text-fg-2">{approval.environment}: once only</span>
+          <span className="ml-auto text-xs text-fg-2">
+            {approval.environment ? `${approval.environment}: once only` : 'Once only'}
+          </span>
         ) : (
           <label className="ml-auto flex items-center gap-1.5 text-xs text-fg-2">
             Then
@@ -171,9 +178,9 @@ export function ApprovalCard({ approval, first, title }: { approval: ApprovalVie
               value={grant}
               onChange={(event) => setGrant(event.target.value)}
             >
-              {GRANTS.filter((choice) => choice.value !== 'always' || approval.card).map((choice) => (
+              {GRANTS.filter((choice) => choice.value !== 'always' || approval.allows_always).map((choice) => (
                 <option key={choice.value} value={choice.value}>
-                  {choice.label(change)}
+                  {choice.label(change, approval)}
                 </option>
               ))}
             </select>

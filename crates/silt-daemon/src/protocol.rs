@@ -1008,7 +1008,7 @@ pub enum Request {
     /// The MCP servers this machine lists for pages (ADR 0080).
     PageConnectors,
     SetPageConnectors {
-        connectors: Vec<crate::connectors::PageConnector>,
+        connectors: Vec<crate::mcp_servers::McpServer>,
     },
     /// Adds the servers Claude Code lists, every tool off.
     ImportPageConnectors,
@@ -1028,7 +1028,7 @@ pub enum Request {
     PageMcp {
         thread: String,
         artifact: String,
-        asked: crate::connectors::McpAsk,
+        asked: crate::mcp_servers::McpAsk,
     },
     /// A doc's text, or edits of it (ADR 0077).
     DocData {
@@ -1236,6 +1236,76 @@ pub enum Request {
     /// [`Request::Scoped`].
     PluginWait {
         approval: u64,
+    },
+    /// The tools of MCP server `server`, for a run in a workspace it's on
+    /// in (ADR 0224); only inside [`Request::Scoped`].
+    McpServerTools {
+        server: String,
+    },
+    /// Calls `tool` of MCP server `server` for the run, answering with a
+    /// [`crate::plugins::ServerAnswer`]; only inside [`Request::Scoped`].
+    McpServerCall {
+        server: String,
+        tool: String,
+        input: serde_json::Value,
+    },
+    /// Waits on an approval the run's server call made, answering as
+    /// [`Request::McpServerCall`] does; only inside [`Request::Scoped`].
+    McpServerWait {
+        approval: u64,
+    },
+    /// The run's agent proposes a server for the person to decide, waiting
+    /// on their answer (ADR 0224); only inside [`Request::Scoped`].
+    McpServerPropose {
+        server: Box<crate::mcp_servers::McpServer>,
+        why: String,
+    },
+    /// The MCP servers set up here, as Settings shows them.
+    McpServersList,
+    /// Adds a server, or changes the one named `previous`.
+    McpServerPut {
+        server: Box<crate::mcp_servers::McpServer>,
+        #[serde(default)]
+        previous: Option<String>,
+    },
+    McpServerRemove {
+        name: String,
+    },
+    /// Asks a URL or a command what it needs before it's added.
+    McpServerProbe {
+        target: String,
+    },
+    /// Starts signing in to a server with OAuth, answering with the page to
+    /// open in the browser.
+    McpServerSignIn {
+        name: String,
+    },
+    McpServerSignOut {
+        name: String,
+    },
+    /// The authorization server's redirect back to the daemon.
+    McpOAuthCallback {
+        state: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The servers in agent CLIs' own configuration.
+    McpServerImportable,
+    /// Agents' proposals of servers, a thread's or every one waiting.
+    McpProposals {
+        #[serde(default)]
+        thread: Option<String>,
+    },
+    /// The person's answer to a proposal: add it, or not now.
+    McpProposalAnswer {
+        id: u64,
+        accept: bool,
+    },
+    /// Servers a thread's agent used that aren't set up here.
+    McpServersMissing {
+        thread: String,
     },
     /// This machine's plugins.
     Plugins,
@@ -3981,6 +4051,9 @@ pub enum BusEvent {
     },
     /// Plugin calls waiting for the person changed.
     Approvals,
+    /// An agent proposed an MCP server in the thread, or a proposal moved
+    /// on (ADR 0224).
+    McpProposals { thread: String },
     /// What `/api/status` answers changed: a server signed in to or out of,
     /// how syncing goes, a recovery (#716).
     Status,
@@ -3988,6 +4061,8 @@ pub enum BusEvent {
     Workspaces,
     /// The plugins installed, their settings or their updates changed.
     Plugins,
+    /// The MCP servers set up here, or a sign-in to one, changed (ADR 0224).
+    McpServers,
     /// The large scans to warn of changed.
     LargeScans,
     /// The themes or the pick changed: a file in `themes/` was saved, or
@@ -4028,7 +4103,8 @@ impl BusEvent {
             | Self::Agent { thread, .. }
             | Self::AgentText { thread, .. }
             | Self::Queue { thread }
-            | Self::Files { thread } => Some(format!("thread:{thread}")),
+            | Self::Files { thread }
+            | Self::McpProposals { thread } => Some(format!("thread:{thread}")),
             Self::Inbox => Some("inbox".to_owned()),
             Self::Mrs => Some("mrs".to_owned()),
             Self::Importing { .. } => Some("import".to_owned()),
@@ -4042,6 +4118,7 @@ impl BusEvent {
             | Self::Status
             | Self::Workspaces
             | Self::Plugins
+            | Self::McpServers
             | Self::LargeScans
             | Self::Appearance
             | Self::Lan
@@ -4183,6 +4260,7 @@ mod tests {
             crate::plugins::updates::GitUpdate::decl(&config),
             crate::plugins::install::Preview::decl(&config),
             silt_plugin::Manifest::decl(&config),
+            silt_plugin::PluginKind::decl(&config),
             silt_plugin::Build::decl(&config),
             silt_plugin::Capability::decl(&config),
             silt_plugin::ActionSpec::decl(&config),
@@ -4265,8 +4343,17 @@ mod tests {
             silt_proto::view::SetRecordLimit::decl(&config),
             silt_proto::artifact::ArtifactFile::decl(&config),
             silt_proto::view::ArtifactListed::decl(&config),
-            crate::connectors::PageConnector::decl(&config),
-            crate::connectors::ConnectorTool::decl(&config),
+            crate::mcp_servers::McpServer::decl(&config),
+            crate::mcp_servers::ConnectorTool::decl(&config),
+            crate::mcp_servers::OAuthSetup::decl(&config),
+            crate::mcp_servers::ServerSignIn::decl(&config),
+            crate::mcp_servers::McpServerView::decl(&config),
+            crate::mcp_servers::ProbeNeeds::decl(&config),
+            crate::mcp_servers::Probe::decl(&config),
+            crate::mcp_servers::Importable::decl(&config),
+            crate::mcp_servers::McpProposal::decl(&config),
+            crate::mcp_servers::ProposalState::decl(&config),
+            crate::mcp_servers::MissingServer::decl(&config),
             DesignSource::decl(&config),
             ArtifactSettings::decl(&config),
             NetworkSettings::decl(&config),

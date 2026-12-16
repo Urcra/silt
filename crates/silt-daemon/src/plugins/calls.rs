@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use silt_store::{GrantRecord, PluginCallRecord, Store};
 use silt_types::ThreadId;
+use silt_workspace::WorkspaceId;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use super::Outcome;
@@ -25,7 +26,7 @@ use crate::protocol::{BusEvent, Response};
 
 /// How long a call waits for the person before the agent is told to wait
 /// on, and how long an approval stays open.
-const WAIT: Duration = Duration::from_secs(45);
+pub(super) const WAIT: Duration = Duration::from_secs(45);
 const OPEN_MS: i64 = 15 * 60 * 1000;
 /// The calls a thread's access lists.
 const LISTED: i64 = 100;
@@ -67,6 +68,12 @@ pub struct ApprovalView {
     pub effects: Vec<silt_plugin::Effect>,
     /// What decided it, such as a rule or an untrusted publisher.
     pub why: Option<String>,
+    /// The name of the workspace its run is in.
+    #[serde(default)]
+    pub workspace: String,
+    /// Approving may also set the tool's rule to allow ([`GrantScope::Always`]).
+    #[serde(default)]
+    pub allows_always: bool,
 }
 
 /// What an approval may also allow from then on.
@@ -207,7 +214,7 @@ pub struct Approvals {
 }
 
 impl Approvals {
-    fn channel(&mut self, id: i64) -> Arc<watch::Sender<Option<Outcome>>> {
+    pub(super) fn channel(&mut self, id: i64) -> Arc<watch::Sender<Option<Outcome>>> {
         self.waiting.entry(id).or_insert_with(|| Arc::new(watch::channel(None).0)).clone()
     }
 }
@@ -289,6 +296,21 @@ fn described(call: &PluginCallRecord) -> Described {
             why: None,
         };
     }
+    if call.kind == super::servers::KIND
+        && let Ok(request) = serde_json::from_str::<super::servers::ServerRequest>(&call.request)
+    {
+        return Described {
+            plugin: request.plugin,
+            tool: request.tool,
+            environment: String::new(),
+            target: request.target,
+            shown: silt_access::shown(&serde_json::to_string_pretty(&request.input).unwrap_or_default()),
+            card: None,
+            effects: Vec::new(),
+            once: Some(false),
+            why: Some(if request.read_only { "a tool you set to ask" } else { "a tool that may change something" }.into()),
+        };
+    }
     // A call of a kind an earlier Silt ran, kept for the record.
     let kept: Value = serde_json::from_str(&call.request).unwrap_or(Value::Null);
     let text = |key: &str| kept.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -309,12 +331,23 @@ fn outcome_of(call: &PluginCallRecord) -> Option<Outcome> {
     call.outcome.as_deref().and_then(|outcome| serde_json::from_str(outcome).ok())
 }
 
+/// A run's calls and grants are kept with its thread, so a run that has
+/// none can't make any.
+fn bound(thread: ThreadId) -> Result<(), CoreError> {
+    if thread == ThreadId(0) {
+        return Err(CoreError::Invalid(
+            "this run started before its workspace had plugins; start the agent again to use them".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn id_of(id: i64) -> u64 {
     u64::try_from(id).unwrap_or_default()
 }
 
 /// Ends call `id` with `outcome`: kept, told to whoever waits, announced.
-async fn end(
+pub(super) async fn end(
     store: &Store,
     bus: &broadcast::Sender<BusEvent>,
     waiting: &watch::Sender<Option<Outcome>>,
@@ -332,25 +365,31 @@ async fn end(
 impl Core {
     /// The thread and workspace a run's token was made for, and the token's
     /// hash.
-    async fn run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>), CoreError> {
-        let hash = blake3::hash(token.as_bytes()).as_bytes().to_vec();
-        let silt_store::RunToken { thread, workspace, .. } =
-            self.store.run_token(&hash).await?.ok_or_else(|| CoreError::Invalid("this run's token isn't known here".into()))?;
-        // Its calls and grants are kept with its thread, so a run that has
-        // none can't make any.
-        if thread == ThreadId(0) {
-            return Err(CoreError::Invalid(
-                "this run started before its workspace had plugins; start the agent again to use them".into(),
-            ));
-        }
-        Ok((thread, workspace, hash))
+    pub(crate) async fn run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>), CoreError> {
+        self.sandboxed_run_of(token).await.map(|(thread, workspace, hash, _)| (thread, workspace, hash))
     }
 
-    /// The tools of the plugins on in the run's workspace, an MCP plugin's
-    /// as its server lists them now, which it does outside the core.
+    /// [`Core::run_of`], and whether the run is in Silt's sandbox.
+    async fn sandboxed_run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>, bool), CoreError> {
+        let found = self.unbound_run_of(token).await?;
+        bound(found.0)?;
+        Ok(found)
+    }
+
+    /// [`Core::sandboxed_run_of`], even for a run with no thread.
+    async fn unbound_run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>, bool), CoreError> {
+        let hash = blake3::hash(token.as_bytes()).as_bytes().to_vec();
+        let silt_store::RunToken { thread, workspace, sandboxed, .. } =
+            self.store.run_token(&hash).await?.ok_or_else(|| CoreError::Invalid("this run's token isn't known here".into()))?;
+        Ok((thread, workspace, hash, sandboxed))
+    }
+
+    /// The tools of the plugins on in the run's workspace that reach it, an
+    /// MCP plugin's as its server lists them now, which it does outside the
+    /// core.
     pub(crate) async fn plugin_tools(&self, token: &str, reply: oneshot::Sender<Response>) {
-        let (thread, workspace) = match self.run_of(token).await {
-            Ok((thread, workspace, _)) => (thread, workspace),
+        let (thread, workspace, sandboxed) = match self.sandboxed_run_of(token).await {
+            Ok((thread, workspace, _, sandboxed)) => (thread, workspace, sandboxed),
             Err(error) => {
                 let _ = reply.send(to_response::<()>(Err(error)));
                 return;
@@ -365,9 +404,10 @@ impl Core {
         let (data_dir, wasm) = (self.data_dir.clone(), self.approvals.wasm.clone());
         let policy = self.workspace_policy(&workspace);
         tokio::spawn(async move {
-            // Listing may run a plugin, as Local MCP's lists its server's tools.
-            let mut offered =
-                tokio::task::spawn_blocking(move || wasm.tools(&data_dir, &workspace, policy.as_ref())).await.unwrap_or_default();
+            // Listing may run a plugin, as one wrapping an MCP server lists its server's tools.
+            let mut offered = tokio::task::spawn_blocking(move || wasm.tools(&data_dir, &workspace, policy.as_ref(), sandboxed))
+                .await
+                .unwrap_or_default();
             if let Some(Some(allowed_id)) = restricted {
                 let prefix = super::installed::tool_name(&allowed_id, "");
                 offered.retain(|tool| tool.name.starts_with(&prefix));
@@ -404,14 +444,28 @@ impl Core {
         tool: &str,
         input: Value,
     ) -> Result<(i64, Arc<watch::Sender<Option<Outcome>>>), CoreError> {
-        let (thread, workspace, run_hash) = self.run_of(token).await?;
+        let (thread, workspace, run_hash, sandboxed) = self.unbound_run_of(token).await?;
         let found = {
             let (wasm, data_dir, workspace, tool) =
                 (self.approvals.wasm.clone(), self.data_dir.clone(), workspace.clone(), tool.to_owned());
             let policy = self.workspace_policy(&workspace);
-            tokio::task::spawn_blocking(move || wasm.find(&data_dir, &workspace, &tool, policy.as_ref())).await.ok().flatten()
+            tokio::task::spawn_blocking(move || {
+                let found = wasm.find(&data_dir, &workspace, &tool, policy.as_ref())?;
+                let kind = wasm.kind(&data_dir, &found.0);
+                Some((found, kind))
+            })
+            .await
+            .ok()
+            .flatten()
         };
-        if let Some((installed, plugin_tool)) = found {
+        if let Some(((installed, plugin_tool), kind)) = found {
+            if !kind.reaches(sandboxed) {
+                return Err(CoreError::Invalid(format!(
+                    "{tool} is {}'s, a sandbox extension, which only agents in Silt's sandbox use; this run isn't sandboxed, so it reaches what the plugin would directly",
+                    installed.id
+                )));
+            }
+            bound(thread)?;
             if let Some(allowed) = self.research.plugin_restriction(thread)
                 && allowed != Some(installed.id.as_str())
             {
@@ -502,6 +556,9 @@ impl Core {
         if call.kind == "wasm" {
             return self.approve_wasm_call(call, grant, channel, now).await;
         }
+        if call.kind == super::servers::KIND {
+            return self.approve_server_call(call, grant, channel, now).await;
+        }
         Err(CoreError::Invalid(format!("approval {id} is of a plugin kind this Silt no longer runs")))
     }
 
@@ -530,13 +587,23 @@ impl Core {
         let thread = thread.map(|thread| self.find_thread(thread)).transpose()?;
         let calls = self.store.plugin_calls(thread, (!all).then_some("pending"), LISTED).await?;
         let now = now_ms();
+        let workspaces = self.workspaces();
+        let workspace_name = |id: &str| {
+            WorkspaceId::new(id)
+                .ok()
+                .and_then(|id| workspaces.get(&id).map(|workspace| workspace.name.clone()))
+                .unwrap_or_default()
+        };
         Ok(calls
             .into_iter()
             .filter(|call| call.asked && (all || state_of(call, now) == ApprovalState::Pending))
             .map(|call| {
                 let seen = described(&call);
                 let once = seen.once.unwrap_or(true);
+                let allows_always = seen.card.is_some() || call.kind == super::servers::KIND;
                 ApprovalView {
+                    workspace: workspace_name(&call.workspace),
+                    allows_always,
                     id: id_of(call.id),
                     thread: call.thread.to_string(),
                     plugin: seen.plugin,
@@ -996,6 +1063,7 @@ mod tests {
             .add_run_token(blake3::hash(b"other-thread").as_bytes(), ThreadId(8), "personal", None, true, 1)
             .await
             .expect("token");
+        store.add_run_token(blake3::hash(b"unsandboxed").as_bytes(), ThreadId(7), "work", None, false, 1).await.expect("token");
         let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
         Core::load(store, ActorId(1), data, events).await.expect("loads")
     }
@@ -1008,7 +1076,10 @@ mod tests {
     }
 
     fn probe_installed(data: &std::path::Path) {
-        let manifest_text = silt_plugin_host::testing::PROBE_MANIFEST.to_owned();
+        probe_installed_as(data, silt_plugin_host::testing::PROBE_MANIFEST.to_owned());
+    }
+
+    fn probe_installed_as(data: &std::path::Path, manifest_text: String) {
         let package = super::super::install::Package {
             manifest: silt_plugin::Manifest::parse(&manifest_text).expect("the probe's manifest"),
             manifest_text,
@@ -1029,6 +1100,41 @@ mod tests {
         let (reply, answer) = oneshot::channel();
         core.plugin_call(token, tool, json!({"name": "ada"}), reply).await;
         answer
+    }
+
+    async fn tool_names(core: &Core, token: &str) -> Vec<String> {
+        let (reply, tools) = oneshot::channel();
+        core.plugin_tools(token, reply).await;
+        let Response::Ok { data: offered } = tools.await.expect("tools") else { panic!("no tools") };
+        offered.as_array().expect("a list").iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sandbox_extension_reaches_only_sandboxed_runs() {
+        let data = tempfile::tempdir().expect("temp dir");
+        probe_installed(data.path());
+        let mut core = core(data.path()).await;
+        assert!(tool_names(&core, "work-run").await.contains(&"probe_files".to_owned()), "a sandboxed run gets its tools");
+        assert!(tool_names(&core, "unsandboxed").await.is_empty(), "an unsandboxed run reaches it all directly");
+
+        let refused = call_tool(&mut core, "unsandboxed", "probe_files").await.await.expect("answers");
+        let Response::Error { message } = refused else { panic!("an unsandboxed run's call ran: {refused:?}") };
+        assert!(message.contains("sandbox extension") && message.contains("isn't sandboxed"), "{message}");
+        assert!(core.approvals_view(None, false).await.expect("approvals").is_empty(), "nothing was asked");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_mcp_server_plugin_reaches_every_run() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let licensed = "license = \"AGPL-3.0-only\"\n";
+        let manifest =
+            silt_plugin_host::testing::PROBE_MANIFEST.replacen(licensed, &format!("{licensed}kind = \"mcp-server\"\n"), 1);
+        assert_ne!(manifest, silt_plugin_host::testing::PROBE_MANIFEST);
+        probe_installed_as(data.path(), manifest);
+        let mut core = core(data.path()).await;
+        assert!(tool_names(&core, "unsandboxed").await.contains(&"probe_files".to_owned()));
+        let _waiting = call_tool(&mut core, "unsandboxed", "probe_files").await;
+        assert_eq!(core.approvals_view(None, false).await.expect("approvals").len(), 1, "its call goes through Silt");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1464,21 +1570,6 @@ mod tests {
             let Outcome::Done { output } = ask("probe_local_mcp_peek", input).await else { panic!("not called") };
             assert!(output.contains(&format!(": {read}; reached 127.0.0.1:{port}: no")), "{output}");
         }
-        drop(ask);
-
-        // Local MCP runs the command the person set, its server's tools its own, each call asked.
-        installed::update(data.path(), "silt.local-mcp", |installed| {
-            installed.workspaces.push("work".into());
-            installed.settings.insert("command".into(), json!(fake_mcp.to_string_lossy()));
-            Ok(())
-        })
-        .expect("on in work");
-        let waiting = github(&mut core, "local_mcp_peek", json!({"path": "/nowhere", "host": "127.0.0.1", "port": port})).await;
-        let pending = core.approvals_view(None, false).await.expect("approvals");
-        assert_eq!(pending.len(), 1, "a server's tools ask until the person allows them");
-        core.approval_answer(pending[0].id, true, &pending[0].hash, None).await.expect("approves");
-        let Outcome::Done { output } = outcome(waiting.await.expect("answers")) else { panic!("not called") };
-        assert!(output.contains("read /nowhere: no"), "{output}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1517,7 +1608,7 @@ mod tests {
         // Not allowed, or not at the version pinned, it's off: no tools, and no calls.
         let allow_silt =
             org(silt_workspace::PluginPolicy { allow: Some(["publisher:silt".into()].into()), ..Default::default() });
-        let offered = wasm.tools(data.path(), "work", Some(&allow_silt));
+        let offered = wasm.tools(data.path(), "work", Some(&allow_silt), true);
         assert!(!offered.iter().any(|tool| tool.name.starts_with("probe_")), "{offered:?}");
         let refused = prepare(parts("test.probe", "look", allow_silt), json!({})).await.expect("ran").unwrap_err();
         assert!(refused.contains("isn't among the plugins your org allows"), "{refused}");
@@ -1534,44 +1625,23 @@ mod tests {
         assert!(request.decision.why.contains("widening"), "{}", request.decision.why);
     }
 
-    /// A GraphQL API and a remote MCP server, as far as the shipped
-    /// plugins' calls here need them.
+    /// A GraphQL API, as far as the shipped plugin's calls here need it.
     async fn api_stand_in() -> u16 {
         use axum::routing::post;
-        let app = axum::Router::new()
-            .route(
-                "/graphql",
-                post(|body: String| async move {
-                    let asked: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                    let query = asked["query"].as_str().unwrap_or_default().to_owned();
-                    if query.contains("vehicle") {
-                        axum::Json(json!({"data": {"vehicle": {"name": "car-1", "position": {"lat": 55.6, "lng": 12.5}}}}))
-                    } else if query.contains("mutation") {
-                        axum::Json(json!({"data": {"rename": {"ok": true}}}))
-                    } else {
-                        axum::Json(json!({"data": {"cars": [{"name": "car-1"}]}}))
-                    }
-                }),
-            )
-            .route(
-                "/mcp",
-                post(|body: String| async move {
-                    let asked: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                    let result = match asked["method"].as_str() {
-                        Some("initialize") => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}),
-                        Some("tools/list") => json!({"tools": [{"name": "search", "inputSchema": {"type": "object"}}]}),
-                        Some("tools/call") => {
-                            json!({"content": [{"type": "text", "text": format!("found {}", asked["params"]["arguments"]["q"])}]})
-                        }
-                        _ => return (axum::http::StatusCode::ACCEPTED, [("mcp-session-id", "s1")], String::new()),
-                    };
-                    (
-                        axum::http::StatusCode::OK,
-                        [("mcp-session-id", "s1")],
-                        json!({"jsonrpc": "2.0", "id": asked["id"], "result": result}).to_string(),
-                    )
-                }),
-            );
+        let app = axum::Router::new().route(
+            "/graphql",
+            post(|body: String| async move {
+                let asked: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let query = asked["query"].as_str().unwrap_or_default().to_owned();
+                if query.contains("vehicle") {
+                    axum::Json(json!({"data": {"vehicle": {"name": "car-1", "position": {"lat": 55.6, "lng": 12.5}}}}))
+                } else if query.contains("mutation") {
+                    axum::Json(json!({"data": {"rename": {"ok": true}}}))
+                } else {
+                    axum::Json(json!({"data": {"cars": [{"name": "car-1"}]}}))
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let port = listener.local_addr().expect("an address").port();
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
@@ -1579,7 +1649,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn graphql_remote_mcp_and_ssh_commands_ship_as_plugins() {
+    async fn graphql_and_ssh_commands_ship_as_plugins() {
         let data = tempfile::tempdir().expect("temp dir");
         let port = api_stand_in().await;
         let mut core = core(data.path()).await;
@@ -1596,9 +1666,6 @@ mod tests {
             installed.environments.insert("prod".into(), vec!["prod".into()]);
             installed.settings.insert("endpoint@prod".into(), json!(format!("{base}/graphql")));
             installed.settings.insert("data@prod".into(), json!(["location"]));
-        });
-        on("silt.remote-mcp", &|installed| {
-            installed.settings.insert("url".into(), json!(format!("{base}/mcp")));
         });
 
         // A query goes; one that selects location is refused before it's sent.
@@ -1659,16 +1726,6 @@ mod tests {
         assert!(sent("mutation anything { rename { ok } }").is_ok());
         let refused = sent("mutation rename { drop { ok } }").unwrap_err();
         assert!(refused.contains("root_field drop") && refused.contains("mutate tool"), "{refused}");
-
-        // A remote MCP server's tools are listed without asking; a call asks.
-        let listed = github(&mut core, "remote_mcp_tools", json!({})).await;
-        let Outcome::Done { output } = outcome(listed.await.expect("answers")) else { panic!("not listed") };
-        assert!(output.contains("search"), "{output}");
-        let called = github(&mut core, "remote_mcp_call", json!({"tool": "search", "arguments": {"q": "brakes"}})).await;
-        let pending = core.approvals_view(None, false).await.expect("approvals");
-        assert!(pending[0].card.as_ref().is_some_and(|card| card.title == "Call search on the remote MCP server"));
-        core.approval_answer(pending[0].id, true, &pending[0].hash, None).await.expect("approves");
-        assert_eq!(outcome(called.await.expect("answers")), Outcome::Done { output: "found \"brakes\"".into() });
 
         // SSH commands run only on the hosts set, each asked.
         if let Some(fake_ssh) = built("silt-fake-ssh") {

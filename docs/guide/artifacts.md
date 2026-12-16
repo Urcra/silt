@@ -48,7 +48,7 @@ A page can't fetch from other sites, but it can still send what it reads to one 
 
 ## Connectors for pages
 
-**Settings › Appearance › Connectors for pages** lists the MCP servers pages may call on this computer. **Import from Claude Code** copies the servers Claude Code knows, with every tool off; open a server's **Tools** to tick the ones pages may use. A tool the server marks as only reading may refresh on its own; any other tool asks you each time a page runs it. An HTTP server's token goes in this computer's keyring, the Keychain, Windows' Credential Manager or a Secret Service: under the server, **Add a secret header**, give its header, usually `Authorization`, and its value. Its headers can also come from environment variables you name. Either way no secret is kept in Silt's files. A computer with no keyring, as a server without a desktop, says so when you try.
+The MCP servers pages may call are the ones you set up in **Settings › Plugins › MCP servers** ([Plugins](plugins.md#mcp-servers)). On a server's page, **Artifact pages** lets pages use it, and the **Pages** tick beside each tool says which; every tool is off until ticked. A tool the server marks as only reading may refresh on its own; any other tool asks you each time a page runs it. A server's token stays in this computer's keyring, the Keychain, Windows' Credential Manager or a Secret Service, and its headers can also come from environment variables you name. Either way no secret is kept in Silt's files. A computer with no keyring, as a server without a desktop, says so when you try.
 
 ## The Artifacts page
 

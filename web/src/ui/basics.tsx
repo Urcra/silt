@@ -103,7 +103,12 @@ export function Tag({ tone = 'neutral', children, className }: { tone?: Tone; ch
 }
 
 /** A tag that can be turned on and off, such as a filter. */
-export function Chip({ selected, children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { selected: boolean }) {
+export function Chip({
+  selected,
+  children,
+  className,
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & { selected: boolean }) {
   return (
     <button
       type="button"
@@ -111,6 +116,7 @@ export function Chip({ selected, children, ...props }: ButtonHTMLAttributes<HTML
       className={cx(
         'rounded-sm border px-2 py-0.5 text-xs',
         selected ? 'border-accent bg-accent-tint text-accent-fg' : 'border-line text-fg-2 hover:bg-surface-2',
+        className,
       )}
       {...props}
     >
@@ -139,10 +145,12 @@ export function Banner({
   tone = 'info',
   children,
   urgent = false,
+  icon,
 }: {
   tone?: Exclude<Tone, 'neutral' | 'accent'>
   children: ReactNode
   urgent?: boolean
+  icon?: IconName
 }) {
   return (
     <div
@@ -150,8 +158,8 @@ export function Banner({
       data-tone={tone}
       className={cx('silt-banner flex items-start gap-2 rounded-md px-3 pb-2 text-sm', TONE[tone])}
     >
-      <Icon name={tone === 'danger' || tone === 'warn' ? 'alert' : 'info'} className="mt-0.5 shrink-0" />
-      <div className="min-w-0">{children}</div>
+      <Icon name={icon ?? (tone === 'danger' || tone === 'warn' ? 'alert' : 'info')} className="mt-0.5 shrink-0" />
+      <div className="min-w-0 flex-1">{children}</div>
     </div>
   )
 }

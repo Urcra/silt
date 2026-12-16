@@ -19,6 +19,8 @@ use crate::{
 };
 
 pub const AGENT: &str = "antigravity-cli";
+/// Its MCP servers, inside `.gemini`.
+const MCP_CONFIG: &str = "config/mcp_config.json";
 
 /// The directory agy keeps its files in, `~/.gemini`, which it shares with
 /// Gemini CLI.
@@ -476,7 +478,7 @@ fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
     fs::create_dir_all(overlay.join("config"))?;
     link_all_but(&real, &overlay, &["config", "GEMINI.md", "skills"])?;
     link_all_but(&real.join("config"), &overlay.join("config"), &["mcp_config.json"])?;
-    let mut servers: Value = fs::read_to_string(real.join("config/mcp_config.json"))
+    let mut servers: Value = fs::read_to_string(real.join(MCP_CONFIG))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .filter(Value::is_object)
@@ -487,7 +489,7 @@ fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
             listed.insert(name.into(), json!({"command": server.command.to_string_lossy(), "args": server.args}));
         }
     }
-    fs::write(overlay.join("config/mcp_config.json"), servers.to_string())?;
+    fs::write(overlay.join(MCP_CONFIG), servers.to_string())?;
     let mut rules = fs::read_to_string(real.join("GEMINI.md")).unwrap_or_default();
     if let Some(instructions) = &plan.instructions {
         if !rules.is_empty() {
@@ -527,6 +529,10 @@ impl Agent for Antigravity {
     }
     fn homes(&self, home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         vec![home.join(".gemini"), home.join(".antigravity")]
+    }
+
+    fn mcp_configs(&self, home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        vec![crate::McpConfig { path: home.join(".gemini").join(MCP_CONFIG), format: crate::McpFormat::McpServers }]
     }
 
     fn memory_stores(

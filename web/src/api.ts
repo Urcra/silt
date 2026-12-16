@@ -24,7 +24,12 @@ import type {
   ArtifactContent,
   ArtifactListed,
   ConnectorTool,
-  PageConnector,
+  McpServer,
+  McpServerView,
+  Probe,
+  Importable,
+  McpProposal,
+  MissingServer,
   ArtifactSettings,
   NetworkSettings,
   NetworkView,
@@ -503,10 +508,28 @@ export const api = {
   /** A page's call of the viewer's page connectors (ADR 0080). */
   pageMcp: (id: string, artifact: string, asked: Record<string, unknown>) =>
     request<unknown>('POST', `${thread(id)}/artifacts/${artifact}/mcp`, asked),
-  /** The MCP servers this machine lists for pages (ADR 0080). */
-  pageConnectors: () => request<PageConnector[]>('GET', '/api/page-connectors'),
-  setPageConnectors: (connectors: PageConnector[]) => request<unknown>('PUT', '/api/page-connectors', connectors),
-  importPageConnectors: () => request<PageConnector[]>('POST', '/api/page-connectors/import'),
+  /** The MCP servers set up on this machine, for agents and pages (ADR 0224, ADR 0080). */
+  pageConnectors: () => request<McpServer[]>('GET', '/api/page-connectors'),
+  setPageConnectors: (connectors: McpServer[]) => request<unknown>('PUT', '/api/page-connectors', connectors),
+  importPageConnectors: () => request<McpServer[]>('POST', '/api/page-connectors/import'),
+  /** MCP servers for agents and pages (ADR 0224). */
+  mcpServers: () => request<McpServerView[]>('GET', '/api/mcp-servers'),
+  /** Adds `server`, or changes the one named `previous` into it. */
+  putMcpServer: (server: McpServer, previous?: string) =>
+    request<unknown>('PUT', `/api/mcp-servers/${encodeURIComponent(previous ?? server.name)}`, server),
+  removeMcpServer: (name: string) => request<unknown>('DELETE', `/api/mcp-servers/${encodeURIComponent(name)}`),
+  mcpServerTools: (name: string) => request<ConnectorTool[]>('GET', `/api/mcp-servers/${encodeURIComponent(name)}/tools`),
+  setMcpServerSecret: (name: string, header: string, value: string | null) =>
+    request<unknown>('PUT', `/api/mcp-servers/${encodeURIComponent(name)}/secret`, { header, value }),
+  probeMcpServer: (target: string) => request<Probe>('POST', '/api/mcp-servers/probe', { target }),
+  /** Starts signing in: the page to open in the browser. */
+  mcpSignIn: (name: string) => request<string>('POST', `/api/mcp-servers/${encodeURIComponent(name)}/sign-in`),
+  mcpSignOut: (name: string) => request<unknown>('POST', `/api/mcp-servers/${encodeURIComponent(name)}/sign-out`),
+  importableMcpServers: () => request<Importable[]>('GET', '/api/mcp-servers/importable'),
+  mcpProposals: (thread?: string) =>
+    request<McpProposal[]>('GET', thread ? `/api/mcp-proposals?thread=${encodeURIComponent(thread)}` : '/api/mcp-proposals'),
+  answerMcpProposal: (id: number, accept: boolean) => request<unknown>('POST', `/api/mcp-proposals/${id}`, { accept }),
+  mcpServersMissing: (id: string) => request<MissingServer[]>('GET', `${thread(id)}/mcp-missing`),
   connectorTools: (name: string) => request<ConnectorTool[]>('GET', `/api/page-connectors/${encodeURIComponent(name)}/tools`),
   /** Keeps a header's value for an HTTP connector in this computer's keyring, or forgets it with `null`. */
   setConnectorSecret: (name: string, header: string, value: string | null) =>

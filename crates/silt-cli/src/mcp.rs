@@ -28,6 +28,9 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 /// A plugin's call may run its command for two minutes, or wait on the person.
 const PLUGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// A proposed MCP server waits up to 10 minutes for the person, and its
+/// probe up to 30 s before that.
+const PROPOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(11 * 60);
 
 struct DaemonTools {
     thread: String,
@@ -113,11 +116,135 @@ impl silt_mcp::Backend for ComputerTools {
         Some(self.listed.clone())
     }
 
-    fn own_server(&self) -> Option<(&'static str, String)> {
+    fn own_server(&self) -> Option<(String, String)> {
         let instructions =
             if self.host { format!("{COMPUTER_INSTRUCTIONS} {HOST_INSTRUCTIONS}") } else { COMPUTER_INSTRUCTIONS.to_owned() };
-        Some((silt_agents::COMPUTER_SERVER, instructions))
+        Some((silt_agents::COMPUTER_SERVER.to_owned(), instructions))
     }
+}
+
+/// How long a server's proxy waits on a call before telling the agent it
+/// waits on the person: within what agent CLIs allow a tool call.
+const SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// `silt mcp --server`: one of the person's MCP servers under its own name,
+/// each call through the daemon, which decides it, asks the person when its
+/// rule says so, and runs it with the credentials it keeps (ADR 0224).
+struct ServerTools {
+    name: String,
+    token: String,
+    /// The tools as last listed, and when: every call checks its tool
+    /// against them, which shouldn't cost a listing each time.
+    listed: std::cell::RefCell<Option<(std::time::Instant, Value)>>,
+}
+
+/// How long a server's proxy takes its tools as listed.
+const SERVER_LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn serve_server(name: &str, token: Option<String>) -> Result<(), Exn<CliError>> {
+    let token = token.or_else(|| env::var("SILT_RUN_TOKEN").ok()).filter(|token| !token.is_empty());
+    let token = token.ok_or_else(|| CliError(format!("the MCP server {name} is reached only by a run Silt started")))?;
+    let mut tools = ServerTools { name: name.to_owned(), token, listed: std::cell::RefCell::new(None) };
+    silt_mcp::serve(io::stdin().lock(), io::stdout().lock(), &mut tools).or_raise(|| CliError("the MCP connection failed".into()))
+}
+
+impl ServerTools {
+    fn ask<T: DeserializeOwned>(&self, asking: Request, timeout: std::time::Duration) -> Result<T, String> {
+        ask_daemon_within(&Request::Scoped { token: self.token.clone(), asking: Box::new(asking) }, timeout)
+    }
+}
+
+impl silt_mcp::Backend for ServerTools {
+    fn call(&mut self, tool: &str, arguments: &Value) -> Result<silt_mcp::Answer, String> {
+        let asking = Request::McpServerCall { server: self.name.clone(), tool: tool.to_owned(), input: arguments.clone() };
+        let mut answer: silt_daemon::plugins::ServerAnswer = self.ask(asking, SERVER_WAIT)?;
+        let started = std::time::Instant::now();
+        while let silt_daemon::plugins::Outcome::Pending { approval } = answer.outcome {
+            if started.elapsed() > SERVER_WAIT {
+                return Ok(silt_mcp::Answer::from(format!(
+                    "Waiting for the person to approve it (approval {approval}). Call silt_plugin_wait with this approval \
+                     to wait on; don't send it again."
+                )));
+            }
+            answer = self.ask(Request::McpServerWait { approval }, SERVER_WAIT)?;
+        }
+        match (answer.outcome, answer.result) {
+            (silt_daemon::plugins::Outcome::Done { .. }, Some(result)) => server_answer(&result),
+            (outcome @ silt_daemon::plugins::Outcome::Done { .. }, None) => Ok(silt_mcp::Answer::from(outcome.said())),
+            (outcome, _) => Err(outcome.said()),
+        }
+    }
+
+    fn listed(&self) -> Option<Value> {
+        if let Some((at, listed)) = self.listed.borrow().as_ref()
+            && at.elapsed() < SERVER_LISTED_FOR
+        {
+            return Some(listed.clone());
+        }
+        // A server turned off, or one that fails to start, offers no tools.
+        let tools: Vec<silt_daemon::mcp_servers::ConnectorTool> =
+            self.ask(Request::McpServerTools { server: self.name.clone() }, REQUEST_TIMEOUT).unwrap_or_default();
+        let listed = Value::Array(
+            tools
+                .into_iter()
+                .map(|tool| {
+                    let mut listed = serde_json::json!({"name": tool.name, "inputSchema": tool.input_schema});
+                    if let Some(description) = tool.description {
+                        listed["description"] = Value::String(description);
+                    }
+                    if tool.read_only {
+                        listed["annotations"] = serde_json::json!({"readOnlyHint": true});
+                    }
+                    listed
+                })
+                .collect(),
+        );
+        *self.listed.borrow_mut() = Some((std::time::Instant::now(), listed.clone()));
+        Some(listed)
+    }
+
+    fn own_server(&self) -> Option<(String, String)> {
+        Some((
+            self.name.clone(),
+            format!(
+                "The tools of {}, an MCP server the person set up in Silt. Silt runs each call, and asks the person \
+                 first when their rule for the tool says so.",
+                self.name
+            ),
+        ))
+    }
+}
+
+/// A server's `tools/call` result as the agent's answer: its text and
+/// images as they are, and any other block as its JSON.
+fn server_answer(result: &Value) -> Result<silt_mcp::Answer, String> {
+    use base64::Engine as _;
+    let mut answer = silt_mcp::Answer::default();
+    let mut said = Vec::new();
+    for block in result["content"].as_array().into_iter().flatten() {
+        let image = match (block["type"].as_str(), block["mimeType"].as_str()) {
+            (Some("image"), Some("image/png")) => Some(silt_mcp::ImageKind::Png),
+            (Some("image"), Some("image/jpeg")) => Some(silt_mcp::ImageKind::Jpeg),
+            (Some("image"), Some("image/webp")) => Some(silt_mcp::ImageKind::Webp),
+            _ => None,
+        };
+        let decoded =
+            image.and_then(|_| base64::engine::general_purpose::STANDARD.decode(block["data"].as_str().unwrap_or_default()).ok());
+        match (image, decoded) {
+            (Some(kind), Some(bytes)) => answer = answer.and_image(kind, bytes),
+            _ if block["type"] == "text" => {
+                let text = block["text"].as_str().unwrap_or_default();
+                said.push(text.to_owned());
+                answer = answer.and_text(text);
+            }
+            _ => {
+                let text = block.to_string();
+                said.push(text.clone());
+                answer = answer.and_text(&text);
+            }
+        }
+    }
+    if result["isError"].as_bool().unwrap_or_default() { Err(said.join("\n")) } else { Ok(answer) }
 }
 
 /// `local`'s computer, when the daemon gave its run one: `SILT_COMPUTER`
@@ -481,7 +608,9 @@ impl silt_mcp::Backend for DaemonTools {
         let isolated = silt_mcp::Backend::research(self).isolated();
         let memory = if silt_agents::memory::sharing(&paths::data_dir()) && !isolated { memory_tools() } else { Vec::new() };
         let tools = self.plugin_tools();
-        if tools.is_empty() {
+        // A run with a token may wait on its MCP servers' calls too, whose
+        // proxies hand a long wait back to this tool.
+        if self.token.is_none() {
             return memory;
         }
         let mut listed: Vec<Value> = memory
@@ -490,26 +619,67 @@ impl silt_mcp::Backend for DaemonTools {
                 |tool| serde_json::json!({"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}),
             ))
             .collect();
+        if !isolated {
+            listed.push(silt_mcp::mcp_add_tool());
+        }
         listed.push(serde_json::json!({
             "name": PLUGIN_WAIT,
-            "description": "Wait on a plugin call that is waiting for the person's approval, by the approval number it gave.",
+            "description": "Wait on a plugin's or an MCP server's call that is waiting for the person's approval, by the approval number it gave.",
             "inputSchema": {"type": "object", "required": ["approval"], "properties": {"approval": {"type": "integer", "minimum": 1}}}
         }));
         listed
     }
 
     fn call(&mut self, tool: &str, arguments: &Value) -> Result<silt_mcp::Answer, String> {
+        if tool == PLUGIN_WAIT {
+            return self.wait(arguments);
+        }
         self.text_call(tool, arguments).map(silt_mcp::Answer::from)
+    }
+}
+
+impl DaemonTools {
+    /// Proposes an MCP server for the person to add, answered once they
+    /// decide (ADR 0224).
+    fn propose_server(&self, arguments: &Value) -> Result<String, String> {
+        let token = self.token.clone().ok_or("only a run Silt started proposes MCP servers")?;
+        let text = |name: &str| arguments.get(name).and_then(Value::as_str).map(str::to_owned);
+        let server = silt_daemon::mcp_servers::McpServer {
+            name: text_arg(arguments, "name")?,
+            url: text("url"),
+            command: text("command"),
+            args: arguments
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|args| args.iter().filter_map(|arg| arg.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let why = text("why").unwrap_or_default();
+        let asking = Request::McpServerPropose { server: Box::new(server), why };
+        ask_daemon_within(&Request::Scoped { token, asking: Box::new(asking) }, PROPOSE_TIMEOUT)
+    }
+
+    /// Waits on a call the run made, a plugin's or an MCP server's, with a
+    /// server's whole result when it ran.
+    fn wait(&self, arguments: &Value) -> Result<silt_mcp::Answer, String> {
+        let approval = arguments.get("approval").and_then(Value::as_u64).ok_or("give `approval`, a number")?;
+        let token = self.token.clone().ok_or("only a run Silt started has calls to wait on")?;
+        let answer: silt_daemon::plugins::ServerAnswer =
+            ask_daemon_within(&Request::Scoped { token, asking: Box::new(Request::McpServerWait { approval }) }, PLUGIN_TIMEOUT)?;
+        match (answer.outcome, answer.result) {
+            (silt_daemon::plugins::Outcome::Done { .. }, Some(result)) => server_answer(&result),
+            (outcome @ (silt_daemon::plugins::Outcome::Done { .. } | silt_daemon::plugins::Outcome::Pending { .. }), _) => {
+                Ok(silt_mcp::Answer::from(outcome.said()))
+            }
+            (outcome, _) => Err(outcome.said()),
+        }
     }
 }
 
 impl DaemonTools {
     /// Silt's own tools and the plugins', which all answer in text.
     fn text_call(&mut self, tool: &str, arguments: &Value) -> Result<String, String> {
-        if tool == PLUGIN_WAIT {
-            let approval = arguments.get("approval").and_then(Value::as_u64).ok_or("give `approval`, a number")?;
-            return self.plugin(Request::PluginWait { approval });
-        }
         if !tool.starts_with("silt_") && self.token.is_some() {
             return self.plugin(Request::PluginCall { tool: tool.to_owned(), input: arguments.clone() });
         }
@@ -893,6 +1063,7 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 let (call, why) = (text_arg(arguments, "call")?, text_arg(arguments, "why")?);
                 self.ask_within(Request::Escalate { thread: self.thread.clone(), call, why }, ASK_TIMEOUT)
             }
+            silt_mcp::MCP_ADD => self.propose_server(arguments),
             "silt_ask_wait" => {
                 let ask = text_arg(arguments, "ask")?;
                 let view: AskView = self.ask_within(Request::AskWait { thread: self.thread.clone(), ask }, ASK_TIMEOUT)?;

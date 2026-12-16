@@ -18,8 +18,8 @@ pub use card::{Block, Card, FileChange, Item, Tone};
 pub use effect::{Channel, Effect, Ledger, Observed, Refused};
 pub use glob::{Glob, specificity};
 pub use manifest::{
-    ActionKind, ActionSpec, Build, Capability, CredentialSpec, Docs, Environments, Manifest, ManifestError, Send, SettingKind,
-    SettingScope, SettingSpec, WORLD,
+    ActionKind, ActionSpec, Build, Capability, CredentialSpec, Docs, Environments, Manifest, ManifestError, PluginKind, Send,
+    SettingKind, SettingScope, SettingSpec, WORLD,
 };
 pub use prepared::{Prepared, canonical_json};
 pub use rules::{Decision, Rule, RuleSource, Rules, ScopedRule, decide, environment_for};

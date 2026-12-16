@@ -1145,6 +1145,13 @@ impl Core {
                 args: crate::workspaces::computer_args(&thread.to_string(), computer, run.token),
                 env: mcp_env(&self.data_dir),
             }),
+            servers: if run.isolated { Vec::new() } else { self.agent_servers(run.workspace) }
+                .into_iter()
+                .map(|name| {
+                    let args = crate::mcp_servers::proxy_args(&name, run.token);
+                    (name, silt_acp::McpStart { command: silt_exe(), args, env: mcp_env(&self.data_dir) })
+                })
+                .collect(),
             load,
             sign_in_first: None,
             memory: None,
@@ -2290,7 +2297,7 @@ impl Core {
                 self.questions_dropped(thread).await?;
                 self.ask_turn_ended(thread, &reason, stopped, said.clone()).await;
                 self.research_turn_ended(thread, &reason, stopped, said).await;
-                if !signing_in && self.restart_for_folders(thread).await {
+                if !signing_in && (self.restart_for_servers(thread).await || self.restart_for_folders(thread).await) {
                     return Ok(());
                 }
                 // The queue waits for the sign-in, as the agent would refuse it too.
@@ -3355,6 +3362,7 @@ async fn ask_agent(
         cwd,
         mcp: None,
         computer: None,
+        servers: Vec::new(),
         load: None,
         sign_in_first: None,
         memory: None,

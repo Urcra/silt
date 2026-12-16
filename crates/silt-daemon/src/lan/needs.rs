@@ -296,6 +296,21 @@ impl Request {
             | Self::PluginCall { .. }
             | Self::ComputerCall { .. }
             | Self::PluginWait { .. }
+            | Self::McpServerTools { .. }
+            | Self::McpServerCall { .. }
+            | Self::McpServerWait { .. }
+            | Self::McpServerPropose { .. }
+            | Self::McpServersList
+            | Self::McpServerPut { .. }
+            | Self::McpServerRemove { .. }
+            | Self::McpServerProbe { .. }
+            | Self::McpServerSignIn { .. }
+            | Self::McpServerSignOut { .. }
+            | Self::McpOAuthCallback { .. }
+            | Self::McpServerImportable
+            | Self::McpProposals { .. }
+            | Self::McpProposalAnswer { .. }
+            | Self::McpServersMissing { .. }
             | Self::PluginTurn { .. }
             | Self::PluginRemove { .. }
             | Self::PluginRule { .. }

@@ -552,8 +552,11 @@ pub struct Core {
     pub(crate) adopted: HashSet<ThreadId>,
     /// The rooms of the pages open on this machine (ADR 0081).
     pub(crate) rooms: silt_proto::rooms::Hub,
-    /// The page connectors' running MCP clients (ADR 0080).
-    pub(crate) page_clients: std::sync::Arc<crate::connectors::Clients>,
+    /// The running clients of the person's MCP servers, for agents and
+    /// pages (ADR 0224, ADR 0080).
+    pub(crate) mcp_clients: std::sync::Arc<crate::mcp_servers::Clients>,
+    /// Agents' proposals of MCP servers (ADR 0224).
+    pub(crate) mcp_proposals: crate::mcp_proposals::Proposals,
     /// When each artifact's page last asked `sample`, for its rate.
     pub(crate) samples: HashMap<String, Vec<Instant>>,
     /// How many page questions this machine's agent answers now, across pages.
@@ -1210,7 +1213,11 @@ impl Core {
             sampling: std::sync::Arc::default(),
             sample_calls: HashMap::new(),
             sample_stops: HashMap::new(),
-            page_clients: std::sync::Arc::default(),
+            mcp_clients: std::sync::Arc::new(crate::mcp_servers::Clients::new(
+                data_dir,
+                crate::mcp_oauth::OAuth::new(data_dir, bus.clone()),
+            )),
+            mcp_proposals: crate::mcp_proposals::Proposals::load(data_dir),
             rooms: silt_proto::rooms::Hub::default(),
             bus,
             listing,
@@ -1546,6 +1553,22 @@ impl Core {
                     self.plugin_wait(&token, approval, reply).await;
                     return;
                 }
+                Request::McpServerTools { server } => {
+                    self.server_tools(&token, &server, reply).await;
+                    return;
+                }
+                Request::McpServerCall { server, tool, input } => {
+                    self.server_call(&token, &server, &tool, input, reply).await;
+                    return;
+                }
+                Request::McpServerWait { approval } => {
+                    self.server_wait(&token, approval, reply).await;
+                    return;
+                }
+                Request::McpServerPropose { server, why } => {
+                    self.mcp_propose(&token, *server, why, reply).await;
+                    return;
+                }
                 Request::ComputerCall { profile, tool, arguments } => {
                     self.computer_call(&token, &profile, &tool, arguments, reply).await;
                     return;
@@ -1659,6 +1682,26 @@ impl Core {
             Request::PluginTools | Request::PluginCall { .. } | Request::PluginWait { .. } => {
                 Response::error("only an agent's run calls plugins, with its token")
             }
+            Request::McpServerTools { .. }
+            | Request::McpServerCall { .. }
+            | Request::McpServerWait { .. }
+            | Request::McpServerPropose { .. } => Response::error("only an agent's run calls MCP servers, with its token"),
+            Request::McpServersList => to_response(self.mcp_servers_list()),
+            Request::McpServerPut { server, previous } => to_response(self.mcp_server_put(*server, previous)),
+            Request::McpServerRemove { name } => to_response(self.mcp_server_remove(&name)),
+            Request::McpServerProbe { target } => return answer_later(reply, self.mcp_probe(target)),
+            Request::McpServerSignIn { name } => return answer_later(reply, self.mcp_sign_in(&name)),
+            Request::McpServerSignOut { name } => to_response(self.mcp_sign_out(&name)),
+            Request::McpOAuthCallback { state, code, error } => {
+                return answer_later(reply, self.mcp_oauth_callback(state, code, error));
+            }
+            Request::McpServerImportable => to_response(self.mcp_importable()),
+            Request::McpProposals { thread } => to_response(self.mcp_proposals(thread.as_deref())),
+            Request::McpProposalAnswer { id, accept } => {
+                self.mcp_proposal_answer(id, accept, reply).await;
+                return;
+            }
+            Request::McpServersMissing { thread } => to_response(self.mcp_servers_missing(&thread).await),
             Request::ComputerCall { .. } => Response::error("only an agent's run calls the computer tools, with its token"),
             Request::Computer { .. }
             | Request::ComputerFrame { .. }
@@ -1882,14 +1925,14 @@ impl Core {
             Request::RoomJoin { key, peer } => to_response(self.room_join(key, peer, false)),
             Request::RoomSend { key, peer, sent } => Response::ok(self.room_send(&key, &peer, sent)),
             Request::RoomLeave { key, peer } => Response::ok(self.room_leave(&key, &peer)),
-            Request::PageConnectors => Response::ok(crate::connectors::connectors(&self.data_dir)),
+            Request::PageConnectors => Response::ok(crate::mcp_servers::servers(&self.data_dir)),
             Request::SetPageConnectors { connectors } => {
-                to_response(crate::connectors::set_connectors(&self.data_dir, &connectors).map(|()| "saved"))
+                to_response(crate::mcp_servers::set_servers(&self.data_dir, &connectors).map(|()| "saved"))
             }
             Request::ImportPageConnectors => to_response(self.import_page_connectors()),
             Request::ConnectorTools { name } => return answer_later(reply, self.connector_tools(&name)),
             Request::SetConnectorSecret { name, header, value } => to_response(
-                crate::connectors::set_connector_secret(&self.data_dir, &name, &header, value.as_deref()).map(|()| "saved"),
+                crate::mcp_servers::set_connector_secret(&self.data_dir, &name, &header, value.as_deref()).map(|()| "saved"),
             ),
             Request::PageMcp { thread, artifact, asked } => return answer_later(reply, self.page_mcp(&thread, &artifact, asked)),
             Request::PageFiles { thread, artifact, asked } => to_response(self.page_files(&thread, &artifact, asked)),

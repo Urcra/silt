@@ -496,6 +496,9 @@ export function useBusInvalidation() {
       case 'approvals':
         refetch(['approvals'])
         break
+      case 'mcp_proposals':
+        refetch(keys.mcpProposals(event.thread))
+        break
       case 'status':
         refetch(keys.status)
         break
@@ -504,6 +507,9 @@ export function useBusInvalidation() {
         break
       case 'plugins':
         refetch(keys.plugins)
+        break
+      case 'mcp_servers':
+        refetch(keys.mcpServers)
         break
       case 'large_scans':
         refetch(keys.largeScans)

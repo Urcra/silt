@@ -445,6 +445,11 @@ impl Agent for Copilot {
         ["apps.json", "hosts.json"].iter().map(|file| config.join(file)).collect()
     }
 
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let path = crate::home_from(home, env, "COPILOT_HOME", ".copilot").join("mcp-config.json");
+        vec![crate::McpConfig { path, format: crate::McpFormat::McpServers }]
+    }
+
     fn id(&self) -> &'static str {
         AGENT
     }
