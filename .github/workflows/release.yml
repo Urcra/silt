@@ -4,6 +4,8 @@
 #   `nightly` prerelease, which needs Linux's assets and leaves out a macOS or
 #   Windows one that failed, saying so in its notes. A night `main` didn't
 #   move is skipped.
+# A run that failed is retried up to three times by release-retry.yml, as
+# GitHub's macOS runners are often not to be had.
 # Nothing is signed yet.
 name: release
 
@@ -118,15 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: web-dist
           path: web/dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: notices
           path: notices/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.meta.outputs.channel == 'nightly'
         with:
+          overwrite: true
           name: release-notes
           path: release-notes/
 
@@ -226,10 +231,12 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: silt-${{ matrix.target }}
           path: dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: sidecar-${{ matrix.target }}
           path: sidecar/
 
@@ -329,6 +336,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: silt-desktop-${{ matrix.target }}
           path: dist/
 
@@ -388,12 +396,19 @@ jobs:
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
           gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
-      # The one `nightly` prerelease: its assets replaced, any left from an
-      # earlier night removed, and its tag moved to the commit built.
+      # The one `nightly` prerelease, made afresh so the releases page shows
+      # tonight's date: GitHub keeps a release's first one through edits.
+      # It's made as a draft with every asset first, so the old release is
+      # gone only for the moment it takes to swap them.
       - name: Nightly release
         if: needs.meta.outputs.channel == 'nightly'
         run: |
           repo=$GITHUB_REPOSITORY
+          # A retried run can finish after a later night's (release-retry.yml).
+          if [ "$(gh api "repos/$repo/compare/$SHA...nightly" --jq .status 2>/dev/null || true)" = ahead ]; then
+            echo "The nightly is already past $SHA."
+            exit 0
+          fi
           short=${SHA:0:7}
           day=$(date -u +%Y-%m-%d)
           {
@@ -412,14 +427,19 @@ jobs:
               cat release-notes/changes.md
             fi
           } > notes.md
-          if ! gh api "repos/$repo/git/ref/tags/nightly" >/dev/null 2>&1; then
+          # A draft's tag isn't made until it's published, so `nightly-next`
+          # never exists; drafts left by a run that stopped partway go first.
+          drafts() { gh api "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft and .tag_name == "nightly-next") | .id'; }
+          for id in $(drafts); do gh api -X DELETE "repos/$repo/releases/$id"; done
+          gh release create nightly-next dist/* --repo "$repo" --draft --prerelease --target "$SHA" \
+            --title "Nightly $day ($short)" --notes-file notes.md >/dev/null
+          new=$(drafts)
+          [ "$(echo "$new" | wc -w)" = 1 ] || { echo "::error::expected one draft, found: $new"; exit 1; }
+          old=$(gh api "repos/$repo/releases/tags/nightly" --jq .id 2>/dev/null || true)
+          [ -z "$old" ] || gh api -X DELETE "repos/$repo/releases/$old"
+          if gh api "repos/$repo/git/ref/tags/nightly" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$repo/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
+          else
             gh api -X POST "repos/$repo/git/refs" -f ref=refs/tags/nightly -f sha="$SHA" >/dev/null
           fi
-          gh release view nightly --repo "$repo" >/dev/null 2>&1 ||
-            gh release create nightly --repo "$repo" --prerelease --verify-tag --title "Nightly" --notes-file notes.md
-          gh release upload nightly dist/* --repo "$repo" --clobber
-          for asset in $(gh release view nightly --repo "$repo" --json assets --jq '.assets[].name'); do
-            [ -f "dist/$asset" ] || gh release delete-asset nightly "$asset" --repo "$repo" --yes
-          done
-          gh api -X PATCH "repos/$repo/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
-          gh release edit nightly --repo "$repo" --prerelease --title "Nightly $day ($short)" --notes-file notes.md
+          gh api -X PATCH "repos/$repo/releases/$new" -f tag_name=nightly -F draft=false -F prerelease=true >/dev/null
