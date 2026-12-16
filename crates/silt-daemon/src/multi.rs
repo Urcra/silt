@@ -115,7 +115,8 @@ impl Core {
             members: members.iter().map(record_of).collect(),
         };
         self.store.set_multi_project(&record).await?;
-        self.multi_projects.insert(project.clone(), record);
+        self.lay_out_multi(&record)?;
+        self.hold_multi(record).await;
         Ok(self.push_members(SetMembers { repo: project.clone(), name: name.to_owned(), members }, project))
     }
 
@@ -135,9 +136,24 @@ impl Core {
         let record =
             MultiProjectRecord { name: set.name.trim().to_owned(), members: members.iter().map(record_of).collect(), ..known };
         self.store.set_multi_project(&record).await?;
-        self.multi_projects.insert(set.repo.clone(), record);
+        self.lay_out_multi(&record)?;
+        self.hold_multi(record).await;
         let repo = set.repo.clone();
         Ok(self.push_members(SetMembers { members, ..set }, repo))
+    }
+
+    /// Holds `record`, kept in the store already, on this side and the
+    /// other: the files' side starts the project's threads (ADR 0169).
+    async fn hold_multi(&mut self, record: MultiProjectRecord) {
+        self.multi_projects.insert(record.project.clone(), record.clone());
+        if self.side == Some(crate::log_hub::Side::Agent) {
+            self.send_files("multi-repo project", move |files| {
+                Box::pin(async move {
+                    files.multi_projects.insert(record.project.clone(), record);
+                })
+            })
+            .await;
+        }
     }
 
     /// Keeps the members on the server the project's members sync with, if
@@ -171,7 +187,7 @@ impl Core {
                 warn!(%error, project = info.repo, "could not keep a server's multi-repo project");
                 continue;
             }
-            self.multi_projects.insert(info.repo.clone(), record);
+            self.hold_multi(record).await;
         }
     }
 
@@ -187,6 +203,356 @@ impl Core {
             })
             .collect()
     }
+}
+
+/// A member as a new thread starts it: where its repository and its
+/// folder are, the commit it starts from, and its files there.
+struct Starting {
+    member: Member,
+    /// The repository's worktree, or the folder that is the member.
+    repo_root: PathBuf,
+    /// The folder in the repository the member shows, for a subfolder.
+    within: Option<String>,
+    commit: silt_types::GitOid,
+    branch: Option<String>,
+    files: Vec<silt_checkout::ImportFile>,
+}
+
+impl Core {
+    /// The multi-repo project whose folder holds `cwd`, as given or as its
+    /// links resolve: a session started in a member's folder there is the
+    /// project's (ADR 0225).
+    pub(crate) fn multi_project_at(&self, cwd: &Path) -> Option<MultiProjectRecord> {
+        let canonical = silt_os::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+        self.multi_projects
+            .values()
+            .find(|record| {
+                record.folder.as_deref().is_some_and(|folder| {
+                    let folder = silt_os::canonicalize(folder).unwrap_or_else(|_| folder.to_owned());
+                    let inside = |path: &Path| path.starts_with(&folder) && !path.starts_with(folder.join(".silt"));
+                    inside(cwd) || inside(&canonical)
+                })
+            })
+            .cloned()
+    }
+
+    /// Where a member's repository is here, and the folder of it the
+    /// member shows, for a subfolder.
+    fn member_place(&self, member: &Member) -> Result<(PathBuf, Option<String>), CoreError> {
+        Ok(match &member.source {
+            MemberSource::Repository { project } => (self.member_clone(project)?, None),
+            MemberSource::Subfolder { project, subfolder } => (self.member_clone(project)?, Some(subfolder.clone())),
+            MemberSource::Folder { path } => (PathBuf::from(path), None),
+        })
+    }
+
+    /// Lays out the project's folder as a Local thread works in it: each
+    /// member linked at its folder, and listed for whoever discovers it.
+    /// A member whose clone isn't here is left out until it is.
+    pub(crate) fn lay_out_multi(&self, record: &MultiProjectRecord) -> Result<(), CoreError> {
+        let Some(folder) = &record.folder else {
+            return Ok(());
+        };
+        let mut places = Vec::new();
+        for member in members_of(record) {
+            let Ok((repo_root, within)) = self.member_place(&member) else {
+                continue;
+            };
+            let repo_root = silt_os::canonicalize(&repo_root).unwrap_or(repo_root);
+            let shown = within.as_ref().map_or_else(|| repo_root.clone(), |within| repo_root.join(within));
+            link_member(&shown, &folder.join(member.path.as_str()))?;
+            places.push(silt_git::MemberPlace { path: member.path, dir: repo_root, within });
+        }
+        silt_git::write_members(folder, &places)?;
+        Ok(())
+    }
+
+    fn member_start(&mut self, member: &Member) -> Result<Starting, CoreError> {
+        let (repo_root, within) = self.member_place(member)?;
+        let repo = match &member.source {
+            MemberSource::Folder { .. } => match silt_git::Repo::discover(&repo_root) {
+                Ok(repo) if repo.root() == silt_os::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone()) => repo,
+                _ => self.record_folder(&repo_root)?,
+            },
+            _ => silt_git::Repo::discover(&repo_root)?,
+        };
+        let commit = repo.head_commit()?.ok_or_else(|| {
+            CoreError::Invalid(format!("{} has no commit to start {} from", repo.root().display(), member.path))
+        })?;
+        let branch = repo.head_branch()?;
+        let prefix = within.as_ref().map(|within| format!("{within}/"));
+        let files = repo
+            .files_at(commit)?
+            .into_iter()
+            .filter(|file| file.mode != silt_git::FileMode::Symlink)
+            .filter_map(|file| {
+                let path = match &prefix {
+                    Some(prefix) => file.path.strip_prefix(prefix.as_str())?.to_owned(),
+                    None => file.path,
+                };
+                let executable = file.mode == silt_git::FileMode::Executable;
+                Some(silt_checkout::ImportFile { path, oid: file.oid, executable })
+            })
+            .collect();
+        Ok(Starting { member: member.clone(), repo_root: repo.root().to_owned(), within, commit, branch, files })
+    }
+
+    /// A new thread of the multi-repo project `record`: its family starts
+    /// with the project folder's own genesis and then each member's, and its
+    /// checkout holds every member at its folder. In the project's folder
+    /// itself, each member linked there, or with `isolated`, in a checkout of
+    /// its own, where each repository gets a managed checkout (ADR 0225).
+    pub(crate) async fn create_multi_thread(
+        &mut self,
+        record: &MultiProjectRecord,
+        isolated: bool,
+        already_ran: bool,
+    ) -> Result<crate::sessions::CreatedThread, CoreError> {
+        let folder = record
+            .folder
+            .clone()
+            .ok_or_else(|| CoreError::Invalid(format!("{} has no folder on this machine yet", record.name)))?;
+        let members = members_of(record);
+        let starting: Vec<Starting> = members.iter().map(|member| self.member_start(member)).collect::<Result<_, _>>()?;
+        let project_repo = silt_git::Repo::discover(&folder)?;
+        let thread = silt_types::ThreadId(uuid::Uuid::now_v7().as_u128());
+        let family_id = silt_types::FamilyId(uuid::Uuid::now_v7().as_u128());
+        // Its members share one workspace and server, whose home it takes.
+        if let Some(first) = starting.first() {
+            let clone = silt_git::Repo::discover(&first.repo_root)?;
+            let member_project = match &first.member.source {
+                MemberSource::Folder { path } => path.clone(),
+                source => source.project().unwrap_or_default().to_owned(),
+            };
+            if let Some(home) = self.new_home_in(&clone, &member_project)? {
+                self.set_home(family_id, home).await?;
+            }
+            let workspace = self.new_family_workspace(&clone, &member_project);
+            self.pin_workspace(family_id, &workspace).await?;
+        }
+        let thread_record = silt_store::ThreadRecord {
+            id: thread,
+            family: family_id,
+            repo_root: folder.clone(),
+            repo: record.project.clone(),
+            created_ms: crate::core::now_ms(),
+            owner: self.own_user_in(family_id),
+        };
+        self.store.create_thread(&thread_record).await?;
+        self.register_thread(&thread_record);
+        self.threads.insert(thread, thread_record);
+
+        let mut family = silt_log::Family::new();
+        let actor = self.thread_actor(thread);
+        let now = crate::core::now_ms();
+        let root = project_repo.head_commit()?.map(|commit| (commit, None));
+        let mut deltas = silt_checkout::import(&mut family, actor, thread, root, &[], now)?;
+        let mut listed_files = Vec::new();
+        for start in &starting {
+            let source = match &start.member.source {
+                MemberSource::Folder { path } => path.clone(),
+                source => source.project().unwrap_or_default().to_owned(),
+            };
+            let member_start = silt_checkout::MemberStart {
+                member: start.member.path.clone(),
+                source,
+                commit: start.commit,
+                branch: start.branch.clone(),
+                subfolder: start.within.clone(),
+            };
+            deltas.extend(
+                silt_checkout::import_member(&mut family, actor, thread, member_start, &start.files, now)
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?,
+            );
+            listed_files.extend(
+                start.files.iter().map(|file| silt_checkout::ImportFile {
+                    path: format!("{}/{}", start.member.path, file.path),
+                    ..file.clone()
+                }),
+            );
+        }
+        let by = crate::log_hub::By { side: self.side, projected: true };
+        self.log.commit(by, family_id, &deltas, self.store.append_deltas(family_id, &deltas)).await?;
+        self.families.insert(family_id, family);
+        self.announce_family(family_id, &deltas);
+
+        let checkout_path = if isolated {
+            let checkout = folder.join(".silt/checkouts").join(thread.to_string());
+            std::fs::create_dir_all(&checkout)?;
+            self.record_folder(&checkout)?;
+            checkout
+        } else {
+            folder.clone()
+        };
+        let places = place_members(&checkout_path, &thread.to_string(), &starting, isolated)?;
+        silt_git::write_members(&checkout_path, &places)?;
+        let checkout = self.bind_checkout(thread, &checkout_path, isolated).await?;
+        let checkout_id = checkout.id;
+        self.start_checkout(checkout, std::collections::BTreeMap::new())?;
+        let listed = self.list_first(checkout_id, &listed_files).await?;
+        self.importing = !already_ran;
+        let scanned = match (already_ran, self.resident) {
+            (true, true) => {
+                self.found_by.insert(checkout_id, self.author_for(checkout_id));
+                self.defer_first_capture(checkout_id, &listed).await
+            }
+            (true, false) => self.rescan(checkout_id).await,
+            (false, true) => self.defer_first_capture(checkout_id, &listed).await,
+            (false, false) => self.capture_first_here(checkout_id, &listed).await,
+        };
+        self.importing = false;
+        scanned?;
+        let repo = silt_git::Repo::discover(&checkout_path)?;
+        Ok(crate::sessions::CreatedThread {
+            thread,
+            family: family_id,
+            checkout_id,
+            checkout: checkout_path.clone(),
+            agent_cwd: checkout_path,
+            repo,
+            head: None,
+        })
+    }
+}
+
+impl Core {
+    /// Records each member's new commit in a multi-repo project's checkout:
+    /// its `MemberCommitted`, the commit kept from git's collection in the
+    /// member's repository, and a bundle of what its origin lacks.
+    pub(crate) async fn check_member_commits(&mut self, id: silt_store::CheckoutId) -> Result<(), CoreError> {
+        let Some(checkout) = self.checkouts.get(&id) else {
+            return Ok(());
+        };
+        if checkout.repo.members().is_empty() {
+            return Ok(());
+        }
+        let (family_id, thread) = (checkout.family, checkout.record.thread);
+        if self.unheld(family_id) {
+            return Ok(());
+        }
+        let heads: Vec<_> = checkout
+            .repo
+            .members()
+            .iter()
+            .filter_map(|member| {
+                let head = member.repo.head_commit().ok()??;
+                Some((member.path.clone(), head, member.repo.head_branch().ok().flatten(), member.repo.root().to_owned()))
+            })
+            .collect();
+        for (member, head, branch, root) in heads {
+            let key = (id, member.clone());
+            if self.member_heads.get(&key) == Some(&head) {
+                continue;
+            }
+            let known = self.member_heads.get(&key).copied().or_else(|| self.recorded_member_commit(family_id, thread, &member));
+            if known != Some(head) {
+                let actor = self.files_actor(thread);
+                let family = self.families.get_mut(&family_id).ok_or(CoreError::NotProjected(family_id))?;
+                let op = silt_log::Op::Git(silt_log::GitOp::MemberCommitted { member: member.clone(), commit: head, branch });
+                let delta =
+                    family.delta(actor, thread, silt_log::Author::User, crate::core::now_ms(), family.thread_head(thread), op);
+                family.apply(delta.clone(), &mut std::collections::HashMap::new())?;
+                self.persist(family_id, &[delta]).await?;
+                silt_git::Repo::discover(&root)?.protect(&format!("{thread}-{member}"), head)?;
+                self.record_member_bundle(family_id, thread, &member, root, head, known).await?;
+            }
+            self.member_heads.insert(key, head);
+        }
+        Ok(())
+    }
+
+    /// The member's last commit the thread has recorded: its genesis, or a
+    /// commit since.
+    fn recorded_member_commit(
+        &self,
+        family_id: silt_types::FamilyId,
+        thread: silt_types::ThreadId,
+        member: &silt_types::MemberPath,
+    ) -> Option<silt_types::GitOid> {
+        let family = self.viewed(family_id)?;
+        let seen = family.graph().version_vector(&family.thread_head(thread));
+        family
+            .commit_marks()
+            .iter()
+            .rev()
+            .find(|mark| mark.member.as_ref() == Some(member) && seen.contains(mark.delta))
+            .map(|mark| mark.commit)
+    }
+
+    /// [`Core::record_bundle`] for a member, in its own repository.
+    async fn record_member_bundle(
+        &mut self,
+        family_id: silt_types::FamilyId,
+        thread: silt_types::ThreadId,
+        member: &silt_types::MemberPath,
+        root: PathBuf,
+        commit: silt_types::GitOid,
+        known: Option<silt_types::GitOid>,
+    ) -> Result<(), CoreError> {
+        let known: Vec<_> = known.into_iter().collect();
+        let bundled = tokio::task::spawn_blocking(move || silt_git::Repo::discover(&root)?.bundle(commit, &known)).await?;
+        let Some(bytes) = bundled? else {
+            return Ok(());
+        };
+        let blob = self.store.blobs().put(&bytes).await?;
+        let actor = self.files_actor(thread);
+        let family = self.families.get_mut(&family_id).ok_or(CoreError::NotProjected(family_id))?;
+        let op = silt_log::Op::Git(silt_log::GitOp::MemberBundle { member: member.clone(), commits: vec![commit], blob });
+        let delta = family.delta(actor, thread, silt_log::Author::Import, crate::core::now_ms(), family.thread_head(thread), op);
+        family.apply(delta.clone(), &mut std::collections::HashMap::new())?;
+        self.persist(family_id, &[delta]).await?;
+        Ok(())
+    }
+}
+
+/// Puts each member at its folder in `checkout`: with `isolated`, a
+/// repository's own managed checkout there, else a link to its clone; a
+/// subfolder's link goes to the folder in its repository, and a folder's
+/// to the folder itself, as a folder is worked in where it is (ADR 0147).
+fn place_members(
+    checkout: &Path,
+    thread: &str,
+    starting: &[Starting],
+    isolated: bool,
+) -> Result<Vec<silt_git::MemberPlace>, CoreError> {
+    let mut places = Vec::new();
+    for start in starting {
+        let at = checkout.join(start.member.path.as_str());
+        let is_folder = matches!(start.member.source, MemberSource::Folder { .. });
+        let dir = if isolated && !is_folder {
+            let clone = silt_git::Repo::discover(&start.repo_root)?;
+            let id = format!("{thread}-{}", start.member.path);
+            let place = match &start.within {
+                None => at.clone(),
+                Some(_) => checkout.join(silt_git::MEMBER_CHECKOUTS).join(start.member.path.as_str()),
+            };
+            clone.create_managed_checkout(&id, start.commit, Some(place))?.path
+        } else {
+            start.repo_root.clone()
+        };
+        let shown = match &start.within {
+            Some(within) => dir.join(within),
+            None => dir.clone(),
+        };
+        if shown != at {
+            link_member(&shown, &at)?;
+        }
+        places.push(silt_git::MemberPlace { path: start.member.path.clone(), dir, within: start.within.clone() });
+    }
+    Ok(places)
+}
+
+/// Links `at` to `target`, unless it already is that link; anything else
+/// there is the person's, and left alone.
+fn link_member(target: &Path, at: &Path) -> Result<(), CoreError> {
+    match std::fs::read_link(at) {
+        Ok(existing) if existing == target => return Ok(()),
+        Ok(_) | Err(_) if at.symlink_metadata().is_ok() => {
+            return Err(CoreError::Invalid(format!("{} is already there; move it to make room for the member", at.display())));
+        }
+        _ => {}
+    }
+    silt_os::link(target, at).map_err(CoreError::from)
 }
 
 #[cfg(test)]

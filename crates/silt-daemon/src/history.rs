@@ -1243,12 +1243,19 @@ impl Core {
         let repo = self.code_of(thread).and_then(|path| silt_git::Repo::discover(&path).ok());
         silt_log::commits_in(family.log(), thread)
             .into_iter()
-            .map(|commit| CommitView {
-                subject: repo.as_ref().and_then(|repo| subject(repo, &commit.commit.to_string())),
-                commit: commit.commit.to_string(),
-                branch: commit.branch,
-                turn: commit.turn,
-                time_ms: commit.time_ms,
+            .map(|commit| {
+                let holder = repo.as_ref().map(|repo| match &commit.member {
+                    Some(member) => repo.members().iter().find(|held| &held.path == member).map_or(repo, |held| &held.repo),
+                    None => repo,
+                });
+                CommitView {
+                    subject: holder.and_then(|repo| subject(repo, &commit.commit.to_string())),
+                    commit: commit.commit.to_string(),
+                    branch: commit.branch,
+                    turn: commit.turn,
+                    time_ms: commit.time_ms,
+                    member: commit.member.map(|member| member.to_string()),
+                }
             })
             .collect()
     }

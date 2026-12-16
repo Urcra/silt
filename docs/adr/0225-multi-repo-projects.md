@@ -48,19 +48,19 @@ The existing ops keep meaning what they did, for families of one repository. The
 ### Checkouts
 **The agent runs at the project's folder,** with each member as a subfolder. Agent CLIs read a repository's own instruction files as they go into it, and the folder itself is no git repository, so the agent's git commands work in a member and nowhere else.
 
-**Worktree.** The thread's checkout is `<project folder>/.silt/checkouts/<thread>/`. Each repository member in it is a managed checkout of its own clone, made as ADR 0002 makes one, at the member's base. A subfolder member's checkout is a sparse checkout of that subfolder, mounted at the member's path. A folder member is worked in place, as ADR 0147 does for every folder thread.
+**Worktree.** The thread's checkout is `<project folder>/.silt/checkouts/<thread>/`, recorded as a folder without git. Each repository member in it is a managed checkout of its own clone, made as ADR 0002 makes one, at the member's head. A subfolder member's managed checkout goes in the checkout's `.silt/member-checkouts/<member>`, and the member's folder links to the subfolder in it. A folder member is worked in place, as ADR 0147 does for every folder thread: its folder links to it.
 
-**Local.** Each member's clone, or the subfolder of it, is mounted at the member's path:
-- in Silt's sandbox, as a bind mount;
-- without a sandbox, as a link in the project's folder, with each clone watched where it really is and its paths mapped to the member's folder.
+**Local.** The project's folder is the checkout: making the project links each member's folder there to its clone, the subfolder in it, or the folder it is, so the person can open the folder in an editor too. Bind mounts would need the sandbox, and an agent that runs without one follows links as any program does.
 
 Starting a second Local thread where any member's clone has an agent working says so and offers Worktree, as for one repository (ADR 0044).
 
 **Cloud is refused** for a multi-repo project for now. `claude --cloud` starts from one repository.
 
-**Writes from peers** go through `silt_checkout::is_writable` as anywhere. It refuses `.git` at any depth as it does today, and now also `.silt/checkouts` under each member, not only at the root.
+**The checkout lists its members** in `.silt/members`: a line each, with the member's folder, the folder within its repository for a subfolder, and where its repository or folder is. `silt_git::Repo::discover` reads it, so every part that discovers the checkout routes each path to the member that has it: listing, ignores, filters, what differs from `HEAD`, and blobs. The checkout's own files leave out the members' folders and Silt's files.
 
-**The sandbox** mounts each member read-write and each member's `.git` pointer, config, hooks, `commondir` and `.silt/` read-only, as `repos_in` already does for a workspace's extra folders. `RunPaths` holds a list of members in place of one git dir.
+**Writes from peers** go through `silt_checkout::is_writable` as anywhere. It refuses `.git` at any depth as it does today, and now also `.silt/checkouts` under each member, `.silt/members` and `.silt/member-checkouts`. A path may go through a link only at the checkout's top, where `.silt/members` names the member and the link points where the list says. Since no peer can write that list, a link of the person's own is still never followed.
+
+**The sandbox** mounts what each member's link points to as a writable extra folder, through the checks ADR 0102 gives every folder, so git's config and hooks in it stay read-only: a repository member's whole clone, and only the folder a subfolder member shows. A managed checkout's git directory and the objects it borrows are mounted the same way. A subfolder member's repository is above its folder, so git doesn't run in it inside the sandbox.
 
 ### Git
 **Commits go to each member's own repository.** A thread's branch keeps one name in every member it commits in. Notes are written in the member that has the commit, with its own paths (ADR 0042).
@@ -79,7 +79,7 @@ Starting a second Local thread where any member's clone has an agent working say
 ### Resume and handoff
 **A resume needs a clone of every member.** For those missing on the machine, the thread offers to clone them from their origin, or from the mirror where origin lacks the base, then goes on, as AddProject clones one (ADR 0023). Each member's base is checked and fetched in its own clone.
 
-**Capture without a daemon** finds the project the same way the daemon does: `silt claude` run at or below the project's folder records a thread of the project. Run in a member's clone directly, it records a thread of that member's own project, as today (ADR 0018).
+**Where a session starts.** `silt claude`, or the web UI, started at the project's folder records a thread of the project, and the agent works across members from there. A member's folder is a link, which the system resolves to the clone, so a session started in it is a thread of the member's own project, as one started in the clone is. Capture without a daemon takes the same step (ADR 0018).
 
 ### Workspaces
 A multi-repo project is matched to a workspace by its key. Making it refuses when its members match different workspaces (ADR 0065).

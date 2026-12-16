@@ -99,6 +99,7 @@ fn inside(root: &Path, path: &str, create: bool) -> io::Result<PathBuf> {
     }
     let mut full = root.to_owned();
     let mut components = path.split('/').peekable();
+    let mut first = true;
     while let Some(component) = components.next() {
         full.push(component);
         if components.peek().is_none() {
@@ -106,6 +107,9 @@ fn inside(root: &Path, path: &str, create: bool) -> io::Result<PathBuf> {
         }
         match fs::symlink_metadata(&full) {
             Ok(metadata) if metadata.is_dir() => {}
+            // A multi-repo project's member, linked where its checkout
+            // lists it, which no peer can write (ADR 0225).
+            Ok(metadata) if first && metadata.is_symlink() && is_member_link(root, component, &full) => {}
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -115,8 +119,35 @@ fn inside(root: &Path, path: &str, create: bool) -> io::Result<PathBuf> {
             Err(error) if error.kind() == io::ErrorKind::NotFound && create => fs::create_dir(&full)?,
             Err(error) => return Err(error),
         }
+        first = false;
     }
     Ok(full)
+}
+
+/// Whether `link`, the checkout's top-level `name`, is a link its list of
+/// members names, pointing where the list says the member's folder is.
+fn is_member_link(root: &Path, name: &str, link: &Path) -> bool {
+    type Known = std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<silt_git::MemberPlace>)>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    let file = root.join(silt_git::MEMBERS_FILE);
+    let modified = fs::metadata(&file).and_then(|metadata| metadata.modified()).ok();
+    if modified.is_none() {
+        return false;
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let known = known.get_or_insert_with(Known::new);
+    let places = match known.get(root) {
+        Some((seen, places)) if *seen == modified => places,
+        _ => {
+            let places = silt_git::read_members(root).unwrap_or_default();
+            &known.entry(root.to_owned()).insert_entry((modified, places)).into_mut().1
+        }
+    };
+    let Some(place) = places.iter().find(|place| place.path.as_str() == name) else {
+        return false;
+    };
+    let shown = place.within.as_ref().map_or_else(|| place.dir.clone(), |within| place.dir.join(within));
+    fs::read_link(link).is_ok_and(|target| target == shown)
 }
 
 /// A regular file's size, modification time and executable bit, without

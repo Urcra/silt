@@ -442,6 +442,9 @@ pub struct Core {
     pub(crate) sync_errors: HashMap<String, String>,
     /// The HEAD commit each checkout was last seen at.
     pub(crate) heads: HashMap<CheckoutId, GitOid>,
+    /// Each member's commit as last recorded, in a multi-repo project's
+    /// checkouts (ADR 0225).
+    pub(crate) member_heads: HashMap<(CheckoutId, silt_types::MemberPath), GitOid>,
     /// What each checkout's HEAD files looked like then.
     pub(crate) head_stamps: HashMap<CheckoutId, silt_git::HeadStamp>,
     /// Checkouts whose commit is checked once their family is loaded: the
@@ -1165,6 +1168,7 @@ impl Core {
             updates: std::sync::Arc::new(crate::updates::Updates::new(data_dir)),
             sync_errors: HashMap::new(),
             heads: HashMap::new(),
+            member_heads: HashMap::new(),
             head_stamps: HashMap::new(),
             commits_waiting: HashSet::new(),
             kept: crate::memory::Kept::default(),
@@ -3665,7 +3669,7 @@ impl Core {
     async fn disk_file(&self, checkout: CheckoutId, path: &str, scanned: Scanned) -> Result<DiskFile, CoreError> {
         let content = match &scanned.body {
             Body::Text(bytes) => {
-                let clean = self.checkout(checkout)?.repo.filters()?.to_git(path, bytes)?;
+                let clean = self.checkout(checkout)?.repo.to_git_at(path, bytes)?;
                 match String::from_utf8(clean) {
                     Ok(text) => DiskContent::Text(text),
                     Err(error) => DiskContent::Blob(self.store.blobs().put(error.as_bytes()).await?),
@@ -3868,7 +3872,7 @@ impl Core {
                     // Never read, so there's nothing to write (ADR 0146).
                     DiskContent::Unrecorded { .. } => return Ok(None),
                     DiskContent::Text(text) => {
-                        WriteSource::Bytes(self.checkout(checkout_id)?.repo.filters()?.to_worktree(&path, text.as_bytes())?)
+                        WriteSource::Bytes(self.checkout(checkout_id)?.repo.to_worktree_at(&path, text.as_bytes())?)
                     }
                     DiskContent::Blob(hash) => {
                         let family = self.checkout(checkout_id)?.family;
@@ -3887,7 +3891,7 @@ impl Core {
                     }
                     DiskContent::GitBlob(oid) => {
                         let repo = &self.checkout(checkout_id)?.repo;
-                        WriteSource::Bytes(repo.filters()?.to_worktree(&path, &repo.blob(oid)?)?)
+                        WriteSource::Bytes(repo.to_worktree_at(&path, &repo.blob(oid)?)?)
                     }
                 };
                 let checkout = self.checkout(checkout_id)?;
@@ -4431,6 +4435,9 @@ impl Core {
         for id in ids {
             if let Err(error) = self.check_commit(id, Defer::UntilLoaded).await {
                 warn!(%error, checkout = %id, "could not record a new commit");
+            }
+            if let Err(error) = self.check_member_commits(id).await {
+                warn!(%error, checkout = %id, "could not record a member's new commit");
             }
         }
         Ok(())

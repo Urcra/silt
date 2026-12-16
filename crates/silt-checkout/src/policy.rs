@@ -31,7 +31,13 @@ fn is_writable_anywhere(path: &str) -> bool {
         components.get(at).is_some_and(|first| first.eq_ignore_ascii_case(".silt"))
             && components.get(at + 1).is_some_and(|second| second.eq_ignore_ascii_case("checkouts"))
     };
-    let in_silt_data = checkouts(0) || checkouts(1);
+    // Which folders of a checkout are members that may be links (ADR 0225).
+    let silts = |name: &str| {
+        components.first().is_some_and(|first| first.eq_ignore_ascii_case(".silt"))
+            && components.get(1).is_some_and(|second| second.eq_ignore_ascii_case(name))
+    };
+    let members_list = (components.len() == 2 && silts("members")) || silts("member-checkouts");
+    let in_silt_data = checkouts(0) || checkouts(1) || members_list;
     normal_outside_git && !in_silt_data && !path.starts_with('/')
 }
 
@@ -101,6 +107,9 @@ mod tests {
             ".silt/checkouts/x/a",
             "api/.silt/checkouts/x/a",
             "api/.SILT/Checkouts",
+            ".silt/members",
+            ".SILT/Members",
+            ".silt/member-checkouts/sdk/a",
             "../outside",
             "a/../../b",
             "/etc/passwd",

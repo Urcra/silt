@@ -264,6 +264,7 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         extra: run.reach.paths.iter().map(|(path, writable)| extra_dir(path, *writable, home.as_deref())).collect(),
         handed: Vec::new(),
     };
+    paths.extra.extend(member_dirs(run.checkout, home.as_deref()));
     let mut refused: Vec<String> = paths.extra.iter().filter_map(|dir| paths.extra_refusal(dir)).collect();
     let Handed { copies, missing: handed_missing, expected } = handed(run, home.as_deref(), &mut paths, &mut refused)?;
     // As for the checkout below: a hooks folder made in the sandbox would
@@ -797,6 +798,25 @@ fn pointed_at(pointer: &Path) -> Option<PathBuf> {
 
 /// A checkout's own git dir when it's elsewhere, as a managed checkout's
 /// is, and the objects it borrows through alternates.
+/// What a multi-repo project's members need mounted, writable, for its
+/// links to reach them (ADR 0225): a repository's clone, or only the folder
+/// a subfolder shows, and a managed checkout's git directory and the objects
+/// it borrows. Each goes through the checks other folders do (ADR 0102).
+fn member_dirs(checkout: &Path, home: Option<&Path>) -> Vec<ExtraDir> {
+    let mut dirs = Vec::new();
+    for place in silt_git::read_members(checkout).unwrap_or_default() {
+        let shown = place.within.as_ref().map_or_else(|| place.dir.clone(), |within| place.dir.join(within));
+        if !shown.starts_with(checkout) {
+            dirs.push(extra_dir(&shown.to_string_lossy(), true, home));
+        }
+        let (git_dir, shared) = git_paths(&place.dir);
+        for dir in git_dir.into_iter().chain(shared).filter(|dir| !dir.starts_with(checkout)) {
+            dirs.push(extra_dir(&dir.to_string_lossy(), true, home));
+        }
+    }
+    dirs
+}
+
 fn git_paths(checkout: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
     let pointer = std::fs::read_to_string(checkout.join(".git")).ok();
     let git_dir = pointer.as_deref().and_then(|text| text.trim().strip_prefix("gitdir:")).map(|dir| {

@@ -1237,6 +1237,9 @@ pub struct CommitView {
     pub branch: Option<String>,
     pub turn: Option<usize>,
     pub time_ms: i64,
+    /// The member of a multi-repo project whose repository has it (ADR 0225).
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// Which file of a thread a permalink shows, and at which version (ADR 0031):

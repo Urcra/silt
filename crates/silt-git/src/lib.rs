@@ -6,6 +6,7 @@ mod checkout;
 pub mod conventions;
 mod filters;
 mod folder;
+mod members;
 mod moves;
 mod notes;
 mod remote;
@@ -29,7 +30,10 @@ pub use notes::{BlamedLine, NOTES_REF, changed_lines};
 pub use remote::{is_folder_project, normalize_remote};
 pub use watching::WatchRulesStamp;
 
+pub use members::{MEMBER_CHECKOUTS, MEMBERS_FILE, MemberPlace, MemberRepo, read_members, write_members};
+
 #[derive(Debug, thiserror::Error)]
+
 pub enum GitError {
     #[error("{path} is not inside a git repository")]
     NotARepository { path: PathBuf },
@@ -83,6 +87,9 @@ pub struct Repo {
     /// attributes and index it was built from. Building it reads the whole
     /// index, so building it per file made a rescan quadratic.
     filter_stack: std::cell::RefCell<Option<(FilterKey, gix::worktree::Stack)>>,
+    /// A multi-repo project's members, each a repository of its own that
+    /// the paths in its folder are routed to (ADR 0225).
+    members: Vec<MemberRepo>,
 }
 
 /// When `.git/info/attributes` and the index were last modified, and the
@@ -139,7 +146,15 @@ impl Repo {
     /// wins, as with nested repositories: a repository made around a
     /// recorded folder leaves it recorded as it was, while one made in the
     /// folder itself takes over from its git directory.
+    /// A multi-repo project's checkout comes with its members.
     pub fn discover_in(path: &Path, folders: &Path) -> Result<Self, GitError> {
+        let mut repo = Self::discover_alone(path, folders)?;
+        repo.members = Self::open_members(&repo.root, folders)?;
+        Ok(repo)
+    }
+
+    /// [`Repo::discover_in`] without a checkout's members, for a member.
+    pub(crate) fn discover_alone(path: &Path, folders: &Path) -> Result<Self, GitError> {
         let not_a_repo = || GitError::NotARepository { path: path.to_owned() };
         let found = gix::discover(path).ok().and_then(|repo| {
             let root = repo.workdir()?.to_owned();
@@ -168,6 +183,7 @@ impl Repo {
             needs_git_cli_filters: Cell::new(None),
             untracked: std::cell::RefCell::default(),
             filter_stack: std::cell::RefCell::default(),
+            members: Vec::new(),
         }
     }
 
@@ -403,13 +419,21 @@ impl Repo {
     }
 
     /// A blob's size, from its header, without reading it.
+    /// A member's blob is found in its own repository.
     pub fn blob_size(&self, oid: GitOid) -> Result<u64, GitError> {
-        Ok(self.repo.find_header(object_id(oid)).map_err(GitError::gix)?.size())
+        match self.repo.find_header(object_id(oid)) {
+            Ok(header) => Ok(header.size()),
+            Err(error) => {
+                self.members.iter().find_map(|member| member.repo.blob_size(oid).ok()).ok_or_else(|| GitError::gix(error))
+            }
+        }
     }
 
     pub fn blob(&self, oid: GitOid) -> Result<Vec<u8>, GitError> {
-        let blob = self.repo.find_blob(object_id(oid)).map_err(GitError::gix)?;
-        Ok(blob.data.clone())
+        match self.repo.find_blob(object_id(oid)) {
+            Ok(blob) => Ok(blob.data.clone()),
+            Err(error) => self.members.iter().find_map(|member| member.repo.blob(oid).ok()).ok_or_else(|| GitError::gix(error)),
+        }
     }
 
     /// Files in the worktree that Silt tracks: everything git tracks that
@@ -443,8 +467,28 @@ impl Repo {
         *self.untracked.borrow_mut() = walks.0;
     }
 
-    /// `worktree_files_under`, with what each file's `stat` found.
+    /// `worktree_files_under`, with what each file's `stat` found. In a
+    /// multi-repo project's checkout, a member's files are listed by its
+    /// own repository, and the checkout's own leave the members' folders out.
     pub fn worktree_listing_under(&self, dir: &str) -> Result<Vec<ListedFile>, GitError> {
+        if self.members.is_empty() {
+            return self.own_listing_under(dir);
+        }
+        if let Some((member, inside)) = self.member_of(dir) {
+            return member_listing(member, &inside);
+        }
+        let mut listed: Vec<ListedFile> =
+            self.own_listing_under(dir)?.into_iter().filter(|file| self.is_own(&file.path)).collect();
+        if dir.is_empty() {
+            for member in &self.members {
+                listed.extend(member_listing(member, &member.repo_path(""))?);
+            }
+            listed.sort_unstable_by(|one, other| one.path.cmp(&other.path));
+        }
+        Ok(listed)
+    }
+
+    fn own_listing_under(&self, dir: &str) -> Result<Vec<ListedFile>, GitError> {
         // Only a whole worktree's walk is kept: below a directory, a rule
         // from one above it may have changed unseen. A walk not kept is
         // git's, which takes about half as long as one in process, cold.
@@ -507,6 +551,15 @@ impl Repo {
     /// other tracked file there equals `HEAD`'s, unread. The index isn't
     /// written, as a `git status` the person runs may be at work on it.
     pub fn differing_from_head(&self) -> Result<HashSet<String>, GitError> {
+        let mut differing = self.own_differing_from_head()?;
+        differing.retain(|path| self.is_own(path));
+        for member in &self.members {
+            differing.extend(member.repo.own_differing_from_head()?.iter().filter_map(|path| member.checkout_path(path)));
+        }
+        Ok(differing)
+    }
+
+    fn own_differing_from_head(&self) -> Result<HashSet<String>, GitError> {
         let output = self.git(
             &[
                 "--no-optional-locks",
@@ -535,6 +588,26 @@ impl Repo {
     /// Which of `paths` git ignores. Tracked files are never ignored, even
     /// when they match an ignore rule, so only the others are asked about.
     pub fn ignored(&self, paths: &[String]) -> Result<HashSet<String>, GitError> {
+        if self.members.is_empty() {
+            return self.own_ignored(paths);
+        }
+        let own: Vec<String> = paths.iter().filter(|path| self.is_own(path)).cloned().collect();
+        let mut ignored = self.own_ignored(&own)?;
+        for member in &self.members {
+            let theirs: Vec<String> = paths
+                .iter()
+                .filter_map(|path| {
+                    self.member_of(path).filter(|(of, _)| std::ptr::eq(*of, member)).map(|(_, inside)| inside.into_owned())
+                })
+                .collect();
+            if !theirs.is_empty() {
+                ignored.extend(member.repo.own_ignored(&theirs)?.iter().filter_map(|path| member.checkout_path(path)));
+            }
+        }
+        Ok(ignored)
+    }
+
+    fn own_ignored(&self, paths: &[String]) -> Result<HashSet<String>, GitError> {
         let index = self.repo.index_or_empty().map_err(GitError::gix)?;
         let untracked: Vec<&String> =
             paths.iter().filter(|path| index.entry_by_path(path.as_bytes().as_bstr()).is_none()).collect();
@@ -589,9 +662,34 @@ impl Repo {
         Ok(Filters::new(pipeline, index, &self.root, self.repo.common_dir(), self.location(), use_git_cli))
     }
 
+    /// The filters for `path`, a path in the checkout, and the path they
+    /// take it by: its member's, in a multi-repo project's checkout.
+    pub fn filters_for<'a>(&self, path: &'a str) -> Result<(Filters<'_>, std::borrow::Cow<'a, str>), GitError> {
+        match self.member_of(path) {
+            Some((member, inside)) => Ok((member.repo.filters()?, inside)),
+            None => Ok((self.filters()?, std::borrow::Cow::Borrowed(path))),
+        }
+    }
+
+    /// `path`'s worktree bytes as git keeps them, through its member's
+    /// filters in a multi-repo project's checkout.
+    pub fn to_git_at(&self, path: &str, worktree: &[u8]) -> Result<Vec<u8>, GitError> {
+        let (mut filters, inside) = self.filters_for(path)?;
+        filters.to_git(&inside, worktree)
+    }
+
+    /// `path`'s clean bytes as its worktree holds them, as [`Repo::to_git_at`].
+    pub fn to_worktree_at(&self, path: &str, clean: &[u8]) -> Result<Vec<u8>, GitError> {
+        let (mut filters, inside) = self.filters_for(path)?;
+        filters.to_worktree(&inside, clean)
+    }
+
     pub fn attributes_changed(&self) {
         self.needs_git_cli_filters.set(None);
         self.filter_stack.replace(None);
+        for member in &self.members {
+            member.repo.attributes_changed();
+        }
     }
 
     fn index_info(&self) -> Option<(std::time::SystemTime, u64)> {
@@ -846,4 +944,15 @@ fn oid(id: gix::ObjectId) -> GitOid {
 
 fn object_id(oid: GitOid) -> gix::ObjectId {
     gix::ObjectId::from_bytes_or_panic(&oid.0)
+}
+
+/// A member's files as its repository lists them under `inside`, named by
+/// their path in the checkout.
+fn member_listing(member: &MemberRepo, inside: &str) -> Result<Vec<ListedFile>, GitError> {
+    Ok(member
+        .repo
+        .own_listing_under(inside)?
+        .into_iter()
+        .filter_map(|file| Some(ListedFile { path: member.checkout_path(&file.path)?, ..file }))
+        .collect())
 }

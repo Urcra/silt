@@ -121,10 +121,10 @@ impl Core {
             })
         };
         Ok(match view {
-            Some(FileView::Text(text)) => Ok(repo.filters()?.to_worktree(path, text.as_bytes())?),
-            Some(FileView::GitText(oid)) => Ok(repo.filters()?.to_worktree(path, &repo.blob(oid)?)?),
+            Some(FileView::Text(text)) => Ok(repo.to_worktree_at(path, text.as_bytes())?),
+            Some(FileView::GitText(oid)) => Ok(repo.to_worktree_at(path, &repo.blob(oid)?)?),
             Some(FileView::TextBlob(hash)) => match fetched(hash, self.blob(family_id, hash).await) {
-                Ok(text) => Ok(repo.filters()?.to_worktree(path, &text)?),
+                Ok(text) => Ok(repo.to_worktree_at(path, &text)?),
                 Err(left) => Err(left),
             },
             Some(FileView::Blob(hash)) => fetched(hash, self.blob(family_id, hash).await),

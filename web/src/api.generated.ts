@@ -872,7 +872,11 @@ sent: boolean, location: CommentLocation,
  */
 replies: Array<ReplyView>, };
 
-export type CommitView = { commit: string, subject: string | null, branch: string | null, turn: number | null, time_ms: number, };
+export type CommitView = { commit: string, subject: string | null, branch: string | null, turn: number | null, time_ms: number, 
+/**
+ * The member of a multi-repo project whose repository has it (ADR 0225).
+ */
+member: string | null, };
 
 export type DiffStat = { 
 /**
