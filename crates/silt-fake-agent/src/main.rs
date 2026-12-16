@@ -22,7 +22,8 @@
 //! makes it take only a while after it's asked for (see `settle`).
 //! `Long` runs a command a steer can be added to while it runs, with
 //! `FAKE_ACP_STEERING`, or, over v2, a prompt waits for it to end, with
-//! `FAKE_ACP_PROMPT_QUEUEING` (see `steering`).
+//! `FAKE_ACP_PROMPT_QUEUEING` (see `steering`). With `FAKE_ACP_COPILOT` it
+//! is Copilot as recorded, for prompts saying `Copilot` (see `copilot`).
 //! It speaks ACP v1, as Copilot does, answering a client that asks for v2
 //! with v1; with `FAKE_ACP_V2` it speaks v2 instead, as Claude's adapter
 //! does (see `v2`). With `FAKE_ACP_SIGN_IN` naming a file, it needs a sign-in
@@ -34,6 +35,7 @@
 //! `FAKE_ACP_SIGN_IN_BY_AGENT` too, it lists only a sign-in it runs itself,
 //! which fails as Antigravity's does with no browser to open.
 
+mod copilot;
 mod mcp;
 mod steering;
 mod v2;
@@ -193,6 +195,7 @@ async fn agent() -> Result<()> {
         )
         .on_receive_request(
             async move |initialize: InitializeRequest, responder, _connection| {
+                copilot::asked(&initialize);
                 // As Antigravity's `agy acp` does, it may list its terminal
                 // sign-in only to a client that says, in v1, it runs one.
                 let asked = serde_json::to_value(&initialize)
@@ -210,7 +213,7 @@ async fn agent() -> Result<()> {
                             .load_session(true)
                             .prompt_capabilities(PromptCapabilities::new().image(has_modes()).embedded_context(has_modes())),
                     )
-                    .agent_info(Implementation::new("fake-agent", "1.0"))
+                    .agent_info(Implementation::new(if copilot::on() { "Copilot" } else { "fake-agent" }, "1.0"))
                     .auth_methods(serde_json::from_value(methods).map_err(agent_client_protocol::Error::into_internal_error)?);
                 response.meta = steering::meta().and_then(|meta| meta.as_object().cloned());
                 responder.respond(response)
@@ -343,6 +346,9 @@ async fn agent() -> Result<()> {
                     };
                     if std::env::var_os("FAKE_ACP_CRASH").is_some() {
                         std::process::exit(9);
+                    }
+                    if copilot::takes(&prompt) {
+                        return copilot::prompt(&worker, &session, &prompt, responder).await;
                     }
                     notify(&worker, &session, SessionUpdate::AgentThoughtChunk(text("Thinking about the prompt.")))?;
                     notify(&worker, &session, SessionUpdate::UsageUpdate(UsageUpdate::new(53_000, 200_000)))?;
