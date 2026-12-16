@@ -99,8 +99,17 @@ version. silt_artifact_read gives back a version's source, to revise it after a 
 /// agent then hears (ADR 0090), asking another agent (ADR 0120), and asking
 /// the person to allow a call Auto refused (ADR 0132), and proposing an
 /// MCP server (ADR 0224).
-pub const WRITING_TOOLS: &[&str] =
-    &["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_escalate", "silt_research", "silt_cloud", "silt_cloud_send", MCP_ADD];
+pub const WRITING_TOOLS: &[&str] = &[
+    "silt_message",
+    "silt_ask",
+    "silt_ask_stop",
+    "silt_ask_take",
+    "silt_escalate",
+    "silt_research",
+    "silt_cloud",
+    "silt_cloud_send",
+    MCP_ADD,
+];
 
 /// The tool an agent proposes an MCP server with (ADR 0224); only a run
 /// Silt started, with its token, gets it.
