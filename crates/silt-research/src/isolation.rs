@@ -30,6 +30,8 @@ pub struct IsolationInput {
     pub local_only: bool,
     pub offline: bool,
     pub has_repo: bool,
+    /// The thread's folder holds files of the person's and is no repository: a chat's.
+    pub has_attachments: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +46,11 @@ pub struct PartitionedTask {
 
 /// Partitions approved sub-questions into strictly isolated worker tasks:
 /// - In `local_only` or `offline` mode, `Web` is stripped automatically.
-/// - Any sub-question requesting both `Web` and local/private sources (`Repo`,
-///   `Attachments`, `PastReports`, `Plugins`) is split into two independent
+/// - Any sub-question requesting both `Web` and the person's files (`Repo`, or
+///   `Attachments` where the thread has some) is split into two independent
 ///   tasks so public webpages never share a context/sandbox with private files.
+/// - `PastReports` and `Plugins` make no task of their own: no worker reads
+///   them, so a task for them would be an agent with nothing to read.
 /// - Web tasks run in Silt's sandbox. Where there is none, they run outside it
 ///   only when the person allowed it and nothing requires the sandbox; else
 ///   this returns [`IsolationError::SandboxRequiredForWeb`] or
@@ -70,8 +74,8 @@ pub fn partition_sub_questions(
                     }
                 }
                 SourceScope::Repo if input.has_repo => local.push(scope),
-                SourceScope::Repo => {}
-                other => local.push(other),
+                SourceScope::Attachments if input.has_attachments => local.push(scope),
+                SourceScope::Repo | SourceScope::Attachments | SourceScope::PastReports | SourceScope::Plugins => {}
             }
         }
         // If no sources remained after filtering, fall back to whichever class is legal.

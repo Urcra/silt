@@ -1005,13 +1005,13 @@ pub fn acp_computer(
 }
 
 /// The format of Silt's computer tools, when `run` gets them, and the most
-/// it may reach. Only Linux has a virtual desktop so far; macOS has only
-/// the person's own.
+/// it may reach. Only Linux has a virtual desktop so far; macOS and Windows
+/// have only the person's own.
 pub fn computer_profile(run: silt_workspace::RunComputer) -> Option<(silt_workspace::ComputerProfile, silt_workspace::Desktop)> {
     match run {
         silt_workspace::RunComputer::Silt { profile, most } if cfg!(target_os = "linux") => Some((profile, most)),
         silt_workspace::RunComputer::Silt { profile, most: most @ silt_workspace::Desktop::Host }
-            if cfg!(target_os = "macos") =>
+            if cfg!(any(target_os = "macos", windows)) =>
         {
             Some((profile, most))
         }

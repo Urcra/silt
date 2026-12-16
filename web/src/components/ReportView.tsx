@@ -281,7 +281,7 @@ export function ReportView({
               label="Create from report"
               align="right"
               trigger={
-                <span className="inline-flex h-7 items-center gap-1 rounded-sm bg-accent px-2.5 text-xs font-medium text-accent-on hover:opacity-90 max-md:min-h-10">
+                <span className="inline-flex h-7 items-center gap-1 rounded-sm bg-accent px-2.5 text-xs font-medium text-on-accent hover:opacity-90 max-md:min-h-10">
                   Create
                   <Icon name="chevronDown" className="h-3 w-3" />
                 </span>

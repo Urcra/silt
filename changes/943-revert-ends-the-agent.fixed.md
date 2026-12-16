@@ -1,0 +1,1 @@
+- Reverting a thread stops its agent once its turn has ended, so the next prompt starts it on a fresh session without the rewound turns, rather than leaving the agent on its old context (which could keep it failing, as an Antigravity thread past its media limit did). A revert is refused again while an agent works in the thread.

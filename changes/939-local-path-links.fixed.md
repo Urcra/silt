@@ -1,0 +1,1 @@
+- A link in a reply to a file by a Windows path (`C:\Users\…`), a `file:` URL or a `~/…` path opens the file beside the conversation, on Windows, macOS and Linux, rather than leading to the new thread page.
