@@ -94,6 +94,8 @@ import { runsOfThread, useResearchRuns } from '../research'
 import { Avatar, Button, Counts, Dot, Icon, Input, Kbd, KeyValue, Popover, Skeleton, Tabs, buttonClass, cx, toast } from '../ui'
 import { AgentDock, AgentTail, EscalationCard, PermissionCard, PlanCard, SignInCard } from './Agent'
 import { AccessPanel, Approvals } from './Sandbox'
+import { McpMissing, McpProposals, ProposedServerStep } from './McpProposals'
+import { proposedInCall } from '../mcpProposals'
 import { CommentThread } from './CommentThread'
 import { CopyLink } from './CopyLink'
 import { DiffPanel } from './DiffPanel'
@@ -556,6 +558,7 @@ function StepCard({ step, ...props }: EntryProps & { step: ToolStep }) {
   const call = step.call!
   const asked = askOfCall(call)
   if (asked) return <AskCard step={step} thread={props.thread} asked={asked} />
+  if (proposedInCall(call)) return <ProposedServerStep step={step} thread={props.thread} />
   if (proposedPlan(call)) return <ProposedPlan step={step} />
   if (kindOf(call) === 'question') return <QuestionCard step={step} />
   if (tasked(step, tasks)) {
@@ -1223,7 +1226,9 @@ function decided(piece: Piece): boolean {
   return (
     piece.kind === 'step' &&
     Boolean(piece.step.call) &&
-    (kindOf(piece.step.call!) === 'question' || Boolean(proposedPlan(piece.step.call!)))
+    (kindOf(piece.step.call!) === 'question' ||
+      Boolean(proposedPlan(piece.step.call!)) ||
+      proposedInCall(piece.step.call!) !== null)
   )
 }
 
@@ -2695,6 +2700,7 @@ function ThreadBody({
                                   <CloudSession thread={summary} />
                                 </div>
                               )}
+                              <McpMissing thread={thread} />
                               <HistoryList
                                 thread={thread}
                                 rows={rows}
@@ -2739,6 +2745,11 @@ function ThreadBody({
                                   />
                                 ))}
                                 <Approvals thread={thread} />
+                                <McpProposals
+                                  thread={thread}
+                                  first={!agent?.permissions.length && !agent?.escalations?.length}
+                                  restarts={Boolean(agent)}
+                                />
                                 {agent?.state === 'awaiting_input' && (
                                   <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
                                 )}
