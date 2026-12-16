@@ -150,6 +150,20 @@ pub fn tasks_ended(lines: &str) -> Vec<Task> {
     ended
 }
 
+/// The compactions `lines` of a Claude Code transcript record, in order:
+/// its boundary, then the summary it kept.
+pub fn compactions(lines: &str) -> Vec<Option<String>> {
+    lines
+        .lines()
+        .filter(|line| line.contains("compact_boundary") || line.contains("isCompactSummary"))
+        .flat_map(normalize)
+        .filter_map(|entry| match entry {
+            Entry::Compaction { summary } => Some(summary),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The task notification a transcript line queues for the agent. The end of
 /// a subagent's own task is queued in the main transcript, but told in the
 /// subagent's.
@@ -1208,6 +1222,18 @@ mod tests {
         assert_eq!(transcript_in(config.path(), cwd, "s2"), Some(own), "its own project's first");
         assert_eq!(transcript_in(config.path(), cwd, "s3"), None);
         assert_eq!(transcript_in(config.path(), cwd, "../s1"), None);
+    }
+
+    #[test]
+    fn compactions_are_found_among_a_transcript_s_lines() {
+        let lines = [
+            r#"{"type":"user","message":{"role":"user","content":"compact_boundary is a word here"}}"#,
+            r#"{"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}"#,
+            r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"We were fixing the lexer."}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#,
+        ]
+        .join("\n");
+        assert_eq!(compactions(&lines), [None, Some("We were fixing the lexer.".to_owned())]);
     }
 
     #[test]

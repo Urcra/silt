@@ -286,6 +286,12 @@ fn subagent_labels(title: &str, kind: Option<&str>, input: Value) -> Value {
     json!({"title": input["subagent_type"], "role": input["description"], "prompt": input["prompt"]})
 }
 
+/// The agent compacted its context, with the summary it kept where it
+/// says: ACP has no update for it, so it's read from the agent's own log.
+pub fn compaction(summary: Option<&str>) -> String {
+    json!({"t": "compaction", "summary": summary}).to_string()
+}
+
 pub fn stop(reason: &str) -> String {
     json!({"t": "stop", "reason": reason}).to_string()
 }
@@ -365,6 +371,10 @@ pub fn read_line(line: &str) -> Read {
             judge: record["judge"].as_str().map(str::to_owned),
             ms: record["ms"].as_i64(),
         })),
+        "compaction" => {
+            let summary = record["summary"].as_str().filter(|summary| !summary.is_empty()).map(str::to_owned);
+            read.entries.push(Entry::Compaction { summary });
+        }
         "stop" => {
             read.marks.push(Mark::Stopped);
             read.entries.push(Entry::Other { kind: "stop".into() });
@@ -699,5 +709,15 @@ mod tests {
         );
         let ended = read_line(&task("t3", None, None, "failed"));
         assert!(matches!(&ended.entries[0], Entry::Task(Task { id, status: TaskStatus::Failed, side: None, .. }) if id == "t3"));
+    }
+
+    #[test]
+    fn a_compaction_is_read_with_its_summary_where_it_has_one() {
+        assert_eq!(
+            read_line(&compaction(Some("We were fixing the lexer."))).entries,
+            [Entry::Compaction { summary: Some("We were fixing the lexer.".into()) }]
+        );
+        assert_eq!(read_line(&compaction(None)).entries, [Entry::Compaction { summary: None }]);
+        assert_eq!(read_line(&compaction(Some(""))).entries, [Entry::Compaction { summary: None }]);
     }
 }

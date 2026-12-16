@@ -72,6 +72,36 @@ fn rollouts_from(home: &Path, from: &[&str]) -> Vec<PathBuf> {
     found
 }
 
+/// The rollout of session `session` in `cwd`'s Codex home; with `since_ms`,
+/// only among the days from then on, which is cheaper.
+pub fn rollout_of(cwd: &Path, session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
+    rollout_in(&home_in(cwd)?, session, since_ms)
+}
+
+pub(crate) fn rollout_in(home: &Path, session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
+    if !crate::is_safe_id(session) {
+        return None;
+    }
+    let rollouts = match since_ms {
+        Some(since_ms) => rollouts_since(home, since_ms),
+        None => rollouts(home),
+    };
+    rollouts.into_iter().find(|path| rollout_id(path).as_deref() == Some(session))
+}
+
+/// The compactions `lines` of a rollout record, each with the summary kept.
+pub fn compactions(lines: &str) -> Vec<Option<String>> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"compacted\""))
+        .flat_map(|line| read_line(line).entries)
+        .filter_map(|entry| match entry {
+            Entry::Compaction { summary } => Some(summary),
+            _ => None,
+        })
+        .collect()
+}
+
 fn rollout_id(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_string_lossy().into_owned();
     // A reverted thread's rollout is `…-<thread>_<rollout>`.
@@ -999,5 +1029,27 @@ mod tests {
         tasks_of(&mut reader, call("wait_agent", "w2", json!({"targets": ["kid-1"]})));
         let failed = tasks_of(&mut reader, output("w2", json!({"status": {"kid-1": {"errored": "boom"}}, "timed_out": false})));
         assert_eq!(failed[0].status, TaskStatus::Failed);
+    }
+
+    #[test]
+    fn a_session_s_rollout_is_found_by_its_id_and_its_compactions_read() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let id = "019b1c2d-3e4f-7a5b-8c6d-7e8f9a0b1c2d";
+        let day = home.path().join("sessions/2026/12/14");
+        fs::create_dir_all(&day).unwrap();
+        let rollout = day.join(format!("rollout-2026-12-14T10-00-00-{id}.jsonl"));
+        fs::write(&rollout, "").unwrap();
+        fs::write(day.join("rollout-2026-12-14T09-00-00-019b1c2d-3e4f-7a5b-8c6d-000000000000.jsonl"), "").unwrap();
+        assert_eq!(rollout_in(home.path(), id, None), Some(rollout.clone()));
+        assert_eq!(rollout_in(home.path(), id, Some(1_797_206_400_000)), Some(rollout), "2026-12-13 on");
+        assert_eq!(rollout_in(home.path(), id, Some(1_799_884_800_000)), None, "only from 2027-01-13");
+        assert_eq!(rollout_in(home.path(), "../x", None), None);
+
+        let lines = [
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"compacted?"}]}}"#,
+            r#"{"timestamp":"t","type":"compacted","payload":{"message":"We listed files."}}"#,
+        ]
+        .join("\n");
+        assert_eq!(compactions(&lines), [Some("We listed files.".to_owned())]);
     }
 }
