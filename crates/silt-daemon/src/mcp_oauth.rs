@@ -1305,7 +1305,7 @@ mod tests {
     fn signing_in(dir: &Path) -> (Arc<Memory>, Clients) {
         let vault = Arc::new(Memory::default());
         let oauth = OAuth::with_vault(dir, broadcast::channel(16).0, Arc::clone(&vault) as Arc<dyn Vault>);
-        (vault, Clients::new(oauth))
+        (vault, Clients::new(dir, oauth))
     }
 
     fn server(url: &str, client_id: Option<&str>) -> McpServer {

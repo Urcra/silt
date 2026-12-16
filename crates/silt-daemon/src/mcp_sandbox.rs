@@ -209,7 +209,10 @@ mod tests {
             sandboxed: true,
             ..McpServer::default()
         };
-        let clients = crate::mcp_servers::Clients::new(data.path());
+        let clients = crate::mcp_servers::Clients::new(
+            data.path(),
+            crate::mcp_oauth::OAuth::new(data.path(), tokio::sync::broadcast::channel(16).0),
+        );
 
         let tools = clients.tools(&server).await.expect("listed");
         assert_eq!(tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["peek"]);
