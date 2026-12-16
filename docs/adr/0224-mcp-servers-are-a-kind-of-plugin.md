@@ -2,7 +2,7 @@
 
 - Status: proposed
 - Date: 2026-12-16
-- Amends: [ADR 0104](0104-one-plugin-model.md) (plugins get kinds; Local MCP and Remote MCP hold several servers, sign in with OAuth and give their tools under their own names), [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md) (an MCP server plugin reaches unsandboxed runs too), [ADR 0080](0080-a-page-calls-mcp-servers.md) (page connectors become MCP server plugins)
+- Amends: [ADR 0104](0104-one-plugin-model.md) (plugins get kinds; Local MCP and Remote MCP hold several servers, sign in with OAuth and give their tools under their own names; a local server may run outside a sandbox, as the person), [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md) (an MCP server plugin reaches unsandboxed runs too), [ADR 0080](0080-a-page-calls-mcp-servers.md) (page connectors become MCP server plugins)
 - Builds on: [ADR 0065](0065-workspaces.md), [ADR 0102](0102-agents-ask-for-folders.md), [ADR 0161](0161-computer-use.md)
 
 ## Context
@@ -42,6 +42,19 @@ Settings › Plugins shows one tab per kind, MCP servers first. The kinds reach 
 
 Adding a server doesn't install anything: the plugin is shipped once, and a server is a set of its settings.
 
+**A local server runs in its own sandbox, or as the person.** Local MCP asks where each server runs:
+- **In its own sandbox,** the default where Silt has one (ADR 0104's `mcp-process`):
+  - its own folder;
+  - a network only to the hosts it's given, through the gateway;
+  - no other file of the person's.
+- **As you, outside the sandbox.** The person chooses this for each server. The server runs as an unsandboxed agent does:
+  - **What it reaches:** the person's files, their network and the machine's loopback. That's what a server driving a running app needs: Blender's or Unreal Engine's MCP server talks to the editor on `localhost`, which a sandbox always blocks.
+  - **Its environment:** only the variables every program needs, and those the person names for it, as page connectors' servers get today.
+  - **How it's marked:** "Runs as you" wherever the server shows, and its calls are opaque (ADR 0104).
+  - **Where it's the only choice:** on Windows, and wherever else Silt has no sandbox. There it's marked so, rather than refused.
+- **Its tools still go through Silt.** Each call is asked until its tool is allowed, even from an unsandboxed agent. A sandboxed agent may call such a server too: the person chose to let its workspace reach it.
+- **Rules can refuse it.** A workspace's rules and an org's policy can refuse local servers that run as the person (`refuse` takes `local-mcp-as-you`), and the server is then off there.
+
 **Agents see a server's tools by their own names.**
 - A run gets one stdio entry per server in its MCP configuration, `silt mcp --server <name>`, beside `silt` and `computer` (ADR 0161). Its tools read as `mcp__elevenlabs__creative_generate_in_flow`, with the server's own descriptions and schemas.
 - The entry is a proxy to the daemon. Each call goes through the plugin host, its rules and its approvals, and leaves through the gateway, which adds the credential (ADR 0104).
@@ -49,10 +62,10 @@ Adding a server doesn't install anything: the plugin is shipped once, and a serv
 
 **Silt signs in.** A Remote MCP server may take OAuth instead of a token. Silt runs MCP's authorization flow from the daemon:
 1. **Discovery.** The server's 401 names its protected resource metadata, which names its authorization server.
-2. **The client.**
-   - Silt is one OAuth client for every install, described by a client ID metadata document published on Silt's site.
-   - Where the authorization server doesn't take those, Silt registers itself dynamically.
-   - Failing both, the person pastes a client ID the service gave them.
+2. **The client.** An authorization server only lets in a client it knows. Silt tries three ways to become one, in order:
+   - **A client ID metadata document.** The client ID is an HTTPS address, and the authorization server fetches the JSON there: the client's name and the addresses it may redirect to. Every install of Silt shares one such document, a file in this repository published by GitHub Pages at a fixed address. It names Silt and allows only loopback redirects, so no secret is in it, and nobody can sign in through it to anything but their own machine. A fork or an org can publish its own and point Silt at it in Settings. ElevenLabs takes only this way.
+   - **Dynamic registration,** where the authorization server offers it: Silt registers itself on this machine and keeps the client ID it gets.
+   - **A client ID the person pastes,** given to them by the service.
 3. **Signing in.**
    - PKCE, with the redirect back to the daemon on loopback.
    - The UI opens the authorization page in the browser: the desktop app in the system browser, the web UI in a new tab.
@@ -65,7 +78,7 @@ A token pasted into the keyring stays as it is today, for servers that take one.
 **Adding a server.**
 - **In Settings › Plugins › MCP servers › Add a server:**
   1. The person pastes a URL or a command.
-  2. Silt probes it: for a URL, whether it answers, needs a token or needs signing in.
+  2. Silt probes it: for a URL, whether it answers, needs a token or needs signing in; for a command, it asks where the server runs.
   3. Silt asks for the token, or signs in, as the server needs.
   4. It lists the server's tools.
   5. The person picks the workspaces it's on in.
@@ -97,9 +110,13 @@ A token pasted into the keyring stays as it is today, for servers that take one.
 - **Any agent on any system gets an MCP server the same way**, Windows included, and signs in once in Silt rather than once per CLI.
 - **A token never reaches an agent,** sandboxed or not. Even an unsandboxed agent can't read a sign-in Silt holds.
 - **Silt is an OAuth client.**
-  - It publishes a client ID metadata document on its site, and keeps refresh tokens in the keyring.
+  - It publishes a client ID metadata document with GitHub Pages, and keeps refresh tokens in the keyring.
+  - Moving that document breaks sign-ins already made with it, so its address stays fixed.
   - A service that accepts neither those documents nor dynamic registration needs a client ID from the person.
 - **Every call to an MCP server runs through the daemon.** A slow server holds the call, not the daemon's turn: calls run outside the core, as plugin calls do.
-- **Local MCP still needs Silt's sandbox,** so a local server can't be added on Windows yet. Remote servers can. Running a local server on Windows is later work.
-- **Page connectors' local servers now run in Local MCP's sandbox,** reaching only the hosts they're given. One that relied on reaching more needs its hosts set after the migration.
+- **A local server that runs as the person is as trusted as the agent outside the sandbox.**
+  - It can read and send anything the person can. Silt only decides which agents reach its tools, and asks before each call.
+  - **Amends ADR 0104:** a plugin's process no longer always runs in a sandbox, so an org that wants that refuses `local-mcp-as-you`.
+  - It's what makes Blender, Unreal Engine and other apps on the machine reachable, and local servers on Windows at all.
+- **Page connectors' local servers keep running as the person,** as they do today: the migration marks them "Runs as you", and the person can move each into its own sandbox.
 - **`sandbox-extension` is a manifest's default kind,** so the plugins out there keep working as they are.
