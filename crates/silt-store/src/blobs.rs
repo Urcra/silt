@@ -1895,7 +1895,10 @@ mod tests {
         // Raw and compressed alike.
         for bytes in [b"named by a delta on its way".to_vec(), text(FRAME + 7)] {
             let hash = blobs.put(&bytes).await.expect("put");
-            let before = SystemTime::now() - std::time::Duration::from_secs(1);
+            // Halfway between a blob aged a minute and one touched now, so a
+            // clock stepping back a few seconds, as WSL's does under load,
+            // doesn't make a touch look old.
+            let before = SystemTime::now() - std::time::Duration::from_secs(30);
 
             // Stored while the sweep has it aside: written again, and the
             // sweep removes only its own copy.

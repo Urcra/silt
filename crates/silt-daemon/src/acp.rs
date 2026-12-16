@@ -142,6 +142,9 @@ pub(crate) struct AcpRun {
     /// An agent that doesn't say when it works went on by itself: it works
     /// until it has been quiet a while, as nothing else says it stopped.
     own_turn: bool,
+    /// The agent says when all it took up is done, as Copilot: a turn of
+    /// its own ends then, and a pause in it doesn't end it.
+    settles: bool,
     /// When the agent last said something.
     said_at: Option<Instant>,
     /// How many entries the history had when what `text` or `thought` holds
@@ -212,6 +215,10 @@ struct Background {
 /// is quiet, with no tool call running and nothing asked, before its turn
 /// is taken to have ended. Copilot and Claude pause 2–4s between steps.
 const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
+
+/// [`OWN_TURN_QUIET`] for an agent that says when it is done, should it
+/// never say so: a model's answer can take this long to begin.
+const OWN_TURN_SILENT: Duration = Duration::from_secs(120);
 
 /// How often, and how long after it started, a command an agent that won't
 /// say when it ends left in the background is looked for among its
@@ -1051,6 +1058,7 @@ impl Core {
                 guiding: None,
                 reports_work: false,
                 own_turn: false,
+                settles: false,
                 said_at: None,
                 said_after: None,
                 status_told_at: None,
@@ -2263,6 +2271,12 @@ impl Core {
                 }
                 self.hand_over_reports(thread).await?;
             }
+            AcpEvent::Agent(silt_acp::Event::Settled) => {
+                run.settles = true;
+                if run.own_turn {
+                    self.end_own_turn(thread).await;
+                }
+            }
             AcpEvent::Agent(silt_acp::Event::Failed(error)) => run.error = Some(crate::protocol::error_chain(&*error)),
             AcpEvent::Agent(silt_acp::Event::Milestone(_)) => {}
             AcpEvent::Agent(silt_acp::Event::Exited) => {
@@ -2445,6 +2459,14 @@ impl Core {
                     if news.status != "running" && run.read_ended.contains(&id) {
                         return Ok(());
                     }
+                    // Silt saw its process end before the agent said so:
+                    // only how it ended is news.
+                    let seen_ended = news.kind.as_deref() == Some("background")
+                        && news.status != "running"
+                        && news.id.as_ref().is_some_and(|task| !run.background.contains_key(task));
+                    if seen_ended && news.status == "completed" {
+                        return Ok(());
+                    }
                     track_background(run, &id, &news, None);
                     if news.kind.as_deref() == Some("subagent") {
                         if news.status == "running" {
@@ -2454,7 +2476,7 @@ impl Core {
                         }
                     }
                     // Between turns, what ended is what the agent will likely go on about.
-                    if news.status != "running" && run.state == AgentState::Idle {
+                    if news.status != "running" && run.state == AgentState::Idle && !seen_ended {
                         let label = run.labels.get(&id).cloned();
                         run.woke_by.push(ended(news.kind.as_deref(), label.as_deref(), &news.status));
                     }
@@ -2536,21 +2558,29 @@ impl Core {
                     && run.calls_running.is_empty()
                     && run.asking.is_empty()
                     && run.questions.is_empty()
-                    && run.said_at.is_some_and(|said| said.elapsed() >= OWN_TURN_QUIET)
+                    && run
+                        .said_at
+                        .is_some_and(|said| said.elapsed() >= if run.settles { OWN_TURN_SILENT } else { OWN_TURN_QUIET })
             })
             .map(|(thread, _)| *thread)
             .collect();
         for thread in quiet {
-            if let Err(error) = self.own_turn_ended(thread).await {
-                warn!(%error, "could not record the end of the agent's turn");
-            }
-            if let Some(run) = self.acp.get_mut(&thread).filter(|run| run.state == AgentState::Working) {
-                run.state = AgentState::Idle;
-            }
-            if let Err(error) = self.next_prompt(thread).await {
-                warn!(%error, "could not send the next prompt");
-            }
+            self.end_own_turn(thread).await;
             self.agent_changed(thread).await;
+        }
+    }
+
+    /// Ends the turn the thread's agent opened by itself, and sends what
+    /// was queued meanwhile.
+    async fn end_own_turn(&mut self, thread: ThreadId) {
+        if let Err(error) = self.own_turn_ended(thread).await {
+            warn!(%error, "could not record the end of the agent's turn");
+        }
+        if let Some(run) = self.acp.get_mut(&thread).filter(|run| run.state == AgentState::Working) {
+            run.state = AgentState::Idle;
+        }
+        if let Err(error) = self.next_prompt(thread).await {
+            warn!(%error, "could not send the next prompt");
         }
     }
 
@@ -3291,7 +3321,7 @@ async fn ask_agent(
         instructions: None,
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    let handle = silt_acp::start(start, sender);
+    let handle = silt_acp::start(start.for_agent(&info.id), sender);
     let ready = tokio::time::timeout(PROBE_WAIT, async {
         let mut probe = Probe::NothingOffered;
         while let Some(event) = receiver.recv().await {
