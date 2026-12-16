@@ -1,9 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { SILT, fixture } from './fixture'
 
-test('Settings › Plugins adds a local MCP server, sets a tool’s rule on its page and removes it (ADR 0224)', async ({
-  page,
-}) => {
+test('Settings › Plugins adds a local MCP server, sets a tool’s rule on its page and removes it (ADR 0224)', async ({ page }) => {
   const { url, thread } = fixture()
   await page.goto(url)
   await page.goto(`${new URL(url).origin}/settings/plugins`)
@@ -15,7 +13,7 @@ test('Settings › Plugins adds a local MCP server, sets a tool’s rule on its 
   const adding = page.getByRole('dialog', { name: 'Add an MCP server' })
   // Silt's own history server, run by the fixture's binary, stands in for any local server.
   await adding.getByLabel('URL or command').fill(`${SILT} mcp --thread ${thread}`)
-  await adding.getByLabel('name').fill('history')
+  await adding.getByRole('textbox', { name: 'name', exact: true }).fill('history')
   await adding.getByText('As you, outside the sandbox').click()
   await expect(adding).toContainText('It can read your files and reach anything you can')
   await adding.getByRole('button', { name: 'Start it and list its tools' }).click()
