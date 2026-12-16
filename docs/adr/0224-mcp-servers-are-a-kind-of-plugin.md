@@ -1,6 +1,6 @@
 # 0224: MCP servers are a kind of plugin, signed in to by Silt, and an agent may propose one
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-16
 - Amends: [ADR 0104](0104-one-plugin-model.md) (plugins get kinds; Local MCP and Remote MCP hold several servers, sign in with OAuth and give their tools under their own names; a local server may run outside a sandbox, as the person), [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md) (an MCP server plugin reaches unsandboxed runs too), [ADR 0080](0080-a-page-calls-mcp-servers.md) (page connectors become MCP server plugins)
 - Builds on: [ADR 0065](0065-workspaces.md), [ADR 0102](0102-agents-ask-for-folders.md), [ADR 0161](0161-computer-use.md)
