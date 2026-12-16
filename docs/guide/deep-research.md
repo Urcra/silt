@@ -3,16 +3,24 @@
 Deep research answers an open-ended question from many sources: it plans the question as sub-questions, investigates them in parallel, writes one report that cites what it read, and checks those citations. It runs on the agents you already use, with no API keys of its own. The decision behind it is [ADR 0164](https://github.com/Urcra/silt/blob/main/docs/adr/0164-deep-research.md).
 
 ## Starting a run
-In New chat, New thread or any thread, open the composer's **+** menu and pick **Deep research**. A pill shows in the composer; click it to choose:
-- the effort: **Quick**, **Standard** or **Thorough**, which sets how many workers run and whether a second agent checks the report;
-- the sources: the web, the repository, attached files and past reports;
+In New chat, New thread or any thread, open the composer's **+** menu and pick **Deep research**. A chip shows under the prompt, beside the sandbox and agent chips; click it to choose:
+- the effort: **Quick**, **Standard** or **Thorough**, which sets how many sub-questions there are and whether a second agent checks the report;
+- the sources: the web, the repository or a chat's files, and past reports;
 - whether to **Review plan first**, on by default.
 
-Then type your question and send it. From the terminal, `silt research "<question>"` does the same.
+Then type your question and send it. The chip's × makes the prompt an ordinary one again. From the terminal, `silt research "<question>"` does the same.
 
-With **Review plan first**, the run stops at its plan: you can edit, turn off or add sub-questions, change the effort, or ask for another plan, then **Start research**. Workers show in a card in the thread as they go; what you type in its steering box reaches them, **Synthesize now** writes the report with what they found so far, and **Stop** ends the run.
+The run shows as a card at the end of the thread. Its planner, workers, writer and checking agent each work in a thread of their own, so your thread holds the card and none of their prompts; **Open thread** on a worker's row shows what it did. Once the run is done the card folds to a line, and **How the run went** unfolds it.
+
+With **Review plan first**, the run stops at its plan: you can edit, turn off or add sub-questions, change the effort, or ask for another plan, then **Start research**. Workers show in the card as they go; what you type in its steering box reaches them, **Synthesize now** writes the report with what they found so far, and **Stop** ends the run.
 
 The report opens beside the conversation. Its claims link to the sources they cite, with a quote from each, and the verification pill shows how many held up.
+
+## When a run waits or fails
+- **An agent needs signing in.** The card says so, with **Sign in**, which opens the thread that waits: sign in on its card there, and the run goes on. Silt's sandbox hides the sign-in an agent keeps in its own folder, so Claude Code on a subscription asks for this the first time it runs sandboxed, as [the sandbox's page](sandbox.md#where-it-stops) says; once is enough for every run after.
+- **A worker failed.** Its row says why. **Retry** runs it again, or the card offers to write the report from what the others found.
+- **The writer failed.** **Write the report again** starts it over from what the workers found, which is kept.
+- **An agent asks for a permission.** Nobody watches a run's own threads, so what the Plan preset doesn't let through is refused and the agent goes on without it.
 
 ## Your agent's research tools
 Starting a run in a thread is how you add Deep research to it. From then on that thread's agent can start research itself (`silt_research`), follow a run (`silt_research_status`) and find past reports in the workspace (`silt_research_search`). In a thread you never added it to, the agent has none of these tools.

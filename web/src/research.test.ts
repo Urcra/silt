@@ -1,5 +1,13 @@
 import { describe, expect, test } from 'vitest'
-import { defaultDeepResearchConfig, derivativePrompt, parseReport, reportToMarkdown } from './research'
+import type { ResearchRunView } from './api'
+import {
+  defaultDeepResearchConfig,
+  derivativePrompt,
+  parseReport,
+  reportToMarkdown,
+  researchOwnThreads,
+  runsToShow,
+} from './research'
 
 const SAMPLE = JSON.stringify({
   title: 'CRDT text engines for Silt',
@@ -90,9 +98,56 @@ describe('research helpers', () => {
   })
 
   test('defaultDeepResearchConfig strips web when offline and repo in standalone chats', () => {
-    expect(defaultDeepResearchConfig(true, false).sources).toEqual(['web', 'repo', 'attachments', 'past_reports'])
+    expect(defaultDeepResearchConfig(true, false).sources).toEqual(['web', 'repo', 'past_reports'])
     expect(defaultDeepResearchConfig(false, false).sources).toEqual(['web', 'attachments', 'past_reports'])
-    expect(defaultDeepResearchConfig(true, true).sources).toEqual(['repo', 'attachments', 'past_reports'])
+    expect(defaultDeepResearchConfig(true, true).sources).toEqual(['repo', 'past_reports'])
+  })
+
+  const run = (over: Partial<ResearchRunView>): ResearchRunView => ({
+    id: 'r1',
+    thread: 't1',
+    workspace: 'default',
+    question: 'How fast is it?',
+    title: 'How fast is it?',
+    effort: 'quick',
+    sources_enabled: ['web'],
+    review_plan: true,
+    max_parallel: 2,
+    stage: 'done',
+    lead_agent: 'claude-acp',
+    lead_agent_name: 'Claude',
+    worker_agent: 'claude-acp',
+    worker_agent_name: 'Claude',
+    unisolated_web: false,
+    started_by_agent: false,
+    sandbox_required: false,
+    sandbox_available: true,
+    offline: false,
+    workers: [],
+    sources: [],
+    notes: [],
+    sandbox_blocked: false,
+    started_ms: 1_000,
+    ended_ms: 5_000,
+    ...over,
+  })
+
+  test('a run that ended shows its card until something is said after it', () => {
+    const ended = run({})
+    expect(runsToShow([ended], 4_000)).toEqual([ended])
+    expect(runsToShow([ended], 6_000)).toEqual([])
+    const waiting = run({ stage: 'awaiting_plan', ended_ms: null })
+    const going = run({ stage: 'investigating', ended_ms: null })
+    expect(runsToShow([waiting, going], 9_000)).toEqual([waiting, going])
+  })
+
+  test("a run's own threads are its workers' and its planner's, writer's and critic's", () => {
+    const worker = { id: 'w1', sub_question_id: 'q1', question: 'q', agent: 'a', agent_name: 'A', thread: 'tw' }
+    const own = researchOwnThreads([
+      run({ workers: [worker as ResearchRunView['workers'][number]], stage_threads: ['tp', 'ts'] }),
+      run({ id: 'r2' }),
+    ])
+    expect([...own].sort()).toEqual(['tp', 'ts', 'tw'])
   })
 
   test('derivativePrompt references artifact id and target kind', () => {

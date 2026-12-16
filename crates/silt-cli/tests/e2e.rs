@@ -3720,6 +3720,106 @@ fn a_steer_an_agent_refuses_waits_in_the_queue_for_the_turn_to_end() {
     }
 }
 
+/// Starts the fake agent as Copilot 1.0.126 was recorded (`FAKE_ACP_COPILOT`).
+fn start_copilot(env: &Env, api: &Api, prompt: &str) -> String {
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let vars = serde_json::json!({"FAKE_ACP_COPILOT": "1", "FAKE_ACP_STEERING": "injected"});
+    let agents = serde_json::json!([{"id": "copilot", "name": "Fake Copilot", "command": fake, "env": vars}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let started =
+        api.ok("POST", "/api/agents/start", Some(serde_json::json!({"clone": env.repo, "agent": "copilot", "prompt": prompt})));
+    started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned())
+}
+
+/// The work a thread's history says was left running: each entry's call
+/// and status, in order.
+fn left_running(api: &Api, thread: &str) -> Vec<(String, String)> {
+    history_entries(api, thread)
+        .iter()
+        .filter(|entry| entry["kind"] == "task")
+        .map(|entry| {
+            let field = |key: &str| entry["task"][key].as_str().unwrap_or_default().to_owned();
+            (field("call"), field("status"))
+        })
+        .collect()
+}
+
+/// Copilot takes a steer in the turn it runs (`_session/steering`, since
+/// 1.0.125) by moving the command it waits on to the background: the steer
+/// is the person's message there, and the command shows as running in the
+/// background until Copilot's read of it gives its exit, here a failure.
+#[test]
+fn a_steer_to_copilot_moves_its_command_to_the_background_where_it_shows_until_it_exits() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_copilot(&env, &api, "Copilot build");
+    let live = |api: &Api| api.ok("GET", &format!("/api/threads/{thread}/live"), None);
+    assert!(eventually(|| live(&api)["agent"]["steers"] == true), "{}", live(&api));
+    let running = eventually(|| serde_json::Value::Array(history_entries(&api, &thread)).to_string().contains("echo BUILT"));
+    assert!(running, "the command never started: {:?}", history_entries(&api, &thread));
+    let answer = api.ok(
+        "POST",
+        &format!("/api/threads/{thread}/agent/steer"),
+        Some(serde_json::json!({"text": "use the release profile"})),
+    );
+    assert_eq!(answer, "steering");
+    let heard = "The build exited with 3. Heard while the command ran: use the release profile";
+    let entries = settled_history(&api, &thread, heard);
+    let left = left_running(&api, &thread);
+    assert_eq!(left.first(), Some(&("build-1".to_owned(), "running".to_owned())), "{left:?}");
+    assert_eq!(left.last(), Some(&("build-1".to_owned(), "failed".to_owned())), "as its exit code says: {left:?}");
+    let all = serde_json::Value::Array(history_entries(&api, &thread)).to_string();
+    assert!(all.contains("moved to background for a new user message"), "{all}");
+    assert!(!all.contains("I interrupted"), "the turn wasn't interrupted: {all}");
+    let said = said(&entries);
+    let steer = said.iter().position(|&(kind, text)| kind == "user" && text == "use the release profile");
+    let answer = said.iter().position(|&(kind, text)| kind == "assistant" && text == heard);
+    assert!(steer.is_some() && steer < answer, "{said:?}");
+    assert_eq!(said.iter().filter(|&&(kind, _)| kind == "user").count(), 2, "one prompt and one steer: {said:?}");
+}
+
+/// Copilot's subagents in the background show as running until its
+/// session's events say each ended, with what each did inside its own
+/// call, though their calls were answered at once. A shell it detached
+/// ends when its event says so, as failed once its read gives the exit
+/// code, in a turn of its own that ends when Copilot says it is idle.
+#[test]
+fn copilot_s_background_subagents_and_detached_shell_show_until_its_events_say_they_ended() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_copilot(&env, &api, "Copilot agents");
+    settled_history(&api, &thread, "Both finished: alpha and beta.");
+    let entries = history_entries(&api, &thread);
+    let at = |text: &str| {
+        entries
+            .iter()
+            .position(|entry| entry["text"].as_str().is_some_and(|said| said.starts_with(text)))
+            .unwrap_or_else(|| panic!("no entry starts with {text:?}: {entries:?}"))
+    };
+    for (text, call) in [("echo alpha", "task-alpha"), ("It printed alpha.", "task-alpha"), ("echo beta", "task-beta")] {
+        assert_eq!(entries[at(text)]["side"], call, "{text}: {:?}", entries[at(text)]);
+    }
+    assert!(entries[at("Both finished")]["side"].is_null(), "the agent's own words");
+    let status = |call: &str, status: &str| {
+        entries
+            .iter()
+            .position(|entry| entry["task"]["call"] == call && entry["task"]["status"] == status)
+            .unwrap_or_else(|| panic!("{call} never {status}: {:?}", left_running(&api, &thread)))
+    };
+    for (call, ran) in [("task-alpha", "It printed alpha."), ("task-beta", "It printed beta.")] {
+        assert!(status(call, "running") < at(ran) && at(ran) < status(call, "completed"), "{call}: {entries:?}");
+    }
+
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": "Copilot detached"})));
+    let entries = settled_history(&api, &thread, "The detached command failed with exit code 2.");
+    let shell: Vec<String> =
+        left_running(&api, &thread).into_iter().filter(|(call, _)| call == "shell-1").map(|(_, status)| status).collect();
+    assert_eq!(shell.first().map(String::as_str), Some("running"), "{shell:?}");
+    assert_eq!(shell.last().map(String::as_str), Some("failed"), "{shell:?}");
+    let woke = said(&entries).iter().any(|&(kind, text)| kind == "wake" && text.contains("in the background"));
+    assert!(woke, "its end set the agent off: {entries:?}");
+}
+
 /// Claude Code queues a prompt sent while it works and takes it in at its
 /// next step, so Silt steers it with a prompt: it waits, shown as waiting,
 /// while the command runs, joins the same turn once the command ends, and
