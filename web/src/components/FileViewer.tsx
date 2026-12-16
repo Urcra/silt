@@ -24,6 +24,7 @@ const isMarkdown = (path: string) => /\.(md|markdown|mdx)$/i.test(path)
 export function FileViewer({
   thread,
   repo,
+  remote,
   file,
   onOpen,
   back,
@@ -32,6 +33,7 @@ export function FileViewer({
 }: {
   thread: string
   repo: string | null
+  remote: string | null
   file: FileLink
   /** Opens another file, from a link in this one. */
   onOpen: (link: FileLink) => void
@@ -68,7 +70,10 @@ export function FileViewer({
   const copyLink = () => copy(filePath(thread, path, shown.data?.at, picked ?? undefined))
   const slash = path.lastIndexOf('/')
   const text = shown.data?.text ?? null
-  const links = useMemo(() => ({ thread, repo, base: folderOf(path), open: onOpen }), [thread, repo, path, onOpen])
+  const links = useMemo(
+    () => ({ thread, repo, remote, base: folderOf(path), open: onOpen }),
+    [thread, repo, remote, path, onOpen],
+  )
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="file-viewer">

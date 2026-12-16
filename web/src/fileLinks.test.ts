@@ -107,3 +107,12 @@ test("a file's own links start from its folder", () => {
   expect(fileLinkOf('../guide/forks.md', REPO, 'docs/adr')?.path).toBe('docs/guide/forks.md')
   expect(folderOf('README.md')).toBe('')
 })
+
+test("a clone whose folder isn't named as the repository finds its own paths, and the repository's name finds others", () => {
+  const clone = '/home/ann/code/silt-copy-code'
+  const remote = 'github.com/Urcra/silt'
+  expect(fileLinkOf('/home/ann/code/silt-copy-code/docs/guide/web-ui.md', clone, '', remote)?.path).toBe('docs/guide/web-ui.md')
+  expect(fileLinkOf('/home/bob/silt/src/lib.rs', clone, '', remote)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('/home/bob/silt/src/lib.rs', null, '', remote)?.path).toBe('src/lib.rs')
+  expect(fileLinkOf('/etc/hosts', clone, '', remote)).toEqual({ path: '/etc/hosts', lines: null, outside: true })
+})
