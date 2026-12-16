@@ -7,7 +7,7 @@
 //! terminal, so it never answers agy's prompts for the person.
 
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::Launch;
 use crate::cloud::tail;
+use crate::pty::{CURSOR_AT, CursorQuestions};
 
 /// How long agy may take to start the conversation, signing in to its
 /// remote project and creating it on the way.
@@ -240,12 +241,17 @@ pub fn start(cwd: &Path, silt: &Path, project: &Project, task: &str, timeout: Du
     let mut child = pty.slave.spawn_command(command).map_err(|error| RemoteError::Run(error.to_string()))?;
     drop(pty.slave);
     let mut reader = pty.master.try_clone_reader().map_err(|error| RemoteError::Run(error.to_string()))?;
+    let mut writer = pty.master.take_writer().map_err(|error| RemoteError::Run(error.to_string()))?;
     let screen = Arc::new(Mutex::new(Vec::new()));
     let (shown, closed) = (screen.clone(), Arc::new(Mutex::new(false)));
     let ended = closed.clone();
     std::thread::spawn(move || {
         let mut buffer = [0; 4096];
+        let mut questions = CursorQuestions::default();
         while let Ok(read @ 1..) = reader.read(&mut buffer) {
+            if questions.asked(&buffer[..read]) {
+                let _ = writer.write_all(CURSOR_AT).and_then(|()| writer.flush());
+            }
             shown.lock().expect("not poisoned").extend_from_slice(&buffer[..read]);
         }
         *ended.lock().expect("not poisoned") = true;

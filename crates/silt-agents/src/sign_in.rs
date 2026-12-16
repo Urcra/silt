@@ -12,9 +12,7 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 /// How much of the terminal's last output the person can unfold.
 const TAIL_LINES: usize = 12;
 
-/// A program asking where the cursor is, and the answer: the top left.
-const CURSOR_ASKED: &[u8] = b"\x1b[6n";
-const CURSOR_AT: &[u8] = b"\x1b[1;1R";
+use crate::pty::{CURSOR_AT, CursorQuestions};
 
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -75,19 +73,14 @@ impl Login {
         let (drained, read_all) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let mut buffer = [0; 4096];
-            // The end of the last read, should a question be split across two.
-            let mut carried = Vec::new();
+            let mut questions = CursorQuestions::default();
             while let Ok(read @ 1..) = reader.read(&mut buffer) {
                 let chunk = &buffer[..read];
-                carried.extend_from_slice(chunk);
-                // Windows' console asks first, and shows nothing of the program until answered, as a terminal would.
-                if carried.windows(CURSOR_ASKED.len()).any(|window| window == CURSOR_ASKED) {
-                    carried.clear();
-                    if let Ok(mut writer) = answers.lock() {
-                        let _ = writer.write_all(CURSOR_AT).and_then(|()| writer.flush());
-                    }
+                if questions.asked(chunk)
+                    && let Ok(mut writer) = answers.lock()
+                {
+                    let _ = writer.write_all(CURSOR_AT).and_then(|()| writer.flush());
                 }
-                carried.drain(..carried.len().saturating_sub(CURSOR_ASKED.len() - 1));
                 printed(LoginEvent::Output(chunk.to_vec()));
             }
             let _ = drained.send(());

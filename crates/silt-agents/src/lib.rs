@@ -21,6 +21,7 @@ pub mod history;
 pub mod memory;
 pub mod oneshot;
 pub mod opencode;
+mod pty;
 pub mod qudiks;
 mod render;
 mod rewrite;
