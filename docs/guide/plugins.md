@@ -3,7 +3,7 @@
 A sandboxed agent holds no production keys and reaches nothing beyond its checkout but what you give it. Plugins are how it reaches the rest: more folders of this machine, GitHub, an API of yours, a test fleet over SSH, an MCP server. Each is a WebAssembly component Silt runs on this machine, outside the sandbox, with credentials the agent never sees, for the workspaces you turn it on in. [Workspaces](workspaces.md) says how a workspace sandboxes its agents and sets up Silt's own plugins; this page is about plugins themselves.
 
 ## Where plugins come from
-- **Shipped with Silt:** Folders, GitHub, GraphQL API, SSH commands, Local MCP and Remote MCP. They update with Silt.
+- **Shipped with Silt:** Folders, GitHub, GraphQL API and SSH commands. They update with Silt. The Local MCP and Remote MCP plugins became [MCP servers](#mcp-servers): one set up is moved over, with its command, hosts, URL and token, the first time Silt starts.
 - **Git:** `silt plugin add <git-url>#<tag>`, or Settings › Plugins › Add from git. Silt clones it with your own git sign-in, shows everything it gets before anything of it is built or run, and builds it offline in a sandbox that sees only the repository.
 - **A folder you're writing one in:** `silt plugin dev <folder>`, with `--watch` to build it again on every change ([Writing a plugin](writing-plugins.md)).
 - **Your org:** its policy can install plugins from git at a commit on its members' machines, on and locked in its workspaces ([Workspaces](workspaces.md#an-orgs-plugins)).
@@ -54,10 +54,12 @@ An MCP server you set up in Silt gives its tools to every agent Silt starts in t
 ```sh
 silt mcp-server add elevenlabs --url https://api.elevenlabs.io/v1/mcp --workspace Personal
 silt mcp-server add blender --workspace Personal -- uvx blender-mcp
+silt mcp-server add fetch --sandboxed --host example.com --workspace Personal -- uvx mcp-server-fetch
 silt mcp-server secret tracker Authorization < token.txt
 ```
 
 - **A local server** is the command after `--`. It runs as you, outside the sandbox, so a server that drives an app on this machine, such as Blender or Unreal Engine on `localhost`, reaches it. It gets only the environment variables every program needs, and those you name with `--env`.
+- **A local server in its own sandbox,** with `--sandboxed`, gets its own folder, `mcp-servers/<name>/` in Silt's data, as its home, sees its program read-only, and reaches no other file of yours. It has no network but to the hosts you give it with `--host`, through Silt's gateway. Silt has no sandbox on Windows yet, nor where bubblewrap can't run, so there it can't run and says so: run it as you instead. `silt mcp-server list` says where each runs.
 - **A remote server** is its Streamable HTTP URL. `silt mcp-server secret` keeps a header it needs, such as its token, in the keyring.
 - **Where it's on:** `silt mcp-server enable <name> --workspace <workspace>` and `disable`. Agents started there from then on get its tools. `silt mcp-server list` names each server and where it's on.
 - **What a call does:** a tool the server marks as only reading runs, and any other waits for your approval, in the web UI's approval card or `silt approve`, as a plugin's does. `silt mcp-server tools <name>` lists the tools with what each does, and `silt mcp-server rule <name> <tool> allow|ask|never|default` sets your own. Approving with `--grant always` allows the tool from then on.

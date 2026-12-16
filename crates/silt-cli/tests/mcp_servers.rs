@@ -51,6 +51,38 @@ fn call(tool: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn a_local_server_runs_as_you_or_in_its_own_sandbox_and_local_mcp_became_one() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let laptop = Machine::without_server(root.path(), "laptop", &origin(root.path()));
+    std::fs::create_dir_all(laptop.silt_home.join("plugins")).expect("made");
+    let local_mcp = json!([{
+        "id": "silt.local-mcp",
+        "source": {"type": "shipped"},
+        "version": "1.0.0",
+        "workspaces": ["default"],
+        "settings": {"command": "npx -y @acme/tracker", "hosts": ["api.acme.dev"]},
+    }]);
+    std::fs::write(laptop.silt_home.join("plugins/installed.json"), local_mcp.to_string()).expect("written");
+
+    laptop.silt(&["mcp-server", "add", "fetch", "--sandboxed", "--host", "example.com", "--", "uvx", "mcp-server-fetch"]);
+    laptop.silt(&["mcp-server", "add", "blender", "--", "uvx", "blender-mcp"]);
+    let listed = laptop.stdout(&["mcp-server", "list"]);
+    let line = |name: &str| listed.lines().find(|line| line.starts_with(&format!("{name}\t"))).unwrap_or_default().to_owned();
+    assert!(line("fetch").contains("\tin its own sandbox, reaching example.com\t"), "{listed}");
+    assert!(line("blender").contains("\tas you\t"), "{listed}");
+    assert!(
+        line("tracker").contains("npx -y @acme/tracker\tin its own sandbox, reaching api.acme.dev\tdefault"),
+        "Local MCP's server became one, on where it was: {listed}"
+    );
+    let plugins = std::fs::read_to_string(laptop.silt_home.join("plugins/installed.json")).expect("read");
+    assert!(!plugins.contains("silt.local-mcp"), "{plugins}");
+    assert!(
+        !laptop.run(&["mcp-server", "add", "x", "--host", "example.com", "--", "x"]).status.success(),
+        "a host is for a sandbox"
+    );
+}
+
+#[test]
 fn an_agent_gets_a_servers_tools_under_its_name_through_silt() {
     let root = tempfile::tempdir().expect("temp dir");
     let origin = origin(root.path());

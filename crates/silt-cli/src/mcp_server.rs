@@ -4,6 +4,7 @@
 
 use clap::{Subcommand, ValueEnum};
 use exn::{Exn, ResultExt as _};
+use silt_daemon::mcp_from_plugins;
 use silt_daemon::mcp_servers::{self, ConnectorTool, McpServer};
 use silt_daemon::paths;
 use silt_daemon::protocol::Request;
@@ -26,6 +27,12 @@ pub enum McpServerCommand {
         /// An environment variable a local server gets, by name; may be given more than once
         #[arg(long = "env", value_name = "NAME")]
         pass_env: Vec<String>,
+        /// Run a local server in a sandbox of its own: its own folder, and no network but to the hosts given with `--host`
+        #[arg(long, conflicts_with = "url")]
+        sandboxed: bool,
+        /// A host a sandboxed server reaches, through Silt's gateway; may be given more than once
+        #[arg(long = "host", value_name = "HOST", requires = "sandboxed")]
+        hosts: Vec<String>,
         /// A local server's command and its arguments
         #[arg(last = true, required_unless_present = "url")]
         command: Vec<String>,
@@ -79,8 +86,9 @@ fn core_error(error: silt_daemon::CoreError) -> Exn<CliError> {
 
 pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
     let data = paths::data_dir();
+    mcp_from_plugins::migrate(&data).map_err(core_error)?;
     match command {
-        McpServerCommand::Add { name, url, workspace, pass_env, command } => {
+        McpServerCommand::Add { name, url, workspace, pass_env, sandboxed, hosts, command } => {
             let mut list = mcp_servers::servers(&data);
             if list.iter().any(|server| server.name == name) {
                 return Err(fail(format!("there's an MCP server {name} already; remove it first to set it up again")));
@@ -90,10 +98,23 @@ pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
                 Some((program, args)) => (Some(program.clone()), args.to_vec()),
                 None => (None, Vec::new()),
             };
-            let server = McpServer { name: name.clone(), command, args, url, pass_env, workspaces, ..McpServer::default() };
+            let server = McpServer {
+                name: name.clone(),
+                command,
+                args,
+                url,
+                pass_env,
+                workspaces,
+                sandboxed,
+                hosts,
+                ..McpServer::default()
+            };
             list.push(server.clone());
             mcp_servers::set_servers(&data, &list).map_err(core_error)?;
             println!("{name} is set up: {}", server.target());
+            if let Some(why) = mcp_servers::unavailable(&server) {
+                println!("It can't run here: {why}.");
+            }
             if server.workspaces.is_empty() {
                 println!("Turn it on where agents should get its tools: silt mcp-server enable {name} --workspace <workspace>");
             } else {
@@ -108,7 +129,13 @@ pub fn run(command: McpServerCommand) -> Result<(), Exn<CliError>> {
             for server in list {
                 let on =
                     if server.workspaces.is_empty() { "on in no workspace".to_owned() } else { server.workspaces.join(", ") };
-                println!("{}\t{}\t{on}", server.name, server.target());
+                let runs = match (&server.url, server.sandboxed) {
+                    (Some(_), _) => "remote".to_owned(),
+                    (None, false) => "as you".to_owned(),
+                    (None, true) if server.hosts.is_empty() => "in its own sandbox".to_owned(),
+                    (None, true) => format!("in its own sandbox, reaching {}", server.hosts.join(", ")),
+                };
+                println!("{}\t{}\t{runs}\t{on}", server.name, server.target());
             }
         }
         McpServerCommand::Tools { name } => {

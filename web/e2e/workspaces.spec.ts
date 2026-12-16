@@ -345,7 +345,7 @@ test("Settings › Plugins lists the plugins here, and a plugin's page sets what
 }) => {
   await page.goto(`${new URL(fixture.ada).origin}/settings/plugins?kind=extensions${new URL(fixture.ada).hash}`)
   const plugins = page.getByRole('region', { name: 'Plugins', exact: true })
-  for (const name of ['Folders', 'GitHub', 'GraphQL API', 'SSH commands', 'Local MCP', 'Remote MCP']) {
+  for (const name of ['Folders', 'GitHub', 'GraphQL API', 'SSH commands']) {
     await expect(plugins.getByRole('link', { name, exact: true })).toBeVisible()
   }
   await expect(plugins).toContainText("Only Silt's own plugins so far")
