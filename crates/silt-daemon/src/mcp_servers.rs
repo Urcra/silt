@@ -241,6 +241,11 @@ impl McpServer {
     }
 }
 
+/// Why Silt can't run `server` on this machine, if it can't.
+pub fn unavailable(_server: &McpServer) -> Option<String> {
+    None
+}
+
 /// Whether `name` can name a server in an agent's configuration: every
 /// agent CLI takes these, and Silt's own names stay Silt's.
 pub fn agent_name_ok(name: &str) -> bool {
