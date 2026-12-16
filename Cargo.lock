@@ -7016,6 +7016,7 @@ dependencies = [
  "serde",
  "serde_json",
  "silt-acp",
+ "silt-os",
  "tempfile",
  "tokio",
  "uuid",

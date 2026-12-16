@@ -125,16 +125,8 @@ fn remote(args: Vec<String>) -> Step {
 /// Runs the status line's command with `state` on stdin, as agy does.
 fn status_line(command: &str, state: &Value) -> Step {
     use std::io::Write as _;
-    let mut shell = if cfg!(windows) {
-        let mut shell = std::process::Command::new("cmd");
-        shell.arg("/c").arg(command);
-        shell
-    } else {
-        let mut shell = std::process::Command::new("sh");
-        shell.arg("-c").arg(command);
-        shell
-    };
-    let mut child = shell.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().map_err(io)?;
+    let mut child =
+        silt_os::shell(command).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().map_err(io)?;
     child.stdin.take().expect("piped").write_all(state.to_string().as_bytes()).map_err(io)?;
     let status = child.wait().map_err(io)?;
     if status.success() { Ok(()) } else { Err(Failed(4, format!("the status line failed: {status}"))) }

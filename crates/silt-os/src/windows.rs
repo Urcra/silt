@@ -123,6 +123,12 @@ fn protect(path: &Path, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
+pub fn shell(line: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::var_os("ComSpec").unwrap_or_else(|| OsString::from("cmd.exe")));
+    command.raw_arg(format!("/d /s /c \"{line}\""));
+    command
+}
+
 pub fn make_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let metadata = fs::symlink_metadata(dir)?;

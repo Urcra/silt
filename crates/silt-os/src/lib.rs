@@ -111,6 +111,14 @@ fn windows_name(part: &str) -> bool {
     !part.ends_with(['.', ' ']) && !device
 }
 
+/// `line` run by the system's shell, as Node's `shell: true` runs a
+/// command: `sh -c` on Unix, and on Windows `cmd.exe /d /s /c "<line>"`
+/// with the line as written, since cmd.exe doesn't undo the quoting other
+/// programs' arguments get.
+pub fn shell(line: &str) -> std::process::Command {
+    imp::shell(line)
+}
+
 pub use memory::return_freed_memory;
 
 /// Drops the file's pages from the page cache where the OS lets a process
