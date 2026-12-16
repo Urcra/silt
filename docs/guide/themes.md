@@ -17,6 +17,7 @@ Your daemon keeps the pick, so the browser and the desktop app on one machine ag
 - **Yule**, light and dark: snow on pine and a forest at night, with cranberry, gold and holly beside the pine accent, and red keywords in code. It's there all year, and shows only when you pick it.
 - **Gilt**, light and dark: champagne and ink, and a midnight sky with gold, with firework colours beside the gold accent and raspberry keywords in code. Like Yule, it shows only when you pick it.
 - **Ink**, light and dark: black and white at the highest contrast, with square corners.
+- **Evangelion**, three dark themes after the EVA-UI kit: **CRT**, amber and cyan on black with scanlines, phosphor glow, plated headers and HUD icons; **Red Alert**, the same in emergency red; and **Mono**, a grey ramp on a grid. They bring their own fonts, Barlow Condensed and Share Tech Mono, or Geist and Geist Mono for Mono.
 - **Ports:** Catppuccin (Latte, Frappé, Macchiato, Mocha), Gruvbox (light and dark), Rosé Pine (Dawn, Main, Moon), Tokyo Night, Solarized (light and dark) and Nord.
 
 Each port keeps its author's palette. Where a colour reads below 4.5:1 as text, as some comment colours do, Silt moved it lighter or darker, keeping its hue. NOTICE credits each one.
@@ -113,7 +114,7 @@ A theme that brings its own fonts is a folder: `themes/<name>/theme.json`, with 
 - **Size:** at most 1 MiB a face and 4 MiB a theme, and up to 16 faces.
 - **What's left out:** a face whose file is missing, isn't a font, is too large, or sits outside the theme's `fonts/` is left out, with a warning on the theme's row. A theme that's a single `.json` file ships no fonts.
 
-Silt serves the faces to your own machine only, from `/theme-fonts/<theme>/<file>`. `silt theme new --from` and **Duplicate to edit** copy a folder theme's fonts with it, and `silt theme check` takes the folder.
+Silt serves the faces to your own machine only, from `/theme-fonts/<theme>/<file>`. `silt theme new --from` and **Duplicate to edit** copy a theme's fonts with it, a bundled theme's included, and `silt theme check` takes the folder.
 
 **Silt shows your edits as you save.** Pick your theme, keep Silt open beside your editor, and each save restyles the page. A mistake in the file is shown on the theme's row in Settings and in `silt theme list`; the rest of the file still loads, and a theme missing `bg`, `fg-1` or `accent` is left out.
 
@@ -180,6 +181,7 @@ Bundled themes are in `crates/silt-theme/themes/`. A new one needs these:
 - it must pass `silt theme check` and read without a warning;
 - it must be written as Silt writes it (`silt theme check --fix-contrast` rewrites a file that needs a fix);
 - it must be added to `BUNDLED` in `crates/silt-theme/src/lib.rs`;
+- a theme with fonts is a folder, `themes/<name>/theme.json` beside `fonts/`, with each file in `BUNDLED_FONTS` and its licence beside it;
 - a port needs its `author`, `license`, `source` and `copyright`, and a line in NOTICE.
 
 The crate's tests check every one of them. See [ADR 0098](https://github.com/Urcra/silt/blob/main/docs/adr/0098-themes-for-silts-ui.md) for how themes work.

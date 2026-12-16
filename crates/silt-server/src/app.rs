@@ -280,7 +280,7 @@ async fn theme_font(
     axum::extract::Path((id, file)): axum::extract::Path<(String, String)>,
 ) -> Response {
     let copies = crate::me::stored_themes(&server, browser.user).await.unwrap_or_default();
-    match silt_proto::theme::synced_font(&copies, &id, &file) {
+    match silt_proto::theme::font(&copies, &id, &file) {
         Some((bytes, media_type)) => {
             ([(header::CONTENT_TYPE, media_type), (header::CACHE_CONTROL, "private, no-cache")], Body::from(bytes))
                 .into_response()
