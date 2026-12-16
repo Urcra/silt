@@ -25,7 +25,7 @@ use crate::protocol::{BusEvent, Response};
 
 /// How long a call waits for the person before the agent is told to wait
 /// on, and how long an approval stays open.
-const WAIT: Duration = Duration::from_secs(45);
+pub(super) const WAIT: Duration = Duration::from_secs(45);
 const OPEN_MS: i64 = 15 * 60 * 1000;
 /// The calls a thread's access lists.
 const LISTED: i64 = 100;
@@ -207,7 +207,7 @@ pub struct Approvals {
 }
 
 impl Approvals {
-    fn channel(&mut self, id: i64) -> Arc<watch::Sender<Option<Outcome>>> {
+    pub(super) fn channel(&mut self, id: i64) -> Arc<watch::Sender<Option<Outcome>>> {
         self.waiting.entry(id).or_insert_with(|| Arc::new(watch::channel(None).0)).clone()
     }
 }
@@ -289,6 +289,21 @@ fn described(call: &PluginCallRecord) -> Described {
             why: None,
         };
     }
+    if call.kind == super::servers::KIND
+        && let Ok(request) = serde_json::from_str::<super::servers::ServerRequest>(&call.request)
+    {
+        return Described {
+            plugin: request.plugin,
+            tool: request.tool,
+            environment: String::new(),
+            target: request.target,
+            shown: silt_access::shown(&serde_json::to_string_pretty(&request.input).unwrap_or_default()),
+            card: None,
+            effects: Vec::new(),
+            once: Some(false),
+            why: Some(if request.read_only { "a tool you set to ask" } else { "a tool that may change something" }.into()),
+        };
+    }
     // A call of a kind an earlier Silt ran, kept for the record.
     let kept: Value = serde_json::from_str(&call.request).unwrap_or(Value::Null);
     let text = |key: &str| kept.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -314,7 +329,7 @@ fn id_of(id: i64) -> u64 {
 }
 
 /// Ends call `id` with `outcome`: kept, told to whoever waits, announced.
-async fn end(
+pub(super) async fn end(
     store: &Store,
     bus: &broadcast::Sender<BusEvent>,
     waiting: &watch::Sender<Option<Outcome>>,
@@ -332,7 +347,7 @@ async fn end(
 impl Core {
     /// The thread and workspace a run's token was made for, and the token's
     /// hash.
-    async fn run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>), CoreError> {
+    pub(super) async fn run_of(&self, token: &str) -> Result<(ThreadId, String, Vec<u8>), CoreError> {
         let hash = blake3::hash(token.as_bytes()).as_bytes().to_vec();
         let silt_store::RunToken { thread, workspace, .. } =
             self.store.run_token(&hash).await?.ok_or_else(|| CoreError::Invalid("this run's token isn't known here".into()))?;
@@ -501,6 +516,9 @@ impl Core {
         }
         if call.kind == "wasm" {
             return self.approve_wasm_call(call, grant, channel, now).await;
+        }
+        if call.kind == super::servers::KIND {
+            return self.approve_server_call(call, grant, channel, now).await;
         }
         Err(CoreError::Invalid(format!("approval {id} is of a plugin kind this Silt no longer runs")))
     }

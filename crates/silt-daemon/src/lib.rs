@@ -19,7 +19,6 @@ pub mod computer_calls;
 pub mod computer_host;
 #[cfg(target_os = "linux")]
 mod computer_wayland;
-mod connectors;
 mod control;
 mod copilot_memory;
 mod core;
@@ -66,6 +65,7 @@ mod load;
 mod loading;
 pub mod log_files;
 mod log_hub;
+pub mod mcp_servers;
 mod media;
 mod memory;
 mod memory_threads;

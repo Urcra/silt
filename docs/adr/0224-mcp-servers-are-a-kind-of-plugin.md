@@ -42,6 +42,12 @@ Settings › Plugins shows one tab per kind, MCP servers first. The kinds reach 
 
 Adding a server doesn't install anything: the plugin is shipped once, and a server is a set of its settings.
 
+**The daemon runs the servers itself, not the WebAssembly host.**
+- **Why:** the host starts a local server's process, or opens a new HTTP session, for every call, and ends it after. A server that drives an app, or an agent making dozens of calls, needs a client that stays up.
+- **How:** the daemon's own MCP client, which page connectors already used (ADR 0080), keeps each server running while it's used. It keeps the list in `mcp-servers.json` in Silt's data, which `page-connectors.json` becomes.
+- **What's shared with plugins:** approvals, grants, rules and the person's view of calls. An agent's call is a plugin call of its own kind, so Approvals, Access and `silt approve` show it as they show a plugin's.
+- **What's the plugins':** the shipped Local MCP and Remote MCP plugins, with one server each, give way to servers, and their settings move over (#949).
+
 **A local server runs in its own sandbox, or as the person.** Local MCP asks where each server runs:
 - **In its own sandbox,** the default where Silt has one (ADR 0104's `mcp-process`):
   - its own folder;
@@ -57,7 +63,8 @@ Adding a server doesn't install anything: the plugin is shipped once, and a serv
 
 **Agents see a server's tools by their own names.**
 - A run gets one stdio entry per server in its MCP configuration, `silt mcp --server <name>`, beside `silt` and `computer` (ADR 0161). Its tools read as `mcp__elevenlabs__creative_generate_in_flow`, with the server's own descriptions and schemas.
-- The entry is a proxy to the daemon. Each call goes through the plugin host, its rules and its approvals, and leaves through the gateway, which adds the credential (ADR 0104).
+- The entry is a proxy to the daemon, scoped by the run's token to its workspace. The daemon decides each call by the tool's rule, asks the person when it says so, and runs it on its client of the server, with the credentials it keeps.
+- A call that waits on the person longer than an agent CLI waits for a tool hands its wait to `silt_plugin_wait`, which gives back the server's whole result, images included.
 - A tool the server marks `readOnlyHint: true` is allowed. Every other tool asks until the person allows it, and the card offers "Allow `<tool>` from now on". The server's annotations still aren't trusted to say what a call does (ADR 0104): they only set the default.
 
 **Silt signs in.** A Remote MCP server may take OAuth instead of a token. Silt runs MCP's authorization flow from the daemon:

@@ -236,6 +236,9 @@ pub struct LaunchPlan {
     pub mcp: McpServer,
     /// The computer tools' server, when the workspace allows computer use.
     pub computer: Option<McpServer>,
+    /// The MCP servers the person set up for agents in the run's workspace,
+    /// each a `silt mcp --server` proxy under the server's own name (ADR 0224).
+    pub servers: Vec<(String, McpServer)>,
     /// Shell command that forwards hook events: `<command> <Event>`.
     pub hook_command: String,
     /// The `silt` that command runs, for agents that can start a program
@@ -306,8 +309,10 @@ impl LaunchPlan {
     }
 
     /// The MCP servers to write into the agent's configuration, by name.
-    pub fn servers(&self) -> impl Iterator<Item = (&'static str, &McpServer)> {
-        std::iter::once((SILT_SERVER, &self.mcp)).chain(self.computer.iter().map(|server| (COMPUTER_SERVER, server)))
+    pub fn servers(&self) -> impl Iterator<Item = (&str, &McpServer)> {
+        std::iter::once((SILT_SERVER, &self.mcp))
+            .chain(self.computer.iter().map(|server| (COMPUTER_SERVER, server)))
+            .chain(self.servers.iter().map(|(name, server)| (name.as_str(), server)))
     }
 }
 
@@ -995,6 +1000,7 @@ mod tests {
             cwd: scratch.to_owned(),
             mcp: McpServer { command: "silt".into(), args: vec!["mcp".into()] },
             computer: None,
+            servers: Vec::new(),
             hook_command: "silt hook".into(),
             hook_program: "silt".into(),
             instructions: None,
@@ -1045,9 +1051,10 @@ mod tests {
     }
 
     /// Every agent gets the computer tools beside Silt's, as their own
-    /// server, so they read as `mcp__computer__…` (ADR 0161).
+    /// server, so they read as `mcp__computer__…` (ADR 0161), and the
+    /// person's MCP servers each under its own name (ADR 0224).
     #[test]
-    fn every_agent_gets_the_computer_server_beside_silt_s() {
+    fn every_agent_gets_the_computer_server_and_the_persons_beside_silt_s() {
         fn texts(dir: &Path, into: &mut String) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -1061,11 +1068,12 @@ mod tests {
         for agent in AGENTS {
             let home = tempfile::tempdir().expect("temp home");
             let scratch = tempfile::tempdir().expect("temp dir");
-            let plan = |computer: Option<McpServer>| LaunchPlan {
+            let plan = |computer: Option<McpServer>, servers: Vec<(String, McpServer)>| LaunchPlan {
                 start: Start::New { id: None },
                 cwd: scratch.path().to_owned(),
                 mcp: McpServer { command: "silt".into(), args: vec!["mcp".into()] },
                 computer,
+                servers,
                 hook_command: "silt hook".into(),
                 hook_program: "silt".into(),
                 instructions: None,
@@ -1093,11 +1101,18 @@ mod tests {
                 texts(scratch.path(), &mut seen);
                 seen
             };
-            let without = seen(&plan(None));
+            let without = seen(&plan(None, Vec::new()));
             assert!(without.contains("mcp") && !without.contains("--computer"), "{}: {without}", agent.id());
-            let with = seen(&plan(Some(McpServer { command: "silt".into(), args: vec!["mcp".into(), "--computer".into()] })));
+            let with = seen(&plan(
+                Some(McpServer { command: "silt".into(), args: vec!["mcp".into(), "--computer".into()] }),
+                Vec::new(),
+            ));
             assert!(with.contains("\"computer\"") || with.contains("mcp_servers.computer."), "{}: {with}", agent.id());
             assert!(with.contains("--computer"), "{}: {with}", agent.id());
+            let blender = McpServer { command: "silt".into(), args: vec!["mcp".into(), "--server".into(), "blender".into()] };
+            let with = seen(&plan(None, vec![("blender".into(), blender)]));
+            assert!(with.contains("\"blender\"") || with.contains("mcp_servers.blender."), "{}: {with}", agent.id());
+            assert!(with.contains("--server"), "{}: {with}", agent.id());
         }
     }
 

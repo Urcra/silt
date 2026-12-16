@@ -60,8 +60,8 @@ pub trait Backend {
 
     /// The server's name and what the agent is told about its tools, for a
     /// server of other tools than Silt's history ones, such as the computer
-    /// tools (ADR 0161).
-    fn own_server(&self) -> Option<(&'static str, String)> {
+    /// tools (ADR 0161) or one of the person's MCP servers (ADR 0224).
+    fn own_server(&self) -> Option<(String, String)> {
         None
     }
 }
@@ -673,7 +673,7 @@ fn respond(line: &str, backend: &mut impl Backend, session: &mut Session) -> Opt
         "initialize" => {
             let (name, told) = match backend.own_server() {
                 Some(own) => own,
-                None => ("silt", told(backend)),
+                None => ("silt".to_owned(), told(backend)),
             };
             json!({
                 "protocolVersion": protocol_version(params.get("protocolVersion").and_then(Value::as_str)),

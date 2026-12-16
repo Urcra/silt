@@ -1573,7 +1573,11 @@ time_ms: number, pinned: boolean,
  */
 archived: boolean, };
 
-export type PageConnector = { name: string, 
+export type McpServer = { 
+/**
+ * What agents see its tools under, as `mcp__<name>__<tool>`.
+ */
+name: string, 
 /**
  * A stdio server's program, with `args`.
  */
@@ -1601,7 +1605,18 @@ pass_env: Array<string>,
 /**
  * The tools pages may call, by name; every one is off until ticked.
  */
-tools: { [key in string]: boolean }, };
+pages: { [key in string]: boolean }, 
+/**
+ * The workspaces whose agents get its tools, by id, or `*` for every
+ * one; none until the person picks.
+ */
+workspaces: Array<string>, 
+/**
+ * What an agent's call of each tool does, by name. A tool not named is
+ * allowed when the server marks it as only reading, and asked
+ * otherwise: its annotations set the default, never more.
+ */
+rules: { [key in string]: Rule }, };
 
 export type ConnectorTool = { name: string, description: string | null, 
 /**

@@ -296,6 +296,9 @@ impl Request {
             | Self::PluginCall { .. }
             | Self::ComputerCall { .. }
             | Self::PluginWait { .. }
+            | Self::McpServerTools { .. }
+            | Self::McpServerCall { .. }
+            | Self::McpServerWait { .. }
             | Self::PluginTurn { .. }
             | Self::PluginRemove { .. }
             | Self::PluginRule { .. }

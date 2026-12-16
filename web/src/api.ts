@@ -24,7 +24,7 @@ import type {
   ArtifactContent,
   ArtifactListed,
   ConnectorTool,
-  PageConnector,
+  McpServer,
   ArtifactSettings,
   NetworkSettings,
   NetworkView,
@@ -503,10 +503,10 @@ export const api = {
   /** A page's call of the viewer's page connectors (ADR 0080). */
   pageMcp: (id: string, artifact: string, asked: Record<string, unknown>) =>
     request<unknown>('POST', `${thread(id)}/artifacts/${artifact}/mcp`, asked),
-  /** The MCP servers this machine lists for pages (ADR 0080). */
-  pageConnectors: () => request<PageConnector[]>('GET', '/api/page-connectors'),
-  setPageConnectors: (connectors: PageConnector[]) => request<unknown>('PUT', '/api/page-connectors', connectors),
-  importPageConnectors: () => request<PageConnector[]>('POST', '/api/page-connectors/import'),
+  /** The MCP servers set up on this machine, for agents and pages (ADR 0224, ADR 0080). */
+  pageConnectors: () => request<McpServer[]>('GET', '/api/page-connectors'),
+  setPageConnectors: (connectors: McpServer[]) => request<unknown>('PUT', '/api/page-connectors', connectors),
+  importPageConnectors: () => request<McpServer[]>('POST', '/api/page-connectors/import'),
   connectorTools: (name: string) => request<ConnectorTool[]>('GET', `/api/page-connectors/${encodeURIComponent(name)}/tools`),
   /** Keeps a header's value for an HTTP connector in this computer's keyring, or forgets it with `null`. */
   setConnectorSecret: (name: string, header: string, value: string | null) =>

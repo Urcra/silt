@@ -1008,7 +1008,7 @@ pub enum Request {
     /// The MCP servers this machine lists for pages (ADR 0080).
     PageConnectors,
     SetPageConnectors {
-        connectors: Vec<crate::connectors::PageConnector>,
+        connectors: Vec<crate::mcp_servers::McpServer>,
     },
     /// Adds the servers Claude Code lists, every tool off.
     ImportPageConnectors,
@@ -1028,7 +1028,7 @@ pub enum Request {
     PageMcp {
         thread: String,
         artifact: String,
-        asked: crate::connectors::McpAsk,
+        asked: crate::mcp_servers::McpAsk,
     },
     /// A doc's text, or edits of it (ADR 0077).
     DocData {
@@ -1235,6 +1235,23 @@ pub enum Request {
     /// Waits on an approval the run's call made; only inside
     /// [`Request::Scoped`].
     PluginWait {
+        approval: u64,
+    },
+    /// The tools of MCP server `server`, for a run in a workspace it's on
+    /// in (ADR 0224); only inside [`Request::Scoped`].
+    McpServerTools {
+        server: String,
+    },
+    /// Calls `tool` of MCP server `server` for the run, answering with a
+    /// [`crate::plugins::ServerAnswer`]; only inside [`Request::Scoped`].
+    McpServerCall {
+        server: String,
+        tool: String,
+        input: serde_json::Value,
+    },
+    /// Waits on an approval the run's server call made, answering as
+    /// [`Request::McpServerCall`] does; only inside [`Request::Scoped`].
+    McpServerWait {
         approval: u64,
     },
     /// This machine's plugins.
@@ -4265,8 +4282,8 @@ mod tests {
             silt_proto::view::SetRecordLimit::decl(&config),
             silt_proto::artifact::ArtifactFile::decl(&config),
             silt_proto::view::ArtifactListed::decl(&config),
-            crate::connectors::PageConnector::decl(&config),
-            crate::connectors::ConnectorTool::decl(&config),
+            crate::mcp_servers::McpServer::decl(&config),
+            crate::mcp_servers::ConnectorTool::decl(&config),
             DesignSource::decl(&config),
             ArtifactSettings::decl(&config),
             NetworkSettings::decl(&config),

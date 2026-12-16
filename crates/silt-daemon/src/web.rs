@@ -2199,7 +2199,7 @@ async fn page_assets(
 async fn page_mcp(
     State(web): State<Web>,
     Path((thread, artifact)): Path<(String, String)>,
-    Json(asked): Json<crate::connectors::McpAsk>,
+    Json(asked): Json<crate::mcp_servers::McpAsk>,
 ) -> HttpResponse {
     if let Err(refused) = consented(&web, &thread, &artifact, "mcp").await {
         return refused.into_response();
@@ -2211,10 +2211,7 @@ async fn page_connectors(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::PageConnectors).await
 }
 
-async fn set_page_connectors(
-    State(web): State<Web>,
-    Json(connectors): Json<Vec<crate::connectors::PageConnector>>,
-) -> HttpResponse {
+async fn set_page_connectors(State(web): State<Web>, Json(connectors): Json<Vec<crate::mcp_servers::McpServer>>) -> HttpResponse {
     ask(&web, Request::SetPageConnectors { connectors }).await
 }
 

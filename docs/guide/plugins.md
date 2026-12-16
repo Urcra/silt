@@ -42,3 +42,19 @@ shows the commits since, and asks you to agree to what it adds; `--yes` agrees. 
 
 ## Removing one
 `silt plugin remove <id>` removes a plugin and what it kept. Silt's own can only be turned off, and an org's stay as its policy says.
+
+## MCP servers
+An MCP server you set up in Silt gives its tools to every agent Silt starts in the workspaces you turn it on in, sandboxed or not, under the server's own name: Blender's tools read as `mcp__blender__…` to Claude Code, Codex, Gemini, Antigravity, Copilot and OpenCode alike. Silt runs the server on this machine and each call goes through it, so a token the server needs stays in this machine's keyring and never reaches an agent.
+
+```sh
+silt mcp-server add elevenlabs --url https://api.elevenlabs.io/v1/mcp --workspace Personal
+silt mcp-server add blender --workspace Personal -- uvx blender-mcp
+silt mcp-server secret tracker Authorization < token.txt
+```
+
+- **A local server** is the command after `--`. It runs as you, outside the sandbox, so a server that drives an app on this machine, such as Blender or Unreal Engine on `localhost`, reaches it. It gets only the environment variables every program needs, and those you name with `--env`.
+- **A remote server** is its Streamable HTTP URL. `silt mcp-server secret` keeps a header it needs, such as its token, in the keyring.
+- **Where it's on:** `silt mcp-server enable <name> --workspace <workspace>` and `disable`. Agents started there from then on get its tools. `silt mcp-server list` names each server and where it's on.
+- **What a call does:** a tool the server marks as only reading runs, and any other waits for your approval, in the web UI's approval card or `silt approve`, as a plugin's does. `silt mcp-server tools <name>` lists the tools with what each does, and `silt mcp-server rule <name> <tool> allow|ask|never|default` sets your own. Approving with `--grant always` allows the tool from then on.
+- **Artifact pages** reach a server's tools only where you tick them for pages, and every action is confirmed in the page ([Artifacts](artifacts.md)).
+- **Each machine has its own servers.** They don't sync.

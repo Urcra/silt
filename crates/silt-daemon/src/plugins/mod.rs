@@ -16,6 +16,7 @@ pub(crate) mod capabilities;
 pub mod install;
 pub mod installed;
 mod local;
+mod servers;
 pub mod updates;
 pub(crate) mod wasm;
 
@@ -23,6 +24,7 @@ pub use calls::{
     AccessView, ApprovalState, ApprovalView, Approvals, CallView, FolderView, GrantScope, GrantView, NetworkRefusal,
     PluginActivity, RelayView, ThreadCall,
 };
+pub use servers::ServerAnswer;
 
 /// A tool a plugin offers agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

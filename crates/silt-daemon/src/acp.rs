@@ -1128,6 +1128,13 @@ impl Core {
                 args: crate::workspaces::computer_args(&thread.to_string(), computer, run.token),
                 env: mcp_env(&self.data_dir),
             }),
+            servers: if run.isolated { Vec::new() } else { self.agent_servers(run.workspace) }
+                .into_iter()
+                .map(|name| {
+                    let args = crate::mcp_servers::proxy_args(&name, run.token);
+                    (name, silt_acp::McpStart { command: silt_exe(), args, env: mcp_env(&self.data_dir) })
+                })
+                .collect(),
             load,
             sign_in_first: None,
             memory: None,
@@ -3285,6 +3292,7 @@ async fn ask_agent(
         cwd,
         mcp: None,
         computer: None,
+        servers: Vec::new(),
         load: None,
         sign_in_first: None,
         memory: None,

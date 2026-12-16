@@ -3,7 +3,7 @@ import { Link, useParams } from '@tanstack/react-router'
 import { type ReactNode, useState } from 'react'
 import { DEFAULT_PRESETS } from '../agentState'
 import { PermissionChip } from './AgentPickers'
-import { api, type ChatSettings, type PageConnector } from '../api'
+import { api, type ChatSettings, type McpServer } from '../api'
 import { keys, message } from '../query'
 import { hosted, serverName } from '../served'
 import { Button, Dot, EmptyState, Input, cx, toast } from '../ui'
@@ -238,7 +238,7 @@ function PageConnectors() {
     enabled: open !== null,
     retry: false,
   })
-  const save = (next: PageConnector[]) =>
+  const save = (next: McpServer[]) =>
     api.setPageConnectors(next).then(
       () => void queries.invalidateQueries({ queryKey: key }),
       (failure: unknown) => toast(message(failure), 'danger'),
@@ -339,12 +339,12 @@ function PageConnectors() {
                   <label key={tool.name} className="flex items-start gap-2 text-xs">
                     <input
                       type="checkbox"
-                      checked={connector.tools[tool.name] === true}
+                      checked={connector.pages[tool.name] === true}
                       onChange={(event) =>
                         void save(
                           connectors.map((other) =>
                             other.name === connector.name
-                              ? { ...other, tools: { ...other.tools, [tool.name]: event.target.checked } }
+                              ? { ...other, pages: { ...other.pages, [tool.name]: event.target.checked } }
                               : other,
                           ),
                         )

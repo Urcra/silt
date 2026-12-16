@@ -797,6 +797,66 @@ Turn a plugin off in a workspace
 - `<NAME>`
 - `--workspace <WORKSPACE>`
 
+## `silt mcp-server`
+
+MCP servers: tools agents in the workspaces you choose get under each server's own name, through Silt
+
+### `silt mcp-server add`
+
+Set up an MCP server: a remote one by its URL, or a local one by the command after `--`
+
+- `<NAME>`: What agents see its tools under, as `mcp__<name>__<tool>`
+- `--url <URL>`: A remote server's Streamable HTTP address
+- `--workspace <WORKSPACE>`: Turn it on in this workspace, whose agents then get its tools; may be given more than once
+- `--env <NAME>`: An environment variable a local server gets, by name; may be given more than once
+- `<COMMAND>`: A local server's command and its arguments
+
+### `silt mcp-server list`
+
+List the MCP servers set up here, and the workspaces each is on in
+
+### `silt mcp-server tools`
+
+List a server's tools and what an agent's call of each does
+
+- `<NAME>`
+
+### `silt mcp-server remove`
+
+Remove an MCP server
+
+- `<NAME>`
+
+### `silt mcp-server enable`
+
+Turn a server on in a workspace, whose agents then get its tools
+
+- `<NAME>`
+- `--workspace <WORKSPACE>`
+
+### `silt mcp-server disable`
+
+Turn a server off in a workspace
+
+- `<NAME>`
+- `--workspace <WORKSPACE>`
+
+### `silt mcp-server rule`
+
+Choose what an agent's call of one of a server's tools does
+
+- `<NAME>`
+- `<TOOL>`
+- `<RULE>`
+
+### `silt mcp-server secret`
+
+Keep a header a remote server is sent in this machine's keyring, read from stdin
+
+- `<NAME>`
+- `<HEADER>`: The header, such as `Authorization`
+- `--remove`: Forget it
+
 ## `silt approvals`
 
 Plugin calls waiting for your approval
@@ -1172,6 +1232,7 @@ Serve Silt's history tools to an agent over MCP on stdio
 - `--ui`: A person watches the run in the web UI: offer the tools that show them images and artifacts
 - `--computer <PROFILE>`: Serve the computer tools instead, in this format: claude, openai, gemini, agnostic, qwen or qwen-pixels
 - `--host`: With --computer: the run may ask for the person's own desktop too
+- `--server <NAME>`: Serve the tools of this MCP server set up with `silt mcp-server` instead, each call through Silt; needs the run's token
 
 ### `silt sample-tools`
 
