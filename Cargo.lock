@@ -6980,6 +6980,7 @@ dependencies = [
  "silt-web",
  "silt-workspace",
  "similar",
+ "sse-stream",
  "tempfile",
  "thiserror 2.0.21",
  "time",

@@ -704,7 +704,7 @@ export type Manifest = {
 /**
  * `publisher.name`, such as `silt.github` or `acme.deploys`.
  */
-id: string, name: string, version: string, publisher: string, description: string, license: string, repository?: string | null, 
+id: string, name: string, version: string, publisher: string, description: string, license: string, kind: PluginKind, repository?: string | null, 
 /**
  * The WIT world it was built for, such as `silt:plugin@1`.
  */

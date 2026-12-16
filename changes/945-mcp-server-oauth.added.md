@@ -1,0 +1,1 @@
+- **Signing in to MCP servers:** Silt signs in to a remote MCP server that takes OAuth, with `silt mcp-server add --oauth` and `silt mcp-server sign-in`, keeping its tokens in this machine's keyring and renewing them; `silt mcp-server list` shows which need signing in, and an agent calling one is told to ask you ([Plugins](docs/guide/plugins.md#mcp-servers)).

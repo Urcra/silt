@@ -28,6 +28,7 @@ impl Core {
         set_servers(&self.data_dir, &list)?;
         if let Some((was, now, headers)) = renamed {
             move_secrets(&was, &now, &headers);
+            crate::mcp_oauth::rename_sign_in(&self.data_dir, &was, &now).map_err(CoreError::Invalid)?;
         }
         self.announce(BusEvent::McpServers);
         Ok("saved")
