@@ -282,7 +282,7 @@ mod tests {
         let (thread, fork) = (ThreadId(1), ThreadId(2));
         let mut family = Family::new();
         let member = |name: &str| MemberPath::new(name).expect("valid");
-        let mut write = |family: &mut Family, thread: ThreadId, op: GitOp| {
+        let write = |family: &mut Family, thread: ThreadId, op: GitOp| {
             let delta = family.delta(ActorId(1), thread, Author::User, 0, family.thread_head(thread), Op::Git(op));
             family.apply(delta, &mut std::collections::HashMap::new()).expect("applies");
         };
