@@ -1,0 +1,9 @@
+{
+  "client_id": "https://urcra.github.io/silt/oauth/client.json",
+  "client_name": "Silt",
+  "client_uri": "https://github.com/Urcra/silt",
+  "redirect_uris": ["http://127.0.0.1/oauth/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}
