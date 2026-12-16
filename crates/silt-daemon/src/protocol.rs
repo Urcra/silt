@@ -1254,6 +1254,59 @@ pub enum Request {
     McpServerWait {
         approval: u64,
     },
+    /// The run's agent proposes a server for the person to decide, waiting
+    /// on their answer (ADR 0224); only inside [`Request::Scoped`].
+    McpServerPropose {
+        server: Box<crate::mcp_servers::McpServer>,
+        why: String,
+    },
+    /// The MCP servers set up here, as Settings shows them.
+    McpServersList,
+    /// Adds a server, or changes the one named `previous`.
+    McpServerPut {
+        server: Box<crate::mcp_servers::McpServer>,
+        #[serde(default)]
+        previous: Option<String>,
+    },
+    McpServerRemove {
+        name: String,
+    },
+    /// Asks a URL or a command what it needs before it's added.
+    McpServerProbe {
+        target: String,
+    },
+    /// Starts signing in to a server with OAuth, answering with the page to
+    /// open in the browser.
+    McpServerSignIn {
+        name: String,
+    },
+    McpServerSignOut {
+        name: String,
+    },
+    /// The authorization server's redirect back to the daemon.
+    McpOAuthCallback {
+        state: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The servers in agent CLIs' own configuration.
+    McpServerImportable,
+    /// Agents' proposals of servers, a thread's or every one waiting.
+    McpProposals {
+        #[serde(default)]
+        thread: Option<String>,
+    },
+    /// The person's answer to a proposal: add it, or not now.
+    McpProposalAnswer {
+        id: u64,
+        accept: bool,
+    },
+    /// Servers a thread's agent used that aren't set up here.
+    McpServersMissing {
+        thread: String,
+    },
     /// This machine's plugins.
     Plugins,
     /// Turns a plugin on or off in a workspace.
@@ -4284,6 +4337,15 @@ mod tests {
             silt_proto::view::ArtifactListed::decl(&config),
             crate::mcp_servers::McpServer::decl(&config),
             crate::mcp_servers::ConnectorTool::decl(&config),
+            crate::mcp_servers::OAuthSetup::decl(&config),
+            crate::mcp_servers::ServerSignIn::decl(&config),
+            crate::mcp_servers::McpServerView::decl(&config),
+            crate::mcp_servers::ProbeNeeds::decl(&config),
+            crate::mcp_servers::Probe::decl(&config),
+            crate::mcp_servers::Importable::decl(&config),
+            crate::mcp_servers::McpProposal::decl(&config),
+            crate::mcp_servers::ProposalState::decl(&config),
+            crate::mcp_servers::MissingServer::decl(&config),
             DesignSource::decl(&config),
             ArtifactSettings::decl(&config),
             NetworkSettings::decl(&config),

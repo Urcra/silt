@@ -1616,7 +1616,21 @@ workspaces: Array<string>,
  * allowed when the server marks it as only reading, and asked
  * otherwise: its annotations set the default, never more.
  */
-rules: { [key in string]: Rule }, };
+rules: { [key in string]: Rule }, 
+/**
+ * A remote server Silt signs in to with OAuth; its tokens are in this
+ * machine's keyring, never here (ADR 0224).
+ */
+oauth: OAuthSetup | null, 
+/**
+ * A local server runs in a sandbox of its own, reaching only `hosts`,
+ * rather than as the person.
+ */
+sandboxed: boolean, 
+/**
+ * The hosts a sandboxed local server reaches, through the gateway.
+ */
+hosts: Array<string>, };
 
 export type ConnectorTool = { name: string, description: string | null, 
 /**
@@ -1624,6 +1638,77 @@ export type ConnectorTool = { name: string, description: string | null,
  * viewer confirms each time.
  */
 read_only: boolean, input_schema: unknown, };
+
+export type OAuthSetup = { 
+/**
+ * A client ID the service gave the person, for an authorization server
+ * that takes neither Silt's client document nor registering one.
+ */
+client_id: string | null, };
+
+export type ServerSignIn = { "state": "not_needed" } | { "state": "signed_in", 
+/**
+ * Who it's signed in as, when the server says.
+ */
+account: string | null, refreshed_ms: number | null, } | { "state": "needed" } | { "state": "expired", why: string, };
+
+export type McpServerView = { server: McpServer, sign_in: ServerSignIn, 
+/**
+ * Silt can't run it here, such as a sandboxed one where Silt has no sandbox.
+ */
+unavailable: string | null, };
+
+export type ProbeNeeds = { "needs": "nothing" } | { "needs": "token" } | { "needs": "o_auth", issuer: string, scopes: Array<string>, };
+
+export type Probe = { 
+/**
+ * A remote server, by URL, rather than a local one by its command.
+ */
+remote: boolean, 
+/**
+ * A name to offer for it, from its host or its program.
+ */
+name: string, needs: ProbeNeeds, 
+/**
+ * Why it couldn't be asked, with what to do.
+ */
+error: string | null, };
+
+export type Importable = { 
+/**
+ * As it would be set up: its secrets left where they are.
+ */
+server: McpServer, 
+/**
+ * The agent whose configuration names it, such as `Antigravity`.
+ */
+agent: string, 
+/**
+ * The file it's in.
+ */
+path: string, 
+/**
+ * A server by that name is set up here already.
+ */
+already: boolean, };
+
+export type McpProposal = { id: number, thread: string, 
+/**
+ * The agent that proposed it, as the person knows it.
+ */
+agent: string, 
+/**
+ * The workspace it would be on in: the thread's.
+ */
+workspace: string, server: McpServer, why: string, needs: ProbeNeeds, state: ProposalState, created_ms: number, };
+
+export type ProposalState = { "state": "asking" } | { "state": "signing_in" } | { "state": "added" } | { "state": "declined" } | { "state": "failed", why: string, };
+
+export type MissingServer = { name: string, 
+/**
+ * How it was set up where it was used, when the thread says.
+ */
+target: string | null, };
 
 export type DesignSource = "project" | "personal";
 

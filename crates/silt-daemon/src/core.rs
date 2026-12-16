@@ -1559,6 +1559,10 @@ impl Core {
                     self.server_wait(&token, approval, reply).await;
                     return;
                 }
+                Request::McpServerPropose { server, why } => {
+                    self.mcp_propose(&token, *server, why, reply).await;
+                    return;
+                }
                 Request::ComputerCall { profile, tool, arguments } => {
                     self.computer_call(&token, &profile, &tool, arguments, reply).await;
                     return;
@@ -1672,9 +1676,26 @@ impl Core {
             Request::PluginTools | Request::PluginCall { .. } | Request::PluginWait { .. } => {
                 Response::error("only an agent's run calls plugins, with its token")
             }
-            Request::McpServerTools { .. } | Request::McpServerCall { .. } | Request::McpServerWait { .. } => {
-                Response::error("only an agent's run calls MCP servers, with its token")
+            Request::McpServerTools { .. }
+            | Request::McpServerCall { .. }
+            | Request::McpServerWait { .. }
+            | Request::McpServerPropose { .. } => Response::error("only an agent's run calls MCP servers, with its token"),
+            Request::McpServersList => to_response(self.mcp_servers_list()),
+            Request::McpServerPut { server, previous } => to_response(self.mcp_server_put(*server, previous)),
+            Request::McpServerRemove { name } => to_response(self.mcp_server_remove(&name)),
+            Request::McpServerProbe { target } => return answer_later(reply, self.mcp_probe(target)),
+            Request::McpServerSignIn { name } => return answer_later(reply, self.mcp_sign_in(&name)),
+            Request::McpServerSignOut { name } => to_response(self.mcp_sign_out(&name)),
+            Request::McpOAuthCallback { state, code, error } => {
+                return answer_later(reply, self.mcp_oauth_callback(state, code, error));
             }
+            Request::McpServerImportable => to_response(self.mcp_importable()),
+            Request::McpProposals { thread } => to_response(self.mcp_proposals(thread.as_deref())),
+            Request::McpProposalAnswer { id, accept } => {
+                self.mcp_proposal_answer(id, accept, reply).await;
+                return;
+            }
+            Request::McpServersMissing { thread } => to_response(self.mcp_servers_missing(&thread).await),
             Request::ComputerCall { .. } => Response::error("only an agent's run calls the computer tools, with its token"),
             Request::Computer { .. }
             | Request::ComputerFrame { .. }

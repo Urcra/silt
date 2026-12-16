@@ -70,6 +70,135 @@ pub struct McpServer {
     /// otherwise: its annotations set the default, never more.
     #[serde(default)]
     pub rules: BTreeMap<String, silt_plugin::Rule>,
+    /// A remote server Silt signs in to with OAuth; its tokens are in this
+    /// machine's keyring, never here (ADR 0224).
+    #[serde(default)]
+    pub oauth: Option<OAuthSetup>,
+    /// A local server runs in a sandbox of its own, reaching only `hosts`,
+    /// rather than as the person.
+    #[serde(default)]
+    pub sandboxed: bool,
+    /// The hosts a sandboxed local server reaches, through the gateway.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
+/// How Silt signs in to a server with OAuth.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct OAuthSetup {
+    /// A client ID the service gave the person, for an authorization server
+    /// that takes neither Silt's client document nor registering one.
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+/// Whether Silt holds a sign-in a server needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ServerSignIn {
+    /// It needs none, or a header kept in the keyring.
+    NotNeeded,
+    SignedIn {
+        /// Who it's signed in as, when the server says.
+        account: Option<String>,
+        refreshed_ms: Option<i64>,
+    },
+    /// Never signed in on this machine.
+    Needed,
+    /// The sign-in stopped working, such as a refresh the server refused.
+    Expired { why: String },
+}
+
+/// A server as Settings shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct McpServerView {
+    pub server: McpServer,
+    pub sign_in: ServerSignIn,
+    /// Silt can't run it here, such as a sandboxed one where Silt has no sandbox.
+    pub unavailable: Option<String>,
+}
+
+/// What a server needs, found by asking it before it's added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "needs", rename_all = "snake_case")]
+pub enum ProbeNeeds {
+    /// It answered: nothing to give it.
+    Nothing,
+    /// A token, sent as a header.
+    Token,
+    /// Signing in with OAuth at `issuer`, asking for `scopes`.
+    OAuth { issuer: String, scopes: Vec<String> },
+}
+
+/// What asking a URL or a command found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Probe {
+    /// A remote server, by URL, rather than a local one by its command.
+    pub remote: bool,
+    /// A name to offer for it, from its host or its program.
+    pub name: String,
+    pub needs: ProbeNeeds,
+    /// Why it couldn't be asked, with what to do.
+    pub error: Option<String>,
+}
+
+/// A server found in an agent CLI's own configuration, to set up in Silt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Importable {
+    /// As it would be set up: its secrets left where they are.
+    pub server: McpServer,
+    /// The agent whose configuration names it, such as `Antigravity`.
+    pub agent: String,
+    /// The file it's in.
+    pub path: String,
+    /// A server by that name is set up here already.
+    pub already: bool,
+}
+
+/// An agent's proposal of a server for the person to decide (ADR 0224).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct McpProposal {
+    pub id: u64,
+    pub thread: String,
+    /// The agent that proposed it, as the person knows it.
+    pub agent: String,
+    /// The workspace it would be on in: the thread's.
+    pub workspace: String,
+    pub server: McpServer,
+    pub why: String,
+    pub needs: ProbeNeeds,
+    pub state: ProposalState,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProposalState {
+    Asking,
+    /// The person chose to add it and is signing in.
+    SigningIn,
+    Added,
+    Declined,
+    Failed {
+        why: String,
+    },
+}
+
+/// A server a thread's agent used that isn't set up on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct MissingServer {
+    pub name: String,
+    /// How it was set up where it was used, when the thread says.
+    pub target: Option<String>,
 }
 
 impl McpServer {
@@ -86,8 +215,19 @@ impl McpServer {
     /// What its running client is known by: everything that decides how it
     /// starts.
     fn launch_key(&self) -> String {
-        serde_json::json!([self.name, self.command, self.args, self.url, self.header_env, self.header_secret, self.pass_env])
-            .to_string()
+        serde_json::json!([
+            self.name,
+            self.command,
+            self.args,
+            self.url,
+            self.header_env,
+            self.header_secret,
+            self.pass_env,
+            self.oauth,
+            self.sandboxed,
+            self.hosts
+        ])
+        .to_string()
     }
 
     /// Where it is: its URL, or its command line.
