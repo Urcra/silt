@@ -86,9 +86,7 @@ pub enum AgentChoice {
         account: Option<crate::AccountName>,
     },
     /// One of the person's own, from `agents.json`.
-    Custom {
-        name: String,
-    },
+    Custom { name: String },
 }
 
 impl AgentChoice {

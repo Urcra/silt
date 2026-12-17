@@ -522,6 +522,10 @@ impl Agent for Copilot {
         vec![crate::McpConfig { path, format: crate::McpFormat::McpServers }]
     }
 
+    fn account_env(&self, home: &Path) -> Vec<(&'static str, PathBuf)> {
+        vec![("COPILOT_HOME", home.to_owned())]
+    }
+
     fn id(&self) -> &'static str {
         AGENT
     }

@@ -22,10 +22,26 @@ pub const AGENT: &str = "antigravity-cli";
 /// Its MCP servers, inside `.gemini`.
 const MCP_CONFIG: &str = "config/mcp_config.json";
 
+/// The variable naming the folder that holds agy's `.gemini` for an
+/// account (ADR 0230). agy itself reads `--gemini_dir`; Silt gives it the
+/// overlay of this folder's `.gemini`.
+pub const HOME_VARIABLE: &str = "SILT_ANTIGRAVITY_HOME";
+
 /// The directory agy keeps its files in, `~/.gemini`, which it shares with
-/// Gemini CLI.
+/// Gemini CLI, or this process's account's.
 fn gemini_dir() -> Option<PathBuf> {
-    crate::home().map(|home| home.join(".gemini"))
+    crate::agent_home(HOME_VARIABLE, "").map(|home| home.join(".gemini"))
+}
+
+/// The `.gemini` of a run in `cwd`: its workspace's account's, else this
+/// process's.
+fn gemini_dir_in(cwd: &Path) -> Option<PathBuf> {
+    crate::agent_home_in(HOME_VARIABLE, "", cwd).map(|home| home.join(".gemini"))
+}
+
+/// Every account's `.gemini` on this machine.
+fn gemini_dirs() -> Vec<PathBuf> {
+    crate::agent_homes(HOME_VARIABLE, "").into_iter().map(|home| home.join(".gemini")).collect()
 }
 
 /// Where the CLI keeps its conversations, inside `.gemini`.
@@ -51,7 +67,11 @@ fn transcript_in(app: &Path, id: &str) -> PathBuf {
 /// The transcript of conversation `id`, which agy also names its ACP
 /// session by.
 pub fn transcript_of(id: &str) -> Option<PathBuf> {
-    crate::is_safe_id(id).then(|| Some(transcript_in(&app_dir(&gemini_dir()?), id))).flatten()
+    if !crate::is_safe_id(id) {
+        return None;
+    }
+    let candidates: Vec<PathBuf> = gemini_dirs().iter().map(|gemini| transcript_in(&app_dir(gemini), id)).collect();
+    candidates.iter().find(|path| path.exists()).or(candidates.first()).cloned()
 }
 
 /// The compactions `lines` of a transcript record, each with the summary
@@ -483,7 +503,12 @@ fn task(subagent: &str, call: &str, status: TaskStatus, summary: Option<String>)
 /// the session's instructions, and the global skills, which add the given
 /// ones. Its conversations still land in the real one.
 fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
-    let real = plan.given("HOME").map(|home| home.join(".gemini")).or_else(gemini_dir).ok_or(AgentError::NoHome)?;
+    let real = plan
+        .given(HOME_VARIABLE)
+        .or_else(|| plan.given("HOME"))
+        .map(|home| home.join(".gemini"))
+        .or_else(gemini_dir)
+        .ok_or(AgentError::NoHome)?;
     fs::create_dir_all(app_dir(&real))?;
     fs::create_dir_all(real.join("config"))?;
     let overlay = plan.scratch.join("antigravity-gemini");
@@ -542,30 +567,43 @@ impl Agent for Antigravity {
     fn model_hosts(&self) -> &'static [&'static str] {
         &["generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "accounts.google.com"]
     }
-    fn homes(&self, home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
-        vec![home.join(".gemini"), home.join(".antigravity")]
+    fn homes(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        vec![crate::home_from(home, env, HOME_VARIABLE, "").join(".gemini"), home.join(".antigravity")]
     }
 
-    fn mcp_configs(&self, home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
-        vec![crate::McpConfig { path: home.join(".gemini").join(MCP_CONFIG), format: crate::McpFormat::McpServers }]
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let gemini = crate::home_from(home, env, HOME_VARIABLE, "").join(".gemini");
+        vec![crate::McpConfig { path: gemini.join(MCP_CONFIG), format: crate::McpFormat::McpServers }]
     }
 
     fn memory_stores(
         &self,
         home: &Path,
-        _env: &dyn Fn(&str) -> Option<String>,
+        env: &dyn Fn(&str) -> Option<String>,
         project: Option<&Path>,
     ) -> Vec<crate::memory::Store> {
         use crate::memory::{Kind, Scope, Store};
         // No memory of its own: `/learn` writes rules. `GEMINI.md` is
         // Gemini CLI's too.
+        let gemini = crate::home_from(home, env, HOME_VARIABLE, "").join(".gemini");
         match project {
             Some(_) => Vec::new(),
             None => vec![
-                Store::new(Scope::Everywhere, Kind::Rules, home.join(".gemini/AGENTS.md")),
-                Store::new(Scope::Everywhere, Kind::Rules, home.join(".gemini/GEMINI.md")),
+                Store::new(Scope::Everywhere, Kind::Rules, gemini.join("AGENTS.md")),
+                Store::new(Scope::Everywhere, Kind::Rules, gemini.join("GEMINI.md")),
             ],
         }
+    }
+
+    fn account_env(&self, home: &Path) -> Vec<(&'static str, PathBuf)> {
+        vec![(HOME_VARIABLE, home.to_owned())]
+    }
+
+    /// agy may keep its sign-in in the OS keyring where there is one, which
+    /// two accounts' homes wouldn't keep apart; on Linux and WSL without a
+    /// keyring it's a file in `.gemini`.
+    fn sign_in_apart(&self) -> crate::SignInApart {
+        crate::SignInApart::Unchecked
     }
 
     fn id(&self) -> &'static str {
@@ -611,28 +649,35 @@ impl Agent for Antigravity {
     }
 
     fn side_transcripts(&self, transcript: &Path) -> Vec<(String, PathBuf)> {
-        gemini_dir().map(|gemini| subagents_in(&app_dir(&gemini), transcript)).unwrap_or_default()
+        gemini_dirs()
+            .into_iter()
+            .map(|gemini| app_dir(&gemini))
+            .find(|app| transcript.starts_with(app))
+            .map(|app| subagents_in(&app, transcript))
+            .unwrap_or_default()
     }
 
     fn discover(&self, cwd: &Path, since_ms: i64, known: &[String]) -> Option<Found> {
-        discover_in(&app_dir(&gemini_dir()?), cwd, since_ms, known)
+        discover_in(&app_dir(&gemini_dir_in(cwd)?), cwd, since_ms, known)
     }
 
     fn on_disk(&self, _dirs: &[PathBuf]) -> Vec<OnDisk> {
-        gemini_dir().map(|gemini| on_disk_in(&app_dir(&gemini))).unwrap_or_default()
+        gemini_dirs().iter().flat_map(|gemini| on_disk_in(&app_dir(gemini))).collect()
     }
 
     fn can_restore(&self, session: &CheckedSession) -> bool {
-        gemini_dir().is_some_and(|gemini| resumable_in(&app_dir(&gemini), &session.id))
+        gemini_dirs().iter().any(|gemini| resumable_in(&app_dir(gemini), &session.id))
     }
 
     /// Writes nothing: agy resumes a conversation it still keeps, and any
-    /// other starts primed.
-    fn restore(&self, _root: &Path, _cwd: &Path, session: &CheckedSession) -> Result<PathBuf, AgentError> {
-        let app = app_dir(&gemini_dir().ok_or(AgentError::NoHome)?);
-        if !resumable_in(&app, &session.id) {
-            return Err(AgentError::NotKept(session.id.clone()));
-        }
+    /// other starts primed. It looks in the account's home for `cwd` first.
+    fn restore(&self, _root: &Path, cwd: &Path, session: &CheckedSession) -> Result<PathBuf, AgentError> {
+        let app = gemini_dir_in(cwd)
+            .into_iter()
+            .chain(gemini_dirs())
+            .map(|gemini| app_dir(&gemini))
+            .find(|app| resumable_in(app, &session.id))
+            .ok_or_else(|| AgentError::NotKept(session.id.clone()))?;
         Ok(transcript_in(&app, &session.id))
     }
 

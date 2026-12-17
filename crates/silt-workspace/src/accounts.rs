@@ -259,12 +259,12 @@ impl Accounts {
         match permitted.as_slice() {
             [] => Err(PickRefusal::NoneAllowed { agent: agent.clone() }),
             [only] => Ok((*only).clone()),
-            several => several.iter().find(|name| name.is_default()).map(|name| (*name).clone()).ok_or_else(|| {
-                PickRefusal::Choose {
+            several => {
+                several.iter().find(|name| name.is_default()).map(|name| (*name).clone()).ok_or_else(|| PickRefusal::Choose {
                     agent: agent.clone(),
                     names: several.iter().map(|name| AgentKey::for_account(agent, name).to_string()).collect(),
-                }
-            }),
+                })
+            }
         }
     }
 }
