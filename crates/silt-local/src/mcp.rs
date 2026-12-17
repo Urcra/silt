@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::v1::schema::McpServer;
+use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
 use rmcp::ServiceExt as _;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::RunningService;
@@ -198,10 +198,19 @@ fn name_of(server: &McpServer) -> String {
     }
 }
 
+/// The program a stdio server runs, looked up as the system would: on
+/// Windows a bare `npx` is `npx.cmd`, which isn't found by its name alone.
+fn program(stdio: &McpServerStdio) -> std::path::PathBuf {
+    let mut env: Vec<(String, String)> =
+        stdio.env.iter().map(|variable| (variable.name.clone(), variable.value.clone())).collect();
+    env.push(("PATH".to_owned(), silt_os::program_path().to_string_lossy().into_owned()));
+    silt_os::program_in(&stdio.command.to_string_lossy(), &env)
+}
+
 async fn connect(server: &McpServer) -> Result<Client, String> {
     match server {
         McpServer::Stdio(stdio) => {
-            let mut command = tokio::process::Command::new(&stdio.command);
+            let mut command = tokio::process::Command::new(program(stdio));
             command.args(&stdio.args).stderr(std::process::Stdio::null()).kill_on_drop(true);
             for variable in &stdio.env {
                 command.env(&variable.name, &variable.value);

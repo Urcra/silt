@@ -7337,6 +7337,7 @@ dependencies = [
  "serde",
  "serde_json",
  "silt-computer",
+ "silt-os",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
