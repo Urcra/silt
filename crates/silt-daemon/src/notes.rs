@@ -80,7 +80,7 @@ impl Core {
         for remote in self.remotes.clone() {
             match remote.projects().await {
                 Ok(reply) => {
-                    self.keep_listed_multi(&reply.projects).await;
+                    Box::pin(self.keep_listed_multi(&reply.projects)).await;
                     let projects = reply.projects.into_iter().map(|project| (project.repo, project.git_notes)).collect();
                     self.notes_settings_read(&remote.config.url, projects);
                 }

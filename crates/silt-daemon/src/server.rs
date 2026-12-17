@@ -499,7 +499,7 @@ pub(crate) async fn turn(
         }
         Event::Personal(synced) => core.personal_synced(*synced).await,
         Event::NotesSettings { server, projects, multi } => {
-            core.keep_listed_multi(&multi).await;
+            Box::pin(core.keep_listed_multi(&multi)).await;
             core.notes_settings_read(&server, projects);
         }
         Event::Control(event) => core.control_event(event).await,

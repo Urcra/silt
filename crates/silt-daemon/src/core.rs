@@ -2462,10 +2462,10 @@ impl Core {
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),
             Request::MakeMultiProject { name, folder, members } => {
-                return answer_later(reply, self.make_multi_project(&name, &folder, members).await);
+                return answer_later(reply, Box::pin(self.make_multi_project(&name, &folder, members)).await);
             }
-            Request::SetMultiMembers(set) => return answer_later(reply, self.set_multi_members(set).await),
-            Request::SetMultiFolder { repo, folder } => to_response(self.set_multi_folder(&repo, &folder).await),
+            Request::SetMultiMembers(set) => return answer_later(reply, Box::pin(self.set_multi_members(set)).await),
+            Request::SetMultiFolder { repo, folder } => to_response(Box::pin(self.set_multi_folder(&repo, &folder)).await),
             Request::Subfolders { dir } => return answer_later(reply, Ok(crate::projects::subfolders(dir))),
             Request::CloneProject { url, path } => return answer_later(reply, self.clone_project(&url, &path)),
             Request::ProjectHome { repo, home } => to_response(self.set_project_home(&repo, &home).await),
@@ -4567,7 +4567,7 @@ impl Core {
             if let Err(error) = self.check_commit(id, Defer::UntilLoaded).await {
                 warn!(%error, checkout = %id, "could not record a new commit");
             }
-            if let Err(error) = self.check_member_commits(id).await {
+            if let Err(error) = Box::pin(self.check_member_commits(id)).await {
                 warn!(%error, checkout = %id, "could not record a member's new commit");
             }
         }
