@@ -168,10 +168,9 @@ impl Build<'_> {
     }
 }
 
-/// The build for `machine`: Metal on a Mac; on Linux CUDA with an NVIDIA
-/// GPU, else Vulkan, which serves AMD and Intel too, else the CPU's. `None`
-/// where llama.cpp has none Silt takes, such as Windows, whose builds need
-/// their own runtime.
+/// The build for `machine`: Metal on a Mac; on Linux and Windows CUDA with
+/// an NVIDIA GPU, else Vulkan, which serves AMD and Intel too, else the
+/// CPU's. `None` where llama.cpp has none Silt takes, such as an Intel Mac.
 pub fn choose_build<'a>(release: &'a Release, machine: &Machine) -> Option<Build<'a>> {
     let arch = match machine.arch {
         "x86_64" => "x64",
@@ -186,13 +185,14 @@ pub fn choose_build<'a>(release: &'a Release, machine: &Machine) -> Option<Build
     };
     match machine.os {
         "macos" => named(&format!("macos-{arch}"), Backend::Metal),
-        "linux" => {
+        "linux" | "windows" => {
+            let (os, cpu, extension) = if machine.os == "linux" { ("ubuntu", "", ".tar.gz") } else { ("win", "cpu-", ".zip") };
             let cuda = match machine.gpu {
-                Gpu::Nvidia { cuda } => cuda_build(release, arch, cuda),
+                Gpu::Nvidia { cuda } => cuda_build(release, os, arch, extension, cuda),
                 Gpu::Other => None,
             };
-            cuda.or_else(|| named(&format!("ubuntu-vulkan-{arch}"), Backend::Vulkan))
-                .or_else(|| named(&format!("ubuntu-{arch}"), Backend::Cpu))
+            cuda.or_else(|| named(&format!("{os}-vulkan-{arch}"), Backend::Vulkan))
+                .or_else(|| named(&format!("{os}-{cpu}{arch}"), Backend::Cpu))
         }
         _ => None,
     }
@@ -200,13 +200,16 @@ pub fn choose_build<'a>(release: &'a Release, machine: &Machine) -> Option<Build
 
 /// The CUDA build for a driver that runs up to `driver`: the newest CUDA it
 /// runs, or with the driver's unknown, the oldest, which most run. Only one
-/// whose CUDA libraries are published beside it.
-fn cuda_build<'a>(release: &'a Release, arch: &str, driver: Option<CudaVersion>) -> Option<Build<'a>> {
-    let prefix = format!("llama-{}-bin-ubuntu-cuda-", release.tag);
-    let suffix = format!("-{arch}.tar.gz");
+/// whose CUDA libraries are published beside it: on Linux named for the
+/// build, on Windows only for the CUDA version.
+fn cuda_build<'a>(release: &'a Release, os: &str, arch: &str, extension: &str, driver: Option<CudaVersion>) -> Option<Build<'a>> {
+    let prefix = format!("llama-{}-bin-{os}-cuda-", release.tag);
+    let suffix = format!("-{arch}{extension}");
     let builds = release.assets.iter().filter_map(|archive| {
         let version = CudaVersion::parse(archive.name.strip_prefix(&prefix)?.strip_suffix(&suffix)?)?;
-        let libraries = release.asset(&format!("cudart-{}", archive.name))?;
+        let libraries = release
+            .asset(&format!("cudart-{}", archive.name))
+            .or_else(|| release.asset(&format!("cudart-llama-bin-{os}-cuda-{version}{suffix}")))?;
         Some((version, Build { archive, libraries: Some(libraries), backend: Backend::Cuda }))
     });
     match driver {
@@ -468,8 +471,9 @@ impl Runtimes {
         }
         let recent = parse_releases(&Self::ask(client, &recent_url(releases)).await?);
         recent.into_iter().find(|release| choose_build(release, machine).is_some()).ok_or_else(|| {
+            let install = if machine.os == "macos" { "install it with `brew install llama.cpp`" } else { "install llama-server" };
             LlmError::Fetch(format!(
-                "llama.cpp's release {} has no build Silt takes for this machine; install llama-server and put it on the PATH",
+                "llama.cpp's release {} has no build Silt takes for this machine; {install} and put it on the PATH",
                 latest.tag
             ))
         })
@@ -525,8 +529,24 @@ impl Runtimes {
                 let _ = tokio::fs::remove_dir_all(entry.path()).await;
             }
         }
-        find_program(&target, MOST_DEPTH).ok_or_else(|| LlmError::Corrupt(format!("{} has no {PROGRAM}", build.archive.name)))
+        let program = find_program(&target, MOST_DEPTH)
+            .ok_or_else(|| LlmError::Corrupt(format!("{} has no {PROGRAM}", build.archive.name)))?;
+        if cfg!(windows)
+            && let Some(missing) = missing_library(&program).await
+        {
+            return Err(LlmError::Start(missing));
+        }
+        Ok(program)
     }
+}
+
+/// What a fetched build lacks to run, when it's a library Windows doesn't
+/// have; the build stays, to run once that's installed.
+async fn missing_library(program: &Path) -> Option<String> {
+    let mut command = tokio::process::Command::new(program);
+    command.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(30), command.status()).await.ok()?.ok()?;
+    crate::server::missing_runtime(status)
 }
 
 #[cfg(test)]
@@ -556,12 +576,13 @@ mod tests {
         .expect("parses")
     }
 
-    /// As llama.cpp's `b13368` lists its Linux builds, trimmed.
+    /// As llama.cpp's `b13368` lists its Linux and Windows builds, trimmed.
     fn cuda_release() -> Release {
         let names = [
             "cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
             "cudart-llama-b13368-bin-ubuntu-cuda-13.5-arm64.tar.gz",
             "cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            "cudart-llama-bin-win-cuda-12.4-x64.zip",
             "cudart-llama-bin-win-cuda-13.5-x64.zip",
             "llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
             "llama-b13368-bin-ubuntu-cuda-13.5-arm64.tar.gz",
@@ -570,7 +591,13 @@ mod tests {
             "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
             "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
             "llama-b13368-bin-ubuntu-x64.tar.gz",
+            "llama-b13368-bin-win-cpu-arm64.zip",
+            "llama-b13368-bin-win-cpu-x64.zip",
+            "llama-b13368-bin-win-cuda-12.4-x64.zip",
+            "llama-b13368-bin-win-cuda-13.5-arm64.zip",
             "llama-b13368-bin-win-cuda-13.5-x64.zip",
+            "llama-b13368-bin-win-rocm-10.0-x64.zip",
+            "llama-b13368-bin-win-vulkan-x64.zip",
         ];
         let assets: Vec<Value> = names.iter().map(|name| asset("b13368", name)).collect();
         parse_release(&json!({"tag_name": "b13368", "prerelease": true, "assets": assets})).expect("parses")
@@ -588,7 +615,7 @@ mod tests {
         assert_eq!(name("macos", "aarch64"), Some("llama-b9700-bin-macos-arm64.tar.gz"));
         assert_eq!(name("linux", "x86_64"), Some("llama-b9700-bin-ubuntu-vulkan-x64.tar.gz"), "Vulkan, for AMD and Intel too");
         assert_eq!(name("linux", "aarch64"), None, "an asset without a SHA-256 is never taken");
-        assert_eq!(name("windows", "x86_64"), None);
+        assert_eq!(name("windows", "x86_64"), None, "a CUDA build only, and without its libraries");
         let nvidia = Gpu::Nvidia { cuda: CudaVersion::parse("13.5") };
         assert_eq!(
             chosen(&release, "linux", "x86_64", nvidia).map(|(name, _, backend)| (name, backend)),
@@ -635,6 +662,35 @@ mod tests {
                 .map(|(_, _, backend)| backend),
             Some(Backend::Vulkan),
             "a CUDA build is taken only with its libraries"
+        );
+    }
+
+    #[test]
+    fn windows_gets_cuda_with_its_libraries_else_vulkan_else_the_cpus() {
+        let release = cuda_release();
+        let on = |driver: Option<&str>, arch| {
+            let gpu = driver.map_or(Gpu::Other, |driver| Gpu::Nvidia { cuda: CudaVersion::parse(driver) });
+            chosen(&release, "windows", arch, gpu)
+        };
+        assert_eq!(
+            on(Some("13.5"), "x86_64"),
+            Some(("llama-b13368-bin-win-cuda-13.5-x64.zip", Some("cudart-llama-bin-win-cuda-13.5-x64.zip"), Backend::Cuda)),
+            "Windows' CUDA libraries are named for the CUDA version alone"
+        );
+        assert_eq!(
+            on(Some("12.8"), "x86_64").map(|(name, libraries, _)| (name, libraries)),
+            Some(("llama-b13368-bin-win-cuda-12.4-x64.zip", Some("cudart-llama-bin-win-cuda-12.4-x64.zip")))
+        );
+        assert_eq!(
+            on(Some("12.0"), "x86_64"),
+            Some(("llama-b13368-bin-win-vulkan-x64.zip", None, Backend::Vulkan)),
+            "a driver older than every CUDA build"
+        );
+        assert_eq!(on(None, "x86_64"), Some(("llama-b13368-bin-win-vulkan-x64.zip", None, Backend::Vulkan)));
+        assert_eq!(
+            on(Some("13.5"), "aarch64"),
+            Some(("llama-b13368-bin-win-cpu-arm64.zip", None, Backend::Cpu)),
+            "no CUDA libraries for arm64 here, nor Vulkan"
         );
     }
 
@@ -720,6 +776,25 @@ mod tests {
         assert!(into.join("build/bin/libllama.so").is_file(), "its libraries come along");
     }
 
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (path, bytes) in files {
+            zip.start_file(*path, zip::write::SimpleFileOptions::default()).expect("start");
+            io::Write::write_all(&mut zip, bytes).expect("write");
+        }
+        zip.finish().expect("finish").into_inner()
+    }
+
+    /// llama.cpp's Windows builds are flat zips; the others a tarball with a
+    /// folder.
+    fn fetched_server(llama: &Path) -> PathBuf {
+        let build = llama.join("b13368");
+        let name = format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX);
+        if cfg!(windows) { build.join(name) } else { build.join("llama-b13368").join(name) }
+    }
+
+    const CUDA_LIBRARY: &str = if cfg!(windows) { "cudart64_13.dll" } else { "libcudart.so.13" };
+
     fn sha256(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
@@ -734,27 +809,47 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
-        let program = server_path("llama-b13368");
-        let build = tar_gz(&[(program.as_str(), 0o755, b"elf\n"), ("llama-b13368/libggml-cuda.so", 0o755, b"elf\n")]);
-        let libraries = tar_gz(&[("cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64/libcudart.so.13", 0o644, b"cuda\n")]);
+        let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" };
+        let (build, libraries, names) = if cfg!(windows) {
+            let program = server_path(".");
+            (
+                zip(&[(program.trim_start_matches("./"), b"exe\n"), ("ggml-cuda.dll", b"dll\n")]),
+                zip(&[(CUDA_LIBRARY, b"cuda\n")]),
+                [
+                    format!("llama-b13368-bin-win-vulkan-{arch}.zip"),
+                    format!("llama-b13368-bin-win-cuda-13.5-{arch}.zip"),
+                    format!("cudart-llama-bin-win-cuda-13.5-{arch}.zip"),
+                ]
+                .to_vec(),
+            )
+        } else {
+            let program = server_path("llama-b13368");
+            (
+                tar_gz(&[(program.as_str(), 0o755, b"elf\n"), ("llama-b13368/libggml-cuda.so", 0o755, b"elf\n")]),
+                tar_gz(&[(&format!("cudart-llama-b13368-bin-ubuntu-cuda-13.5-{arch}/{CUDA_LIBRARY}"), 0o644, b"cuda\n")]),
+                [
+                    format!("llama-b13368-bin-macos-{arch}.tar.gz"),
+                    format!("llama-b13368-bin-ubuntu-vulkan-{arch}.tar.gz"),
+                    format!("llama-b13368-bin-ubuntu-cuda-13.5-{arch}.tar.gz"),
+                    format!("cudart-llama-b13368-bin-ubuntu-cuda-13.5-{arch}.tar.gz"),
+                ]
+                .to_vec(),
+            )
+        };
         let tag_file = b"b13368\n".to_vec();
-        let served = |name: &str, bytes: &[u8]| {
+        let served = |name: &str| {
+            let bytes = if name.starts_with("cudart-") { &libraries } else { &build };
             json!({"name": name, "browser_download_url": format!("{url}/download/{name}"), "size": bytes.len(),
                 "digest": format!("sha256:{}", sha256(bytes))})
         };
-        let (os, arch) = (std::env::consts::OS, if std::env::consts::ARCH == "aarch64" { "arm64" } else { "x64" });
-        let kinds = match os {
-            "macos" => vec![format!("macos-{arch}")],
-            _ => vec![format!("ubuntu-vulkan-{arch}"), format!("ubuntu-cuda-13.5-{arch}")],
-        };
-        let mut assets: Vec<Value> =
-            kinds.iter().map(|kind| served(&format!("llama-b13368-bin-{kind}.tar.gz"), &build)).collect();
-        assets.push(served(&format!("cudart-llama-b13368-bin-ubuntu-cuda-13.5-{arch}.tar.gz"), &libraries));
+        let assets: Vec<Value> = names.iter().map(|name| served(name)).collect();
+        let tag_asset = json!({"name": "nightly-tag.txt", "browser_download_url": format!("{url}/download/nightly-tag.txt"),
+            "size": tag_file.len(), "digest": format!("sha256:{}", sha256(&tag_file))});
         let tagged = json!({"tag_name": "b13368", "prerelease": true, "assets": assets});
         let latest = if listed_only {
             json!({"tag_name": "v1.2.0", "assets": []})
         } else {
-            json!({"tag_name": "v1.2.0", "assets": [served("nightly-tag.txt", &tag_file)]})
+            json!({"tag_name": "v1.2.0", "assets": [tag_asset]})
         };
         let listed = json!([latest.clone(), {"tag_name": "b13369", "assets": []}, tagged.clone()]);
         let app = Router::new()
@@ -772,7 +867,6 @@ mod tests {
         url
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn the_build_the_latest_release_names_is_fetched_with_cuda_beside_it() {
         let url = github(false).await;
@@ -786,13 +880,13 @@ mod tests {
             .await
             .expect("fetched");
         assert_eq!(last.0, last.1, "every byte came");
-        assert_eq!(server, dir.path().join("llama.cpp/b13368/llama-b13368").join(PROGRAM));
+        assert_eq!(server, fetched_server(&dir.path().join("llama.cpp")));
         assert!(runtimes.holds(&server));
         let fetched = runtimes.fetched(&server).expect("its record");
         assert_eq!((fetched.release.as_str(), fetched.build.as_str()), ("v1.2.0", "b13368"));
-        if std::env::consts::OS == "linux" {
+        if std::env::consts::OS != "macos" {
             assert_eq!(fetched.backend, Backend::Cuda);
-            assert!(server.with_file_name("libcudart.so.13").is_file(), "CUDA's libraries beside the program");
+            assert!(server.with_file_name(CUDA_LIBRARY).is_file(), "CUDA's libraries beside the program");
             assert!(!dir.path().join("llama.cpp/b13368").join(LIBRARIES_DIR).exists());
         }
         let leftovers: Vec<_> =
@@ -800,7 +894,6 @@ mod tests {
         assert_eq!(leftovers, ["b13368"], "no archive or tag file is left");
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn without_a_named_build_the_newest_release_with_one_is_taken() {
         let url = github(true).await;
@@ -813,6 +906,6 @@ mod tests {
         let fetched = runtimes.fetched(&server).expect("its record");
         assert_eq!(fetched.build, "b13368");
         assert_ne!(fetched.backend, Backend::Cuda, "no NVIDIA GPU, no CUDA");
-        assert!(!server.with_file_name("libcudart.so.13").exists());
+        assert!(!server.with_file_name(CUDA_LIBRARY).exists());
     }
 }
