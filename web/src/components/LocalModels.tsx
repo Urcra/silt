@@ -12,7 +12,7 @@ import {
 } from '../api'
 import { keys, message } from '../query'
 import { SETTINGS_HEADING } from '../settingsContext'
-import { Button, EmptyState, Input, Switch, cx, toast } from '../ui'
+import { Button, Dot, EmptyState, Icon, Input, Switch, cx, toast } from '../ui'
 import { LocalAgentWeb } from './LocalAgentWeb'
 
 const FIT: Record<ModelFit, { label: string; tone: string }> = {
@@ -153,9 +153,10 @@ function ModelSettingsForm({ model, onDone }: { model: LocalModel; onDone: () =>
           <span className="text-2xs text-fg-2">
             {gpu.state === 'up_to' &&
               `Fits wholly on the GPU up to ${gpu.context.toLocaleString()} tokens here, with this KV cache. `}
-            {gpu.state === 'measuring' && 'Working out how much fits wholly on the GPU… '}
+            {gpu.state === 'measuring' &&
+              'How much fits wholly on the GPU shows once it’s measured, while the model isn’t loaded. '}
             {gpu.state === 'too_big' && 'Part of it runs on the CPU at any context here. '}
-            Now {model.context.toLocaleString()}. Auto takes what fits when the model starts, at least 8,192.
+            It runs with {model.context.toLocaleString()} now. Auto takes what fits when the model starts, at least 8,192.
           </span>
         </div>
       </div>
@@ -222,6 +223,11 @@ function ModelSettingsForm({ model, onDone }: { model: LocalModel; onDone: () =>
   )
 }
 
+/** Where a model came from: its repository, or a file's name, whose whole path is in the title. */
+function shownSource(source: string): string {
+  return /^(\/|[A-Za-z]:[\\/])/.test(source) ? (source.split(/[\\/]/).pop() ?? source) : source
+}
+
 function Installed({ model, onRemove, onChanged }: { model: LocalModel; onRemove: () => void; onChanged: () => void }) {
   const [open, setOpen] = useState(false)
   return (
@@ -231,19 +237,30 @@ function Installed({ model, onRemove, onChanged }: { model: LocalModel; onRemove
           <span className="font-medium">{model.name}</span>
           <span className="ml-2 font-mono text-2xs text-fg-2">{model.id}</span>
           <span className="block text-xs text-fg-2">
-            From {model.source} · {gigabytes(model.size)} · {model.context.toLocaleString()} tokens of context
+            From{' '}
+            <span title={model.source} className="break-all">
+              {shownSource(model.source)}
+            </span>{' '}
+            · {gigabytes(model.size)} · {model.context.toLocaleString()} tokens of context
             {model.draft !== null && ` · drafts ${model.draft} ahead`}
           </span>
         </span>
         <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
           {model.placement ? (
-            <span className={cx('text-2xs font-medium', model.placement === 'gpu' ? 'text-ok' : 'text-warn-fg')}>
+            <span
+              className={cx(
+                'inline-flex items-center gap-1.5 text-2xs font-medium',
+                model.placement === 'gpu' ? 'text-ok' : 'text-warn-fg',
+              )}
+            >
+              <Dot tone={model.placement === 'gpu' ? 'ok' : 'warn'} />
               {PLACEMENT[model.placement]}
             </span>
           ) : (
             <Fit fit={model.fit} />
           )}
           <Button variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+            <Icon name="chevronRight" className={cx('h-3 w-3 transition-transform', open && 'rotate-90')} />
             Settings
           </Button>
           <Button variant="ghost" size="sm" onClick={onRemove}>
