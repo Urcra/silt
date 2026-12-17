@@ -225,6 +225,8 @@ pub struct ThreadState {
     conversation: Vec<usize>,
     title: Option<String>,
     title_stamp: Option<Stamp>,
+    #[serde(default)]
+    labels: BTreeMap<String, (Option<String>, Stamp)>,
     lease: Option<(DeviceId, u64)>,
     forked_from: Option<ThreadId>,
     fork_point: Option<Frontier>,
@@ -243,6 +245,11 @@ impl ThreadState {
 
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// The thread's active labels (ADR 0221).
+    pub fn labels(&self) -> BTreeMap<String, String> {
+        self.labels.iter().filter_map(|(key, (value, _))| value.as_ref().map(|value| (key.clone(), value.clone()))).collect()
     }
 
     /// The device that may write to the thread, with the lease's epoch.
@@ -1631,6 +1638,20 @@ impl Family {
             {
                 thread.title = Some(title.clone());
                 thread.title_stamp = stamp;
+            }
+            if let crate::delta::ConvOp::Label { key, value } = conv
+                && let Some(stamp) = stamp
+                && crate::delta::is_valid_label_key(key)
+                && value.as_deref().is_none_or(crate::delta::is_valid_label_value)
+            {
+                let replace = thread.labels.get(key).is_none_or(|(_, current)| stamp > *current);
+                let active = thread.labels.values().filter(|(existing, _)| existing.is_some()).count();
+                let fits = thread.labels.get(key).is_some_and(|(existing, _)| existing.is_some())
+                    || value.is_none()
+                    || active < crate::delta::MAX_LABELS;
+                if replace && fits {
+                    thread.labels.insert(key.clone(), (value.clone(), stamp));
+                }
             }
             if let crate::delta::ConvOp::CloudSession { id, .. } = conv {
                 thread.cloud = Some(id.clone());

@@ -453,6 +453,7 @@ fn summary(
         terminal: running.get(&row.id).is_some_and(|(_, agent)| agent.terminal),
         agent_settings: None,
         computer: false,
+        labels: own.labels.clone(),
     }
 }
 
@@ -2437,6 +2438,7 @@ async fn search(
                 turn: None,
                 before_compaction: false,
                 artifact: hit.artifact,
+                labels: hit.labels,
             })
             .collect(),
     ))
@@ -2455,17 +2457,46 @@ pub(crate) async fn edited_hits(
     if query.branch.is_some() || query.file.is_some() || query.q.trim().is_empty() {
         return Ok(Vec::new());
     }
+    let label_filters: Vec<(String, Option<String>)> = match query.labels.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut out = Vec::new();
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Ok(parsed) = silt_log::parse_label_filter(item) else {
+                    return Ok(Vec::new());
+                };
+                out.push(parsed);
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
     let readable = Readable::load(server, user).await?;
     // Only families that showed a doc or a sheet are read.
-    let edited: HashSet<FamilyId> = {
+    let (edited, labels_by_thread): (HashSet<FamilyId>, HashMap<ThreadId, std::collections::BTreeMap<String, String>>) = {
         let index = server.shared.index.lock().await;
-        readable.families().into_iter().filter(|family| index.digest(*family).is_some_and(|digest| digest.edited)).collect()
+        let edited =
+            readable.families().into_iter().filter(|family| index.digest(*family).is_some_and(|digest| digest.edited)).collect();
+        let labels = readable
+            .rows
+            .iter()
+            .map(|row| {
+                let labels = index
+                    .digest(row.family)
+                    .and_then(|digest| digest.threads.get(&row.id))
+                    .map(|entry| entry.labels.clone())
+                    .unwrap_or_default();
+                (row.id, labels)
+            })
+            .collect();
+        (edited, labels)
     };
     let mut found = Vec::new();
     for row in &readable.rows {
+        let thread_labels = labels_by_thread.get(&row.id);
         if query.repo.as_ref().is_some_and(|repo| *repo != row.repo)
             || query.author.as_ref().is_some_and(|author| *author != row.owner)
             || !edited.contains(&row.family)
+            || (!label_filters.is_empty() && !thread_labels.is_some_and(|labels| silt_log::labels_match(labels, &label_filters)))
         {
             continue;
         }
@@ -2510,6 +2541,7 @@ pub(crate) async fn edited_hits(
             snippet,
             time_ms,
             artifact: Some(artifact),
+            labels: labels_by_thread.get(&row.id).cloned().unwrap_or_default(),
         });
         if hits.len() >= limit {
             break;

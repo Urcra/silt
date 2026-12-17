@@ -88,6 +88,7 @@ import {
   tasksOf,
 } from '../tasks'
 import { RunningStrip, TaskCard } from './Tasks'
+import { ThreadLabelChips } from './ThreadLabels'
 import { AskCard, AskStrip, AskedNote } from './Asks'
 import { CloudAsks, CloudCard, CloudStrip } from './CloudCalls'
 import { cloudOfCall } from '../askCall'
@@ -1555,14 +1556,21 @@ export function ThreadHeader({
   /** Back to the conversation, from the expanded review, in place of the panel's toggle. */
   onConversation?: () => void
 }) {
+  const hasLabels = Boolean(summary?.labels && Object.keys(summary.labels).length > 0)
   return (
-    <header className="@container/head sticky top-0 z-10 flex h-12 shrink-0 items-center gap-2.5 border-b border-line-subtle bg-bg px-4 md:pr-3 md:pl-5">
+    <header
+      className={cx(
+        '@container/head sticky top-0 z-10 flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-line-subtle bg-bg px-4 md:pr-3 md:pl-5',
+        hasLabels ? 'min-h-12 py-1.5' : 'h-12',
+      )}
+    >
       <DrawerButton />
       {/* Only the title: the project, branch, machine, agent and id are in the sidebar and the panel already. */}
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
         <h1 className="min-w-0 truncate text-heading leading-tight font-medium" title={summary?.title ?? undefined}>
           {summary?.title ?? 'Thread'}
         </h1>
+        <ThreadLabelChips labels={summary?.labels} limit={3} />
         {waiting ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-warn-tint px-2 py-0.5 text-2xs whitespace-nowrap max-md:hidden">
             <Dot tone="warn" />

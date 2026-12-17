@@ -1105,3 +1105,54 @@ fn an_unrecorded_file_takes_no_text_edits() {
     let vv = family.graph().version_vector(family.graph().frontier());
     assert_eq!(family.lines_at("notes.txt", &vv, &mut blob_bases()), None);
 }
+
+#[test]
+fn labels_use_lww_and_do_not_inherit_on_fork() {
+    let mut family = Family::new();
+    let set_origin = family.delta(
+        CHECKOUT_A,
+        THREAD,
+        Author::User,
+        1,
+        family.thread_head(THREAD),
+        Op::Conv(ConvOp::Label { key: "origin".into(), value: Some("nuc-triage".into()) }),
+    );
+    family.apply(set_origin, &mut blob_bases()).expect("applies");
+    let set_key = family.delta(
+        CHECKOUT_A,
+        THREAD,
+        Author::User,
+        2,
+        family.thread_head(THREAD),
+        Op::Conv(ConvOp::Label { key: "key".into(), value: Some("storage".into()) }),
+    );
+    family.apply(set_key, &mut blob_bases()).expect("applies");
+    let update_origin = family.delta(
+        CHECKOUT_A,
+        THREAD,
+        Author::User,
+        3,
+        family.thread_head(THREAD),
+        Op::Conv(ConvOp::Label { key: "origin".into(), value: Some("nuc-watcher".into()) }),
+    );
+    family.apply(update_origin, &mut blob_bases()).expect("applies");
+    let remove_key = family.delta(
+        CHECKOUT_A,
+        THREAD,
+        Author::User,
+        4,
+        family.thread_head(THREAD),
+        Op::Conv(ConvOp::Label { key: "key".into(), value: None }),
+    );
+    family.apply(remove_key, &mut blob_bases()).expect("applies");
+
+    let labels = family.thread(THREAD).expect("thread").labels();
+    assert_eq!(labels.get("origin").map(String::as_str), Some("nuc-watcher"));
+    assert!(!labels.contains_key("key"));
+
+    // Forks do not inherit labels from their source thread (ADR 0221).
+    let fork = ThreadId(99);
+    let forked = family.delta(CHECKOUT_B, fork, Author::User, 5, family.thread_head(THREAD), Op::Fork { from: THREAD });
+    family.apply(forked, &mut blob_bases()).expect("fork applies");
+    assert!(family.thread(fork).expect("fork").labels().is_empty());
+}

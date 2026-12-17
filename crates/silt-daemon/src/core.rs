@@ -1409,6 +1409,26 @@ impl Core {
                 let _ = reply.send(answer);
                 return;
             }
+            if let Request::ThreadSettle { settled } = *asking {
+                let answer = match self.run_thread(&token).await {
+                    Ok(thread) => self
+                        .change_thread_state(
+                            &thread,
+                            crate::protocol::StateChange {
+                                pinned: None,
+                                snooze: None,
+                                settled: Some(settled),
+                                seen: false,
+                                reviewed_turn: None,
+                            },
+                        )
+                        .await
+                        .map(|_| if settled { "Thread settled." } else { "Thread reopened." }),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(to_response(answer));
+                return;
+            }
             if let Request::PutArtifact { artifact } = *asking {
                 let _ = reply.send(to_response(self.put_artifact(&token, *artifact).await));
                 return;
@@ -2378,7 +2398,7 @@ impl Core {
             Request::UsagePrices => return answer_later(reply, Ok(self.usage_prices())),
             Request::SetUsagePrices { overrides } => return answer_later(reply, Ok(self.set_usage_prices(overrides))),
             Request::AcpStart { thread, clone, agent, options } => {
-                to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, options).await)
+                to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, *options).await)
             }
             Request::DesignStart(start) => to_response(self.design_start(start).await),
             Request::Branches { clone } => to_response(self.branches(&clone)),
@@ -2447,6 +2467,22 @@ impl Core {
             }
             Request::LeaveOrg { server } => to_response(self.leave_org(server).await),
             Request::PeopleChange { change } => return answer_later(reply, self.people_change(change)),
+            Request::ThreadPrompt { thread, text, steer, plan, unsettle, agent } => {
+                let outcome = match self.prepare_thread_prompt(&thread, text, steer, plan, unsettle, agent).await {
+                    Ok(crate::acp::PreparedPrompt::Done(reply)) => Ok(reply),
+                    Ok(crate::acp::PreparedPrompt::Start { thread, agent, options }) => self
+                        .acp_start(Some(&thread), None, &agent, *options)
+                        .await
+                        .map(|started| crate::protocol::ThreadPromptReply { thread: started, delivery: "started".to_owned() }),
+                    Err(error) => Err(error),
+                };
+                to_response(outcome)
+            }
+            Request::ThreadStatus { thread } => to_response(self.thread_status(&thread).await),
+            Request::ThreadLabel { thread, set, remove } => to_response(self.thread_label(&thread, set, remove).await),
+            Request::ThreadSettle { .. } => {
+                Response::error("only an agent's run settles its own thread with its token; use ThreadState")
+            }
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),
@@ -5526,6 +5562,12 @@ impl Core {
         let Some(exe) = self.front.take_restart() else {
             return;
         };
+        if self.front.supervised() {
+            tracing::info!("no agent works now; exiting cleanly for supervisor restart");
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let _ = self.events.send(Event::Request(crate::protocol::Request::Shutdown, tx));
+            return;
+        }
         let mut command = std::process::Command::new(&exe);
         command.args(["daemon", "restart"]).current_dir("/").stdin(std::process::Stdio::null());
         match silt_os::spawn_detached(&mut command) {

@@ -356,7 +356,7 @@ impl Core {
                 thread: Some(thread),
                 clone: None,
                 agent,
-                options: StartOptions { mode, preset: chosen.map(preset).transpose()?, ..StartOptions::default() },
+                options: Box::new(StartOptions { mode, preset: chosen.map(preset).transpose()?, ..StartOptions::default() }),
             },
         })
     }
@@ -515,6 +515,7 @@ impl Core {
             questions: running.agent.questions.clone(),
             sign_in: running.agent.sign_in.clone(),
             context: None,
+            start_error: running.agent.sign_in.as_ref().map(|_| silt_proto::StartErrorKind::SignInRequired),
             error: None,
             modes: None,
             settings: Vec::new(),

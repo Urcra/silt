@@ -327,6 +327,7 @@ export interface SearchForm {
   branch?: string
   file?: string
   since?: string
+  labels?: string
 }
 
 const thread = (id: string) => `/api/threads/${encodeURIComponent(id)}`

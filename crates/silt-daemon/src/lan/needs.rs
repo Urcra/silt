@@ -380,7 +380,11 @@ impl Request {
             | Self::LanPhoneChange { .. }
             | Self::LanPhoneRevoke { .. }
             | Self::LanForget { .. }
-            // A stream of events only the daemon's socket carries.
+            // A stream of events and headless thread control only the daemon's socket carries.
+            | Self::ThreadPrompt { .. }
+            | Self::ThreadStatus { .. }
+            | Self::ThreadLabel { .. }
+            | Self::ThreadSettle { .. }
             | Self::Events { .. } => Machine,
         }
     }

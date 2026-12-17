@@ -46,7 +46,8 @@ pub mod view;
 /// keeps it, which every machine must read back as words (ADR 0161).
 /// 33: a thread that runs in its agent's own cloud, as a Codex Cloud thread
 /// does (`ConvOp::CloudThread`, ADR 0218).
-pub const PROTOCOL: u32 = 33;
+/// 34: key-value labels on a thread (`ConvOp::Label`, ADR 0221).
+pub const PROTOCOL: u32 = 34;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 /// The server's version of its threads, sent with each listing: a listing
@@ -812,6 +813,9 @@ pub struct SearchQuery {
     /// Milliseconds since the Unix epoch.
     pub since: Option<i64>,
     pub until: Option<i64>,
+    /// Comma-separated label filters (`key=value` or `key`), AND semantics (ADR 0221).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<String>,
     pub limit: Option<u32>,
 }
 
@@ -828,6 +832,9 @@ pub struct SearchHit {
     /// The doc or sheet whose text it's in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// The thread's labels (ADR 0221).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1360,6 +1367,99 @@ impl std::fmt::Display for AgentState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Why an agent could not start, for scripts and clients to act on (ADR 0220).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum StartErrorKind {
+    UnknownAgent,
+    NotInstalled,
+    SignInRequired,
+    PlanLimit,
+    WorkspaceRefused,
+    SandboxFailed,
+    StartTimeout,
+    ProcessFailed,
+}
+
+impl StartErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownAgent => "unknown_agent",
+            Self::NotInstalled => "not_installed",
+            Self::SignInRequired => "sign_in_required",
+            Self::PlanLimit => "plan_limit",
+            Self::WorkspaceRefused => "workspace_refused",
+            Self::SandboxFailed => "sandbox_failed",
+            Self::StartTimeout => "start_timeout",
+            Self::ProcessFailed => "process_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for StartErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classifies an agent start error string into a machine-readable kind.
+pub fn classify_start_error(error: &str, sign_in: bool) -> StartErrorKind {
+    if sign_in {
+        return StartErrorKind::SignInRequired;
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("no agent called") || lower.contains("unknown agent") {
+        return StartErrorKind::UnknownAgent;
+    }
+    if lower.contains("plan limit")
+        || lower.contains("rate limit")
+        || lower.contains("usage limit")
+        || lower.contains("quota")
+        || lower.contains("credit balance")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+    {
+        return StartErrorKind::PlanLimit;
+    }
+    if lower.contains("sign in")
+        || lower.contains("signed in")
+        || lower.contains("not logged in")
+        || lower.contains("log in")
+        || lower.contains("authenticate")
+        || lower.contains("authentication")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("expired token")
+        || lower.contains("401")
+    {
+        return StartErrorKind::SignInRequired;
+    }
+    if lower.contains("sandbox")
+        || lower.contains("bubblewrap")
+        || lower.contains("bwrap")
+        || lower.contains("seatbelt")
+        || lower.contains("pasta")
+    {
+        return StartErrorKind::SandboxFailed;
+    }
+    if lower.contains("workspace") || lower.contains("does not allow") || lower.contains("refuses") {
+        return StartErrorKind::WorkspaceRefused;
+    }
+    if lower.contains("not installed")
+        || lower.contains("no such file or directory")
+        || lower.contains("command not found")
+        || lower.contains("not found")
+        || lower.contains("enoent")
+    {
+        return StartErrorKind::NotInstalled;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return StartErrorKind::StartTimeout;
+    }
+    StartErrorKind::ProcessFailed
 }
 
 /// Someone's place in the org: every account on the server is a member,

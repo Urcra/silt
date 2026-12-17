@@ -53,6 +53,7 @@ impl Edited {
             turn: None,
             before_compaction: false,
             artifact: Some(self.artifact.clone()),
+            labels: std::collections::BTreeMap::new(),
         })
     }
 }
@@ -296,6 +297,7 @@ async fn found(store: &Store, remotes: &[Remote], asked: &Asked) -> Result<Found
         file: asked.filters.file.clone(),
         since: asked.filters.since,
         until: asked.filters.until,
+        labels: (!asked.filters.labels.is_empty()).then(|| asked.filters.labels.join(",")),
         limit: Some(asked.limit),
     };
     let mut servers: Option<Vec<SearchResult>> = None;
@@ -312,6 +314,7 @@ async fn found(store: &Store, remotes: &[Remote], asked: &Asked) -> Result<Found
                 turn: None,
                 before_compaction: false,
                 artifact: hit.artifact,
+                labels: hit.labels,
             })),
             Err(error) if filtered => {
                 return Err(CoreError::Invalid(format!("{} could not search: {error}", remote.config.url)));
@@ -319,7 +322,7 @@ async fn found(store: &Store, remotes: &[Remote], asked: &Asked) -> Result<Found
             Err(error) => tracing::warn!(%error, server = remote.config.url, "server search failed"),
         }
     }
-    let here = store.search(&asked.query, asked.limit).await?;
+    let here = if asked.query.trim().is_empty() { Vec::new() } else { store.search(&asked.query, asked.limit).await? };
     Ok(Found { servers, here })
 }
 
@@ -411,6 +414,62 @@ impl Core {
             }
         };
         let filtered = !asked.filters.is_empty();
+        // Filter-only query (empty `q` with label/date/etc. filters): match threads
+        // directly from summaries (ADR 0221) without invoking FTS.
+        if asked.query.trim().is_empty() && filtered {
+            let mut results: Vec<SearchResult> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(servers) = found.servers {
+                for hit in self.scoped_results(servers) {
+                    if !hit.repo.as_deref().is_some_and(silt_types::is_memory) && seen.insert(hit.thread.clone()) {
+                        results.push(hit);
+                    }
+                }
+            }
+            let keep = self.filtered(&asked.filters);
+            let now = crate::core::now_ms();
+            let mut local: Vec<ThreadSummary> = self
+                .thread_summaries()
+                .into_iter()
+                .filter(|summary| {
+                    let Ok(thread) = self.find_thread(&summary.id) else {
+                        return false;
+                    };
+                    self.shows(thread)
+                        && !seen.contains(&summary.id)
+                        && keep(thread)
+                        && asked.filters.since.is_none_or(|since| summary.last_ms >= since)
+                        && asked.filters.until.is_none_or(|until| summary.last_ms <= until)
+                })
+                .collect();
+            local.sort_by_key(|summary| std::cmp::Reverse(summary.last_ms));
+            for summary in local {
+                let status = if summary.merged {
+                    silt_proto::ThreadStatus::Merged
+                } else if now - summary.last_ms < silt_proto::ACTIVE_MS {
+                    silt_proto::ThreadStatus::Active
+                } else {
+                    silt_proto::ThreadStatus::Idle
+                };
+                results.push(SearchResult {
+                    thread: summary.id.clone(),
+                    kind: "thread".into(),
+                    snippet: summary.title.unwrap_or_else(|| summary.id.clone()),
+                    owner: (!summary.owner.is_empty()).then_some(summary.owner),
+                    status: Some(status),
+                    repo: Some(summary.repo),
+                    time_ms: Some(summary.last_ms),
+                    turn: None,
+                    before_compaction: false,
+                    artifact: None,
+                    labels: summary.labels,
+                });
+            }
+            results.sort_by_key(|hit| std::cmp::Reverse(hit.time_ms.unwrap_or(0)));
+            results.truncate(asked.limit as usize);
+            let _ = reply.send(Response::ok(results));
+            return;
+        }
         let mut plan = Plan { query: asked.query.clone(), limit: asked.limit as usize, ..Plan::default() };
         match found.servers {
             Some(servers) => {
@@ -573,6 +632,7 @@ impl Core {
                 turn: None,
                 before_compaction: false,
                 artifact: None,
+                labels: std::collections::BTreeMap::new(),
             };
             plan.indexed.push((hit.thread, result, hit.delta));
         }
@@ -621,7 +681,13 @@ impl Core {
             self.thread_summaries().into_iter().map(|summary| (summary.id.clone(), summary)).collect();
         let now = crate::core::now_ms();
         let filters = filters.clone();
+        let label_filters: Vec<(String, Option<String>)> =
+            filters.labels.iter().filter_map(|raw| silt_log::parse_label_filter(raw).ok()).collect();
+        let invalid_label = label_filters.len() != filters.labels.len();
         move |thread: ThreadId| {
+            if invalid_label {
+                return false;
+            }
             let Some(summary) = summaries.get(&thread.to_string()) else {
                 return false;
             };
@@ -639,6 +705,7 @@ impl Core {
                     self.commits(thread).iter().any(|commit| commit.branch.as_deref() == Some(branch.as_str()))
                 })
                 && filters.file.as_ref().is_none_or(|file| !self.changed_under(thread, file).0.is_empty())
+                && silt_log::labels_match(&summary.labels, &label_filters)
         }
     }
 
