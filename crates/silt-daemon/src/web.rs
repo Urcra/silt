@@ -380,6 +380,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/models/{id}", delete(model_remove))
         .route("/api/threads/{id}/erase", post(thread_erase))
         .route("/api/workspaces", get(workspaces).put(set_workspaces))
+        .route("/api/accounts", get(accounts).put(set_accounts))
         .route("/api/credentials", get(credentials))
         .route("/api/design-systems", get(design_systems))
         .route("/api/design-systems/catalog", get(design_catalog))
@@ -2674,10 +2675,12 @@ struct UsageQuery {
     thread: Option<String>,
     #[serde(default)]
     refresh: bool,
+    #[serde(default)]
+    account: Option<String>,
 }
 
 async fn agent_usage(State(web): State<Web>, Path(agent): Path<String>, Query(query): Query<UsageQuery>) -> HttpResponse {
-    ask(&web, Request::AgentUsage { agent, thread: query.thread, refresh: query.refresh }).await
+    ask(&web, Request::AgentUsage { agent, thread: query.thread, refresh: query.refresh, account: query.account }).await
 }
 
 fn default_true() -> bool {
@@ -2858,6 +2861,14 @@ async fn set_chat_settings(State(web): State<Web>, Json(settings): Json<crate::p
 
 async fn workspaces(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::Workspaces).await
+}
+
+async fn accounts(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::Accounts).await
+}
+
+async fn set_accounts(State(web): State<Web>, Json(accounts): Json<silt_workspace::Accounts>) -> HttpResponse {
+    ask(&web, Request::SetAccounts { accounts }).await
 }
 
 async fn credentials(State(web): State<Web>) -> HttpResponse {

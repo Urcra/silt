@@ -427,6 +427,12 @@ fn summary(
         repo: row.repo.clone(),
         title: own.title(),
         agent: own.agent.as_deref().map(agent_command),
+        account: own
+            .session
+            .as_ref()
+            .and_then(|session| own.accounts.get(session))
+            .filter(|account| account.as_str() != silt_workspace::DEFAULT_ACCOUNT)
+            .cloned(),
         created_ms: row.created_ms,
         messages: own.messages,
         edits: own.edits,

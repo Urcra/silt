@@ -880,6 +880,7 @@ impl Core {
             core.repair_checkouts_taken_for_clones().await;
             core.follow_clones_to_their_projects().await;
             core.remember_clones_threads_ran_in().await;
+            core.adopt_workspace_homes();
             core.share_workspace_homes();
         }
         steps.then("family_clones");
@@ -2379,12 +2380,19 @@ impl Core {
                 return answer_later(reply, self.presence(&thread, file, line, draft, leaving));
             }
             Request::AcpAgents => Response::ok(self.acp_agents()),
-            Request::AgentUsage { agent, thread, refresh } => {
+            Request::AgentUsage { agent, thread, refresh, account } => {
                 // A thread's folder may be in a workspace whose agents sign in apart; a thread not here asks as this machine.
-                let cwd = thread.and_then(|thread| self.find_thread(&thread).and_then(|thread| self.clone_of(thread)).ok());
+                let found = thread.as_deref().and_then(|thread| self.find_thread(thread).ok());
+                let cwd = found.and_then(|thread| self.clone_of(thread).ok());
+                let account_home = self.usage_account_home(&agent, found, account.as_deref());
                 let usage = self.usage.clone();
                 let off = crate::network::allowed(&self.data_dir).no_plan_usage();
-                return answer_later(reply, Ok(async move { usage.of(&agent, cwd.as_deref(), off, refresh).await }));
+                return answer_later(
+                    reply,
+                    account_home.map(|account_home| async move {
+                        usage.of(&agent, cwd.as_deref(), account_home.as_deref(), off, refresh).await
+                    }),
+                );
             }
             Request::UsageOverview {
                 since_ms,
@@ -2518,10 +2526,12 @@ impl Core {
             }),
             Request::Workspaces => to_response(Ok::<_, CoreError>(self.workspaces_view())),
             Request::Credentials => to_response(Ok::<_, CoreError>(self.credentials_view())),
-            Request::RunRules { thread, cwd, agent, args } => {
-                to_response(self.run_rules_here(thread.as_deref(), cwd.as_deref(), &agent, &args).await)
+            Request::RunRules { thread, cwd, agent, args, account } => {
+                to_response(self.run_rules_here(thread.as_deref(), cwd.as_deref(), &agent, &args, account.as_deref()).await)
             }
             Request::SetWorkspaces { workspaces } => to_response(self.set_workspaces(workspaces).map(|()| "workspaces saved")),
+            Request::Accounts => to_response(Ok::<_, CoreError>(self.accounts_view())),
+            Request::SetAccounts { accounts } => to_response(self.set_accounts(accounts).map(|()| "accounts saved")),
             Request::AssignProject { repo, workspace } => match workspace.map(silt_workspace::WorkspaceId::new).transpose() {
                 Ok(workspace) => to_response(self.assign_project(&repo, workspace).await),
                 Err(error) => Response::error(error),

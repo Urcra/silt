@@ -82,7 +82,7 @@ pub enum WorkspaceCommand {
     /// Change a workspace's rules; those its org sets apply as well
     Policy {
         workspace: String,
-        /// The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode), or `any`
+        /// The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode), each alone for all its accounts or as `agy:acme` for one, or `any`
         #[arg(long)]
         agents: Option<String>,
         /// Whether agents from agents.json are allowed: on or off
@@ -181,6 +181,14 @@ pub enum WorkspaceCommand {
         workspace: String,
         /// `NAME=value` to set, or `NAME` with --unset
         variable: String,
+        #[arg(long)]
+        unset: bool,
+    },
+    /// Set the account an agent starts on in a workspace, such as `agy:acme`, or with --unset leave it to the rules
+    Account {
+        workspace: String,
+        /// `<agent>:<name>`, such as `agy:acme`; `<agent>` alone with --unset
+        account: String,
         #[arg(long)]
         unset: bool,
     },
@@ -521,6 +529,25 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
             };
             workspace.env.insert(name.to_owned(), value.clone());
             Ok(format!("agents in {} get {name}={value}", workspace.name))
+        }
+        WorkspaceCommand::Account { workspace, account, unset } => {
+            let workspace = find_mut(all, &workspace)?;
+            let (agent, name) = match account.split_once(':') {
+                Some((agent, name)) => (silt_workspace::AgentKey::new(agent), Some(name)),
+                None => (silt_workspace::AgentKey::new(&account), None),
+            };
+            if unset {
+                workspace.defaults.accounts.remove(&agent);
+                return Ok(format!("{agent} in {} starts on the account its rules pick", workspace.name));
+            }
+            let name = name.ok_or_else(|| fail("give the account as <agent>:<name>, such as agy:acme"))?;
+            let name = silt_workspace::AccountName::new(name).map_err(|error| fail(error.to_string()))?;
+            let accounts = silt_daemon::accounts::load(&silt_daemon::paths::data_dir()).map_err(fail)?;
+            if !name.is_default() && accounts.get(&agent, &name).is_none() {
+                return Err(fail(format!("there's no account {agent}:{name}; `silt account add {agent}:{name}` adds it")));
+            }
+            workspace.defaults.accounts.insert(agent.clone(), name.clone());
+            Ok(format!("{agent} in {} starts on {agent}:{name}", workspace.name))
         }
         WorkspaceCommand::Default { workspace } => {
             let workspace = find(all, &workspace)?;

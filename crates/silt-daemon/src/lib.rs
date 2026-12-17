@@ -1,3 +1,4 @@
+pub mod accounts;
 mod acp;
 mod activity;
 mod agent_memory;

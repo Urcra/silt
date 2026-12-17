@@ -281,7 +281,12 @@ caller: string, caller_agent: string, caller_agent_id: string,
 /**
  * The thread the asked agent works in.
  */
-asked: string, agent: string, agent_name: string, model: string | null, effort: string | null, mode: AskMode, checkout: AskCheckout, title: string, prompt: string, state: AskState, 
+asked: string, agent: string, agent_name: string, 
+/**
+ * The account it runs on, where it's another than its agent's
+ * `default` (ADR 0230).
+ */
+account?: string | null, model: string | null, effort: string | null, mode: AskMode, checkout: AskCheckout, title: string, prompt: string, state: AskState, 
 /**
  * Its last message, once it ended.
  */
@@ -2867,7 +2872,12 @@ title: string | null,
 /**
  * Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).
  */
-labels: Array<[string, string]>, };
+labels: Array<[string, string]>, 
+/**
+ * The account the agent runs on (ADR 0230); its thread's session's for
+ * a thread, else picked by the workspace's rules and defaults.
+ */
+account: string | null, };
 
 export type ChatSettings = { 
 /**
@@ -3174,6 +3184,60 @@ org?: OrgPart | null,
  */
 left?: LeftOrg | null, };
 
+export type AccountsView = { accounts: Array<AccountView>, 
+/**
+ * The agents that can take an account's home, by rules key, with their
+ * names: those an account can be added for.
+ */
+agents: Array<[string, string]>, 
+/**
+ * Why `accounts.json` can't be read, when it can't.
+ */
+error: string | null, };
+
+export type AccountView = { 
+/**
+ * Its agent, by rules key, and the agent's name.
+ */
+agent: string, agent_name: string, name: string, label: string, colour: Colour | null, 
+/**
+ * Its home here; for a `default`, wherever the agent's own variables
+ * point.
+ */
+home: string, 
+/**
+ * Whether Silt keeps its home, under its data.
+ */
+managed: boolean, 
+/**
+ * Whether it's signed in, where Silt can tell.
+ */
+signed_in: boolean | null, 
+/**
+ * Whether its agent's accounts keep their sign-ins apart: `yes`,
+ * `unchecked` or `no`.
+ */
+apart: string, 
+/**
+ * The workspaces it's the default in, and those whose rules refuse it.
+ */
+default_in: Array<string>, refused_in: Array<string>, };
+
+export type Account = { agent: AgentKey, name: AccountName, label: string, colour?: Colour | null, 
+/**
+ * A folder the person named; Silt keeps one under its data when unset.
+ */
+home?: string | null, 
+/**
+ * The `silt credential` holding the agent's model API key, when it
+ * signs in with one rather than in its home.
+ */
+credential?: string | null, };
+
+export type Accounts = { accounts: Array<Account>, };
+
+export type Colour = "slate" | "olive" | "rust" | "honey";
+
 export type FolderRule = { 
 /**
  * A folder, `~/` for the home folder's.
@@ -3363,7 +3427,12 @@ export type ClaimAudit = { id: string, claim: string, source_ids: Array<string>,
 
 export type ReportDocument = { title: string, summary?: string | null, effort: Effort, duration_ms: number, lead_model?: string | null, verifier_model?: string | null, run_id?: string | null, plan_coverage?: Array<PlanCoverage>, sections: Array<ReportSection>, sources_used: Array<ReportSourceUsed>, sources_reviewed: Array<ReportSourceReviewed>, claims: Array<ClaimAudit>, };
 
-export type Judge = { "kind": "thread" } | { "kind": "agent", agent: string, model?: string | null, };
+export type Judge = { "kind": "thread" } | { "kind": "agent", agent: string, model?: string | null, 
+/**
+ * The account it judges on (ADR 0230); picked as an ask's is when
+ * unset.
+ */
+account?: AccountName | null, };
 
 export type OrgPlugin = { id: string, git: string, 
 /**
@@ -3411,6 +3480,11 @@ export type Defaults = { agent?: string | null, preset?: Preset | null, chats_pr
  * By agent id, as each agent's models and modes are its own.
  */
 agents?: { [key in string]: AgentDefaults }, 
+/**
+ * The account each agent starts on here, by the agent's rules key
+ * (ADR 0230); the steps of [`crate::Accounts::pick`] decide without one.
+ */
+accounts?: { [key in AgentKey]: AccountName }, 
 /**
  * The design system artifacts are styled with when the project names
  * none (ADR 0071).
@@ -3671,7 +3745,12 @@ export type ThreadSummary = { id: string, repo: string, title: string | null,
 /**
  * The command of the agent that recorded its latest session.
  */
-agent: string | null, created_ms: number, messages: number, edits: number, 
+agent: string | null, 
+/**
+ * The account that session runs on, where it's another than its
+ * agent's `default` (ADR 0230).
+ */
+account?: string | null, created_ms: number, messages: number, edits: number, 
 /**
  * Whether it records edits by other agents that worked in the same
  * clone, which a diff can leave out (ADR 0089).

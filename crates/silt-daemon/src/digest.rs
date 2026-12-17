@@ -19,7 +19,7 @@ use crate::views::LoggedSummary;
 
 /// The encoding of [`Digest`]; one in another is taken again. Bump it when
 /// what a view reads of a family changes.
-pub(crate) const DIGEST_FORMAT: i64 = 2;
+pub(crate) const DIGEST_FORMAT: i64 = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Digest {

@@ -180,9 +180,9 @@ fn in_sandbox(agent_id: &str, methods: Vec<SignInMethod>) -> Vec<SignInMethod> {
 
 /// What a sign-in for an agent in the sandbox is told, so it signs in to the
 /// folder the agent has there rather than the person's own.
-fn sandbox_env(data_dir: &std::path::Path, agent_id: &str) -> std::io::Result<Vec<(String, String)>> {
+fn sandbox_env(data_dir: &std::path::Path, agent_id: &str, account: Option<&str>) -> std::io::Result<Vec<(String, String)>> {
     let Some((variable, folder)) =
-        super::native_agent(agent_id).and_then(|agent| crate::sandbox_sign_ins::folder(data_dir, agent))
+        super::native_agent(agent_id).and_then(|agent| crate::sandbox_sign_ins::folder(data_dir, agent, account))
     else {
         return Ok(Vec::new());
     };
@@ -242,7 +242,8 @@ impl Core {
             .find(|offered| offered.id == method)
             .cloned()
             .ok_or_else(|| CoreError::Invalid(format!("the agent lists no sign-in called {method}")))?;
-        let (info, cwd, sandboxed) = (run.info.clone(), run.checkout.clone(), run.sandbox.is_some());
+        let (info, cwd, sandboxed, account) =
+            (run.info.clone(), run.checkout.clone(), run.sandbox.is_some(), run.account.clone());
         self.next_token += 1;
         let token = self.next_token;
         if chosen.how == SignInHow::Agent {
@@ -265,13 +266,19 @@ impl Core {
         let command = registry::command(&info, &self.data_dir).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
         let LoginCommand { program, args, env } = program_for(&info.id, &chosen.how, &command).expect("a terminal method");
         let own = if sandboxed {
-            sandbox_env(&self.data_dir, &info.id)
+            sandbox_env(&self.data_dir, &info.id, Some(account.as_str()))
                 .map_err(|error| CoreError::Invalid(format!("couldn't make the sandbox's folder for {}: {error}", info.name)))?
         } else {
             Vec::new()
         };
-        let env: Vec<(String, String)> =
-            registry::agent_environment(&info.id, &self.data_dir).into_iter().chain(command.env).chain(env).chain(own).collect();
+        let account_env = self.account_env(&info.id, &account)?;
+        let env: Vec<(String, String)> = registry::agent_environment(&info.id, &self.data_dir)
+            .into_iter()
+            .chain(command.env)
+            .chain(env)
+            .chain(account_env)
+            .chain(own)
+            .collect();
         let (events, run_token) = (self.events.clone(), self.acp[&thread].run);
         let report = move |event| {
             let _ = events.send(Event::Acp { thread, run: run_token, event: AcpEvent::Login { token, event } });
@@ -400,6 +407,7 @@ impl Core {
             run.computer,
         ));
         let isolated = self.research.role(thread).isolated();
+        let account_env = self.account_env(&run.info.id, &run.account)?;
         let started_as = RunStart {
             agent: &run.info.id,
             token: &run.token,
@@ -407,6 +415,7 @@ impl Core {
             local_model: local_model.as_ref(),
             computer,
             isolated,
+            account_env: &account_env,
         };
         self.agent_start(thread, &run.checkout, load, started_as).await
     }
@@ -630,11 +639,13 @@ mod tests {
     #[test]
     fn a_sign_in_in_the_sandbox_goes_to_the_agent_s_own_folder() {
         let data = tempfile::tempdir().unwrap();
-        let env = sandbox_env(data.path(), "claude-acp").unwrap();
+        let env = sandbox_env(data.path(), "claude-acp", None).unwrap();
         let folder = data.path().join("sandbox-sign-ins").join(silt_agents::claude::AGENT);
         assert_eq!(env, [("CLAUDE_CONFIG_DIR".to_owned(), folder.to_string_lossy().into_owned())]);
         assert!(folder.is_dir());
-        assert!(sandbox_env(data.path(), "github-copilot-cli").unwrap().is_empty());
+        assert!(sandbox_env(data.path(), "github-copilot-cli", None).unwrap().is_empty());
+        let acme = sandbox_env(data.path(), "claude-acp", Some("acme")).unwrap();
+        assert!(acme[0].1.ends_with("claude-code@acme"), "each account signs in for itself: {acme:?}");
     }
 
     #[test]

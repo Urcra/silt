@@ -325,6 +325,12 @@ impl Core {
     pub(crate) async fn capture_begin(&mut self, event: &str, input: &HookInput) -> Result<Begun, CoreError> {
         let session_id = input.session_id.as_str();
         self.read_log_of(session_id);
+        if self.session(session_id).is_none() {
+            return Ok(Begun::Done(HookReply::default()));
+        }
+        if let Some(account) = input.silt_account.as_deref() {
+            self.note_session_account(session_id, account).await?;
+        }
         let Some(session) = self.session(session_id) else {
             return Ok(Begun::Done(HookReply::default()));
         };

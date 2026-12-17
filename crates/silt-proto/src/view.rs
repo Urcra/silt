@@ -21,6 +21,10 @@ pub struct ThreadSummary {
     /// The command of the agent that recorded its latest session.
     #[serde(default)]
     pub agent: Option<String>,
+    /// The account that session runs on, where it's another than its
+    /// agent's `default` (ADR 0230).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub created_ms: i64,
     pub messages: usize,
     pub edits: usize,

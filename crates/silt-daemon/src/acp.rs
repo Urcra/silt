@@ -52,6 +52,8 @@ fn run_start_error(run: &AcpRun) -> Option<silt_proto::StartErrorKind> {
 pub(crate) struct AcpRun {
     run: u64,
     pub(crate) info: AgentInfo,
+    /// The account it runs on (ADR 0230).
+    pub(crate) account: silt_workspace::AccountName,
     /// What it said since its last tool call: at its turn's end, its last
     /// message, which an asked agent reports back (ADR 0120).
     pub(crate) last_said: String,
@@ -881,8 +883,20 @@ impl Core {
         let sandbox = options.sandbox.or_else(|| {
             thread.and_then(|selector| self.find_thread(selector).ok()).and_then(|thread| self.sandbox_choice(thread))
         });
-        let (allowed, reach) =
-            self.check_acp_start(&workspace, &info, asked, chosen, options.mode.as_deref(), on_local_model, sandbox)?;
+        let named = match crate::accounts::named(options.account.as_deref())? {
+            Some(name) => Some(name),
+            None => thread.and_then(|selector| self.find_thread(selector).ok()).and_then(|thread| self.thread_account(thread)),
+        };
+        let (allowed, reach, account) = self.check_acp_start(
+            &workspace,
+            &info,
+            asked,
+            chosen,
+            options.mode.as_deref(),
+            on_local_model,
+            sandbox,
+            named.as_ref(),
+        )?;
         if options.computer == Some(true)
             && !silt_workspace::ComputerRules::of(&self.effective_policy(&workspace)).allows_adding()
         {
@@ -931,7 +945,7 @@ impl Core {
             }
             (None, None) => return Err(CoreError::Invalid("pick a thread or a clone to start the agent in".into())),
         };
-        Ok(StartPlan { info, options, workspace, attachments, continues, copy_to, reach, place })
+        Ok(StartPlan { info, options, workspace, attachments, continues, copy_to, reach, place, account })
     }
 
     /// The files' side's part of starting an agent: the thread's checkout,
@@ -977,7 +991,7 @@ impl Core {
     /// The agent's side's second part: the agent started where the files'
     /// side made ready.
     pub(crate) async fn acp_start_placed(&mut self, plan: StartPlan, placed: AgentPlaced) -> Result<String, CoreError> {
-        let StartPlan { info, mut options, workspace, attachments, continues, copy_to, reach, place } = plan;
+        let StartPlan { info, mut options, workspace, attachments, continues, copy_to, reach, place, account } = plan;
         let AgentPlaced { thread, checkout_id, checkout } = placed;
         if let Some(title) = options.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
             && let Some(family) = self.threads.get(&thread).map(|record| record.family)
@@ -1031,7 +1045,9 @@ impl Core {
         }
         self.next_token += 1;
         let run = self.next_token;
-        let load = self.earlier_session(thread, &info.id);
+        // An earlier session of another account is in that account's home.
+        let load = self.earlier_session(thread, &info.id).filter(|(id, _)| self.session_ran_on(thread, id, &account));
+        let account_env = self.account_env(&info.id, &account)?;
         let local_model = match take_local_model(&info.id, &mut options.settings) {
             Some(model) => Some(self.models.installed(&model).await?),
             None => None,
@@ -1057,6 +1073,7 @@ impl Core {
             local_model: local_model.as_ref(),
             computer,
             isolated,
+            account_env: &account_env,
         };
         let start = self.agent_start(thread, &checkout, load.as_ref().map(|(_, native)| native.clone()), started_as).await?;
         let presents_plans =
@@ -1083,6 +1100,7 @@ impl Core {
             AcpRun {
                 run,
                 info,
+                account,
                 last_said: String::new(),
                 sandbox: kept,
                 computer: added,
@@ -1177,6 +1195,8 @@ impl Core {
         } else {
             run.workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect()
         };
+        // Which sign-in it runs on, isolated or not.
+        env.extend(run.account_env.iter().cloned());
         if let Some(model) = run.local_model {
             env.extend(crate::models::claude_env(&self.models.gateway().await?, run.token, model));
         }
@@ -2635,6 +2655,8 @@ impl Core {
             restored_side: Vec::new(),
         })
         .await?;
+        let account = self.acp.get(&thread).expect("caller checked").account.clone();
+        self.note_session_account(&id, account.as_str()).await?;
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.session = Some(id);
         // A chat continued here keeps its own primer when the thread has none.
@@ -3896,6 +3918,8 @@ struct RunStart<'a> {
     computer: Option<(silt_workspace::ComputerProfile, silt_workspace::Desktop)>,
     /// A Deep Research run's own thread (ADR 0164).
     isolated: bool,
+    /// The variables putting it in its account's home (ADR 0230).
+    account_env: &'a [(String, String)],
 }
 
 /// What holds an ACP agent's run in: Silt's sandbox, if it runs in one, and
@@ -4079,6 +4103,7 @@ pub(crate) struct StartPlan {
     copy_to: Option<PathBuf>,
     reach: Option<silt_workspace::Reach>,
     pub(crate) place: Place,
+    account: silt_workspace::AccountName,
 }
 
 #[cfg(test)]

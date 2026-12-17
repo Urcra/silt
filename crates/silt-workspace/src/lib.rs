@@ -21,8 +21,8 @@ mod seatbelt;
 mod workspace;
 
 pub use accounts::{
-    Account, AccountName, Accounts, AccountsError, BadAccountName, Colour, DEFAULT_ACCOUNT, Pick, PickRefusal, both_lists,
-    list_allows,
+    Account, AccountName, Accounts, AccountsError, Adopted, BadAccountName, Colour, DEFAULT_ACCOUNT, Pick, PickRefusal,
+    adopt_homes, both_lists, list_allows,
 };
 pub use asks::{ASKS_AT_ONCE, AskPolicy, AskRefusal};
 pub use cloud::{CLOUD_AT_ONCE, CLOUD_PER_HOUR, CloudCaller, CloudPolicy, CloudRefusal, Vendor};

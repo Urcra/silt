@@ -36,20 +36,29 @@ impl Usage {
         Self { client, kept: tokio::sync::Mutex::default() }
     }
 
-    /// `agent`'s usage, with the sign-in it would run with in `cwd`; only
-    /// what the agent recorded when `off` says why its provider isn't asked.
-    /// When `refresh` is set, asks the provider anew rather than returning a
-    /// kept answer.
+    /// `agent`'s usage, with the sign-in in `account_home` (ADR 0230), else
+    /// the one it would run with in `cwd`; only what the agent recorded when
+    /// `off` says why its provider isn't asked. When `refresh` is set, asks
+    /// the provider anew rather than returning a kept answer.
     pub(crate) async fn of(
         &self,
         agent: &str,
         cwd: Option<&Path>,
+        account_home: Option<&Path>,
         off: Option<&str>,
         refresh: bool,
     ) -> Result<AgentUsage, CoreError> {
         let provider = Provider::for_agent(silt_workspace::agent_key(agent).as_str())
             .ok_or_else(|| CoreError::Invalid(format!("Silt doesn't know how to read {agent}'s plan usage")))?;
-        let home = provider.home(cwd).ok_or_else(|| CoreError::Invalid("HOME is not set".to_owned()))?;
+        let off = match (provider, account_home) {
+            // Its token is GitHub's for the whole machine, not the account's.
+            (Provider::Copilot, Some(_)) => Some(off.unwrap_or("it reads Copilot's plan for your own account only")),
+            _ => off,
+        };
+        let home = match account_home {
+            Some(home) => provider.of_account(home),
+            None => provider.home(cwd).ok_or_else(|| CoreError::Invalid("HOME is not set".to_owned()))?,
+        };
         if let Some(why) = off {
             let now = now_ms();
             return Ok(match provider.recorded(&home, now) {

@@ -289,9 +289,114 @@ pub fn both_lists(mine: &BTreeSet<AgentKey>, theirs: &BTreeSet<AgentKey>) -> BTr
     mine.iter().filter(|entry| within(entry, theirs)).chain(theirs.iter().filter(|entry| within(entry, mine))).cloned().collect()
 }
 
+/// The account a workspace's own home for an agent became.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adopted {
+    pub workspace: String,
+    pub variable: String,
+    pub account: AgentKey,
+}
+
+/// Makes each agent home a workspace's variables set (`CLAUDE_CONFIG_DIR`
+/// and the like, ADR 0065) an account in the same folder, the workspace's
+/// default for its agent, and takes the variable out of its `env`.
+/// `agent_of` names the agent a variable is the home of. A folder another
+/// workspace already made an account of is that account.
+pub fn adopt_homes(
+    workspaces: &mut crate::Workspaces,
+    accounts: &mut Accounts,
+    agent_of: impl Fn(&str) -> Option<AgentKey>,
+) -> Vec<Adopted> {
+    let mut adopted = Vec::new();
+    for workspace in &mut workspaces.workspaces {
+        let homes: Vec<(String, AgentKey, PathBuf)> = workspace
+            .env
+            .iter()
+            .filter_map(|(variable, value)| Some((variable.clone(), agent_of(variable)?, PathBuf::from(value))))
+            .filter(|(_, _, home)| home.is_absolute())
+            .collect();
+        for (variable, agent, home) in homes {
+            let existing = accounts.of(&agent).find(|account| account.home.as_ref() == Some(&home)).map(|a| a.name.clone());
+            let name = existing.unwrap_or_else(|| {
+                let name = free_name(accounts, &agent, &slug(workspace.id.as_str()));
+                accounts.accounts.push(Account {
+                    agent: agent.clone(),
+                    name: name.clone(),
+                    label: workspace.name.clone(),
+                    colour: accounts.colour_for(&name),
+                    home: Some(home.clone()),
+                    credential: None,
+                });
+                name
+            });
+            workspace.env.remove(&variable);
+            workspace.defaults.accounts.entry(agent.clone()).or_insert_with(|| name.clone());
+            adopted.push(Adopted { workspace: workspace.name.clone(), variable, account: AgentKey::for_account(&agent, &name) });
+        }
+    }
+    adopted
+}
+
+/// A workspace id as an account name: lowercase, dashes for the rest.
+fn slug(id: &str) -> String {
+    let mut slug: String =
+        id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(NAME_CHARS).collect();
+    while slug.starts_with('-') {
+        slug.remove(0);
+    }
+    if slug.is_empty() || slug == DEFAULT_ACCOUNT { "workspace".to_owned() } else { slug }
+}
+
+/// `wanted`, or `wanted-2` and on where the agent already has one by that
+/// name.
+fn free_name(accounts: &Accounts, agent: &AgentKey, wanted: &str) -> AccountName {
+    let taken = |name: &AccountName| accounts.get(agent, name).is_some();
+    (1..)
+        .map(|n| if n == 1 { wanted.to_owned() } else { format!("{}-{n}", &wanted[..wanted.len().min(NAME_CHARS - 4)]) })
+        .filter_map(|candidate| AccountName::new(&candidate).ok())
+        .find(|name| !taken(name))
+        .expect("some name is free")
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    #[test]
+    fn a_workspaces_agent_home_becomes_its_default_account_in_the_same_folder() {
+        let mut workspaces: crate::Workspaces = serde_json::from_str(
+            r#"{"default":"personal","workspaces":[
+                {"id":"personal","name":"Personal"},
+                {"id":"acme","name":"Acme","env":{"CLAUDE_CONFIG_DIR":"/home/ada/.config/work/claude","AWS_PROFILE":"acme"}},
+                {"id":"acme-2","name":"Acme labs","env":{"CLAUDE_CONFIG_DIR":"/home/ada/.config/work/claude"}}
+            ]}"#,
+        )
+        .expect("workspaces");
+        let mut accounts = Accounts::default();
+        let adopted = adopt_homes(&mut workspaces, &mut accounts, |variable| {
+            (variable == "CLAUDE_CONFIG_DIR").then(|| AgentKey::new("claude"))
+        });
+        assert_eq!(adopted.iter().map(|a| a.account.to_string()).collect::<Vec<_>>(), ["claude:acme", "claude:acme"]);
+        assert_eq!(accounts.accounts.len(), 1, "one folder, one account");
+        let acme = &accounts.accounts[0];
+        assert_eq!((acme.label.as_str(), acme.home.as_deref()), ("Acme", Some(Path::new("/home/ada/.config/work/claude"))));
+        for workspace in workspaces.workspaces.iter().filter(|workspace| workspace.id.as_str() != "personal") {
+            assert!(!workspace.env.contains_key("CLAUDE_CONFIG_DIR"));
+            assert_eq!(workspace.defaults.accounts.get(&AgentKey::new("claude")), Some(&name("acme")));
+        }
+        assert_eq!(workspaces.workspaces[1].env.get("AWS_PROFILE").map(String::as_str), Some("acme"), "other variables stay");
+        assert!(adopt_homes(&mut workspaces, &mut accounts, |_| Some(AgentKey::new("claude"))).is_empty(), "once");
+    }
+
+    #[test]
+    fn an_adopted_name_avoids_one_the_agent_has() {
+        let accounts = with(&[account("claude", "acme")]);
+        assert_eq!(free_name(&accounts, &AgentKey::new("claude"), "acme"), name("acme-2"));
+        assert_eq!(slug("Default"), "workspace");
+        assert_eq!(slug("My Work!"), "my-work-");
+    }
 
     fn name(name: &str) -> AccountName {
         AccountName::new(name).expect("a valid name")

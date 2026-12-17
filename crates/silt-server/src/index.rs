@@ -66,6 +66,11 @@ pub(crate) struct ThreadDigest {
     pub(crate) forked_from: Option<ThreadId>,
     /// The agent of its latest transcript line, as recorded.
     pub(crate) agent: Option<String>,
+    /// That line's session, and the account each session runs on (ADR 0230).
+    #[serde(default)]
+    pub(crate) session: Option<String>,
+    #[serde(default)]
+    pub(crate) accounts: BTreeMap<String, String>,
     /// Prompts and replies.
     pub(crate) messages: usize,
     pub(crate) edits: usize,
@@ -93,7 +98,7 @@ pub(crate) struct ThreadDigest {
 
 /// The version of what [`Digest`] holds; a digest of another is worked out
 /// again from its family's deltas.
-pub(crate) const DIGEST_VERSION: i64 = 6;
+pub(crate) const DIGEST_VERSION: i64 = 7;
 
 /// What a title shows of a first prompt.
 pub(crate) fn first_line(prompt: &str) -> String {
@@ -338,6 +343,7 @@ impl Digest {
                     session.agent.clone()
                 };
                 own.agent = Some(session.agent.clone());
+                own.session = Some(session.id.clone());
                 let usage_time_ms = silt_agents::time::line_time(line).unwrap_or(time_ms);
                 let shown = held.transcripts.line_with(&session.agent, &session.id, side, line, |entry| {
                     // A subagent's prompts and replies aren't the thread's own.
@@ -392,6 +398,10 @@ impl Digest {
             }
             Op::Conv(ConvOp::Title(title)) => {
                 own.title = Some(title.clone());
+                None
+            }
+            Op::Conv(ConvOp::SessionAccount { session, account }) => {
+                own.accounts.insert(session.id.clone(), account.clone());
                 None
             }
             Op::Conv(ConvOp::Label { key, value }) => {
