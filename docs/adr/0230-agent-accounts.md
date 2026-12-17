@@ -16,9 +16,10 @@ ADR 0065 gave each workspace an `env` for its agents, and the guide suggests set
 - **Antigravity can't be split at all.** It has no home variable. Silt builds its `--gemini_dir` overlay from `$HOME/.gemini`, and finds, restores and resumes its conversations there too, so only replacing `HOME` for the whole workspace would separate it.
 
 ## Decision
-**An account is an agent, a name, a label and a home.** For example `agy:acme`, labelled "Acme", with its home in `$SILT_HOME/accounts/agy/acme/`.
+**An account is an agent, a name, a label, a colour and a home.** For example `agy:acme`, labelled "Acme", with its home in `$SILT_HOME/accounts/agy/acme/`.
 - Accounts belong to this machine, like `agents.json`, and are kept in `accounts.json` in Silt's data. A home is a machine's, and a sign-in never leaves the machine it was made on.
 - The name is a short lowercase slug, checked as an id, since it becomes part of a folder name and an argument. The label is free text, shown in the UI.
+- The colour tints the agent's icon wherever the account shows: one of a few muted hues, each with a lighter shade for the dark theme. A new account takes the colour of the person's other accounts with the same name, so all of `acme` match. A `default` account keeps the plain icon.
 - A home is either one Silt makes and manages (the default), or a folder the person names, such as an existing `~/.config/work/claude`.
 - An account may instead sign in with a key: a `silt credential` holding the agent's model API key (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and the rest). Its home still holds the agent's settings and transcripts.
 - **Every agent has a `default` account**: the agent's own folder in the person's home, as today (`~/.claude`, `~/.gemini`), or wherever the process's variables point it. Someone with one account per agent never sees accounts, and nothing about them changes.
@@ -38,6 +39,7 @@ ADR 0065 gave each workspace an `env` for its agents, and the guide suggests set
 - **An adapter says whether an account's home keeps its sign-in apart.** Where it can't, as for OpenCode, or hasn't been checked, as for Antigravity with a keyring, a second account signs in with a key, or shows on its row that its sign-in may be shared with the agent's other accounts on this machine. An issue labelled `needs-real-hardware` checks Antigravity with a keyring.
 
 **Workspace rules and defaults name accounts.**
+- **An account is allowed in every workspace until a workspace's rules say otherwise.** Adding one asks nothing about workspaces. Restricting it is the workspace's job, in its rules, as for agents.
 - The agents a workspace allows can be accounts as well as agents: `silt workspace policy Work --agents claude,agy:acme`. A bare `agy` allows every account of Antigravity, and `agy:acme` allows that one only. An org's rules intersect with the workspace's account by account, as they already do agent by agent.
 - Each workspace has a default account per agent (`silt workspace account Work agy:acme`).
 - The rules apply wherever an agent is started, as in ADR 0065: the terminal, the web UI, the hosted app, phones, asks and judges.
@@ -69,16 +71,17 @@ An account the rules don't allow is refused, with the rule's reason, just as an 
 **Existing agent homes become accounts.** When Silt first starts with this, each home variable in a workspace's `env` becomes an account, named after the workspace and pointing at the same folder. That account becomes the workspace's default for its agent, and the variable leaves the `env`. Other variables stay in `env`.
 
 **The commands:**
-- `silt account add agy:acme --label Acme [--home <folder>] [--credential <name>]`;
+- `silt account add agy:acme --label Acme [--colour slate] [--home <folder>] [--credential <name>]`;
 - `silt account list`, `silt account sign-in agy:acme`, `silt account remove agy:acme`;
 - `silt <agent> --account <name>`;
 - `silt workspace account <workspace> <agent>:<name>`, to set a workspace's default account.
 
 **How it looks.**
-- Settings gets an Agent accounts page under You, listing each agent's accounts with their sign-in state and plan usage, and buttons to add, sign in and remove.
-- Settings › Workspaces' Agent accounts section shows the workspace's default account per agent. The rest of its variables stay below that.
-- The Agents rule lists each agent's accounts under it.
-- The agent picker shows an agent's accounts as separate rows only where the workspace allows more than one. The composer and the thread's details show which account the thread runs on.
+- **Where space is short, an account is its icon's colour.** The composer's and New thread's agent chip and the marks in thread lists show only the tinted icon, with the account's name in the tooltip (this extends ADR 0114's agents shown by their marks).
+- **Where an account is chosen or set, it's the tinted icon and its name.** The picker's rows, Settings and the rules show both, and an account a workspace's rules refuse is greyed out in the picker with the reason.
+- Settings gets an Agent accounts page under You, listing each agent's accounts with their sign-in state, folder, where they're the default, and plan usage, and buttons to add, sign in and remove.
+- Settings › Workspaces' Agent accounts section picks the workspace's default account per agent. The rest of its variables stay below that, as Other variables.
+- The Agents rule lists each agent's accounts as chips of their own.
 
 **Antigravity's terms.** The guide stops treating every second Google account as forbidden. It says that Google's terms forbid sharing or pooling an account between people, and rotating several consumer accounts. It also says that a personal account beside one your employer provides is a different case, and that your employer's agreement is the one to check. Silt doesn't police which accounts are signed in.
 
