@@ -18,7 +18,7 @@ Silt is an open-source (AGPL-3.0), self-hostable workspace for coding with agent
   - `silt-checkout`: disk ↔ tree, the write policy;
   - `silt-sync`: Sans-I/O `ClientSync`/`Room`;
   - `silt-proto`: the sync API types, `PROTOCOL`, and the views both serving modes answer with;
-  - `silt-workspace`: workspaces, the projects they match, and the rules for agents started in them (ADR 0065);
+  - `silt-workspace`: workspaces, the projects they match, the rules for agents started in them (ADR 0065), and agent accounts (ADR 0230);
   - `silt-design`: design systems' tokens, compiled to the CSS an artifact's frame gets (ADR 0071);
   - `silt-theme`: themes for Silt's UI: the format, derivation, the CSS a light and a dark theme compile to, contrast checks, and imports from VS Code and Zed (ADR 0098);
   - `silt-sheet`: sheets' formulas, evaluated alike on every surface (ADR 0077);

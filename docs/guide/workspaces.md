@@ -27,7 +27,7 @@ A project whose threads already sync with a server can only move to a workspace 
 ```bash
 silt workspace policy Work --agents copilot --max-preset ask_before_commands --sandbox on
 ```
-- `--agents`: the agents allowed, such as `claude`, `codex`, `copilot`, `gemini`, `agy` and `opencode`, or `any`. One name covers an agent's command-line program and its web UI adapter. `--custom-agents off` refuses the agents in your `agents.json`.
+- `--agents`: the agents allowed, such as `claude`, `codex`, `copilot`, `gemini`, `agy` and `opencode`, or `any`. One name covers an agent's command-line program and its web UI adapter. An agent alone allows all its accounts, and `agy:acme` only that one ([Agent accounts](#agent-accounts)). `--custom-agents off` refuses the agents in your `agents.json`.
 - `--max-preset`: the most an agent may do without asking: `ask_for_everything`, `plan`, `ask_before_commands`, `auto` or `full_access`. It also caps the agent's own modes, such as Claude's auto mode and bypass permissions, and Copilot's Autopilot.
 - `--max-preset-sandboxed`: the same for an agent in Silt's sandbox, or `same` for `--max-preset`'s, which holds there when it isn't set. With `--max-preset ask_before_commands --max-preset-sandboxed full_access`, an agent asks before commands outside, and runs freely inside Silt's sandbox. An agent's own sandbox counts as outside, as Silt can't check what it allows ([ADR 0172](../adr/0172-a-server-is-one-org.md)).
 - `--sandbox on`: agents run only with their own sandbox on, and fail rather than run without one. Silt's sandbox (below) also counts.
@@ -253,11 +253,30 @@ Or **Leave** on the org's workspace in Settings › Workspaces. Leaving takes ef
 An admin removing you does the same, and each of your machines frees the workspace at its next fetch.
 
 ## Agent accounts
+An agent can be signed in more than once, such as your own Antigravity and the one your employer gives you. Each sign-in is an account, with a home of its own for the agent's sign-in, settings and transcripts ([ADR 0230](../adr/0230-agent-accounts.md)):
 ```bash
-silt workspace env Work CLAUDE_CONFIG_DIR=~/.config/silt/work/claude
-silt workspace env Work COPILOT_HOME=~/.config/silt/work/copilot
+silt account add agy:acme --label Acme --colour slate
+silt account sign-in agy:acme
 ```
-Every agent started in the workspace gets these variables. With its own `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `COPILOT_HOME`, Work keeps its own sign-ins, and the agents keep their transcripts there, where Silt finds them. For Antigravity on a personal Google sign-in, keep a single consumer account on the machine rather than sharing or pooling accounts across users or rotating multiple consumer accounts across workspace homes, which remains prohibited under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/).
+- Every agent has a `default` account: its own folder in your home, as before. Someone with one account per agent sees nothing of accounts.
+- `silt account add` keeps the account's home in Silt's data, under `accounts/`, or in a folder you already have with `--home ~/.config/work/claude`. `silt account sign-in` starts the agent there, for you to sign in. From the web UI, Settings › Agent accounts lists them, with whether each is signed in, and adds, signs in and removes them.
+- Its colour tints the agent's icon wherever the account shows, so a thread on Acme's Antigravity looks unlike one on yours. A new account takes the colour of your other accounts with its name.
+- Claude Code, Codex, Qudiks, GitHub Copilot, Gemini CLI and Antigravity take accounts. OpenCode keeps its sign-in where no home moves it, so it has its own account only. Antigravity may keep its sign-in in the OS keyring where there is one, which two accounts' homes wouldn't keep apart; on Linux and WSL without a keyring it's a file in the account's home.
+
+**Every workspace may use every account until its rules say otherwise.** Restrict one to its work in the workspace's rules, and choose the one its agents start on:
+```bash
+silt workspace policy Work --agents agy:acme,claude:acme
+silt workspace account Work agy:acme
+silt workspace policy Personal --agents agy:default,claude:default,codex
+```
+- An agent starts on the account you name (`silt agy --account acme`, or the picker in the web UI); else the one Work's default names; else the only one its rules allow; else its `default`. A rule that refuses the account refuses the start, saying which rule.
+- In Settings › Workspaces, the Agents rule lists each account as a chip of its own. With every account of an agent ticked, accounts you add to it later are allowed there too.
+- A thread records the account it ran on. Resuming or forking it goes on on that account, as its conversation is in that account's home. Another machine goes on on its own account of that name; without one, it offers to add it and sign in, or to go on on another account the workspace allows, starting from the thread's history.
+- An agent asked by another (`silt_ask`) and Auto's judge take the account named the same as their caller's first, so an ask from Acme's work stays on Acme's accounts.
+- In an isolated workspace (`--hide-other-workspaces on`), the sandbox also hides the homes of accounts another workspace starts on, or its own rules refuse.
+- A workspace's own `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` or `GEMINI_CLI_HOME`, set with `silt workspace env`, became an account in the same folder, that workspace's default, when Silt first started with accounts. Other variables stay as they were.
+
+For Antigravity, Google's terms forbid sharing or pooling an account between people, and rotating several consumer accounts. A personal account beside one your employer provides is a different case: your employer's agreement is the one to check. Silt doesn't police which accounts are signed in ([Google's Antigravity Additional Terms](https://antigravity.google/terms/)).
 
 ## What workspaces can't stop
 Silt enforces the rules for every agent it starts: from `silt <agent>`, `silt resume`, the web UI, the hosted app and phones. It can't stop anyone running `claude` or `copilot` without Silt.
