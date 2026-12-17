@@ -68,6 +68,8 @@ import type {
   KindSetting,
   LiveState,
   LocalModels,
+  LocalWebSettings,
+  LocalWebSettingsView,
   MarkSeen,
   Mine,
   ModelFiles,
@@ -115,6 +117,7 @@ import type {
   VoiceSettings,
   VoiceSettingsView,
   VoiceWhere,
+  WebSearch,
   ScribeTake,
   UpdateView,
   Workspaces,
@@ -484,6 +487,11 @@ export const api = {
       key,
       workspace: workspace ?? null,
     }),
+  /** What Silt's own agent searches the web with on this machine (ADR 0229); a daemon's only. */
+  localWebSettings: () => request<LocalWebSettingsView>('GET', '/api/local-web'),
+  setLocalWebSettings: (settings: LocalWebSettings) => request<string>('PUT', '/api/local-web', settings),
+  /** Keeps a search API's key in the keyring; `null` forgets it. */
+  setLocalWebKey: (provider: WebSearch, key: string | null) => request<string>('PUT', '/api/local-web/key', { provider, key }),
   /** The local models here, and the llama-server that runs them (ADR 0092); a daemon's only. */
   models: () => request<LocalModels>('GET', '/api/models'),
   /** Starts a download: `owner/repo:file.gguf`, or a GGUF file's path. Answers with the model's name. */

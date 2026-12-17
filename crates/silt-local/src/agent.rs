@@ -646,7 +646,7 @@ async fn use_mcp(
     };
     let title = format!("{} {}", tool.name, brief(&arguments));
     let shown = ToolCall::new(call.id.clone(), title.trim_end().to_owned())
-        .kind(if tool.reads { ToolKind::Read } else { ToolKind::Other })
+        .kind(ToolKind::Other)
         .status(ToolCallStatus::Pending)
         .raw_input(arguments.clone());
     notify(connection, session, SessionUpdate::ToolCall(shown))?;

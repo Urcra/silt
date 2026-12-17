@@ -640,7 +640,10 @@ export function AgentTail({
       )}
       {status.streaming && <StreamingMarkdown text={status.streaming} />}
       {working(status) && (
-        <div role="status" className="flex items-center gap-x-2.5 gap-y-0.5 text-xs whitespace-nowrap text-fg-2 max-md:flex-wrap max-md:whitespace-normal">
+        <div
+          role="status"
+          className="flex items-center gap-x-2.5 gap-y-0.5 text-xs whitespace-nowrap text-fg-2 max-md:flex-wrap max-md:whitespace-normal"
+        >
           {/* Blocked on the person, not busy: no spinner. */}
           {status.state === 'awaiting_permission' ? <Dot tone="warn" /> : <Spinner />}
           <span data-testid="agent-state" className="min-w-0 truncate text-fg-1">

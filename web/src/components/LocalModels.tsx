@@ -4,6 +4,7 @@ import { api, type FoundModel, type LocalModel, type ModelFit } from '../api'
 import { keys, message } from '../query'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { Button, EmptyState, Input, cx, toast } from '../ui'
+import { LocalAgentWeb } from './LocalAgentWeb'
 
 const FIT: Record<ModelFit, { label: string; tone: string }> = {
   fits: { label: 'Fits', tone: 'text-ok' },
@@ -189,6 +190,7 @@ export function LocalModelsSettings() {
           {current.failed.id} didn't download: {current.failed.reason}
         </p>
       )}
+      <LocalAgentWeb />
       <h3 className="text-sm font-medium">Find a model</h3>
       <form
         className="flex gap-1.5"
