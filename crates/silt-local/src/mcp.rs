@@ -278,8 +278,7 @@ fn offered(tools: &[Tool], context: u64) -> Vec<Value> {
     if !defers(tools, context) {
         return tools.iter().map(Tool::definition).collect();
     }
-    let (mut core, mut rest): (Vec<&Tool>, Vec<&Tool>) =
-        tools.iter().partition(|tool| CORE.contains(&tool.remote.as_str()));
+    let (mut core, mut rest): (Vec<&Tool>, Vec<&Tool>) = tools.iter().partition(|tool| CORE.contains(&tool.remote.as_str()));
     // On a context too small even for the core, every tool is found and called.
     let core_definitions: Vec<Value> = core.iter().map(|tool| tool.definition()).collect();
     if too_large(&core_definitions, context) {
