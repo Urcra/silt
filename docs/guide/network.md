@@ -20,8 +20,9 @@ A machine talks to the servers you sign in to, and only those. A thread syncs wi
 - **A build of a clone,** on the dev channel, runs `git fetch` in that clone when the daemon starts and every six hours after, to see whether `main` moved.
 - **A release,** stable or nightly, asks `api.github.com` for Silt's latest release as often. The request carries Silt's version in its user agent, and nothing else.
 - **Plugins** installed from git are checked for newer versions once a day, from their own repositories.
+- **New thread** checks for [agent CLI updates](agents.md#updating-an-agent-cli) when you select an agent on this machine. It asks `api.github.com` for Codex and Qudiks, `downloads.claude.ai` for Claude Code’s channel, or `antigravity-cli-auto-updater-974169037036.us-central1.run.app` for Antigravity’s platform. Silt keeps each answer for six hours and checks again when you confirm an update.
 
-**Check for updates** in Settings › Network turns all of them off, as does `SILT_UPDATE_CHECK=never` in the daemon's environment. A debug build never checks.
+**Check for updates** in Settings › Network turns all of them off, as does `SILT_UPDATE_CHECK=never` in the daemon's environment. A debug build never checks for updates to Silt itself.
 
 ## Plan usage
 When the message box opens for Claude Code, Codex, GitHub Copilot or Antigravity, the web UI shows how much of your plan is left. To find out, the daemon reads that agent's own sign-in on this machine and asks the agent's provider directly (or for Antigravity, runs the unmodified `agy -p /usage --output-format json` in headless mode, which asks Google with its own sign-in without Silt touching OAuth tokens, as permitted under [Google's Antigravity Additional Terms](https://antigravity.google/terms/) and [ADR 0157](https://github.com/Urcra/silt/blob/main/docs/adr/0157-re-enable-antigravity-asks-usage-and-auto-judge.md)). For Copilot that's a GitHub token from `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, or the sign-in GitHub's Copilot editors keep. It asks:

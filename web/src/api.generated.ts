@@ -3926,6 +3926,10 @@ unavailable: string | null,
  */
 recorded: boolean, read_ms: number, };
 
+export type AgentUpdateOffer = { agent: string, launcher: string, installed: string | null, latest: string, channel: string | null, };
+
+export type AgentUpdateStatus = { "state": "unsupported" } | { "state": "current" } | { "state": "available", offer: AgentUpdateOffer, } | { "state": "updating" };
+
 export type UsageLimit = { 
 /**
  * Such as 5-hour limit or Premium requests.

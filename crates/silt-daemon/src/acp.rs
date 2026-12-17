@@ -818,6 +818,9 @@ impl Core {
             .chain(registry::all(&self.data_dir))
             .find(|candidate| candidate.id == agent)
             .ok_or_else(|| CoreError::Invalid(format!("no agent called {agent}")))?;
+        if self.agent_updates.get(agent).is_some_and(|updater| updater.updating()) {
+            return Err(CoreError::Invalid(format!("{} is updating. Try again when the update finishes.", info.name)));
+        }
         if options.prompt.as_ref().is_some_and(|prompt| prompt.trim().is_empty()) {
             return Err(CoreError::Invalid("the first prompt is empty".into()));
         }

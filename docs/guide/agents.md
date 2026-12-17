@@ -21,6 +21,19 @@ Recording doesn't need the daemon. Without one, the agent's hooks record in thei
 
 The agent needs no setup. Silt passes it hooks, its MCP server and instructions for this run only, in each agent's own way of configuring a run, and leaves your agent's configuration as it was.
 
+## Updating an agent CLI
+
+In **New thread** on this machine, select Codex, Antigravity, Claude Code or Qudiks. Silt checks for a newer release unless you’ve turned off [update checks](network.md#checks-for-updates). You can start a thread without waiting for the check or installing the update.
+
+Choose **Update available** to review the machine, launcher and versions. Silt runs the CLI’s own command only after you confirm:
+
+- `codex update` can also update and restart Codex’s background server.
+- `agy update` updates the Antigravity CLI that Silt runs directly.
+- `claude update` follows the `latest` or `stable` channel in Claude Code’s settings. Silt offers this for native installations. For a package manager installation, use that package manager instead.
+- `qudiks update` is available for the standard Linux x86_64 installation. [Qudiks’s updater](https://github.com/Viterkim/qudiks/blob/0.0.15/README.md#update) replaces even a source build and **turns off approval prompts and sandboxing by default**. This affects terminal runs too. Silt still applies your workspace rules. If the launcher reports `0.0.0`, **Review update** offers the latest release without claiming it’s newer.
+
+Silt keeps your draft and checks the installed version before reporting success. It doesn’t restart running agents or update ACP adapters. The Codex and Claude Code adapters can use their own bundled versions instead of the CLI you updated.
+
 ## Several agents in one project
 Agents working in one project on this machine are told about each other, whether they share a clone or each has its own checkout.
 

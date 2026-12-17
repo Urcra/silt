@@ -1523,6 +1523,13 @@ pub enum Request {
     /// The agents the web UI can start, and the clones to start new threads
     /// in.
     AcpAgents,
+    AgentUpdateCheck {
+        agent: String,
+    },
+    AgentUpdate {
+        agent: String,
+        confirm: AgentUpdateOffer,
+    },
     /// How much of its plan `agent` has used, with the sign-in it would run
     /// with in `thread`'s folder, else this machine's (ADR 0095). With
     /// `refresh`, asks the provider anew rather than reusing the cached answer.
@@ -3004,6 +3011,26 @@ pub struct ImportCandidate {
     pub transcript: PathBuf,
     pub cwd: Option<PathBuf>,
     pub started_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AgentUpdateOffer {
+    pub agent: String,
+    pub launcher: PathBuf,
+    pub installed: Option<String>,
+    pub latest: String,
+    pub channel: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AgentUpdateStatus {
+    Unsupported,
+    Current,
+    Available { offer: AgentUpdateOffer },
+    Updating,
 }
 
 /// How much of its plan an agent has used (ADR 0095).
@@ -4821,6 +4848,8 @@ mod tests {
             silt_workspace::WorkspaceDictation::decl(&config),
             LocalModels::decl(&config),
             AgentUsage::decl(&config),
+            AgentUpdateOffer::decl(&config),
+            AgentUpdateStatus::decl(&config),
             UsageLimit::decl(&config),
             Resolution::decl(&config),
             TokenCounts::decl(&config),

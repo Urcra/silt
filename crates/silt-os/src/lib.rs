@@ -50,6 +50,8 @@ pub use windows::pipe;
 
 pub use wsl::{WslPath, in_wsl, is_distribution_name, linux_path, on_wsl_kernel, wsl_path};
 
+pub const MUSL: bool = cfg!(target_env = "musl");
+
 /// Makes `dir`, or an existing one, reachable by this user alone. One that
 /// isn't a plain directory of this user's is refused: in a shared place it
 /// could be a trap.

@@ -245,6 +245,8 @@ impl Request {
             | Self::ModelFiles { .. }
             | Self::RuntimePull { .. }
             | Self::UpdateCheck { .. }
+            | Self::AgentUpdateCheck { .. }
+            | Self::AgentUpdate { .. }
             | Self::UpdateStart { .. }
             | Self::UpdateWaiting { .. }
             | Self::SetChatSettings { .. }
@@ -406,6 +408,8 @@ mod tests {
         assert_eq!(Request::AcpCancel { thread: thread() }.needs().allowed(&Capabilities::ALL), Ok(()));
         assert_eq!(Request::AcpInterrupt { thread: thread() }.needs().allowed(&phone), Err("send prompts"));
         assert_eq!(Request::LanTurn { on: false }.needs().allowed(&Capabilities::ALL), Err("change this machine's settings"));
+        let check = Request::AgentUpdateCheck { agent: "codex-acp".into() };
+        assert_eq!(check.needs().allowed(&Capabilities::ALL), Err("change this machine's settings"));
         assert_eq!(Request::Shutdown.needs().allowed(&Capabilities::ALL), Err("change this machine's settings"));
     }
 }
