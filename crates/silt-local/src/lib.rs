@@ -7,7 +7,9 @@ mod conversation;
 mod model;
 mod stream;
 mod tools;
+mod web;
 
 pub use agent::{CHAT, FIRST_MODE, MODES, serve};
 pub use computer::{Choice, Computer, LAUNCH, Run};
 pub use conversation::{Call, Conversation, Entry, Image, Message, Offered, Role, is_session_id};
+pub use web::{ApiKey, SEARCH_VARIABLE, SearchProvider, WebTools};
