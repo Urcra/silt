@@ -18,7 +18,9 @@ import {
 } from '../api'
 import type { AskPolicy, CloudPolicy } from '../api.generated'
 import { keys, message } from '../query'
-import { PRESET_LABELS, capOf, enginesText, rulesLine, serverLine, within } from '../rules'
+import { PRESET_LABELS, capOf, enginesText, listAllows, rulesLine, serverLine, within } from '../rules'
+import { useAccounts } from '../accounts'
+import { WorkspaceAccounts } from './AgentAccounts'
 import { serverName } from '../served'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { Button, Dialog, EmptyState, Icon, Input, Select, cx, toast } from '../ui'
@@ -28,7 +30,7 @@ import { parseLimit } from '../recordLimit'
 import { WorkspaceRecordLimit } from './RecordLimit'
 import { ReachSettings, WorkspacePlugins } from './Sandbox'
 import { WorkspaceBadge } from './WorkspaceSwitcher'
-import { AgentMarks, AgentToggles, CapText, EngineToggles, PresetSteps, SandboxedCap } from './PolicyControls'
+import { AgentMarks, AgentToggles, CapText, EVERY_ACCOUNT_SAYS, EngineToggles, PresetSteps, SandboxedCap } from './PolicyControls'
 
 /** A workspace's id from its name, as `silt workspace new` makes it. */
 function slug(name: string): string {
@@ -53,6 +55,7 @@ export function WorkspacesSettings() {
   const status = useQuery({ queryKey: keys.status, queryFn: api.status })
   const agents = useQuery({ queryKey: keys.agents, queryFn: api.agents })
   const designSystems = useQuery({ queryKey: keys.designSystems, queryFn: () => api.designSystems() })
+  const accounts = useAccounts()
   const [picked, setPicked] = useState<string>()
   const [draft, setDraft] = useState<WorkspacesFile>()
   const [error, setError] = useState<string>()
@@ -442,7 +445,12 @@ export function WorkspacesSettings() {
         onChange={(mib) => change({ defaults: { ...workspace.defaults, record_limit_mib: mib } })}
       />
 
-      <Section title="Agent accounts">
+      <WorkspaceAccounts
+        workspace={workspace}
+        view={shown}
+        onChange={(chosen) => change({ defaults: { ...workspace.defaults, accounts: chosen } })}
+      />
+      <Section title="Other variables">
         {Object.entries(workspace.env).map(([name, value]) => (
           <div key={name} className="flex items-center gap-2 border-b border-line-subtle px-4 py-2.5 last:border-b-0">
             <span className="w-48 shrink-0 font-mono text-xs">{name}</span>
@@ -458,11 +466,7 @@ export function WorkspacesSettings() {
         ))}
         <AddVariable onAdd={(name, value) => change({ env: { ...workspace.env, [name]: value } })} />
       </Section>
-      <p className={cx(SUB, '-mt-3')}>
-        Given to every agent started in {workspace.name}, from a terminal or here. Its own{' '}
-        <code className="font-mono">CLAUDE_CONFIG_DIR</code> or <code className="font-mono">COPILOT_HOME</code> keeps its sign-ins
-        and the agents' own transcripts apart.
-      </p>
+      <p className={cx(SUB, '-mt-3')}>Given to every agent started in {workspace.name}, from a terminal or here.</p>
 
       <ReachSettings
         key={workspace.id}
@@ -515,13 +519,15 @@ export function WorkspacesSettings() {
                   <AgentsInput
                     value={workspace.policy.agents ?? null}
                     onChange={(agents) => changePolicy({ agents })}
-                    refused={(key) =>
-                      org?.policy.agents && !org.policy.agents.includes(key) ? `${org.org} doesn't allow it` : undefined
+                    refused={(key, account) =>
+                      org?.policy.agents && !listAllows(org.policy.agents, key, account)
+                        ? `${org.org} doesn't allow it`
+                        : undefined
                     }
                   />
                 }
-                theirs={org ? <AgentMarks agents={org.policy.agents} /> : '—'}
-                effect={<AgentMarks agents={effective.agents} />}
+                theirs={org ? <AgentMarks agents={org.policy.agents} accounts={accounts.data} /> : '—'}
+                effect={<AgentMarks agents={effective.agents} accounts={accounts.data} />}
               />
               <Rule
                 name="Most it may do without asking"
@@ -1017,6 +1023,7 @@ function AskRules({
   orgName: string | undefined
 }) {
   const set = (next: Partial<AskPolicy>) => onChange({ ...mine, ...next })
+  const accounts = useAccounts().data
   const allowed = mine.allowed !== false
   const said = (on: boolean | null | undefined, yes: string, no: string) =>
     on === undefined || on === null ? '—' : on ? yes : no
@@ -1060,14 +1067,20 @@ function AskRules({
           <AgentsInput
             value={mine.agents ?? null}
             onChange={(agents) => set({ agents })}
-            refused={(key) =>
-              theirs?.agents && !theirs.agents.includes(key) ? `${orgName ?? 'The org'} doesn't allow it` : undefined
+            refused={(key, account) =>
+              theirs?.agents && !listAllows(theirs.agents, key, account) ? `${orgName ?? 'The org'} doesn't allow it` : undefined
             }
           />
         }
-        theirs={theirs?.agents ? <AgentMarks agents={theirs.agents} /> : '—'}
+        theirs={theirs?.agents ? <AgentMarks agents={theirs.agents} accounts={accounts} /> : '—'}
         effect={
-          effect.allowed === false ? '—' : effect.agents ? <AgentMarks agents={effect.agents} /> : 'Any the workspace allows'
+          effect.allowed === false ? (
+            '—'
+          ) : effect.agents ? (
+            <AgentMarks agents={effect.agents} accounts={accounts} />
+          ) : (
+            'Any the workspace allows'
+          )
         }
       />
       <Rule
@@ -1351,8 +1364,12 @@ function AgentsInput({
 }: {
   value: string[] | null
   onChange: (agents: string[] | null) => void
-  refused?: (key: string) => string | undefined
+  refused?: (key: string, account?: string) => string | undefined
 }) {
+  const accounts = useAccounts().data
+  const several = (accounts?.accounts ?? []).some(
+    (account, _, all) => all.filter((other) => other.agent === account.agent).length > 1,
+  )
   return (
     <span className="flex flex-col gap-1.5">
       <span
@@ -1381,10 +1398,18 @@ function AgentsInput({
           </button>
         ))}
       </span>
-      <AgentToggles label="allows" value={value ?? []} onChange={onChange} refused={refused} disabled={value === null} />
+      <AgentToggles
+        label="allows"
+        value={value ?? []}
+        onChange={onChange}
+        refused={refused}
+        disabled={value === null}
+        accounts={accounts}
+      />
       {value !== null && value.length === 0 && (
         <span className="text-2xs text-warn-fg">No agent can start here until one is chosen</span>
       )}
+      {several && value !== null && <span className={SUB}>{EVERY_ACCOUNT_SAYS}</span>}
     </span>
   )
 }
