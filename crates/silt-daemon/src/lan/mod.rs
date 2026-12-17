@@ -765,6 +765,7 @@ mod tests {
             questions: Vec::new(),
             sign_in: None,
             context: None,
+            start_error: None,
             error: None,
             modes: None,
             settings: Vec::new(),

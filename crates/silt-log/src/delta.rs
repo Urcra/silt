@@ -455,11 +455,74 @@ pub enum ConvOp {
         to: DeltaId,
     },
     /// `session` runs in its agent's own cloud, under the session's own id,
-    /// as a Codex Cloud thread does (ADR 0218). Last, as stored deltas name
-    /// variants by position.
+    /// as a Codex Cloud thread does (ADR 0218).
     CloudThread {
         session: SessionRef,
     },
+    /// Sets (`Some`) or removes (`None`) a key-value label on this thread
+    /// (ADR 0221). Last, as stored deltas name variants by position.
+    Label {
+        key: String,
+        value: Option<String>,
+    },
+}
+
+/// Maximum number of active labels a thread may hold (ADR 0221).
+pub const MAX_LABELS: usize = 16;
+
+/// Whether `key` is a valid label key: 1..=32 ASCII bytes, starting with
+/// `[a-z0-9]` and continuing with `[a-z0-9._-]`.
+pub fn is_valid_label_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether `value` is a valid label value: 1..=64 UTF-8 bytes with no
+/// whitespace, commas, or control characters.
+pub fn is_valid_label_value(value: &str) -> bool {
+    if value.is_empty() || value.len() > 64 {
+        return false;
+    }
+    !value.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == ',')
+}
+
+/// Parses a `key=value` label argument.
+pub fn parse_label(text: &str) -> Result<(String, String), String> {
+    let (key, value) = text.split_once('=').ok_or_else(|| format!("{text:?} is not <key>=<value>"))?;
+    if !is_valid_label_key(key) {
+        return Err(format!("invalid label key {key:?}; use 1-32 chars of [a-z0-9._-] starting with [a-z0-9]"));
+    }
+    if !is_valid_label_value(value) {
+        return Err(format!("invalid label value {value:?}; use 1-64 non-whitespace chars without commas"));
+    }
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+/// Parses a label filter: `key=value` (exact match) or `key` (key present).
+pub fn parse_label_filter(text: &str) -> Result<(String, Option<String>), String> {
+    if let Some((key, value)) = text.split_once('=') {
+        let (key, value) = parse_label(&format!("{key}={value}"))?;
+        return Ok((key, Some(value)));
+    }
+    if !is_valid_label_key(text) {
+        return Err(format!("invalid label filter {text:?}; use <key> or <key>=<value>"));
+    }
+    Ok((text.to_owned(), None))
+}
+
+/// Whether `labels` satisfies every filter (`key=value` exact match or `key` presence).
+pub fn labels_match(labels: &std::collections::BTreeMap<String, String>, filters: &[(String, Option<String>)]) -> bool {
+    filters.iter().all(|(key, wanted)| match wanted {
+        Some(value) => labels.get(key).is_some_and(|actual| actual == value),
+        None => labels.contains_key(key),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
