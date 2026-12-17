@@ -1,4 +1,5 @@
-# macOS and Windows on every pull request (ADR 0139): clippy, the
+# macOS and Windows on every pull request that isn't a draft, and on main
+# (ADR 0139): clippy, the
 # workspace's tests, silt-cli's integration tests and the desktop app on
 # each, and on Windows a WSL distribution beside the native silt. Linux has
 # the whole gate in ci.yml.
@@ -21,6 +22,10 @@ name: platforms
 
 on:
   pull_request:
+    # ready_for_review starts the gate a draft skipped; converted_to_draft
+    # replaces a running gate with a skipped one, through the concurrency
+    # group.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths-ignore: ["**.md"]
   push:
     branches: [main]
@@ -49,7 +54,7 @@ env:
 jobs:
   check:
     name: ${{ matrix.name }} (advisory)
-    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') && !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -124,7 +129,7 @@ jobs:
   # its queueing. Only reads the run's jobs, as a fork's token can.
   macos-runner:
     name: macOS arm64 runner (advisory)
-    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -187,7 +192,7 @@ jobs:
   # The Linux `silt` the WSL distribution runs in `wsl`.
   linux-binaries:
     name: WSL's Linux silt (advisory)
-    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
