@@ -366,6 +366,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/chats/settings", get(chat_settings).put(set_chat_settings))
         .route("/api/models", get(models))
         .route("/api/models/pull", post(model_pull))
+        .route("/api/models/set", post(model_set))
         .route("/api/models/search", get(model_search))
         .route("/api/models/files", get(model_files))
         .route("/api/models/runtime", post(runtime_pull))
@@ -2764,6 +2765,11 @@ struct ModelSource {
 
 async fn model_pull(State(web): State<Web>, Json(body): Json<ModelSource>) -> HttpResponse {
     ask(&web, Request::ModelPull { source: body.source }).await
+}
+
+async fn model_set(State(web): State<Web>, Json(body): Json<crate::protocol::ModelSettings>) -> HttpResponse {
+    let crate::protocol::ModelSettings { model, context, kv_cache, sampling, draft } = body;
+    ask(&web, Request::ModelSet { model, context, kv_cache, sampling, draft }).await
 }
 
 #[derive(Deserialize)]

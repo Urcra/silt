@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The KV cache's type. q8_0 takes about half f16's memory, for little loss.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvCache {
     #[default]
@@ -64,7 +64,12 @@ pub struct Sampling {
     pub top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
 }
+
+/// The presence penalties llama.cpp and OpenAI's API take.
+pub const PRESENCE_PENALTIES: std::ops::RangeInclusive<f64> = -2.0..=2.0;
 
 impl Sampling {
     /// What a model's `generation_config.json` says to sample with.
@@ -75,6 +80,7 @@ impl Sampling {
             top_p: unit("top_p"),
             top_k: config["top_k"].as_u64().and_then(|top_k| u32::try_from(top_k).ok()),
             min_p: unit("min_p"),
+            presence_penalty: config["presence_penalty"].as_f64().filter(|value| PRESENCE_PENALTIES.contains(value)),
         }
     }
 
@@ -96,8 +102,58 @@ impl Sampling {
         if let Some(min_p) = self.min_p {
             args.extend(["--min-p".to_owned(), min_p.to_string()]);
         }
+        if let Some(presence_penalty) = self.presence_penalty {
+            args.extend(["--presence-penalty".to_owned(), presence_penalty.to_string()]);
+        }
         args
     }
+}
+
+/// Tokens a model with an MTP layer drafts ahead when it's pulled: on an
+/// RTX 5090, Qwen4-35B-A3B generated 166 tokens a second without drafting,
+/// 226 drafting 2, and less evenly drafting llama.cpp's default of 3.
+pub const DEFAULT_DRAFT: u32 = 2;
+/// The most tokens a model may draft ahead.
+pub const MOST_DRAFT: u32 = 16;
+
+/// Whether a model drafts tokens ahead with its own MTP layer for
+/// speculative decoding, and how many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Draft {
+    Off,
+    Tokens(u32),
+}
+
+impl Draft {
+    /// `off`, or tokens from 1 to [`MOST_DRAFT`].
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            tokens => Self::of(Some(tokens.parse().ok()?)),
+        }
+    }
+
+    /// From tokens to draft, none being off; `None` past [`MOST_DRAFT`].
+    pub fn of(tokens: Option<u32>) -> Option<Self> {
+        match tokens {
+            None | Some(0) => Some(Self::Off),
+            Some(tokens) if tokens <= MOST_DRAFT => Some(Self::Tokens(tokens)),
+            Some(_) => None,
+        }
+    }
+
+    pub fn tokens(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Tokens(tokens) => Some(tokens),
+        }
+    }
+}
+
+/// llama.cpp's flags for drafting `tokens` ahead with the model's MTP layer.
+pub fn draft_args(tokens: u32) -> Vec<String> {
+    vec!["--spec-type".to_owned(), "draft-mtp".to_owned(), "--spec-draft-n-max".to_owned(), tokens.to_string()]
 }
 
 /// Where a model's weights go.
@@ -137,7 +193,8 @@ impl Fitted {
 }
 
 /// Reads what `llama-fit-params` prints on stdout: one line of llama.cpp
-/// flags, `-c 32768 -ngl 49[ -ts 20,29][ -ot "pattern=CPU,…"]`.
+/// flags, `-c 32768 -ngl 49[ -ts 20,29][ -ot "pattern=CPU,…"]`, where
+/// `-ngl -1` is every layer.
 pub fn parse_fitted(output: &str) -> Option<Fitted> {
     let line = output.lines().map(str::trim).find(|line| line.starts_with("-c "))?;
     let mut words = line.split_whitespace();
@@ -155,7 +212,11 @@ pub fn parse_fitted(output: &str) -> Option<Fitted> {
             _ => {}
         }
     }
-    Some(Fitted { context: context?, gpu_layers: u32::try_from(gpu_layers?.max(0)).unwrap_or(u32::MAX), overrides })
+    let gpu_layers = match gpu_layers? {
+        ..0 => u32::MAX,
+        layers => u32::try_from(layers).unwrap_or(u32::MAX),
+    };
+    Some(Fitted { context: context?, gpu_layers, overrides })
 }
 
 /// `$SILT_LLAMA_FIT_PARAMS` if set, else the `llama-fit-params` beside
@@ -188,6 +249,8 @@ mod tests {
         assert_eq!(whole.placement(Some(48)), Placement::Gpu);
         assert_eq!(whole.placement(Some(60)), Placement::GpuAndCpu, "layers left on the CPU");
         assert_eq!(parse_fitted("-c 8192 -ngl 0").expect("read").placement(None), Placement::Cpu);
+        let all = parse_fitted("-c 262144 -ngl -1").expect("read, as b13368 prints a model wholly on the GPU");
+        assert_eq!(all.placement(Some(41)), Placement::Gpu);
         assert_eq!(parse_fitted("main: failed to fit CLI arguments to free memory, exiting..."), None);
     }
 
@@ -205,9 +268,27 @@ mod tests {
     fn sampling_comes_from_generation_config() {
         let qwen = json!({"do_sample": true, "temperature": 0.6, "top_k": 20, "top_p": 0.95, "eos_token_id": [1, 2]});
         let sampling = Sampling::from_generation_config(&qwen);
-        assert_eq!(sampling, Sampling { temperature: Some(0.6), top_p: Some(0.95), top_k: Some(20), min_p: None });
+        assert_eq!(
+            sampling,
+            Sampling { temperature: Some(0.6), top_p: Some(0.95), top_k: Some(20), min_p: None, presence_penalty: None }
+        );
         assert_eq!(sampling.args().join(" "), "--temp 0.6 --top-p 0.95 --top-k 20");
         assert!(Sampling::from_generation_config(&json!({"top_p": 7})).is_empty(), "nonsense is left out");
+        let penalized = Sampling::from_generation_config(&json!({"temperature": 1.0, "presence_penalty": 1.5}));
+        assert_eq!(penalized.presence_penalty, Some(1.5));
+        assert_eq!(penalized.args().join(" "), "--temp 1 --presence-penalty 1.5");
+        assert!(Sampling::from_generation_config(&json!({"presence_penalty": 3})).is_empty());
+    }
+
+    #[test]
+    fn a_draft_is_off_or_a_few_tokens() {
+        assert_eq!(Draft::parse("off"), Some(Draft::Off));
+        assert_eq!(Draft::parse("2"), Some(Draft::Tokens(2)));
+        assert_eq!(Draft::parse("0"), Some(Draft::Off));
+        assert_eq!(Draft::parse("17"), None);
+        assert_eq!(Draft::parse("many"), None);
+        assert_eq!(Draft::of(None), Some(Draft::Off));
+        assert_eq!(draft_args(2).join(" "), "--spec-type draft-mtp --spec-draft-n-max 2");
     }
 
     #[test]

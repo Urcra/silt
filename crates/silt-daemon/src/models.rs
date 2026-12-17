@@ -2,17 +2,20 @@
 //! others on Hugging Face, what this machine can run, llama.cpp itself, and
 //! downloads, which start only when the person asks for one.
 
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use silt_llm::{
-    Budget, Device, Fit, Hub, Installed, KvCache, Launch, LlmError, ModelId, Models, Plan, Remote, Repo, Runtimes, Sampling,
-    Source,
+    Backend, Budget, Device, Draft, Fit, Hub, Installed, KvCache, Launch, LlmError, ModelId, Models, Plan, Remote, Repo,
+    Runtimes, Sampling, ServerVersion, Source,
 };
 
 use crate::core::CoreError;
-use crate::protocol::{FoundModel, LocalModel, LocalModels, ModelFiles, ModelFit, ModelPull, ModelQuantization};
+use crate::protocol::{
+    FoundModel, LocalModel, LocalModels, ModelFiles, ModelFit, ModelGpuContext, ModelPull, ModelQuantization, ModelRuntime,
+};
 
 /// What a download of llama.cpp itself is called while it runs.
 pub const RUNTIME: &str = "llama.cpp";
@@ -32,6 +35,21 @@ pub(crate) struct LocalModelsHere {
     pulling: Mutex<Pulling>,
     /// What the server found last listed, so a listing doesn't run it again.
     devices: Mutex<Option<(PathBuf, Vec<Device>)>>,
+    /// What the server found last said of its build, for the same reason.
+    version: Mutex<Option<(PathBuf, Option<ServerVersion>)>>,
+    /// The most context each model keeps wholly on the GPU, once measured.
+    gpu_contexts: Mutex<HashMap<GpuKey, ModelGpuContext>>,
+    /// Held while one model is measured, so measurements don't overlap.
+    measuring: tokio::sync::Mutex<()>,
+}
+
+/// What the most context wholly on the GPU depends on, besides the memory
+/// free.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GpuKey {
+    server: PathBuf,
+    model: ModelId,
+    kv_cache: KvCache,
 }
 
 #[derive(Default)]
@@ -86,6 +104,9 @@ impl LocalModelsHere {
             client: reqwest::Client::new(),
             pulling: Mutex::default(),
             devices: Mutex::default(),
+            version: Mutex::default(),
+            gpu_contexts: Mutex::default(),
+            measuring: tokio::sync::Mutex::default(),
         }
     }
 
@@ -115,6 +136,11 @@ impl LocalModelsHere {
         server_in(&self.runtimes)
     }
 
+    /// The `llama-fit-params` that goes with `server`.
+    fn fit_params(&self, server: Option<&Path>) -> Option<PathBuf> {
+        silt_llm::find_fit_params(env::var_os("SILT_LLAMA_FIT_PARAMS"), server?, Path::is_file)
+    }
+
     async fn budget(&self, server: Option<&Path>) -> Budget {
         let memory = silt_os::free_memory().unwrap_or(0);
         let Some(server) = server else {
@@ -132,7 +158,94 @@ impl LocalModelsHere {
         Budget { devices, memory }
     }
 
-    pub(crate) async fn view(&self) -> LocalModels {
+    async fn runtime(&self, server: &Path, budget: &Budget) -> ModelRuntime {
+        let known = self.version.lock().expect("lock").clone().filter(|(asked, _)| asked == server);
+        let version = match known {
+            Some((_, version)) => version,
+            None => {
+                let version = silt_llm::server_version(server).await.inspect_err(|error| tracing::warn!("{error}")).ok();
+                *self.version.lock().expect("lock") = Some((server.to_owned(), version.clone()));
+                version
+            }
+        }
+        .unwrap_or_default();
+        ModelRuntime {
+            version: version.version,
+            build: version.build,
+            commit: version.commit,
+            release: self.runtimes.fetched(server).map(|fetched| fetched.release),
+            backend: Backend::of_devices(&budget.devices).into(),
+            fetched: self.runtimes.holds(server),
+        }
+    }
+
+    async fn holds_a_model(&self) -> bool {
+        match self.gateway.get() {
+            Some((_, gateway)) => gateway.holds_a_model().await,
+            None => false,
+        }
+    }
+
+    /// The most context `model` keeps wholly on the GPU, as far as it's
+    /// known; the first time it's asked for, measured in a task of its own,
+    /// as it takes `llama-fit-params` some seconds.
+    fn gpu_context(
+        self: &Arc<Self>,
+        server: Option<&Path>,
+        fit_params: Option<&Path>,
+        model: &Installed,
+        budget: &Budget,
+    ) -> ModelGpuContext {
+        let (Some(server), Some(fit_params)) = (server, fit_params) else {
+            return ModelGpuContext::Unknown;
+        };
+        if budget.devices.is_empty() {
+            return ModelGpuContext::Unknown;
+        }
+        let key = GpuKey { server: server.to_owned(), model: model.id.clone(), kv_cache: model.kv_cache };
+        {
+            let mut known = self.gpu_contexts.lock().expect("lock");
+            if let Some(known) = known.get(&key) {
+                return *known;
+            }
+            known.insert(key.clone(), ModelGpuContext::Measuring);
+        }
+        let (here, model, fit_params) = (self.clone(), model.clone(), fit_params.to_owned());
+        tokio::spawn(async move { here.measure_gpu_context(key, fit_params, model).await });
+        ModelGpuContext::Measuring
+    }
+
+    async fn measure_gpu_context(&self, key: GpuKey, fit_params: PathBuf, model: Installed) {
+        let _turn = self.measuring.lock().await;
+        if self.holds_a_model().await {
+            // A loaded model holds the memory that would be measured; the next listing asks again.
+            self.gpu_contexts.lock().expect("lock").remove(&key);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let launch =
+            Launch::of(self.models.weights(&model), self.models.projector(&model), &model, 0, String::new(), PathBuf::new());
+        let candidates = silt_llm::gpu_context_candidates(model.meta.context_length);
+        let measured = silt_llm::most_context_on_gpu(&fit_params, &launch, model.meta.block_count, &candidates).await;
+        let ms = started.elapsed().as_millis();
+        let measured = match measured {
+            Ok(Some(context)) => {
+                tracing::info!(model = %model.id, ms, context, "measured the most context wholly on the GPU");
+                ModelGpuContext::UpTo { context }
+            }
+            Ok(None) => {
+                tracing::info!(model = %model.id, ms, "not even the least context is wholly on the GPU");
+                ModelGpuContext::TooBig
+            }
+            Err(error) => {
+                tracing::warn!(model = %model.id, ms, error = %error, "couldn't measure the context wholly on the GPU");
+                ModelGpuContext::Unknown
+            }
+        };
+        self.gpu_contexts.lock().expect("lock").insert(key, measured);
+    }
+
+    pub(crate) async fn view(self: &Arc<Self>) -> LocalModels {
         // Read before the models are listed: a download that ends between
         // the two is then seen still going, rather than neither going nor
         // listed.
@@ -144,6 +257,11 @@ impl LocalModelsHere {
         };
         let server = self.server();
         let budget = self.budget(server.as_deref()).await;
+        let runtime = match &server {
+            Some(server) => Some(self.runtime(server, &budget).await),
+            None => None,
+        };
+        let fit_params = self.fit_params(server.as_deref());
         let installed = self.models.list().await;
         let models = installed
             .iter()
@@ -156,13 +274,17 @@ impl LocalModelsHere {
                 chosen_context: model.chosen_context,
                 kv_cache: model.kv_cache.as_str().to_owned(),
                 sampling: model.sampling.into(),
+                mtp: model.meta.has_mtp(),
+                draft: model.draft_tokens(),
                 fit: ModelFit::from(model.fit.unwrap_or_else(|| estimated_fit(model, &budget))),
                 placement: model.placement.map(Into::into),
+                gpu_context: self.gpu_context(server.as_deref(), fit_params.as_deref(), model, &budget),
                 path: self.models.weights(model),
             })
             .collect();
         LocalModels {
             server: server.map(|server| server.display().to_string()),
+            runtime,
             devices: budget
                 .devices
                 .iter()
@@ -186,7 +308,12 @@ impl LocalModelsHere {
         let found = self.hub.search(&self.client, words, FOUND).await?;
         Ok(found
             .into_iter()
-            .map(|found| FoundModel { repo: found.repo.to_string(), downloads: found.downloads, updated: found.updated })
+            .map(|found| FoundModel {
+                repo: found.repo.to_string(),
+                downloads: found.downloads,
+                updated: found.updated,
+                vision: found.vision,
+            })
             .collect())
     }
 
@@ -282,9 +409,7 @@ impl LocalModelsHere {
     /// (ADR 0166). Without one, or when it fails, Silt's own estimate says.
     async fn sized(&self, model: Installed) -> Result<Installed, LlmError> {
         let server = self.server();
-        let program = server
-            .as_deref()
-            .and_then(|server| silt_llm::find_fit_params(env::var_os("SILT_LLAMA_FIT_PARAMS"), server, Path::is_file));
+        let program = self.fit_params(server.as_deref());
         let launch =
             Launch::of(self.models.weights(&model), self.models.projector(&model), &model, 0, String::new(), PathBuf::new());
         let fitted = match &program {
@@ -325,6 +450,7 @@ impl LocalModelsHere {
         context: Option<u32>,
         kv_cache: &str,
         sampling: Sampling,
+        draft: Option<u32>,
     ) -> Result<String, CoreError> {
         let id = ModelId::new(id)?;
         let kv_cache = KvCache::parse(kv_cache)
@@ -332,17 +458,32 @@ impl LocalModelsHere {
         if context.is_some_and(|context| context < 512) {
             return Err(CoreError::Invalid("a context under 512 tokens is too small for anything".to_owned()));
         }
+        if sampling.presence_penalty.is_some_and(|penalty| !silt_llm::PRESENCE_PENALTIES.contains(&penalty)) {
+            return Err(CoreError::Invalid("a presence penalty runs from -2 to 2".to_owned()));
+        }
+        let draft = Draft::of(draft)
+            .ok_or_else(|| CoreError::Invalid(format!("a model drafts 1 to {} tokens ahead, or none", silt_llm::MOST_DRAFT)))?;
+        let has_mtp = self.installed(&id).await?.meta.has_mtp();
+        if draft != Draft::Off && !has_mtp {
+            return Err(CoreError::Invalid(format!("{id} has no MTP layer to draft tokens ahead with")));
+        }
         let model = self
             .models
             .update(&id, |model| {
                 model.chosen_context = context;
                 model.kv_cache = kv_cache;
                 model.sampling = sampling;
+                model.draft = has_mtp.then_some(draft);
             })
             .await?;
         let model = self.sized(model).await?;
         self.unload().await;
-        Ok(format!("{id} will run with {} tokens of context and an {} KV cache", model.context, kv_cache.as_str()))
+        let drafting = match model.draft_tokens() {
+            Some(tokens) => format!(", drafting {tokens} tokens ahead"),
+            None if has_mtp => ", not drafting ahead".to_owned(),
+            None => String::new(),
+        };
+        Ok(format!("{id} will run with {} tokens of context and an {} KV cache{drafting}", model.context, kv_cache.as_str()))
     }
 
     /// Starts fetching llama.cpp's latest build for this machine.
@@ -356,6 +497,7 @@ impl LocalModelsHere {
                 here.runtimes.pull(&here.client, &here.releases, gpu, &mut |done, total| here.progress(done, total)).await;
             if result.is_ok() {
                 *here.devices.lock().expect("lock") = None;
+                *here.version.lock().expect("lock") = None;
             }
             here.finish(RUNTIME.to_owned(), result.map(drop), started);
         });
