@@ -60,7 +60,7 @@ Format the web UI with `pnpm -C web fmt`. A commit that only reformats goes in `
 
 It names each step as it starts, with the time so far, and ends with how long each took. `scripts/gate.sh --quick` runs only steps 1 to 3, the web UI's unit tests and the tests, in a few minutes, for while you iterate.
 
-Commit however you like, maintainers included: a pull request's CI runs the whole gate, its four parts (`checks`, `tests`, `perf`, `e2e`) on runners of their own (`scripts/gate.sh --part`), forks' pull requests included (ADR 0130). Running it locally first is up to you ([ADR 0131](adr/0131-the-gate-runs-on-the-pull-request.md)). Messages are Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`, `chore:`, `build:`, with an optional scope such as `feat(crdt):`), and say what changed rather than which task it was.
+Commit however you like, maintainers included: a pull request's CI runs the whole gate, its four parts (`checks`, `tests`, `perf`, `e2e`) on runners of their own (`scripts/gate.sh --part`), forks' pull requests included (ADR 0130). Running it locally first is up to you ([ADR 0131](adr/0131-the-gate-runs-on-the-pull-request.md)). In CI, a failing test is run up to twice more before it fails its part (`NEXTEST_RETRIES=2`), and one that passed on a retry is listed as flaky in nextest's summary: open an issue for it. Only runs on `main` save the Rust caches, and every run on `main` finishes rather than being cancelled by the next merge, since a branch can read only `main`'s caches and anything else saved pushes them out of the repository's 10 GB. Messages are Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`, `chore:`, `build:`, with an optional scope such as `feat(crdt):`), and say what changed rather than which task it was.
 
 People with write access can have Claude work on an issue or pull request from a comment (`.github/workflows/claude.yml`). It runs in GitHub Actions, and what it writes comes from `claude[bot]`. Notes after the command steer it.
 
@@ -218,7 +218,7 @@ The `web.real.*` budgets measure what a person sees in the browser on the same s
 cargo build --profile perf -p silt-cli -p silt-bench
 SILT="$PWD/target/perf/silt" pnpm -C web exec playwright test --project=real --no-deps
 ```
-`web/e2e/real-fixture.sh` takes a copy of the store from `silt-bench real-store <dir>`, which generates it first when it isn't cached. Each line printed says what was measured against this machine's limit, and the run writes them all to `target/web-real.json`.
+`web/e2e/real-fixture.sh` takes a copy of the store from `silt-bench real-store <dir>`, which generates it first when it isn't cached. Each line printed says what was measured against this machine's limit, and the run writes them all to `target/web-real.json`. The gate runs them with `web.hosted.*` and `web.machines.*` after the timed specs; in CI only `main`'s runs do, as pull requests and the merge queue's batches set `SILT_GATE_SKIP_REPORTED=1` rather than wait on what can't fail them.
 
 ## The docs
 `cargo run -p silt-site` builds this site into `target/site`: the landing page, the guide, self-hosting, the reference, these pages, the changelog and the ADRs' index, as static HTML. It fails when a page links to a doc that isn't there, a changelog entry is misnamed, or two ADRs have one number.

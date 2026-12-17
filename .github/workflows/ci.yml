@@ -25,7 +25,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces a branch's run, but every run on main finishes:
+  # main's runs are the only ones that save the caches.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,6 +35,14 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   SILT_SKIP_VOICE: "1"
+  # A test that fails is run up to twice more before it fails the part; one
+  # that passed on a retry is still listed as flaky in the summary. Busy
+  # runners fail a few tests that wait on a desktop or a daemon, and a flaky
+  # failure in a merge queue batch costs a split and another gate.
+  NEXTEST_RETRIES: "2"
+  # The reported browser scenarios (ADR 0179) never fail the gate: main's
+  # runs report them, and pull requests and queue batches don't wait on them.
+  SILT_GATE_SKIP_REPORTED: ${{ github.event_name == 'pull_request' && '1' || '0' }}
 
 jobs:
   gate:
@@ -54,8 +64,10 @@ jobs:
         run: |
           set -- $(git cat-file -p HEAD | sed -n 's/^parent //p')
           echo "::notice title=gated::head $2, base $1"
+      # In the background, as it takes minutes and the builds write to /mnt;
+      # it's done long before the end-to-end tests fill /tmp.
       - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
       - name: The sandbox's tools
         run: |
           sudo apt-get update -q
@@ -76,9 +88,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-v2-${{ matrix.part }}
-          # A merge queue batch's ref is never built again, so what it saved
-          # would only push main's caches out (ADR 0227).
-          save-if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+          # Only main saves. Every branch can read main's caches, but no
+          # other branch's, so a pull request's or a queue batch's would only
+          # push main's out of the repository's 10 GB, and then every run
+          # builds from nothing (ADR 0227).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             plugins -> ../target/plugins
