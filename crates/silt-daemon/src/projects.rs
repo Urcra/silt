@@ -23,11 +23,26 @@ impl Core {
             self.project_homes.iter().map(|(repo, home)| (repo.clone(), home.shown().to_owned())).collect();
         let workspaces = self.workspaces();
         let chosen = self.project_workspaces.clone();
+        let events = self.events.clone();
         async move {
             let mut listed = Vec::new();
             for remote in remotes {
                 match remote.projects().await {
-                    Ok(reply) => listed.push((remote.config.url.clone(), reply.projects)),
+                    Ok(reply) => {
+                        // What a listing learns of multi-repo projects is kept
+                        // here, so a project made elsewhere can be continued.
+                        let multi: Vec<_> =
+                            reply.projects.iter().filter(|info| silt_types::is_multi(&info.repo)).cloned().collect();
+                        if !multi.is_empty() {
+                            let projects = reply.projects.iter().map(|info| (info.repo.clone(), info.git_notes)).collect();
+                            let _ = events.send(crate::core::Event::NotesSettings {
+                                server: remote.config.url.clone(),
+                                projects,
+                                multi,
+                            });
+                        }
+                        listed.push((remote.config.url.clone(), reply.projects));
+                    }
                     Err(error) => warn!(%error, server = remote.config.url, "could not list a server's projects"),
                 }
             }
@@ -76,6 +91,7 @@ impl Core {
             project.no_git =
                 project.clone.as_deref().is_some_and(|clone| !clone.join(".git").exists() && silt_git::is_recorded_folder(clone));
         }
+        projects.extend(self.local_multi_projects());
         projects.sort_by(|a, b| a.name.cmp(&b.name));
         projects
     }
@@ -376,7 +392,7 @@ impl Core {
     }
 }
 
-fn project(repo: &str) -> Project {
+pub(crate) fn project(repo: &str) -> Project {
     Project {
         repo: repo.to_owned(),
         name: project_name(repo),
@@ -394,6 +410,7 @@ fn project(repo: &str) -> Project {
         workspace: None,
         workspace_why: None,
         no_git: false,
+        members: Vec::new(),
     }
 }
 
@@ -413,7 +430,7 @@ fn check_clone_target(url: &str, path: &Path) -> Result<(), CoreError> {
 
 /// Where a new folder may go: an absolute path whose parent exists, not over
 /// something already there.
-fn check_new_folder(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn check_new_folder(path: &Path) -> Result<(), CoreError> {
     if !path.is_absolute() {
         return Err(CoreError::Invalid("give the folder an absolute path".into()));
     }
@@ -475,6 +492,11 @@ fn merged(servers: Vec<(String, Vec<ProjectInfo>)>, local: Vec<Project>) -> Vec<
                 workspace: None,
                 workspace_why: None,
                 no_git: false,
+                members: if info.members.is_empty() {
+                    mine.map(|mine| mine.members.clone()).unwrap_or_default()
+                } else {
+                    info.members
+                },
             });
         }
     }
@@ -500,6 +522,7 @@ mod tests {
             git_notes: silt_proto::GitNotes::Off,
             forge_comments: false,
             threads,
+            members: Vec::new(),
         }
     }
 

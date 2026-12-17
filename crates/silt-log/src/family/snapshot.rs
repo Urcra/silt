@@ -15,8 +15,13 @@ use crate::delta::{Delta, SessionRef};
 /// states, stored apart, and the rest (ADR 0116), with content held by
 /// reference to a blob or not recorded (ADR 0146), and the threads' marks
 /// after the rest (#654), and the comments' deltas after them (#802), with
-/// where each turn ended among the marks (#852).
-pub const SNAPSHOT_FORMAT: i64 = 10;
+/// where each turn ended among the marks (#852), and the member of a
+/// multi-repo project each commit mark is of (ADR 0225).
+pub const SNAPSHOT_FORMAT: i64 = 11;
+
+/// [`SNAPSHOT_FORMAT`] before commit marks named their member, whose marks
+/// are found again from the log as [`BEFORE_TURN_ENDS`]'s are.
+const BEFORE_MEMBERS: i64 = 10;
 
 /// [`SNAPSHOT_FORMAT`] before the turns' ends, whose marks are found again
 /// from the log as [`BEFORE_MARKS`]'s are.
@@ -44,7 +49,10 @@ const FILES_WITHIN: i64 = 5;
 
 /// Whether a snapshot in `format` can be read; one that can't is replayed.
 pub fn is_readable_format(format: i64) -> bool {
-    matches!(format, SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT | FILES_WITHIN)
+    matches!(
+        format,
+        SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT | FILES_WITHIN
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,7 +82,7 @@ pub struct TakenSnapshot {
 /// they're all there before reading it.
 pub fn snapshot_files(snapshot: &[u8], format: i64) -> Result<Vec<BlobHash>, SnapshotError> {
     match format {
-        SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
+        SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
             let (_, after) = framed(snapshot)?;
             let (index, _) = framed(after)?;
             let index: Vec<(InodeId, BlobHash)> = postcard::from_bytes(index)?;
@@ -140,10 +148,11 @@ impl Read {
         let (tree, after) = framed(snapshot)?;
         let (files, rest) = framed(after)?;
         let files = match (format, read) {
-            (SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, Some(read)) => {
-                Part::Index(files, read)
-            }
-            (SNAPSHOT_FORMAT | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => {
+            (
+                SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT,
+                Some(read),
+            ) => Part::Index(files, read),
+            (SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => {
                 return Err(SnapshotError::Format(format));
             }
             (FILES_WITHIN, read) => Part::Within(files, read),
@@ -202,8 +211,8 @@ fn decode_rest(rest: &[u8], format: i64) -> DecodedRest {
             let (marks, after) = postcard::take_from_bytes::<Marks>(after)?;
             (rest, marks, Some(postcard::from_bytes(after)?))
         }
-        // Marks without the turns' ends, found again with them.
-        BEFORE_TURN_ENDS | BEFORE_COMMENTS => return Ok((postcard::take_from_bytes(rest)?.0, None)),
+        // Marks without the turns' ends or commits' members, found again with them.
+        BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS => return Ok((postcard::take_from_bytes(rest)?.0, None)),
         _ => return Ok((postcard::from_bytes(rest)?, None)),
     };
     let mut marks: Marks = marks;
@@ -971,5 +980,42 @@ mod tests {
         assert_eq!(restored.file(a), None);
         assert!(restored.files_unreadable());
         assert!(Family::from_snapshot(&snapshot, SNAPSHOT_FORMAT, &mut Vec::new(), None).is_err(), "no reader for its files");
+    }
+
+    #[test]
+    fn commit_marks_keep_their_member_through_a_snapshot() {
+        use crate::delta::GitOp;
+        let api = silt_types::MemberPath::new("api").expect("valid");
+        let files = MemoryFiles::default();
+        let mut family = Family::new();
+        let mut stored = vec![
+            write(&mut family, Op::Git(GitOp::Genesis { commit: silt_types::GitOid([1; 20]), branch: None })),
+            write(
+                &mut family,
+                Op::Git(GitOp::MemberGenesis {
+                    member: api.clone(),
+                    source: "github.com/acme/api".into(),
+                    commit: silt_types::GitOid([2; 20]),
+                    branch: Some("main".into()),
+                    subfolder: None,
+                }),
+            ),
+            write(
+                &mut family,
+                Op::Git(GitOp::MemberCommitted {
+                    member: api.clone(),
+                    commit: silt_types::GitOid([3; 20]),
+                    branch: Some("silt/x".into()),
+                }),
+            ),
+        ];
+        let marks: Vec<_> =
+            family.commit_marks().iter().map(|mark| (mark.commit.0[0], mark.genesis, mark.member.clone())).collect();
+        assert_eq!(marks, [(1, true, None), (2, true, Some(api.clone())), (3, false, Some(api.clone()))]);
+
+        let snapshot = take(&mut family, &files);
+        let restored = Family::from_snapshot(&snapshot, SNAPSHOT_FORMAT, &mut stored, Some(files.reader())).expect("matches");
+        assert_eq!(restored.commit_marks(), family.commit_marks(), "the member is kept");
+        assert!(is_readable_format(BEFORE_MEMBERS), "an older snapshot still reads, its marks found again from the log");
     }
 }
