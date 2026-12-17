@@ -169,7 +169,7 @@ export function LocalAgentWeb() {
           <span>Its tools</span>
           <p className="text-xs text-fg-2">
             It reads, searches, edits and writes files and runs commands in the project, fetches web pages, and has Silt’s tools:
-            history, other agents, memory, skills and plugins. It asks before each as its mode says.
+            history, other agents, memory, skills, artifacts and plugins. It asks before each as its mode says.
           </p>
         </div>
       </div>
