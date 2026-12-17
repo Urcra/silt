@@ -1,0 +1,4 @@
+- GitHub Copilot CLI works in Silt's sandbox with the sign-in `copilot login` made. That sign-in is kept in the system's keyring, which the sandbox can't reach: Silt now reads it when the run starts and the gateway adds it, so the agent never holds it ([Sandbox](docs/guide/sandbox.md)).
+  - The gateway adds Copilot's token for Copilot Business and Enterprise accounts' models too, and on `api.github.com` for the two lookups Copilot makes there, its account and its organization's MCP policy, never the rest of GitHub's API. Without the second, Copilot blocked every MCP server, Silt's too.
+  - The placeholder the sandbox holds in place of the token has the form Copilot accepts; it ignored the old one, so a `COPILOT_GITHUB_TOKEN` never reached its model either.
+  - A sandbox whose gateway adds a credential no longer fails to start where the system's certificate store is a link, as on Arch.

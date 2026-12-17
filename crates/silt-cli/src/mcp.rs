@@ -1027,17 +1027,35 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 Ok(out)
             }
             "silt_thread_search" => {
+                let query = arguments.get("query").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let labels: Vec<String> = arguments
+                    .get("labels")
+                    .and_then(Value::as_array)
+                    .map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                let since = arguments.get("since").and_then(Value::as_str).map(crate::commands::parse_date).transpose()?;
+                let until = arguments.get("until").and_then(Value::as_str).map(crate::commands::parse_date).transpose()?;
+                if query.trim().is_empty() && labels.is_empty() && since.is_none() && until.is_none() {
+                    return Err("give `query` or at least one filter (`labels`, `since`, `until`)".into());
+                }
+                let filters = silt_daemon::protocol::SearchFilters { labels, since, until, ..Default::default() };
                 let hits: Vec<SearchResult> = self.ask(Request::Search {
-                    query: text_arg(arguments, "query")?,
+                    query,
                     limit: u32::try_from(number_arg(arguments, "limit").unwrap_or(20)).unwrap_or(20),
-                    filters: Default::default(),
+                    filters,
                 })?;
                 if hits.is_empty() {
                     return Ok("No matches.".into());
                 }
                 let mut out = String::from("Matches (read a thread with silt_fork_read):\n");
                 for hit in hits {
-                    let _ = writeln!(out, "thread {} {}: {}", hit.thread, hit.kind, hit.snippet);
+                    let tags = if hit.labels.is_empty() {
+                        String::new()
+                    } else {
+                        let pairs: Vec<String> = hit.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        format!(" [{}]", pairs.join(", "))
+                    };
+                    let _ = writeln!(out, "thread {} {}{tags}: {}", hit.thread, hit.kind, hit.snippet);
                 }
                 Ok(out)
             }
@@ -1065,6 +1083,12 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 self.ask_within(Request::Escalate { thread: self.thread.clone(), call, why }, ASK_TIMEOUT)
             }
             silt_mcp::MCP_ADD => self.propose_server(arguments),
+            "silt_settle" => {
+                if self.token.is_none() {
+                    return Err("silt_settle is only available to a Silt-started agent run".into());
+                }
+                self.ask_within(Request::ThreadSettle { settled: true }, REQUEST_TIMEOUT)
+            }
             "silt_ask_wait" => {
                 let ask = text_arg(arguments, "ask")?;
                 let view: AskView = self.ask_within(Request::AskWait { thread: self.thread.clone(), ask }, ASK_TIMEOUT)?;
