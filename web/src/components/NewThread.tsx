@@ -625,7 +625,11 @@ function ProjectPicker({
   const [making, setMaking] = useState<'folder' | 'multi'>('folder')
   // A multi-repo project's key names no repository, so its name is the record's (ADR 0225).
   const nameOf = (repo: string) => projects.find((project) => project.repo === repo)?.name ?? projectName(repo)
-  const found = useQuery({ queryKey: keys.found, queryFn: api.found, enabled: tab === 'folder' })
+  const found = useQuery({
+    queryKey: keys.found,
+    queryFn: api.found,
+    enabled: tab === 'folder',
+  })
   const elsewhere = projects.filter((project) => !project.clone)
   const chosen = clones.find((clone) => clone.path === value)
   const added = (path: string, close: () => void) => {

@@ -47,10 +47,10 @@ pub mod view;
 /// keeps it, which every machine must read back as words (ADR 0161).
 /// 33: a thread that runs in its agent's own cloud, as a Codex Cloud thread
 /// does (`ConvOp::CloudThread`, ADR 0218).
-/// 34: key-value labels on a thread (`ConvOp::Label`, ADR 0221), and
-/// multi-repo projects, whose threads hold a member's commits in
+/// 34: multi-repo projects, whose threads hold a member's commits in
 /// `GitOp::MemberGenesis`, `MemberCommitted` and `MemberBundle` (ADR 0225).
-pub const PROTOCOL: u32 = 34;
+/// 35: key-value labels on a thread (`ConvOp::Label`, ADR 0221).
+pub const PROTOCOL: u32 = 35;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 /// The server's version of its threads, sent with each listing: a listing

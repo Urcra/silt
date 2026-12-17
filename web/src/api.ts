@@ -146,11 +146,11 @@ import type {
   PeopleReply,
   PriceOverrides,
   Published,
+  Member,
   Resolution,
   ThreadUsageView,
   UsageOverview,
   UsagePricesView,
-  Member,
 } from './api.generated'
 
 /** Who views a thread's pages: their id in page data, their level, and the names of the people the thread knows. */

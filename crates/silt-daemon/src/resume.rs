@@ -32,11 +32,11 @@ impl Core {
         let thread = self.find_thread(selector)?;
         // A multi-repo project's thread, across its members (ADR 0225).
         if silt_types::is_multi(&self.threads[&thread].repo) {
-            let prepared = self.prepare_multi(thread).await?;
+            let prepared = Box::pin(self.prepare_multi(thread)).await?;
             self.take_lease(thread).await?;
             let place = self.place_multi(thread, &prepared, here)?;
             let repo = Repo::discover(&place)?;
-            let resumed = self.check_out_at(thread, &repo, place, here, false, target).await?;
+            let resumed = Box::pin(self.check_out_at(thread, &repo, place, here, false, target)).await?;
             self.warn_of_others_work(thread, thread).await;
             return Ok(resumed);
         }
@@ -98,8 +98,11 @@ impl Core {
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let since = std::time::Instant::now();
         // A multi-repo project's fork gets a checkout of the project (ADR 0225).
-        let multi =
-            if silt_types::is_multi(&self.threads[&source].repo) { Some(self.prepare_multi(source).await?) } else { None };
+        let multi = if silt_types::is_multi(&self.threads[&source].repo) {
+            Some(Box::pin(self.prepare_multi(source)).await?)
+        } else {
+            None
+        };
         let (repo, base) = match &multi {
             Some(prepared) => (Repo::discover(&prepared.folder)?, None),
             None => self.prepare_thread(source, cwd, here, false).await?,
@@ -393,7 +396,7 @@ impl Core {
     /// for an agent the web UI starts. Returns the checkout's id and path.
     pub(crate) async fn check_out_managed(&mut self, thread: ThreadId, cwd: &Path) -> Result<(CheckoutId, PathBuf), CoreError> {
         if silt_types::is_multi(&self.threads[&thread].repo) {
-            let prepared = self.prepare_multi(thread).await?;
+            let prepared = Box::pin(self.prepare_multi(thread)).await?;
             self.take_lease(thread).await?;
             let path = self.place_multi(thread, &prepared, false)?;
             let checkout_id = self.attach_checkout(thread, &path, true).await?;

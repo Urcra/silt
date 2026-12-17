@@ -452,7 +452,7 @@ impl Core {
             if base.is_some() {
                 return Err(CoreError::Invalid("a multi-repo project's thread starts from each member's own branch".into()));
             }
-            return self.create_multi_thread(&project, isolated, already_ran).await;
+            return Box::pin(self.create_multi_thread(&project, isolated, already_ran)).await;
         }
         let cwd = CanonicalCwd::new(cwd)?;
         let repo = match Repo::discover(&cwd) {

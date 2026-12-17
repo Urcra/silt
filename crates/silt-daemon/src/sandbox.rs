@@ -267,6 +267,7 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         extra: run.reach.paths.iter().map(|(path, writable)| extra_dir(path, *writable, home.as_deref())).collect(),
         handed: Vec::new(),
     };
+    paths.extra.extend(member_dirs(run.checkout, home.as_deref()));
     let own_config = match (run.agent, &home) {
         (Some(agent), Some(home)) => own_config(run.data_dir, agent, home, &lookup)?,
         _ => None,
@@ -274,7 +275,6 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
     if let Some(own) = &own_config {
         paths.agent_homes.push(own.folder.clone());
     }
-    paths.extra.extend(member_dirs(run.checkout, home.as_deref()));
     let mut refused: Vec<String> = paths.extra.iter().filter_map(|dir| paths.extra_refusal(dir)).collect();
     let Handed { copies, missing: handed_missing, expected } = handed(run, home.as_deref(), &mut paths, &mut refused)?;
     // As for the checkout below: a hooks folder made in the sandbox would
