@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    UsageUpdate,
+    Usage as AcpUsage, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio};
 use tokio::io::AsyncWriteExt;
@@ -302,8 +302,12 @@ pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_pr
                 let state = prompted.clone();
                 let worker = connection.clone();
                 connection.spawn(async move {
-                    let stop = turn(&state, &worker, &request).await?;
-                    responder.respond(PromptResponse::new(stop))
+                    let (stop, usage) = turn(&state, &worker, &request).await?;
+                    let mut response = PromptResponse::new(stop);
+                    if let Some(usage) = usage {
+                        response = response.usage(usage);
+                    }
+                    responder.respond(response)
                 })
             },
             agent_client_protocol::on_receive_request!(),
@@ -318,7 +322,7 @@ async fn turn(
     state: &Shared,
     connection: &ConnectionTo<Client>,
     request: &PromptRequest,
-) -> agent_client_protocol::Result<StopReason> {
+) -> agent_client_protocol::Result<(StopReason, Option<AcpUsage>)> {
     let id = request.session_id.to_string();
     let (said, images) = prompt_of(&request.prompt);
     let said = Message::said(Role::User, said).with_images(images);
@@ -337,7 +341,7 @@ async fn turn(
     let models = listed(gateway.as_ref()).await;
     let (Some(gateway), Some(model)) = (gateway, chosen(&models, conversation.model.as_deref()).cloned()) else {
         notify(connection, &request.session_id, SessionUpdate::AgentMessageChunk(text(NO_MODEL)))?;
-        return Ok(StopReason::EndTurn);
+        return Ok((StopReason::EndTurn, None));
     };
     let leeway = Leeway::of_mode(conversation.mode.as_deref().unwrap_or(FIRST_MODE));
     // A computer only for a model that can see it, in its family's format for the whole turn.
@@ -358,6 +362,10 @@ async fn turn(
     let mut conversation = conversation;
     let mut stop = StopReason::EndTurn;
     let mut retried = false;
+    let mut turn_input = 0_u64;
+    let mut turn_cached = 0_u64;
+    let mut turn_output = 0_u64;
+    let mut turn_reasoning = 0_u64;
     for _ in 0..MOST_STEPS {
         let mut asked = conversation.request(&model.id, offered.as_ref(), saying, model.vision);
         if is_nearly_full(estimate(size(&asked), measured), model.context) {
@@ -398,6 +406,11 @@ async fn turn(
         retried = false;
         conversation = record(state, &id, &file, Entry::Said(Message::answer(reply, calls.clone(), reasoning))).await?;
         if let Some(usage) = usage {
+            let uncached = usage.prompt.saturating_sub(usage.cached);
+            turn_input = turn_input.saturating_add(uncached);
+            turn_cached = turn_cached.saturating_add(usage.cached);
+            turn_output = turn_output.saturating_add(usage.completion.max(usage.reasoning));
+            turn_reasoning = turn_reasoning.saturating_add(usage.reasoning);
             let used = usage.prompt + usage.completion;
             notify(connection, &session, SessionUpdate::UsageUpdate(UsageUpdate::new(used, model.context)))?;
             measured = Some(Measured {
@@ -430,7 +443,18 @@ async fn turn(
         kept.cancel = None;
         kept.measured = measured;
     }
-    Ok(stop)
+    let total = turn_input.saturating_add(turn_cached).saturating_add(turn_output);
+    let reported = (total > 0).then(|| {
+        let mut u = AcpUsage::new(total, turn_input, turn_output);
+        if turn_cached > 0 {
+            u = u.cached_read_tokens(turn_cached);
+        }
+        if turn_reasoning > 0 {
+            u = u.thought_tokens(turn_reasoning);
+        }
+        u
+    });
+    Ok((stop, reported))
 }
 
 /// What making room in a session's context needs.

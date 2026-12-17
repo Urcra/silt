@@ -146,15 +146,14 @@ fn new(data: &Path, id: &str, from: &str, name: Option<String>, force: bool) -> 
     theme.name = name.clone();
     let faces = theme.fonts.faces.clone();
     let family = Family::new(name.clone(), vec![theme]);
-    let fonts_from = silt_daemon::theme::source_of(data, from).and_then(|found| found.root).filter(|_| !faces.is_empty());
-    let path = match fonts_from {
+    let path = match silt_daemon::theme::fonts_from(data, source) {
         // A theme with fonts stays a folder, its fonts copied beside it.
-        Some(from_root) => {
+        Some(fonts_from) => {
             let root = silt_daemon::theme::themes_dir(data).join(id.as_str());
             if root.exists() && !force {
                 return Err(fail(format!("{} exists; --force replaces it", root.display())));
             }
-            silt_daemon::theme::copy_fonts(&from_root, &root, &faces).map_err(|error| fail(error.to_string()))?;
+            silt_daemon::theme::copy_fonts(&fonts_from, &root, &faces).map_err(|error| fail(error.to_string()))?;
             let path = root.join(silt_daemon::theme::FOLDER_FILE);
             fs::write(&path, family.to_json()).map_err(|error| fail(format!("{}: {error}", path.display())))?;
             path

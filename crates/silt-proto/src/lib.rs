@@ -44,7 +44,9 @@ pub mod view;
 /// until Hand off, told the server after the push naming them (ADR 0146).
 /// 32: a computer's screenshot synced as a stub naming the machine that
 /// keeps it, which every machine must read back as words (ADR 0161).
-pub const PROTOCOL: u32 = 32;
+/// 33: a thread that runs in its agent's own cloud, as a Codex Cloud thread
+/// does (`ConvOp::CloudThread`, ADR 0218).
+pub const PROTOCOL: u32 = 33;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 /// The server's version of its threads, sent with each listing: a listing
@@ -1632,6 +1634,13 @@ pub struct SignInAsked {
     pub running: Option<SignInShown>,
     /// Why the last one didn't sign the agent in.
     pub failed: Option<String>,
+    /// The agent runs in Silt's sandbox and signs in to a folder of its own
+    /// there, which its commands can read (ADR 0215).
+    #[serde(default)]
+    pub sandboxed: bool,
+    /// Silt removed a token it used to keep for the agent, so it asks again.
+    #[serde(default)]
+    pub asked_again: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -11,6 +11,9 @@
 # As in ci.yml, a fork's pull request runs here without approval, so
 # nothing here may need a secret or a write permission.
 #
+# The merge queue's batches (ADR 0227) are left to ci.yml, whose checks are
+# the only ones the queue waits for.
+#
 # macOS tries arm64 first. When no arm64 runner takes the job within
 # ARM64_WAIT_MINUTES, the same steps run on Intel, and the queued arm64 job is
 # cancelled through the concurrency group both share (ADR 0159).
@@ -44,6 +47,7 @@ env:
 jobs:
   check:
     name: ${{ matrix.name }} (advisory)
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +80,7 @@ jobs:
           workspaces: |
             . -> target
             crates/silt-desktop -> target
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest
       - name: Clippy
@@ -116,6 +120,7 @@ jobs:
   # its queueing. Only reads the run's jobs, as a fork's token can.
   macos-runner:
     name: macOS arm64 runner (advisory)
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -178,6 +183,7 @@ jobs:
   # The Linux `silt` the WSL distribution runs in `wsl`.
   linux-binaries:
     name: WSL's Linux silt (advisory)
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:

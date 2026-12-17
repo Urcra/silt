@@ -6,6 +6,9 @@
 # end-to-end tests). The desktop app and the speech helper are checked
 # locally, as they are by `/claude gate`.
 #
+# The merge queue (.mergify.yml, ADR 0227) runs this on a draft pull request
+# per batch, from a `mergify/merge-queue/` branch of this repository.
+#
 # A fork's pull request runs here without approval: `pull_request` gives it
 # a read-only token and no secrets, and whatever it caches stays on its own
 # ref. So nothing here may need a secret or a write permission.
@@ -73,6 +76,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-v2-${{ matrix.part }}
+          # A merge queue batch's ref is never built again, so what it saved
+          # would only push main's caches out (ADR 0227).
+          save-if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
           workspaces: |
             .
             plugins -> ../target/plugins
@@ -84,7 +90,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest,cargo-deny
       - name: Playwright's browser

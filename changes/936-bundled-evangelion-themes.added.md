@@ -1,0 +1,1 @@
+- Silt ships the Evangelion themes: Evangelion CRT, Evangelion Mono and Evangelion Red Alert, with the fonts they're set in. A bundled theme can now ship its own fonts, which Settings › Appearance and the hosted app load, and which a duplicate or `silt theme new --from` copies ([Themes](docs/guide/themes.md)).

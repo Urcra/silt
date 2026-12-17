@@ -1,0 +1,1 @@
+- A link in a reply to a file of a clone whose folder isn't named as its repository (`~/code/silt-copy`) opens the file beside the conversation, and a `#heading` link scrolls to it, rather than leading to the new thread page.

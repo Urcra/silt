@@ -6,7 +6,7 @@
 #   /claude fix [notes]           merge the base in if it conflicts, make the changes
 #                                 open reviews and comments ask for, and push
 #   /claude merge [notes]         full gate on the head merged with its base, up to
-#                                 two rounds of fixes, CI, then a merge commit
+#                                 two rounds of fixes, CI, then the merge queue
 #   /claude gate [notes]          the same without the merge
 #   /claude review [fix] [notes]  a review, and with `fix` the fixes pushed
 #   /claude review dangerously full [notes]
@@ -28,8 +28,9 @@
 # author's association: owner, then members, collaborators and contributors;
 # anyone else's only inform. Claude never decides to merge:
 # .github/scripts/claude.sh, taken from the default branch so a PR can't
-# change it, merges only a head that passed every part of the gate and CI
-# with no review left open. On a fork's PR only review and ask run, with an
+# change it, queues only a head that passed every part of the gate and CI
+# with no review left open, and Mergify's queue merges it once it passed on
+# the latest base too (.mergify.yml, ADR 0227). On a fork's PR only review and ask run, with an
 # app token that can't push or merge. Needs the Claude GitHub App on the repository and
 # the CLAUDE_CODE_OAUTH_TOKEN secret (`claude setup-token`).
 name: Claude
@@ -191,7 +192,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         if: steps.target.outputs.ok == 'true' && steps.command.outputs.gated != 'true' && steps.command.outputs.build == 'true'
         with:
           tool: cargo-nextest,cargo-deny
@@ -211,7 +212,7 @@ jobs:
         run: '"$HELPER" prompt "${{ steps.command.outputs.command }}"'
       - name: Claude
         if: steps.prompt.outcome == 'success'
-        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           BASH_DEFAULT_TIMEOUT_MS: "1800000"
           BASH_MAX_TIMEOUT_MS: "3600000"
@@ -304,7 +305,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest,cargo-deny
       - name: Playwright's browser
@@ -392,7 +393,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest,cargo-deny
       - name: Web dependencies and Playwright's browser
@@ -408,7 +409,7 @@ jobs:
         id: prompt
         run: '"$HELPER" prompt "${{ needs.start.outputs.command }}" 1'
       - name: Claude
-        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           BASH_DEFAULT_TIMEOUT_MS: "1800000"
           BASH_MAX_TIMEOUT_MS: "3600000"
@@ -493,7 +494,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest,cargo-deny
       - name: Playwright's browser
@@ -581,7 +582,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest,cargo-deny
       - name: Web dependencies and Playwright's browser
@@ -597,7 +598,7 @@ jobs:
         id: prompt
         run: '"$HELPER" prompt "${{ needs.start.outputs.command }}" 2'
       - name: Claude
-        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           BASH_DEFAULT_TIMEOUT_MS: "1800000"
           BASH_MAX_TIMEOUT_MS: "3600000"
@@ -682,7 +683,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest,cargo-deny
       - name: Playwright's browser
@@ -696,7 +697,7 @@ jobs:
         if: always()
         run: '"$HELPER" status push "${{ job.status }}"'
 
-  # The head a gate passed on, CI on it, and for merge, the merge.
+  # The head a gate passed on, CI on it, and for merge, the merge queue.
   finish:
     name: Finish
     needs: [start, gate1, fix1, gate2, fix2, gate3]
@@ -746,10 +747,10 @@ jobs:
         id: ci
         if: needs.start.outputs.command == 'merge' && steps.passed.outputs.sha != ''
         run: '"$HELPER" ci "${{ steps.passed.outputs.sha }}"'
-      - name: Merge
+      - name: Queue
         if: steps.ci.outputs.ci == 'passed'
-        run: '"$HELPER" merge "${{ steps.passed.outputs.sha }}" "${{ steps.passed.outputs.base_sha }}"'
-      - name: Why it wasn't merged
+        run: '"$HELPER" merge "${{ steps.passed.outputs.sha }}"'
+      - name: Why it wasn't queued
         if: needs.start.outputs.command == 'merge' && steps.passed.outputs.sha != '' && steps.ci.outputs.ci != 'passed'
         env:
           CI_RESULT: ${{ steps.ci.outputs.ci }}
@@ -757,9 +758,9 @@ jobs:
           SHA: ${{ steps.passed.outputs.sha }}
         run: |
           case "$CI_RESULT" in
-            failed) "$HELPER" status result "Not merged: CI failed on \`${SHA:0:8}\`: $CI_FAILED" ;;
-            none) "$HELPER" status result "Not merged: no CI checks started on \`${SHA:0:8}\` within 15 min." ;;
-            *) "$HELPER" status result "Not merged: CI on \`${SHA:0:8}\` timed out after 2h." ;;
+            failed) "$HELPER" status result "Not queued: CI failed on \`${SHA:0:8}\`: $CI_FAILED" ;;
+            none) "$HELPER" status result "Not queued: no CI checks started on \`${SHA:0:8}\` within 15 min." ;;
+            *) "$HELPER" status result "Not queued: CI on \`${SHA:0:8}\` timed out after 2h." ;;
           esac
       - name: The status comment
         if: always()

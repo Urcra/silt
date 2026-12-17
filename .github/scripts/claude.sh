@@ -4,7 +4,9 @@
 # waiting for CI, merging and cancelling. The workflow takes this file from
 # the default branch, so a PR can't change what guards its own merge.
 # Merging is decided here, never by Claude: only a head commit that passed
-# the gate merged with its base, and CI, with no review left open, is merged.
+# the gate merged with its base, and CI, with no review left open, is handed
+# to the merge queue (.mergify.yml), which tests it on the latest base before
+# it merges (ADR 0227).
 #
 # Needs GH_TOKEN, GITHUB_REPOSITORY, NUMBER, KIND (pr or issue) and
 # RUNNER_TEMP; writes step outputs to GITHUB_OUTPUT.
@@ -37,7 +39,7 @@ phases="$temp/status-phases"
 status_plan() {
     local setup="setup|Runner setup"
     case "$kind:$1:${2:-}" in
-        pr:merge:*) printf '%s\n' "check|Checks" "$setup" "gate|Gate (merged with base)" "fixes|Fixes, if the gate fails (max 2 rounds)" "ci|CI" "merge|Merge" ;;
+        pr:merge:*) printf '%s\n' "check|Checks" "$setup" "gate|Gate (merged with base)" "fixes|Fixes, if the gate fails (max 2 rounds)" "ci|CI" "merge|Merge queue" ;;
         pr:gate:*) printf '%s\n' "check|Checks" "$setup" "gate|Gate (merged with base)" "fixes|Fixes, if the gate fails (max 2 rounds)" ;;
         pr:fix:*) printf '%s\n' "check|Checks" "$setup" "claude|Claude (posts its own status)" ;;
         pr:review:fix) printf '%s\n' "check|Checks" "$setup" "claude|Claude (posts its own status)" ;;
@@ -164,7 +166,7 @@ render_jobs() {
     fi
     if [ "$(cat "$temp/status-command")" = merge ]; then
         finish=$(pick Finish)
-        for step in CI Merge; do
+        for step in CI Queue; do
             if [ -n "$finish" ]; then
                 job_line "$step" "$(jq -c --arg s "$step" '.steps // [] | map(select(.name == $s)) | last // empty' <<<"$finish")"
             else
@@ -539,11 +541,12 @@ cmd_gate_part() {
     return 1
 }
 
-# Whether CI's run on `sha` passed the whole gate on it merged with
-# `base_sha`, in which case merge and gate needn't run it again. Each of
-# ci.yml's gate jobs notes the merge commit's parents it tested. A pull
-# request's CI runs its own ci.yml, so one that changes .github/ is gated here
-# regardless. Says the run's URL as `ci_gated`, or nothing.
+# Whether CI's run on `sha` passed the whole gate on it merged with a base,
+# in which case merge and gate needn't run it again. Each of ci.yml's gate
+# jobs notes the merge commit's parents it tested. Which base it was doesn't
+# matter, as the merge queue tests the head on the latest one (ADR 0227). A
+# pull request's CI runs its own ci.yml, so one that changes .github/ is
+# gated here regardless. Says the run's URL as `ci_gated`, or nothing.
 cmd_ci_gated() {
     local url
     url=$(ci_gated_run "$@" || true)
@@ -571,7 +574,7 @@ ci_gated_run() {
             [ -n "$job" ] || continue 2
             note=$(gh api "repos/$repo/check-runs/$(jq -r .id <<<"$job")/annotations" \
                 --jq '[.[] | select(.title == "gated")][0].message // empty') || continue 2
-            [ "$note" = "head $sha, base $base_sha" ] || continue 2
+            [ "${note%%, base *}" = "head $sha" ] || continue 2
         done
         echo "$url"
         return 0
@@ -615,33 +618,31 @@ cmd_ci() {
     fi
 }
 
-# Merges the head the gate passed on, only if neither it nor the base has
-# moved since, and nothing was left open meanwhile.
+# Hands the head the gate passed on to the merge queue, only if it hasn't
+# moved since and nothing was left open meanwhile. The `queue` label queues
+# it once its checks pass, and `dequeued` would keep it out (.mergify.yml).
+# The base may have moved: the queue tests the head on the latest one.
 cmd_merge() {
-    local sha=$1 base_sha=$2 now base held
+    local sha=$1 now base held
     cmd_status set merge active
     trap 'cmd_status set merge failed' ERR
     now=$(pr_field headRefOid)
     base=$(pr_field baseRefName)
     if [ "$now" != "$sha" ]; then
         cmd_status set merge failed
-        say "Not merged: branch moved to \`${now:0:8}\` after the gate passed on \`${sha:0:8}\`. Run \`/claude merge\` again."
-        return 1
-    fi
-    if [ "$(gh api "repos/$repo/git/ref/heads/$base" --jq .object.sha)" != "$base_sha" ]; then
-        cmd_status set merge failed
-        say "Not merged: \`$base\` moved after the gate passed. Run \`/claude merge\` again."
+        say "Not queued: branch moved to \`${now:0:8}\` after the gate passed on \`${sha:0:8}\`. Run \`/claude merge\` again."
         return 1
     fi
     held=$(open_reviews)
     if [ -n "$held" ]; then
         cmd_status set merge failed
-        say "Not merged: $held. Run \`/claude fix\` first."
+        say "Not queued: $held. Run \`/claude fix\` first."
         return 1
     fi
-    gh pr merge "$number" --repo "$repo" --merge --match-head-commit "$sha"
-    cmd_status set merge 'done' "Merged (\`${sha:0:8}\`)"
-    say "✅ Merged \`${sha:0:8}\` into \`$base\`"
+    gh api -X DELETE "repos/$repo/issues/$number/labels/dequeued" >/dev/null 2>&1 || true
+    gh api "repos/$repo/issues/$number/labels" -f 'labels[]=queue' >/dev/null
+    cmd_status set merge 'done' "Queued (\`${sha:0:8}\`)"
+    say "✅ Gate passed on \`${sha:0:8}\`: queued to merge into \`$base\`. Mergify tests it on the latest \`$base\` and merges it, or says here why not."
 }
 
 # What Claude's round pushed: the head and base the next gate runs on, and
@@ -848,7 +849,7 @@ EOF
 
 prompt_pr_gate() {
     cat <<EOF
-This workflow runs the full gate on the PR's head merged with \`$base\` and, for \`/claude merge\`, merges it once the gate and CI pass; you never merge.
+This workflow runs the full gate on the PR's head merged with \`$base\` and, for \`/claude merge\`, hands it to the merge queue once the gate and CI pass; you never merge.
 
 $what
 
@@ -907,7 +908,7 @@ Steps:
 4. Implement the fix as CLAUDE.md says: tests for new behaviour, a changelog entry in \`changes/\` when behaviour changes, generated files with their commands, and an ADR for a significant decision, its number claimed on the issue first with \`scripts/adr-number.sh claim $number\`.
 5. Check with the commands that cover it: the affected crates' clippy and tests, \`pnpm -C web\` checks for web/, or \`scripts/gate.sh --quick\`.
 6. If it changes what the UI shows: build it (\`pnpm -C web build && cargo build -p silt-cli -p silt-fake-agent\`), start the fixture that shows the screen (\`web/e2e/*fixture.sh\`, with \`SILT=\$PWD/target/debug/silt\`), and capture each new or changed screen and state with Playwright at deviceScaleFactor 2, in light and dark, and at phone width (390 px) where the screen works there. Put only the images in a commit on an orphan branch, \`pr-assets/issue-$number\` (\`git switch --orphan\`, keeping it out of the fix's branch), push it, and switch back. In the PR description, show each as \`![what it shows](https://github.com/$repo/blob/pr-assets/issue-$number/<file>?raw=true)\`.
-7. Commit and \`git push -u origin claude/issue-$number\`. Open the PR with \`gh pr create --base $base --head claude/issue-$number\`, following .github/pull_request_template.md's headings, with \`Fixes #$number\` in it, and say that CI checks it and \`/claude merge\` runs the full gate and merges. If a PR from that branch is open already, edit its description instead.
+7. Commit and \`git push -u origin claude/issue-$number\`. Open the PR with \`gh pr create --base $base --head claude/issue-$number\`, following .github/pull_request_template.md's headings, with \`Fixes #$number\` in it, and say that CI checks it and \`/claude merge\` runs the full gate and queues it to merge. If a PR from that branch is open already, edit its description instead.
 8. Comment on the issue with \`gh issue comment $number\`: the PR's link and a line on the approach.
 EOF
 }

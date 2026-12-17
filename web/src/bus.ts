@@ -490,6 +490,9 @@ export function useBusInvalidation() {
       case 'asks':
         refetch(keys.asks)
         break
+      case 'cloud_calls':
+        refetch(keys.cloudCalls)
+        break
       case 'research':
         refetch(keys.research)
         break

@@ -1132,6 +1132,30 @@ test("an agent's subagent and the command it left running show as cards, and the
   await expect(subagent).toContainText('2 lines')
 })
 
+test("what a subagent started shows in its card, and only the agent's own above the composer", async ({ page }) => {
+  await startInNewThread(page, 'Fake v2 agent')
+  await page.getByLabel('draft').fill('add acp Nested')
+  await page.getByLabel('draft').press('Enter')
+  await expect(page.getByText('Done: add acp Nested')).toBeVisible()
+  const running = page.getByTestId('running-tasks')
+  await expect(running).toContainText('sleep 3 && echo MINE')
+  await expect(running).toContainText('Review the screens')
+  // The subagent's own subagent and command aren't the agent's, and its failed call started nothing.
+  await expect(running).not.toContainText('Critique the screens')
+  await expect(running).not.toContainText('sleep 3 && echo THEIRS')
+  await expect(running).not.toContainText('nest-')
+  await expect(page.getByText('The nested work ended.')).toBeVisible()
+  await expect(running).toBeHidden()
+  await page.getByTestId('worked').first().locator(':scope > summary').click()
+  await expect(page.getByTestId('task').filter({ hasText: 'A subagent' })).toContainText('failed')
+  // They're in the card of the subagent that started them, each ended as it did.
+  const subagent = page.getByTestId('task').filter({ hasText: 'Review the screens' }).first()
+  await subagent.getByRole('button', { expanded: false }).first().click()
+  for (const started of ['Critique the screens', 'sleep 3 && echo THEIRS']) {
+    await expect(subagent.getByTestId('task').filter({ hasText: started })).toContainText('done')
+  }
+})
+
 test('a command the agent left running in the background is stopped from above the composer', async ({ page }) => {
   await startInNewThread(page, 'Fake v2 agent')
   await page.getByLabel('draft').fill('add acp Keep')

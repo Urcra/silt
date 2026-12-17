@@ -14,7 +14,7 @@ use crate::{Entry, Task, TaskKind, TaskStatus, Transcripts};
 pub struct HistoryReader {
     transcripts: Transcripts,
     /// Per session, the calls that started a subagent no transcript is tied
-    /// to yet, oldest first.
+    /// to yet, oldest first: the session's own and its subagents'.
     waiting: HashMap<String, Vec<Waiting>>,
     /// Subagent transcripts already tied to their call, by session and name.
     tied: HashSet<(String, String)>,
@@ -24,6 +24,13 @@ pub struct HistoryReader {
 struct Waiting {
     call: String,
     prompt: Option<String>,
+    /// The subagent's transcript the call was made in; none for the
+    /// session's own.
+    #[serde(default)]
+    inside: Option<String>,
+    /// Its result said it failed, so it may have started nothing.
+    #[serde(default)]
+    failed: bool,
 }
 
 /// What a [`HistoryReader`] remembers, to read on from where it was in
@@ -65,14 +72,15 @@ impl HistoryReader {
     ) -> Vec<Shown> {
         let key = side.map_or_else(|| "main".to_owned(), |name| format!("subagent:{name}"));
         let read = self.transcripts.push(agent, session, &key, line);
+        let named = if side.is_some() { Named::ByItsFile } else { Named::ByItsCall };
         let side = side.map(str::to_owned).or(read.side);
         let mut shown = Vec::new();
         for entry in read.entries {
             each(&entry);
-            match &side {
-                None => self.note(session, &entry),
-                Some(name) => shown.extend(self.tie(session, name, &entry)),
+            if let Some(name) = &side {
+                shown.extend(self.tie(session, name, named, &entry));
             }
+            self.note(session, side.as_deref(), &entry);
             if let Some(mut entry) = tool::shown(entry) {
                 entry.side.clone_from(&side);
                 shown.push(entry);
@@ -81,17 +89,26 @@ impl HistoryReader {
         shown
     }
 
-    /// Keeps what the session's own transcript says of its subagents.
-    fn note(&mut self, session: &str, entry: &Entry) {
+    /// Keeps what a transcript says of the subagents started in it: the
+    /// session's own, or the subagent's that `inside` names.
+    fn note(&mut self, session: &str, inside: Option<&str>, entry: &Entry) {
         match entry {
             Entry::ToolCall { id, name, input, kind, .. }
                 if tool::describe(name, kind.as_deref(), input).kind == ToolKind::Subagent =>
             {
                 let prompt = ["prompt", "task", "message"].iter().find_map(|key| input.get(*key).and_then(Value::as_str));
-                self.waiting
-                    .entry(session.to_owned())
-                    .or_default()
-                    .push(Waiting { call: id.clone(), prompt: prompt.map(str::to_owned) });
+                self.waiting.entry(session.to_owned()).or_default().push(Waiting {
+                    call: id.clone(),
+                    prompt: prompt.map(str::to_owned),
+                    inside: inside.map(str::to_owned),
+                    failed: false,
+                });
+            }
+            Entry::ToolResult { tool_use_id, is_error: true, .. } => {
+                let waiting = self.waiting.get_mut(session).into_iter().flatten();
+                for waiting in waiting.filter(|waiting| &waiting.call == tool_use_id) {
+                    waiting.failed = true;
+                }
             }
             Entry::Task(Task { call: Some(call), side: Some(side), .. }) => {
                 if let Some(waiting) = self.waiting.get_mut(session) {
@@ -104,39 +121,50 @@ impl HistoryReader {
     }
 
     /// The news that ties a subagent's transcript to the call that started
-    /// it, when its first entry comes before the session's own says which
-    /// call that was: the call it is named by, else the call that gave it
-    /// its first prompt, else the oldest waiting one.
-    fn tie(&mut self, session: &str, name: &str, entry: &Entry) -> Option<Shown> {
+    /// it, when its first entry comes before the transcript the call was
+    /// made in says which call that was: the call it is named by, else the
+    /// call that gave it its first prompt, else the oldest one of the
+    /// session's own that waits and didn't fail. It's news of the transcript
+    /// the call was made in.
+    fn tie(&mut self, session: &str, name: &str, named: Named, entry: &Entry) -> Option<Shown> {
         if matches!(entry, Entry::Other { .. } | Entry::Usage { .. }) || !self.tied.insert((session.to_owned(), name.to_owned()))
         {
             return None;
         }
-        let waiting = self.waiting.get_mut(session).filter(|waiting| !waiting.is_empty())?;
+        let waiting = self.waiting.get_mut(session)?;
         let prompt = match entry {
             Entry::User { text } => Some(text.trim()),
             _ => None,
         };
-        // A subagent written into the session's own file is named by its call.
-        let at = waiting
-            .iter()
-            .position(|waiting| waiting.call == name)
-            .or_else(|| {
-                prompt.and_then(|prompt| {
-                    waiting.iter().position(|waiting| waiting.prompt.as_deref().map(str::trim) == Some(prompt))
-                })
-            })
-            .unwrap_or(0);
-        let call = waiting.remove(at).call;
-        tool::shown(Entry::Task(Task {
+        let at = waiting.iter().position(|waiting| waiting.call == name).or_else(|| match named {
+            Named::ByItsCall => None,
+            Named::ByItsFile => prompt
+                .and_then(|prompt| waiting.iter().position(|waiting| waiting.prompt.as_deref().map(str::trim) == Some(prompt)))
+                .or_else(|| waiting.iter().position(|waiting| !waiting.failed && waiting.inside.is_none())),
+        })?;
+        let Waiting { call, inside, .. } = waiting.remove(at);
+        let mut tie = tool::shown(Entry::Task(Task {
             id: name.to_owned(),
             call: Some(call),
             kind: Some(TaskKind::Subagent),
             status: TaskStatus::Running,
             side: Some(name.to_owned()),
             summary: None,
-        }))
+        }))?;
+        tie.side = inside;
+        Some(tie)
     }
+}
+
+/// How a subagent's transcript says which one it is.
+#[derive(Debug, Clone, Copy)]
+enum Named {
+    /// Written into the session's own records, inside the call that started
+    /// it: that call is the only one it can be tied to.
+    ByItsCall,
+    /// A file of its own, named by the agent's id for it, which no call
+    /// says until its result: the call is found by its prompt, else guessed.
+    ByItsFile,
 }
 
 #[cfg(test)]
@@ -179,6 +207,95 @@ mod tests {
         let shown = reader.line("claude-code", "s", Some("agent-a1"), &prompt("Read the lexer"));
         assert_eq!(shown.len(), 1);
         assert!(shown[0].task.is_none());
+    }
+
+    fn failed(id: &str) -> String {
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "no worktree can be made", "is_error": true}
+        ]}})
+        .to_string()
+    }
+
+    fn calls_tied(shown: &[Shown]) -> Vec<(Option<&str>, Option<&str>, Option<&str>)> {
+        shown
+            .iter()
+            .filter_map(|shown| {
+                shown.task.as_ref().map(|task| (task.call.as_deref(), task.side.as_deref(), shown.side.as_deref()))
+            })
+            .collect()
+    }
+
+    /// As Claude Code over ACP records them: a call that failed before any
+    /// subagent existed, then a subagent that starts one of its own.
+    #[test]
+    fn a_subagent_s_own_subagent_is_not_tied_to_a_call_that_started_nothing() {
+        use crate::acp::{task, tool_call, tool_result, within};
+        let agent = serde_json::json!({"title": "Critique the screens", "role": "general-purpose", "prompt": "Look"});
+        let lines = [
+            tool_call("failed", "Task", "think", Some(&serde_json::json!({})), &[]),
+            tool_result("failed", "failed", Some("Failed to resolve base branch"), &[]),
+            tool_call("outer", "Agent", "other", Some(&agent), &[]),
+            task("outer", Some("a1"), Some("subagent"), "running"),
+            within(&tool_call("inner", "Agent", "other", Some(&agent), &[]), "outer"),
+            within(&task("inner", Some("a2"), Some("subagent"), "running"), "outer"),
+            within(&tool_call("read", "Read a.png", "read", None, &[]), "inner"),
+            within(&task("inner", Some("a2"), Some("subagent"), "completed"), "outer"),
+        ];
+        let mut reader = HistoryReader::default();
+        let shown: Vec<Shown> = lines.iter().flat_map(|line| reader.line(crate::acp::AGENT, "s", None, line)).collect();
+        assert_eq!(
+            calls_tied(&shown),
+            [
+                (Some("outer"), Some("outer"), None),
+                (Some("inner"), Some("inner"), Some("outer")),
+                (Some("inner"), Some("inner"), Some("outer")),
+            ],
+            "only the news the agent gave, each of the call it names"
+        );
+    }
+
+    #[test]
+    fn a_transcript_in_the_session_s_own_records_is_tied_only_to_the_call_it_is_named_by() {
+        use crate::acp::{tool_call, within};
+        let agent = serde_json::json!({"title": "Map the lexer", "prompt": "Look"});
+        let mut reader = HistoryReader::default();
+        reader.line(crate::acp::AGENT, "s", None, &tool_call("waits", "Agent", "other", Some(&agent), &[]));
+        let stray = reader.line(crate::acp::AGENT, "s", None, &within(&tool_call("read", "Read", "read", None, &[]), "other"));
+        assert_eq!(calls_tied(&stray), [], "a call it isn't named by is never guessed");
+        let own = reader.line(crate::acp::AGENT, "s", None, &within(&tool_call("read", "Read", "read", None, &[]), "waits"));
+        assert_eq!(calls_tied(&own), [(Some("waits"), Some("waits"), None)]);
+    }
+
+    #[test]
+    fn a_subagent_s_own_subagent_is_tied_to_the_call_its_parent_made() {
+        let mut reader = HistoryReader::default();
+        reader.line("claude-code", "s", None, &call("t1", "Read the lexer"));
+        reader.line("claude-code", "s", None, &call("t2", "Read the parser"));
+        reader.line("claude-code", "s", Some("agent-a"), &prompt("Read the lexer"));
+        reader.line("claude-code", "s", Some("agent-a"), &call("t3", "Count its tokens"));
+        let nested = reader.line("claude-code", "s", Some("agent-c"), &prompt("Count its tokens"));
+        assert_eq!(calls_tied(&nested), [(Some("t3"), Some("agent-c"), Some("agent-a"))], "inside the subagent that started it");
+        let other = reader.line("claude-code", "s", Some("agent-b"), &prompt("Read the parser"));
+        assert_eq!(calls_tied(&other), [(Some("t2"), Some("agent-b"), None)]);
+    }
+
+    #[test]
+    fn a_call_that_failed_is_never_the_guess() {
+        let mut reader = HistoryReader::default();
+        reader.line("claude-code", "s", None, &call("t1", "Read the lexer"));
+        reader.line("claude-code", "s", None, &failed("t1"));
+        let stray = reader.line("claude-code", "s", Some("agent-x"), &prompt("Something else"));
+        assert_eq!(calls_tied(&stray), [], "it may have started nothing");
+
+        let mut reader = HistoryReader::default();
+        reader.line("claude-code", "s", None, &call("t1", "Read the lexer"));
+        reader.line("claude-code", "s", None, &failed("t1"));
+        let own = reader.line("claude-code", "s", Some("agent-a"), &prompt("Read the lexer"));
+        assert_eq!(
+            calls_tied(&own),
+            [(Some("t1"), Some("agent-a"), None)],
+            "the subagent it did start, stopped, is still its own"
+        );
     }
 
     #[test]

@@ -45,6 +45,7 @@ function thread(
     local_only,
     workspace,
     cloud: null,
+    cloud_agent: null,
     machine: null,
     agent_settings: null,
     computer: false,

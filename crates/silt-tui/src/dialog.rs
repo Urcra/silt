@@ -597,6 +597,7 @@ mod tests {
                 CloneInfo { path: PathBuf::from("/work/silt"), repo: "github.com/Urcra/silt".to_owned() },
                 CloneInfo { path: PathBuf::from("/work/hal"), repo: "github.com/ofweb/firmware-hal".to_owned() },
             ],
+            cloud_agents: Vec::new(),
         }
     }
 

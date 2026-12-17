@@ -978,6 +978,17 @@ Show a thread's conversation and the files each tool call changed
 
 - `<THREAD>`
 
+## `silt usage`
+
+Show token usage and estimated API-equivalent costs across agents, projects and models
+
+- `--days <DAYS>`: Window in days (e.g. 7, 30, 90, 24h) or "all"
+- `--by <BY>`: Breakdown dimension to display
+- `--project <PROJECT>`: Filter to a project name, repository id, or "chats"
+- `--agent <AGENT>`: Filter to an agent (claude-code, codex, antigravity-cli, gemini-cli, opencode, copilot-cli, local)
+- `--no-subagents`: Exclude subagent runs from totals and breakdowns
+- `--json`: Print raw JSON instead of a table
+
 ## `silt diff`
 
 Show what a thread, or one of its turns, changed
@@ -1241,6 +1252,12 @@ Called by agent hooks; reads the hook input on stdin
 
 - `--agent <AGENT>`: The agent whose hook format the input and output use
 - `<EVENT>`
+
+### `silt agy-status`
+
+Antigravity's status line for a remote conversation Silt starts: keeps the conversation's id and state from agy's JSON on stdin
+
+- `<FILE>`
 
 ### `silt reference`
 
