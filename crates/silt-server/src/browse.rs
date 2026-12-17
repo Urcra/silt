@@ -2051,6 +2051,7 @@ async fn commits(
             branch: commit.branch,
             turn: commit.turn,
             time_ms: commit.time_ms,
+            member: commit.member.map(|member| member.to_string()),
         });
     }
     Ok(Json(views))
@@ -2613,6 +2614,7 @@ async fn projects(State(server): State<Server>, Extension(browser): Extension<Br
                     workspace: None,
                     workspace_why: None,
                     no_git: false,
+                    members: info.members,
                 }
             })
             .collect(),

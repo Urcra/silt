@@ -8,6 +8,7 @@ import {
   api,
   type CloneInfo,
   type FoundFolder,
+  type Member,
   type Preset,
   type Project,
   type SandboxChoice,
@@ -17,7 +18,7 @@ import {
 import { agentName, agentRefused, capOf, modeRefused, presetRefused, rulesLine, serverLine, within, workspaceOf } from '../rules'
 import { threadDoing } from '../threadLook'
 import { useNow } from '../now'
-import { projectName, shortPath } from '../projects'
+import { isMulti, projectName, shortPath } from '../projects'
 import { keys, message } from '../query'
 import { byActivity } from '../sections'
 import type { NewThreadSearch } from '../router'
@@ -296,6 +297,177 @@ function NewProject({ near, onAdded }: { near?: string; onAdded: (path: string) 
   )
 }
 
+/** A member's folder in a multi-repo project from a name: one plain segment (ADR 0225). */
+function memberFolder(name: string): string {
+  return (
+    name
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^[.-]+/, '')
+      .slice(0, 64) || 'member'
+  )
+}
+
+/** What a member is, as the form lists it. */
+function memberSays(member: Member, nameOf: (repo: string) => string): { name: string; kind: string } {
+  switch (member.source.kind) {
+    case 'repository':
+      return { name: nameOf(member.source.project), kind: 'repository' }
+    case 'subfolder':
+      return { name: `${nameOf(member.source.project)} › ${member.source.subfolder}`, kind: 'subfolder' }
+    case 'folder':
+      return { name: member.source.path, kind: 'folder' }
+  }
+}
+
+/** Makes a multi-repo project from projects on this machine, and picks its folder (ADR 0225). */
+function NewMultiProject({
+  near,
+  clones,
+  nameOf,
+  onAdded,
+}: {
+  near?: string
+  clones: CloneInfo[]
+  nameOf: (repo: string) => string
+  onAdded: (path: string) => void
+}) {
+  const [name, setName] = useState('')
+  const [parent, setParent] = useState(near ? folderOf(near) : '')
+  const [members, setMembers] = useState<Member[]>([])
+  const [pick, setPick] = useState('')
+  const [subfolder, setSubfolder] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const folder = name.trim() && parent.trim() ? inFolder(parent.trim(), name.trim()) : ''
+  const repos = clones.filter((clone) => clone.repo && !isMulti(clone.repo))
+  const add = () => {
+    const within = subfolder.trim().replace(/^\/+|\/+$/g, '')
+    const chosen = repos.find((clone) => clone.repo === pick)
+    if (!chosen) return
+    const path = memberFolder(within ? within.split('/').pop()! : nameOf(chosen.repo))
+    const source: Member['source'] = within
+      ? { kind: 'subfolder', project: chosen.repo, subfolder: within }
+      : { kind: 'repository', project: chosen.repo }
+    setMembers([...members, { path, source, fixed: false }])
+    setPick('')
+    setSubfolder('')
+  }
+  return (
+    <form
+      className="flex flex-col gap-1.5"
+      onSubmit={(event) => {
+        event.preventDefault()
+        setError(undefined)
+        setBusy(true)
+        api
+          .makeMultiProject(name.trim(), folder, members)
+          .then(
+            () => onAdded(folder),
+            (failure: unknown) => setError(message(failure)),
+          )
+          .finally(() => setBusy(false))
+      }}
+    >
+      <Input
+        aria-label="project name"
+        autoFocus
+        placeholder="checkout"
+        value={name}
+        onChange={(event) => setName(event.target.value)}
+        className="font-mono text-xs"
+      />
+      <Input
+        aria-label="in the folder"
+        placeholder="/home/me/code"
+        value={parent}
+        onChange={(event) => setParent(event.target.value)}
+        className="font-mono text-xs"
+      />
+      <div className="silt-section-label mt-1.5 flex items-center justify-between px-0.5 font-mono text-2xs uppercase">
+        <span>Members</span>
+        {members.length > 0 && (
+          <span className="normal-case text-fg-3">{members.length === 1 ? '1 of them' : `${members.length} of them`}</span>
+        )}
+      </div>
+      {members.length === 0 ? (
+        <div className="flex flex-col items-center gap-1 rounded-sm border border-dashed border-line px-3 py-4 text-center">
+          <span className="text-xs text-fg-1">No members yet</span>
+          <span className="text-2xs text-fg-2">Add the repositories this work spans. Each becomes a folder in the project.</span>
+        </div>
+      ) : (
+        <ul aria-label="members" className="flex flex-col overflow-hidden rounded-sm border border-line">
+          {members.map((member, index) => {
+            const says = memberSays(member, nameOf)
+            return (
+              <li
+                key={`${index}:${says.name}`}
+                className="flex items-center gap-2 border-b border-line-subtle px-2 py-1.5 last:border-b-0"
+              >
+                <Input
+                  aria-label={`folder of ${says.name}`}
+                  value={member.path}
+                  onChange={(event) =>
+                    setMembers(
+                      members.map((one, at) => (at === index ? { ...one, path: memberFolder(event.target.value) } : one)),
+                    )
+                  }
+                  className="w-28 py-0.5 font-mono text-2xs font-medium"
+                />
+                <span className="min-w-0 flex-1 truncate font-mono text-xs">{says.name}</span>
+                <span className="shrink-0 rounded-sm bg-surface-2 px-1.5 text-2xs text-fg-2">{says.kind}</span>
+                <button
+                  type="button"
+                  aria-label={`remove ${says.name}`}
+                  onClick={() => setMembers(members.filter((_, at) => at !== index))}
+                  className="rounded-sm p-0.5 text-fg-2 hover:bg-surface-2 hover:text-fg-1 max-md:min-h-11 max-md:min-w-11"
+                >
+                  <Icon name="x" className="h-3 w-3" />
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      <span className="flex gap-1.5">
+        <select
+          aria-label="a project here"
+          value={pick}
+          onChange={(event) => setPick(event.target.value)}
+          className="min-w-0 flex-1 rounded-sm border border-line bg-elevated px-2 py-1 font-mono text-xs text-fg-1"
+        >
+          <option value="">A project here…</option>
+          {repos.map((clone) => (
+            <option key={clone.path} value={clone.repo}>
+              {nameOf(clone.repo)}
+            </option>
+          ))}
+        </select>
+        <Input
+          aria-label="only this folder of it"
+          placeholder="all of it, or packages/sdk"
+          value={subfolder}
+          onChange={(event) => setSubfolder(event.target.value)}
+          className="w-40 font-mono text-xs"
+        />
+        <Button type="button" disabled={!pick} onClick={add}>
+          Add
+        </Button>
+      </span>
+      <span className="flex items-center gap-1.5">
+        <p className="min-w-0 flex-1 text-2xs text-fg-2">
+          {folder && members.length > 0
+            ? `Makes ${folder} with ${members.map((member) => member.path).join(', ')} in it. Threads sync where the members do.`
+            : 'One thread, one fork and one merge request across several repositories.'}
+        </p>
+        <Button type="submit" variant="primary" disabled={busy || !folder || members.length === 0}>
+          {busy ? 'Creating…' : 'Create'}
+        </Button>
+      </span>
+      {error && <p className="text-xs text-danger">{error}</p>}
+    </form>
+  )
+}
+
 /** Clones a repository and picks it. */
 function CloneRepository({ onAdded }: { onAdded: (path: string) => void }) {
   const [url, setUrl] = useState('')
@@ -377,11 +549,16 @@ function cloneName(clone: CloneInfo): string {
 /** This machine's projects, the one picked focused as they open so typing its first letters moves to another. */
 function ProjectList({
   clones,
+  nameOf,
+  members,
   noGit,
   value,
   onPick,
 }: {
   clones: CloneInfo[]
+  nameOf: (repo: string) => string
+  /** How many members each multi-repo project has (ADR 0225). */
+  members: Map<string, number>
   /** The clones that are folders without git (ADR 0147). */
   noGit: Set<string>
   value: string
@@ -413,10 +590,13 @@ function ProjectList({
             )}
           >
             <span className="flex min-w-0 flex-1 flex-col">
-              <span className="font-mono font-medium">{clone.repo ? projectName(clone.repo) : clone.path}</span>
+              <span className="font-mono font-medium">{clone.repo ? nameOf(clone.repo) : clone.path}</span>
               <span className="truncate font-mono text-2xs text-fg-2">{clone.path}</span>
             </span>
             {noGit.has(clone.path) && <span className="shrink-0 text-2xs text-fg-2">no git</span>}
+            {members.has(clone.repo) && (
+              <span className="shrink-0 text-2xs text-fg-2">{members.get(clone.repo)} repositories</span>
+            )}
             {clone.path === value && <Icon name="check" className="text-accent-fg" />}
           </button>
         </li>
@@ -442,6 +622,9 @@ function ProjectPicker({
 }) {
   const queries = useQueryClient()
   const [tab, setTab] = useState<PickTab>(opening ?? 'projects')
+  const [making, setMaking] = useState<'folder' | 'multi'>('folder')
+  // A multi-repo project's key names no repository, so its name is the record's (ADR 0225).
+  const nameOf = (repo: string) => projects.find((project) => project.repo === repo)?.name ?? projectName(repo)
   const found = useQuery({
     queryKey: keys.found,
     queryFn: api.found,
@@ -463,13 +646,13 @@ function ProjectPicker({
   return (
     <Popover
       label="Pick a project"
-      triggerLabel={`project: ${chosen ? projectName(chosen.repo || chosen.path) : 'pick one'}`}
+      triggerLabel={`project: ${chosen ? nameOf(chosen.repo || chosen.path) : 'pick one'}`}
       openOnMount={opening !== undefined}
       triggerClassName="inline-flex items-center gap-1.5 rounded-sm border border-line px-2.5 py-0.5 font-mono text-display-sm font-medium text-fg-1 hover:bg-surface-2 aria-expanded:border-accent aria-expanded:bg-accent-tint"
       panelClassName="w-[440px] max-w-[calc(100vw-20px)] p-2"
       trigger={
         <>
-          {chosen ? projectName(chosen.repo || chosen.path) : 'a project'}
+          {chosen ? nameOf(chosen.repo || chosen.path) : 'a project'}
           <Icon name="chevronDown" className="h-4 w-4 text-fg-2" />
         </>
       }
@@ -500,6 +683,14 @@ function ProjectPicker({
           {tab === 'projects' && (
             <ProjectList
               clones={clones}
+              nameOf={nameOf}
+              members={
+                new Map(
+                  projects
+                    .filter((project) => project.members.length > 0)
+                    .map((project) => [project.repo, project.members.length]),
+                )
+              }
               noGit={new Set(projects.filter((project) => project.no_git && project.clone).map((project) => project.clone!))}
               value={value}
               onPick={(path) => {
@@ -508,7 +699,47 @@ function ProjectPicker({
               }}
             />
           )}
-          {tab === 'new' && <NewProject near={chosen?.path ?? clones[0]?.path} onAdded={(path) => added(path, close)} />}
+          {tab === 'new' && (
+            <div role="radiogroup" aria-label="what to make" className="flex gap-1 border-b border-line-subtle pb-2">
+              {(
+                [
+                  ['folder', 'One folder', 'An empty git repository'],
+                  ['multi', 'Several repositories', 'One thread across them'],
+                ] as const
+              ).map(([kind, label, says]) => (
+                <label
+                  key={kind}
+                  className={cx(
+                    'flex flex-1 cursor-pointer items-start gap-2 rounded-sm border px-2.5 py-1.5 text-xs',
+                    making === kind ? 'border-accent bg-accent-tint' : 'border-line',
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="what to make"
+                    checked={making === kind}
+                    onChange={() => setMaking(kind)}
+                    className="mt-0.5"
+                  />
+                  <span className="flex flex-col">
+                    <span className="font-medium">{label}</span>
+                    <span className="text-2xs text-fg-2">{says}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+          {tab === 'new' && making === 'folder' && (
+            <NewProject near={chosen?.path ?? clones[0]?.path} onAdded={(path) => added(path, close)} />
+          )}
+          {tab === 'new' && making === 'multi' && (
+            <NewMultiProject
+              near={chosen?.path ?? clones[0]?.path}
+              clones={clones}
+              nameOf={nameOf}
+              onAdded={(path) => added(path, close)}
+            />
+          )}
           {tab === 'folder' && <OpenFolder found={found.data ?? []} onAdded={(path) => added(path, close)} />}
           {tab === 'clone' && <CloneRepository onAdded={(path) => added(path, close)} />}
           {tab === 'workspace' && (
