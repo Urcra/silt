@@ -451,12 +451,10 @@ impl Conversation {
         json!({"model": model, "messages": messages, "stream": false})
     }
 
-    /// The entry a summary makes.
+    /// The entry a summary makes. It replaces the summary before it, which
+    /// the request for it showed the model, rather than adding to it, so the
+    /// system prompt doesn't grow with every compaction until nothing fits.
     pub fn compacted(&self, summary: String) -> Entry {
-        let summary = match &self.summary {
-            Some(earlier) => format!("{earlier}\n\n{summary}"),
-            None => summary,
-        };
         let kept = self.kept_from().map_or(self.messages.len(), |from| self.messages.len() - from);
         Entry::Compacted { summary, kept }
     }

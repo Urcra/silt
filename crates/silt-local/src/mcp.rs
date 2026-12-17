@@ -266,16 +266,25 @@ fn size(definitions: &[Value]) -> u64 {
     serde_json::to_vec(definitions).map_or(0, |bytes| bytes.len() as u64)
 }
 
+fn too_large(definitions: &[Value], context: u64) -> bool {
+    size(definitions).div_ceil(BYTES_PER_TOKEN).saturating_mul(100) > context.saturating_mul(MOST_SHARE)
+}
+
 fn defers(tools: &[Tool], context: u64) -> bool {
-    let all: Vec<Value> = tools.iter().map(Tool::definition).collect();
-    size(&all).div_ceil(BYTES_PER_TOKEN).saturating_mul(100) > context.saturating_mul(MOST_SHARE)
+    too_large(&tools.iter().map(Tool::definition).collect::<Vec<_>>(), context)
 }
 
 fn offered(tools: &[Tool], context: u64) -> Vec<Value> {
     if !defers(tools, context) {
         return tools.iter().map(Tool::definition).collect();
     }
-    let (core, rest): (Vec<&Tool>, Vec<&Tool>) = tools.iter().partition(|tool| CORE.contains(&tool.remote.as_str()));
+    let (mut core, mut rest): (Vec<&Tool>, Vec<&Tool>) =
+        tools.iter().partition(|tool| CORE.contains(&tool.remote.as_str()));
+    // On a context too small even for the core, every tool is found and called.
+    let core_definitions: Vec<Value> = core.iter().map(|tool| tool.definition()).collect();
+    if too_large(&core_definitions, context) {
+        rest.append(&mut core);
+    }
     let mut definitions: Vec<Value> = core.iter().map(|tool| tool.definition()).collect();
     if !rest.is_empty() {
         definitions.push(json!({"type": "function", "function": {
@@ -384,6 +393,7 @@ mod tests {
         };
         assert_eq!(names(offered(&tools, 1_000_000)).len(), 41, "a large context takes them all");
         assert_eq!(names(offered(&tools, 32_768)), ["silt_history_search", FIND_TOOLS, CALL_TOOL]);
+        assert_eq!(names(offered(&tools, 1_024)), [FIND_TOOLS, CALL_TOOL], "a tiny context finds even the core");
     }
 
     #[test]
