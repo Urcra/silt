@@ -157,6 +157,11 @@ fn cooldown(status: u16, retry_after: Option<&str>) -> Option<Duration> {
 
 static COOLING: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
 
+/// When DuckDuckGo was last asked: its searches go one at a time, this far
+/// apart.
+static DUCKDUCKGO_PACE: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
+const DUCKDUCKGO_SPACING: Duration = Duration::from_secs(2);
+
 fn cooling(provider: &'static str) -> Result<(), SearchError> {
     let mut cooling = COOLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cooling.retain(|(_, until)| *until > Instant::now());
@@ -256,6 +261,13 @@ async fn answered(provider: &'static str, response: reqwest::Response, refused: 
 /// straight after gets its bot check.
 async fn duckduckgo(client: &reqwest::Client, query: &str) -> Result<Vec<Hit>, SearchError> {
     let provider = SearchProvider::DuckDuckGo.name();
+    // A model asks several searches at once; a burst of them is what trips DuckDuckGo's bot check.
+    let mut last = DUCKDUCKGO_PACE.lock().await;
+    if let Some(wait) = last.map(|last| DUCKDUCKGO_SPACING.saturating_sub(last.elapsed())) {
+        tokio::time::sleep(wait).await;
+    }
+    *last = Some(Instant::now());
+    cooling(provider).map_err(|_| SearchError::Refused)?;
     let response = client
         .post(DUCKDUCKGO)
         .form(&[("q", query), ("kl", "wt-wt")])
