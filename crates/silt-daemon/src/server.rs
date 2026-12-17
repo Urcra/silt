@@ -498,7 +498,10 @@ pub(crate) async fn turn(
             core.org_sync_fetched(&server, sync, claims).await;
         }
         Event::Personal(synced) => core.personal_synced(*synced).await,
-        Event::NotesSettings { server, projects } => core.notes_settings_read(&server, projects),
+        Event::NotesSettings { server, projects, multi } => {
+            core.keep_listed_multi(&multi).await;
+            core.notes_settings_read(&server, projects);
+        }
         Event::Control(event) => core.control_event(event).await,
         Event::RememberClone { cwd } => core.remember_clone(&cwd).await,
         Event::Job { job, .. } | Event::JobFor { job, .. } => job(core).await,

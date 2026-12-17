@@ -1,4 +1,4 @@
-import { type ReactNode, createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, type ReactNode, createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { CommentView } from '../api'
 import { type CodeLine, type DiffFile, type Hunk, LARGE_DIFF, badgeOf, diffSize, parseFiles, splitRows } from '../diffParse'
 import { type Token, languageOf, useHighlighted } from '../highlight'
@@ -685,6 +685,7 @@ export function DiffView({
   cursor,
   ask,
   fresh,
+  members,
 }: {
   /** The diff, or its files already parsed. */
   text?: string
@@ -706,6 +707,8 @@ export function DiffView({
   ask?: Ask
   /** A file's lines written since the person saw it. */
   fresh?: (path: string) => ReadonlySet<number> | undefined
+  /** A multi-repo project's members' folders, whose files are grouped under them (ADR 0225). */
+  members?: readonly string[]
 }) {
   const parsed = useMemo(() => given ?? parseFiles(text ?? ''), [given, text])
   const files = useMemo(() => parsed.filter((file) => only === undefined || file.path === only), [parsed, only])
@@ -728,90 +731,92 @@ export function DiffView({
   return (
     <DiffText.Provider value={drawing}>
       <div data-testid="diff" className="flex flex-col gap-3">
-        {files.map((file) => (
-          <DiffBlock
-            key={file.path}
-            id={anchors ? `file-${file.path}` : undefined}
-            className={cx(file.path === picked && 'ring-2 ring-accent')}
-            path={
-              <>
-                {file.path}
-                {file.note && <span className="ml-2 text-fg-2">{file.note}</span>}
-              </>
-            }
-            actions={
-              <>
-                <Counts
-                  added={file.added}
-                  removed={file.removed}
-                  binary={badgeOf(file.binary && binaryKind(file.path), file.unrecorded, file.notKept)}
-                />
-                {viewFiles && (
-                  <a
-                    aria-label="view file"
-                    className="font-sans text-accent-fg hover:text-fg-1 max-md:inline-flex max-md:min-h-11 max-md:items-center"
-                    href={appHref(filePath(viewFiles, file.path))}
-                  >
-                    View file
-                  </a>
-                )}
-                {actions?.(file)}
-              </>
-            }
-          >
-            <div
-              className="overflow-x-auto font-mono text-code [content-visibility:auto]"
-              style={{ containIntrinsicSize: `auto ${heightOf(file, layout, drawing.row)}px` }}
-            >
-              <div className="min-w-fit">
-                {lazy ? (
-                  <NearView height={heightOf(file, layout, drawing.row)}>
-                    {() => (
-                      <FileHunks
-                        file={file}
-                        layout={layout}
-                        commenting={commenting}
-                        note={hunkNote}
-                        cursor={cursor}
-                        ask={ask}
-                        fresh={fresh?.(file.path)}
-                        lazy
-                      />
-                    )}
-                  </NearView>
-                ) : (
-                  <FileHunks
-                    file={file}
-                    layout={layout}
-                    commenting={commenting}
-                    note={hunkNote}
-                    cursor={cursor}
-                    ask={ask}
-                    fresh={fresh?.(file.path)}
+        {files.map((file, index) => (
+          <Fragment key={file.path}>
+            {members && memberHeader(files, index, members)}
+            <DiffBlock
+              id={anchors ? `file-${file.path}` : undefined}
+              className={cx(file.path === picked && 'ring-2 ring-accent')}
+              path={
+                <>
+                  {file.path}
+                  {file.note && <span className="ml-2 text-fg-2">{file.note}</span>}
+                </>
+              }
+              actions={
+                <>
+                  <Counts
+                    added={file.added}
+                    removed={file.removed}
+                    binary={badgeOf(file.binary && binaryKind(file.path), file.unrecorded, file.notKept)}
                   />
-                )}
-              </div>
-            </div>
-            {file.unrecorded && (
-              <p className="flex items-start gap-2 border-t border-line px-3 py-2 text-xs text-fg-2">
-                <Icon name="info" className="mt-px h-3.5 w-3.5 shrink-0" />
-                <span className="min-w-0">
-                  Over the record limit.{' '}
-                  {viewFiles && !hosted() && file.note !== 'deleted' && (
-                    <a className="text-accent-fg hover:text-fg-1" href={appHref(filePath(viewFiles, file.path))}>
-                      Record this file
+                  {viewFiles && (
+                    <a
+                      aria-label="view file"
+                      className="font-sans text-accent-fg hover:text-fg-1 max-md:inline-flex max-md:min-h-11 max-md:items-center"
+                      href={appHref(filePath(viewFiles, file.path))}
+                    >
+                      View file
                     </a>
                   )}
-                </span>
-              </p>
-            )}
-            {file.notKept && (
-              <p className="flex items-start gap-2 border-t border-line px-3 py-2 text-xs text-fg-2">
-                <Icon name="info" className="mt-px h-3.5 w-3.5 shrink-0" />
-                <span className="min-w-0">Not kept: it changed on {file.notKept.machine} before it was uploaded.</span>
-              </p>
-            )}
-          </DiffBlock>
+                  {actions?.(file)}
+                </>
+              }
+            >
+              <div
+                className="overflow-x-auto font-mono text-code [content-visibility:auto]"
+                style={{ containIntrinsicSize: `auto ${heightOf(file, layout, drawing.row)}px` }}
+              >
+                <div className="min-w-fit">
+                  {lazy ? (
+                    <NearView height={heightOf(file, layout, drawing.row)}>
+                      {() => (
+                        <FileHunks
+                          file={file}
+                          layout={layout}
+                          commenting={commenting}
+                          note={hunkNote}
+                          cursor={cursor}
+                          ask={ask}
+                          fresh={fresh?.(file.path)}
+                          lazy
+                        />
+                      )}
+                    </NearView>
+                  ) : (
+                    <FileHunks
+                      file={file}
+                      layout={layout}
+                      commenting={commenting}
+                      note={hunkNote}
+                      cursor={cursor}
+                      ask={ask}
+                      fresh={fresh?.(file.path)}
+                    />
+                  )}
+                </div>
+              </div>
+              {file.unrecorded && (
+                <p className="flex items-start gap-2 border-t border-line px-3 py-2 text-xs text-fg-2">
+                  <Icon name="info" className="mt-px h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0">
+                    Over the record limit.{' '}
+                    {viewFiles && !hosted() && file.note !== 'deleted' && (
+                      <a className="text-accent-fg hover:text-fg-1" href={appHref(filePath(viewFiles, file.path))}>
+                        Record this file
+                      </a>
+                    )}
+                  </span>
+                </p>
+              )}
+              {file.notKept && (
+                <p className="flex items-start gap-2 border-t border-line px-3 py-2 text-xs text-fg-2">
+                  <Icon name="info" className="mt-px h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0">Not kept: it changed on {file.notKept.machine} before it was uploaded.</span>
+                </p>
+              )}
+            </DiffBlock>
+          </Fragment>
         ))}
       </div>
     </DiffText.Provider>
@@ -823,4 +828,28 @@ export function DiffView({
 function heightOf(file: DiffFile, layout: DiffLayout, row: number): number {
   if (diffSize(file) > LARGE_DIFF) return 40
   return rowsIn(file, layout) * row
+}
+
+/** The member `path` is in, if it's in one's folder. */
+function memberOf(path: string, members: readonly string[]): string | undefined {
+  const first = path.split('/')[0]
+  return members.find((member) => member === first)
+}
+
+/** A header before the first of a member's files: its folder and what changed in it. */
+function memberHeader(files: DiffFile[], index: number, members: readonly string[]): ReactNode {
+  const member = memberOf(files[index]!.path, members)
+  if (member === undefined || (index > 0 && memberOf(files[index - 1]!.path, members) === member)) return null
+  const theirs = files.filter((file) => memberOf(file.path, members) === member)
+  const added = theirs.reduce((sum, file) => sum + file.added, 0)
+  const removed = theirs.reduce((sum, file) => sum + file.removed, 0)
+  return (
+    <div aria-label={`changes in ${member}`} className="flex items-center gap-2 pt-1">
+      <span className="rounded-sm bg-surface-2 px-1.5 font-mono text-2xs font-medium text-fg-1">{member}/</span>
+      <span className="ml-auto shrink-0 font-mono text-2xs">
+        <span className="text-ok">+{added}</span> <span className="text-danger">−{removed}</span>{' '}
+        <span className="text-fg-2">· {theirs.length}</span>
+      </span>
+    </div>
+  )
 }

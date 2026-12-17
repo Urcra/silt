@@ -1122,6 +1122,10 @@ pub struct Project {
     /// (ADR 0147).
     #[serde(default)]
     pub no_git: bool,
+    /// A multi-repo project's members; none for a project that is one
+    /// repository or folder (ADR 0225).
+    #[serde(default)]
+    pub members: Vec<crate::project::Member>,
 }
 
 /// Where a new comment goes.
@@ -1299,6 +1303,9 @@ pub struct CommitView {
     pub branch: Option<String>,
     pub turn: Option<usize>,
     pub time_ms: i64,
+    /// The member of a multi-repo project whose repository has it (ADR 0225).
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// Which file of a thread a permalink shows, and at which version (ADR 0031):

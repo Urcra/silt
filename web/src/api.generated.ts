@@ -1000,7 +1000,11 @@ sent: boolean, location: CommentLocation,
  */
 replies: Array<ReplyView>, };
 
-export type CommitView = { commit: string, subject: string | null, branch: string | null, turn: number | null, time_ms: number, };
+export type CommitView = { commit: string, subject: string | null, branch: string | null, turn: number | null, time_ms: number, 
+/**
+ * The member of a multi-repo project whose repository has it (ADR 0225).
+ */
+member: string | null, };
 
 export type DiffStat = { 
 /**
@@ -2672,7 +2676,22 @@ workspace: string | null, workspace_why: string | null,
  * through a git directory of Silt's own, whose threads work in it
  * (ADR 0147).
  */
-no_git: boolean, };
+no_git: boolean, 
+/**
+ * A multi-repo project's members; none for a project that is one
+ * repository or folder (ADR 0225).
+ */
+members: Array<Member>, };
+
+export type Member = { path: string, source: MemberSource, 
+/**
+ * Whether a thread already holds the member under its folder, which
+ * then can't change: set by whoever lists the members, never read
+ * from whoever sends them.
+ */
+fixed: boolean, };
+
+export type MemberSource = { "kind": "repository", project: string, } | { "kind": "folder", path: string, } | { "kind": "subfolder", project: string, subfolder: string, };
 
 export type PromptAttachment = { name: string, mime: string, 
 /**

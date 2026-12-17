@@ -30,6 +30,16 @@ impl Core {
     ) -> Result<Resumed, CoreError> {
         let target = agent.map(resolve_agent).transpose()?;
         let thread = self.find_thread(selector)?;
+        // A multi-repo project's thread, across its members (ADR 0225).
+        if silt_types::is_multi(&self.threads[&thread].repo) {
+            let prepared = self.prepare_multi(thread).await?;
+            self.take_lease(thread).await?;
+            let place = self.place_multi(thread, &prepared, here)?;
+            let repo = Repo::discover(&place)?;
+            let resumed = self.check_out_at(thread, &repo, place, here, false, target).await?;
+            self.warn_of_others_work(thread, thread).await;
+            return Ok(resumed);
+        }
         // A chat continues in its folder here, or a new one (ADR 0059).
         let chat_folder = if self.is_chat(thread) {
             Some(self.chat_folder_here(thread).map_or_else(|| self.new_chat_folder_for(thread), Ok)?)
@@ -87,9 +97,15 @@ impl Core {
         let chat_folder = self.is_chat(source).then(|| self.new_chat_folder_for(source)).transpose()?;
         let (cwd, here) = chat_folder.as_deref().map_or((cwd, here), |folder| (folder, true));
         let since = std::time::Instant::now();
-        let (repo, base) = self.prepare_thread(source, cwd, here, false).await?;
+        // A multi-repo project's fork gets a checkout of the project (ADR 0225).
+        let multi =
+            if silt_types::is_multi(&self.threads[&source].repo) { Some(self.prepare_multi(source).await?) } else { None };
+        let (repo, base) = match &multi {
+            Some(prepared) => (Repo::discover(&prepared.folder)?, None),
+            None => self.prepare_thread(source, cwd, here, false).await?,
+        };
         self.pulse.note_since("prepare_ms", since);
-        let here = here || repo.is_folder();
+        let here = here || (multi.is_none() && repo.is_folder());
         // A fork starts from the source's files as they are.
         let since = std::time::Instant::now();
         self.files_recorded(source).await;
@@ -109,7 +125,11 @@ impl Core {
         self.register_thread_now(fork).await?;
         self.take_lease(fork).await?;
         self.pulse.note_since("forked_ms", since);
-        Ok(ForkStarted { source, fork, root: repo.root().to_owned(), base, here, target })
+        if let Some(prepared) = &multi {
+            let place = self.place_multi(fork, prepared, here)?;
+            return Ok(ForkStarted { source, fork, root: place, base, here, target, placed: true });
+        }
+        Ok(ForkStarted { source, fork, root: repo.root().to_owned(), base, here, target, placed: false })
     }
 
     /// A fork's last part, once its checkout's place is made: the checkout
@@ -372,6 +392,14 @@ impl Core {
     /// Materializes `thread` in a managed checkout of the clone at `cwd`,
     /// for an agent the web UI starts. Returns the checkout's id and path.
     pub(crate) async fn check_out_managed(&mut self, thread: ThreadId, cwd: &Path) -> Result<(CheckoutId, PathBuf), CoreError> {
+        if silt_types::is_multi(&self.threads[&thread].repo) {
+            let prepared = self.prepare_multi(thread).await?;
+            self.take_lease(thread).await?;
+            let path = self.place_multi(thread, &prepared, false)?;
+            let checkout_id = self.attach_checkout(thread, &path, true).await?;
+            self.materialize(checkout_id).await?;
+            return Ok((checkout_id, path));
+        }
         let (repo, base) = self.prepare_thread(thread, cwd, false, false).await?;
         self.take_lease(thread).await?;
         let path = managed_checkout_path(&repo, thread, base)?;
@@ -1060,11 +1088,16 @@ pub(crate) struct ForkStarted {
     base: Option<GitOid>,
     here: bool,
     target: Option<&'static dyn Agent>,
+    /// Its place is made already, at `root`: a multi-repo project's.
+    placed: bool,
 }
 
 impl ForkStarted {
     /// Makes the fork's checkout's place, blocking.
     pub(crate) fn place(&self) -> Result<PathBuf, CoreError> {
+        if self.placed {
+            return Ok(self.root.clone());
+        }
         checkout_place(&Repo::discover(&self.root)?, self.fork, self.base, self.here)
     }
 }

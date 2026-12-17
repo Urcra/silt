@@ -43,6 +43,7 @@ To share threads between machines and people, set up a server: see [Self-hosting
 - [The hosted app, phones and notifications](hosted-app-and-phones.md)
 - [Work with several servers, or keep a project on one machine](servers.md)
 - [Workspaces: work and personal projects apart](workspaces.md)
+- [Multi-repo projects: one thread across several repositories](multi-repo-projects.md)
 - [Plugins: what sandboxed agents reach through Silt](plugins.md)
 - [Writing a plugin](writing-plugins.md)
 - [Silt's sandbox: what it protects, and what it doesn't](sandbox.md)

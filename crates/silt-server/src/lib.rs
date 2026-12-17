@@ -593,6 +593,7 @@ impl Server {
             .route("/v1/me/notifications", get(inbox::settings).put(inbox::change_setting))
             .route("/v1/org", get(orgs::get))
             .route("/v1/projects", get(projects::list))
+            .route("/v1/projects/members", put(projects::set_members))
             .route("/v1/me/threads", get(me::threads))
             .route("/v1/me/artifact-pins", get(browse::device_pins).put(browse::device_pin))
             .route("/v1/me/threads/{thread}", patch(me::change_thread))

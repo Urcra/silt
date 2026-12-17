@@ -50,8 +50,10 @@ impl Core {
             tokio::spawn(async move {
                 match remote.projects().await {
                     Ok(reply) => {
+                        let multi =
+                            reply.projects.iter().filter(|project| silt_types::is_multi(&project.repo)).cloned().collect();
                         let projects = reply.projects.into_iter().map(|project| (project.repo, project.git_notes)).collect();
-                        let _ = events.send(Event::NotesSettings { server, projects });
+                        let _ = events.send(Event::NotesSettings { server, projects, multi });
                     }
                     Err(error) => warn!(%error, server, "could not read the server's project settings"),
                 }
@@ -78,6 +80,7 @@ impl Core {
         for remote in self.remotes.clone() {
             match remote.projects().await {
                 Ok(reply) => {
+                    self.keep_listed_multi(&reply.projects).await;
                     let projects = reply.projects.into_iter().map(|project| (project.repo, project.git_notes)).collect();
                     self.notes_settings_read(&remote.config.url, projects);
                 }

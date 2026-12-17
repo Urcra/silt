@@ -447,6 +447,13 @@ impl Core {
         already_ran: bool,
         base: Option<&str>,
     ) -> Result<CreatedThread, CoreError> {
+        // A multi-repo project's folder, or a member's there (ADR 0225).
+        if let Some(project) = self.multi_project_at(cwd) {
+            if base.is_some() {
+                return Err(CoreError::Invalid("a multi-repo project's thread starts from each member's own branch".into()));
+            }
+            return self.create_multi_thread(&project, isolated, already_ran).await;
+        }
         let cwd = CanonicalCwd::new(cwd)?;
         let repo = match Repo::discover(&cwd) {
             Ok(repo) => repo,
