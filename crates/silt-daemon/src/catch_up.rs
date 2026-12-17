@@ -76,7 +76,10 @@ impl Core {
             let held = self.checkouts.get(&record.id).map(|checkout| &checkout.record);
             if held != Some(&record) && record.path.exists() && self.follows_thread(record.thread) {
                 let entries = if self.is_files() { stored_entries(&self.store, record.id).await? } else { BTreeMap::new() };
-                self.start_checkout(record, entries)?;
+                let id = record.id;
+                if let Err(error) = self.start_checkout(record, entries) {
+                    warn!(%error, checkout = %id, "could not take on a checkout given to a thread followed here");
+                }
             }
         }
         if self.is_files() {
@@ -407,6 +410,20 @@ mod tests {
         };
         store.create_thread(&thread).await.expect("thread");
         (data, repo, store)
+    }
+
+    #[tokio::test]
+    async fn a_checkout_no_longer_in_git_does_not_stop_a_load() {
+        let (data, repo, store) = store_with_thread().await;
+        // A folder that lost its git, or never had it, as an earlier
+        // build's research workers did.
+        let bare = tempfile::tempdir().expect("temp dir");
+        let held = store.add_checkout(THREAD, repo.path(), ActorId(3), false, 1).await.expect("checkout").id;
+        let passed = store.add_checkout(THREAD, bare.path(), ActorId(4), false, 1).await.expect("checkout").id;
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        assert!(core.checkouts.contains_key(&held));
+        assert!(!core.checkouts.contains_key(&passed));
     }
 
     #[tokio::test]
