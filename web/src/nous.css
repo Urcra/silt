@@ -149,6 +149,17 @@
   }
 }
 
+/* iOS zooms the page when a field under 16 px takes focus, and the theme's text sizes are smaller. Outside the
+   layers, so it beats the utilities; on touch rather than by width, as a phone in landscape is wider than md. */
+@media (pointer: coarse) {
+  textarea,
+  select,
+  input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file']),
+  [contenteditable]:not([contenteditable='false']) {
+    font-size: 16px;
+  }
+}
+
 /* As the system asks, unless the person's settings say otherwise (ADR 0107). */
 @media (prefers-reduced-motion: reduce) {
   :root:not([data-motion='full']) *,
