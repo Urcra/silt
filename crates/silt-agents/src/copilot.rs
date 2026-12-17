@@ -47,6 +47,10 @@ pub struct CopilotReader {
     /// under the call that started it, which Silt credits to the message.
     ended: HashSet<String>,
     started: HashSet<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    usage_seq: u64,
 }
 
 impl Reader for CopilotReader {
@@ -60,17 +64,51 @@ impl Reader for CopilotReader {
 
     fn push(&mut self, line: &str) -> Read {
         let mut read = read_line(line);
+        let parsed = serde_json::from_str::<Value>(line).ok();
+        let kind = parsed.as_ref().and_then(|value| value.get("type").and_then(Value::as_str)).unwrap_or_default();
+        if let Some(data) = parsed.as_ref().and_then(|value| value.get("data")) {
+            if let Some(model) =
+                data.get("selectedModel").or_else(|| data.get("model")).and_then(Value::as_str).filter(|m| !m.is_empty())
+            {
+                self.model = Some(model.to_owned());
+            }
+            if kind == "assistant.usage" {
+                let count = |keys: &[&str]| keys.iter().find_map(|k| data.get(*k).and_then(Value::as_u64)).unwrap_or(0);
+                let raw_in = count(&["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]);
+                let cache_read = count(&["cacheReadTokens", "cache_read_tokens", "cachedInputTokens", "cached_input_tokens"]);
+                let cache_write = count(&["cacheWriteTokens", "cache_write_tokens", "cacheCreationTokens"]);
+                let output = count(&["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
+                let reasoning = count(&["reasoningTokens", "reasoning_tokens", "thinkingTokens"]);
+                let uncached_in = raw_in.saturating_sub(cache_read);
+                if uncached_in + cache_read + cache_write + output > 0 {
+                    self.usage_seq += 1;
+                    let id = data
+                        .get("messageId")
+                        .or_else(|| parsed.as_ref().and_then(|v| v.get("id")))
+                        .and_then(Value::as_str)
+                        .map_or_else(|| format!("copilot-{}", self.usage_seq), str::to_owned);
+                    read.entries.push(Entry::Usage {
+                        message: id,
+                        input: uncached_in,
+                        output: output.max(reasoning),
+                        cache_read,
+                        cache_write,
+                        cache_write_1h: 0,
+                        reasoning,
+                        model: self.model.clone(),
+                        cost_micros: data.get("cost").and_then(Value::as_f64).and_then(crate::entry::usd_to_micros),
+                        local: false,
+                    });
+                }
+            }
+        }
         // A subagent's events neither start nor end the session's turns.
         if read.side.is_some() {
             read.marks.clear();
             return read;
         }
         self.woken(&mut read);
-        let kind = serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_default();
-        match kind.as_str() {
+        match kind {
             "assistant.turn_start" => {
                 self.in_call = true;
                 self.asked_for_tools = false;

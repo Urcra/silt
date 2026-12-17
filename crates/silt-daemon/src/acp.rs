@@ -725,6 +725,7 @@ impl Core {
                 })
                 .collect(),
             clones,
+            cloud_agents: crate::cloud::cloud_agents(),
         }
     }
 
@@ -1156,6 +1157,7 @@ impl Core {
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         })
     }
 
@@ -1656,6 +1658,12 @@ impl Core {
         let title = run.tool_said.get(&permission.tool_call_id).map_or(permission.title.as_str(), |(title, _)| title.as_str());
         let silt = crate::presets::silt_tool(title).or_else(|| crate::presets::silt_tool(&permission.title));
         let asks = silt == Some("silt_ask");
+        // Silt asks the person for these itself, whatever the preset.
+        let preset = if silt.is_some_and(crate::presets::asks_person_itself) && preset != Preset::Plan {
+            Preset::FullAccess
+        } else {
+            preset
+        };
         let computer = crate::presets::computer_tool(title).or_else(|| crate::presets::computer_tool(&permission.title));
         let kind = silt
             .and_then(crate::presets::silt_tool_kind)
@@ -2251,11 +2259,18 @@ impl Core {
                 self.research_needs_sign_in(thread);
             }
             AcpEvent::Agent(silt_acp::Event::Context { used, size }) => run.context = Some(ContextUse { used, size }),
-            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output }) => {
+            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output, cache_read, cache_write, reasoning }) => {
+                let model =
+                    run.local_model.as_ref().map(|model| model.as_str().to_owned()).or_else(|| run.model().map(|(id, _)| id));
+                let local = run.info.id == "local" || run.local_model.is_some();
                 // What the turn cost comes after what it said.
                 self.flush_acp(thread).await?;
                 let id = uuid::Uuid::now_v7().simple().to_string();
-                self.record_acp(thread, &acp::usage(&id, input, output)).await?;
+                self.record_acp(
+                    thread,
+                    &acp::usage_detailed(&id, input, output, cache_read, cache_write, reasoning, model.as_deref(), local),
+                )
+                .await?;
             }
             AcpEvent::Agent(silt_acp::Event::TurnEnded { reason }) => {
                 self.flush_acp(thread).await?;
@@ -2305,6 +2320,7 @@ impl Core {
                     self.next_prompt(thread).await?;
                 }
                 self.hand_over_reports(thread).await?;
+                self.cloud_hand_over_news(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Settled) => {
                 run.settles = true;
@@ -3006,6 +3022,7 @@ pub(crate) fn sandboxed(
         mcp.env.extend(prepared.env.iter().filter(|(name, _)| name.starts_with("SILT_RUN_")).cloned());
     }
     start.env = prepared.env;
+    start.deny_read = prepared.own_sign_in;
     if !prepared.missing.is_empty() {
         tracing::warn!(missing = ?prepared.missing, "credentials the workspace names had no secret to add");
     }
@@ -3367,6 +3384,7 @@ async fn ask_agent(
         sign_in_first: None,
         memory: None,
         instructions: None,
+        deny_read: Vec::new(),
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let handle = silt_acp::start(start.for_agent(&info.id), sender);

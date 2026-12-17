@@ -448,7 +448,7 @@ pub fn copy_entries(copies: &[crate::ThemeCopy]) -> Vec<ThemeEntry> {
 }
 
 /// A face one of the person's synced themes ships, with its media type.
-pub fn synced_font(copies: &[crate::ThemeCopy], id: &str, file: &str) -> Option<(Vec<u8>, &'static str)> {
+fn synced_font(copies: &[crate::ThemeCopy], id: &str, file: &str) -> Option<(Vec<u8>, &'static str)> {
     let file = silt_theme::font::FontFile::parse(file)?;
     copies.iter().filter(|copy| !copy.deleted && copy.valid()).find_map(|copy| {
         let (family, _) = silt_theme::parse(&copy.json).ok()?;
@@ -456,6 +456,16 @@ pub fn synced_font(copies: &[crate::ThemeCopy], id: &str, file: &str) -> Option<
         theme.fonts.faces.iter().find(|face| face.file == file)?;
         copy_font(copy, &file).map(|bytes| (bytes, file.format().media_type()))
     })
+}
+
+/// A face the theme `id` ships, the person's synced copy over Silt's own,
+/// with its media type.
+pub fn font(copies: &[crate::ThemeCopy], id: &str, file: &str) -> Option<(Vec<u8>, &'static str)> {
+    if copy_entries(copies).iter().any(|entry| entry.theme.id.as_str() == id) {
+        return synced_font(copies, id, file);
+    }
+    let file = silt_theme::font::FontFile::parse(file)?;
+    silt_theme::bundled_font(id, &file).map(|bytes| (bytes.to_vec(), file.format().media_type()))
 }
 
 /// Silt's own themes.
@@ -594,6 +604,24 @@ mod tests {
         assert_eq!(synced_font(&copies, "harbour", "../sans.woff2"), None);
         let settings = AppearanceSettings { light: "harbour".into(), ..AppearanceSettings::default() };
         assert!(css(&all, &settings).contains("url(theme-fonts/harbour/sans.woff2)"));
+        assert_eq!(font(&copies, "harbour", "sans.woff2"), synced_font(&copies, "harbour", "sans.woff2"));
+    }
+
+    #[test]
+    fn a_bundled_theme_s_faces_are_served_unless_a_synced_copy_replaces_it() {
+        let (bytes, media_type) = font(&[], "evangelion-red", "barlow-condensed-700.woff2").expect("shipped");
+        assert!(bytes.starts_with(b"wOF2") && media_type == "font/woff2");
+        assert_eq!(font(&[], "evangelion-red", "geist.woff2"), None);
+        let json = r##"{ "name": "Mine", "themes": [{ "id": "evangelion-red", "name": "Mine", "appearance": "dark",
+            "colors": { "bg": "#000000", "fg-1": "#eeeeee", "accent": "#ff5533" } }] }"##;
+        let copies = vec![crate::ThemeCopy {
+            name: "mine".into(),
+            at_ms: 1,
+            deleted: false,
+            json: json.into(),
+            fonts: Default::default(),
+        }];
+        assert_eq!(font(&copies, "evangelion-red", "barlow-condensed-700.woff2"), None);
     }
 
     #[test]

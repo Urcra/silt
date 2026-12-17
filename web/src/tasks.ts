@@ -14,6 +14,8 @@ export interface TaskState {
   status: string
   /** A subagent's transcript, by the name its entries' `side` gives. */
   side: string | null
+  /** The subagent that started it, by its transcript's name; none when the thread's own agent did. */
+  inside: string | null
   summary: string | null
   /** When its call was made, else its first news. */
   started_ms: number
@@ -59,6 +61,8 @@ export function tasksOf(entries: HistoryEntry[]): Tasks {
       kind: null,
       status: 'running',
       side: null,
+      // News is written where its call was made. A subagent's word of itself, in its own transcript, isn't that.
+      inside: entry.side && entry.side !== news.side ? entry.side : null,
       summary: null,
       started_ms: (call ? calls.get(call)?.time_ms : undefined) ?? entry.time_ms,
       ended_ms: null,
@@ -110,10 +114,13 @@ export function runOf(tasks: Tasks, task: TaskState): { from_ms: number | null; 
   return { from_ms: task.resumes ? task.started_ms : null, until_ms }
 }
 
-/** The tasks still running, oldest first. */
+/**
+ * The tasks the thread's own agent started that still run, oldest first. What a subagent started, its own subagents
+ * and the commands it left in the background, shows in that subagent's card and not here.
+ */
 export function running(tasks: Tasks): TaskState[] {
   return [...tasks.byCall.values(), ...tasks.loose.values()]
-    .filter((task) => task.status === 'running')
+    .filter((task) => task.status === 'running' && task.inside === null)
     .sort((a, b) => a.started_ms - b.started_ms)
 }
 

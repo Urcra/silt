@@ -1,4 +1,4 @@
-import { type ReactNode, useContext } from 'react'
+import { type MouseEvent, type ReactNode, useContext } from 'react'
 import { FileLinks, fileLinkOf, isLocalPath } from '../fileLinks'
 import { appHref, filePath } from '../permalink'
 
@@ -15,7 +15,7 @@ const LINK = 'text-accent-fg underline decoration-line-strong underline-offset-2
 /** A link in Markdown: one to a file of the thread opens it beside the conversation, where the page offers that. */
 export function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const files = useContext(FileLinks)
-  const file = files && fileLinkOf(href, files.repo, files.base)
+  const file = files && fileLinkOf(href, files.repo, files.base, files.remote)
   if (files && file)
     return (
       <a
@@ -41,8 +41,16 @@ export function MarkdownLink({ href, children }: { href?: string; children?: Rea
       </span>
     )
   const outside = /^https?:/.test(href)
+  // At `<base href="/">` a bare `#heading` would lead to the new thread's page instead of down this one.
+  const anchor = href.startsWith('#')
+    ? (event: MouseEvent<HTMLAnchorElement>) => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+        event.preventDefault()
+        document.getElementById(decodeURIComponent(href.slice(1)))?.scrollIntoView()
+      }
+    : undefined
   return (
-    <a href={href} className={LINK} {...(outside ? { target: '_blank', rel: 'noreferrer noopener' } : {})}>
+    <a href={href} className={LINK} onClick={anchor} {...(outside ? { target: '_blank', rel: 'noreferrer noopener' } : {})}>
       {children}
     </a>
   )

@@ -22,6 +22,12 @@ package bundled into the web UI is listed with its licence text in
 THIRD-PARTY-NOTICES.txt, which the build writes beside it and Silt serves at
 /THIRD-PARTY-NOTICES.txt.
 
+The bundled Evangelion themes ship Barlow Condensed (Copyright 2017 The Barlow
+Project Authors), Share Tech Mono (Copyright (c) 2012, Carrois Type Design,
+Ralph du Carrois, with Reserved Font Name 'Share') and Geist and Geist Mono
+(Copyright 2024 The Geist Project Authors), each under the SIL Open Font
+License, Version 1.1, whose text is in crates/silt-theme/themes/evangelion/OFL.txt.
+
 Silt's bundled UI themes include colour palettes ported from these themes,
 each under the MIT License, with some colours moved in lightness to reach
 WCAG AA contrast (crates/silt-theme/themes):
@@ -32,6 +38,7 @@ WCAG AA contrast (crates/silt-theme/themes):
 - Tokyo Night (https://github.com/enkia/tokyo-night-vscode-theme), Copyright (c) 2018-present Enkia.
 - Solarized (https://github.com/altercation/solarized), Copyright (c) 2011 Ethan Schoonover.
 - Nord (https://github.com/nordtheme/nord), Copyright (c) 2016-present Sven Greb.
+- Evangelion UI (https://www.ff.bio/ui/evangelion), Copyright (c) Soham Waychal.
 
 The MIT License: Permission is hereby granted, free of charge, to any person
 obtaining a copy of this software and associated documentation files (the
