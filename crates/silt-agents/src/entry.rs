@@ -41,8 +41,31 @@ pub enum Entry {
     /// one message over several lines, each naming it.
     Usage {
         message: String,
+        /// Uncached input tokens read.
         input: u64,
+        /// Output tokens written (includes `reasoning`).
         output: u64,
+        /// Tokens read from prompt cache.
+        #[serde(default)]
+        cache_read: u64,
+        /// Tokens written to prompt cache (5m / standard tier).
+        #[serde(default)]
+        cache_write: u64,
+        /// Tokens written to 1h prompt cache tier.
+        #[serde(default)]
+        cache_write_1h: u64,
+        /// Subset of `output` spent on thinking / reasoning.
+        #[serde(default)]
+        reasoning: u64,
+        /// Model identifier reported by the agent.
+        #[serde(default)]
+        model: Option<String>,
+        /// Agent-reported cost in micro-USD (`$1.00 = 1_000_000`).
+        #[serde(default)]
+        cost_micros: Option<u64>,
+        /// True when the run used a local model.
+        #[serde(default)]
+        local: bool,
     },
     /// The agent's plan as it now stands: each step and its status
     /// (`pending`, `in_progress` or `completed`).
@@ -73,6 +96,11 @@ pub enum Entry {
     Other {
         kind: String,
     },
+}
+
+/// Converts a finite positive USD amount into micro-USD (`$1.00 = 1_000_000`).
+pub(crate) fn usd_to_micros(usd: f64) -> Option<u64> {
+    (usd.is_finite() && usd > 0.0).then(|| (usd * 1_000_000.0).round() as u64)
 }
 
 impl Entry {

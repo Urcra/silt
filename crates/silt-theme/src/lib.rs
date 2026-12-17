@@ -40,6 +40,25 @@ pub const BUNDLED: &[(&str, &str)] = &[
     ("nord.json", include_str!("../themes/nord.json")),
     ("yule.json", include_str!("../themes/yule.json")),
     ("gilt.json", include_str!("../themes/gilt.json")),
+    ("evangelion/theme.json", include_str!("../themes/evangelion/theme.json")),
+];
+
+macro_rules! bundled_font {
+    ($folder:literal, $name:literal) => {
+        (concat!($folder, "/theme.json"), $name, include_bytes!(concat!("../themes/", $folder, "/fonts/", $name)))
+    };
+}
+
+/// The fonts the bundled themes ship: the theme's file, then the face's
+/// name under the `fonts/` beside it.
+pub const BUNDLED_FONTS: &[(&str, &str, &[u8])] = &[
+    bundled_font!("evangelion", "barlow-condensed-400.woff2"),
+    bundled_font!("evangelion", "barlow-condensed-500.woff2"),
+    bundled_font!("evangelion", "barlow-condensed-600.woff2"),
+    bundled_font!("evangelion", "barlow-condensed-700.woff2"),
+    bundled_font!("evangelion", "share-tech-mono-400.woff2"),
+    bundled_font!("evangelion", "geist.woff2"),
+    bundled_font!("evangelion", "geist-mono.woff2"),
 ];
 
 /// The theme shown when the one picked is gone.
@@ -49,6 +68,16 @@ pub const DEFAULT_DARK: &str = "nous-dark";
 /// Silt's own families; each parses without a warning, as a test checks.
 pub fn bundled() -> Vec<Family> {
     BUNDLED.iter().filter_map(|(_, json)| parse(json).ok()).map(|(family, _)| family).collect()
+}
+
+/// A face the bundled theme `id` ships, for `theme-fonts/<id>/<file>`.
+pub fn bundled_font(id: &str, file: &font::FontFile) -> Option<&'static [u8]> {
+    let (theme_file, _) = BUNDLED.iter().find(|(_, json)| {
+        parse(json).is_ok_and(|(family, _)| {
+            family.themes.iter().any(|theme| theme.id.as_str() == id && theme.fonts.faces.iter().any(|face| face.file == *file))
+        })
+    })?;
+    BUNDLED_FONTS.iter().find(|(of, name, _)| of == theme_file && *name == file.name()).map(|(_, _, bytes)| *bytes)
 }
 
 /// The CSS for a light and a dark theme.
@@ -88,6 +117,31 @@ mod tests {
         }
         let ids: BTreeSet<_> = ids.iter().map(ThemeId::as_str).collect();
         assert!(ids.contains(DEFAULT_LIGHT) && ids.contains(DEFAULT_DARK));
+    }
+
+    #[test]
+    fn every_bundled_face_ships_as_a_font_and_every_bundled_font_is_used() {
+        let mut used = BTreeSet::new();
+        for (file, json) in BUNDLED {
+            let family = parse(json).expect("checked above").0;
+            for theme in &family.themes {
+                assert!(theme.fonts.faces.is_empty() || file.ends_with("/theme.json"), "{file}: a theme with fonts is a folder");
+                let mut files = BTreeMap::new();
+                for face in &theme.fonts.faces {
+                    let bytes = bundled_font(theme.id.as_str(), &face.file)
+                        .unwrap_or_else(|| panic!("{}: {} isn't in BUNDLED_FONTS", theme.id, face.file));
+                    face.file.check(bytes).unwrap_or_else(|why| panic!("{}: {why}", theme.id));
+                    files.insert(face.file.name(), bytes.len() as u64);
+                    used.insert((*file, face.file.name().to_owned()));
+                }
+                assert!(files.values().sum::<u64>() <= font::THEME_FONT_BYTES, "{}: its fonts are too large", theme.id);
+            }
+        }
+        for (file, name, _) in BUNDLED_FONTS {
+            assert!(used.contains(&(*file, (*name).to_owned())), "{file}: fonts/{name} isn't used");
+        }
+        let nous = font::FontFile::parse("barlow-condensed-400.woff2").expect("a font file");
+        assert!(bundled_font("nous-dark", &nous).is_none(), "a font is served only for the theme that ships it");
     }
 
     /// `nous.css` is the web UI's and the server's; `nous.json` is the same

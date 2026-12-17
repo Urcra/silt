@@ -142,3 +142,62 @@ test("a resumed run whose news names a transcript of its own keeps it, as each c
   expect(again).toMatchObject({ side: 't2', status: 'running' })
   expect(again?.resumes?.tool?.id).toBe('t1')
 })
+
+test("the tasks beside the thread's agent are the ones it started itself", () => {
+  const entries = [
+    call(1, 't1', 'Agent', 'subagent', 'Review the screens'),
+    news(2, { id: 'a1', call: 't1', kind: 'subagent', side: 't1' }),
+    call(3, 'b1', 'Bash', 'execute', 'npm run dev'),
+    news(4, { id: 'bg1', call: 'b1', kind: 'background' }),
+    // What the subagent started: a subagent of its own, and a command it left in the background.
+    entry(5, 'tool_call', 'Agent {}', {
+      side: 't1',
+      tool: { id: 't2', name: 'Agent', kind: 'subagent', subject: 'Critique', detail: null, subagent: null, questions: [] },
+    }),
+    news(6, { id: 'a2', call: 't2', kind: 'subagent', side: 't2' }, 't1'),
+    news(7, { id: 'bg2', call: 'b2', kind: 'background' }, 't1'),
+    entry(8, 'assistant', 'Looking.', { side: 't2' }),
+  ]
+  const tasks = tasksOf(taskEntries(entries))
+  expect(running(tasks).map((task) => task.call)).toEqual(['t1', 'b1'])
+  expect(tasks.byCall.get('t2')).toMatchObject({ status: 'running', inside: 't1', side: 't2' })
+  expect(tasks.byCall.get('b2')).toMatchObject({ status: 'running', inside: 't1' })
+  expect(tasks.byCall.get('t1')?.inside).toBeNull()
+
+  // The subagent ended and its command runs on: still its own, in its card.
+  const outlived = tasksOf(taskEntries([...entries, news(9, { id: 'a1', call: 't1', status: 'completed' })]))
+  expect(running(outlived).map((task) => task.call)).toEqual(['b1'])
+  expect(outlived.byCall.get('b2')).toMatchObject({ status: 'running', inside: 't1' })
+
+  const ended = tasksOf(taskEntries([...entries, news(9, { id: 'a2', call: 't2', status: 'completed' }, 't1')]))
+  expect(ended.byCall.get('t2')).toMatchObject({ status: 'completed', ended_ms: 9000 })
+})
+
+test('news of a task from before the page keeps who started it', () => {
+  const before = [
+    news(2, { id: 'bg2', call: 'b2', kind: 'background' }, 't1'),
+    news(3, { id: 'bg1', call: 'b1', kind: 'background' }),
+  ]
+  expect(running(tasksOf(taskEntries(before))).map((task) => task.call)).toEqual(['b1'])
+})
+
+test('a subagent woken by a message of the agent runs beside it again', () => {
+  const entries = [
+    call(1, 't1', 'Agent', 'subagent', 'Hearth'),
+    news(2, { id: 'kid', call: 't1', kind: 'subagent', side: 't1' }),
+    news(3, { id: 'kid', call: 't1', status: 'completed' }),
+    call(4, 's1', 'SendMessage', 'other', 'Bigger fire'),
+    news(5, { id: 'kid', call: 's1', kind: 'subagent', side: 's1' }),
+  ]
+  expect(running(tasksOf(taskEntries(entries))).map((task) => task.call)).toEqual(['s1'])
+})
+
+test('a call that failed before starting a subagent leaves nothing running', () => {
+  const entries = [
+    call(1, 'f1', 'Task', 'subagent', ''),
+    entry(2, 'tool_result', 'no worktree can be made', { outcome: { call: 'f1', failed: true, exit_code: null, answers: [] } }),
+  ]
+  const tasks = tasksOf(taskEntries(entries))
+  expect(running(tasks)).toEqual([])
+  expect(tasks.byCall.size).toBe(0)
+})

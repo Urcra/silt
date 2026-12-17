@@ -37,6 +37,7 @@ function thread(id: string, overrides: Partial<ThreadSummary> = {}, mine: Partia
     local_only: false,
     workspace: null,
     cloud: null,
+    cloud_agent: null,
     machine: null,
     terminal: false,
     agent_settings: null,

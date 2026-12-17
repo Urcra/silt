@@ -42,6 +42,7 @@ function threadState(
       return { label: 'Stopped', tone: 'danger' }
     case 'working':
     case 'starting':
+      if (thread.cloud_agent === 'codex') return { label: 'Working in Codex Cloud', tone: 'ok' }
       return { label: thread.terminal ? 'Working in a terminal' : 'Working', tone: 'ok' }
   }
   if (inBackground(thread)) return { label: 'In the background', tone: 'ok' }

@@ -16,7 +16,7 @@ import {
   type WorkspaceView,
   type Workspaces as WorkspacesFile,
 } from '../api'
-import type { AskPolicy } from '../api.generated'
+import type { AskPolicy, CloudPolicy } from '../api.generated'
 import { keys, message } from '../query'
 import { PRESET_LABELS, capOf, enginesText, rulesLine, serverLine, within } from '../rules'
 import { serverName } from '../served'
@@ -562,6 +562,13 @@ export function WorkspacesSettings() {
                 theirs={org?.policy.asks}
                 effect={effective.asks ?? {}}
                 onChange={(asks) => changePolicy({ asks })}
+                orgName={org?.org}
+              />
+              <CloudRules
+                mine={workspace.policy.cloud ?? {}}
+                theirs={org?.policy.cloud}
+                effect={effective.cloud ?? {}}
+                onChange={(cloud) => changePolicy({ cloud })}
                 orgName={org?.org}
               />
               <Rule
@@ -1118,6 +1125,190 @@ function AskRules({
         }
         theirs={said(theirs?.further, 'Yes', 'No')}
         effect={effect.further === true ? 'Yes' : 'No: one level'}
+      />
+    </>
+  )
+}
+
+/** The clouds agents may start sessions in (ADR 0217), as the daemon's backends name them. */
+const CLOUDS: { key: string; name: string }[] = [{ key: 'claude', name: 'Claude Code on the web' }]
+/** As `silt_workspace::CLOUD_AT_ONCE` and `CLOUD_PER_HOUR`. */
+const CLOUD_AT_ONCE = 2
+const CLOUD_PER_HOUR = 10
+
+/**
+ * What agents may do with sessions in a vendor's cloud (ADR 0217). Each call asks the person unless they opt the
+ * workspace into unattended calls; an org can only turn things off or cap them.
+ */
+function CloudRules({
+  mine,
+  theirs,
+  effect,
+  onChange,
+  orgName,
+}: {
+  mine: CloudPolicy
+  theirs: CloudPolicy | undefined
+  effect: CloudPolicy
+  onChange: (cloud: CloudPolicy) => void
+  orgName: string | undefined
+}) {
+  const set = (next: Partial<CloudPolicy>) => onChange({ ...mine, ...next })
+  const said = (on: boolean | null | undefined, yes: string, no: string) =>
+    on === undefined || on === null ? '—' : on ? yes : no
+  const off = effect.allowed === false
+  const orgSaysNo = (on: boolean | null | undefined) => (on === false ? `${orgName ?? 'The org'} doesn't allow it` : undefined)
+  const number = (
+    label: string,
+    value: number | null | undefined,
+    fallback: number,
+    most: number,
+    put: (at: number | null) => void,
+  ) => (
+    <input
+      type="number"
+      min={1}
+      max={most}
+      aria-label={label}
+      value={value ?? fallback}
+      onChange={(event) => {
+        const at = Number(event.target.value)
+        if (Number.isInteger(at) && at >= 1 && at <= most) put(at === fallback ? null : at)
+      }}
+      className="h-7 w-14 rounded-sm border border-line bg-bg px-2 font-mono text-xs max-md:min-h-11"
+    />
+  )
+  return (
+    <>
+      <Rule
+        name="Agents starting cloud sessions"
+        mine={
+          <span
+            role="radiogroup"
+            aria-label="agents starting cloud sessions"
+            className="inline-flex self-start overflow-hidden rounded-sm border border-line text-xs"
+          >
+            {[
+              {
+                id: 'never',
+                label: 'Never',
+                on: mine.allowed === false,
+                pick: () => set({ allowed: false }),
+              },
+              {
+                id: 'allowed',
+                label: 'Allowed',
+                on: mine.allowed !== false,
+                pick: () => set({ allowed: null }),
+              },
+            ].map((choice, index) => (
+              <button
+                key={choice.id}
+                type="button"
+                role="radio"
+                aria-checked={choice.on}
+                onClick={choice.pick}
+                className={cx(
+                  'px-2.5 py-1 max-md:min-h-11',
+                  index > 0 && 'border-l border-line',
+                  choice.on ? 'bg-accent-tint text-accent-fg' : 'text-fg-2 hover:bg-surface-2',
+                )}
+              >
+                {choice.label}
+              </button>
+            ))}
+          </span>
+        }
+        theirs={said(theirs?.allowed === false ? false : undefined, 'Allowed', 'Never')}
+        effect={off ? 'Never' : effect.unattended ? 'Allowed, unattended' : 'Allowed, each call asks you'}
+      />
+      <Rule
+        name="Clouds they may start"
+        mine={
+          <span className="flex flex-col gap-1">
+            {CLOUDS.map((cloud) => {
+              const on = !mine.agents || mine.agents.includes(cloud.key)
+              const refused = theirs?.agents && !theirs.agents.includes(cloud.key)
+              return (
+                <label
+                  key={cloud.key}
+                  className="inline-flex items-center gap-2 text-xs"
+                  title={refused ? `${orgName ?? 'The org'} doesn't allow it` : undefined}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={cloud.name}
+                    checked={on && !refused}
+                    disabled={Boolean(refused)}
+                    onChange={(event) => {
+                      const now = new Set(mine.agents ?? CLOUDS.map((each) => each.key))
+                      if (event.target.checked) now.add(cloud.key)
+                      else now.delete(cloud.key)
+                      set({
+                        agents: now.size === CLOUDS.length ? null : [...now],
+                      })
+                    }}
+                    className="accent-[var(--accent)]"
+                  />
+                  {cloud.name}
+                </label>
+              )
+            })}
+          </span>
+        }
+        theirs={theirs?.agents ? <AgentMarks agents={theirs.agents} /> : '—'}
+        effect={off ? '—' : effect.agents ? <AgentMarks agents={effect.agents} /> : 'Any'}
+      />
+      <Rule
+        name="Without asking you"
+        mine={
+          <Toggle
+            label="cloud calls without asking you"
+            on={mine.unattended === true}
+            disabled={theirs?.unattended === false}
+            onChange={(unattended) => set({ unattended: unattended ? true : null })}
+          />
+        }
+        theirs={orgSaysNo(theirs?.unattended) ? 'Never' : '—'}
+        effect={off ? '—' : effect.unattended ? 'Yes, capped and recorded' : 'No: each call asks you'}
+      />
+      <Rule
+        name="Agents of another vendor"
+        mine={
+          <Toggle
+            label="agents of another vendor than the cloud's"
+            on={mine.other_vendors === true}
+            disabled={theirs?.other_vendors === false}
+            onChange={(other_vendors) => set({ other_vendors: other_vendors ? true : null })}
+          />
+        }
+        theirs={orgSaysNo(theirs?.other_vendors) ? 'Never' : '—'}
+        effect={off ? '—' : effect.other_vendors ? 'Any agent' : 'Only the cloud’s own vendor’s'}
+      />
+      <Rule
+        name="Asked agents may start them"
+        mine={
+          <Toggle
+            label="asked agents may start cloud sessions"
+            on={mine.asked === true}
+            disabled={theirs?.asked === false}
+            onChange={(asked) => set({ asked: asked ? true : null })}
+          />
+        }
+        theirs={orgSaysNo(theirs?.asked) ? 'Never' : '—'}
+        effect={off ? '—' : effect.asked ? 'Yes' : 'No'}
+      />
+      <Rule
+        name="Running at once, per thread"
+        mine={number('cloud sessions at once, per thread', mine.at_once, CLOUD_AT_ONCE, 8, (at_once) => set({ at_once }))}
+        theirs={theirs?.at_once ?? '—'}
+        effect={off ? '—' : (effect.at_once ?? CLOUD_AT_ONCE)}
+      />
+      <Rule
+        name="Calls an hour, on this machine"
+        mine={number('cloud calls an hour', mine.per_hour, CLOUD_PER_HOUR, 60, (per_hour) => set({ per_hour }))}
+        theirs={theirs?.per_hour ?? '—'}
+        effect={off ? '—' : (effect.per_hour ?? CLOUD_PER_HOUR)}
       />
     </>
   )

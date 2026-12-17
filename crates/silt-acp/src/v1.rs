@@ -225,7 +225,7 @@ impl ConnectTo<Agent> for V1 {
                             .send_request(
                                 LoadSessionRequest::new(SessionId::new(id.clone()), start.cwd.clone())
                                     .mcp_servers(mcp_servers.clone())
-                                    .meta(crate::session_meta(start.memory.as_deref(), start.instructions.as_deref())),
+                                    .meta(crate::session_meta(&start)),
                             )
                             .block_task()
                             .await;
@@ -261,7 +261,7 @@ impl ConnectTo<Agent> for V1 {
                             .send_request(
                                 NewSessionRequest::new(start.cwd.clone())
                                     .mcp_servers(mcp_servers.clone())
-                                    .meta(crate::session_meta(start.memory.as_deref(), start.instructions.as_deref())),
+                                    .meta(crate::session_meta(&start)),
                             )
                             .block_task()
                             .await
@@ -305,9 +305,15 @@ impl ConnectTo<Agent> for V1 {
                                 match sent.block_task().await {
                                     Ok(response) => {
                                         if let Some(usage) = &response.usage {
+                                            let cache_read = usage.cached_read_tokens.unwrap_or(0);
+                                            let cache_write = usage.cached_write_tokens.unwrap_or(0);
+                                            let reasoning = usage.thought_tokens.unwrap_or(0);
                                             let _ = ended.send(Event::TurnUsage {
                                                 input: usage.input_tokens,
-                                                output: usage.output_tokens,
+                                                output: usage.output_tokens.max(reasoning),
+                                                cache_read,
+                                                cache_write,
+                                                reasoning,
                                             });
                                         }
                                         let _ = ended.send(Event::TurnEnded { reason: stop_reason(response.stop_reason) });

@@ -27,7 +27,13 @@ fn exchange(machine: &Machine, args: &[&str], calls: &[Value]) -> Vec<Value> {
 }
 
 fn servers(machine: &Machine) -> Value {
-    let config = fs::read_to_string(machine.claude_dir.join("mcp-config.json")).expect("Claude got its MCP servers");
+    servers_in(&machine.claude_dir)
+}
+
+/// What the fake Claude was given, kept in its config folder: in Silt's
+/// sandbox, the one it has there of its own (ADR 0215).
+fn servers_in(config: &std::path::Path) -> Value {
+    let config = fs::read_to_string(config.join("mcp-config.json")).expect("Claude got its MCP servers");
     serde_json::from_str::<Value>(&config).expect("json")["mcpServers"].clone()
 }
 
@@ -786,7 +792,7 @@ fn a_sandboxed_run_never_reaches_the_persons_desktop() {
     assert!(laptop.silt(&policy).status.success());
     assert!(laptop.silt(&["daemon", "start"]).status.success());
     laptop.silt(&["claude", "--computer"]);
-    let computer = args(&servers(&laptop)["computer"]);
+    let computer = args(&servers_in(&laptop.silt_home.join("sandbox-sign-ins/claude-code"))["computer"]);
     assert!(!computer.contains(&"--host".to_owned()), "not offered: {computer:?}");
     let after = |flag: &str| computer.iter().skip_while(|arg| *arg != flag).nth(1).cloned().expect(flag);
     let (thread, token) = (after("--thread"), after("--token"));

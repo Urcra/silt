@@ -1,0 +1,2 @@
+- **Codex Cloud threads from the web UI.** On a new thread, **Cloud** now offers Codex beside Claude Code: Silt runs your own `codex exec --cloud`, records the thread from what it prints, and sends follow-ups with `codex exec --cloud resume` from the thread's composer. Its changes come back as the branch the agent pushes ([Cloud sessions](docs/guide/cloud.md), [ADR 0218](docs/adr/0218-codex-cloud-threads-from-the-web-ui.md)).
+  - **This changes the sync protocol** (version 33): update every machine and the server together.

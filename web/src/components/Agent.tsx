@@ -330,11 +330,32 @@ export function SignInCard({ thread, asked, agent }: { thread: string; asked: Si
       </span>
       {!running ? (
         <>
+          {asked.asked_again && asked.methods.length > 0 && (
+            <p className="flex items-start gap-2 rounded-sm bg-accent-tint px-2.5 py-1.5 text-xs text-fg-1">
+              <Icon name="info" className="mt-px h-3.5 w-3.5 shrink-0 text-accent-fg" />
+              <span>
+                Silt used to keep a token for {agent} in the sandbox, and no longer does. It removed that token. Sign in once more
+                and {agent} keeps its own sign-in here.
+              </span>
+            </p>
+          )}
           <p className="text-sm text-fg-1">
-            {asked.methods.length > 0
-              ? `Its own sign-in has expired, or was never made. Signing in runs where ${agent} runs, and then it goes on with what you asked.`
-              : `It lists no way to sign in that Silt can follow; sign it in on the machine it runs on, then start it again.`}
+            {asked.methods.length === 0
+              ? `It lists no way to sign in that Silt can follow; sign it in on the machine it runs on, then start it again.`
+              : asked.sandboxed
+                ? `It runs in this workspace's sandbox, which keeps a sign-in of its own, apart from your ${agent}'s. Signing in opens its own sign-in page. The sign-in stays in the sandbox's folder, and Silt never reads it.`
+                : `Its own sign-in has expired, or was never made. Signing in runs where ${agent} runs, and then it goes on with what you asked.`}
           </p>
+          {asked.sandboxed && asked.methods.length > 0 && (
+            <p className="flex items-start gap-2 rounded-sm bg-warn-tint px-2.5 py-1.5 text-xs text-fg-1">
+              <Icon name="alert" className="mt-px h-3.5 w-3.5 shrink-0 text-warn-fg" />
+              <span>
+                Commands {agent} runs in the sandbox can read this sign-in. To keep it out of the sandbox, give the workspace an
+                API key instead (<code className="font-mono [overflow-wrap:anywhere]">ANTHROPIC_API_KEY</code> in its
+                environment).
+              </span>
+            </p>
+          )}
           <span className="flex flex-wrap gap-1.5">
             {asked.methods.map((method, index) => (
               <Button
@@ -413,6 +434,9 @@ export function SignInCard({ thread, asked, agent }: { thread: string; asked: Si
                 Sign in
               </Button>
             </form>
+          )}
+          {asked.sandboxed && link && (
+            <p className="text-xs text-fg-2">Signs the sandbox in. Your own {agent}'s sign-in is untouched.</p>
           )}
           {link && !running.asks_code && (
             <p role="status" className="flex items-center gap-2 text-xs text-fg-2">

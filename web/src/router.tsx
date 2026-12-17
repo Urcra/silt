@@ -137,6 +137,7 @@ export const router = createRouter({
     moved('/projects/add', 'add'),
     moved('/orgs', 'orgs'),
     moved('/devices', 'devices'),
+    moved('/usage', 'usage'),
     createRoute({
       getParentRoute: () => root,
       path: '/needs-you',
