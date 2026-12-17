@@ -469,10 +469,12 @@ pub enum Event {
         cache_write: u64,
         reasoning: u64,
     },
-    /// How much of its context window the session uses, in tokens.
+    /// How much of its context window the session uses, in tokens, and
+    /// how fast its model writes where the agent says (Silt's own, `local`).
     Context {
         used: u64,
         size: u64,
+        speed: Option<u32>,
     },
     TurnEnded {
         reason: StopReason,
@@ -762,6 +764,13 @@ async fn run(
 const EXITING: std::time::Duration = std::time::Duration::from_millis(200);
 /// How long an agent's end waits for the last of its stderr.
 const STDERR_DRAINED: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The tokens per second an agent tells in a usage update's `_meta`, as
+/// `{"silt": {"tokensPerSecond": n}}`.
+pub(crate) fn speed_of(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<u32> {
+    let speed = meta?.get("silt")?.get("tokensPerSecond")?.as_u64()?;
+    u32::try_from(speed).ok().filter(|speed| *speed > 0)
+}
 
 #[cfg(test)]
 mod tests {

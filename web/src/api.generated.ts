@@ -555,7 +555,11 @@ code_sent: boolean,
  */
 tail: string, };
 
-export type ContextUse = { used: number, size: number, };
+export type ContextUse = { used: number, size: number, 
+/**
+ * Tokens the model writes per second, where its agent says.
+ */
+speed?: number | null, };
 
 export type QuestionFieldAsked = { 
 /**
@@ -3838,6 +3842,20 @@ key_env: boolean, offline: boolean,
  * Each workspace's own choices, and what its rules refuse.
  */
 workspaces: Array<WorkspaceVoice>, };
+
+export type WebSearch = "off" | "duckduckgo" | "searxng" | "brave" | "tavily";
+
+export type LocalWebSettings = { search: WebSearch, 
+/**
+ * The SearXNG instance's address, when that's the provider.
+ */
+searxng_url?: string | null, };
+
+export type LocalWebSettingsView = { settings: LocalWebSettings, 
+/**
+ * The search APIs whose keys are kept, by provider.
+ */
+keys: { [key in string]: KeptKey }, };
 
 export type KeptKey = { tail: string, 
 /**

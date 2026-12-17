@@ -1,0 +1,1 @@
+- While Silt's own agent works, the status line shows how fast its model writes, beside how much of the context it uses, and its compactions show in the thread as other agents' do. When a conversation no longer fits the model's context even after summarizing, it says so and where to give the model more ([Local models](docs/guide/local-models.md#silts-own-agent)).

@@ -236,6 +236,17 @@ pub enum Request {
     SetVoiceSettings {
         settings: VoiceSettings,
     },
+    /// What Silt's own agent searches the web with (ADR 0229).
+    LocalWebSettings,
+    SetLocalWebSettings {
+        settings: LocalWebSettings,
+    },
+    /// Keeps a search API's key for Silt's own agent, or forgets it.
+    SetLocalWebKey {
+        provider: WebSearch,
+        #[serde(default)]
+        key: Option<String>,
+    },
     /// Keeps Scribe's key for the machine, or a workspace, or forgets it.
     /// The web UI checks it with ElevenLabs first.
     SetVoiceKey {
@@ -3228,6 +3239,57 @@ impl DictationPlan {
     }
 }
 
+/// Where Silt's own agent searches the web (ADR 0229).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearch {
+    Off,
+    /// DuckDuckGo, which needs no key.
+    #[default]
+    Duckduckgo,
+    /// A SearXNG instance the person runs.
+    Searxng,
+    Brave,
+    Tavily,
+}
+
+impl WebSearch {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Duckduckgo => "duckduckgo",
+            Self::Searxng => "searxng",
+            Self::Brave => "brave",
+            Self::Tavily => "tavily",
+        }
+    }
+
+    pub fn needs_key(self) -> bool {
+        matches!(self, Self::Brave | Self::Tavily)
+    }
+}
+
+/// This machine's web search for Silt's own agent, in Settings › Local
+/// models. A Local only workspace's runs search nowhere whatever it says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LocalWebSettings {
+    #[serde(default)]
+    pub search: WebSearch,
+    /// The SearXNG instance's address, when that's the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searxng_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct LocalWebSettingsView {
+    pub settings: LocalWebSettings,
+    /// The search APIs whose keys are kept, by provider.
+    pub keys: std::collections::BTreeMap<String, KeptKey>,
+}
+
 /// This machine's dictation, in Settings › Dictation (ADR 0168).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -4117,6 +4179,9 @@ pub struct ContextUse {
     pub used: u64,
     #[cfg_attr(test, ts(type = "number"))]
     pub size: u64,
+    /// Tokens the model writes per second, where its agent says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4797,6 +4862,9 @@ mod tests {
             DictationPlan::decl(&config),
             VoiceSettings::decl(&config),
             VoiceSettingsView::decl(&config),
+            WebSearch::decl(&config),
+            LocalWebSettings::decl(&config),
+            LocalWebSettingsView::decl(&config),
             KeptKey::decl(&config),
             WorkspaceVoice::decl(&config),
             VoiceWhere::decl(&config),

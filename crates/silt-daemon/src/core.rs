@@ -2173,6 +2173,14 @@ impl Core {
                 to_response(crate::dictation::set_settings(&self.data_dir, settings).map(|()| "dictation settings saved"))
             }
             Request::SetVoiceKey { workspace, key } => to_response(self.set_voice_key(workspace.as_deref(), key.as_deref())),
+            Request::LocalWebSettings => Response::ok(crate::local_web::view(&self.data_dir)),
+            Request::SetLocalWebSettings { settings } => {
+                to_response(crate::local_web::set_settings(&self.data_dir, settings).map(|()| "web search settings saved"))
+            }
+            Request::SetLocalWebKey { provider, key } => {
+                let key = key.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty());
+                to_response(crate::local_web::set_key(&self.data_dir, provider, key.as_deref()))
+            }
             Request::DictationPlan { thread, workspace, take: _ } => {
                 to_response(self.dictation_plan(thread.as_deref(), workspace.as_deref()))
             }

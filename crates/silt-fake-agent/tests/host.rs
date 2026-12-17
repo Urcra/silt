@@ -87,7 +87,7 @@ async fn a_session_streams_asks_permission_and_loads_again() {
     let mut used = None;
     loop {
         match next(&mut events).await {
-            Event::Context { used, size } => context = Some((used, size)),
+            Event::Context { used, size, .. } => context = Some((used, size)),
             Event::TurnUsage { input, output, .. } => used = Some((input, output)),
             Event::Permission(permission) => {
                 assert_eq!(permission.title, "Edit src/main.rs");
