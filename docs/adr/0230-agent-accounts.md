@@ -21,7 +21,7 @@ ADR 0065 gave each workspace an `env` for its agents, and the guide suggests set
 - The name is a short lowercase slug, checked as an id, since it becomes part of a folder name and an argument. The label is free text, shown in the UI.
 - The colour tints the agent's icon wherever the account shows: one of a few muted hues, each with a lighter shade for the dark theme. A new account takes the colour of the person's other accounts with the same name, so all of `acme` match. A `default` account keeps the plain icon.
 - A home is either one Silt makes and manages (the default), or a folder the person names, such as an existing `~/.config/work/claude`.
-- An account may instead sign in with a key: a `silt credential` holding the agent's model API key (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and the rest). Its home still holds the agent's settings and transcripts.
+- An account may instead sign in with a model API key, kept in the OS keyring under the account's name or printed by a command the person gives, such as `op read op://work/gemini/key`. A run gets it in the agent's own variable (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and the rest), which Silt's sandbox already hands its gateway. Its home, where the agent takes one, still holds the agent's settings and transcripts.
 - **Every agent has a `default` account**: the agent's own folder in the person's home, as today (`~/.claude`, `~/.gemini`), or wherever the process's variables point it. Someone with one account per agent never sees accounts, and nothing about them changes.
 
 **Each adapter says how an account's home reaches its agent.**
@@ -33,10 +33,10 @@ ADR 0065 gave each workspace an `env` for its agents, and the guide suggests set
 | GitHub Copilot | `COPILOT_HOME` | the keyring, under the login `config.json` names, so two logins stay apart |
 | Gemini CLI | `GEMINI_CLI_HOME` (the folder holding `.gemini`) | `.gemini/oauth_creds.json` |
 | Antigravity | the `.gemini` its `--gemini_dir` overlay links to, in place of `$HOME/.gemini` | a file where there's no keyring, as on Linux and WSL; with one, to be checked |
-| OpenCode | none | `~/.local/share/opencode/auth.json`, which moves only with every tool's data folder |
+| OpenCode | none: its accounts sign in with a key | `~/.local/share/opencode/auth.json`, which moves only with every tool's data folder |
 
 - Each adapter's discovery, restore, import, memory, MCP configuration and settings paths read every account's home, not just the process's. Claude Code's, Codex's, Copilot's and Qudiks' already read every workspace's. Gemini CLI's and Antigravity's read only the process's home today, and so do the hook-less paths of OpenCode.
-- **An adapter says whether an account's home keeps its sign-in apart.** Where it can't, as for OpenCode, or hasn't been checked, as for Antigravity with a keyring, a second account signs in with a key, or shows on its row that its sign-in may be shared with the agent's other accounts on this machine. An issue labelled `needs-real-hardware` checks Antigravity with a keyring.
+- **An adapter says whether an account's home keeps its sign-in apart.** Where it can't, as for OpenCode, a second account signs in with a key. Antigravity keeps its sign-in in `.gemini/antigravity-cli/antigravity-oauth-token` where there's no keyring, as on Linux and WSL; where there is one it may keep it there instead. So an Antigravity account counts as apart once that file is in its own home, and until then its row says its sign-in may be shared with the agent's other accounts on this machine.
 
 **Workspace rules and defaults name accounts.**
 - **An account is allowed in every workspace until a workspace's rules say otherwise.** Adding one asks nothing about workspaces. Restricting it is the workspace's job, in its rules, as for agents.
@@ -62,15 +62,16 @@ An account the rules don't allow is refused, with the rule's reason, just as an 
 **What the sandbox gives the agent.** In Silt's sandbox, the account's home is the agent's own folder. An isolated workspace also hides every other account's home, as it already hides other workspaces' folders.
 
 **Everything that went by agent goes by account.**
-- **Sign-in** from the web UI or `silt account sign-in agy:acme` runs the agent's own sign-in with that account's home. Today a sign-in from the web UI gets none of the workspace's `env`. A sandboxed agent's own sign-in folder (`sandbox-sign-ins/<agent>`) becomes one per account.
-- **Plan usage** is cached per account, as it's already cached per home. The composer shows the usage of the account the thread runs on, and New thread the usage of the account it would start. Copilot's usage reads one GitHub token for the whole machine, so it shows for its `default` account only, until it can read each login's.
+- **Sign-in** from a thread's card or `silt account sign-in agy:acme` runs the agent's own sign-in with that account's home. Today a sign-in from the web UI gets none of the workspace's `env`. A sandboxed agent's own sign-in folder (`sandbox-sign-ins/<agent>`) becomes one per account.
+- **Settings signs an account in without a thread.** Silt remembers the ways each agent offered to sign in when one last asked, in any thread, and runs a terminal one for the account in a pseudo-terminal, as a thread's card does, showing its link and code in the account's row. Claude Code's is known before it ever asks. An agent Silt hasn't seen ask yet, or that signs in only by itself, signs in once in a thread on that account.
+- **Plan usage** is cached per account, as it's already cached per home. The composer shows the usage of the account the thread runs on, and New thread the usage of the account it would start. Copilot's usage for an account reads the GitHub token of the login its own `config.json` names, from the keyring where Copilot keeps it, and never the machine's.
 - **Memory** stays the person's (ADR 0137). The shared project store stays in the workspace's default Claude Code account, whichever account a run uses, so it's where it was before accounts.
 - **Auto's judge** may be an account (`agy:acme`). A bare agent picks its account by the same steps as an ask, below.
 
 **Asks name accounts too** (ADR 0120). An asked agent runs in a thread forked from its caller's, so in the caller's workspace, and nobody is there to pick an account or sign in:
 - **`silt_askable` lists accounts.** Each account both the Agents rule and "Agents they may ask" allow gets an entry of its own, `agy:acme`, named "Google Antigravity · Acme". An agent with one such account keeps its bare id, so an agent in a workspace with one account each sees the list it sees today. Today `silt_askable` filters by "Agents they may ask" alone and `silt_ask` checks both rules; with accounts both check both.
 - **An ask's account comes from its caller.** `silt_ask` with a bare agent takes, in order: the account of that agent named the same as the caller's own (`claude:acme` for a thread on `agy:acme`); else the steps any start takes. An ask from work therefore stays on work's accounts, even where a workspace allows both. Naming an account (`agy:default`) picks that one, if the rules allow it.
-- **Models and effort levels are the account's.** Plans differ (a Max plan, a company's key), so each account keeps its own list of what it last offered, and `silt_askable` shows that account's.
+- **Models and effort levels are the account's.** Plans differ (a Max plan, a company's key), so what an account offered when it last ran is kept apart from its agent's, the picker offers that account's, and `silt_askable` shows that account's.
 - **An account that isn't signed in is refused, not signed in.** `silt_askable` marks it, and `silt_ask` refuses with the command that signs it in, so the asking agent can tell the person or ask another account.
 - **The asked thread records its account**, as any session does. A follow-up (`to`) goes on the same account, the ask's card shows its tinted icon, and its usage counts against that account's plan.
 - "Agents they may ask" lists accounts as chips of their own, as the Agents rule does.
@@ -78,7 +79,7 @@ An account the rules don't allow is refused, with the rule's reason, just as an 
 **Existing agent homes become accounts.** When Silt first starts with this, each home variable in a workspace's `env` becomes an account, named after the workspace and pointing at the same folder. That account becomes the workspace's default for its agent, and the variable leaves the `env`. Other variables stay in `env`.
 
 **The commands:**
-- `silt account add agy:acme --label Acme [--colour slate] [--home <folder>] [--credential <name>]`;
+- `silt account add agy:acme --label Acme [--colour slate] [--home <folder>] [--key | --key-command <command>] [--key-variable <name>]`, and `silt account key agy:acme` for a new key;
 - `silt account list`, `silt account sign-in agy:acme`, `silt account remove agy:acme`;
 - `silt <agent> --account <name>`;
 - `silt workspace account <workspace> <agent>:<name>`, to set a workspace's default account.

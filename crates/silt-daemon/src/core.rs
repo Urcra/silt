@@ -180,6 +180,13 @@ pub enum Event {
         run: u64,
         event: crate::acp::AcpEvent,
     },
+    /// What an account's sign-in run without a thread printed, or that it
+    /// ended (ADR 0230).
+    AccountLogin {
+        account: String,
+        token: u64,
+        event: silt_agents::sign_in::LoginEvent,
+    },
     /// What a judge of Auto's check answered (ADR 0132).
     Judged(Box<crate::judges::Judged>),
     /// Clean HTTP fetch completed off-core for a Deep Research run (ADR 0164).
@@ -378,6 +385,8 @@ pub struct Core {
     pub(crate) pull_paused: HashMap<FamilyId, (Instant, Duration)>,
     /// Agents the web UI started, by thread.
     pub(crate) acp: HashMap<ThreadId, crate::acp::AcpRun>,
+    /// Accounts' sign-ins run without a thread, by account (ADR 0230).
+    pub(crate) account_sign_ins: HashMap<String, crate::acp::AccountSignIn>,
     pub(crate) events: mpsc::UnboundedSender<Event>,
     /// The web UI's requests that only read what a page shows.
     pub(crate) views: Views,
@@ -1158,6 +1167,7 @@ impl Core {
             cloud_turns: crate::cloud::CloudTurns::default(),
             pull_paused: HashMap::new(),
             acp: HashMap::new(),
+            account_sign_ins: HashMap::new(),
             events,
             data_dir: data_dir.to_owned(),
             remotes: remote::load_sign_ins(data_dir).into_iter().map(Remote::new).collect(),
@@ -2532,6 +2542,16 @@ impl Core {
             Request::SetWorkspaces { workspaces } => to_response(self.set_workspaces(workspaces).map(|()| "workspaces saved")),
             Request::Accounts => to_response(Ok::<_, CoreError>(self.accounts_view())),
             Request::SetAccounts { accounts } => to_response(self.set_accounts(accounts).map(|()| "accounts saved")),
+            Request::SetAccountKey { account, secret } => to_response(
+                silt_workspace::AgentKey::new(&account)
+                    .account()
+                    .ok_or_else(|| CoreError::Invalid(format!("name the account as <agent>:<name>, not {account}")))
+                    .and_then(|_| crate::accounts::set_key(&silt_workspace::AgentKey::new(&account), secret.as_deref()))
+                    .map(|()| "key kept"),
+            ),
+            Request::AccountSignIn { account, method } => to_response(self.account_sign_in(&account, method.as_deref()).await),
+            Request::AccountSignInCode { account, code } => to_response(self.account_sign_in_code(&account, &code)),
+            Request::AccountSignInCancel { account } => to_response(self.account_sign_in_cancel(&account)),
             Request::AssignProject { repo, workspace } => match workspace.map(silt_workspace::WorkspaceId::new).transpose() {
                 Ok(workspace) => to_response(self.assign_project(&repo, workspace).await),
                 Err(error) => Response::error(error),

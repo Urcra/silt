@@ -31,6 +31,7 @@ mod sign_in;
 mod transcript;
 
 pub(crate) use lifecycle::without_urls;
+pub(crate) use sign_in::AccountSignIn;
 
 /// Outcome of [`Core::prepare_thread_prompt`]: either delivered to a running
 /// agent or ready to restart the thread's stopped agent via `start_agent`.
@@ -657,6 +658,7 @@ impl Core {
             seen_ms: 0,
             presents_plans: false,
             commands: Vec::new(),
+            sign_in: Vec::new(),
         }
     }
 
@@ -718,6 +720,7 @@ impl Core {
             agents: installed
                 .into_iter()
                 .map(|agent| {
+                    let accounts = account_offers(&seen, &agent.id);
                     let offered =
                         if agent.id == registry::LOCAL_AGENT { Some(self.local_offer()) } else { seen.remove(&agent.id) };
                     let Seen { modes, mut settings, takes, commands, .. } = offered.unwrap_or_else(|| {
@@ -728,6 +731,7 @@ impl Core {
                             seen_ms: 0,
                             presents_plans: false,
                             commands: Vec::new(),
+                            sign_in: Vec::new(),
                         })
                     });
                     if silt_workspace::agent_key(&agent.id).as_str() == "claude" {
@@ -748,6 +752,7 @@ impl Core {
                         takes_images: takes.map(|takes| takes.images),
                         takes_files: takes.map(|takes| takes.files),
                         commands,
+                        accounts,
                     }
                 })
                 .collect(),
@@ -768,6 +773,7 @@ impl Core {
             seen_ms: now_ms(),
             presents_plans: false,
             commands: Vec::new(),
+            sign_in: Vec::new(),
         };
         self.keep_seen(agent, seen);
         self.announce(crate::protocol::BusEvent::Agents);
@@ -780,6 +786,9 @@ impl Core {
             kept.presents_plans |= old.presents_plans;
             if kept.commands.is_empty() {
                 kept.commands.clone_from(&old.commands);
+            }
+            if kept.sign_in.is_empty() {
+                kept.sign_in.clone_from(&old.sign_in);
             }
         }
         seen.insert(agent, kept);
@@ -804,8 +813,10 @@ impl Core {
             seen_ms: now_ms(),
             presents_plans: run.presents_plans,
             commands: run.commands.iter().map(Into::into).collect(),
+            sign_in: Vec::new(),
         };
-        self.keep_seen(run.info.id.clone(), seen);
+        // An account's plan may offer other models than another's (ADR 0230).
+        self.keep_seen(seen_key(&run.info.id, &run.account), seen);
     }
 
     /// Starts `agent` in the thread's checkout, making one from a known
@@ -3426,6 +3437,10 @@ struct Seen {
     presents_plans: bool,
     #[serde(default)]
     commands: Vec<crate::protocol::AgentCommand>,
+    /// The ways it last offered to sign in, so an account can sign in
+    /// without a thread (ADR 0230).
+    #[serde(default)]
+    sign_in: Vec<silt_acp::SignInMethod>,
 }
 
 /// Whether a setting is the agent's model: tagged so, or, untagged, called so.
@@ -3676,6 +3691,35 @@ async fn ask_agent(
 /// ExitPlanMode does in its input.
 fn plan_put<'run>(run: &'run AcpRun, tool_call: &str) -> Option<&'run str> {
     run.tool_said.get(tool_call).and_then(|(_, input)| input.as_ref()?.get("plan")?.as_str())
+}
+
+/// What an agent offered is kept by its id, and an account's other than
+/// its `default` by its id and account.
+fn seen_key(agent: &str, account: &silt_workspace::AccountName) -> String {
+    if account.is_default() { agent.to_owned() } else { format!("{agent}@{account}") }
+}
+
+/// What each of an agent's accounts other than its `default` offered when
+/// it last ran here.
+fn account_offers(
+    seen: &HashMap<String, Seen>,
+    agent: &str,
+) -> std::collections::BTreeMap<String, crate::protocol::AccountOffer> {
+    let prefix = format!("{agent}@");
+    seen.iter()
+        .filter_map(|(key, seen)| {
+            let account = key.strip_prefix(&prefix)?;
+            Some((
+                account.to_owned(),
+                crate::protocol::AccountOffer { modes: seen.modes.clone(), settings: seen.settings.clone() },
+            ))
+        })
+        .collect()
+}
+
+/// The ways `agent` last offered to sign in, as seen here.
+pub(crate) fn seen_sign_in(data_dir: &Path, agent: &str) -> Vec<silt_acp::SignInMethod> {
+    read_seen(data_dir).remove(agent).map(|seen| seen.sign_in).unwrap_or_default()
 }
 
 fn read_seen(data_dir: &Path) -> HashMap<String, Seen> {

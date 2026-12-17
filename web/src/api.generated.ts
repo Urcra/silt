@@ -271,7 +271,12 @@ takes_files: boolean | null,
 /**
  * The commands it offered when it last ran here.
  */
-commands: Array<AgentCommand>, };
+commands: Array<AgentCommand>, 
+/**
+ * What each of its accounts other than its `default` offered when it
+ * last ran here, by account (ADR 0230).
+ */
+accounts: { [key in string]: AccountOffer }, };
 
 export type AskView = { id: string, 
 /**
@@ -3186,14 +3191,20 @@ left?: LeftOrg | null, };
 
 export type AccountsView = { accounts: Array<AccountView>, 
 /**
- * The agents that can take an account's home, by rules key, with their
- * names: those an account can be added for.
+ * The agents an account can be added for, by rules key, with their
+ * names.
  */
 agents: Array<[string, string]>, 
+/**
+ * Those of them whose accounts can only sign in with a key.
+ */
+key_only: Array<string>, 
 /**
  * Why `accounts.json` can't be read, when it can't.
  */
 error: string | null, };
+
+export type AccountOffer = { modes: AgentModes | null, settings: Array<AgentSetting>, };
 
 export type AccountView = { 
 /**
@@ -3221,7 +3232,16 @@ apart: string,
 /**
  * The workspaces it's the default in, and those whose rules refuse it.
  */
-default_in: Array<string>, refused_in: Array<string>, };
+default_in: Array<string>, refused_in: Array<string>, 
+/**
+ * Where its key is, for one that signs in with a key: `keyring` or
+ * `command`.
+ */
+api_key: string | null, 
+/**
+ * The sign-in open for it, run without a thread.
+ */
+sign_in: SignInAsked | null, };
 
 export type Account = { agent: AgentKey, name: AccountName, label: string, colour?: Colour | null, 
 /**
@@ -3229,10 +3249,9 @@ export type Account = { agent: AgentKey, name: AccountName, label: string, colou
  */
 home?: string | null, 
 /**
- * The `silt credential` holding the agent's model API key, when it
- * signs in with one rather than in its home.
+ * Its model API key, when it signs in with one rather than in its home.
  */
-credential?: string | null, };
+api_key?: ApiKey | null, };
 
 export type Accounts = { accounts: Array<Account>, };
 

@@ -1813,6 +1813,28 @@ pub enum Request {
     SetAccounts {
         accounts: silt_workspace::Accounts,
     },
+    /// Keeps `secret` in the keyring as account `account`'s key (`agy:acme`),
+    /// or forgets it.
+    SetAccountKey {
+        account: String,
+        secret: Option<String>,
+    },
+    /// Opens a sign-in for account `account` (`agy:acme`) without a thread:
+    /// with `method`, runs it; else offers the ways to sign in, or runs the
+    /// only one.
+    AccountSignIn {
+        account: String,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    /// Types a code from the sign-in's page into account `account`'s sign-in.
+    AccountSignInCode {
+        account: String,
+        code: String,
+    },
+    AccountSignInCancel {
+        account: String,
+    },
     /// Puts the project `repo` in a workspace, or back under the match rules
     /// with none.
     AssignProject {
@@ -4037,9 +4059,11 @@ pub struct Askable {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AccountsView {
     pub accounts: Vec<AccountView>,
-    /// The agents that can take an account's home, by rules key, with their
-    /// names: those an account can be added for.
+    /// The agents an account can be added for, by rules key, with their
+    /// names.
     pub agents: Vec<(String, String)>,
+    /// Those of them whose accounts can only sign in with a key.
+    pub key_only: Vec<String>,
     /// Why `accounts.json` can't be read, when it can't.
     pub error: Option<String>,
 }
@@ -4066,6 +4090,11 @@ pub struct AccountView {
     /// The workspaces it's the default in, and those whose rules refuse it.
     pub default_in: Vec<String>,
     pub refused_in: Vec<String>,
+    /// Where its key is, for one that signs in with a key: `keyring` or
+    /// `command`.
+    pub api_key: Option<String>,
+    /// The sign-in open for it, run without a thread.
+    pub sign_in: Option<silt_proto::SignInAsked>,
 }
 
 /// The workspaces on this machine (ADR 0065).
@@ -4308,6 +4337,18 @@ pub struct AgentChoice {
     /// The commands it offered when it last ran here.
     #[serde(default)]
     pub commands: Vec<AgentCommand>,
+    /// What each of its accounts other than its `default` offered when it
+    /// last ran here, by account (ADR 0230).
+    #[serde(default)]
+    pub accounts: std::collections::BTreeMap<String, AccountOffer>,
+}
+
+/// An account's modes and settings, as it last listed them here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AccountOffer {
+    pub modes: Option<AgentModes>,
+    pub settings: Vec<AgentSetting>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4882,6 +4923,7 @@ mod tests {
             WorkspaceProject::decl(&config),
             silt_workspace::Workspace::decl(&config),
             AccountsView::decl(&config),
+            AccountOffer::decl(&config),
             AccountView::decl(&config),
             silt_workspace::Account::decl(&config),
             silt_workspace::Accounts::decl(&config),

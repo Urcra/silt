@@ -587,6 +587,12 @@ pub trait Agent: Send + Sync {
     fn account_env(&self, _home: &Path) -> Vec<(&'static str, PathBuf)> {
         Vec::new()
     }
+    /// The files in its homes its sign-in is kept in, to tell whether an
+    /// account is signed in (ADR 0230); those [`Agent::sign_in`] hides from
+    /// the sandbox unless it keeps one the sandbox needs.
+    fn sign_in_kept(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        self.sign_in(home, env)
+    }
     /// Whether two accounts' homes keep its sign-ins apart (ADR 0230).
     fn sign_in_apart(&self) -> SignInApart {
         if self.account_env(Path::new("")).is_empty() { SignInApart::No } else { SignInApart::Yes }

@@ -67,9 +67,12 @@ fn a_work_workspace_runs_its_agent_on_its_own_account_and_the_thread_says_which(
         .clone();
     assert!(
         common::eventually(|| {
-            laptop.web("GET", "/api/threads", None).as_array().into_iter().flatten().any(|thread| {
-                thread["id"] == work_thread["id"] && thread["account"] == "acme"
-            })
+            laptop
+                .web("GET", "/api/threads", None)
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|thread| thread["id"] == work_thread["id"] && thread["account"] == "acme")
         }),
         "the thread records its account: {}",
         laptop.web("GET", "/api/threads", None)

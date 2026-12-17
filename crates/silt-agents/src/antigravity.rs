@@ -599,6 +599,12 @@ impl Agent for Antigravity {
         vec![(HOME_VARIABLE, home.to_owned())]
     }
 
+    /// Where there's no keyring, as on Linux and WSL, agy keeps its sign-in
+    /// in a file; the sandbox still needs it, so it isn't one hidden there.
+    fn sign_in_kept(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        vec![app_dir(&crate::home_from(home, env, HOME_VARIABLE, "").join(".gemini")).join("antigravity-oauth-token")]
+    }
+
     /// agy may keep its sign-in in the OS keyring where there is one, which
     /// two accounts' homes wouldn't keep apart; on Linux and WSL without a
     /// keyring it's a file in `.gemini`.

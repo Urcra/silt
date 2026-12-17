@@ -112,10 +112,37 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(type = "string | null"))]
     pub home: Option<PathBuf>,
-    /// The `silt credential` holding the agent's model API key, when it
-    /// signs in with one rather than in its home.
+    /// Its model API key, when it signs in with one rather than in its home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential: Option<String>,
+    pub api_key: Option<ApiKey>,
+}
+
+/// Where an account's model API key is (ADR 0230); the run gets it in the
+/// agent's own variable, `variable` or the first its agent reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ApiKey {
+    /// In the OS keyring, under the account's name.
+    Keyring {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variable: Option<String>,
+    },
+    /// What a command prints, run on this machine outside every sandbox,
+    /// such as `op read op://work/gemini/key`.
+    Command {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variable: Option<String>,
+    },
+}
+
+impl ApiKey {
+    pub fn variable(&self) -> Option<&str> {
+        match self {
+            Self::Keyring { variable } | Self::Command { variable, .. } => variable.as_deref(),
+        }
+    }
 }
 
 impl Account {
@@ -325,7 +352,7 @@ pub fn adopt_homes(
                     label: workspace.name.clone(),
                     colour: accounts.colour_for(&name),
                     home: Some(home.clone()),
-                    credential: None,
+                    api_key: None,
                 });
                 name
             });
@@ -413,7 +440,7 @@ mod tests {
             label: account.to_owned(),
             colour: None,
             home: None,
-            credential: None,
+            api_key: None,
         }
     }
 

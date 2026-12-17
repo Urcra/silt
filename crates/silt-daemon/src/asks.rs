@@ -150,6 +150,12 @@ fn agent_named<'a>(agents: &'a [AgentChoice], named: &str) -> Option<&'a AgentCh
         .or_else(|| agents.iter().find(|agent| agent_key(&agent.id) == key || agent.name.to_ascii_lowercase() == wanted))
 }
 
+/// The settings `account` of `agent` offered when it last ran here, else
+/// the agent's own.
+fn account_settings<'a>(agent: &'a AgentChoice, account: Option<&str>) -> &'a [AgentSetting] {
+    account.and_then(|account| agent.accounts.get(account)).map_or(&agent.settings, |offer| &offer.settings)
+}
+
 fn model_setting(settings: &[AgentSetting]) -> Option<&AgentSetting> {
     settings.iter().find(|setting| setting.category.as_deref() == Some("model") || setting.id == "model")
 }
@@ -277,17 +283,20 @@ impl Core {
         let mut askable = Vec::new();
         for agent in agents {
             let key = agent_key(&agent.id);
-            let model = model_setting(&agent.settings);
-            let effort = effort_setting(&agent.settings);
-            let entry = |id: String, name: String, account: Option<&silt_workspace::Account>| Askable {
-                id,
-                name,
-                account: account.map(|account| account.name.to_string()),
-                signed_in: account.and_then(|account| crate::accounts::signed_in(&self.data_dir, account)),
-                models: model.map(|setting| setting.choices.clone()).unwrap_or_default(),
-                model: model.map(|setting| setting.current.clone()),
-                efforts: effort.map(|setting| setting.choices.clone()).unwrap_or_default(),
-                effort: effort.map(|setting| setting.current.clone()),
+            let entry = |id: String, name: String, account: Option<&silt_workspace::Account>| {
+                // Each account's plan offers its own models (ADR 0230).
+                let settings = account_settings(&agent, account.map(|account| account.name.as_str()));
+                let (model, effort) = (model_setting(settings), effort_setting(settings));
+                Askable {
+                    id,
+                    name,
+                    account: account.map(|account| account.name.to_string()),
+                    signed_in: account.and_then(|account| crate::accounts::signed_in(&self.data_dir, account)),
+                    models: model.map(|setting| setting.choices.clone()).unwrap_or_default(),
+                    model: model.map(|setting| setting.current.clone()),
+                    efforts: effort.map(|setting| setting.choices.clone()).unwrap_or_default(),
+                    effort: effort.map(|setting| setting.current.clone()),
+                }
             };
             let names: Vec<silt_workspace::AccountName> = if crate::accounts::adapter(&key).is_some() {
                 accounts.names_of(&key).into_iter().filter(|name| rules.allows(&key, Some(name))).collect()
@@ -450,13 +459,15 @@ impl Core {
         if !rules.agents.as_ref().is_none_or(|agents| silt_workspace::list_allows(agents, &key, None)) {
             return Err(CoreError::Invalid(format!("this workspace's rules don't allow {}", agent.name)));
         }
+        let (asked_itself, running) = (self.asks.asked_in(caller).is_some(), self.asks.running_of(caller));
+        let refused = |refusal: silt_workspace::AskRefusal| CoreError::Invalid(refusal.to_string());
+        // The agent first, so a refusal names the rule rather than its accounts.
+        rules.asks.check(&key, None, asked_itself, running).map_err(refused)?;
         let account = self.asked_account(caller, &key, &rules, named_account.as_ref())?;
-        rules
-            .asks
-            .check(&key, Some(&account), self.asks.asked_in(caller).is_some(), self.asks.running_of(caller))
-            .map_err(|refusal| CoreError::Invalid(refusal.to_string()))?;
-        let model_choice = model_setting(&agent.settings);
-        let effort_choice = effort_setting(&agent.settings);
+        rules.asks.check(&key, Some(&account), asked_itself, running).map_err(refused)?;
+        let settings = account_settings(&agent, Some(account.as_str()));
+        let model_choice = model_setting(settings);
+        let effort_choice = effort_setting(settings);
         let picked = |wanted: Option<&str>, setting, fallback, what| {
             wanted
                 .map(str::trim)
@@ -954,6 +965,7 @@ mod tests {
             takes_images: None,
             takes_files: None,
             commands: Vec::new(),
+            accounts: Default::default(),
         };
         let agents = [agent("claude-acp", "Claude Agent"), agent("antigravity-acp", "Antigravity")];
         assert_eq!(agent_named(&agents, "antigravity-acp").map(|a| a.name.as_str()), Some("Antigravity"));

@@ -748,6 +748,15 @@ Add one: an agent's account by name, such as `agy:acme`, in a home Silt keeps un
 - `--label <LABEL>`: What the picker shows; its name when unset
 - `--colour <COLOUR>`: Its icon's colour: slate, olive, rust or honey; that of your other accounts by its name when unset
 - `--home <HOME>`: A folder you already have, such as `~/.config/work/claude`, instead of one Silt keeps
+- `--key`: It signs in with a model API key, read now from stdin and kept in the keyring
+- `--key-command <KEY_COMMAND>`: It signs in with the model API key this command prints as each run starts, such as `op read op://work/gemini/key`
+- `--key-variable <KEY_VARIABLE>`: The variable the agent reads the key from; the first it reads when unset, such as `GEMINI_API_KEY`
+
+### `silt account key`
+
+Keep a new model API key for an account that signs in with one, read from stdin
+
+- `<ACCOUNT>`: `<agent>:<name>`
 
 ### `silt account list`
 

@@ -365,6 +365,10 @@ impl Request {
             | Self::RunRules { .. }
             | Self::SetWorkspaces { .. }
             | Self::SetAccounts { .. }
+            | Self::SetAccountKey { .. }
+            | Self::AccountSignIn { .. }
+            | Self::AccountSignInCode { .. }
+            | Self::AccountSignInCancel { .. }
             | Self::Credentials
             | Self::AssignProject { .. }
             | Self::ProjectHome { .. }

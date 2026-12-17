@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use silt_agents::Agent as _;
 use silt_agents::usage::{PlanUsage, Provider, UsageError};
 use tokio::io::AsyncReadExt as _;
 
@@ -50,10 +51,10 @@ impl Usage {
     ) -> Result<AgentUsage, CoreError> {
         let provider = Provider::for_agent(silt_workspace::agent_key(agent).as_str())
             .ok_or_else(|| CoreError::Invalid(format!("Silt doesn't know how to read {agent}'s plan usage")))?;
-        let off = match (provider, account_home) {
-            // Its token is GitHub's for the whole machine, not the account's.
-            (Provider::Copilot, Some(_)) => Some(off.unwrap_or("it reads Copilot's plan for your own account only")),
-            _ => off,
+        // An account's Copilot token is its own login's, never the machine's.
+        let account_token = match (provider, account_home) {
+            (Provider::Copilot, Some(home)) => Some(copilot_token_of(home)),
+            _ => None,
         };
         let home = match account_home {
             Some(home) => provider.of_account(home),
@@ -83,19 +84,28 @@ impl Usage {
             return Ok(usage.clone());
         }
         let last = kept.get(&key).map(|(_, usage)| usage.clone()).filter(|usage| usage.unavailable.is_none());
-        let usage = self.ask(provider, &key.1, last).await;
+        let usage = self.ask(provider, &key.1, last, account_token).await;
         kept.insert(key, (Instant::now(), usage.clone()));
         Ok(usage)
     }
 
-    async fn ask(&self, provider: Provider, home: &Path, last: Option<AgentUsage>) -> AgentUsage {
+    /// `account_token` is an account's own GitHub token, or none where it
+    /// has none; unset for the machine's own sign-in.
+    async fn ask(
+        &self,
+        provider: Provider,
+        home: &Path,
+        last: Option<AgentUsage>,
+        account_token: Option<Option<String>>,
+    ) -> AgentUsage {
         let now = now_ms();
         let asked = match provider {
             Provider::Antigravity => self.ask_antigravity(home, now).await,
             Provider::Claude | Provider::Codex | Provider::Copilot => {
-                let github = match provider {
-                    Provider::Copilot => github_token().await,
-                    Provider::Claude | Provider::Codex | Provider::Antigravity => None,
+                let github = match (provider, account_token) {
+                    (Provider::Copilot, Some(token)) => token,
+                    (Provider::Copilot, None) => github_token().await,
+                    (Provider::Claude | Provider::Codex | Provider::Antigravity, _) => None,
                 };
                 match provider.ask(home, github.as_deref(), now) {
                     Ok(ask) => self
@@ -223,6 +233,17 @@ fn view(provider: Provider, usage: PlanUsage, unavailable: Option<String>, recor
 
 /// The GitHub sign-in Copilot's usage is asked with: the variables and
 /// Copilot editors' sign-in, else GitHub CLI's.
+/// The GitHub token of the login an account's Copilot home names, kept in
+/// the keyring as Copilot keeps it (ADR 0230).
+fn copilot_token_of(home: &Path) -> Option<String> {
+    let user_home = silt_os::home_dir()?;
+    let env = |name: &str| (name == "COPILOT_HOME").then(|| home.to_string_lossy().into_owned());
+    silt_agents::copilot::Copilot
+        .keyring_keys(&user_home, &env)
+        .into_iter()
+        .find_map(|key| key.users.iter().find_map(|user| silt_os::keyring_secret(key.service, user).ok().flatten()))
+}
+
 async fn github_token() -> Option<String> {
     let mut config_dirs: Vec<PathBuf> = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

@@ -68,9 +68,11 @@ pub fn home_variables() -> Vec<(&'static str, AgentKey)> {
         .collect()
 }
 
-/// The variables that put the agent `key` in `name`'s home, its home made
-/// first: none for its `default`, whose home is wherever the process's
-/// variables point it. Every run is told its account, for its hooks.
+/// The variables that put the agent `key` on account `name`, its home made
+/// first: its home's variables, and its key in the agent's own variable for
+/// one that signs in with a key. None for its `default`, whose home is
+/// wherever the process's variables point it. Every run is told its account,
+/// for its hooks.
 pub fn env_for(
     data_dir: &Path,
     accounts: &Accounts,
@@ -84,31 +86,117 @@ pub fn env_for(
     let account = accounts
         .get(&key.agent(), name)
         .ok_or_else(|| CoreError::Invalid(format!("there's no account {}", AgentKey::for_account(key, name))))?;
-    let variables = adapter(key).map(|agent| agent.account_env(&home(data_dir, account))).unwrap_or_default();
-    if variables.is_empty() {
+    let agent = adapter(key).ok_or_else(|| CoreError::Invalid(format!("no agent {key}")))?;
+    let variables = agent.account_env(&home(data_dir, account));
+    if variables.is_empty() && account.api_key.is_none() {
         return Err(CoreError::Invalid(format!("{key} can't run in an account's home; its accounts sign in with a key")));
     }
-    if account.home.is_none() {
+    if account.home.is_none() && !variables.is_empty() {
         std::fs::create_dir_all(home(data_dir, account))?;
     }
-    Ok(variables
-        .into_iter()
-        .map(|(variable, folder)| (variable.to_owned(), folder.to_string_lossy().into_owned()))
-        .chain(std::iter::once(told))
-        .collect())
+    let mut env: Vec<(String, String)> =
+        variables.into_iter().map(|(variable, folder)| (variable.to_owned(), folder.to_string_lossy().into_owned())).collect();
+    if let Some(api_key) = &account.api_key {
+        let variable = api_key
+            .variable()
+            .or_else(|| agent.model_apis().first().map(|api| api.variable))
+            .ok_or_else(|| CoreError::Invalid(format!("{key} reads no API key")))?;
+        env.push((variable.to_owned(), key_of(account, api_key)?));
+    }
+    env.push(told);
+    Ok(env)
 }
 
-/// Whether `account` is signed in here, where its agent keeps its sign-in
-/// in files Silt can see; unknown for one kept in a keyring.
+/// Whether an agent's accounts can run in a home of their own, else only
+/// sign in with a key.
+pub fn takes_home(agent: &dyn Agent) -> bool {
+    !agent.account_env(Path::new("")).is_empty()
+}
+
+/// Whether an agent can have accounts at all: in a home, or with a key.
+pub fn takes_accounts(agent: &dyn Agent) -> bool {
+    takes_home(agent) || !agent.model_apis().is_empty()
+}
+
+/// The keyring name of an account's key.
+fn key_name(account: &AgentKey) -> String {
+    format!("account:{account}")
+}
+
+/// Keeps `secret` in the keyring as the key of the account `account`
+/// (`agy:acme`), or forgets it.
+pub fn set_key(account: &AgentKey, secret: Option<&str>) -> Result<(), CoreError> {
+    silt_os::set_secret(&key_name(account), secret)
+        .map_err(|error| CoreError::Invalid(format!("the keyring refused it: {error}")))
+}
+
+/// An account's key, read now: from the keyring, or what its command prints,
+/// run as the person outside every sandbox.
+fn key_of(account: &Account, api_key: &silt_workspace::ApiKey) -> Result<String, CoreError> {
+    let missing =
+        || CoreError::Invalid(format!("{}'s key isn't here; `silt account key {}` sets it", account.key(), account.key()));
+    match api_key {
+        silt_workspace::ApiKey::Keyring { .. } => silt_os::secret(&key_name(&account.key()))
+            .map_err(CoreError::Invalid)?
+            .filter(|key| !key.is_empty())
+            .ok_or_else(missing),
+        silt_workspace::ApiKey::Command { command, .. } => {
+            let argv: Vec<&str> = command.split_whitespace().collect();
+            let (program, args) = argv.split_first().ok_or_else(missing)?;
+            let output =
+                std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().map_err(|error| {
+                    CoreError::Invalid(format!("couldn't run {program} for {}'s key: {error}", account.key()))
+                })?;
+            let printed = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !output.status.success() || printed.is_empty() {
+                return Err(CoreError::Invalid(format!("`{command}` printed no key for {}", account.key())));
+            }
+            Ok(printed)
+        }
+    }
+}
+
+/// Whether an agent is signed in, from the files its sign-in is kept in:
+/// unknown where it keeps none Silt can see, and, for an agent that may keep
+/// it in the OS keyring instead, where no file is there.
+fn signed_in_by(agent: &dyn Agent, files: &[PathBuf]) -> Option<bool> {
+    if files.is_empty() {
+        return None;
+    }
+    if files.iter().any(|file| file.exists()) {
+        return Some(true);
+    }
+    (agent.sign_in_apart() != silt_agents::SignInApart::Unchecked).then_some(false)
+}
+
+/// The variables an account's home is given in, as a lookup.
+fn account_lookup(agent: &dyn Agent, home: &Path) -> impl Fn(&str) -> Option<String> {
+    let variables: Vec<(&str, PathBuf)> = agent.account_env(home);
+    move |name: &str| {
+        variables.iter().find(|(variable, _)| *variable == name).map(|(_, folder)| folder.to_string_lossy().into_owned())
+    }
+}
+
+/// Whether `account` is signed in here, where Silt can tell.
 pub fn signed_in(data_dir: &Path, account: &Account) -> Option<bool> {
+    if account.api_key.is_some() {
+        return Some(true);
+    }
     let agent = adapter(&account.agent)?;
     let user_home = silt_os::home_dir()?;
-    let variables: Vec<(&str, PathBuf)> = agent.account_env(&home(data_dir, account));
-    let env = |name: &str| {
-        variables.iter().find(|(variable, _)| *variable == name).map(|(_, folder)| folder.to_string_lossy().into_owned())
-    };
-    let files = agent.sign_in(&user_home, &env);
-    (!files.is_empty()).then(|| files.iter().any(|file| file.exists()))
+    let files = agent.sign_in_kept(&user_home, &account_lookup(agent, &home(data_dir, account)));
+    signed_in_by(agent, &files)
+}
+
+/// Whether `account`'s sign-in is kept apart from its agent's others here:
+/// an agent that may keep it in the OS keyring keeps it apart once it's in
+/// the account's own home (ADR 0230).
+pub fn kept_apart(data_dir: &Path, account: &Account) -> silt_agents::SignInApart {
+    let Some(agent) = adapter(&account.agent) else { return silt_agents::SignInApart::No };
+    match agent.sign_in_apart() {
+        silt_agents::SignInApart::Unchecked if signed_in(data_dir, account) == Some(true) => silt_agents::SignInApart::Yes,
+        apart => apart,
+    }
 }
 
 /// Whether `policy`'s Agents rule lets `key` run on `name`.
@@ -154,7 +242,7 @@ impl Core {
         let mut views = Vec::new();
         for agent in silt_agents::AGENTS {
             let key = agent_key(agent.id());
-            if agent.account_env(Path::new("")).is_empty() {
+            if !takes_accounts(agent) {
                 continue;
             }
             let own: Vec<&Account> = accounts.of(&key).collect();
@@ -176,14 +264,14 @@ impl Core {
                     .collect();
                 (default_in, refused_in)
             };
-            let apart = match agent.sign_in_apart() {
+            let apart = |apart: silt_agents::SignInApart| match apart {
                 silt_agents::SignInApart::Yes => "yes",
                 silt_agents::SignInApart::Unchecked => "unchecked",
                 silt_agents::SignInApart::No => "no",
             };
             let default = AccountName::default_account();
             let default_home = agent.homes(&user_home, &|name| std::env::var(name).ok()).into_iter().next().unwrap_or_default();
-            let default_files = agent.sign_in(&user_home, &|name| std::env::var(name).ok());
+            let default_files = agent.sign_in_kept(&user_home, &|name| std::env::var(name).ok());
             let (default_in, refused_in) = used(&default);
             views.push(crate::protocol::AccountView {
                 agent: key.to_string(),
@@ -193,10 +281,12 @@ impl Core {
                 colour: None,
                 home: default_home.to_string_lossy().into_owned(),
                 managed: false,
-                signed_in: (!default_files.is_empty()).then(|| default_files.iter().any(|file| file.exists())),
-                apart: apart.into(),
+                signed_in: signed_in_by(agent, &default_files),
+                apart: apart(agent.sign_in_apart()).into(),
                 default_in,
                 refused_in,
+                api_key: None,
+                sign_in: self.account_sign_in_view(&AgentKey::for_account(&key, &default)),
             });
             for account in own {
                 let (default_in, refused_in) = used(&account.name);
@@ -209,18 +299,28 @@ impl Core {
                     home: home(&self.data_dir, account).to_string_lossy().into_owned(),
                     managed: account.home.is_none(),
                     signed_in: signed_in(&self.data_dir, account),
-                    apart: apart.into(),
+                    apart: apart(kept_apart(&self.data_dir, account)).into(),
                     default_in,
                     refused_in,
+                    api_key: account.api_key.as_ref().map(|api_key| match api_key {
+                        silt_workspace::ApiKey::Keyring { .. } => "keyring".to_owned(),
+                        silt_workspace::ApiKey::Command { .. } => "command".to_owned(),
+                    }),
+                    sign_in: self.account_sign_in_view(&account.key()),
                 });
             }
         }
         let agents = silt_agents::AGENTS
             .into_iter()
-            .filter(|agent| !agent.account_env(Path::new("")).is_empty())
+            .filter(|agent| takes_accounts(*agent))
             .map(|agent| (agent_key(agent.id()).to_string(), agent.display_name().to_owned()))
             .collect();
-        crate::protocol::AccountsView { accounts: views, agents, error }
+        let key_only = silt_agents::AGENTS
+            .into_iter()
+            .filter(|agent| takes_accounts(*agent) && !takes_home(*agent))
+            .map(|agent| agent_key(agent.id()).to_string())
+            .collect();
+        crate::protocol::AccountsView { accounts: views, agents, key_only, error }
     }
 
     /// Replaces the accounts, checked first, and shares their homes with the
@@ -228,9 +328,12 @@ impl Core {
     /// dropped, and the agent picks again there.
     pub(crate) fn set_accounts(&mut self, accounts: Accounts) -> Result<(), CoreError> {
         for account in &accounts.accounts {
-            let agent = adapter(&account.agent).filter(|agent| !agent.account_env(Path::new("")).is_empty());
-            if agent.is_none() {
-                return Err(CoreError::Invalid(format!("{} can't run in an account's home", account.agent)));
+            let agent = adapter(&account.agent).filter(|agent| takes_accounts(*agent));
+            let Some(agent) = agent else {
+                return Err(CoreError::Invalid(format!("{} can't have accounts", account.agent)));
+            };
+            if !takes_home(agent) && account.api_key.is_none() {
+                return Err(CoreError::Invalid(format!("{} can't run in an account's home; give it a key", account.key())));
             }
             if account.label.trim().is_empty() {
                 return Err(CoreError::Invalid(format!("give {} a label", account.key())));
@@ -362,7 +465,7 @@ mod tests {
             label: "Acme".into(),
             colour: None,
             home: None,
-            credential: None,
+            api_key: None,
         }
     }
 
@@ -396,6 +499,43 @@ mod tests {
         let accounts = Accounts { accounts: vec![acme("agy")] };
         save(data.path(), &accounts).expect("saved");
         assert_eq!(load(data.path()), Ok(accounts));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_account_with_a_key_gets_it_in_its_agents_variable_and_opencode_may_have_one() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let mut gemini = acme("agy");
+        gemini.api_key = Some(silt_workspace::ApiKey::Command { command: "echo sk-acme".into(), variable: None });
+        let mut opencode = acme("opencode");
+        opencode.api_key =
+            Some(silt_workspace::ApiKey::Command { command: "echo sk-open".into(), variable: Some("OPENROUTER_API_KEY".into()) });
+        let accounts = Accounts { accounts: vec![gemini, opencode] };
+        let name = AccountName::new("acme").expect("a name");
+        let env = env_for(data.path(), &accounts, &AgentKey::new("agy"), &name).expect("its variables");
+        assert!(env.contains(&("GEMINI_API_KEY".to_owned(), "sk-acme".to_owned())), "{env:?}");
+        let env = env_for(data.path(), &accounts, &AgentKey::new("opencode"), &name).expect("a key alone");
+        assert_eq!(
+            env,
+            vec![("OPENROUTER_API_KEY".to_owned(), "sk-open".to_owned()), (ACCOUNT_VARIABLE.to_owned(), "acme".to_owned())]
+        );
+        let mut silent = acme("claude");
+        silent.api_key = Some(silt_workspace::ApiKey::Command { command: "true".into(), variable: None });
+        let accounts = Accounts { accounts: vec![silent] };
+        assert!(env_for(data.path(), &accounts, &AgentKey::new("claude"), &name).is_err(), "a command that prints nothing");
+    }
+
+    #[test]
+    fn an_antigravity_account_keeps_its_sign_in_apart_once_it_is_in_its_home() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let account = acme("agy");
+        assert_eq!(kept_apart(data.path(), &account), silt_agents::SignInApart::Unchecked);
+        assert_eq!(signed_in(data.path(), &account), None, "agy may keep it in a keyring instead");
+        let app = home(data.path(), &account).join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&app).expect("its folder");
+        std::fs::write(app.join("antigravity-oauth-token"), "x").expect("its sign-in");
+        assert_eq!(kept_apart(data.path(), &account), silt_agents::SignInApart::Yes);
+        assert_eq!(signed_in(data.path(), &account), Some(true));
     }
 
     #[test]
