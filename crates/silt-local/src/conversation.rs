@@ -445,7 +445,8 @@ impl Conversation {
     /// the runs before it were summarized as.
     pub fn summary_request(&self, model: &str, run: &[Message], earlier: Option<&str>) -> Value {
         let mut messages = self.wire(run, Offered::Nothing, false, false);
-        let before = earlier.map(|earlier| format!("What came before these messages, summarized:\n{earlier}\n\n")).unwrap_or_default();
+        let before =
+            earlier.map(|earlier| format!("What came before these messages, summarized:\n{earlier}\n\n")).unwrap_or_default();
         messages.push(json!({"role": "user", "content": format!("{before}{SUMMARIZE}")}));
         json!({"model": model, "messages": messages, "stream": false})
     }

@@ -118,7 +118,9 @@ mod tests {
         assert_eq!(thought.thought.as_deref(), Some("hmm"));
         let usage = piece(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#);
         assert_eq!(usage.usage, Some(Usage { prompt: 10, completion: 3, cached: 0, reasoning: 0, speed: None }));
-        let timed = piece(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3},"timings":{"predicted_per_second":225.6}}"#);
+        let timed = piece(
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3},"timings":{"predicted_per_second":225.6}}"#,
+        );
         assert_eq!(timed.usage.and_then(|usage| usage.speed), Some(226));
         assert!(piece("[DONE]").done);
         assert_eq!(piece("garbage"), Piece::default());

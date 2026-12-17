@@ -153,9 +153,7 @@ impl Servers {
         }
         found
             .iter()
-            .map(|tool| {
-                format!("## {}\n{}\nArguments (JSON Schema): {}", tool.name, tool.description, tool.schema)
-            })
+            .map(|tool| format!("## {}\n{}\nArguments (JSON Schema): {}", tool.name, tool.description, tool.schema))
             .collect::<Vec<_>>()
             .join("\n\n")
     }
@@ -220,8 +218,7 @@ async fn connect(server: &McpServer) -> Result<Client, String> {
                 headers.insert(name, value);
             }
             let client = reqwest::Client::builder().default_headers(headers).build().map_err(|error| error.to_string())?;
-            let config =
-                transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(http.url.clone());
+            let config = transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(http.url.clone());
             ().serve(transport::StreamableHttpClientTransport::with_client(client, config))
                 .await
                 .map_err(|error| error.to_string())
@@ -318,10 +315,8 @@ fn search<'a>(tools: &'a [Tool], query: &str) -> Vec<&'a Tool> {
         .map(|tool| {
             let name = tool.name.to_lowercase();
             let description = tool.description.to_lowercase();
-            let score = words
-                .iter()
-                .map(|word| if name.contains(word) { 3 } else { usize::from(description.contains(word)) })
-                .sum();
+            let score =
+                words.iter().map(|word| if name.contains(word) { 3 } else { usize::from(description.contains(word)) }).sum();
             (score, tool)
         })
         .filter(|(score, _)| *score > 0)

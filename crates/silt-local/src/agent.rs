@@ -11,13 +11,12 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource, ImageContent, Implementation,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, NewSessionRequest,
-    NewSessionResponse,
-    PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    Usage as AcpUsage, UsageUpdate,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind, Usage as AcpUsage, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio};
 use tokio::io::AsyncWriteExt;
@@ -457,7 +456,9 @@ async fn turn(
             {
                 let answer = use_computer(connection, &session, call, computer, *profile, leeway, receiver.clone()).await?;
                 Message::result(&call.id, answer.text).with_images(answer.images)
-            } else if !servers.is_empty() && (call.name == mcp::FIND_TOOLS || call.name == mcp::CALL_TOOL || servers.find(&call.name).is_some()) {
+            } else if !servers.is_empty()
+                && (call.name == mcp::FIND_TOOLS || call.name == mcp::CALL_TOOL || servers.find(&call.name).is_some())
+            {
                 Message::result(&call.id, use_mcp(connection, &session, call, &servers, leeway, receiver.clone()).await?.text)
             } else {
                 Message::result(&call.id, use_tool(connection, &session, call, &cwd, &web, leeway, receiver.clone()).await?.text)
@@ -627,7 +628,8 @@ async fn use_mcp(
     cancel: watch::Receiver<bool>,
 ) -> agent_client_protocol::Result<tools::Outcome> {
     let fail = |why: String| -> agent_client_protocol::Result<tools::Outcome> {
-        let shown = ToolCall::new(call.id.clone(), call.name.clone()).status(ToolCallStatus::Failed).raw_output(serde_json::json!(why));
+        let shown =
+            ToolCall::new(call.id.clone(), call.name.clone()).status(ToolCallStatus::Failed).raw_output(serde_json::json!(why));
         notify(connection, session, SessionUpdate::ToolCall(shown))?;
         Ok(tools::Outcome::failed(why))
     };
