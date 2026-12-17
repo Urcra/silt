@@ -54,6 +54,21 @@ test("the ring fills with the fullest limit and opens on each limit's use", asyn
   expect(screen.getByRole('link', { name: 'See all →' })).toHaveAttribute('href', 'https://claude.ai/settings/usage')
 })
 
+test.each(['qudiks', 'qudiks-acp'])('%s shows the plan from its own provider', async (agent) => {
+  const usage = vi.spyOn(api, 'usage').mockResolvedValue({
+    ...MAX,
+    agent: 'Qudiks',
+    plan: 'Business',
+    limits: [{ name: 'AI credits', used_percent: 12.2, resets_at_ms: null }],
+    page: 'https://github.com/settings/copilot/features',
+  })
+  shown(agent, 'abc')
+  fireEvent.click(await screen.findByRole('button', { name: 'plan usage: 12% of the fullest limit used' }))
+  expect(usage).toHaveBeenCalledWith(agent, 'abc')
+  expect(screen.getByRole('meter', { name: 'AI credits' })).toHaveAttribute('aria-valuenow', '12')
+  expect(screen.getByRole('link', { name: 'See all →' })).toHaveAttribute('href', 'https://github.com/settings/copilot/features')
+})
+
 test('an agent with no plan limits to read shows nothing, and others are never asked', async () => {
   const usage = vi
     .spyOn(api, 'usage')
