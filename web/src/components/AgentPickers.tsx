@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
-import type { AgentChoiceItem, Preset } from '../api'
+import { DEFAULT_ACCOUNT, accountKey, accountsOf, findAccount } from '../accounts'
+import type { AccountView, AccountsView, AgentChoiceItem, Colour, Preset } from '../api'
 import { PRESETS, SILT_AUTO_SAYS, ownModeSays } from '../agentState'
 import { Icon } from '../ui'
 import { AgentMark } from './AgentMark'
@@ -88,40 +89,95 @@ export function PermissionChip({
   )
 }
 
-/** Which agent runs, by its mark; its name is in the tooltip and the list (ADR 0114). */
+/** Where the chip lists an agent's accounts, a choice's id is the agent's and the account's. */
+const ON = '\u0000'
+
+function accountSays(account: AccountView): ReactNode {
+  const says =
+    account.name === DEFAULT_ACCOUNT
+      ? 'Your own sign-in'
+      : account.signed_in === false
+        ? 'Not signed in'
+        : account.signed_in
+          ? 'Signed in'
+          : null
+  return (
+    <>
+      <span className="font-mono text-2xs">{accountKey(account)}</span>
+      {says && ` · ${says}`}
+    </>
+  )
+}
+
+/**
+ * Which agent runs, by its mark; its name is in the tooltip and the list (ADR 0114). An agent with several accounts on
+ * this machine is listed once per account, and the chip's mark takes the colour of the account it runs on (ADR 0230).
+ */
 export function AgentChip({
   value,
+  account,
+  accounts,
   agents,
   onChange,
   refused,
   footer,
   onStop,
+  away,
 }: {
   value: string
+  /** The account it runs or would start on, by name. */
+  account?: string
+  accounts?: AccountsView
+  /** The thread's account, which isn't on this machine: the mark shows it faded until another is chosen. */
+  away?: { agent: string; title: string; colour?: Colour | null }
   agents: { id: string; name: string; description?: string | null }[]
-  onChange: (agent: string) => void
-  refused?: (agent: string) => string | undefined
+  onChange: (agent: string, account?: string) => void
+  refused?: (agent: string, account?: string) => string | undefined
   footer?: string
   /** Where the agent runs, the menu ends with stopping it. */
   onStop?: () => void
 }) {
   const chosen = agents.find((agent) => agent.id === value)
+  const on = findAccount(accounts, value, account ?? DEFAULT_ACCOUNT)
+  const several = (agent: string) => accountsOf(accounts, agent).length > 1
   return (
     <ChipMenu
       label="agent to start"
-      value={value}
+      value={on && several(value) ? value + ON + on.name : value}
       heading="Agent"
-      title={chosen ? `${chosen.name} · switch agent` : 'Pick an agent'}
+      title={away?.title ?? (chosen ? `${chosen.name}${on ? ` · ${on.label}` : ''} · switch agent` : 'Pick an agent')}
       className="px-1.5"
-      trigger={<AgentMark agent={value} name={chosen?.name} />}
-      options={agents.map((agent) => ({
-        id: agent.id,
-        name: agent.name,
-        description: agent.description,
-        refused: refused?.(agent.id),
-        lead: <AgentMark agent={agent.id} name={agent.name} className="h-[18px] w-[18px]" />,
-      }))}
-      onChange={onChange}
+      wide={agents.some((agent) => several(agent.id))}
+      trigger={
+        away ? (
+          <AgentMark agent={away.agent} colour={away.colour} className="h-4 w-4 opacity-50" />
+        ) : (
+          <AgentMark agent={value} name={chosen?.name} colour={on?.colour} />
+        )
+      }
+      options={agents.flatMap((agent) =>
+        several(agent.id)
+          ? accountsOf(accounts, agent.id).map((each) => ({
+              id: agent.id + ON + each.name,
+              name: `${agent.name} · ${each.label}`,
+              description: accountSays(each),
+              refused: refused?.(agent.id, each.name),
+              lead: <AgentMark agent={agent.id} name={agent.name} colour={each.colour} className="h-[18px] w-[18px]" />,
+            }))
+          : [
+              {
+                id: agent.id,
+                name: agent.name,
+                description: agent.description,
+                refused: refused?.(agent.id),
+                lead: <AgentMark agent={agent.id} name={agent.name} className="h-[18px] w-[18px]" />,
+              },
+            ],
+      )}
+      onChange={(id) => {
+        const [agent = id, name] = id.split(ON)
+        onChange(agent, name)
+      }}
       footer={footer}
       action={
         onStop && {
