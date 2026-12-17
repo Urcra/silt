@@ -23,6 +23,9 @@ const MOST_TIMEOUT: u64 = 600;
 /// Folders a search doesn't go into.
 const SKIPPED: [&str; 4] = [".git", "node_modules", "target", ".silt"];
 
+/// The tools `local` has of its own, which an MCP server's mustn't shadow.
+pub const NAMES: &[&str] = &["read_file", "list", "glob", "grep", "edit", "write", "run"];
+
 /// What a call does, as ACP names its kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -249,7 +252,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn ok(text: impl Into<String>) -> Self {
+    pub fn ok(text: impl Into<String>) -> Self {
         Self { text: text.into(), failed: false, diff: None }
     }
 

@@ -4,6 +4,7 @@
 mod agent;
 mod computer;
 mod conversation;
+mod mcp;
 mod model;
 mod stream;
 mod tools;

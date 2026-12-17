@@ -51,6 +51,8 @@ pub struct Usage {
     pub completion: u64,
     pub cached: u64,
     pub reasoning: u64,
+    /// Tokens written per second, as llama-server times them.
+    pub speed: Option<u32>,
 }
 
 pub fn piece(payload: &str) -> Piece {
@@ -81,9 +83,16 @@ pub fn piece(payload: &str) -> Piece {
             completion: chunk["usage"]["completion_tokens"].as_u64().unwrap_or(0),
             cached: chunk["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
             reasoning: chunk["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
+            speed: speed_of(&chunk),
         }),
         done: false,
     }
+}
+
+/// llama-server's own timing of what it wrote, on its last chunk.
+fn speed_of(chunk: &Value) -> Option<u32> {
+    let speed = chunk["timings"]["predicted_per_second"].as_f64()?;
+    (speed.is_finite() && speed > 0.0).then(|| speed.round().min(f64::from(u32::MAX)) as u32)
 }
 
 #[cfg(test)]
@@ -108,7 +117,9 @@ mod tests {
         let thought = piece(r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#);
         assert_eq!(thought.thought.as_deref(), Some("hmm"));
         let usage = piece(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#);
-        assert_eq!(usage.usage, Some(Usage { prompt: 10, completion: 3, cached: 0, reasoning: 0 }));
+        assert_eq!(usage.usage, Some(Usage { prompt: 10, completion: 3, cached: 0, reasoning: 0, speed: None }));
+        let timed = piece(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3},"timings":{"predicted_per_second":225.6}}"#);
+        assert_eq!(timed.usage.and_then(|usage| usage.speed), Some(226));
         assert!(piece("[DONE]").done);
         assert_eq!(piece("garbage"), Piece::default());
         assert_eq!(piece(r#"{"choices":[{"delta":{"content":""}}]}"#).text, None);

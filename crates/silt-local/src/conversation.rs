@@ -241,6 +241,12 @@ pub struct Conversation {
     pub said: Vec<Message>,
     pub model: Option<String>,
     pub mode: Option<String>,
+    /// What the model is told of where it runs: its own name, the folder,
+    /// the OS and the day. Set by the session, not kept in its file.
+    pub about: String,
+    /// What its MCP servers say about their tools, told when tools are
+    /// offered.
+    pub instructions: String,
 }
 
 impl Conversation {
@@ -284,6 +290,13 @@ impl Conversation {
             Offered::Tools => SYSTEM_WITH_TOOLS.to_owned(),
             Offered::Computer => format!("{SYSTEM_WITH_TOOLS} {SYSTEM_WITH_COMPUTER}"),
         };
+        let mut base = base;
+        if !self.about.is_empty() {
+            base = format!("{base}\n\n{}", self.about);
+        }
+        if offered != Offered::Nothing && !self.instructions.is_empty() {
+            base = format!("{base}\n\n{}", self.instructions);
+        }
         match &self.summary {
             Some(summary) => format!("{base}\n\nWhat was said earlier in this conversation, summarized:\n{summary}"),
             None => base,

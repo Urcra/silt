@@ -15,6 +15,7 @@ agent-client-protocol = { version = "5.4", features = ["stdio", "unstable_end_tu
 base64 = "0.23.1"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", features = ["json"] }
+rmcp = { version = "3.10.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 silt-computer = { path = "../silt-computer" }
