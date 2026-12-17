@@ -4,6 +4,7 @@ import {
   api,
   type FoundModel,
   type LocalModel,
+  type ModelBackend,
   type ModelFit,
   type ModelPlacement,
   type ModelSampling,
@@ -29,6 +30,16 @@ function gigabytes(bytes: number): string {
 
 function Fit({ fit }: { fit: ModelFit }) {
   return <span className={cx('text-2xs font-medium', FIT[fit].tone)}>{FIT[fit].label}</span>
+}
+
+const BACKEND: Record<ModelBackend, string> = {
+  cuda: 'CUDA',
+  vulkan: 'Vulkan',
+  metal: 'Metal',
+  rocm: 'ROCm',
+  sycl: 'SYCL',
+  cpu: 'CPU',
+  other: '',
 }
 
 const PLACEMENT: Record<ModelPlacement, string> = {
@@ -362,7 +373,19 @@ export function LocalModelsSettings() {
       </p>
       {current && (
         <p className="text-xs text-fg-2">
-          {current.server ? (
+          {current.server && current.runtime?.version ? (
+            <span title={current.server}>
+              llama.cpp <code className="font-mono">{current.runtime.version.replace(/-dev$/, '')}</code>
+              {current.runtime.build !== null && (
+                <>
+                  {' '}
+                  (build <code className="font-mono">b{current.runtime.build}</code>
+                  {BACKEND[current.runtime.backend] && `, ${BACKEND[current.runtime.backend]}`})
+                </>
+              )}
+              {current.runtime.fetched ? ', which Silt fetched' : ', your own'}
+            </span>
+          ) : current.server ? (
             <>
               llama-server: <code className="font-mono">{current.server}</code>
             </>
