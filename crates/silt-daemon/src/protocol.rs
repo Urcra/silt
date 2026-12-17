@@ -1727,6 +1727,20 @@ pub enum Request {
     NewProject {
         path: PathBuf,
     },
+    /// Makes a multi-repo project in the new folder `folder` from members
+    /// on this machine (ADR 0225).
+    MakeMultiProject {
+        name: String,
+        folder: PathBuf,
+        members: Vec<silt_proto::project::Member>,
+    },
+    /// Changes a multi-repo project's name and members.
+    SetMultiMembers(silt_proto::project::SetMembers),
+    /// Gives a multi-repo project made elsewhere its folder on this machine.
+    SetMultiFolder {
+        repo: String,
+        folder: PathBuf,
+    },
     /// The folders in `dir`, for completing a path as it's typed.
     Subfolders {
         dir: PathBuf,
@@ -4681,6 +4695,8 @@ mod tests {
             EscalationAsked::decl(&config),
             Preset::decl(&config),
             Project::decl(&config),
+            silt_proto::project::Member::decl(&config),
+            silt_proto::project::MemberSource::decl(&config),
             PromptAttachment::decl(&config),
             Queued::decl(&config),
             ReplyView::decl(&config),

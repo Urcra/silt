@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO project_members (project, path, kind, source, subfolder, position, added_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "0afa352ae0ad9a4102af6e56ca2d1eee31c0752badff7c7f91e7fa3227b37153"
+}

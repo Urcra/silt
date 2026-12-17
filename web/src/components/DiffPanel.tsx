@@ -6,6 +6,7 @@ import { type View, VIEWS, baseOf } from '../diffSpec'
 import { useHideGit, useHideOthers, useShared } from '../hideGit'
 import { useShown } from '../pageLog'
 import { message } from '../query'
+import { useMembers } from '../members'
 import { keptView } from '../reviewView'
 import { itemOf, useReview } from '../review'
 import { useActions } from '../shortcuts'
@@ -48,6 +49,7 @@ export const DiffPanel = memo(function DiffPanel({
   comparedIn?: HTMLElement | null
 }) {
   const [view, setView] = useState<View>('thread')
+  const members = useMembers(thread)
   // Side by side only where both sides fit, until the person picks.
   const [picked, setPicked] = useState<DiffLayout>()
   // Only whether it fits, so a panel dragged wider doesn't draw the diff again at each pixel.
@@ -210,7 +212,14 @@ export const DiffPanel = memo(function DiffPanel({
       <HiddenNote hidden={of} />
       {whole === false && <FilesByStats thread={thread} of={of} commenting={commenting} />}
       {whole && text !== undefined && (
-        <DiffView text={text} layout={layout} viewFiles={thread} commenting={commenting} anchors={reviewed !== undefined} />
+        <DiffView
+          text={text}
+          layout={layout}
+          viewFiles={thread}
+          commenting={commenting}
+          anchors={reviewed !== undefined}
+          members={members}
+        />
       )}
       {whole && diff.hasNextPage && (
         <Button className="self-start" disabled={diff.isFetchingNextPage} onClick={() => void diff.fetchNextPage()}>
