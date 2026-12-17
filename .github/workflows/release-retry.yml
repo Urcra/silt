@@ -1,0 +1,41 @@
+# Retries a release run that failed, up to three times: GitHub's macOS
+# runners are often not to be had, and a job that's never picked up fails
+# the run. Its failed jobs run again, with those that need them, publishing
+# included, so a nightly published without a Mac gets it when one turns up.
+# It watches the retries itself rather than waiting for each to trigger it,
+# since what the workflow's token starts mostly triggers no workflow.
+name: release retry
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ github.event.workflow_run.id }}
+      URL: ${{ github.event.workflow_run.html_url }}
+    steps:
+      - name: Retry
+        run: |
+          api=repos/$GITHUB_REPOSITORY/actions/runs/$RUN
+          for attempt in 2 3 4; do
+            gh api -X POST "$api/rerun-failed-jobs" >/dev/null
+            echo "Started attempt $attempt of $URL"
+            until [ "$(gh api "$api" --jq "select(.run_attempt == $attempt) | .status" || true)" = completed ]; do
+              sleep 60
+            done
+            conclusion=$(gh api "$api" --jq .conclusion)
+            echo "Attempt $attempt: $conclusion"
+            [ "$conclusion" != success ] || exit 0
+          done
+          echo "::error::the release run still failed after three retries: $URL"
+          exit 1
