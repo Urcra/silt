@@ -2065,7 +2065,7 @@ impl Core {
                 })
                 .collect(),
             questions: run.questions.iter().map(question_asked).collect(),
-            sign_in: run.sign_in.as_ref().map(sign_in::SignIn::asked),
+            sign_in: run.sign_in.as_ref().map(|sign_in| sign_in.asked(&run.info.id)),
             context: run.context,
             error: run.error.clone(),
             modes: run.modes.as_ref().map(Into::into),
