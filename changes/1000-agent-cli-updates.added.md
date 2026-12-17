@@ -1,0 +1,1 @@
+- New thread offers [CLI updates](docs/guide/agents.md#updating-an-agent-cli) for Codex, Antigravity, native Claude Code and Qudiks (Linux x86_64). Review the versions and effects before running the CLI’s own updater. Silt keeps your draft and leaves running agents alone.
