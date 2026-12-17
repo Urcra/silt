@@ -109,7 +109,9 @@ pub fn definitions(web: &WebTools) -> Value {
     });
     let fetch = tool(
         "web_fetch",
-        "Fetch a web page or file as Markdown or text. A long page comes in parts: call again with the offset it gives to read on",
+        "Fetch a web page or file as Markdown or text, its readable part without the page's markup; use it rather than curl \
+         to read a page, as raw HTML takes far more of your context. A long page comes in parts: call again with the offset \
+         it gives to read on",
         json!({
             "url": {"type": "string", "description": "An http:// or https:// URL"},
             "offset": {"type": "integer", "description": "The character to start at; 0 by default"},

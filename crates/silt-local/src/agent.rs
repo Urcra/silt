@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use crate::computer::{self, Computer};
 use crate::conversation::{
     Call, Conversation, Entry, Image, Measured, Message, Offered, Role, estimate, is_nearly_full, is_session_id, size,
+    summary_budget,
 };
 use crate::mcp::{self, Servers};
 use crate::model::{Ended, Failed, Gateway, Listed};
@@ -519,9 +520,7 @@ impl Room<'_> {
             }
         }
         // A summary that fails leaves the conversation as it was; the request after says why, if it fails too.
-        if let Some(ask) = conversation.compaction_request(&self.model.id)
-            && let Ok(summary) = self.gateway.complete(&ask).await
-        {
+        if let Some(summary) = self.summarized(&conversation).await {
             let compacted = conversation.compacted(summary);
             conversation = record(self.state, self.id, self.file, compacted).await?;
             if roomy(&conversation) {
@@ -532,6 +531,20 @@ impl Room<'_> {
             conversation = record(self.state, self.id, self.file, shortened).await?;
         }
         Ok(conversation)
+    }
+}
+
+impl Room<'_> {
+    /// A summary of what compaction drops, made run by run where it's longer
+    /// than one request can hold, each carrying on from the summary so far.
+    async fn summarized(&self, conversation: &Conversation) -> Option<String> {
+        let runs = conversation.compaction_runs(summary_budget(self.model.context))?;
+        let mut summary: Option<String> = None;
+        for run in &runs {
+            let ask = conversation.summary_request(&self.model.id, run, summary.as_deref());
+            summary = Some(self.gateway.complete(&ask).await.ok()?);
+        }
+        summary
     }
 }
 
