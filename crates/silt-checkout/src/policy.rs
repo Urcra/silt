@@ -25,9 +25,19 @@ fn is_writable_anywhere(path: &str) -> bool {
             && !is_git_dir_name(component)
             && !is_git_dir_stream(component)
     });
-    let mut components = path.split('/');
-    let in_silt_data = matches!((components.next(), components.next()), (Some(first), Some(second))
-        if first.eq_ignore_ascii_case(".silt") && second.eq_ignore_ascii_case("checkouts"));
+    // At the root, or in a member's folder of a multi-repo project (ADR 0225).
+    let components: Vec<&str> = path.splitn(4, '/').collect();
+    let checkouts = |at: usize| {
+        components.get(at).is_some_and(|first| first.eq_ignore_ascii_case(".silt"))
+            && components.get(at + 1).is_some_and(|second| second.eq_ignore_ascii_case("checkouts"))
+    };
+    // Which folders of a checkout are members that may be links (ADR 0225).
+    let silts = |name: &str| {
+        components.first().is_some_and(|first| first.eq_ignore_ascii_case(".silt"))
+            && components.get(1).is_some_and(|second| second.eq_ignore_ascii_case(name))
+    };
+    let members_list = (components.len() == 2 && silts("members")) || silts("member-checkouts");
+    let in_silt_data = checkouts(0) || checkouts(1) || members_list;
     normal_outside_git && !in_silt_data && !path.starts_with('/')
 }
 
@@ -95,6 +105,11 @@ mod tests {
             "vendor/lib/.git/config",
             "git~1/HEAD",
             ".silt/checkouts/x/a",
+            "api/.silt/checkouts/x/a",
+            "api/.SILT/Checkouts",
+            ".silt/members",
+            ".SILT/Members",
+            ".silt/member-checkouts/sdk/a",
             "../outside",
             "a/../../b",
             "/etc/passwd",
@@ -103,7 +118,14 @@ mod tests {
         ] {
             assert!(!is_writable(path), "{path}");
         }
-        for path in ["src/main.rs", ".gitignore", ".github/workflows/ci.yml", ".silt/skills/x/SKILL.md", ".agents/prepare"] {
+        for path in [
+            "src/main.rs",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            ".silt/skills/x/SKILL.md",
+            ".agents/prepare",
+            "a/b/.silt/checkouts/x",
+        ] {
             assert!(is_writable(path), "{path}");
         }
     }

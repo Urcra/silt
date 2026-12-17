@@ -14,14 +14,16 @@ mod frontier;
 mod hex;
 mod id;
 mod oid;
+mod project;
 
 pub use artifact::ArtifactId;
 pub use cloud::{CloudSessionId, ParseCloudSessionError};
-pub use entity::{BlobHash, DeviceId, FamilyId, ThreadId};
+pub use entity::{BlobHash, DeviceId, FamilyId, ProjectId, ThreadId};
 pub use frontier::{Frontier, Version};
 pub use hex::ParseIdError;
 pub use id::{ActorId, DeltaId, DeltaSpan, Lamport};
 pub use oid::GitOid;
+pub use project::{BadMemberPath, MemberPath, is_multi, multi_of, multi_project};
 
 /// The project of chats, threads that belong to no repository (ADR 0059).
 /// No remote or folder normalizes to a name with `:` before its first `/`,
