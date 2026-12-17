@@ -60,8 +60,7 @@ impl SignIn {
             running: self.running.as_ref().map(|running| {
                 let screen = LoginScreen::read(&running.output);
                 // The browser can open without leaving a readable prompt in the terminal.
-                let accepts_code = running.keeps_token
-                    || matches!(running.method.as_str(), "claude-ai-login" | "console-login")
+                let accepts_code = matches!(running.method.as_str(), "claude-ai-login" | "console-login")
                     || (agent_id == registry::ANTIGRAVITY_AGENT && running.method == "terminal-login");
                 let browser_code =
                     accepts_code && !running.output.is_empty() && screen.code.is_none() && running.typed_at.is_none();
@@ -548,7 +547,6 @@ mod tests {
                 code_sent: false,
                 typed_at: None,
                 cancelled: false,
-                keeps_token: false,
             }),
             ..SignIn::default()
         }
