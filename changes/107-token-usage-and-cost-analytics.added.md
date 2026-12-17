@@ -1,0 +1,3 @@
+- Token usage and API-equivalent cost analytics ([ADR 0223](docs/adr/0223-token-usage-and-api-equivalent-cost-analytics.md)):
+  - **Settings › Usage** shows estimated API cost, uncached input, cache read and hit rate, cache write, output and reasoning tokens, and cache savings across time, models, projects, agents, and threads — plus live subscription plan limits and editable custom model rates and aliases.
+  - Thread **Details**, turn footers, merge request reviews, `silt show`, and the new `silt usage` CLI command show per-thread and aggregated token and cost breakdowns, served by both the local daemon and the hosted server.

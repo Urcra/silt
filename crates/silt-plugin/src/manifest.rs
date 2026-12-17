@@ -25,6 +25,8 @@ pub struct Manifest {
     pub publisher: String,
     pub description: String,
     pub license: String,
+    #[serde(default)]
+    pub kind: PluginKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
     /// The WIT world it was built for, such as `silt:plugin@1`.
@@ -42,6 +44,27 @@ pub struct Manifest {
     pub credentials: Vec<CredentialSpec>,
     #[serde(default)]
     pub docs: Docs,
+}
+
+/// What a plugin is for, which decides the runs it reaches (ADR 0224).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginKind {
+    /// The tools of an MCP server the person names, for every run in the
+    /// workspaces it's on in, sandboxed or not.
+    McpServer,
+    /// How a sandboxed agent reaches what its sandbox keeps out; only
+    /// sandboxed runs get its tools, as an unsandboxed one reaches it already.
+    #[default]
+    SandboxExtension,
+}
+
+impl PluginKind {
+    /// Whether a run gets its tools.
+    pub fn reaches(self, sandboxed: bool) -> bool {
+        sandboxed || self == Self::McpServer
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -681,6 +704,19 @@ per_environment = true
         assert_eq!(manifest.hosts(), ["deploy.acme.internal"]);
         assert!(manifest.action("rollout").is_some_and(|action| action.once));
         assert_eq!(manifest.capability("thread-read").map(Capability::opaque), Some(false));
+    }
+
+    #[test]
+    fn a_manifest_without_a_kind_is_a_sandbox_extension() {
+        assert_eq!(Manifest::parse(DEPLOYS).unwrap().kind, PluginKind::SandboxExtension);
+        let licensed = "license = \"Apache-2.0\"\n";
+        let server = Manifest::parse(&DEPLOYS.replacen(licensed, &format!("{licensed}kind = \"mcp-server\"\n"), 1)).unwrap();
+        assert_eq!(server.kind, PluginKind::McpServer);
+        let theme = DEPLOYS.replacen(licensed, &format!("{licensed}kind = \"theme\"\n"), 1);
+        assert!(matches!(Manifest::parse(&theme), Err(ManifestError::Parse(_))), "a kind this Silt doesn't know");
+
+        assert!(PluginKind::McpServer.reaches(false) && PluginKind::McpServer.reaches(true));
+        assert!(!PluginKind::SandboxExtension.reaches(false) && PluginKind::SandboxExtension.reaches(true));
     }
 
     fn broken(from: &str, to: &str) -> ManifestError {

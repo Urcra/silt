@@ -139,10 +139,14 @@ fn a_plugin_from_git_is_held_to_what_it_declared_and_updates_only_with_agreement
     git(root.path(), &["clone", "-q", &origin.to_string_lossy(), &work.to_string_lossy()]);
     let work = canonical(&work);
     laptop.silt(&["workspace", "new", "Work", "--local", "--folder", &work.to_string_lossy()]);
+    // The probe is a sandbox extension, which only a sandboxed run reaches.
+    laptop.silt(&["workspace", "policy", "Work", "--silt-sandbox", "on", "--network", "none"]);
     assert!(laptop.silt(&["plugin", "enable", "test.probe", "--workspace", "work"]).status.success());
     let ran = laptop.command(&["claude"], &[]).current_dir(&work).output().expect("silt runs");
     assert!(ran.status.success(), "{}", said(&ran));
-    let config = fs::read_to_string(laptop.claude_dir.join("mcp-config.json")).expect("Claude got Silt's MCP server");
+    // A sandboxed Claude keeps its config in a folder of its own (ADR 0215).
+    let config = fs::read_to_string(laptop.silt_home.join("sandbox-sign-ins/claude-code/mcp-config.json"))
+        .expect("Claude got Silt's MCP server");
     let config: serde_json::Value = serde_json::from_str(&config).expect("json");
     let args: Vec<String> = config["mcpServers"]["silt"]["args"]
         .as_array()

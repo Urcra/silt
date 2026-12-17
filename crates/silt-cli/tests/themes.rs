@@ -109,4 +109,12 @@ fn a_folder_theme_is_checked_with_its_fonts_and_a_new_one_takes_them_along() {
     let copy = home.path().join("themes/harbour-dusk");
     assert!(copy.join("theme.json").is_file() && copy.join("fonts/sans.woff2").is_file());
     assert!(!copy.join("fonts/not-a-font.woff2").exists(), "only the faces it ships");
+
+    let made = silt(home.path(), &["theme", "new", "my-eva", "--from", "evangelion-original"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let copy = home.path().join("themes/my-eva");
+    assert!(
+        copy.join("theme.json").is_file() && copy.join("fonts/share-tech-mono-400.woff2").is_file(),
+        "a bundled theme's fonts too"
+    );
 }

@@ -29,6 +29,26 @@ function newThreadSearch(search: Record<string, unknown>): NewThreadSearch {
   }
 }
 
+export interface SettingsSearch {
+  /** Settings › Memory's place: a project's clone, or `everywhere` (ADR 0137). */
+  memory?: string
+  /** Settings › Plugins' tab, MCP servers when unset (ADR 0224). */
+  kind?: 'extensions'
+  /** An MCP server to add, by its name and its URL or command, opening Add a server with them. */
+  add?: string
+  target?: string
+}
+
+function settingsSearch(search: Record<string, unknown>): SettingsSearch {
+  const text = (key: string) => (typeof search[key] === 'string' && search[key] ? { [key]: search[key] } : {})
+  return {
+    ...text('memory'),
+    ...(search.kind === 'extensions' ? { kind: 'extensions' as const } : {}),
+    ...text('add'),
+    ...text('target'),
+  }
+}
+
 /** A path moved into Settings (ADR 0044). */
 function moved(path: string, section: string) {
   return createRoute({
@@ -74,9 +94,7 @@ export const router = createRouter({
       getParentRoute: () => root,
       path: '/settings/$section',
       component: lazyRouteComponent(() => import('./components/Settings'), 'Settings'),
-      // Settings › Memory's place: a project's clone, or `everywhere` (ADR 0137).
-      validateSearch: (search: Record<string, unknown>): { memory?: string } =>
-        typeof search.memory === 'string' && search.memory ? { memory: search.memory } : {},
+      validateSearch: settingsSearch,
     }),
     // One design system's page (ADR 0088); the hosted app shows none yet.
     createRoute({
@@ -98,6 +116,16 @@ export const router = createRouter({
         if (hosted()) throw redirect({ to: '/settings/$section', params: { section: 'projects' }, replace: true })
       },
     }),
+    // One MCP server's page (ADR 0224); servers are this machine's.
+    createRoute({
+      getParentRoute: () => root,
+      path: '/settings/plugins/mcp',
+      component: lazyRouteComponent(() => import('./components/McpServers'), 'McpServerPage'),
+      validateSearch: (search: Record<string, unknown>) => ({ name: typeof search.name === 'string' ? search.name : '' }),
+      beforeLoad: () => {
+        if (hosted()) throw redirect({ to: '/settings/$section', params: { section: 'projects' }, replace: true })
+      },
+    }),
     // One theme's page (ADR 0098).
     createRoute({
       getParentRoute: () => root,
@@ -109,6 +137,7 @@ export const router = createRouter({
     moved('/projects/add', 'add'),
     moved('/orgs', 'orgs'),
     moved('/devices', 'devices'),
+    moved('/usage', 'usage'),
     createRoute({
       getParentRoute: () => root,
       path: '/needs-you',

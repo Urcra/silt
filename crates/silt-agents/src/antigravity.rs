@@ -19,6 +19,8 @@ use crate::{
 };
 
 pub const AGENT: &str = "antigravity-cli";
+/// Its MCP servers, inside `.gemini`.
+const MCP_CONFIG: &str = "config/mcp_config.json";
 
 /// The directory agy keeps its files in, `~/.gemini`, which it shares with
 /// Gemini CLI.
@@ -44,6 +46,28 @@ pub fn uses_api_key(gemini: &Path) -> bool {
 
 fn transcript_in(app: &Path, id: &str) -> PathBuf {
     app.join("brain").join(id).join(".system_generated/logs/transcript_full.jsonl")
+}
+
+/// The transcript of conversation `id`, which agy also names its ACP
+/// session by.
+pub fn transcript_of(id: &str) -> Option<PathBuf> {
+    crate::is_safe_id(id).then(|| Some(transcript_in(&app_dir(&gemini_dir()?), id))).flatten()
+}
+
+/// The compactions `lines` of a transcript record, each with the summary
+/// agy resumed from: a `CHECKPOINT` step.
+pub fn compactions(lines: &str) -> Vec<Option<String>> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"CHECKPOINT\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|step| step.get("type").and_then(Value::as_str) == Some("CHECKPOINT"))
+        .map(|step| checkpoint_summary(&step))
+        .collect()
+}
+
+fn checkpoint_summary(step: &Value) -> Option<String> {
+    step.get("content").and_then(Value::as_str).filter(|content| !content.trim().is_empty()).map(str::to_owned)
 }
 
 /// The conversation a transcript belongs to: `brain/<id>/.system_generated/logs/…`.
@@ -280,7 +304,22 @@ impl Reader for AntigravityReader {
                 }
                 let tokens = |key: &str| step.get(key).and_then(Value::as_u64);
                 if let (Some(input), Some(output)) = (tokens("input_tokens"), tokens("output_tokens")) {
-                    read.entries.push(Entry::Usage { message: format!("step-{index}"), input, output });
+                    let cache_read = tokens("cache_read_tokens").or_else(|| tokens("cached_tokens")).unwrap_or(0);
+                    let cache_write = tokens("cache_write_tokens").unwrap_or(0);
+                    let reasoning = tokens("thinking_tokens").or_else(|| tokens("reasoning_tokens")).unwrap_or(0);
+                    let model = step.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned);
+                    read.entries.push(Entry::Usage {
+                        message: format!("step-{index}"),
+                        input,
+                        output: output.max(reasoning),
+                        cache_read,
+                        cache_write,
+                        cache_write_1h: 0,
+                        reasoning,
+                        model,
+                        cost_micros: None,
+                        local: false,
+                    });
                 }
                 let calls = step.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
                 for (number, call) in calls.iter().enumerate() {
@@ -362,6 +401,8 @@ impl Reader for AntigravityReader {
                     read.entries.push(Entry::Other { kind: "system".into() });
                 }
             }
+            // agy compacted, and goes on from the summary it holds.
+            "CHECKPOINT" => read.entries.push(Entry::Compaction { summary: checkpoint_summary(&step) }),
             other => read.entries.push(Entry::Other { kind: other.to_ascii_lowercase() }),
         }
         read
@@ -452,7 +493,7 @@ fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
     fs::create_dir_all(overlay.join("config"))?;
     link_all_but(&real, &overlay, &["config", "GEMINI.md", "skills"])?;
     link_all_but(&real.join("config"), &overlay.join("config"), &["mcp_config.json"])?;
-    let mut servers: Value = fs::read_to_string(real.join("config/mcp_config.json"))
+    let mut servers: Value = fs::read_to_string(real.join(MCP_CONFIG))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .filter(Value::is_object)
@@ -463,7 +504,7 @@ fn overlay(plan: &LaunchPlan) -> Result<PathBuf, AgentError> {
             listed.insert(name.into(), json!({"command": server.command.to_string_lossy(), "args": server.args}));
         }
     }
-    fs::write(overlay.join("config/mcp_config.json"), servers.to_string())?;
+    fs::write(overlay.join(MCP_CONFIG), servers.to_string())?;
     let mut rules = fs::read_to_string(real.join("GEMINI.md")).unwrap_or_default();
     if let Some(instructions) = &plan.instructions {
         if !rules.is_empty() {
@@ -503,6 +544,10 @@ impl Agent for Antigravity {
     }
     fn homes(&self, home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         vec![home.join(".gemini"), home.join(".antigravity")]
+    }
+
+    fn mcp_configs(&self, home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        vec![crate::McpConfig { path: home.join(".gemini").join(MCP_CONFIG), format: crate::McpFormat::McpServers }]
     }
 
     fn memory_stores(
@@ -553,8 +598,7 @@ impl Agent for Antigravity {
     }
 
     fn transcript(&self, _cwd: &Path, id: &str) -> Option<PathBuf> {
-        let app = app_dir(&gemini_dir()?);
-        crate::is_safe_id(id).then(|| transcript_in(&app, id))
+        transcript_of(id)
     }
 
     /// `brain/<id>/.system_generated`, which the steps name files under.
@@ -654,7 +698,18 @@ mod tests {
                 Entry::User { text: "make some changes".into() },
                 Entry::Thinking { text: "pondering".into() },
                 Entry::Assistant { text: "Two at once.".into() },
-                Entry::Usage { message: "step-1".into(), input: 10, output: 5 },
+                Entry::Usage {
+                    message: "step-1".into(),
+                    input: 10,
+                    output: 5,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cache_write_1h: 0,
+                    reasoning: 0,
+                    model: None,
+                    cost_micros: None,
+                    local: false,
+                },
                 Entry::ToolCall {
                     id: "step-1-0".into(),
                     name: "edit_file".into(),
@@ -847,5 +902,20 @@ mod tests {
         assert!(!uses_api_key(&gemini));
         fs::write(app_dir(&gemini).join("settings.json"), r#"{"modelProvider":"gemini"}"#).expect("write");
         assert!(uses_api_key(&gemini));
+    }
+
+    #[test]
+    fn a_checkpoint_is_a_compaction_with_the_summary_agy_resumes_from() {
+        let summary = "# Resuming from a compaction\n\nYou are continuing work on the lexer.";
+        let checkpoint = json!({"step_index": 9, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": summary});
+        let (entries, _) = read_all(std::slice::from_ref(&checkpoint));
+        assert_eq!(entries, [Entry::Compaction { summary: Some(summary.to_owned()) }]);
+        let lines = [json!({"step_index": 8, "type": "USER_INPUT", "content": "CHECKPOINT"}), checkpoint]
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(compactions(&lines), [Some(summary.to_owned())]);
+        assert_eq!(transcript_of("../x"), None);
     }
 }

@@ -53,7 +53,8 @@ pub(crate) struct ThreadFold {
     forked_from: Option<ThreadId>,
     lease: Option<silt_types::DeviceId>,
     last_ms: Option<i64>,
-    cloud: Option<String>,
+    /// The agent whose cloud it runs in, and its id there.
+    cloud: Option<(String, String)>,
     /// When the thread last recorded anything.
     pub(crate) moved_ms: Option<i64>,
     /// Where its turns start and its agent compacted, to place search hits.
@@ -84,8 +85,10 @@ impl ThreadFold {
         }
         match conv {
             ConvOp::Title(title) => self.named = Some(title.clone()),
-            ConvOp::CloudSession { id, .. } => {
-                self.cloud.get_or_insert_with(|| id.to_string());
+            ConvOp::CloudSession { .. } | ConvOp::CloudThread { .. } => {
+                if self.cloud.is_none() {
+                    self.cloud = silt_proto::view::cloud_of(conv);
+                }
             }
             ConvOp::Native { session, line, .. } => {
                 self.agent = Some(session.agent.clone());
@@ -133,12 +136,16 @@ pub(crate) struct LoggedSummary {
     forked_from: Option<String>,
     lease: Option<silt_types::DeviceId>,
     last_ms: Option<i64>,
-    cloud: Option<String>,
+    cloud: Option<(String, String)>,
 }
 
 impl LoggedSummary {
     pub(crate) fn last_ms(&self) -> Option<i64> {
         self.last_ms
+    }
+
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 }
 
@@ -207,7 +214,8 @@ impl Core {
                     server: self.remote_of(record.family).map(|remote| remote.config.url.clone()),
                     local_only: self.homes.get(&record.family) == Some(&crate::homes::Home::Local),
                     workspace: Some(self.family_workspace(record.family).id.to_string()),
-                    cloud: logged.cloud,
+                    cloud_agent: logged.cloud.as_ref().map(|(agent, _)| agent.clone()),
+                    cloud: logged.cloud.map(|(_, id)| id),
                     machine: lease
                         .or_else(|| self.made_on(record.id))
                         .filter(|holder| matches!(location, "moved" | "remote") && Some(*holder) != self.device_for(record.id))

@@ -37,6 +37,13 @@
 //! `FAKE_STEP_MS` (0) between steps as a model's time, and when it
 //! started and each hook's time appended to `FAKE_HOOK_TIMES` as JSON lines.
 //!
+//! `--cloud=<task>` starts a cloud session as Claude Code on the web would
+//! (ADR 0040): it shows `session_01FAKECLOUD` and waits to be stopped, or
+//! shows `FAKE_CLOUD_ERROR`, or what `FAKE_LOG_DIR/cloud-error` holds, and exits. `-p --output-format json --cloud <id>`
+//! queues the message on stdin into it, answering `{"ok": true}`, or
+//! `FAKE_CLOUD_ERROR`. Both append what they were given to
+//! `FAKE_LOG_DIR/claude-cloud`, a JSON object a line.
+//!
 //! `-p --output-format stream-json` answers the message on stdin as print
 //! mode does, in two chunks: `Sampled:` and the message's first words, or
 //! `FAKE_SAMPLE`. It checks no tools were allowed, and records the
@@ -66,6 +73,9 @@ fn main() -> ExitCode {
 
 fn run() -> Step {
     let given: Vec<String> = env::args().skip(1).collect();
+    if given.iter().any(|arg| arg == "--cloud" || arg.starts_with("--cloud=")) {
+        return cloud(&given);
+    }
     if given.first().map(String::as_str) == Some("-p") && given.iter().any(|arg| arg == "stream-json") {
         return print_mode(&given);
     }
@@ -711,6 +721,51 @@ fn page_tool(config: &str) -> Result<String, Failed> {
     let _ = child.kill();
     let said = called["result"]["content"][0]["text"].as_str().unwrap_or_default();
     Ok(format!(" [{name}: {said}]"))
+}
+
+/// A cloud session started or sent to, as `claude --cloud` does.
+fn cloud(args: &[String]) -> Step {
+    const SESSION: &str = "session_01FAKECLOUD";
+    let logs = env::var_os("FAKE_LOG_DIR").map(PathBuf::from);
+    let error = env::var("FAKE_CLOUD_ERROR")
+        .ok()
+        .or_else(|| logs.as_ref().and_then(|logs| fs::read_to_string(logs.join("cloud-error")).ok()))
+        .map(|error| error.trim().to_owned())
+        .filter(|error| !error.is_empty());
+    let task = args.iter().find_map(|arg| arg.strip_prefix("--cloud="));
+    let mut said = String::new();
+    if task.is_none() {
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut said).map_err(io)?;
+    }
+    if let Some(logs) = &logs {
+        let line = json!({"args": args, "task": task, "message": said});
+        append(&logs.join("claude-cloud"), &format!("{line}\n"))?;
+    }
+    let mut out = std::io::stdout();
+    match (task, error) {
+        (Some(_), Some(error)) => {
+            let _ = write!(out, "\x1b[2J{error}\r\n");
+            Err(Failed(1, String::new()))
+        }
+        (Some(_), None) => {
+            let _ = write!(out, "\x1b[2JStarting a cloud session…\r\nCreated {SESSION}\r\n");
+            let _ = out.flush();
+            std::thread::sleep(Duration::from_secs(120));
+            Ok(())
+        }
+        (None, Some(error)) => {
+            let _ = writeln!(out, "{}", json!({"ok": false, "session_id": SESSION, "error": error}));
+            Err(Failed(1, String::new()))
+        }
+        (None, None) => {
+            let _ = writeln!(
+                out,
+                "{}",
+                json!({"ok": true, "session_id": SESSION, "url": format!("https://claude.ai/code/{SESSION}")})
+            );
+            Ok(())
+        }
+    }
 }
 
 fn print_mode(args: &[String]) -> Step {

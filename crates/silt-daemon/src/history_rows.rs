@@ -19,7 +19,7 @@ use crate::history::{PageAsked, RowsReading};
 use crate::protocol::{HistoryEntry, HistoryPage, TurnInfo};
 
 /// How the rows are written; rows in another are taken in again.
-pub(crate) const ROWS_FORMAT: i64 = 1;
+pub(crate) const ROWS_FORMAT: i64 = 2;
 
 /// Deltas taken in for each write: a stored chunk's worth, so a long
 /// family's rows are written as they're read rather than held, and a write

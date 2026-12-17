@@ -113,6 +113,9 @@ pub struct Sandboxed {
     /// The run's copies of the credentials handed to its agent, to keep
     /// until it ends (ADR 0170).
     pub handed: crate::handed::Copies,
+    /// The sign-in the agent keeps in its own folder in the sandbox, which
+    /// it's told not to read (ADR 0215).
+    pub own_sign_in: Vec<PathBuf>,
 }
 
 /// What answers a sandbox's relay outside it. There are none where the
@@ -265,6 +268,13 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         handed: Vec::new(),
     };
     paths.extra.extend(member_dirs(run.checkout, home.as_deref()));
+    let own_config = match (run.agent, &home) {
+        (Some(agent), Some(home)) => own_config(run.data_dir, agent, home, &lookup)?,
+        _ => None,
+    };
+    if let Some(own) = &own_config {
+        paths.agent_homes.push(own.folder.clone());
+    }
     let mut refused: Vec<String> = paths.extra.iter().filter_map(|dir| paths.extra_refusal(dir)).collect();
     let Handed { copies, missing: handed_missing, expected } = handed(run, home.as_deref(), &mut paths, &mut refused)?;
     // As for the checkout below: a hooks folder made in the sandbox would
@@ -346,6 +356,9 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
     let Relays { outside, env: mut extra_env, mut missing } = relays(run, &mut plan)?;
     missing.extend(handed_missing);
     extra_env.extend(devices(run, &mut plan));
+    if let Some(own) = &own_config {
+        extra_env.push((own.variable.to_owned(), own.folder.to_string_lossy().into_owned()));
+    }
     if run.seatbelt() {
         // Its own temporary folder, as the machine's `/tmp` can't be swapped.
         let tmp = run.scratch.join("tmp");
@@ -380,7 +393,29 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
     let added: Vec<&str> = extra_env.iter().map(|(name, _)| name.as_str()).collect();
     env.retain(|(name, _)| !added.contains(&name.as_str()));
     env.extend(extra_env);
-    Ok(Sandboxed { launcher, env, outside, missing, refused, expected, handed: copies })
+    let own_sign_in = own_config.map(|own| own.sign_in).unwrap_or_default();
+    Ok(Sandboxed { launcher, env, outside, missing, refused, expected, handed: copies, own_sign_in })
+}
+
+/// The config folder of its own an agent gets in the sandbox (ADR 0215).
+struct OwnConfig {
+    variable: &'static str,
+    folder: PathBuf,
+    /// Its sign-in there, which the agent is told not to read.
+    sign_in: Vec<PathBuf>,
+}
+
+fn own_config(
+    data_dir: &Path,
+    agent: &dyn silt_agents::Agent,
+    home: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<OwnConfig>, CoreError> {
+    let Some((variable, folder)) = crate::sandbox_sign_ins::folder(data_dir, agent) else { return Ok(None) };
+    let Some(person) = agent.homes(home, lookup).into_iter().find(|dir| dir.extension().is_none()) else { return Ok(None) };
+    crate::sandbox_sign_ins::prepare(&folder, &person)?;
+    let sign_in = crate::sandbox_sign_ins::sign_in_file(agent, &folder, home);
+    Ok(Some(OwnConfig { variable, folder, sign_in }))
 }
 
 struct Handed {
@@ -499,14 +534,11 @@ fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relay
     // The agent's own model key goes on at the gateway too, so the sandbox
     // holds a placeholder rather than the key.
     if matches!(run.reach.network, Network::Gateway | Network::Full) {
-        let (mut model_credentials, mut model_placeholders) = model_keys(run.agent, &|name| {
+        // Without one, the agent's own sign-in goes as the request carries
+        // it: the gateway holds none for it (ADR 0215).
+        let (model_credentials, model_placeholders) = model_keys(run.agent, &|name| {
             run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
         });
-        if model_credentials.is_empty()
-            && let Some((variable, token)) = run.agent.and_then(|agent| crate::kept_sign_ins::kept(run.data_dir, agent))
-        {
-            (model_credentials, model_placeholders) = model_keys(run.agent, &|name| (name == variable).then(|| token.clone()));
-        }
         credentials.extend(model_credentials);
         placeholders.extend(model_placeholders);
     }
@@ -1214,16 +1246,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_kept_sign_in_goes_on_at_the_gateway_unless_the_run_has_a_key() {
+    fn claude_signs_in_for_itself_in_a_folder_of_its_own_and_the_gateway_adds_nothing() {
         let data = tempfile::tempdir().unwrap();
         let checkout = tempfile::tempdir().unwrap();
         let claude = tempfile::tempdir().unwrap();
+        std::fs::write(claude.path().join(".credentials.json"), "{}").unwrap();
+        std::fs::write(claude.path().join("settings.json"), "{}").unwrap();
         let reach = Reach::of(&silt_workspace::Policy {
             backend: Some(silt_workspace::Backend::Bubblewrap),
             ..silt_workspace::Policy::default()
         });
         let agent = &silt_agents::claude::ClaudeCode;
-        crate::kept_sign_ins::keep(data.path(), agent, "sk-ant-oat01-kept").unwrap();
         let start = |name: &str, key: Option<(&str, &str)>| {
             let mut env = vec![
                 ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
@@ -1252,19 +1285,18 @@ mod tests {
             (sandboxed, plan)
         };
 
-        let (kept, plan) = start("kept", None);
-        assert!(kept.env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), PLACEHOLDER.into())), "{:?}", kept.env);
-        assert!(kept.outside.iter().any(|outside| matches!(outside, Outside::Gateway { .. })));
-        assert!(!kept.env.iter().any(|(_, value)| value.contains("sk-ant-oat01-kept")));
-        assert_eq!(
-            plan.sees(&data.path().join("kept-sign-ins").join(silt_agents::claude::AGENT)),
-            None,
-            "the token stays outside"
-        );
+        let own = data.path().join("sandbox-sign-ins").join(silt_agents::claude::AGENT);
+        let (signed, plan) = start("own", None);
+        assert!(signed.env.contains(&("CLAUDE_CONFIG_DIR".into(), own.to_string_lossy().into_owned())), "{:?}", signed.env);
+        assert!(!signed.env.iter().any(|(name, _)| name == "CLAUDE_CODE_OAUTH_TOKEN"), "{:?}", signed.env);
+        assert_eq!(plan.sees(&own.join(".credentials.json")), Some(true), "it keeps its own sign-in");
+        assert_eq!(plan.sees(&claude.path().join(".credentials.json")), None, "the person's stays hidden");
+        assert_eq!(plan.sees(&claude.path().join("settings.json")), Some(false));
+        assert_eq!(std::fs::read_link(own.join("settings.json")).unwrap(), claude.path().join("settings.json"));
+        assert_eq!(signed.own_sign_in, [own.join(".credentials.json")]);
 
         let (keyed, _) = start("keyed", Some(("ANTHROPIC_API_KEY", "sk-key")));
         assert!(keyed.env.contains(&("ANTHROPIC_API_KEY".into(), PLACEHOLDER.into())));
-        assert!(!keyed.env.iter().any(|(name, _)| name == "CLAUDE_CODE_OAUTH_TOKEN"), "the run's own key wins");
     }
 
     #[cfg(unix)]

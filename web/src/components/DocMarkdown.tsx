@@ -7,7 +7,7 @@ import { svgUrl } from '../artifacts'
 import { mermaidSvg } from '../mermaid'
 import { useShownTheme } from '../theme'
 import { cx } from '../ui'
-import { COMPONENTS, docMarkdown, textOf } from './markdownParts'
+import { COMPONENTS, docMarkdown, textOf, urlTransform } from './markdownParts'
 
 // A doc's charts load with the data page's viewer, only when a doc has one.
 const DocChart = lazy(() => import('./TypedArtifact').then((viewer) => ({ default: viewer.DocChart })))
@@ -84,7 +84,7 @@ export function DocMarkdown({ text, className }: { text: string; className?: str
     <div
       className={cx('min-w-0 text-sm leading-[1.6] break-words text-fg-1 [&>:first-child]:mt-0 [&>:last-child]:mb-0', className)}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={DOC_COMPONENTS} skipHtml>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={DOC_COMPONENTS} skipHtml urlTransform={urlTransform}>
         {docMarkdown(text)}
       </ReactMarkdown>
     </div>

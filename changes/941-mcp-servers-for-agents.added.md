@@ -1,0 +1,4 @@
+- [MCP servers](docs/guide/plugins.md#mcp-servers) for agents: `silt mcp-server add` sets up a remote server by its URL or a local one by its command, and every agent Silt starts in the workspaces it's on in gets its tools under the server's own name, sandboxed or not.
+  - Each call goes through Silt: a tool the server marks as only reading runs, any other waits for your approval, and `silt mcp-server rule` sets your own rule for a tool.
+  - A local server runs as you, so one that drives an app on this machine, such as Blender, reaches it; a remote server's token stays in the keyring.
+  - Page connectors are now these servers, kept in `mcp-servers.json`; their tools for pages are as you ticked them.

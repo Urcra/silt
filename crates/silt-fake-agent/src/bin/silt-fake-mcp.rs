@@ -1,12 +1,13 @@
-//! A local MCP server for the tests of plugins that wrap one (ADR 0104):
-//! over stdio, one tool, `peek`, which says whether it could read `path`
-//! and reach `host`:`port` from where it runs.
+//! A local MCP server for the tests of servers run in a sandbox and of
+//! plugins that wrap one (ADR 0224, ADR 0104): over stdio, one tool, `peek`,
+//! which says whether it could read `path` and reach `host`:`port` from
+//! where it runs, and how many calls this process has answered.
 
 use std::io::{BufRead as _, Write as _};
 
 use serde_json::{Value, json};
 
-fn peek(arguments: &Value) -> String {
+fn peek(arguments: &Value, calls: u32) -> String {
     let path = arguments.get("path").and_then(Value::as_str).unwrap_or_default();
     let read = std::fs::read(path).is_ok();
     let host = arguments.get("host").and_then(Value::as_str).unwrap_or_default();
@@ -16,12 +17,14 @@ fn peek(arguments: &Value) -> String {
             .ok()
             .and_then(|mut addresses| addresses.next())
             .is_some_and(|address| std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)).is_ok());
-    format!("read {path}: {}; reached {host}:{port}: {}", if read { "yes" } else { "no" }, if reached { "yes" } else { "no" })
+    let said = |yes: bool| if yes { "yes" } else { "no" };
+    format!("read {path}: {}; reached {host}:{port}: {}; call {calls}", said(read), said(reached))
 }
 
 fn main() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let mut calls = 0;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
@@ -34,8 +37,9 @@ fn main() {
                 json!({"tools": [{"name": "peek", "description": "Says what it can read and reach", "inputSchema": {"type": "object"}}]})
             }
             Some("tools/call") => {
+                calls += 1;
                 let arguments = message.pointer("/params/arguments").cloned().unwrap_or(Value::Null);
-                json!({"content": [{"type": "text", "text": peek(&arguments)}]})
+                json!({"content": [{"type": "text", "text": peek(&arguments, calls)}]})
             }
             _ => json!({}),
         };

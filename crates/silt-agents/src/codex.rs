@@ -15,6 +15,8 @@ use crate::{
     SessionIds, Start, Task, TaskKind, TaskStatus, Write, translated_text,
 };
 
+mod exec;
+
 pub const AGENT: &str = "codex";
 
 /// Written as the version of translated sessions, so Codex reads them as
@@ -70,6 +72,36 @@ fn rollouts_from(home: &Path, from: &[&str]) -> Vec<PathBuf> {
     found.sort();
     found.reverse();
     found
+}
+
+/// The rollout of session `session` in `cwd`'s Codex home; with `since_ms`,
+/// only among the days from then on, which is cheaper.
+pub fn rollout_of(cwd: &Path, session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
+    rollout_in(&home_in(cwd)?, session, since_ms)
+}
+
+pub(crate) fn rollout_in(home: &Path, session: &str, since_ms: Option<i64>) -> Option<PathBuf> {
+    if !crate::is_safe_id(session) {
+        return None;
+    }
+    let rollouts = match since_ms {
+        Some(since_ms) => rollouts_since(home, since_ms),
+        None => rollouts(home),
+    };
+    rollouts.into_iter().find(|path| rollout_id(path).as_deref() == Some(session))
+}
+
+/// The compactions `lines` of a rollout record, each with the summary kept.
+pub fn compactions(lines: &str) -> Vec<Option<String>> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"compacted\""))
+        .flat_map(|line| read_line(line).entries)
+        .filter_map(|entry| match entry {
+            Entry::Compaction { summary } => Some(summary),
+            _ => None,
+        })
+        .collect()
 }
 
 fn rollout_id(path: &Path) -> Option<String> {
@@ -207,6 +239,14 @@ fn started_name(path: &Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().chars().take(27).collect()).unwrap_or_default()
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CodexTokenTotals {
+    input: u64,
+    cached_input: u64,
+    output: u64,
+    reasoning: u64,
+}
+
 /// Reads rollout lines, remembering which background session each
 /// `write_stdin` call wrote to, as its output doesn't say, and what it takes
 /// to tell a subagent set running again from a message to one still at work.
@@ -219,6 +259,16 @@ pub struct CodexReader {
     /// `wait` calls, whose output says how each subagent stands.
     waits: HashSet<String>,
     ended: HashSet<String>,
+    /// The `exec --json` items whose call was read from `item.started`, so
+    /// `item.completed` adds only their result (ADR 0218).
+    #[serde(default)]
+    exec_started: HashSet<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    totals: Option<CodexTokenTotals>,
+    #[serde(default)]
+    usage_seq: u64,
 }
 
 impl Reader for CodexReader {
@@ -231,7 +281,15 @@ impl Reader for CodexReader {
     }
 
     fn push(&mut self, line: &str) -> Read {
-        let mut read = read_line(line);
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Read::unparseable();
+        };
+        if value.get("payload").is_none()
+            && let Some(read) = exec::read(&value, &mut self.exec_started)
+        {
+            return read;
+        }
+        let mut read = read_record(&value);
         let mut news = Vec::new();
         for entry in &read.entries {
             match entry {
@@ -288,14 +346,20 @@ impl Reader for CodexReader {
                 _ => {}
             }
         }
-        if line.contains("\"interacted\"")
+        if (line.contains("\"interacted\"")
+            || line.contains("\"turn_context\"")
+            || line.contains("\"session_meta\"")
+            || line.contains("\"token_count\""))
             && let Ok(value) = serde_json::from_str::<Value>(line)
-            && let Some(activity) = value.get("payload").and_then(activity)
-            && activity.kind == "interacted"
-            && let Some(call) = activity.call
-            && self.resuming.remove(call).is_some()
         {
-            news.extend(self.resumed(activity.agent, call));
+            if let Some(activity) = value.get("payload").and_then(activity)
+                && activity.kind == "interacted"
+                && let Some(call) = activity.call
+                && self.resuming.remove(call).is_some()
+            {
+                news.extend(self.resumed(activity.agent, call));
+            }
+            self.read_usage(&value, &mut read);
         }
         read.entries.extend(news.into_iter().map(Entry::Task));
         for entry in &read.entries {
@@ -312,6 +376,81 @@ impl Reader for CodexReader {
 }
 
 impl CodexReader {
+    fn read_usage(&mut self, value: &Value, read: &mut Read) {
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        let Some(payload) = value.get("payload") else {
+            return;
+        };
+        if kind == "turn_context" || kind == "session_meta" {
+            if let Some(model) =
+                payload.get("model").or_else(|| payload.pointer("/info/model")).and_then(Value::as_str).filter(|m| !m.is_empty())
+            {
+                self.model = Some(model.to_owned());
+            }
+            return;
+        }
+        if kind != "event_msg" || payload.get("type").and_then(Value::as_str) != Some("token_count") {
+            return;
+        }
+        let Some(info) = payload.get("info").filter(|v| v.is_object()) else {
+            return;
+        };
+        if let Some(model) = info.get("model").or_else(|| payload.get("model")).and_then(Value::as_str).filter(|m| !m.is_empty())
+        {
+            self.model = Some(model.to_owned());
+        }
+        let parse_counts = |obj: &Value| -> Option<CodexTokenTotals> {
+            let map = obj.as_object()?;
+            let get = |k: &str| map.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Some(CodexTokenTotals {
+                input: get("input_tokens"),
+                cached_input: get("cached_input_tokens").max(get("cache_read_input_tokens")),
+                output: get("output_tokens"),
+                reasoning: get("reasoning_output_tokens"),
+            })
+        };
+        let delta = if let Some(total) = info.get("total_token_usage").and_then(parse_counts) {
+            let prev = self.totals.unwrap_or_default();
+            if total == prev {
+                return;
+            }
+            self.totals = Some(total);
+            if total.input >= prev.input && total.output >= prev.output && total.cached_input >= prev.cached_input {
+                CodexTokenTotals {
+                    input: total.input.saturating_sub(prev.input),
+                    cached_input: total.cached_input.saturating_sub(prev.cached_input),
+                    output: total.output.saturating_sub(prev.output),
+                    reasoning: total.reasoning.saturating_sub(prev.reasoning),
+                }
+            } else {
+                // Counter reset (e.g. compaction/new session): use last_token_usage or current total.
+                info.get("last_token_usage").and_then(parse_counts).unwrap_or(total)
+            }
+        } else if let Some(last) = info.get("last_token_usage").and_then(parse_counts) {
+            last
+        } else {
+            return;
+        };
+        // Codex's `input_tokens` includes `cached_input_tokens`.
+        let uncached_input = delta.input.saturating_sub(delta.cached_input);
+        let output = delta.output.max(delta.reasoning);
+        if uncached_input + delta.cached_input + output == 0 {
+            return;
+        }
+        self.usage_seq += 1;
+        read.entries.push(Entry::Usage {
+            message: format!("codex-{}", self.usage_seq),
+            input: uncached_input,
+            output,
+            cache_read: delta.cached_input,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: delta.reasoning,
+            model: self.model.clone(),
+            cost_micros: None,
+            local: false,
+        });
+    }
     /// News that `call` set `agent` running again, if it had ended: a
     /// message to a subagent still at work only adds to what it does.
     fn resumed(&self, agent: &str, call: &str) -> Option<Task> {
@@ -413,11 +552,22 @@ fn subagent(agent: &str, call: Option<String>, status: TaskStatus) -> Task {
     Task { id: agent.to_owned(), call, kind: Some(TaskKind::Subagent), status, side: Some(agent.to_owned()), summary: None }
 }
 
-/// The conversation steps and turn marks in one rollout line.
+/// The conversation steps and turn marks in one rollout line, or one line
+/// of a Codex Cloud thread's transcript.
 pub fn read_line(line: &str) -> Read {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Read::unparseable();
     };
+    if value.get("payload").is_none()
+        && let Some(read) = exec::read(&value, &mut HashSet::new())
+    {
+        return read;
+    }
+    read_record(&value)
+}
+
+/// What one parsed rollout record says.
+fn read_record(value: &Value) -> Read {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("unknown");
     let payload = value.get("payload").cloned().unwrap_or(Value::Null);
     let field = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -599,6 +749,11 @@ impl Agent for Codex {
 
     fn read_only_home(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         vec![crate::home_from(home, env, "CODEX_HOME", ".codex").join("config.toml")]
+    }
+
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let path = crate::home_from(home, env, "CODEX_HOME", ".codex").join("config.toml");
+        vec![crate::McpConfig { path, format: crate::McpFormat::CodexToml }]
     }
 
     fn id(&self) -> &'static str {
@@ -862,6 +1017,64 @@ mod tests {
         assert!(found[0].started_ms.is_some());
     }
 
+    /// A rollout as `codex migrate-rollouts` leaves it, and as current Codex
+    /// writes every new one: the same path and name, each record with an
+    /// `ordinal`, the prompt as an `item_completed` `UserMessage` item, and
+    /// the assistant's text both as a response item and as an
+    /// `AgentMessage` item. A compressed copy (`.jsonl.zst`) isn't a session.
+    #[test]
+    fn a_migrated_rollout_is_found_and_read_once() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let dir = home.path().join("sessions/2026/12/01");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        let lines = [
+            json!({"timestamp": "2026-12-01T09:00:00.000Z", "ordinal": 0, "type": "session_meta", "payload": {"session_id": id, "id": id, "timestamp": "2026-12-01T09:00:00.000Z", "cwd": "/w/repo", "originator": "codex_cli_rs", "cli_version": "0.177.4", "source": "cli", "history_mode": "paginated"}}),
+            json!({"timestamp": "t", "ordinal": 1, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "rollout-3", "started_at": 1_765_706_400, "model_context_window": null, "collaboration_mode_kind": "default"}}),
+            json!({"timestamp": "t", "ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "List the files"}]}}),
+            json!({"timestamp": "t", "ordinal": 3, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": id, "turn_id": "rollout-3", "item": {"type": "UserMessage", "id": "item-1", "content": [{"type": "text", "text": "List the files", "text_elements": []}]}, "completed_at_ms": 1_765_706_400_000_i64}}),
+            json!({"timestamp": "t", "ordinal": 4, "type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": "{\"command\":[\"ls\"]}", "call_id": "c1"}}),
+            json!({"timestamp": "t", "ordinal": 5, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "README.md\n"}}),
+            json!({"timestamp": "t", "ordinal": 6, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "README.md"}]}}),
+            json!({"timestamp": "t", "ordinal": 7, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": id, "turn_id": "rollout-3", "item": {"type": "AgentMessage", "id": "item-2", "content": [{"type": "Text", "text": "README.md"}]}, "completed_at_ms": 1_765_706_401_000_i64}}),
+            json!({"timestamp": "t", "ordinal": 8, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "rollout-3", "last_agent_message": "README.md"}}),
+            json!({"timestamp": "t", "ordinal": 9, "type": "compacted", "payload": {"message": "We listed files.", "replacement_history": []}}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let rollout = dir.join(format!("rollout-2026-12-01T09-00-00-{id}.jsonl"));
+        fs::write(&rollout, &text).expect("writes");
+        fs::write(dir.join(format!("rollout-2026-11-01T09-00-00-{id}.jsonl.zst")), b"\x28\xb5\x2f\xfd").expect("writes");
+
+        let found = on_disk_in(home.path());
+        assert_eq!(found.len(), 1, "one session, the plain rollout: {found:?}");
+        assert_eq!((found[0].id.as_str(), found[0].cwd.as_deref()), (id, Some(Path::new("/w/repo"))));
+        assert_eq!(transcript_in(home.path(), id), Some(rollout.clone()));
+        let discovered = discover_in(home.path(), Path::new("/w/repo"), 0, &[]).expect("found by its cwd");
+        assert_eq!((discovered.id.as_str(), discovered.transcript), (id, rollout));
+
+        let mut reader = CodexReader::default();
+        let (mut entries, mut marks) = (Vec::new(), Vec::new());
+        for line in text.lines() {
+            let read = reader.push(line);
+            entries.extend(read.entries);
+            marks.extend(read.marks);
+        }
+        let users: Vec<_> = entries.iter().filter(|entry| matches!(entry, Entry::User { .. })).collect();
+        assert_eq!(users, [&Entry::User { text: "List the files".into() }], "the prompt once");
+        let said: Vec<_> = entries.iter().filter(|entry| matches!(entry, Entry::Assistant { .. })).collect();
+        assert_eq!(said, [&Entry::Assistant { text: "README.md".into() }], "the reply once, not again from its item");
+        assert!(entries.contains(&Entry::Compaction { summary: Some("We listed files.".into()) }));
+        assert_eq!(
+            marks,
+            [
+                Mark::PromptSubmitted,
+                Mark::ToolStarted { tool_use_id: "c1".into(), tool: "shell".into() },
+                Mark::ToolFinished { tool_use_id: "c1".into() },
+                Mark::Stopped,
+            ]
+        );
+    }
+
     #[test]
     fn a_subagent_s_rollout_is_its_parent_s_side_transcript_not_a_session() {
         let home = tempfile::tempdir().expect("temp dir");
@@ -999,5 +1212,27 @@ mod tests {
         tasks_of(&mut reader, call("wait_agent", "w2", json!({"targets": ["kid-1"]})));
         let failed = tasks_of(&mut reader, output("w2", json!({"status": {"kid-1": {"errored": "boom"}}, "timed_out": false})));
         assert_eq!(failed[0].status, TaskStatus::Failed);
+    }
+
+    #[test]
+    fn a_session_s_rollout_is_found_by_its_id_and_its_compactions_read() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let id = "019b1c2d-3e4f-7a5b-8c6d-7e8f9a0b1c2d";
+        let day = home.path().join("sessions/2026/12/14");
+        fs::create_dir_all(&day).unwrap();
+        let rollout = day.join(format!("rollout-2026-12-14T10-00-00-{id}.jsonl"));
+        fs::write(&rollout, "").unwrap();
+        fs::write(day.join("rollout-2026-12-14T09-00-00-019b1c2d-3e4f-7a5b-8c6d-000000000000.jsonl"), "").unwrap();
+        assert_eq!(rollout_in(home.path(), id, None), Some(rollout.clone()));
+        assert_eq!(rollout_in(home.path(), id, Some(1_797_206_400_000)), Some(rollout), "2026-12-13 on");
+        assert_eq!(rollout_in(home.path(), id, Some(1_799_884_800_000)), None, "only from 2027-01-13");
+        assert_eq!(rollout_in(home.path(), "../x", None), None);
+
+        let lines = [
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"compacted?"}]}}"#,
+            r#"{"timestamp":"t","type":"compacted","payload":{"message":"We listed files."}}"#,
+        ]
+        .join("\n");
+        assert_eq!(compactions(&lines), [Some("We listed files.".to_owned())]);
     }
 }

@@ -19,6 +19,12 @@
 //! `Delegated` makes it run a subagent that leaves a PowerShell command
 //! running, and tells neither's end: Claude Code queues both only in the
 //! main transcript, as it does on Windows.
+//! `Compacted` makes it compact its context, as Claude Code does, which
+//! goes only to the transcript, as a boundary and the summary kept.
+//! `Nested` makes an `Agent` call of it fail before any subagent exists,
+//! then run a subagent that leaves a command running and starts a subagent
+//! of its own, beside a command the agent itself leaves running; all of
+//! them end three seconds after the turn.
 //! `Present` makes it put a plan to the person, as Claude's ExitPlanMode
 //! does, by asking leave to quit its plan mode. Its session offers the commands
 //! `count` and `compact` as it opens, and drops `compact` on a prompt.
@@ -86,6 +92,19 @@ fn report_in_transcript(cwd: &std::path::Path, session: &str, task: &str, call: 
     let content = notification(task, call);
     let line = json!({"type": "user", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": content}});
     append_to_transcript(cwd, session, &line)
+}
+
+/// Appends that Claude Code compacted the session, as its boundary and
+/// the summary it kept.
+fn compact_in_transcript(cwd: &std::path::Path, session: &str) -> Result<()> {
+    append_to_transcript(
+        cwd,
+        session,
+        &json!({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"}),
+    )?;
+    let summary =
+        json!({"type": "user", "isCompactSummary": true, "message": {"role": "user", "content": "We were adding acp."}});
+    append_to_transcript(cwd, session, &summary)
 }
 
 /// Appends that Claude Code queued the report that `task` completed, as it
@@ -354,6 +373,27 @@ pub async fn main() -> Result<()> {
                         say(&worker, &child, json!({"sessionUpdate": "tool_call_update", "toolCallId": "ps-2", "name": "PowerShell", "rawInput": {"command": "Start-Sleep 1", "description": "Render", "run_in_background": true}, "status": "pending", "title": "Start-Sleep 1", "kind": "execute"}))?;
                         say(&worker, &child, json!({"sessionUpdate": "tool_call_update", "toolCallId": "ps-2", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": answer}}]}))?;
                     }
+                    if prompt.contains("Compacted") {
+                        compact_in_transcript(&cwd, &session.to_string())?;
+                    }
+                    let nested = prompt.contains("Nested");
+                    if nested {
+                        let (child, grandchild) = (v2::SessionId::new("fake-child-4"), v2::SessionId::new("fake-child-5"));
+                        let running = |command: &str| base64::engine::general_purpose::STANDARD.encode(format!("Command running in background with ID: {command}."));
+                        say(&worker, &session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "nest-failed", "name": "Task", "rawInput": {}, "status": "pending", "title": "Task", "kind": "think"}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "nest-failed", "status": "failed", "rawOutput": "Failed to resolve base branch \"HEAD\": no worktree can be made from it"}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "subagent_update", "sessionId": "fake-child-4", "title": "Review the screens", "description": "general-purpose", "state": {"state": "running"}}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "session_message", "messageId": "nest-1", "senderSessionId": session.to_string(), "recipientSessionId": "fake-child-4", "content": [{"type": "text", "text": "Review the screens."}]}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "tool_call_update", "toolCallId": "nest-bg", "name": "Bash", "rawInput": {"command": "sleep 3 && echo THEIRS", "run_in_background": true}, "status": "pending", "title": "sleep 3 && echo THEIRS", "kind": "execute", "content": [{"type": "terminal", "terminalId": "nest-bg"}]}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "terminal_update", "terminalId": "nest-bg", "output": {"data": running("bgnest1")}}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "tool_call_update", "toolCallId": "nest-bg", "status": "completed"}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "subagent_update", "sessionId": "fake-child-5", "title": "Critique the screens", "description": "general-purpose", "state": {"state": "running"}}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "session_message", "messageId": "nest-2", "senderSessionId": "fake-child-4", "recipientSessionId": "fake-child-5", "content": [{"type": "text", "text": "Critique the screens."}]}))?;
+                        say(&worker, &grandchild, json!({"sessionUpdate": "agent_message_chunk", "messageId": "grandchild-1", "content": {"type": "text", "text": "Reading the screens."}}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "nest-own", "name": "Bash", "rawInput": {"command": "sleep 3 && echo MINE", "run_in_background": true}, "status": "pending", "title": "sleep 3 && echo MINE", "kind": "execute", "content": [{"type": "terminal", "terminalId": "nest-own"}]}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "terminal_update", "terminalId": "nest-own", "output": {"data": running("bgnest2")}}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "nest-own", "status": "completed"}))?;
+                    }
                     let powershell = prompt.contains("PowerShell");
                     if powershell {
                         let answer = "Command running in background with ID: bgps1. Output is being written to: bgps1.output";
@@ -428,6 +468,21 @@ pub async fn main() -> Result<()> {
                         queue_in_transcript(&cwd, &session.to_string(), "fake-child-3", "deleg-1")?;
                         say(&worker, &session, json!({"sessionUpdate": "state_update", "state": "running"}))?;
                         say(&worker, &session, json!({"sessionUpdate": "agent_message_chunk", "messageId": "later-deleg", "content": {"type": "text", "text": "The delegated work ended."}}))?;
+                        return say(&worker, &session, json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}));
+                    }
+                    if nested {
+                        let (child, grandchild) = (v2::SessionId::new("fake-child-4"), v2::SessionId::new("fake-child-5"));
+                        tokio::time::sleep(std::time::Duration::from_millis(3_000)).await;
+                        say(&worker, &grandchild, json!({"sessionUpdate": "agent_message_chunk", "messageId": "grandchild-2", "content": {"type": "text", "text": "Critiqued them."}}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "subagent_update", "sessionId": "fake-child-5", "state": {"state": "idle", "stopReason": "end_turn"}}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "session_message", "messageId": "nest-2:reply", "senderSessionId": "fake-child-5", "recipientSessionId": "fake-child-4", "content": [{"type": "text", "text": "Two screens need work."}]}))?;
+                        say(&worker, &child, json!({"sessionUpdate": "terminal_update", "terminalId": "nest-bg", "exitStatus": {}}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "subagent_update", "sessionId": "fake-child-4", "state": {"state": "idle", "stopReason": "end_turn"}}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "session_message", "messageId": "nest-1:reply", "senderSessionId": "fake-child-4", "recipientSessionId": session.to_string(), "content": [{"type": "text", "text": "Reviewed."}]}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "terminal_update", "terminalId": "nest-own", "exitStatus": {}}))?;
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        say(&worker, &session, json!({"sessionUpdate": "state_update", "state": "running"}))?;
+                        say(&worker, &session, json!({"sessionUpdate": "agent_message_chunk", "messageId": "later-nest", "content": {"type": "text", "text": "The nested work ended."}}))?;
                         return say(&worker, &session, json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}));
                     }
                     if prompt.contains("Later") {

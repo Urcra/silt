@@ -49,6 +49,8 @@ pub struct CallPiece {
 pub struct Usage {
     pub prompt: u64,
     pub completion: u64,
+    pub cached: u64,
+    pub reasoning: u64,
 }
 
 pub fn piece(payload: &str) -> Piece {
@@ -77,6 +79,8 @@ pub fn piece(payload: &str) -> Piece {
         usage: chunk["usage"].is_object().then(|| Usage {
             prompt: chunk["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
             completion: chunk["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+            cached: chunk["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+            reasoning: chunk["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
         }),
         done: false,
     }
@@ -104,7 +108,7 @@ mod tests {
         let thought = piece(r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#);
         assert_eq!(thought.thought.as_deref(), Some("hmm"));
         let usage = piece(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#);
-        assert_eq!(usage.usage, Some(Usage { prompt: 10, completion: 3 }));
+        assert_eq!(usage.usage, Some(Usage { prompt: 10, completion: 3, cached: 0, reasoning: 0 }));
         assert!(piece("[DONE]").done);
         assert_eq!(piece("garbage"), Piece::default());
         assert_eq!(piece(r#"{"choices":[{"delta":{"content":""}}]}"#).text, None);

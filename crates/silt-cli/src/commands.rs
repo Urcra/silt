@@ -681,15 +681,22 @@ impl Run<'_> {
         attempt: u32,
     ) -> Result<Launched, Exn<CliError>> {
         let held = self.held;
-        // Only a run whose workspace has plugins calls them, which are kept
-        // with its thread; and a desktop is its thread's.
-        let any_on = silt_daemon::plugins::installed::load(&paths::data_dir())
-            .iter()
-            .any(|installed| installed.on_in(held.workspace.id.as_str()));
+        // Only a run some plugin reaches calls them, which are kept with its
+        // thread; and a desktop is its thread's.
+        let any_on = silt_daemon::plugins::installed::load(&paths::data_dir()).iter().any(|installed| {
+            installed.on_in(held.workspace.id.as_str())
+                && silt_daemon::plugins::installed::manifest(&paths::data_dir(), &installed.id)
+                    .is_ok_and(|manifest| manifest.kind.reaches(reach.is_some()))
+        });
         let computer =
             silt_daemon::workspaces::terminal_computer(held.policy.as_ref(), self.agent, args, reach.is_some(), held.computer);
         let computer_profile = silt_daemon::workspaces::computer_profile(computer).filter(|_| !held.token.is_empty());
-        if !held.token.is_empty() && (any_on || computer_profile.is_some()) {
+        let servers = if held.token.is_empty() {
+            Vec::new()
+        } else {
+            silt_daemon::mcp_servers::on_in(&paths::data_dir(), held.workspace.id.as_str(), held.policy.as_ref())
+        };
+        if !held.token.is_empty() && (any_on || computer_profile.is_some() || !servers.is_empty()) {
             bind_run_token(&held.token, self.thread)?;
         }
         let exe = env::current_exe().or_raise(|| CliError("cannot find the silt executable".into()))?;
@@ -754,6 +761,13 @@ impl Run<'_> {
                 command: exe.clone(),
                 args: silt_daemon::workspaces::computer_args(self.thread, computer, &held.token),
             }),
+            servers: servers
+                .into_iter()
+                .map(|name| {
+                    let args = silt_daemon::mcp_servers::proxy_args(&name, &held.token);
+                    (name, McpServer { command: exe.clone(), args })
+                })
+                .collect(),
             hook_command: format!("{} hook", silt_agents::shell_quote(&exe.to_string_lossy())),
             hook_program: exe.clone(),
             instructions: {
@@ -1209,6 +1223,23 @@ pub fn track_from_hook(agent: &str) -> Result<(), Exn<CliError>> {
 /// Forwards an agent hook to the daemon, and prints any context the daemon
 /// has for the agent in Claude Code's hook output format. Never fails, so a
 /// missing daemon can't break the agent session.
+/// Appends the status agy gives its status line to `file`, which the daemon
+/// reads while it starts a remote conversation (ADR 0216). It prints a
+/// status line too, should anyone look at that terminal.
+pub fn agy_status(file: &Path) {
+    let mut input = String::new();
+    if io::stdin().read_to_string(&mut input).is_err() {
+        return;
+    }
+    if let Some(line) = silt_agents::antigravity_remote::status_line(&input) {
+        let appended = OpenOptions::new().create(true).append(true).open(file);
+        if let Ok(mut appended) = appended {
+            let _ = io::Write::write_all(&mut appended, format!("{line}\n").as_bytes());
+        }
+    }
+    println!("Started from Silt");
+}
+
 pub fn hook(agent: Option<&str>, event: &str) {
     let mut input = String::new();
     if io::stdin().read_to_string(&mut input).is_err() {
@@ -1648,6 +1679,12 @@ pub fn show(thread: &str) -> Result<(), Exn<CliError>> {
     ensure_daemon()?;
     let lines: Vec<ShowLine> = call(&Request::Show { thread: thread.into() })?;
     print!("{}", render::safe(&render::show(&lines)));
+    if let Ok(usage) = call::<silt_daemon::protocol::ThreadUsageView>(&Request::ThreadUsage { thread: thread.into() }) {
+        let summary = crate::usage::render_thread_usage(&usage);
+        if !summary.is_empty() {
+            print!("{}", render::safe(&summary));
+        }
+    }
     Ok(())
 }
 

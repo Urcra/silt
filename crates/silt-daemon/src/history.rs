@@ -230,7 +230,7 @@ pub(crate) struct WholeRead {
 }
 
 /// How a history kept in the store is written.
-pub(crate) const STORED_FORMAT: i64 = 2;
+pub(crate) const STORED_FORMAT: i64 = 3;
 
 /// A history of fewer entries is read whole quickly enough, so it isn't
 /// kept in the store.
@@ -1464,6 +1464,29 @@ impl Core {
             }
         }
         turns
+    }
+
+    /// The last message of the first turn of `thread` that ended at or
+    /// after `since_ms`, as the recording machine's clock has it; empty for
+    /// a turn that said nothing (ADR 0217).
+    pub(crate) fn turn_ended_since(&self, thread: ThreadId, since_ms: i64) -> Option<String> {
+        let family = self.families.get(&self.threads.get(&thread)?.family)?;
+        let mut reader = HistoryReader::default();
+        let mut said: Option<String> = None;
+        for item in family.history(thread) {
+            for shown in entry_texts(&mut reader, item.delta) {
+                if shown.kind == "assistant" && shown.side.is_none() && item.delta.time_ms >= since_ms {
+                    said = Some(shown.text);
+                }
+            }
+            if item.source == HistorySource::Own
+                && item.delta.time_ms >= since_ms
+                && let Op::Conv(ConvOp::Turn { mark: TurnMark::Stopped, .. }) = item.delta.op
+            {
+                return Some(said.unwrap_or_default());
+            }
+        }
+        None
     }
 }
 

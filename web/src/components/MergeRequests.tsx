@@ -33,6 +33,7 @@ import {
   type DotTone,
   EmptyState,
   Icon,
+  KeyValue,
   Skeleton,
   Tabs,
   Textarea,
@@ -40,6 +41,7 @@ import {
   cx,
   toast,
 } from '../ui'
+import { cacheHitRatio, fmtPct, fmtTok, fmtUsd } from '../usageFormat'
 import { CommentThread } from './CommentThread'
 import { Conversation } from './Conversation'
 import { CopyLink } from './CopyLink'
@@ -785,6 +787,12 @@ export function MergeRequest({ id }: { id: string }) {
   const hash = useRouterState({ select: (state) => state.location.hash }).replace(/^#/, '')
   const picked = /^file-(.+)$/.exec(safeDecode(hash))?.[1]
   const fork = details.data?.mr.fork
+  const forkUsage = useQuery({
+    queryKey: keys.threadUsage(fork ?? ''),
+    queryFn: () => api.threadUsage(fork!),
+    enabled: fork !== undefined,
+    retry: false,
+  })
   // Placed as the diff numbers the lines, with git's rewrites and other agents' edits or without.
   const comments = useQuery({
     queryKey: [...keys.comments(fork ?? ''), '', hidden],
@@ -929,6 +937,37 @@ export function MergeRequest({ id }: { id: string }) {
         wide && (
           <div className="flex flex-col gap-5 p-4">
             <Approval {...decision} />
+            {forkUsage.data && forkUsage.data.total_tokens > 0 && (
+              <section aria-label="Fork usage" className="flex flex-col gap-2 border-t border-line-subtle pt-4">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="font-mono text-2xs tracking-[0.14em] text-fg-2 uppercase">Usage</h3>
+                  <Link to="/settings/$section" params={{ section: 'usage' }} className="text-2xs text-accent-fg hover:text-fg-1">
+                    Open Usage
+                  </Link>
+                </div>
+                <KeyValue
+                  rows={[
+                    [
+                      'Est. cost',
+                      forkUsage.data.local
+                        ? '$0.00 (local)'
+                        : forkUsage.data.cost_usd === 0 && forkUsage.data.unpriced_tokens > 0
+                          ? 'Unpriced'
+                          : `${fmtUsd(forkUsage.data.cost_usd)} · API est.`,
+                    ],
+                    [
+                      'Tokens',
+                      `${fmtTok(forkUsage.data.total_tokens)}${
+                        forkUsage.data.tokens.cache_read > 0 ? ` (${fmtPct(cacheHitRatio(forkUsage.data.tokens))} cached)` : ''
+                      }`,
+                    ],
+                    ...(forkUsage.data.models.length > 0
+                      ? ([['Models', forkUsage.data.models.map((m) => m.model).join(', ')]] as [ReactNode, ReactNode][])
+                      : []),
+                  ]}
+                />
+              </section>
+            )}
           </div>
         )
       }
@@ -962,6 +1001,16 @@ export function MergeRequest({ id }: { id: string }) {
             {forkThread?.owner && <Avatar name={forkThread.owner} size={16} />}
             {forkThread?.owner ?? 'Someone'} opened it <span data-volatile>{ago(Number(mr.opened_ms), now)}</span>
           </span>
+          {forkUsage.data && forkUsage.data.total_tokens > 0 && (
+            <span
+              className="font-mono text-2xs text-fg-2 tabular-nums"
+              title={forkUsage.data.models.map((m) => m.model).join(', ')}
+            >
+              · {forkUsage.data.local ? '$0.00 (local)' : `~${fmtUsd(forkUsage.data.cost_usd)}`} ·{' '}
+              {fmtTok(forkUsage.data.total_tokens)} tokens
+              {forkUsage.data.tokens.cache_read > 0 && ` (${Math.round(cacheHitRatio(forkUsage.data.tokens) * 100)}% cached)`}
+            </span>
+          )}
         </p>
         {mr.summary && <Summary text={mr.summary} />}
         {(open || details.data.guide) && (

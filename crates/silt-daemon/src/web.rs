@@ -198,6 +198,9 @@ pub(crate) async fn start(
         // A theme's fonts, which its CSS loads with no token (ADR 0099); only
         // faces of the person's current themes.
         .route("/theme-fonts/{id}/{file}", get(theme_font))
+        // An authorization server's redirect carries no token: its `state`,
+        // made for one sign-in, is the whole permission (ADR 0224).
+        .route("/oauth/callback", get(oauth_callback))
         .route("/f/{key}/", get(serve_frame))
         .route("/f/{key}/{*path}", get(frame_file))
         .fallback(asset)
@@ -294,6 +297,17 @@ fn api_routes() -> Router<Web> {
         .route("/api/page-connectors/import", post(import_page_connectors))
         .route("/api/page-connectors/{name}/tools", get(connector_tools))
         .route("/api/page-connectors/{name}/secret", put(set_connector_secret))
+        .route("/api/mcp-servers", get(mcp_servers_list))
+        .route("/api/mcp-servers/probe", post(mcp_server_probe))
+        .route("/api/mcp-servers/importable", get(mcp_server_importable))
+        .route("/api/mcp-servers/{name}", put(mcp_server_put).delete(mcp_server_remove))
+        .route("/api/mcp-servers/{name}/tools", get(connector_tools))
+        .route("/api/mcp-servers/{name}/secret", put(set_connector_secret))
+        .route("/api/mcp-servers/{name}/sign-in", post(mcp_server_sign_in))
+        .route("/api/mcp-servers/{name}/sign-out", post(mcp_server_sign_out))
+        .route("/api/mcp-proposals", get(mcp_proposals))
+        .route("/api/mcp-proposals/{id}", post(mcp_proposal_answer))
+        .route("/api/threads/{id}/mcp-missing", get(mcp_servers_missing))
         .route("/api/threads/{id}/artifacts/{artifact}/sheet", post(sheet_data))
         .route("/api/threads/{id}/artifacts/{artifact}/sheet.xlsx", get(sheet_xlsx))
         .route(
@@ -314,9 +328,15 @@ fn api_routes() -> Router<Web> {
         .route("/api/agents", get(agents))
         .route("/api/agents/start", post(agent_start).layer(DefaultBodyLimit::max(PROMPT_BODY_BYTES)))
         .route("/api/agents/{agent}/usage", get(agent_usage))
+        .route("/api/usage", get(usage_overview))
+        .route("/api/threads/{id}/usage", get(thread_usage))
+        .route("/api/usage/prices", get(usage_prices).put(set_usage_prices))
         .route("/api/clones/branches", get(branches))
         .route("/api/cloud", get(cloud_launches).post(cloud_start))
+        .route("/api/cloud/antigravity", post(antigravity_remote_start))
         .route("/api/threads/{id}/cloud/send", post(cloud_send))
+        .route("/api/cloud/calls", get(cloud_calls))
+        .route("/api/cloud/calls/{id}/answer", post(cloud_answer))
         .route("/api/projects", get(projects).post(add_clone))
         .route("/api/org", get(org))
         .route("/api/org/change", post(org_change))
@@ -2201,7 +2221,7 @@ async fn page_assets(
 async fn page_mcp(
     State(web): State<Web>,
     Path((thread, artifact)): Path<(String, String)>,
-    Json(asked): Json<crate::connectors::McpAsk>,
+    Json(asked): Json<crate::mcp_servers::McpAsk>,
 ) -> HttpResponse {
     if let Err(refused) = consented(&web, &thread, &artifact, "mcp").await {
         return refused.into_response();
@@ -2213,10 +2233,7 @@ async fn page_connectors(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::PageConnectors).await
 }
 
-async fn set_page_connectors(
-    State(web): State<Web>,
-    Json(connectors): Json<Vec<crate::connectors::PageConnector>>,
-) -> HttpResponse {
+async fn set_page_connectors(State(web): State<Web>, Json(connectors): Json<Vec<crate::mcp_servers::McpServer>>) -> HttpResponse {
     ask(&web, Request::SetPageConnectors { connectors }).await
 }
 
@@ -2241,6 +2258,96 @@ async fn set_connector_secret(
     Json(secret): Json<ConnectorSecret>,
 ) -> HttpResponse {
     ask(&web, Request::SetConnectorSecret { name, header: secret.header, value: secret.value }).await
+}
+
+async fn mcp_servers_list(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::McpServersList).await
+}
+
+#[derive(serde::Deserialize)]
+struct ProbeBody {
+    target: String,
+}
+
+async fn mcp_server_probe(State(web): State<Web>, Json(body): Json<ProbeBody>) -> HttpResponse {
+    ask(&web, Request::McpServerProbe { target: body.target }).await
+}
+
+async fn mcp_server_importable(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::McpServerImportable).await
+}
+
+/// Adds the server, or changes the one at this path's name into it, which
+/// may rename it.
+async fn mcp_server_put(
+    State(web): State<Web>,
+    Path(name): Path<String>,
+    Json(server): Json<crate::mcp_servers::McpServer>,
+) -> HttpResponse {
+    ask(&web, Request::McpServerPut { server: Box::new(server), previous: Some(name) }).await
+}
+
+async fn mcp_server_remove(State(web): State<Web>, Path(name): Path<String>) -> HttpResponse {
+    ask(&web, Request::McpServerRemove { name }).await
+}
+
+async fn mcp_server_sign_in(State(web): State<Web>, Path(name): Path<String>) -> HttpResponse {
+    ask(&web, Request::McpServerSignIn { name }).await
+}
+
+async fn mcp_server_sign_out(State(web): State<Web>, Path(name): Path<String>) -> HttpResponse {
+    ask(&web, Request::McpServerSignOut { name }).await
+}
+
+#[derive(serde::Deserialize)]
+struct ProposalsQuery {
+    #[serde(default)]
+    thread: Option<String>,
+}
+
+async fn mcp_proposals(State(web): State<Web>, Query(query): Query<ProposalsQuery>) -> HttpResponse {
+    ask(&web, Request::McpProposals { thread: query.thread }).await
+}
+
+#[derive(serde::Deserialize)]
+struct ProposalAnswer {
+    accept: bool,
+}
+
+async fn mcp_proposal_answer(State(web): State<Web>, Path(id): Path<u64>, Json(body): Json<ProposalAnswer>) -> HttpResponse {
+    ask(&web, Request::McpProposalAnswer { id, accept: body.accept }).await
+}
+
+async fn mcp_servers_missing(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::McpServersMissing { thread }).await
+}
+
+#[derive(serde::Deserialize)]
+struct OAuthRedirect {
+    state: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// The authorization server sends the browser back here once the person
+/// signed in, or didn't; the tab says how it went.
+async fn oauth_callback(State(web): State<Web>, Query(redirect): Query<OAuthRedirect>) -> axum::response::Response {
+    let asked = Request::McpOAuthCallback { state: redirect.state, code: redirect.code, error: redirect.error };
+    let said = match answer(&web, asked).await {
+        Ok(data) => data.as_str().unwrap_or("Signed in. You can close this tab.").to_owned(),
+        Err(failed) => failed.message,
+    };
+    axum::response::Html(format!(
+        "<!doctype html><meta charset=utf-8><title>Silt</title><body style=\"font-family:system-ui;margin:3rem\"><p>{}</p>",
+        html_escape(&said)
+    ))
+    .into_response()
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// A doc's text, or edits of it (ADR 0077).
@@ -2570,6 +2677,63 @@ async fn agent_usage(State(web): State<Web>, Path(agent): Path<String>, Query(qu
     ask(&web, Request::AgentUsage { agent, thread: query.thread, refresh: query.refresh }).await
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_resolution() -> crate::protocol::Resolution {
+    crate::protocol::Resolution::Day
+}
+
+#[derive(Deserialize)]
+struct UsageOverviewQuery {
+    #[serde(default)]
+    since_ms: Option<i64>,
+    #[serde(default)]
+    until_ms: Option<i64>,
+    #[serde(default)]
+    tz_offset_minutes: i32,
+    #[serde(default = "default_resolution")]
+    resolution: crate::protocol::Resolution,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default = "default_true")]
+    include_subagents: bool,
+}
+
+async fn usage_overview(State(web): State<Web>, Query(query): Query<UsageOverviewQuery>) -> HttpResponse {
+    ask(
+        &web,
+        Request::UsageOverview {
+            since_ms: query.since_ms,
+            until_ms: query.until_ms,
+            tz_offset_minutes: query.tz_offset_minutes,
+            resolution: query.resolution,
+            workspace: query.workspace,
+            project: query.project,
+            agent: query.agent,
+            include_subagents: query.include_subagents,
+        },
+    )
+    .await
+}
+
+async fn thread_usage(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::ThreadUsage { thread }).await
+}
+
+async fn usage_prices(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::UsagePrices).await
+}
+
+async fn set_usage_prices(State(web): State<Web>, Json(overrides): Json<crate::protocol::PriceOverrides>) -> HttpResponse {
+    ask(&web, Request::SetUsagePrices { overrides }).await
+}
+
 #[derive(Deserialize)]
 struct AgentStart {
     #[serde(default)]
@@ -2793,10 +2957,29 @@ async fn agent_start(State(web): State<Web>, Json(body): Json<AgentStart>) -> Ht
 struct CloudStart {
     clone: std::path::PathBuf,
     task: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
 }
 
 async fn cloud_start(State(web): State<Web>, Json(body): Json<CloudStart>) -> HttpResponse {
-    ask(&web, Request::CloudStart { clone: body.clone, task: body.task }).await
+    ask(&web, Request::CloudStart { clone: body.clone, task: body.task, agent: body.agent, environment: body.environment }).await
+}
+
+#[derive(Deserialize)]
+struct AntigravityRemoteStart {
+    clone: std::path::PathBuf,
+    task: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    new_project: bool,
+}
+
+async fn antigravity_remote_start(State(web): State<Web>, Json(body): Json<AntigravityRemoteStart>) -> HttpResponse {
+    let AntigravityRemoteStart { clone, task, project, new_project } = body;
+    ask(&web, Request::AntigravityRemoteStart { clone, task, project, new_project }).await
 }
 
 async fn cloud_launches(State(web): State<Web>) -> HttpResponse {
@@ -2810,6 +2993,21 @@ struct CloudSend {
 
 async fn cloud_send(State(web): State<Web>, Path(thread): Path<String>, Json(body): Json<CloudSend>) -> HttpResponse {
     ask(&web, Request::CloudSend { thread, text: body.text }).await
+}
+
+async fn cloud_calls(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::CloudCalls).await
+}
+
+#[derive(Deserialize)]
+struct CloudAnswer {
+    allow: bool,
+    #[serde(default)]
+    words: Option<String>,
+}
+
+async fn cloud_answer(State(web): State<Web>, Path(id): Path<String>, Json(body): Json<CloudAnswer>) -> HttpResponse {
+    ask(&web, Request::CloudAnswer { id, allow: body.allow, words: body.words }).await
 }
 
 #[derive(Deserialize)]

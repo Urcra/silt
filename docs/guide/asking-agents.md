@@ -55,3 +55,5 @@ A workspace's rules, in Settings › Workspaces, decide what agents may ask. An 
 Calling the unmodified Antigravity CLI (`agy`) as a subagent from another harness is explicitly permitted under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/) ([ADR 0157](https://github.com/Urcra/silt/blob/main/docs/adr/0157-re-enable-antigravity-asks-usage-and-auto-judge.md)), so Antigravity is allowed by default like any other workspace agent. Do not share or pool personal Google accounts across users or rotate multiple consumer accounts on one machine.
 
 A refused ask fails at once, with the reason, and nothing is started. The agent can then ask another agent or do the work itself.
+
+To hand a whole task to a session in a vendor's cloud instead, such as Claude Code on the web, an agent uses `silt_cloud`, which asks you every time: see [Let agents start and steer them](cloud.md#let-agents-start-and-steer-them).

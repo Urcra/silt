@@ -450,10 +450,15 @@ pub enum ConvOp {
     },
     /// The thread was reverted to the turn ending with `to` (ADR 0029): its
     /// conversation after `to` and before this mark is rewound, kept in the
-    /// history but no longer the conversation. Last, as stored deltas name
-    /// variants by position.
+    /// history but no longer the conversation.
     Rewound {
         to: DeltaId,
+    },
+    /// `session` runs in its agent's own cloud, under the session's own id,
+    /// as a Codex Cloud thread does (ADR 0218). Last, as stored deltas name
+    /// variants by position.
+    CloudThread {
+        session: SessionRef,
     },
 }
 

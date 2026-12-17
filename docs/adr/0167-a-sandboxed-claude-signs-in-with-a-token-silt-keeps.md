@@ -1,8 +1,9 @@
 # 0167: A sandboxed Claude signs in with a token Silt keeps
 
-- Status: accepted
+- Status: superseded by 0215
 - Date: 2026-12-04
 - Amends: [ADR 0093](0093-silt-sandboxes-the-agents-it-starts.md) (the agent's own model reached through the gateway), [ADR 0056](0056-signing-an-agent-in-from-the-web-ui.md) (the sign-in a card runs)
+- Amended by: [ADR 0215](0215-a-sandboxed-claude-signs-in-for-itself.md): A sandboxed Claude signs in for itself, and Silt keeps no token
 
 ## Context
 Silt's sandbox hides the agent's stored sign-in (ADR 0093): Claude Code's `~/.claude/.credentials.json` never enters it. The gateway adds the agent's model key instead, but only a key the run has in a variable, such as `ANTHROPIC_API_KEY`.

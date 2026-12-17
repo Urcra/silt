@@ -190,6 +190,9 @@ pub struct Policy {
     /// What agents may ask of other agents (ADR 0120).
     #[serde(default, skip_serializing_if = "crate::AskPolicy::is_empty")]
     pub asks: crate::AskPolicy,
+    /// What agents may do with cloud sessions in a vendor's cloud (ADR 0217).
+    #[serde(default, skip_serializing_if = "crate::CloudPolicy::is_empty")]
+    pub cloud: crate::CloudPolicy,
     /// Who checks commands on Auto for an agent without an auto mode,
     /// whatever a thread or the workspace's defaults choose (ADR 0132).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +329,7 @@ impl Policy {
             folder_layers,
             plugins: self.plugins.stricter(&other.plugins),
             asks: self.asks.stricter(&other.asks),
+            cloud: self.cloud.stricter(&other.cloud),
             // An org's choice holds on its members' machines.
             auto_judge: other.auto_judge.clone().or_else(|| self.auto_judge.clone()),
             computer: lower(self.computer, other.computer),
@@ -343,7 +347,13 @@ impl Policy {
     /// An org's policy as it applies to its members: what only the person
     /// turns on is left out, so it can only cap or refuse.
     pub fn as_org(&self) -> Self {
-        Self { computer: None, computer_builtin: false, computer_sync_screenshots: false, ..self.without_local_only() }
+        Self {
+            computer: None,
+            computer_builtin: false,
+            computer_sync_screenshots: false,
+            cloud: self.cloud.as_org(),
+            ..self.without_local_only()
+        }
     }
 
     /// An org's policy as it applies: a workspace bound to its server can't

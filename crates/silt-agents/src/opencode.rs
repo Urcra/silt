@@ -20,6 +20,16 @@ use crate::{
 
 pub const AGENT: &str = "opencode";
 
+/// Where OpenCode keeps the person's configuration: `$OPENCODE_CONFIG_DIR`,
+/// else `opencode` in the XDG config folder, on every system.
+fn config_dir(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    env("OPENCODE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("opencode")))
+        .unwrap_or_else(|| home.join(".config/opencode"))
+}
+
 /// Runs `opencode` and returns its output. The output goes through a file:
 /// OpenCode cuts its output short when writing large amounts to a pipe. It
 /// holds a conversation, so the file is private to this user, unique to
@@ -106,10 +116,49 @@ pub fn key(line: &str) -> Option<String> {
     }
 }
 
-/// Reads records, remembering each message's role for its parts.
+/// Reads records, remembering each message's role and model for its parts.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct OpenCodeReader {
     roles: HashMap<String, String>,
+    #[serde(default)]
+    models: HashMap<String, (Option<String>, bool)>,
+    #[serde(default)]
+    message_usage_seen: HashSet<String>,
+}
+
+fn opencode_is_local(provider: Option<&str>) -> bool {
+    matches!(provider.map(str::to_ascii_lowercase).as_deref(), Some("ollama" | "lmstudio" | "llamacpp" | "llama.cpp" | "local"))
+}
+
+fn parse_opencode_tokens(
+    message_key: String,
+    tokens: &Value,
+    model: Option<String>,
+    cost_usd: Option<f64>,
+    local: bool,
+) -> Option<Entry> {
+    let count = |key: &str| tokens.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let input = count("input");
+    let reasoning = count("reasoning");
+    // OpenCode reports reasoning separately from output.
+    let output = count("output").saturating_add(reasoning);
+    let cache_read = tokens.pointer("/cache/read").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write = tokens.pointer("/cache/write").and_then(Value::as_u64).unwrap_or(0);
+    if input + cache_read + cache_write + output == 0 {
+        return None;
+    }
+    Some(Entry::Usage {
+        message: message_key,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: 0,
+        reasoning,
+        model,
+        cost_micros: cost_usd.and_then(crate::entry::usd_to_micros),
+        local,
+    })
 }
 
 impl Reader for OpenCodeReader {
@@ -131,8 +180,26 @@ impl Reader for OpenCodeReader {
             if role == "user" {
                 read.marks.push(Mark::PromptSubmitted);
             }
+            let model = message
+                .get("modelID")
+                .or_else(|| message.pointer("/model/modelID"))
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            let provider = message.get("providerID").or_else(|| message.pointer("/model/providerID")).and_then(Value::as_str);
+            let local = opencode_is_local(provider);
             if let Some(id) = message.get("id").and_then(Value::as_str) {
-                self.roles.insert(id.to_owned(), role);
+                self.roles.insert(id.to_owned(), role.clone());
+                self.models.insert(id.to_owned(), (model.clone(), local));
+                if role != "user"
+                    && let Some(tokens) = message.get("tokens").filter(|t| t.is_object())
+                    && let Some(entry) =
+                        parse_opencode_tokens(id.to_owned(), tokens, model, message.get("cost").and_then(Value::as_f64), local)
+                {
+                    self.message_usage_seen.insert(id.to_owned());
+                    read.entries.push(entry);
+                    return read;
+                }
             }
             read.entries.push(Entry::Other { kind: "message".into() });
             return read;
@@ -142,8 +209,8 @@ impl Reader for OpenCodeReader {
             return read;
         };
         let field = |key: &str| part.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-        let role =
-            part.get("messageID").and_then(Value::as_str).and_then(|id| self.roles.get(id)).map_or("assistant", String::as_str);
+        let message_id = part.get("messageID").and_then(Value::as_str);
+        let role = message_id.and_then(|id| self.roles.get(id)).map_or("assistant", String::as_str);
         match field("type").as_str() {
             "text" if part.get("synthetic").and_then(Value::as_bool) == Some(true) => match reported(&field("text")) {
                 Some(task) => read.entries.push(Entry::Task(task)),
@@ -179,8 +246,25 @@ impl Reader for OpenCodeReader {
                 read.entries.extend(task.map(Entry::Task));
             }
             "compaction" => read.entries.push(Entry::Compaction { summary: None }),
-            "step-finish" if field("reason") == "stop" => {
-                read.marks.push(Mark::Stopped);
+            "step-finish" => {
+                if field("reason") == "stop" {
+                    read.marks.push(Mark::Stopped);
+                }
+                let already = message_id.is_some_and(|id| self.message_usage_seen.contains(id));
+                if !already && let Some(tokens) = part.get("tokens").filter(|t| t.is_object()) {
+                    let (model, local) = message_id.and_then(|id| self.models.get(id)).cloned().unwrap_or((None, false));
+                    let part_id = field("id");
+                    let key = if !part_id.is_empty() {
+                        format!("step:{part_id}")
+                    } else {
+                        format!("step:{}", message_id.unwrap_or("unknown"))
+                    };
+                    if let Some(entry) =
+                        parse_opencode_tokens(key, tokens, model, part.get("cost").and_then(Value::as_f64), local)
+                    {
+                        read.entries.push(entry);
+                    }
+                }
                 read.entries.push(Entry::Other { kind: "step-finish".into() });
             }
             other => read.entries.push(Entry::Other { kind: other.to_owned() }),
@@ -370,12 +454,17 @@ impl Agent for OpenCode {
         if project.is_some() {
             return Vec::new();
         }
-        let config = env("OPENCODE_CONFIG_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("opencode")))
-            .unwrap_or_else(|| home.join(".config/opencode"));
-        vec![Store::new(Scope::Everywhere, Kind::Rules, config.join("AGENTS.md"))]
+        vec![Store::new(Scope::Everywhere, Kind::Rules, config_dir(home, env).join("AGENTS.md"))]
+    }
+
+    fn mcp_configs(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::McpConfig> {
+        let dir = config_dir(home, env);
+        let given = env("OPENCODE_CONFIG").filter(|file| !file.is_empty()).map(PathBuf::from);
+        given
+            .into_iter()
+            .chain(["opencode.json", "opencode.jsonc", "config.json"].iter().map(|file| dir.join(file)))
+            .map(|path| crate::McpConfig { path, format: crate::McpFormat::OpenCode })
+            .collect()
     }
 
     fn id(&self) -> &'static str {

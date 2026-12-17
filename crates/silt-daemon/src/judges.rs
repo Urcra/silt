@@ -259,10 +259,12 @@ impl Core {
             cwd: run.checkout.clone(),
             mcp: None,
             computer: None,
+            servers: Vec::new(),
             load: None,
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         };
         let token = run.token.clone();
         let sandbox = run.sandbox.as_ref().map(|(reach, token, workspace)| AcpSandbox {

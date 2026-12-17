@@ -6,10 +6,12 @@
 
 pub mod acp;
 pub mod antigravity;
+pub mod antigravity_remote;
 pub mod builtin;
 pub mod claude;
 pub mod cloud;
 pub mod codex;
+pub mod codex_cloud;
 pub mod conventions;
 pub mod copilot;
 mod entry;
@@ -19,6 +21,7 @@ pub mod history;
 pub mod memory;
 pub mod oneshot;
 pub mod opencode;
+mod pty;
 pub mod qudiks;
 mod render;
 mod rewrite;
@@ -221,6 +224,26 @@ pub struct McpServer {
     pub args: Vec<String>,
 }
 
+/// A file an agent CLI names the person's MCP servers in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpConfig {
+    pub path: PathBuf,
+    pub format: McpFormat,
+}
+
+/// How an agent CLI's file names MCP servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpFormat {
+    /// JSON's `mcpServers`: each a `command` with `args` and `env`, or a
+    /// `url`, `httpUrl` or `serverUrl`.
+    McpServers,
+    /// TOML's `[mcp_servers.<name>]`, Codex's.
+    CodexToml,
+    /// JSON with comments, `mcp`: a `local` server's `command` array, or a
+    /// `remote` one's `url`. OpenCode's.
+    OpenCode,
+}
+
 /// The name agents see Silt's tools under: `mcp__silt__…`.
 pub const SILT_SERVER: &str = "silt";
 /// The name agents see the computer tools under, so they read as the
@@ -236,6 +259,9 @@ pub struct LaunchPlan {
     pub mcp: McpServer,
     /// The computer tools' server, when the workspace allows computer use.
     pub computer: Option<McpServer>,
+    /// The MCP servers the person set up for agents in the run's workspace,
+    /// each a `silt mcp --server` proxy under the server's own name (ADR 0224).
+    pub servers: Vec<(String, McpServer)>,
     /// Shell command that forwards hook events: `<command> <Event>`.
     pub hook_command: String,
     /// The `silt` that command runs, for agents that can start a program
@@ -306,8 +332,10 @@ impl LaunchPlan {
     }
 
     /// The MCP servers to write into the agent's configuration, by name.
-    pub fn servers(&self) -> impl Iterator<Item = (&'static str, &McpServer)> {
-        std::iter::once((SILT_SERVER, &self.mcp)).chain(self.computer.iter().map(|server| (COMPUTER_SERVER, server)))
+    pub fn servers(&self) -> impl Iterator<Item = (&str, &McpServer)> {
+        std::iter::once((SILT_SERVER, &self.mcp))
+            .chain(self.computer.iter().map(|server| (COMPUTER_SERVER, server)))
+            .chain(self.servers.iter().map(|(name, server)| (name.as_str(), server)))
     }
 }
 
@@ -553,11 +581,11 @@ pub trait Agent: Send + Sync {
     fn sign_in(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         Vec::new()
     }
-    /// The variable of its [`Agent::model_apis`] that a long-lived token
-    /// Silt keeps for it goes in, when it can sign in with one: in Silt's
-    /// sandbox, where its stored sign-in is hidden, the gateway adds that
-    /// token instead (ADR 0167).
-    fn kept_sign_in(&self) -> Option<&'static str> {
+    /// The variable that gives it a config folder of its own, when it can
+    /// keep a sign-in there: in Silt's sandbox, where its stored sign-in is
+    /// hidden, it gets one Silt makes, and signs in there for itself through
+    /// its own flow (ADR 0215).
+    fn own_config(&self) -> Option<&'static str> {
         None
     }
     /// The files in its homes that configure what it runs — hooks, MCP server
@@ -567,6 +595,11 @@ pub trait Agent: Send + Sync {
     /// first, so pinning it closes the gap either way. Its sessions and other
     /// state stay writable. `env` reads the run's variables.
     fn read_only_home(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// The files its CLI names the person's MCP servers in, for Silt to
+    /// import them from (ADR 0224). `env` reads the variables.
+    fn mcp_configs(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<McpConfig> {
         Vec::new()
     }
     /// What in its homes belongs to every project, which a run in `cwd`
@@ -995,6 +1028,7 @@ mod tests {
             cwd: scratch.to_owned(),
             mcp: McpServer { command: "silt".into(), args: vec!["mcp".into()] },
             computer: None,
+            servers: Vec::new(),
             hook_command: "silt hook".into(),
             hook_program: "silt".into(),
             instructions: None,
@@ -1045,9 +1079,10 @@ mod tests {
     }
 
     /// Every agent gets the computer tools beside Silt's, as their own
-    /// server, so they read as `mcp__computer__…` (ADR 0161).
+    /// server, so they read as `mcp__computer__…` (ADR 0161), and the
+    /// person's MCP servers each under its own name (ADR 0224).
     #[test]
-    fn every_agent_gets_the_computer_server_beside_silt_s() {
+    fn every_agent_gets_the_computer_server_and_the_persons_beside_silt_s() {
         fn texts(dir: &Path, into: &mut String) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -1061,11 +1096,12 @@ mod tests {
         for agent in AGENTS {
             let home = tempfile::tempdir().expect("temp home");
             let scratch = tempfile::tempdir().expect("temp dir");
-            let plan = |computer: Option<McpServer>| LaunchPlan {
+            let plan = |computer: Option<McpServer>, servers: Vec<(String, McpServer)>| LaunchPlan {
                 start: Start::New { id: None },
                 cwd: scratch.path().to_owned(),
                 mcp: McpServer { command: "silt".into(), args: vec!["mcp".into()] },
                 computer,
+                servers,
                 hook_command: "silt hook".into(),
                 hook_program: "silt".into(),
                 instructions: None,
@@ -1093,11 +1129,18 @@ mod tests {
                 texts(scratch.path(), &mut seen);
                 seen
             };
-            let without = seen(&plan(None));
+            let without = seen(&plan(None, Vec::new()));
             assert!(without.contains("mcp") && !without.contains("--computer"), "{}: {without}", agent.id());
-            let with = seen(&plan(Some(McpServer { command: "silt".into(), args: vec!["mcp".into(), "--computer".into()] })));
+            let with = seen(&plan(
+                Some(McpServer { command: "silt".into(), args: vec!["mcp".into(), "--computer".into()] }),
+                Vec::new(),
+            ));
             assert!(with.contains("\"computer\"") || with.contains("mcp_servers.computer."), "{}: {with}", agent.id());
             assert!(with.contains("--computer"), "{}: {with}", agent.id());
+            let blender = McpServer { command: "silt".into(), args: vec!["mcp".into(), "--server".into(), "blender".into()] };
+            let with = seen(&plan(None, vec![("blender".into(), blender)]));
+            assert!(with.contains("\"blender\"") || with.contains("mcp_servers.blender."), "{}: {with}", agent.id());
+            assert!(with.contains("--server"), "{}: {with}", agent.id());
         }
     }
 
@@ -1159,5 +1202,82 @@ mod tests {
         replace_transcript(&path, "one\ntwo\nthree\n").expect("restores");
         assert_eq!(std::fs::read_to_string(&path).expect("reads"), "one\ntwo\nthree\n");
         assert_eq!(backups(dir.path()), 1, "the lines Silt never saw are kept");
+    }
+
+    #[test]
+    fn extracts_detailed_usage_from_every_agent_adapter() {
+        // Claude Code: uncached input, cache read, 5m + 1h cache write, thinking, model, costUSD, skips <synthetic>
+        let claude_line = r#"{"type":"assistant","requestId":"req_1","costUSD":0.42,"message":{"id":"msg_1","model":"claude-opus-4-6","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":100,"cache_read_input_tokens":500,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":100},"output_tokens":80,"output_tokens_details":{"thinking_tokens":30}}}}"#;
+        let entries = claude::normalize(claude_line);
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 100, output: 80, cache_read: 500, cache_write: 200, cache_write_1h: 100, reasoning: 30, model: Some(m), cost_micros: Some(420_000), local: false }
+            if message == "msg_1:req_1" && m == "claude-opus-4-6"
+        )));
+        let synthetic = r#"{"type":"assistant","message":{"id":"msg_s","model":"<synthetic>","content":[],"usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        assert!(!claude::normalize(synthetic).iter().any(|e| matches!(e, Entry::Usage { .. })));
+
+        // Codex: tracks turn_context model, computes deltas from total_token_usage, subtracts cached_input_tokens
+        let mut codex = codex::CodexReader::default();
+        codex.push(r#"{"type":"turn_context","payload":{"model":"gpt-5.4-codex"}}"#);
+        let r1 = codex.push(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":120,"reasoning_output_tokens":40}}}}"#);
+        assert!(r1.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { input: 200, output: 120, cache_read: 800, reasoning: 40, model: Some(m), .. }
+            if m == "gpt-5.4-codex"
+        )));
+        // Duplicate total_token_usage produces no second entry; advancing emits only the delta
+        let dup = codex.push(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":120,"reasoning_output_tokens":40}}}}"#);
+        assert!(!dup.entries.iter().any(|e| matches!(e, Entry::Usage { .. })));
+        let r2 = codex.push(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":1200,"output_tokens":170,"reasoning_output_tokens":50}}}}"#);
+        assert!(r2.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { input: 100, output: 50, cache_read: 400, reasoning: 10, model: Some(m), .. }
+            if m == "gpt-5.4-codex"
+        )));
+
+        // Gemini: extracts model, cached input, thoughts added into output
+        let mut gemini = gemini::GeminiReader::default();
+        let g = gemini.push(r#"{"id":"g1","type":"gemini","model":"gemini-3.1-pro","content":"ok","tokens":{"input":1000,"cached":700,"output":90,"thoughts":30,"tool":20}}"#);
+        assert!(g.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 320, output: 120, cache_read: 700, reasoning: 30, model: Some(m), .. }
+            if message == "g1" && m == "gemini-3.1-pro"
+        )));
+
+        // OpenCode: extracts modelID, providerID (local vs remote), reasoning separate from output, cache
+        let mut oc = opencode::OpenCodeReader::default();
+        let o1 = oc.push(r#"{"message":{"id":"m1","role":"assistant","modelID":"qwen3-coder-30b","providerID":"ollama","time":{"created":1767323045000},"tokens":{"input":400,"output":60,"reasoning":20,"cache":{"read":300,"write":50}}}}"#);
+        assert!(o1.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 400, output: 80, cache_read: 300, cache_write: 50, reasoning: 20, model: Some(m), local: true, .. }
+            if message == "m1" && m == "qwen3-coder-30b"
+        )));
+        assert_eq!(time::line_time(r#"{"message":{"id":"m1","time":{"created":1767323045000}}}"#), Some(1_767_323_045_000));
+        assert_eq!(
+            time::line_time(r#"{"type":"PLANNER_RESPONSE","created_at":"2026-01-02T03:04:05.250Z"}"#),
+            time::parse_timestamp("2026-01-02T03:04:05.250Z")
+        );
+
+        // Copilot: tracks selectedModel and reads assistant.usage
+        let mut copilot = copilot::CopilotReader::default();
+        copilot.push(r#"{"type":"session.start","data":{"selectedModel":"claude-sonnet-4-6"}}"#);
+        let c = copilot.push(
+            r#"{"type":"assistant.usage","data":{"messageId":"c1","inputTokens":900,"cacheReadTokens":600,"outputTokens":100}}"#,
+        );
+        assert!(c.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { message, input: 300, output: 100, cache_read: 600, model: Some(m), .. }
+            if message == "c1" && m == "claude-sonnet-4-6"
+        )));
+
+        // ACP detailed usage round-trips
+        let line = acp::usage_detailed("a1", 500, 120, 400, 80, 30, Some("qwen3-coder"), true);
+        let r = acp::read_line(&line);
+        assert!(matches!(
+            &r.entries[..],
+            [Entry::Usage { message, input: 500, output: 120, cache_read: 400, cache_write: 80, reasoning: 30, model: Some(m), local: true, .. }]
+            if message == "a1" && m == "qwen3-coder"
+        ));
     }
 }

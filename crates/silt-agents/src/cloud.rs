@@ -1,7 +1,7 @@
 //! Claude Code cloud sessions, started and steered through the person's own
 //! `claude` (ADR 0040). Silt never holds their claude.ai sign-in.
 
-use std::io::{Read, Write as _};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -10,6 +10,13 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::Deserialize;
 use silt_types::CloudSessionId;
+
+use crate::pty::{CURSOR_AT, CursorQuestions};
+
+/// How often `start` checks whether `claude` has exited.
+const EXIT_POLL: Duration = Duration::from_millis(200);
+/// How long, once it has, what it printed last may take to arrive.
+const EXIT_DRAIN: Duration = Duration::from_secs(2);
 
 use crate::Launch;
 
@@ -63,20 +70,29 @@ pub fn start(cwd: &Path, task: &str, timeout: Duration) -> Result<Started, Cloud
     let mut child = pty.slave.spawn_command(command).map_err(|error| CloudError::Run(error.to_string()))?;
     drop(pty.slave);
     let mut reader = pty.master.try_clone_reader().map_err(|error| CloudError::Run(error.to_string()))?;
+    let mut writer = pty.master.take_writer().map_err(|error| CloudError::Run(error.to_string()))?;
     let (chunks, received) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = [0; 4096];
+        let mut questions = CursorQuestions::default();
         while let Ok(read @ 1..) = reader.read(&mut buffer) {
+            if questions.asked(&buffer[..read]) {
+                let _ = writer.write_all(CURSOR_AT).and_then(|()| writer.flush());
+            }
             if chunks.send(buffer[..read].to_vec()).is_err() {
                 break;
             }
         }
     });
     let deadline = Instant::now() + timeout;
+    // Windows' console may never end the output of a program that has
+    // exited, so once it has, what it printed last is waited for no longer.
+    let mut exited_by = None;
     let mut output = Vec::new();
     let outcome = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match received.recv_timeout(left) {
+        let now = Instant::now();
+        let until = exited_by.unwrap_or(deadline).min(deadline);
+        match received.recv_timeout(until.saturating_duration_since(now).min(EXIT_POLL)) {
             Ok(chunk) => {
                 output.extend_from_slice(&chunk);
                 let screen = plain(&String::from_utf8_lossy(&output));
@@ -84,8 +100,16 @@ pub fn start(cwd: &Path, task: &str, timeout: Duration) -> Result<Started, Cloud
                     break Ok(Started { id, warnings: warnings_in(&screen) });
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(mpsc::RecvTimeoutError::Timeout) if exited_by.is_some_and(|by| Instant::now() >= by) => {
+                break Err(CloudError::Exited(tail(&output)));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
                 break Err(CloudError::NoSession { waited: timeout, screen: tail(&output) });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if exited_by.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+                    exited_by = Some(Instant::now() + EXIT_DRAIN);
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err(CloudError::Exited(tail(&output))),
         }
@@ -150,7 +174,7 @@ fn warnings_in(screen: &str) -> Vec<String> {
 }
 
 /// The terminal's last lines, as text.
-fn tail(output: &[u8]) -> String {
+pub(crate) fn tail(output: &[u8]) -> String {
     let screen = plain(&String::from_utf8_lossy(output));
     let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")

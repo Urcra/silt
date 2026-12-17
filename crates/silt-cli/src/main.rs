@@ -7,6 +7,7 @@ mod design;
 mod desktop;
 mod logs;
 mod mcp;
+mod mcp_server;
 mod model;
 mod plugin;
 mod recording;
@@ -15,6 +16,7 @@ mod render;
 mod sandbox;
 mod theme;
 mod update;
+mod usage;
 mod workspace;
 
 use std::path::PathBuf;
@@ -243,6 +245,11 @@ enum Command {
         #[command(subcommand)]
         command: plugin::PluginCommand,
     },
+    /// MCP servers: tools agents in the workspaces you choose get under each server's own name, through Silt
+    McpServer {
+        #[command(subcommand)]
+        command: mcp_server::McpServerCommand,
+    },
     /// Plugin calls waiting for your approval
     Approvals {
         /// Answered and expired ones too
@@ -284,6 +291,27 @@ enum Command {
     },
     /// Show a thread's conversation and the files each tool call changed
     Show { thread: String },
+    /// Show token usage and estimated API-equivalent costs across agents, projects and models
+    Usage {
+        /// Window in days (e.g. 7, 30, 90, 24h) or "all"
+        #[arg(long, default_value = "30")]
+        days: String,
+        /// Breakdown dimension to display
+        #[arg(long, value_enum, default_value_t = usage::UsageBy::Models)]
+        by: usage::UsageBy,
+        /// Filter to a project name, repository id, or "chats"
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter to an agent (claude-code, codex, antigravity-cli, gemini-cli, opencode, copilot-cli, local)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Exclude subagent runs from totals and breakdowns
+        #[arg(long)]
+        no_subagents: bool,
+        /// Print raw JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
     /// Show what a thread, or one of its turns, changed
     Diff {
         thread: String,
@@ -446,14 +474,18 @@ enum Command {
         agent: Option<String>,
         event: String,
     },
+    /// Antigravity's status line for a remote conversation Silt starts:
+    /// keeps the conversation's id and state from agy's JSON on stdin
+    #[command(hide = true)]
+    AgyStatus { file: PathBuf },
     /// Print the command-line reference in Markdown, for the docs site
     #[command(hide = true)]
     Reference,
     /// Serve Silt's history tools to an agent over MCP on stdio
     #[command(hide = true)]
     Mcp {
-        #[arg(long)]
-        thread: String,
+        #[arg(long, required_unless_present = "server")]
+        thread: Option<String>,
         /// The checkout whose skills to offer; defaults to the current directory
         #[arg(long)]
         checkout: Option<PathBuf>,
@@ -471,6 +503,10 @@ enum Command {
         /// With --computer: the run may ask for the person's own desktop too
         #[arg(long, requires = "computer")]
         host: bool,
+        /// Serve the tools of this MCP server set up with `silt mcp-server`
+        /// instead, each call through Silt; needs the run's token
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["computer", "thread"])]
+        server: Option<String>,
     },
     /// Serve the tools a page gave its question to the agent answering it
     #[command(hide = true)]
@@ -1183,6 +1219,7 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Workspace { command } => workspace::run(command),
         Command::Credential { command } => credential::run(command),
         Command::Plugin { command } => plugin::run(command),
+        Command::McpServer { command } => mcp_server::run(command),
         Command::Approvals { all, thread } => plugin::list(all, thread),
         Command::Approve { id, reject, grant, minutes } => plugin::answer(id, reject, grant.as_deref(), minutes),
         Command::Revoke { grant } => plugin::revoke(grant),
@@ -1377,6 +1414,9 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Log { commit: None } => commands::log(),
         Command::Log { commit: Some(commit) } => commands::find_commit(&commit),
         Command::Show { thread } => commands::show(&thread),
+        Command::Usage { days, by, project, agent, no_subagents, json } => {
+            usage::run(usage::UsageArgs { days, by, project, agent, no_subagents, json })
+        }
         Command::Diff { thread, turn, to_turn, base, hide_git, hide_others } => {
             commands::diff(&thread, turn, to_turn, base, Hide { git: hide_git, others: hide_others })
         }
@@ -1462,8 +1502,13 @@ fn run() -> Result<(), Exn<CliError>> {
                 commands::daemon_logs(runs, shown)
             }
         },
-        Command::Mcp { thread, computer: Some(profile), token, host, .. } => mcp::serve_computer(&thread, profile, token, host),
-        Command::Mcp { thread, checkout, token, ui, computer: None, .. } => mcp::serve(&thread, checkout, token, ui),
+        Command::Mcp { server: Some(server), token, .. } => mcp::serve_server(&server, token),
+        Command::Mcp { thread, computer: Some(profile), token, host, .. } => {
+            mcp::serve_computer(&thread.unwrap_or_default(), profile, token, host)
+        }
+        Command::Mcp { thread, checkout, token, ui, computer: None, .. } => {
+            mcp::serve(&thread.unwrap_or_default(), checkout, token, ui)
+        }
         Command::SampleTools { file } => mcp::serve_page_tools(&file),
         Command::SandboxRun { plan, in_network, command } => sandbox::run(&plan, in_network, &command),
         Command::SandboxInit { relay, command } => sandbox::init(&relay, &command),
@@ -1474,6 +1519,10 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Agent { agent: AgentCommand::Local } => local_agent(),
         Command::Hook { agent, event } => {
             commands::hook(agent.as_deref(), &event);
+            Ok(())
+        }
+        Command::AgyStatus { file } => {
+            commands::agy_status(&file);
             Ok(())
         }
     }

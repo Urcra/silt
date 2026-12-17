@@ -2,10 +2,13 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 pub use silt_proto::view::{
-    AnswerView, BinaryConflict, ChoiceView, CommentLocation, CommentOn, CommentView, CommitView, CutView, DaemonStatus,
-    DeviceAgent, DeviceChange, DeviceView, FileEdit, HistoryEntry, HistoryPage, ImageView, InboxEntry, LineSpan, Mine, MrDetails,
-    MrFile, MrGuide, MrSide, MrSummary, NewLink, PlanStepView, Project, QuestionView, ReplyView, SearchFilters, SearchResult,
-    ShowLine, StateChange, TaskView, ThreadLink, ThreadSummary, ToolOutcome, ToolView, TurnInfo, UsageView,
+    AgentUsageRow, AnswerView, BinaryConflict, ChoiceView, CommentLocation, CommentOn, CommentView, CommitView, CostBreakdown,
+    CostSource, CutView, DaemonStatus, DeviceAgent, DeviceChange, DeviceView, FileEdit, HistoryEntry, HistoryPage, ImageView,
+    InboxEntry, LineSpan, Mine, ModelPrice, ModelProjectShare, ModelUsageRow, MrDetails, MrFile, MrGuide, MrSide, MrSummary,
+    NewLink, PlanStepView, PriceOverride, PriceOverrides, Project, ProjectUsageRow, QuestionView, ReplyView, Resolution,
+    SearchFilters, SearchResult, ShowLine, StateChange, TaskView, ThreadLink, ThreadModelUsage, ThreadSummary, ThreadUsageRow,
+    ThreadUsageView, TokenCounts, ToolOutcome, ToolView, TurnInfo, UnpricedModel, UsageBucket, UsageOverview, UsagePricesView,
+    UsageProjectOption, UsageView,
 };
 pub use silt_proto::{ChoiceAsked, QuestionAsked, QuestionFieldAsked, SignInAsked, SignInChoice, SignInShown};
 
@@ -15,6 +18,14 @@ fn default_research_search_limit() -> u32 {
 
 fn default_research_read_limit() -> usize {
     12_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_resolution() -> Resolution {
+    Resolution::Day
 }
 
 impl Request {
@@ -51,6 +62,7 @@ impl Request {
                 | Request::FilesBehind { .. }
                 | Request::Approvals { .. }
                 | Request::ThreadDesignSystem { .. }
+                | Request::ThreadUsage { .. }
         )
     }
 
@@ -98,6 +110,9 @@ impl Request {
                 | Request::Recording { .. }
                 | Request::StopRecording { .. }
                 | Request::Show { .. }
+                | Request::UsageOverview { .. }
+                | Request::ThreadUsage { .. }
+                | Request::UsagePrices
         )
     }
 }
@@ -631,6 +646,34 @@ pub enum Request {
     },
     /// Every ask on this machine, for the web UI.
     Asks,
+    /// `thread`'s agent starts a session in a vendor's cloud (ADR 0217);
+    /// answered once the person and the start have, or the wait runs out.
+    Cloud {
+        thread: String,
+        call: CloudInput,
+    },
+    /// `thread`'s agent sends a follow-up to a session it started.
+    CloudFollow {
+        thread: String,
+        to: String,
+        text: String,
+    },
+    /// Waits on one of `thread`'s cloud calls: for the person, the start,
+    /// or the session's next turn.
+    CloudWait {
+        thread: String,
+        to: String,
+    },
+    /// The person allows or refuses a cloud call, from this machine's web
+    /// UI only.
+    CloudAnswer {
+        id: String,
+        allow: bool,
+        #[serde(default)]
+        words: Option<String>,
+    },
+    /// Every cloud call agents made on this machine, for the web UI.
+    CloudCalls,
     /// Deep research runs on this machine (ADR 0164).
     ResearchList,
     ResearchStart {
@@ -1008,7 +1051,7 @@ pub enum Request {
     /// The MCP servers this machine lists for pages (ADR 0080).
     PageConnectors,
     SetPageConnectors {
-        connectors: Vec<crate::connectors::PageConnector>,
+        connectors: Vec<crate::mcp_servers::McpServer>,
     },
     /// Adds the servers Claude Code lists, every tool off.
     ImportPageConnectors,
@@ -1028,7 +1071,7 @@ pub enum Request {
     PageMcp {
         thread: String,
         artifact: String,
-        asked: crate::connectors::McpAsk,
+        asked: crate::mcp_servers::McpAsk,
     },
     /// A doc's text, or edits of it (ADR 0077).
     DocData {
@@ -1237,6 +1280,76 @@ pub enum Request {
     PluginWait {
         approval: u64,
     },
+    /// The tools of MCP server `server`, for a run in a workspace it's on
+    /// in (ADR 0224); only inside [`Request::Scoped`].
+    McpServerTools {
+        server: String,
+    },
+    /// Calls `tool` of MCP server `server` for the run, answering with a
+    /// [`crate::plugins::ServerAnswer`]; only inside [`Request::Scoped`].
+    McpServerCall {
+        server: String,
+        tool: String,
+        input: serde_json::Value,
+    },
+    /// Waits on an approval the run's server call made, answering as
+    /// [`Request::McpServerCall`] does; only inside [`Request::Scoped`].
+    McpServerWait {
+        approval: u64,
+    },
+    /// The run's agent proposes a server for the person to decide, waiting
+    /// on their answer (ADR 0224); only inside [`Request::Scoped`].
+    McpServerPropose {
+        server: Box<crate::mcp_servers::McpServer>,
+        why: String,
+    },
+    /// The MCP servers set up here, as Settings shows them.
+    McpServersList,
+    /// Adds a server, or changes the one named `previous`.
+    McpServerPut {
+        server: Box<crate::mcp_servers::McpServer>,
+        #[serde(default)]
+        previous: Option<String>,
+    },
+    McpServerRemove {
+        name: String,
+    },
+    /// Asks a URL or a command what it needs before it's added.
+    McpServerProbe {
+        target: String,
+    },
+    /// Starts signing in to a server with OAuth, answering with the page to
+    /// open in the browser.
+    McpServerSignIn {
+        name: String,
+    },
+    McpServerSignOut {
+        name: String,
+    },
+    /// The authorization server's redirect back to the daemon.
+    McpOAuthCallback {
+        state: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The servers in agent CLIs' own configuration.
+    McpServerImportable,
+    /// Agents' proposals of servers, a thread's or every one waiting.
+    McpProposals {
+        #[serde(default)]
+        thread: Option<String>,
+    },
+    /// The person's answer to a proposal: add it, or not now.
+    McpProposalAnswer {
+        id: u64,
+        accept: bool,
+    },
+    /// Servers a thread's agent used that aren't set up here.
+    McpServersMissing {
+        thread: String,
+    },
     /// This machine's plugins.
     Plugins,
     /// Turns a plugin on or off in a workspace.
@@ -1420,6 +1533,35 @@ pub enum Request {
         #[serde(default)]
         refresh: bool,
     },
+    /// Aggregated token usage and estimated API costs across threads (ADR 0223).
+    UsageOverview {
+        #[serde(default)]
+        since_ms: Option<i64>,
+        #[serde(default)]
+        until_ms: Option<i64>,
+        #[serde(default)]
+        tz_offset_minutes: i32,
+        #[serde(default = "default_resolution")]
+        resolution: Resolution,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default = "default_true")]
+        include_subagents: bool,
+    },
+    /// Token usage and estimated API cost for one thread and its family (ADR 0223).
+    ThreadUsage {
+        thread: String,
+    },
+    /// Bundled model API prices, user overrides/aliases, and unpriced models (ADR 0223).
+    UsagePrices,
+    /// Replaces custom model API price overrides and aliases on this machine (ADR 0223).
+    SetUsagePrices {
+        overrides: PriceOverrides,
+    },
     /// Starts an ACP agent in `thread`, or in a new thread of `clone`
     /// (ADR 0014). Answers with the thread.
     AcpStart {
@@ -1435,11 +1577,34 @@ pub enum Request {
     Branches {
         clone: PathBuf,
     },
-    /// Starts a Claude Code cloud session for `clone` with `task` as its
-    /// first message (ADR 0040).
+    /// Starts a cloud session for `clone` with `task` as its first
+    /// message: Claude Code's (ADR 0040), or with `agent` `codex`, a Codex
+    /// Cloud thread, in the saved `environment` if given (ADR 0218).
     CloudStart {
         clone: PathBuf,
         task: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        environment: Option<String>,
+    },
+    /// Records a Codex Cloud thread the daemon started, as a session whose
+    /// transcript the daemon writes; sent by the start itself (ADR 0218).
+    CloudThreadStarted {
+        clone: PathBuf,
+        session_id: String,
+        transcript: PathBuf,
+    },
+    /// Starts an Antigravity Remote Agents conversation for `clone` with
+    /// `task` as its first prompt, in the remote `project` named, a new one,
+    /// or the machine's own (ADR 0216).
+    AntigravityRemoteStart {
+        clone: PathBuf,
+        task: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        new_project: bool,
     },
     /// A cloud session this daemon started; sent by the start itself.
     CloudLaunched {
@@ -3598,6 +3763,99 @@ pub enum AskState {
     Stopped,
 }
 
+/// A cloud session as the calling agent asks for it (ADR 0217).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudInput {
+    /// The cloud, by its agent's key or name; Claude's when unset.
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub task: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default = "waits")]
+    pub wait: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCallKind {
+    Start,
+    Send,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCallState {
+    /// Waits for the person.
+    Asking,
+    /// Starting or sending, through the person's CLI.
+    Starting,
+    /// Started or sent, and no turn seen ending since.
+    Running,
+    /// The session's turn ended after it.
+    Ended,
+    /// The person or the rules said no.
+    Refused,
+    Failed,
+}
+
+/// Who let a cloud call through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudApproval {
+    Person,
+    /// The workspace's rules let it through without the person.
+    Unattended,
+}
+
+/// A cloud call an agent made, as this machine keeps it: the record of who
+/// asked (ADR 0217).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CloudCallView {
+    pub id: String,
+    pub kind: CloudCallKind,
+    /// For a follow-up, the start it follows.
+    pub of: Option<String>,
+    pub caller: String,
+    pub caller_agent: String,
+    pub caller_agent_id: String,
+    /// The cloud's agent key, such as `claude`.
+    pub cloud: String,
+    pub cloud_name: String,
+    pub vendor: silt_workspace::Vendor,
+    /// What it spends, such as "your Claude plan".
+    pub plan: String,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub workspace: String,
+    pub title: String,
+    /// The task, or the follow-up.
+    pub text: String,
+    pub state: CloudCallState,
+    pub approval: Option<CloudApproval>,
+    /// What the person said with their answer.
+    pub words: Option<String>,
+    /// Why it was refused or failed.
+    pub why: Option<String>,
+    /// The vendor's usage limit stopped it.
+    #[serde(default)]
+    pub usage_limit: bool,
+    pub session: Option<String>,
+    pub url: Option<String>,
+    /// The thread recording the session, once one does.
+    pub thread: Option<String>,
+    /// The session's last message when its turn ended.
+    pub report: Option<String>,
+    pub warnings: Vec<String>,
+    pub asked_ms: i64,
+    pub answered_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+}
+
 /// An ask as the asking agent puts it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskInput {
@@ -3880,6 +4138,10 @@ pub struct ContextUse {
 pub struct AgentChoices {
     pub agents: Vec<AgentChoice>,
     pub clones: Vec<CloneInfo>,
+    /// The agents whose own cloud a new thread can start in from here:
+    /// `claude` (ADR 0040), and `codex` when it's installed (ADR 0218).
+    #[serde(default)]
+    pub cloud_agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3914,20 +4176,47 @@ pub struct CloneInfo {
     pub path: PathBuf,
 }
 
-/// A cloud session this daemon started (ADR 0040).
+/// Whose cloud a launch runs in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudAgent {
+    /// Claude Code on the web (ADR 0040).
+    #[default]
+    Claude,
+    /// Antigravity Remote Agents (ADR 0216).
+    Antigravity,
+    /// Codex Cloud (ADR 0218).
+    Codex,
+}
+
+/// A cloud session this daemon started (ADR 0040, ADR 0216, ADR 0218).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct CloudLaunch {
-    /// As claude.ai names it.
+    #[serde(default)]
+    pub agent: CloudAgent,
+    /// As the vendor names it: a claude.ai session, an agy conversation, a
+    /// Codex Cloud thread.
     pub id: String,
-    pub url: String,
+    /// Where it's seen on the web, when Silt knows.
+    pub url: Option<String>,
+    /// What the person runs to continue it in their own terminal.
+    #[serde(default)]
+    pub resume: Option<String>,
+    /// The vendor's own project it runs in, when one was named.
+    #[serde(default)]
+    pub project: Option<String>,
     pub repo: String,
     pub task: String,
     pub started_ms: i64,
-    /// What claude warned about while starting it.
+    /// What the CLI warned about while starting it.
     pub warnings: Vec<String>,
     /// The thread recording it, once one does.
     pub thread: Option<String>,
+    /// A turn of it streams through a `codex` this daemon runs.
+    #[serde(default)]
+    pub running: bool,
 }
 
 /// What changed, for the browsers listening on `/api/events` (ADR 0021).
@@ -3971,6 +4260,8 @@ pub enum BusEvent {
     Agents,
     /// An agent asked another, or an ask moved on (ADR 0120).
     Asks,
+    /// An agent made a cloud call, or one moved on (ADR 0217).
+    CloudCalls,
     /// A deep research run started, updated, or finished (ADR 0164).
     Research,
     /// An import from the web UI has gone through `done` of its `total`
@@ -3995,6 +4286,9 @@ pub enum BusEvent {
     },
     /// Plugin calls waiting for the person changed.
     Approvals,
+    /// An agent proposed an MCP server in the thread, or a proposal moved
+    /// on (ADR 0224).
+    McpProposals { thread: String },
     /// What `/api/status` answers changed: a server signed in to or out of,
     /// how syncing goes, a recovery (#716).
     Status,
@@ -4002,6 +4296,8 @@ pub enum BusEvent {
     Workspaces,
     /// The plugins installed, their settings or their updates changed.
     Plugins,
+    /// The MCP servers set up here, or a sign-in to one, changed (ADR 0224).
+    McpServers,
     /// The large scans to warn of changed.
     LargeScans,
     /// The themes or the pick changed: a file in `themes/` was saved, or
@@ -4042,7 +4338,8 @@ impl BusEvent {
             | Self::Agent { thread, .. }
             | Self::AgentText { thread, .. }
             | Self::Queue { thread }
-            | Self::Files { thread } => Some(format!("thread:{thread}")),
+            | Self::Files { thread }
+            | Self::McpProposals { thread } => Some(format!("thread:{thread}")),
             Self::Inbox => Some("inbox".to_owned()),
             Self::Mrs => Some("mrs".to_owned()),
             Self::Importing { .. } => Some("import".to_owned()),
@@ -4051,11 +4348,13 @@ impl BusEvent {
             // Rare and small: every socket hears it, as any page may show a composer.
             Self::Agents
             | Self::Asks
+            | Self::CloudCalls
             | Self::Research
             | Self::Approvals
             | Self::Status
             | Self::Workspaces
             | Self::Plugins
+            | Self::McpServers
             | Self::LargeScans
             | Self::Appearance
             | Self::Lan
@@ -4155,6 +4454,12 @@ mod tests {
             AskMode::decl(&config),
             AskCheckout::decl(&config),
             AskState::decl(&config),
+            CloudCallView::decl(&config),
+            CloudCallKind::decl(&config),
+            CloudCallState::decl(&config),
+            CloudApproval::decl(&config),
+            silt_workspace::Vendor::decl(&config),
+            silt_workspace::CloudPolicy::decl(&config),
             AgentChoiceItem::decl(&config),
             AgentChoices::decl(&config),
             AgentModes::decl(&config),
@@ -4197,6 +4502,7 @@ mod tests {
             crate::plugins::updates::GitUpdate::decl(&config),
             crate::plugins::install::Preview::decl(&config),
             silt_plugin::Manifest::decl(&config),
+            silt_plugin::PluginKind::decl(&config),
             silt_plugin::Build::decl(&config),
             silt_plugin::Capability::decl(&config),
             silt_plugin::ActionSpec::decl(&config),
@@ -4214,6 +4520,7 @@ mod tests {
             crate::plugins::RelayView::decl(&config),
             BusSubscription::decl(&config),
             CloneInfo::decl(&config),
+            CloudAgent::decl(&config),
             CloudLaunch::decl(&config),
             CommentLocation::decl(&config),
             LineSpan::decl(&config),
@@ -4279,8 +4586,17 @@ mod tests {
             silt_proto::view::SetRecordLimit::decl(&config),
             silt_proto::artifact::ArtifactFile::decl(&config),
             silt_proto::view::ArtifactListed::decl(&config),
-            crate::connectors::PageConnector::decl(&config),
-            crate::connectors::ConnectorTool::decl(&config),
+            crate::mcp_servers::McpServer::decl(&config),
+            crate::mcp_servers::ConnectorTool::decl(&config),
+            crate::mcp_servers::OAuthSetup::decl(&config),
+            crate::mcp_servers::ServerSignIn::decl(&config),
+            crate::mcp_servers::McpServerView::decl(&config),
+            crate::mcp_servers::ProbeNeeds::decl(&config),
+            crate::mcp_servers::Probe::decl(&config),
+            crate::mcp_servers::Importable::decl(&config),
+            crate::mcp_servers::McpProposal::decl(&config),
+            crate::mcp_servers::ProposalState::decl(&config),
+            crate::mcp_servers::MissingServer::decl(&config),
             DesignSource::decl(&config),
             ArtifactSettings::decl(&config),
             NetworkSettings::decl(&config),
@@ -4506,6 +4822,25 @@ mod tests {
             LocalModels::decl(&config),
             AgentUsage::decl(&config),
             UsageLimit::decl(&config),
+            Resolution::decl(&config),
+            TokenCounts::decl(&config),
+            ModelPrice::decl(&config),
+            PriceOverride::decl(&config),
+            PriceOverrides::decl(&config),
+            CostSource::decl(&config),
+            CostBreakdown::decl(&config),
+            UsageProjectOption::decl(&config),
+            UnpricedModel::decl(&config),
+            UsageBucket::decl(&config),
+            AgentUsageRow::decl(&config),
+            ProjectUsageRow::decl(&config),
+            ModelProjectShare::decl(&config),
+            ModelUsageRow::decl(&config),
+            ThreadUsageRow::decl(&config),
+            UsageOverview::decl(&config),
+            ThreadModelUsage::decl(&config),
+            ThreadUsageView::decl(&config),
+            UsagePricesView::decl(&config),
             ModelDevice::decl(&config),
             LocalModel::decl(&config),
             FoundModel::decl(&config),

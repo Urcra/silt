@@ -1090,6 +1090,21 @@
                     }
                   ]
                 },
+                "plug": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/svgPath"
+                    },
+                    {
+                      "items": {
+                        "$ref": "#/$defs/svgPath"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
                 "plus": {
                   "anyOf": [
                     {

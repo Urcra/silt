@@ -52,7 +52,7 @@ test("a code block's button copies just what the block holds", async () => {
 test('a link to a file of the thread opens it beside the conversation, and a modified click its page', () => {
   const open = vi.fn()
   render(
-    <FileLinks.Provider value={{ thread: 'abc123', repo: '/home/ann/silt', base: '', open }}>
+    <FileLinks.Provider value={{ thread: 'abc123', repo: '/home/ann/silt', remote: null, base: '', open }}>
       <Markdown text="See [the ADR](docs/adr/0164-deep-research.md), [lib.rs:12](/home/ann/silt/src/lib.rs#L12) and [the site](https://example.com)." />
     </FileLinks.Provider>,
   )
@@ -66,6 +66,53 @@ test('a link to a file of the thread opens it beside the conversation, and a mod
   fireEvent.click(adr, { ctrlKey: true })
   expect(open).not.toHaveBeenCalled()
   expect(screen.getByRole('link', { name: 'the site' })).toHaveAttribute('href', 'https://example.com')
+})
+
+test('a link to a Windows path or a file: URL opens the file rather than leaving for the new thread', () => {
+  const open = vi.fn()
+  render(
+    <FileLinks.Provider value={{ thread: 'abc123', repo: 'C:\\Users\\ann\\silt', remote: null, base: '', open }}>
+      <Markdown text="See [lib.rs](C:\Users\ann\silt\src\lib.rs) and [api.ts](file:///C:/Users/ann/silt/web/src/api.ts#L3)." />
+    </FileLinks.Provider>,
+  )
+  const lib = screen.getByRole('link', { name: 'lib.rs' })
+  expect(lib.getAttribute('href')).toMatch(/\/t\/abc123\/files\/src\/lib\.rs$/)
+  fireEvent.click(lib)
+  expect(open).toHaveBeenLastCalledWith({ path: 'src/lib.rs', lines: null, outside: false })
+  fireEvent.click(screen.getByRole('link', { name: 'api.ts' }))
+  expect(open).toHaveBeenLastCalledWith({ path: 'web/src/api.ts', lines: { start: 3, end: 3 }, outside: false })
+})
+
+test('a file: URL on macOS or Linux opens the file', () => {
+  const open = vi.fn()
+  render(
+    <FileLinks.Provider value={{ thread: 'abc123', repo: '/Users/ann/silt', remote: null, base: '', open }}>
+      <Markdown text="See [lib.rs](file:///Users/ann/silt/src/lib.rs) and [api.ts](file:///home/ann/silt/web/src/api.ts)." />
+    </FileLinks.Provider>,
+  )
+  fireEvent.click(screen.getByRole('link', { name: 'lib.rs' }))
+  expect(open).toHaveBeenLastCalledWith({ path: 'src/lib.rs', lines: null, outside: false })
+  fireEvent.click(screen.getByRole('link', { name: 'api.ts' }))
+  expect(open).toHaveBeenLastCalledWith({ path: 'web/src/api.ts', lines: null, outside: false })
+})
+
+test('an anchor in the page scrolls to its heading rather than leaving for the new thread', () => {
+  const { container } = render(<Markdown text="[Why](#why)" />)
+  const heading = document.createElement('h2')
+  heading.id = 'why'
+  container.append(heading)
+  const scrolled = vi.fn()
+  heading.scrollIntoView = scrolled
+  const link = screen.getByRole('link', { name: 'Why' })
+  expect(link).toHaveAttribute('href', '#why')
+  expect(fireEvent.click(link)).toBe(false)
+  expect(scrolled).toHaveBeenCalled()
+})
+
+test("a link that leads nowhere from the page isn't one", () => {
+  const { container } = render(<Markdown text="[a path](C:\Users\ann\notes.md) and [a script](javascript:alert(1))" />)
+  expect(within(container).queryByRole('link')).toBeNull()
+  expect(within(container).getByText('a path')).toHaveAttribute('title', 'C:\\Users\\ann\\notes.md')
 })
 
 test('without a thread, a relative link stays as written', () => {

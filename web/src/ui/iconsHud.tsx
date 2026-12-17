@@ -89,6 +89,8 @@ export const HUD_PATHS = {
   arrowUp: <path d="M8 13.5V2.5M3.5 7 8 2.5 12.5 7" />,
   mic: <path d="M6 2h4v5.5H6zM3.5 7.5V9L6 11.5h4L12.5 9V7.5M8 11.5V14M5.5 14h5" />,
   external: <path d="M9.5 2H14v4.5M14 2 7.5 8.5M12.5 9.5V14H2V3.5h4.5" />,
+  // Chamfered plug with two prongs
+  plug: <path d="M6 2v3.5M10 2v3.5M4 5.5h8v2.5L10 11H6L4 8zM8 11v3" />,
   edit: <path d="M2 14h3.5L13.5 6 10 2.5 2 10.5zM8.5 4 12 7.5" />,
   image: <path d="M1.5 2.5h13v11h-13zM4.5 5.5h1.5v1.5H4.5zM1.5 11.5 5.5 8l3 2.5 2-1.5 4 3.5" />,
   video: <path d="M1.5 3.5h9.5v9H1.5zM11 6.5 14.5 4.5v7L11 9.5" />,

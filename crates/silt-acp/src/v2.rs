@@ -151,7 +151,7 @@ impl ConnectTo<Agent> for V2 {
                         .send_request(
                             ResumeSessionRequest::new(SessionId::new(id.clone()), start.cwd.clone())
                                 .mcp_servers(mcp_servers.clone())
-                                .meta(crate::session_meta(start.memory.as_deref(), start.instructions.as_deref())),
+                                .meta(crate::session_meta(&start)),
                         )
                         .block_task()
                         .await
@@ -176,7 +176,7 @@ impl ConnectTo<Agent> for V2 {
                             .send_request(
                                 NewSessionRequest::new(start.cwd.clone())
                                     .mcp_servers(mcp_servers.clone())
-                                    .meta(crate::session_meta(start.memory.as_deref(), start.instructions.as_deref())),
+                                    .meta(crate::session_meta(&start)),
                             )
                             .block_task()
                             .await
@@ -675,7 +675,16 @@ impl Reading {
                 self.said.clear();
                 let mut events = Vec::new();
                 if let Some(usage) = idle.usage {
-                    events.push(Event::TurnUsage { input: usage.input_tokens, output: usage.output_tokens });
+                    let cache_read = usage.cached_read_tokens.unwrap_or(0);
+                    let cache_write = usage.cached_write_tokens.unwrap_or(0);
+                    let reasoning = usage.thought_tokens.unwrap_or(0);
+                    events.push(Event::TurnUsage {
+                        input: usage.input_tokens,
+                        output: usage.output_tokens.max(reasoning),
+                        cache_read,
+                        cache_write,
+                        reasoning,
+                    });
                 }
                 if let Some(v2::StopReason::Error(stopped)) = &idle.stop_reason
                     && stopped.error.as_deref().is_some_and(crate::sign_in::needed)
@@ -1038,7 +1047,10 @@ mod tests {
         );
         assert!(matches!(
             &ended[..],
-            [Event::TurnUsage { input: 6, output: 217 }, Event::TurnEnded { reason: StopReason::EndTurn }]
+            [
+                Event::TurnUsage { input: 6, output: 217, cache_read: 0, cache_write: 0, reasoning: 0 },
+                Event::TurnEnded { reason: StopReason::EndTurn }
+            ]
         ));
 
         assert!(matches!(
@@ -1379,6 +1391,35 @@ mod tests {
         );
         let done = read(&mut reading, &s, idle("c1"));
         assert_eq!(task_of(&done[0]), Some(("toolu_A", Some("c1"), Some("subagent"), "completed")));
+    }
+
+    /// An `Agent` call Claude Code refuses before any subagent exists, as
+    /// when no worktree can be made for it, is a call that failed and
+    /// nothing more: a subagent's own subagent started later is news of its
+    /// own call alone.
+    #[test]
+    fn a_call_that_failed_before_starting_a_subagent_leaves_no_task() {
+        let (mut reading, s) = reading();
+        let call = |status: &str| serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "toolu_F", "name": "Task", "rawInput": {}, "status": status, "title": "Task", "kind": "think", "rawOutput": "Failed to resolve base branch"});
+        let mut events = read(&mut reading, &s, call("pending"));
+        events.extend(read(&mut reading, &s, call("failed")));
+        assert!(matches!(&events[0], Event::Update(Update::ToolCall { id, .. }) if id == "toolu_F"), "{events:?}");
+        assert!(events.iter().all(|event| task_of(event).is_none()), "{events:?}");
+        assert!(reading.running_children().is_empty());
+
+        start_child(&mut reading, &s, "c1", "toolu_A");
+        let mut nested = start_child(&mut reading, &SessionId::new("c1"), "g1", "toolu_B");
+        nested.extend(read(&mut reading, &SessionId::new("c1"), idle("g1")));
+        let news: Vec<(String, String)> = nested
+            .iter()
+            .filter_map(|event| match event {
+                Event::Update(Update::Within { parent, update }) if parent == "toolu_A" => {
+                    task_of(&Event::Update((**update).clone())).map(|(call, _, _, status)| (call.to_owned(), status.to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(news, [("toolu_B".to_owned(), "running".to_owned()), ("toolu_B".to_owned(), "completed".to_owned())]);
     }
 
     /// Claude's Bash with `run_in_background`, as recorded: it completes at

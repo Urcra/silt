@@ -299,9 +299,93 @@ export type AskCheckout = "here" | "own";
 
 export type AskState = "running" | "done" | "failed" | "stopped";
 
+export type CloudCallView = { id: string, kind: CloudCallKind, 
+/**
+ * For a follow-up, the start it follows.
+ */
+of: string | null, caller: string, caller_agent: string, caller_agent_id: string, 
+/**
+ * The cloud's agent key, such as `claude`.
+ */
+cloud: string, cloud_name: string, vendor: Vendor, 
+/**
+ * What it spends, such as "your Claude plan".
+ */
+plan: string, repo: string, branch: string | null, workspace: string, title: string, 
+/**
+ * The task, or the follow-up.
+ */
+text: string, state: CloudCallState, approval: CloudApproval | null, 
+/**
+ * What the person said with their answer.
+ */
+words: string | null, 
+/**
+ * Why it was refused or failed.
+ */
+why: string | null, 
+/**
+ * The vendor's usage limit stopped it.
+ */
+usage_limit: boolean, session: string | null, url: string | null, 
+/**
+ * The thread recording the session, once one does.
+ */
+thread: string | null, 
+/**
+ * The session's last message when its turn ended.
+ */
+report: string | null, warnings: Array<string>, asked_ms: number, answered_ms: number | null, ended_ms: number | null, };
+
+export type CloudCallKind = "start" | "send";
+
+export type CloudCallState = "asking" | "starting" | "running" | "ended" | "refused" | "failed";
+
+export type CloudApproval = "person" | "unattended";
+
+export type Vendor = "anthropic" | "openai" | "google" | "github";
+
+export type CloudPolicy = { 
+/**
+ * Agents may start cloud sessions; they may when unset.
+ */
+allowed?: boolean | null, 
+/**
+ * The clouds they may start, by their agent's key; any when unset.
+ */
+agents?: Array<AgentKey> | null, 
+/**
+ * Calls go through without the person; they don't when unset. Only a
+ * workspace opts in: an org's rule can only say no.
+ */
+unattended?: boolean | null, 
+/**
+ * Agents of another vendor than the cloud's may call; they may not
+ * when unset.
+ */
+other_vendors?: boolean | null, 
+/**
+ * An agent another asked (ADR 0120) may call; it may not when unset.
+ */
+asked?: boolean | null, 
+/**
+ * Sessions running at once per thread; [`CLOUD_AT_ONCE`] when unset.
+ */
+at_once?: number | null, 
+/**
+ * Calls an hour across the workspace's agents on a machine;
+ * [`CLOUD_PER_HOUR`] when unset.
+ */
+per_hour?: number | null, };
+
 export type AgentChoiceItem = { id: string, name: string, description: string | null, };
 
-export type AgentChoices = { agents: Array<AgentChoice>, clones: Array<CloneInfo>, };
+export type AgentChoices = { agents: Array<AgentChoice>, clones: Array<CloneInfo>, 
+/**
+ * The agents whose own cloud a new thread can start in from here:
+ * `claude` (ADR 0040), and `codex` when it's installed (ADR 0218).
+ */
+cloud_agents: Array<string>, };
 
 export type AgentModes = { current: string, available: Array<AgentChoiceItem>, 
 /**
@@ -427,7 +511,16 @@ running: SignInShown | null,
 /**
  * Why the last one didn't sign the agent in.
  */
-failed: string | null, };
+failed: string | null, 
+/**
+ * The agent runs in Silt's sandbox and signs in to a folder of its own
+ * there, which its commands can read (ADR 0215).
+ */
+sandboxed: boolean, 
+/**
+ * Silt removed a token it used to keep for the agent, so it asks again.
+ */
+asked_again: boolean, };
 
 export type SignInChoice = { id: string, name: string, description: string | null, 
 /**
@@ -490,7 +583,7 @@ export type BusEvent = { "event": "threads" } | { "event": "thread", thread: str
  * when the words these pieces add to began, as `AgentStatus`'s
  * `said_after`.
  */
-after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "research" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
+after: number | null, } | { "event": "inbox" } | { "event": "mrs" } | { "event": "agents" } | { "event": "asks" } | { "event": "cloud_calls" } | { "event": "research" } | { "event": "importing", done: number, total: number, } | { "event": "sample", ask: string, text: string, } | { "event": "sample_tool", ask: string, call: number, name: string, input: unknown, } | { "event": "room", deliveries: unknown, } | { "event": "approvals" } | { "event": "mcp_proposals", thread: string, } | { "event": "status" } | { "event": "workspaces" } | { "event": "plugins" } | { "event": "mcp_servers" } | { "event": "large_scans" } | { "event": "appearance" } | { "event": "lan" } | { "event": "lagged" } | { "event": "beat" };
 
 export type DataClass = "location";
 
@@ -526,7 +619,15 @@ effects: Array<Effect>,
 /**
  * What decided it, such as a rule or an untrusted publisher.
  */
-why: string | null, };
+why: string | null, 
+/**
+ * The name of the workspace its run is in.
+ */
+workspace: string, 
+/**
+ * Approving may also set the tool's rule to allow ([`GrantScope::Always`]).
+ */
+allows_always: boolean, };
 
 export type Card = { title: string, blocks: Array<Block>, };
 
@@ -659,7 +760,11 @@ export type PluginView = { installed: Installed,
 /**
  * `None` when its files can't be read here.
  */
-manifest: Manifest | null, readme: string | null, trusted: boolean, 
+manifest: Manifest | null, 
+/**
+ * Its manifest's, which Settings groups plugins by.
+ */
+kind: PluginKind, readme: string | null, trusted: boolean, 
 /**
  * Its hosts, those its settings name included.
  */
@@ -704,11 +809,13 @@ export type Manifest = {
 /**
  * `publisher.name`, such as `silt.github` or `acme.deploys`.
  */
-id: string, name: string, version: string, publisher: string, description: string, license: string, repository?: string | null, 
+id: string, name: string, version: string, publisher: string, description: string, license: string, kind: PluginKind, repository?: string | null, 
 /**
  * The WIT world it was built for, such as `silt:plugin@1`.
  */
 world: string, build: Build, capabilities: Array<Capability>, actions: Array<ActionSpec>, environments?: Environments | null, settings: Array<SettingSpec>, credentials: Array<CredentialSpec>, docs: Docs, };
+
+export type PluginKind = "mcp-server" | "sandbox-extension";
 
 export type Build = { "cargo": { package: string, toolchain: string, } } | { "asset": { url: string, sha256: string, } } | "shipped";
 
@@ -824,19 +931,38 @@ export type BusSubscription = { subscribe: Array<string>, unsubscribe: Array<str
 
 export type CloneInfo = { repo: string, path: string, };
 
-export type CloudLaunch = { 
+export type CloudAgent = "claude" | "antigravity" | "codex";
+
+export type CloudLaunch = { agent: CloudAgent, 
 /**
- * As claude.ai names it.
+ * As the vendor names it: a claude.ai session, an agy conversation, a
+ * Codex Cloud thread.
  */
-id: string, url: string, repo: string, task: string, started_ms: number, 
+id: string, 
 /**
- * What claude warned about while starting it.
+ * Where it's seen on the web, when Silt knows.
+ */
+url: string | null, 
+/**
+ * What the person runs to continue it in their own terminal.
+ */
+resume: string | null, 
+/**
+ * The vendor's own project it runs in, when one was named.
+ */
+project: string | null, repo: string, task: string, started_ms: number, 
+/**
+ * What the CLI warned about while starting it.
  */
 warnings: Array<string>, 
 /**
  * The thread recording it, once one does.
  */
-thread: string | null, };
+thread: string | null, 
+/**
+ * A turn of it streams through a `codex` this daemon runs.
+ */
+running: boolean, };
 
 export type CommentLocation = { "at": "entry", index: number, excerpt: string, } | { "at": "lines", path: string, start: number, end: number, outdated: boolean, 
 /**
@@ -1577,7 +1703,11 @@ time_ms: number, pinned: boolean,
  */
 archived: boolean, };
 
-export type PageConnector = { name: string, 
+export type McpServer = { 
+/**
+ * What agents see its tools under, as `mcp__<name>__<tool>`.
+ */
+name: string, 
 /**
  * A stdio server's program, with `args`.
  */
@@ -1605,7 +1735,32 @@ pass_env: Array<string>,
 /**
  * The tools pages may call, by name; every one is off until ticked.
  */
-tools: { [key in string]: boolean }, };
+pages: { [key in string]: boolean }, 
+/**
+ * The workspaces whose agents get its tools, by id, or `*` for every
+ * one; none until the person picks.
+ */
+workspaces: Array<string>, 
+/**
+ * What an agent's call of each tool does, by name. A tool not named is
+ * allowed when the server marks it as only reading, and asked
+ * otherwise: its annotations set the default, never more.
+ */
+rules: { [key in string]: Rule }, 
+/**
+ * A remote server Silt signs in to with OAuth; its tokens are in this
+ * machine's keyring, never here (ADR 0224).
+ */
+oauth: OAuthSetup | null, 
+/**
+ * A local server runs in a sandbox of its own, reaching only `hosts`,
+ * rather than as the person.
+ */
+sandboxed: boolean, 
+/**
+ * The hosts a sandboxed local server reaches, through the gateway.
+ */
+hosts: Array<string>, };
 
 export type ConnectorTool = { name: string, description: string | null, 
 /**
@@ -1613,6 +1768,86 @@ export type ConnectorTool = { name: string, description: string | null,
  * viewer confirms each time.
  */
 read_only: boolean, input_schema: unknown, };
+
+export type OAuthSetup = { 
+/**
+ * A client ID the service gave the person, for an authorization server
+ * that takes neither Silt's client document nor registering one.
+ */
+client_id: string | null, };
+
+export type ServerSignIn = { "state": "not_needed" } | { "state": "signed_in", 
+/**
+ * Who it's signed in as, when the server says.
+ */
+account: string | null, refreshed_ms: number | null, } | { "state": "needed" } | { "state": "expired", why: string, };
+
+export type McpServerView = { server: McpServer, sign_in: ServerSignIn, 
+/**
+ * Silt can't run it here, such as a sandboxed one where Silt has no sandbox.
+ */
+unavailable: string | null, 
+/**
+ * How many tools it listed last, while the daemon has run; listing
+ * them starts it, so this view never does.
+ */
+tools: number | null, 
+/**
+ * When it listed them.
+ */
+listed_ms: number | null, };
+
+export type ProbeNeeds = { "needs": "nothing" } | { "needs": "token" } | { "needs": "o_auth", issuer: string, scopes: Array<string>, };
+
+export type Probe = { 
+/**
+ * A remote server, by URL, rather than a local one by its command.
+ */
+remote: boolean, 
+/**
+ * A name to offer for it, from its host or its program.
+ */
+name: string, needs: ProbeNeeds, 
+/**
+ * Why it couldn't be asked, with what to do.
+ */
+error: string | null, };
+
+export type Importable = { 
+/**
+ * As it would be set up: its secrets left where they are.
+ */
+server: McpServer, 
+/**
+ * The agent whose configuration names it, such as `Antigravity`.
+ */
+agent: string, 
+/**
+ * The file it's in.
+ */
+path: string, 
+/**
+ * A server by that name is set up here already.
+ */
+already: boolean, };
+
+export type McpProposal = { id: number, thread: string, 
+/**
+ * The agent that proposed it, as the person knows it.
+ */
+agent: string, 
+/**
+ * The workspace it would be on in: the thread's.
+ */
+workspace: string, server: McpServer, why: string, needs: ProbeNeeds, state: ProposalState, created_ms: number, };
+
+export type ProposalState = { "state": "asking" } | { "state": "signing_in" } | { "state": "added" } | { "state": "declined" } | { "state": "failed", why: string, };
+
+export type MissingServer = { name: string, 
+/**
+ * How it was set up where it was used, when the thread says.
+ */
+target: string | null, };
 
 export type DesignSource = "project" | "personal";
 
@@ -2116,7 +2351,43 @@ export type UsageView = {
 /**
  * The message it counts; one message may be recorded more than once.
  */
-message: string, input: number, output: number, };
+message: string, 
+/**
+ * Uncached input tokens read.
+ */
+input: number, 
+/**
+ * Output tokens written (includes `reasoning`).
+ */
+output: number, 
+/**
+ * Tokens served from prompt cache.
+ */
+cache_read?: number, 
+/**
+ * Tokens written to prompt cache (5-minute / standard tier).
+ */
+cache_write?: number, 
+/**
+ * Tokens written to 1-hour prompt cache tier.
+ */
+cache_write_1h?: number, 
+/**
+ * Subset of `output` spent on thinking / reasoning.
+ */
+reasoning?: number, 
+/**
+ * Model identifier reported by the agent.
+ */
+model?: string | null, 
+/**
+ * Agent-reported cost in micro-USD (`$1.00 = 1_000_000`), if reported.
+ */
+cost_micros?: number | null, 
+/**
+ * True when the run used a local model (`$0.00`, not unpriced).
+ */
+local?: boolean, };
 
 export type PlanStepView = { text: string, 
 /**
@@ -3275,6 +3546,10 @@ plugins?: PluginPolicy,
  */
 asks?: AskPolicy, 
 /**
+ * What agents may do with cloud sessions in a vendor's cloud (ADR 0217).
+ */
+cloud?: CloudPolicy, 
+/**
  * Who checks commands on Auto for an agent without an auto mode,
  * whatever a thread or the workspace's defaults choose (ADR 0132).
  */
@@ -3443,6 +3718,12 @@ workspace: string | null,
  * (ADR 0040). A fork doesn't inherit it.
  */
 cloud: string | null, 
+/**
+ * The agent whose own cloud it runs in: `claude` with `cloud` as
+ * claude.ai names the session (ADR 0040), or `codex` with `cloud` as
+ * the Codex Cloud thread's id (ADR 0218).
+ */
+cloud_agent: string | null, 
 /**
  * Which of the person's own machines holds it, by name, when it isn't
  * the one answering: the device of its lease.
@@ -3654,6 +3935,84 @@ name: string,
  * 0 to 100.
  */
 used_percent: number, resets_at_ms: number | null, };
+
+export type Resolution = "hour" | "day";
+
+export type TokenCounts = { 
+/**
+ * Uncached input tokens read.
+ */
+input: number, 
+/**
+ * Tokens read from prompt cache.
+ */
+cache_read: number, 
+/**
+ * Tokens written to prompt cache (5-minute / standard tier).
+ */
+cache_write: number, 
+/**
+ * Tokens written to 1-hour prompt cache tier.
+ */
+cache_write_1h: number, 
+/**
+ * Output tokens written (includes `reasoning`).
+ */
+output: number, 
+/**
+ * Subset of `output` spent on thinking / reasoning.
+ */
+reasoning: number, };
+
+export type ModelPrice = { input: number, cache_read?: number | null, cache_write?: number | null, cache_write_1h?: number | null, output: number, input_above_200k?: number | null, cache_read_above_200k?: number | null, cache_write_above_200k?: number | null, cache_write_1h_above_200k?: number | null, output_above_200k?: number | null, };
+
+export type PriceOverride = { input: number, cache_read?: number | null, cache_write?: number | null, output: number, };
+
+export type PriceOverrides = { overrides: { [key in string]: PriceOverride }, aliases: { [key in string]: string }, };
+
+export type CostSource = "bundled" | "override" | "reported" | "local" | "unpriced";
+
+export type CostBreakdown = { input: number, cache_read: number, cache_write: number, output: number, total: number, };
+
+export type UsageProjectOption = { id: string, name: string, workspace?: string | null, };
+
+export type UnpricedModel = { model: string, tokens: number, };
+
+export type UsageBucket = { 
+/**
+ * Sortable key (`YYYY-MM-DD` or `YYYY-MM-DDTHH`).
+ */
+key: string, 
+/**
+ * Human label (`Dec 15` or `14:00`).
+ */
+label: string, total_cost_usd: number, total_tokens: number, cost_by_agent: { [key in string]: number }, tokens_by_agent: Record<string, number>, cost_by_project: { [key in string]: number }, tokens_by_project: Record<string, number>, };
+
+export type AgentUsageRow = { agent: string, cost_usd: number, tokens: TokenCounts, total_tokens: number, threads: number, turns: number, local: boolean, };
+
+export type ProjectUsageRow = { id: string, name: string, workspace?: string | null, is_chat: boolean, agents: Array<string>, cost_usd: number, tokens: TokenCounts, total_tokens: number, threads: number, };
+
+export type ModelProjectShare = { id: string, name: string, workspace?: string | null, is_chat: boolean, cost_usd: number, total_tokens: number, };
+
+export type ModelUsageRow = { model: string, agent: string, cost_usd: number, cost_by_type: CostBreakdown, cache_savings_usd: number, tokens: TokenCounts, total_tokens: number, threads: number, turns: number, cost_source: CostSource, local: boolean, projects: Array<ModelProjectShare>, };
+
+export type ThreadUsageRow = { id: string, title?: string | null, project: string, agent: string, models: Array<string>, cost_usd: number, tokens: TokenCounts, total_tokens: number, turns: number, subagent_runs: number, local: boolean, };
+
+export type UsageOverview = { total_cost_usd: number, cost_by_type: CostBreakdown, cache_savings_usd: number, tokens: TokenCounts, total_tokens: number, unpriced_tokens: number, unpriced_models: Array<UnpricedModel>, threads: number, turns: number, resolution: Resolution, series: Array<UsageBucket>, agents: Array<AgentUsageRow>, projects: Array<ProjectUsageRow>, models: Array<ModelUsageRow>, top_threads: Array<ThreadUsageRow>, 
+/**
+ * Distinct projects available in the unfiltered scope (for the project dropdown).
+ */
+available_projects: Array<UsageProjectOption>, 
+/**
+ * Distinct agents available in the unfiltered scope (for the agent filter chips).
+ */
+available_agents: Array<string>, price_snapshot: string, bundled_model_count: number, indexing: boolean, indexing_behind: number, };
+
+export type ThreadModelUsage = { model: string, cost_usd: number, tokens: TokenCounts, total_tokens: number, cost_source: CostSource, local: boolean, };
+
+export type ThreadUsageView = { thread_id: string, family_id: string, cost_usd: number, cost_by_type: CostBreakdown, cache_savings_usd: number, tokens: TokenCounts, total_tokens: number, unpriced_tokens: number, local: boolean, models: Array<ThreadModelUsage>, subagent_runs: number, subagent_cost_usd: number, subagent_tokens: number, family_threads: number, family_cost_usd: number, family_tokens: number, };
+
+export type UsagePricesView = { snapshot: string, editable: boolean, bundled: { [key in string]: ModelPrice }, overrides: PriceOverrides, unpriced: Array<UnpricedModel>, };
 
 export type ModelDevice = { name: string, description: string, total: number, free: number, };
 

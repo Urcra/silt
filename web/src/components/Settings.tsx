@@ -3,7 +3,7 @@ import { Link, useParams } from '@tanstack/react-router'
 import { type ReactNode, useState } from 'react'
 import { DEFAULT_PRESETS } from '../agentState'
 import { PermissionChip } from './AgentPickers'
-import { api, type ChatSettings, type PageConnector } from '../api'
+import { api, type ChatSettings } from '../api'
 import { keys, message } from '../query'
 import { hosted, serverName } from '../served'
 import { Button, Dot, EmptyState, Input, cx, toast } from '../ui'
@@ -30,6 +30,7 @@ import { WorkspacesSettings } from './Workspaces'
 import { PluginsSettings } from './Plugins'
 import { AutoSettings } from './AutoSettings'
 import { ResearchSettings } from './ResearchSettings'
+import { UsageSettings } from './UsageSettings'
 
 const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
   {
@@ -59,6 +60,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
       ...(hosted() ? [] : [{ id: 'update', label: 'Updates' }]),
       ...(hosted() ? [] : [{ id: 'daemons', label: 'Daemons' }]),
       ...(hosted() ? [] : [{ id: 'network', label: 'Network' }]),
+      { id: 'usage', label: 'Usage' },
       ...(hosted() ? [] : [{ id: 'storage', label: 'Storage' }]),
       ...(hosted() ? [] : [{ id: 'logs', label: 'Logs' }]),
     ],
@@ -208,166 +210,16 @@ function Appearance() {
   return (
     <section aria-label="Appearance" className="flex flex-col gap-3">
       <ThemeSettings />
-      {!hosted() && <PageConnectors />}
+      {!hosted() && (
+        <p className="pt-4 text-xs text-fg-2">
+          The MCP servers artifact pages may call are in{' '}
+          <Link to="/settings/$section" params={{ section: 'plugins' }} className="text-accent-fg hover:text-fg-1">
+            Settings › Plugins › MCP servers
+          </Link>
+          .
+        </p>
+      )}
     </section>
-  )
-}
-
-/**
- * The MCP servers pages may call on this machine (ADR 0080): each one's tools are off until ticked, and pages reach
- * only those, with every action confirmed.
- */
-function PageConnectors() {
-  const queries = useQueryClient()
-  const key = ['page-connectors']
-  const list = useQuery({ queryKey: key, queryFn: api.pageConnectors })
-  const [open, setOpen] = useState<string | null>(null)
-  // A header's value being typed, for the keyring.
-  const [secret, setSecret] = useState<{ name: string; header: string; value: string } | null>(null)
-  const keep = (name: string, header: string, value: string | null) =>
-    api.setConnectorSecret(name, header, value).then(
-      () => {
-        setSecret(null)
-        void queries.invalidateQueries({ queryKey: key })
-      },
-      (failure: unknown) => toast(message(failure), 'danger'),
-    )
-  const tools = useQuery({
-    queryKey: ['page-connectors', open],
-    queryFn: () => api.connectorTools(open!),
-    enabled: open !== null,
-    retry: false,
-  })
-  const save = (next: PageConnector[]) =>
-    api.setPageConnectors(next).then(
-      () => void queries.invalidateQueries({ queryKey: key }),
-      (failure: unknown) => toast(message(failure), 'danger'),
-    )
-  const importing = () =>
-    api.importPageConnectors().then(
-      () => void queries.invalidateQueries({ queryKey: key }),
-      (failure: unknown) => toast(message(failure), 'danger'),
-    )
-  const connectors = list.data ?? []
-  return (
-    <div className="flex flex-col gap-2 pt-4" data-testid="page-connectors">
-      <h3 className="text-sm font-medium text-fg-1">Connectors for pages</h3>
-      <p className="text-xs text-fg-2">
-        MCP servers an artifact's page may call on this computer, as you. Each tool is off until you tick it, and a page asks you
-        before every action.
-      </p>
-      {connectors.length === 0 && <p className="text-xs text-fg-3">None yet.</p>}
-      <ul className="flex flex-col gap-2">
-        {connectors.map((connector) => (
-          <li key={connector.name} className="rounded-md border border-line p-2 text-sm">
-            <div className="flex items-center gap-2">
-              <span className="min-w-0 flex-1 truncate font-medium">{connector.name}</span>
-              <code className="truncate text-xs text-fg-3">
-                {connector.url ?? [connector.command, ...connector.args].join(' ')}
-              </code>
-              <Button size="sm" variant="ghost" onClick={() => setOpen(open === connector.name ? null : connector.name)}>
-                Tools
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => void save(connectors.filter((other) => other.name !== connector.name))}
-              >
-                Remove
-              </Button>
-            </div>
-            {connector.url && (
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                {connector.header_secret.map((header) => (
-                  <span key={header} className="inline-flex items-center gap-1 rounded-sm border border-line px-1.5 py-0.5">
-                    <span className="font-mono">{header}</span>
-                    <span className="text-fg-3">in the keyring</span>
-                    <button
-                      type="button"
-                      className="text-fg-2 hover:text-fg-1"
-                      aria-label={`forget ${connector.name}'s ${header}`}
-                      onClick={() => void keep(connector.name, header, null)}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-                {secret?.name === connector.name ? (
-                  <form
-                    className="flex flex-wrap items-center gap-1"
-                    onSubmit={(event) => {
-                      event.preventDefault()
-                      if (secret.header.trim() && secret.value) void keep(connector.name, secret.header.trim(), secret.value)
-                    }}
-                  >
-                    <input
-                      aria-label="the header"
-                      value={secret.header}
-                      onChange={(event) => setSecret({ ...secret, header: event.target.value })}
-                      className="h-7 w-32 rounded-sm border border-line bg-surface-1 px-1.5 font-mono"
-                    />
-                    <input
-                      aria-label="its value"
-                      type="password"
-                      autoComplete="off"
-                      autoFocus
-                      value={secret.value}
-                      onChange={(event) => setSecret({ ...secret, value: event.target.value })}
-                      placeholder="Bearer …"
-                      className="h-7 w-48 rounded-sm border border-line bg-surface-1 px-1.5"
-                    />
-                    <Button size="sm" type="submit" disabled={!secret.value}>
-                      Keep in the keyring
-                    </Button>
-                  </form>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setSecret({ name: connector.name, header: 'Authorization', value: '' })}
-                  >
-                    Add a secret header
-                  </Button>
-                )}
-              </div>
-            )}
-            {open === connector.name && (
-              <div className="mt-2 flex flex-col gap-1">
-                {tools.isPending && <span className="text-xs text-fg-3">Starting {connector.name}…</span>}
-                {tools.error && <span className="text-xs text-danger">{message(tools.error)}</span>}
-                {tools.data?.map((tool) => (
-                  <label key={tool.name} className="flex items-start gap-2 text-xs">
-                    <input
-                      type="checkbox"
-                      checked={connector.tools[tool.name] === true}
-                      onChange={(event) =>
-                        void save(
-                          connectors.map((other) =>
-                            other.name === connector.name
-                              ? { ...other, tools: { ...other.tools, [tool.name]: event.target.checked } }
-                              : other,
-                          ),
-                        )
-                      }
-                    />
-                    <span>
-                      <span className="font-mono text-fg-1">{tool.name}</span>{' '}
-                      <span className="text-fg-3">{tool.read_only ? 'reads' : 'acts'}</span>
-                      {tool.description && <span className="block text-fg-2">{tool.description}</span>}
-                    </span>
-                  </label>
-                ))}
-              </div>
-            )}
-          </li>
-        ))}
-      </ul>
-      <div>
-        <Button size="sm" onClick={() => void importing()}>
-          Import from Claude Code
-        </Button>
-      </div>
-    </div>
   )
 }
 
@@ -421,6 +273,7 @@ export function Settings() {
     update: <UpdatesSettings />,
     daemons: <DaemonsSettings />,
     network: <NetworkSettingsSection />,
+    usage: <UsageSettings />,
     storage: <StorageSettings />,
     logs: <LogsSettings />,
     memory: <MemorySettings />,
@@ -456,7 +309,7 @@ export function Settings() {
             </div>
           ))}
         </nav>
-        <div className="min-w-0 flex-1 md:max-w-[760px]">
+        <div className={cx('min-w-0 flex-1', chosen === 'usage' ? 'md:max-w-[920px]' : 'md:max-w-[760px]')}>
           <InSettings.Provider value>{bodies[chosen]}</InSettings.Provider>
         </div>
       </div>

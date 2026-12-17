@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use silt_acp::Command;
 use silt_log::{Author, ConvOp, FileView};
 use silt_proto::view::{Unrestorable, Unrestored};
 use silt_types::{BlobHash, FamilyId, ThreadId};
@@ -14,12 +15,28 @@ use crate::protocol::Reverted;
 use crate::views::FileChange;
 
 impl Core {
+    /// Makes way for reverting a thread, on the agent's side, where its
+    /// agents run: refused while one works in it, and Silt's agent waiting
+    /// for a prompt is ended, as its session holds the turns the revert
+    /// rewinds. The next prompt starts it on a fresh session, primed with
+    /// the turns kept.
+    pub(crate) async fn make_way_for_revert(&mut self, selector: Option<&str>, cwd: &Path) -> Result<(), CoreError> {
+        let thread = self.thread_at(selector, cwd)?;
+        self.ensure_writer(thread)?;
+        if self.agent_working(thread) {
+            return Err(CoreError::Invalid("an agent is working in this thread; stop it before reverting".into()));
+        }
+        if self.idle_agent(thread).is_some() {
+            self.acp_command(&thread.to_string(), Command::Stop).await?;
+        }
+        Ok(())
+    }
+
+    /// Reverts a thread's files and conversation, on the files' side, once
+    /// `make_way_for_revert` has.
     pub(crate) async fn revert(&mut self, selector: Option<&str>, cwd: &Path, turn: usize) -> Result<Reverted, CoreError> {
         let thread = self.thread_at(selector, cwd)?;
         self.ensure_writer(thread)?;
-        if self.agent_live(thread) {
-            return Err(CoreError::Invalid("an agent is working in this thread; stop it before reverting".into()));
-        }
         let ended =
             self.turn_ended(thread, turn).await?.ok_or_else(|| CoreError::Invalid(format!("the thread has no turn {turn}")))?;
         let family_id = self.threads[&thread].family;

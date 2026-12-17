@@ -538,10 +538,18 @@ impl Core {
             return Some(running.agent.state);
         }
         // An agent in a terminal works there however the web UI's last run here ended.
-        if !self.running_here(thread) && self.thread_in_terminal(thread) {
-            return Some(AgentState::Working);
+        let state = if !self.running_here(thread) && self.thread_in_terminal(thread) {
+            Some(AgentState::Working)
+        } else {
+            self.agent_state(thread)
+        };
+        match state {
+            // Its call proposing an MCP server waits on the person as a permission does.
+            Some(AgentState::Working) if self.mcp_proposals.waiting_in(&thread.to_string()) => {
+                Some(AgentState::AwaitingPermission)
+            }
+            state => state,
         }
-        self.agent_state(thread)
     }
 
     /// Whether the thread's agent works in a terminal, here or on another

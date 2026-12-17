@@ -30,7 +30,8 @@ import {
   type WaitingFile,
 } from '../api'
 import { isChat } from '../chats'
-import { CloudSession } from './Cloud'
+import { codexCloudHere } from '../cloud'
+import { CloudSession, CodexCloudComposer } from './Cloud'
 import { useTopic, useWarm, warm } from '../bus'
 import { readWhole } from '../diffParse'
 import { useDiffStats } from '../diffStats'
@@ -88,16 +89,23 @@ import {
 } from '../tasks'
 import { RunningStrip, TaskCard } from './Tasks'
 import { AskCard, AskStrip, AskedNote } from './Asks'
+import { CloudAsks, CloudCard, CloudStrip } from './CloudCalls'
+import { cloudOfCall } from '../askCall'
+import { cloudCallFor, useCloudCalls } from '../cloudCalls'
 import { askFor, askOfCall, askedIn, useAsks } from '../asks'
 import { ResearchRunCard } from './ResearchCards'
 import { runsOfThread, runsToShow, useResearchRuns } from '../research'
 import { Avatar, Button, Counts, Dot, Icon, Input, Kbd, KeyValue, Popover, Skeleton, Tabs, buttonClass, cx, toast } from '../ui'
 import { AgentDock, AgentTail, EscalationCard, PermissionCard, PlanCard, SignInCard } from './Agent'
 import { AccessPanel, Approvals } from './Sandbox'
+import { McpMissing, McpProposals, ProposedServerStep, RestartedWith } from './McpProposals'
+import { proposedInCall, restartedWith } from '../mcpProposals'
 import { CommentThread } from './CommentThread'
 import { CopyLink } from './CopyLink'
 import { DiffPanel } from './DiffPanel'
 import { RecordingNote } from './RecordingNote'
+import { ShareBar } from './UsageSettings'
+import { TOKEN_COLORS, cacheHitRatio, fmtPct, fmtTok, fmtUsd } from '../usageFormat'
 import { DiffView } from './DiffView'
 import { FilesByStats } from './StatDiff'
 import { HandoffBody, OnlyHereNote } from './Handoff'
@@ -556,6 +564,9 @@ function StepCard({ step, ...props }: EntryProps & { step: ToolStep }) {
   const call = step.call!
   const asked = askOfCall(call)
   if (asked) return <AskCard step={step} thread={props.thread} asked={asked} />
+  const called = cloudOfCall(call)
+  if (called) return <CloudCard step={step} thread={props.thread} called={called} />
+  if (proposedInCall(call)) return <ProposedServerStep step={step} thread={props.thread} />
   if (proposedPlan(call)) return <ProposedPlan step={step} />
   if (kindOf(call) === 'question') return <QuestionCard step={step} />
   if (tasked(step, tasks)) {
@@ -1088,7 +1099,29 @@ function TurnBar({
             </>
           )}
           {took && <> · {took}</>}
-          {row.tokens > 0 && <> · {tokens(row.tokens)} tokens</>}
+          {row.usage ? (
+            <span title={turnUsageTooltip(row.usage)}>
+              {' · '}
+              {tokens(row.usage.total)} tokens
+              {row.usage.cacheRead > 0 && (
+                <>
+                  {' '}
+                  (
+                  {Math.round(
+                    cacheHitRatio({
+                      input: row.usage.input,
+                      cache_read: row.usage.cacheRead,
+                      cache_write: row.usage.cacheWrite,
+                    }) * 100,
+                  )}
+                  % cached)
+                </>
+              )}
+              {row.usage.local ? ' · $0.00 (local)' : row.usage.costUsd !== null ? ` · ~${fmtUsd(row.usage.costUsd)}` : null}
+            </span>
+          ) : (
+            row.tokens > 0 && <> · {tokens(row.tokens)} tokens</>
+          )}
         </span>
         {files && files.files > 0 && (
           <button
@@ -1223,7 +1256,9 @@ function decided(piece: Piece): boolean {
   return (
     piece.kind === 'step' &&
     Boolean(piece.step.call) &&
-    (kindOf(piece.step.call!) === 'question' || Boolean(proposedPlan(piece.step.call!)))
+    (kindOf(piece.step.call!) === 'question' ||
+      Boolean(proposedPlan(piece.step.call!)) ||
+      proposedInCall(piece.step.call!) !== null)
   )
 }
 
@@ -1273,6 +1308,7 @@ const TranscriptRow = memo(function TranscriptRow({
   const [summary, setSummary] = useState(false)
   const tasks = useContext(TasksContext)
   const asks = useAsks()
+  const cloudCalls = useCloudCalls()
   const grouping = useContext(TranscriptGrouping)
   const verbose = useContext(TranscriptDetail) === 'verbose'
   const thoughts = useContext(ThoughtsOpen)
@@ -1327,6 +1363,11 @@ const TranscriptRow = memo(function TranscriptRow({
       const ask = askFor(asks, props.thread, piece.step.call!)
       return ask ? ask.state === 'running' : !piece.step.result
     }
+    // So does a cloud call, while it waits for the person or its session works (ADR 0217).
+    if (cloudOfCall(piece.step.call!)) {
+      const made = cloudCallFor(cloudCalls, props.thread, piece.step.call!)
+      return made ? ['asking', 'starting', 'running'].includes(made.state) : !piece.step.result
+    }
     const id = piece.step.call?.tool?.id
     const task = id ? tasks.byCall.get(id) : undefined
     return task ? task.status === 'running' : !piece.step.result
@@ -1337,6 +1378,7 @@ const TranscriptRow = memo(function TranscriptRow({
     grouping === 'turn' && running ? sinceWrote(pieces, tasks) : { wrote: -1, since: [], carded: [], activity: [] }
   const final = row.entries[row.entries.length - 1]
   const worked = row.prompt && final ? duration(row.prompt.time_ms, final.time_ms) : null
+  const restarted = row.prompt?.kind === 'notice' ? restartedWith(row.prompt.text) : null
   const drawn = (piece: Piece) =>
     piece.kind === 'tools' ? (
       <RunFold key={piece.entries[0].index} entries={piece.entries} until={piece.until} live={running} {...props} />
@@ -1356,6 +1398,7 @@ const TranscriptRow = memo(function TranscriptRow({
   return (
     <div id={row.turn ? `turn-${row.turn.number}` : undefined} className="group/turn py-[calc(12px*var(--density))]">
       <div className="flex min-w-0 flex-col gap-[calc(14px*var(--density))]">
+        {restarted && <RestartedWith thread={props.thread} servers={restarted} />}
         {row.prompt?.kind === 'user' && (
           <Entry entry={row.prompt} turn={row.turn?.number} {...props}>
             <EntryText entry={row.prompt} />
@@ -1693,6 +1736,118 @@ function ThreadCommits({ thread }: { thread: string }) {
   )
 }
 
+function turnUsageTooltip(usage: NonNullable<Extract<Row, { kind: 'turn' }>['usage']>): string {
+  const parts = [`Input: ${fmtTok(usage.input)}`]
+  if (usage.cacheRead > 0) {
+    const hit = cacheHitRatio({ input: usage.input, cache_read: usage.cacheRead, cache_write: usage.cacheWrite })
+    parts.push(`Cache read: ${fmtTok(usage.cacheRead)} (${fmtPct(hit)} hit)`)
+  }
+  if (usage.cacheWrite > 0) parts.push(`Cache write: ${fmtTok(usage.cacheWrite)}`)
+  parts.push(
+    usage.reasoning > 0
+      ? `Output: ${fmtTok(usage.output)} (${fmtTok(usage.reasoning)} thinking)`
+      : `Output: ${fmtTok(usage.output)}`,
+  )
+  if (usage.models.length > 0) parts.push(`Model: ${usage.models.join(', ')}`)
+  return parts.join(' · ')
+}
+
+/** Per-thread and family token usage & estimated API cost in the Details inspector (ADR 0223). */
+function ThreadUsageSection({ thread }: { thread: string }) {
+  const usage = useQuery({
+    queryKey: keys.threadUsage(thread),
+    queryFn: () => api.threadUsage(thread),
+    retry: false,
+  })
+  const data = usage.data
+  if (!data || data.total_tokens === 0) return null
+  const hit = cacheHitRatio(data.tokens)
+  const cacheWrite = data.tokens.cache_write + data.tokens.cache_write_1h
+  const costText = data.local
+    ? '$0.00 (local)'
+    : data.cost_usd === 0 && data.unpriced_tokens > 0
+      ? 'Unpriced'
+      : `${fmtUsd(data.cost_usd)} · API estimate`
+  const rows: [ReactNode, ReactNode][] = [
+    ['Est. cost', costText],
+    [
+      'Tokens',
+      <span key="tokens" className="font-mono tabular-nums">
+        {fmtTok(data.total_tokens)}
+        {data.tokens.cache_read > 0 && <span className="ml-1.5 text-ok">({fmtPct(hit)} cached)</span>}
+      </span>,
+    ],
+    ...(data.cache_savings_usd > 0
+      ? ([
+          [
+            'Cache savings',
+            <span key="savings" className="font-mono text-ok tabular-nums">
+              {fmtUsd(data.cache_savings_usd)}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+    ...(data.models.length > 0
+      ? ([
+          [
+            data.models.length === 1 ? 'Model' : 'Models',
+            <span key="models" className="font-mono text-2xs">
+              {data.models.map((m) => m.model).join(', ')}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+    ...(data.subagent_runs > 0
+      ? ([
+          [
+            'Subagents',
+            <span key="subagents" className="font-mono tabular-nums">
+              {data.subagent_runs} {data.subagent_runs === 1 ? 'run' : 'runs'} · {fmtTok(data.subagent_tokens)}
+              {data.subagent_cost_usd > 0 && ` · ${fmtUsd(data.subagent_cost_usd)}`}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+    ...(data.family_threads > 1
+      ? ([
+          [
+            'Family total',
+            <span key="family" className="font-mono tabular-nums">
+              {data.family_threads} threads · {fmtTok(data.family_tokens)}
+              {data.family_cost_usd > 0 && ` · ${fmtUsd(data.family_cost_usd)}`}
+            </span>,
+          ],
+        ] as [ReactNode, ReactNode][])
+      : []),
+  ]
+  return (
+    <InspectorSection
+      title="Usage"
+      aside={
+        <Link to="/settings/$section" params={{ section: 'usage' }} className="text-accent-fg hover:text-fg-1">
+          Open Usage
+        </Link>
+      }
+    >
+      <KeyValue rows={rows} />
+      <ShareBar
+        segments={[
+          { label: 'Input', value: data.tokens.input, color: TOKEN_COLORS.input },
+          { label: 'Cache read', value: data.tokens.cache_read, color: TOKEN_COLORS.cacheRead },
+          { label: 'Cache write', value: cacheWrite, color: TOKEN_COLORS.cacheWrite },
+          { label: 'Thinking', value: data.tokens.reasoning, color: TOKEN_COLORS.thinking },
+          {
+            label: data.tokens.reasoning > 0 ? 'Other output' : 'Output',
+            value: Math.max(0, data.tokens.output - data.tokens.reasoning),
+            color: TOKEN_COLORS.output,
+          },
+        ]}
+        format={fmtTok}
+      />
+    </InspectorSection>
+  )
+}
+
 /** The Thread board's inspector: handoff, lineage, files, commits and comments on code. */
 function Details({
   thread,
@@ -1732,6 +1887,7 @@ function Details({
           : device
   return (
     <div className="flex flex-col gap-6 px-5 py-5">
+      <ThreadUsageSection thread={thread} />
       <InspectorSection title="Handoff">
         <KeyValue
           rows={[
@@ -1861,15 +2017,17 @@ type InspectorTab = 'design' | 'changes' | 'artifacts' | 'computer' | 'details'
 function ThreadFileLinks({
   thread,
   repo,
+  remote,
   open,
   children,
 }: {
   thread: string
   repo: string | null
+  remote: string | null
   open: (link: FileLink) => void
   children: ReactNode
 }) {
-  const links = useMemo(() => ({ thread, repo, base: '', open }), [thread, repo, open])
+  const links = useMemo(() => ({ thread, repo, remote, base: '', open }), [thread, repo, remote, open])
   return <FileLinks.Provider value={links}>{children}</FileLinks.Provider>
 }
 
@@ -2152,6 +2310,7 @@ function ThreadBody({
   const turns = useQuery({ queryKey: keys.turns(id), queryFn: () => api.turns(id) })
   const comments = useQuery({ queryKey: keys.comments(id), queryFn: () => api.comments(id) })
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
+  const projects = useQuery({ queryKey: keys.projects, queryFn: api.projects })
   // The thread's files and counts, without their lines: a thread that took in thousands of files must still open.
   // They leave out what the Changes panel's boxes hide, so the counts match the diff below them.
   const [hideGit] = useHideGit()
@@ -2294,7 +2453,9 @@ function ThreadBody({
     setSheet(false)
     setPanel(false)
   }, [])
-  const repo = summary?.repo ?? null
+  const remote = summary?.repo ?? null
+  // Links name files where they are on disk, and the clone's folder needn't be named as the repository.
+  const clone = projects.data?.find((project) => project.repo === remote)?.clone ?? null
   const openArtifact = useCallback(
     (id: string, version: number | null = null) => {
       const group = groups.find((candidate) => candidate.id === id)
@@ -2520,7 +2681,8 @@ function ThreadBody({
                                   <FileViewer
                                     key={`${file.link.path}#${file.times}`}
                                     thread={thread}
-                                    repo={repo}
+                                    repo={clone}
+                                    remote={remote}
                                     file={file.link}
                                     onOpen={openFile}
                                     back={backTo}
@@ -2696,6 +2858,7 @@ function ThreadBody({
                                   <CloudSession thread={summary} />
                                 </div>
                               )}
+                              <McpMissing thread={thread} />
                               <HistoryList
                                 thread={thread}
                                 rows={rows}
@@ -2739,7 +2902,16 @@ function ThreadBody({
                                     first={index === 0 && agent.permissions.length === 0}
                                   />
                                 ))}
+                                <CloudAsks
+                                  thread={thread}
+                                  first={!agent || (agent.permissions.length === 0 && !agent.escalations?.length)}
+                                />
                                 <Approvals thread={thread} />
+                                <McpProposals
+                                  thread={thread}
+                                  first={!agent?.permissions.length && !agent?.escalations?.length}
+                                  restarts={Boolean(agent)}
+                                />
                                 {agent?.state === 'awaiting_input' && (
                                   <PlanCard thread={thread} preset={preset} onPreset={setPreset} />
                                 )}
@@ -2772,19 +2944,26 @@ function ThreadBody({
                                 <div className="mb-2 flex flex-col gap-2 empty:hidden">
                                   <RunningStrip labels={taskLabels} />
                                   <AskStrip thread={thread} />
+                                  <CloudStrip thread={thread} />
                                 </div>
-                                <ThreadComposer
-                                  thread={thread}
-                                  status={agent}
-                                  heard={heard}
-                                  preset={preset}
-                                  onPreset={setPreset}
-                                  lastPrompt={lastPrompt}
-                                  onPeople={setPeople}
-                                  onSent={() => list.current?.follow()}
-                                  onSending={(text, files) => addSending(thread, text, files, total)}
-                                  onOpenComputer={openComputer}
-                                />
+                                {summary?.cloud_agent === 'codex' ? (
+                                  codexCloudHere(summary) && (
+                                    <CodexCloudComposer thread={summary} onSent={() => list.current?.follow()} />
+                                  )
+                                ) : (
+                                  <ThreadComposer
+                                    thread={thread}
+                                    status={agent}
+                                    heard={heard}
+                                    preset={preset}
+                                    onPreset={setPreset}
+                                    lastPrompt={lastPrompt}
+                                    onPeople={setPeople}
+                                    onSent={() => list.current?.follow()}
+                                    onSending={(text, files) => addSending(thread, text, files, total)}
+                                    onOpenComputer={openComputer}
+                                  />
+                                )}
                               </div>
                             </div>
                           </Page>
@@ -2801,7 +2980,7 @@ function ThreadBody({
     </ArtifactActions.Provider>
   )
   return (
-    <ThreadFileLinks thread={thread} repo={repo} open={openFile}>
+    <ThreadFileLinks thread={thread} repo={clone} remote={remote} open={openFile}>
       {page}
     </ThreadFileLinks>
   )

@@ -370,6 +370,9 @@ pub struct Core {
     pub(crate) multi_projects: std::collections::BTreeMap<String, silt_store::MultiProjectRecord>,
     /// The cloud sessions started here, newest last (ADR 0040).
     pub(crate) cloud_launches: Vec<crate::protocol::CloudLaunch>,
+    /// The Codex Cloud threads whose turn a `codex` this daemon runs is
+    /// streaming, by id (ADR 0218).
+    pub(crate) cloud_turns: crate::cloud::CloudTurns,
     /// Families whose next pull waits until then, after a delta that
     /// couldn't apply yet, and how long they waited this time.
     pub(crate) pull_paused: HashMap<FamilyId, (Instant, Duration)>,
@@ -559,8 +562,11 @@ pub struct Core {
     pub(crate) adopted: HashSet<ThreadId>,
     /// The rooms of the pages open on this machine (ADR 0081).
     pub(crate) rooms: silt_proto::rooms::Hub,
-    /// The page connectors' running MCP clients (ADR 0080).
-    pub(crate) page_clients: std::sync::Arc<crate::connectors::Clients>,
+    /// The running clients of the person's MCP servers, for agents and
+    /// pages (ADR 0224, ADR 0080).
+    pub(crate) mcp_clients: std::sync::Arc<crate::mcp_servers::Clients>,
+    /// Agents' proposals of MCP servers (ADR 0224).
+    pub(crate) mcp_proposals: crate::mcp_proposals::Proposals,
     /// When each artifact's page last asked `sample`, for its rate.
     pub(crate) samples: HashMap<String, Vec<Instant>>,
     /// How many page questions this machine's agent answers now, across pages.
@@ -578,6 +584,8 @@ pub struct Core {
     pub(crate) agent_runs: HashMap<ThreadId, silt_store::AgentRunRecord>,
     /// Agents asking other agents (ADR 0120).
     pub(crate) asks: crate::asks::Asks,
+    /// Agents' calls to vendors' clouds (ADR 0217).
+    pub(crate) cloud_calls: crate::cloud_calls::CloudCalls,
     /// Deep research runs on this machine (ADR 0164).
     pub(crate) research: crate::research::ResearchState,
     /// The judges threads chose for Auto's check (ADR 0132).
@@ -617,6 +625,9 @@ pub struct Core {
     /// Threads' histories kept as rows, which a page reads without the
     /// family (ADR 0214): the daemon's agent's side only.
     pub(crate) history_rows: Option<crate::history_rows::HistoryRows>,
+    /// Per-message token usage rows kept in SQLite for fast Usage analytics
+    /// without loading full families (ADR 0223): agent's side only.
+    pub(crate) usage_rows: Option<crate::usage_rows::UsageRows>,
     /// The comments of each family being loaded, read with its histories
     /// from its snapshot before it's decoded (#843); let go of once it's
     /// held.
@@ -1138,6 +1149,7 @@ impl Core {
             clones: HashMap::new(),
             multi_projects: std::collections::BTreeMap::new(),
             cloud_launches: Vec::new(),
+            cloud_turns: crate::cloud::CloudTurns::default(),
             pull_paused: HashMap::new(),
             acp: HashMap::new(),
             events,
@@ -1221,12 +1233,17 @@ impl Core {
             sampling: std::sync::Arc::default(),
             sample_calls: HashMap::new(),
             sample_stops: HashMap::new(),
-            page_clients: std::sync::Arc::default(),
+            mcp_clients: std::sync::Arc::new(crate::mcp_servers::Clients::new(
+                data_dir,
+                crate::mcp_oauth::OAuth::new(data_dir, bus.clone()),
+            )),
+            mcp_proposals: crate::mcp_proposals::Proposals::load(data_dir),
             rooms: silt_proto::rooms::Hub::default(),
             bus,
             listing,
             agent_runs: HashMap::new(),
             asks: crate::asks::Asks::load(data_dir),
+            cloud_calls: crate::cloud_calls::CloudCalls::load(data_dir),
             research: crate::research::ResearchState::load(data_dir),
             judges: crate::judges::Judges::load(data_dir),
             summary_folds: Mutex::new(HashMap::new()),
@@ -1243,6 +1260,7 @@ impl Core {
             draining: HashSet::new(),
             history_cache: Mutex::default(),
             history_rows: None,
+            usage_rows: None,
             early_comments: HashMap::new(),
             views,
             ahead_later: std::collections::VecDeque::new(),
@@ -1271,16 +1289,19 @@ impl Core {
             let rows = crate::history_rows::HistoryRows::start(core.store.clone());
             core.log.tell_grown(rows.grew_sender()).await;
             core.history_rows = Some(rows);
+            let usage = crate::usage_rows::UsageRows::start(core.store.clone());
+            core.log.tell_grown(usage.grew_sender()).await;
+            core.usage_rows = Some(usage);
         }
         Ok(core)
     }
 
-    /// Has the families whose history rows are behind their deltas taken in,
-    /// the most recently active first.
+    /// Has the families whose history and usage rows are behind their deltas
+    /// taken in, the most recently active first.
     pub(crate) fn take_in_history_rows(&self) {
-        let Some(rows) = &self.history_rows else {
+        if self.history_rows.is_none() && self.usage_rows.is_none() {
             return;
-        };
+        }
         let mut families: HashMap<FamilyId, i64> = HashMap::new();
         for record in self.threads.values() {
             let active = self
@@ -1294,7 +1315,13 @@ impl Core {
         }
         let mut ordered: Vec<(FamilyId, i64)> = families.into_iter().collect();
         ordered.sort_by_key(|(_, active)| std::cmp::Reverse(*active));
-        rows.take_in_behind(ordered.into_iter().map(|(family, _)| family).collect());
+        let ordered: Vec<FamilyId> = ordered.into_iter().map(|(family, _)| family).collect();
+        if let Some(rows) = &self.history_rows {
+            rows.take_in_behind(ordered.clone());
+        }
+        if let Some(usage) = &self.usage_rows {
+            usage.take_in_behind(ordered);
+        }
     }
 
     /// What `silt status` and the page's status read: the servers signed
@@ -1441,6 +1468,16 @@ impl Core {
                 }
                 return;
             }
+            if let Request::Cloud { .. } | Request::CloudFollow { .. } | Request::CloudWait { .. } = &*asking {
+                // An agent the web UI runs calls for its own thread only.
+                match self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread)) {
+                    Ok(thread) => self.cloud_request(thread, *asking, reply).await,
+                    Err(error) => {
+                        let _ = reply.send(to_response::<()>(Err(error)));
+                    }
+                }
+                return;
+            }
             if let Request::Escalate { call, why, .. } = &*asking {
                 // An agent asks for its own thread only.
                 match self.run_thread(&token).await.and_then(|thread| self.find_thread(&thread)) {
@@ -1557,6 +1594,22 @@ impl Core {
                     self.plugin_wait(&token, approval, reply).await;
                     return;
                 }
+                Request::McpServerTools { server } => {
+                    self.server_tools(&token, &server, reply).await;
+                    return;
+                }
+                Request::McpServerCall { server, tool, input } => {
+                    self.server_call(&token, &server, &tool, input, reply).await;
+                    return;
+                }
+                Request::McpServerWait { approval } => {
+                    self.server_wait(&token, approval, reply).await;
+                    return;
+                }
+                Request::McpServerPropose { server, why } => {
+                    self.mcp_propose(&token, *server, why, reply).await;
+                    return;
+                }
                 Request::ComputerCall { profile, tool, arguments } => {
                     self.computer_call(&token, &profile, &tool, arguments, reply).await;
                     return;
@@ -1618,6 +1671,16 @@ impl Core {
             }
             return;
         }
+        if let Request::Cloud { thread, .. } | Request::CloudFollow { thread, .. } | Request::CloudWait { thread, .. } = &request
+        {
+            match self.find_thread(thread) {
+                Ok(thread) => self.cloud_request(thread, request, reply).await,
+                Err(error) => {
+                    let _ = reply.send(to_response::<()>(Err(error)));
+                }
+            }
+            return;
+        }
         if let Request::Escalate { thread, call, why } = &request {
             match self.find_thread(thread) {
                 Ok(thread) => self.escalate(thread, call, why, reply).await,
@@ -1645,6 +1708,11 @@ impl Core {
                 Err(error) => Response::error(error),
             },
             Request::Asks => Response::ok(self.asks_view()),
+            Request::Cloud { .. } | Request::CloudFollow { .. } | Request::CloudWait { .. } => {
+                Response::error("a cloud call is answered above")
+            }
+            Request::CloudAnswer { id, allow, words } => to_response(self.cloud_answer(&id, allow, words.as_deref()).await),
+            Request::CloudCalls => Response::ok(self.cloud_calls_view()),
             Request::ResearchList
             | Request::ResearchStart { .. }
             | Request::ResearchMcpStart { .. }
@@ -1670,6 +1738,26 @@ impl Core {
             Request::PluginTools | Request::PluginCall { .. } | Request::PluginWait { .. } => {
                 Response::error("only an agent's run calls plugins, with its token")
             }
+            Request::McpServerTools { .. }
+            | Request::McpServerCall { .. }
+            | Request::McpServerWait { .. }
+            | Request::McpServerPropose { .. } => Response::error("only an agent's run calls MCP servers, with its token"),
+            Request::McpServersList => to_response(self.mcp_servers_list()),
+            Request::McpServerPut { server, previous } => to_response(self.mcp_server_put(*server, previous)),
+            Request::McpServerRemove { name } => to_response(self.mcp_server_remove(&name)),
+            Request::McpServerProbe { target } => return answer_later(reply, self.mcp_probe(target)),
+            Request::McpServerSignIn { name } => return answer_later(reply, self.mcp_sign_in(&name)),
+            Request::McpServerSignOut { name } => to_response(self.mcp_sign_out(&name)),
+            Request::McpOAuthCallback { state, code, error } => {
+                return answer_later(reply, self.mcp_oauth_callback(state, code, error));
+            }
+            Request::McpServerImportable => to_response(self.mcp_importable()),
+            Request::McpProposals { thread } => to_response(self.mcp_proposals(thread.as_deref())),
+            Request::McpProposalAnswer { id, accept } => {
+                self.mcp_proposal_answer(id, accept, reply).await;
+                return;
+            }
+            Request::McpServersMissing { thread } => to_response(self.mcp_servers_missing(&thread).await),
             Request::ComputerCall { .. } => Response::error("only an agent's run calls the computer tools, with its token"),
             Request::Computer { .. }
             | Request::ComputerFrame { .. }
@@ -1893,14 +1981,14 @@ impl Core {
             Request::RoomJoin { key, peer } => to_response(self.room_join(key, peer, false)),
             Request::RoomSend { key, peer, sent } => Response::ok(self.room_send(&key, &peer, sent)),
             Request::RoomLeave { key, peer } => Response::ok(self.room_leave(&key, &peer)),
-            Request::PageConnectors => Response::ok(crate::connectors::connectors(&self.data_dir)),
+            Request::PageConnectors => Response::ok(crate::mcp_servers::servers(&self.data_dir)),
             Request::SetPageConnectors { connectors } => {
-                to_response(crate::connectors::set_connectors(&self.data_dir, &connectors).map(|()| "saved"))
+                to_response(crate::mcp_servers::set_servers(&self.data_dir, &connectors).map(|()| "saved"))
             }
             Request::ImportPageConnectors => to_response(self.import_page_connectors()),
             Request::ConnectorTools { name } => return answer_later(reply, self.connector_tools(&name)),
             Request::SetConnectorSecret { name, header, value } => to_response(
-                crate::connectors::set_connector_secret(&self.data_dir, &name, &header, value.as_deref()).map(|()| "saved"),
+                crate::mcp_servers::set_connector_secret(&self.data_dir, &name, &header, value.as_deref()).map(|()| "saved"),
             ),
             Request::PageMcp { thread, artifact, asked } => return answer_later(reply, self.page_mcp(&thread, &artifact, asked)),
             Request::PageFiles { thread, artifact, asked } => to_response(self.page_files(&thread, &artifact, asked)),
@@ -2154,7 +2242,14 @@ impl Core {
                 to_response(self.fork(&thread, &cwd, here, agent.as_deref(), private, turn).await)
             }
             Request::Pull { thread, cwd } => to_response(self.pull(thread.as_deref(), &cwd).await),
-            Request::Revert { thread, cwd, turn } => to_response(self.revert(thread.as_deref(), &cwd, turn).await),
+            // A daemon with one side; one with two carries it from side to side.
+            Request::Revert { thread, cwd, turn } => {
+                let reverted = match self.make_way_for_revert(thread.as_deref(), &cwd).await {
+                    Ok(()) => self.revert(thread.as_deref(), &cwd, turn).await,
+                    Err(error) => Err(error),
+                };
+                to_response(reverted)
+            }
             Request::Unrestorable { thread, cwd, turn } => to_response(self.unrestorable(thread.as_deref(), &cwd, turn)),
             Request::Record { thread, cwd, path } => return self.record(thread.as_deref(), &cwd, &path, reply),
             Request::Recording { thread, path } => to_response(self.recording(&thread, &path)),
@@ -2266,12 +2361,47 @@ impl Core {
                 let off = crate::network::allowed(&self.data_dir).no_plan_usage();
                 return answer_later(reply, Ok(async move { usage.of(&agent, cwd.as_deref(), off, refresh).await }));
             }
+            Request::UsageOverview {
+                since_ms,
+                until_ms,
+                tz_offset_minutes,
+                resolution,
+                workspace,
+                project,
+                agent,
+                include_subagents,
+            } => {
+                return answer_later(
+                    reply,
+                    Ok(self.usage_overview(crate::usage_analytics::UsageOverviewParams {
+                        since_ms,
+                        until_ms,
+                        tz_offset_minutes,
+                        resolution,
+                        workspace,
+                        project,
+                        agent,
+                        include_subagents,
+                    })),
+                );
+            }
+            Request::ThreadUsage { thread } => return answer_later(reply, self.thread_usage(&thread)),
+            Request::UsagePrices => return answer_later(reply, Ok(self.usage_prices())),
+            Request::SetUsagePrices { overrides } => return answer_later(reply, Ok(self.set_usage_prices(overrides))),
             Request::AcpStart { thread, clone, agent, options } => {
                 to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, options).await)
             }
             Request::DesignStart(start) => to_response(self.design_start(start).await),
             Request::Branches { clone } => to_response(self.branches(&clone)),
-            Request::CloudStart { clone, task } => return answer_later(reply, self.cloud_start(&clone, &task)),
+            Request::CloudStart { clone, task, agent, environment } => {
+                return answer_later(reply, self.cloud_start(&clone, &task, agent.as_deref(), environment.as_deref()));
+            }
+            Request::CloudThreadStarted { clone, session_id, transcript } => {
+                to_response(self.cloud_thread_started(&clone, &session_id, transcript).await)
+            }
+            Request::AntigravityRemoteStart { clone, task, project, new_project } => {
+                return answer_later(reply, self.antigravity_remote_start(&clone, &task, project.as_deref(), new_project));
+            }
             Request::CloudLaunched { launch } => {
                 self.cloud_launched(launch);
                 Response::ok(())

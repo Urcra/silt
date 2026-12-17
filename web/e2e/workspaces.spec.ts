@@ -343,9 +343,9 @@ test('Settings › Workspaces sets computer use, off until chosen (ADR 0161)', a
 test("Settings › Plugins lists the plugins here, and a plugin's page sets what runs without asking (ADR 0104)", async ({
   page,
 }) => {
-  await page.goto(`${new URL(fixture.ada).origin}/settings/plugins${new URL(fixture.ada).hash}`)
+  await page.goto(`${new URL(fixture.ada).origin}/settings/plugins?kind=extensions${new URL(fixture.ada).hash}`)
   const plugins = page.getByRole('region', { name: 'Plugins', exact: true })
-  for (const name of ['Folders', 'GitHub', 'GraphQL API', 'SSH commands', 'Local MCP', 'Remote MCP']) {
+  for (const name of ['Folders', 'GitHub', 'GraphQL API', 'SSH commands']) {
     await expect(plugins.getByRole('link', { name, exact: true })).toBeVisible()
   }
   await expect(plugins).toContainText("Only Silt's own plugins so far")
@@ -412,7 +412,7 @@ test('a plugin from git says when a newer version is out, asks for what it adds,
   })
   execFileSync(join(import.meta.dirname, 'probe-repo.sh'), [repository, 'bump'])
 
-  await page.goto(`${new URL(fixture.ada).origin}/settings/plugins${new URL(fixture.ada).hash}`)
+  await page.goto(`${new URL(fixture.ada).origin}/settings/plugins?kind=extensions${new URL(fixture.ada).hash}`)
   const plugins = page.getByRole('region', { name: 'Plugins', exact: true })
   await expect(plugins.getByRole('link', { name: 'Probe', exact: true })).toBeVisible()
   const update = plugins.getByLabel('update to 1.1.0')

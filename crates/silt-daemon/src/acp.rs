@@ -178,9 +178,12 @@ pub(crate) struct AcpRun {
     /// Background commands the person stopped, by the call that started
     /// each: the agent's later news of their end is no news.
     stopped_tasks: HashSet<String>,
-    /// Claude Code's transcript of the session, where Claude's adapter runs
-    /// it, for the ends of background commands it doesn't report.
+    /// The agent's own log of the session, where Silt reads that agent's:
+    /// for compactions, and the ends of background commands Claude's
+    /// adapter doesn't report.
     transcript: Option<transcript::Transcript>,
+    /// When the transcript was last read.
+    transcript_read: Instant,
     /// Background commands whose end the transcript told, by the call that
     /// started each: the agent's later news of it is no news.
     read_ended: HashSet<String>,
@@ -728,6 +731,7 @@ impl Core {
                 })
                 .collect(),
             clones,
+            cloud_agents: crate::cloud::cloud_agents(),
         }
     }
 
@@ -1081,6 +1085,7 @@ impl Core {
                 subagents: HashMap::new(),
                 background_listed: 0,
                 background_checked: Instant::now(),
+                transcript_read: Instant::now(),
                 stopped_tasks: HashSet::new(),
                 transcript: None,
                 read_ended: HashSet::new(),
@@ -1147,10 +1152,18 @@ impl Core {
                 args: crate::workspaces::computer_args(&thread.to_string(), computer, run.token),
                 env: mcp_env(&self.data_dir),
             }),
+            servers: if run.isolated { Vec::new() } else { self.agent_servers(run.workspace) }
+                .into_iter()
+                .map(|name| {
+                    let args = crate::mcp_servers::proxy_args(&name, run.token);
+                    (name, silt_acp::McpStart { command: silt_exe(), args, env: mcp_env(&self.data_dir) })
+                })
+                .collect(),
             load,
             sign_in_first: None,
             memory: None,
             instructions: None,
+            deny_read: Vec::new(),
         })
     }
 
@@ -1569,6 +1582,11 @@ impl Core {
             .ok_or_else(|| CoreError::Invalid("no agent is running in this thread".into()))
     }
 
+    /// The session of the thread's agent while it waits for a prompt.
+    pub(crate) fn idle_agent(&self, thread: ThreadId) -> Option<&str> {
+        self.acp.get(&thread).filter(|run| run.state == AgentState::Idle).and_then(|run| run.session.as_deref())
+    }
+
     /// How the thread's agent stands: as it runs here, or as last stored.
     pub(crate) fn agent_state(&self, thread: ThreadId) -> Option<AgentState> {
         match self.acp.get(&thread) {
@@ -1646,6 +1664,12 @@ impl Core {
         let title = run.tool_said.get(&permission.tool_call_id).map_or(permission.title.as_str(), |(title, _)| title.as_str());
         let silt = crate::presets::silt_tool(title).or_else(|| crate::presets::silt_tool(&permission.title));
         let asks = silt == Some("silt_ask");
+        // Silt asks the person for these itself, whatever the preset.
+        let preset = if silt.is_some_and(crate::presets::asks_person_itself) && preset != Preset::Plan {
+            Preset::FullAccess
+        } else {
+            preset
+        };
         let computer = crate::presets::computer_tool(title).or_else(|| crate::presets::computer_tool(&permission.title));
         let kind = silt
             .and_then(crate::presets::silt_tool_kind)
@@ -2241,11 +2265,18 @@ impl Core {
                 self.research_needs_sign_in(thread);
             }
             AcpEvent::Agent(silt_acp::Event::Context { used, size }) => run.context = Some(ContextUse { used, size }),
-            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output }) => {
+            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output, cache_read, cache_write, reasoning }) => {
+                let model =
+                    run.local_model.as_ref().map(|model| model.as_str().to_owned()).or_else(|| run.model().map(|(id, _)| id));
+                let local = run.info.id == "local" || run.local_model.is_some();
                 // What the turn cost comes after what it said.
                 self.flush_acp(thread).await?;
                 let id = uuid::Uuid::now_v7().simple().to_string();
-                self.record_acp(thread, &acp::usage(&id, input, output)).await?;
+                self.record_acp(
+                    thread,
+                    &acp::usage_detailed(&id, input, output, cache_read, cache_write, reasoning, model.as_deref(), local),
+                )
+                .await?;
             }
             AcpEvent::Agent(silt_acp::Event::TurnEnded { reason }) => {
                 self.flush_acp(thread).await?;
@@ -2287,7 +2318,7 @@ impl Core {
                 self.questions_dropped(thread).await?;
                 self.ask_turn_ended(thread, &reason, stopped, said.clone()).await;
                 self.research_turn_ended(thread, &reason, stopped, said).await;
-                if !signing_in && self.restart_for_folders(thread).await {
+                if !signing_in && (self.restart_for_servers(thread).await || self.restart_for_folders(thread).await) {
                     return Ok(());
                 }
                 // The queue waits for the sign-in, as the agent would refuse it too.
@@ -2295,6 +2326,7 @@ impl Core {
                     self.next_prompt(thread).await?;
                 }
                 self.hand_over_reports(thread).await?;
+                self.cloud_hand_over_news(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Settled) => {
                 run.settles = true;
@@ -2351,9 +2383,7 @@ impl Core {
     async fn acp_ready(&mut self, thread: ThreadId, native: &str, loaded: bool) -> Result<(), CoreError> {
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.state = AgentState::Idle;
-        if run.info.id == registry::CLAUDE_AGENT {
-            run.transcript = Some(transcript::Transcript::of(&run.checkout, native));
-        }
+        run.transcript = transcript::Transcript::of(&run.info.id, &run.checkout, native);
         // The registry's name, as the picker shows it; the agent's own is often its package's.
         let (checkout_id, checkout, agent_id, name) =
             (run.checkout_id, run.checkout.clone(), run.info.id.clone(), run.info.name.clone());
@@ -2614,7 +2644,7 @@ impl Core {
     /// more: Copilot hears of a detached shell's end and may never read it,
     /// which is all Silt would hear.
     pub(crate) async fn notice_ended_background(&mut self) {
-        self.read_ended_background().await;
+        self.read_transcripts().await;
         let mut due = Vec::new();
         for (thread, run) in &mut self.acp {
             if run.reports_work || run.background.is_empty() || run.background_checked.elapsed() < BACKGROUND_CHECK {
@@ -2659,35 +2689,42 @@ impl Core {
         }
     }
 
-    /// Marks ended what Claude's adapter left running and its transcript
-    /// says ended, as the adapter doesn't say so of a PowerShell command.
-    async fn read_ended_background(&mut self) {
+    /// Records what agents' own logs told since last read and ACP doesn't
+    /// say: compactions, and the ends of what Claude's adapter left running,
+    /// as it doesn't say so of a PowerShell command.
+    async fn read_transcripts(&mut self) {
         let mut due = Vec::new();
         for (thread, run) in &mut self.acp {
             let Some(transcript) = run.transcript.clone() else { continue };
-            if run.in_background() == 0 || run.background_checked.elapsed() < BACKGROUND_CHECK {
+            if run.transcript_read.elapsed() < BACKGROUND_CHECK {
                 continue;
             }
-            run.background_checked = Instant::now();
+            run.transcript_read = Instant::now();
             due.push((*thread, run.checkout.clone(), transcript));
         }
         for (thread, checkout, mut transcript) in due {
-            let read = tokio::task::spawn_blocking(move || transcript.read_ended(&checkout).map(|ended| (transcript, ended)));
-            let (transcript, ended) = match read.await {
+            let read = tokio::task::spawn_blocking(move || transcript.read(&checkout).map(|told| (transcript, told)));
+            let (transcript, told) = match read.await {
                 Ok(Ok(read)) => read,
                 Ok(Err(error)) => {
-                    warn!(%error, %thread, "could not read Claude Code's transcript");
+                    warn!(%error, %thread, "could not read the agent's transcript");
                     continue;
                 }
                 Err(error) => {
-                    warn!(%error, %thread, "could not read Claude Code's transcript");
+                    warn!(%error, %thread, "could not read the agent's transcript");
                     continue;
                 }
             };
             let Some(run) = self.acp.get_mut(&thread) else { continue };
             run.transcript = Some(transcript);
             let mut changed = false;
-            for ended in ended {
+            for summary in told.compactions {
+                changed = true;
+                if let Err(error) = self.compacted(thread, summary.as_deref()).await {
+                    warn!(%error, %thread, "could not record the agent's compaction");
+                }
+            }
+            for ended in told.ended {
                 let run = self.acp.get_mut(&thread).expect("looked up above");
                 let recorded = if let Some(kept) = run.background.get(&ended.id) {
                     run.read_ended.insert(kept.call.clone());
@@ -2707,6 +2744,13 @@ impl Core {
                 self.agent_changed(thread).await;
             }
         }
+    }
+
+    /// Records that the agent compacted its context, after what it said
+    /// before.
+    async fn compacted(&mut self, thread: ThreadId, summary: Option<&str>) -> Result<(), CoreError> {
+        self.flush_acp(thread).await?;
+        self.record_acp(thread, &acp::compaction(summary)).await
     }
 
     /// Records that the background command `task` ended: as `status` where
@@ -2984,6 +3028,7 @@ pub(crate) fn sandboxed(
         mcp.env.extend(prepared.env.iter().filter(|(name, _)| name.starts_with("SILT_RUN_")).cloned());
     }
     start.env = prepared.env;
+    start.deny_read = prepared.own_sign_in;
     if !prepared.missing.is_empty() {
         tracing::warn!(missing = ?prepared.missing, "credentials the workspace names had no secret to add");
     }
@@ -3340,10 +3385,12 @@ async fn ask_agent(
         cwd,
         mcp: None,
         computer: None,
+        servers: Vec::new(),
         load: None,
         sign_in_first: None,
         memory: None,
         instructions: None,
+        deny_read: Vec::new(),
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let handle = silt_acp::start(start.for_agent(&info.id), sender);

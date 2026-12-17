@@ -1,0 +1,4 @@
+- **Agents start and steer cloud sessions** ([ADR 0217](docs/adr/0217-agents-start-and-steer-cloud-sessions.md)): `silt_cloud` hands a whole task in the agent's project to Claude Code on the web through your own `claude`, `silt_cloud_send` follows it up and `silt_cloud_wait` reads its next turn ([Let agents start and steer them](docs/guide/cloud.md#let-agents-start-and-steer-them)).
+  - A card in the thread asks you to allow each call, whatever the thread's permissions, naming the cloud, the repository and that it spends your plan.
+  - New workspace rules in Settings › Workspaces: calls can be turned off, let through unattended, opened to other vendors' agents, and capped at once and per hour. An org can turn them off or cap them, never opt you in.
+  - A usage limit holds every call to that cloud for an hour instead of retrying.
