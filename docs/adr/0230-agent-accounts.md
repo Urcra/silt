@@ -40,7 +40,7 @@ ADR 0065 gave each workspace an `env` for its agents, and the guide suggests set
 
 **Workspace rules and defaults name accounts.**
 - **An account is allowed in every workspace until a workspace's rules say otherwise.** Adding one asks nothing about workspaces. Restricting it is the workspace's job, in its rules, as for agents.
-- The agents a workspace allows can be accounts as well as agents: `silt workspace policy Work --agents claude,agy:acme`. A bare `agy` allows every account of Antigravity, and `agy:acme` allows that one only. An org's rules intersect with the workspace's account by account, as they already do agent by agent.
+- The agents a workspace allows can be accounts as well as agents: `silt workspace policy Work --agents claude,agy:acme`. A bare `agy` allows every account of Antigravity, including ones added later, and `agy:acme` allows that one only. An org's rules intersect with the workspace's account by account, as they already do agent by agent.
 - Each workspace has a default account per agent (`silt workspace account Work agy:acme`).
 - The rules apply wherever an agent is started, as in ADR 0065: the terminal, the web UI, the hosted app, phones, asks and judges.
 
@@ -65,8 +65,15 @@ An account the rules don't allow is refused, with the rule's reason, just as an 
 - **Sign-in** from the web UI or `silt account sign-in agy:acme` runs the agent's own sign-in with that account's home. Today a sign-in from the web UI gets none of the workspace's `env`. A sandboxed agent's own sign-in folder (`sandbox-sign-ins/<agent>`) becomes one per account.
 - **Plan usage** is cached per account, as it's already cached per home. The composer shows the usage of the account the thread runs on, and New thread the usage of the account it would start. Copilot's usage reads one GitHub token for the whole machine, so it shows for its `default` account only, until it can read each login's.
 - **Memory** stays the person's (ADR 0137). The shared project store stays in the workspace's default Claude Code account, whichever account a run uses, so it's where it was before accounts.
-- **Asks:** `silt_ask` and a workspace's "Agents they may ask" name accounts like the agent rules do. An asked agent gets its account by the same steps as any other start, in the asking thread's workspace.
-- **Auto's judge** may be an account (`agy:acme`); a bare agent picks its account by the same steps.
+- **Auto's judge** may be an account (`agy:acme`). A bare agent picks its account by the same steps as an ask, below.
+
+**Asks name accounts too** (ADR 0120). An asked agent runs in a thread forked from its caller's, so in the caller's workspace, and nobody is there to pick an account or sign in:
+- **`silt_askable` lists accounts.** Each account both the Agents rule and "Agents they may ask" allow gets an entry of its own, `agy:acme`, named "Google Antigravity · Acme". An agent with one such account keeps its bare id, so an agent in a workspace with one account each sees the list it sees today. Today `silt_askable` filters by "Agents they may ask" alone and `silt_ask` checks both rules; with accounts both check both.
+- **An ask's account comes from its caller.** `silt_ask` with a bare agent takes, in order: the account of that agent named the same as the caller's own (`claude:acme` for a thread on `agy:acme`); else the steps any start takes. An ask from work therefore stays on work's accounts, even where a workspace allows both. Naming an account (`agy:default`) picks that one, if the rules allow it.
+- **Models and effort levels are the account's.** Plans differ (a Max plan, a company's key), so each account keeps its own list of what it last offered, and `silt_askable` shows that account's.
+- **An account that isn't signed in is refused, not signed in.** `silt_askable` marks it, and `silt_ask` refuses with the command that signs it in, so the asking agent can tell the person or ask another account.
+- **The asked thread records its account**, as any session does. A follow-up (`to`) goes on the same account, the ask's card shows its tinted icon, and its usage counts against that account's plan.
+- "Agents they may ask" lists accounts as chips of their own, as the Agents rule does.
 
 **Existing agent homes become accounts.** When Silt first starts with this, each home variable in a workspace's `env` becomes an account, named after the workspace and pointing at the same folder. That account becomes the workspace's default for its agent, and the variable leaves the `env`. Other variables stay in `env`.
 
@@ -81,7 +88,7 @@ An account the rules don't allow is refused, with the rule's reason, just as an 
 - **Where an account is chosen or set, it's the tinted icon and its name.** The picker's rows, Settings and the rules show both, and an account a workspace's rules refuse is greyed out in the picker with the reason.
 - Settings gets an Agent accounts page under You, listing each agent's accounts with their sign-in state, folder, where they're the default, and plan usage, and buttons to add, sign in and remove.
 - Settings › Workspaces' Agent accounts section picks the workspace's default account per agent. The rest of its variables stay below that, as Other variables.
-- The Agents rule lists each agent's accounts as chips of their own.
+- The Agents rule lists each account of an agent with more than one as a chip of its own, and an agent with one as a chip of the agent. With every account of an agent ticked, the rule saves the bare agent, so accounts added to it later are allowed there too; with some ticked, it saves those accounts.
 
 **Antigravity's terms.** The guide stops treating every second Google account as forbidden. It says that Google's terms forbid sharing or pooling an account between people, and rotating several consumer accounts. It also says that a personal account beside one your employer provides is a different case, and that your employer's agreement is the one to check. Silt doesn't police which accounts are signed in.
 
