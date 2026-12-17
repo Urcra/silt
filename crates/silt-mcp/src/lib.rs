@@ -876,8 +876,16 @@ mod tests {
 
     #[test]
     fn every_tool_only_reads_but_messages_and_asks_to_other_agents() {
-        let writing =
-            ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_research", "silt_cloud", "silt_cloud_send", "silt_settle"];
+        let writing = [
+            "silt_message",
+            "silt_ask",
+            "silt_ask_stop",
+            "silt_ask_take",
+            "silt_research",
+            "silt_cloud",
+            "silt_cloud_send",
+            "silt_settle",
+        ];
         for tool in tools(false).as_array().expect("a list").iter().chain(&every_research_tool()) {
             let name = tool["name"].as_str().expect("a name");
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(!writing.contains(&name)), "{name}");
