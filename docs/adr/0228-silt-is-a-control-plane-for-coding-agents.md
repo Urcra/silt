@@ -36,9 +36,9 @@ The README, the landing page, the guide and the roadmap still lead with ADR 0006
 **What stays from ADR 0006:** a thread has one writer at a time, forks are snapshots with optional pulls, merge requests need approval, nothing is lost at compaction, and conversation travels with code. What stays from ADR 0007: each agent's own session is kept verbatim and restored natively.
 
 ## Consequences
-- The README, `docs/landing.md`, the guide's index and the site's order of pages lead with the pillars above, and the desktop app. CLAUDE.md's focus line and ROADMAP.md's direction point here.
+- The README, `docs/landing.md`, the guide's index and the site's order of pages lead with the pillars above, and the desktop app. CLAUDE.md's focus line points here, and ROADMAP.md's direction follows it.
 - The guide gains pages for the desktop app, installing and updating, usage and cost, and data protection, and the agents page leads with which agents run and what Silt gives each, rather than with recording a terminal session.
 - Docs describe what Silt does without naming other products as comparisons.
-- User-facing docs (the README, the landing page, the guide, self-hosting, SECURITY.md and the CLI's help) say what Silt does without citing or linking ADRs, which stay for people working on Silt: the architecture and contributing docs, the roadmap and the code.
+- User-facing docs (the README, the roadmap, the landing page, the guide, self-hosting, SECURITY.md and the CLI's help) say what Silt does without citing or linking ADRs, which stay for people working on Silt: the architecture and contributing docs, other ADRs and the code.
 - Data protection is stated as what Silt lets its operator do, not as compliance: whoever runs Silt decides where data goes and answers for it.
 - New work is weighed against the pillars: a feature for one agent should come with a plan for the others, or say why it can't.
