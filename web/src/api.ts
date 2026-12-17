@@ -73,6 +73,7 @@ import type {
   MarkSeen,
   Mine,
   ModelFiles,
+  ModelSettings,
   MrDetails,
   MrSide,
   MrSummary,
@@ -496,6 +497,8 @@ export const api = {
   models: () => request<LocalModels>('GET', '/api/models'),
   /** Starts a download: `owner/repo:file.gguf`, or a GGUF file's path. Answers with the model's name. */
   pullModel: (source: string) => request<string>('POST', '/api/models/pull', { source }),
+  /** Sets how a model runs: its context (`null` for llama.cpp's choice), KV cache, sampling and drafting; a loaded one restarts. */
+  setModel: (settings: ModelSettings) => request<string>('POST', '/api/models/set', settings),
   removeModel: (id: string) => request<string>('DELETE', `/api/models/${encodeURIComponent(id)}`),
   /** GGUF models on Hugging Face, the most downloaded first; with no words, the most downloaded of all. */
   searchModels: (words: string) => request<FoundModel[]>('GET', `/api/models/search?q=${encodeURIComponent(words)}`),
