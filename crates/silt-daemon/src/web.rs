@@ -1707,6 +1707,9 @@ async fn search(State(web): State<Web>, Query(query): Query<HashMap<String, Stri
             file: text("file"),
             since: number("since"),
             until: number("until"),
+            labels: text("labels")
+                .map(|raw| raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default(),
         },
     };
     ask(&web, request).await
@@ -2949,7 +2952,8 @@ async fn make_project(State(web): State<Web>, Path(thread): Path<String>) -> Htt
 }
 
 async fn agent_start(State(web): State<Web>, Json(body): Json<AgentStart>) -> HttpResponse {
-    let request = Request::AcpStart { thread: body.thread, clone: body.clone, agent: body.agent, options: body.options };
+    let request =
+        Request::AcpStart { thread: body.thread, clone: body.clone, agent: body.agent, options: Box::new(body.options) };
     ask(&web, request).await
 }
 
