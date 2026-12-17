@@ -5,35 +5,38 @@ Silt can run a model on your own machine, with llama.cpp, and run agents on it: 
 Nothing runs in the background until you use it. Silt starts the model on the first prompt that needs it, keeps one model loaded at a time, and stops it after ten idle minutes so the GPU's memory is free again.
 
 ## What you need
-- **llama.cpp's `llama-server`.** Silt uses one on the `PATH`, or the one `SILT_LLAMA_SERVER` names when you start Silt. Without one, Settings › Local models offers **Download llama.cpp**, and `silt model runtime` does the same: Silt fetches llama.cpp's latest release for this machine, Metal on macOS and Vulkan on Linux, and checks it against the SHA-256 GitHub publishes for it. On an NVIDIA GPU, a CUDA build of your own on the `PATH` is faster.
+- **llama.cpp's `llama-server`.** Silt uses one on the `PATH`, or the one `SILT_LLAMA_SERVER` names when you start Silt. Without one, Settings › Local models offers **Download llama.cpp**, and `silt model runtime` does the same: Silt fetches llama.cpp's latest build for this machine and checks it against the SHA-256 GitHub publishes for it. That's Metal on macOS; on Linux with an NVIDIA GPU, the CUDA build for the newest CUDA your driver runs, as `nvidia-smi` says, with CUDA's own libraries beside it, so you needn't install CUDA; and on Linux otherwise, Vulkan, which serves AMD and Intel GPUs. `silt model list` says which llama.cpp models run with: its version and build, its backend (CUDA, Vulkan, Metal or the CPU), and whether Silt fetched it or it's your own.
 - **Memory for the model.** `silt model list` shows the GPU memory `llama-server` finds, and each model shows whether it fits and where it runs.
 
 ### Your machine
-- **NVIDIA RTX 5090 (32 GB in a desktop, 24 GB in a laptop):** a CUDA build needs CUDA 12.8 or later and driver 570 or later for Blackwell; build llama.cpp with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`, from a recent release.
+- **NVIDIA RTX 5090 (32 GB in a desktop, 24 GB in a laptop):** Blackwell needs CUDA 12.8 or later and driver 570 or later, which the CUDA build Silt fetches has. Under WSL, the Windows driver serves the GPU; `nvidia-smi` in the distribution shows it.
 - **Apple silicon:** the GPU may wire about three quarters of memory by default. `sudo sysctl iogpu.wired_limit_mb=<megabytes>` raises that until the next restart.
 - **AMD Ryzen AI Max+ 395 (Strix Halo):** the Vulkan build works well. To give the GPU more than its default share of the unified memory, raise the kernel's GTT limit, such as `ttm.pages_limit` and `amdgpu.gttsize` on its command line, as your distribution documents. Mixture-of-experts models suit it; large dense ones run slowly.
 
 ## Find a model
-You choose the model: Silt keeps no list of its own, which would be out of date by the time you read it. In Settings › Local models, **Find a model** shows the most downloaded GGUF models on Hugging Face, or what you search for. Open one to see its quantizations, each with its size, whether it fits here, and the context it would start with, and download the one you want. In a terminal:
+You choose the model: Silt keeps no list of its own, which would be out of date by the time you read it. In Settings › Local models, **Find a model** shows the most downloaded GGUF models on Hugging Face that write text, those that see images too among them and marked so, or what you search for. Open one to see its quantizations, each with its size, whether it fits here, and the context it would start with, and download the one you want. In a terminal:
 ```bash
 silt model search qwen coder
 silt model files unsloth/Qwen3.6-27B-GGUF
 silt model pull unsloth/Qwen3.6-27B-GGUF:Qwen3.6-27B-Q4_K_M.gguf
 ```
-`silt model pull` takes a GGUF on Hugging Face as `owner/repo:file.gguf`, fetching every part of a model split into several, or a GGUF file you have, which is used where it is. Abliterated models are found and pulled like any other.
+`silt model pull` takes a GGUF on Hugging Face as `owner/repo:file.gguf`, fetching every part of a model split into several, or a GGUF file you have, which is used where it is, with the other parts beside it for a split one. Abliterated models are found and pulled like any other. Speculative decoding draft heads some repositories ship beside a model, such as those under `MTP/`, aren't listed as models of their own.
 
 A download resumes where it stopped, and every file is checked against the size and SHA-256 Hugging Face keeps for it before it's used. `silt model rm <name>` removes a model; a file of your own stays where it is.
 
 ### How a model runs
 - **llama.cpp fits it to the memory that's free.** When it loads, llama.cpp's `--fit` gives the model the most context that fits beside it, at least 8k tokens, and moves a mixture-of-experts model's experts to the CPU when it's larger than the GPU. Before then, Silt asks `llama-fit-params`, which comes with llama.cpp, so `silt model list` shows the context a model gets, whether it fits, and where it runs: on the GPU, or partly on the CPU, which is slower. Without `llama-fit-params`, Silt estimates from the model's file, less exactly. While you're looking at a model to download, Silt's estimate is all there is.
+- **How much context stays wholly on the GPU.** Past some context, the KV cache no longer fits beside the weights and llama.cpp moves part of the model to the CPU. Silt asks `llama-fit-params` for the most context, in powers of two up to what the model was trained for, that keeps the whole model and its KV cache on the GPU, and `silt model list` shows it as "wholly on the GPU up to" so many tokens. It goes by the memory free when it's measured, so it waits while another model is loaded.
 - **A quantized KV cache.** Models run with a q8_0 KV cache, which takes about half the memory of f16 and so leaves room for twice the context, for little loss.
-- **The model makers' sampling.** When you download a model, Silt reads the sampling its makers publish for it (temperature, top-p, top-k, min-p) from the model it was made from on Hugging Face, and runs it with that. Sampling that doesn't suit a model shows as loops, rambling or broken tool calls.
+- **Drafting ahead.** Some models, such as Qwen4-35B-A3B, carry an MTP layer, trained to predict the tokens after the next. Silt reads it from the model's file and has llama.cpp draft 2 tokens ahead with it and check them in one step (speculative decoding, `--spec-type draft-mtp`), which makes generating faster: on an RTX 5090, Qwen4-35B-A3B went from 166 to 226 tokens a second. Reading a prompt gets a little slower. Drafting 3 helped code more and prose less; `--draft` sets it per model, and `--draft off` turns it off.
+- **The model makers' sampling.** When you download a model, Silt reads the sampling its makers publish for it (temperature, top-p, top-k, min-p, presence penalty) from the model it was made from on Hugging Face, and runs it with that. Sampling that doesn't suit a model shows as loops, rambling or broken tool calls. Some model cards recommend a presence penalty, from -2 to 2, against repeating themselves; set it with `--presence-penalty`.
 
 `silt model set` changes these for one model; what you don't give stays as it is, and a model that's loaded restarts with the change:
 ```bash
 silt model set qwen3.6-27b-q4_k_m --context 65536   # or --context auto, for llama.cpp's choice
 silt model set qwen3.6-27b-q4_k_m --kv-cache f16    # for a model that does worse with q8_0
 silt model set qwen3.6-27b-q4_k_m --temperature 0.6 --top-k 20 --min-p default
+silt model set qwen4-35b-a3b-ud-q4_k_xl --draft 3 --presence-penalty 1.5   # or --draft off
 ```
 
 ### What to try first (November 2026)

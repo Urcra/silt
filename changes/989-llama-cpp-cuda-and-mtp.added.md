@@ -1,0 +1,6 @@
+- Local models run faster on NVIDIA and do more ([Local models](docs/guide/local-models.md)):
+  - on Linux with an NVIDIA GPU, the llama.cpp Silt fetches is its CUDA build, for the newest CUDA the driver runs, with CUDA's libraries beside it;
+  - a model with an MTP layer, such as Qwen4-35B-A3B, drafts 2 tokens ahead for speculative decoding, 166 to 226 tokens a second on an RTX 5090; `silt model set --draft <n>|off` changes it;
+  - sampling takes a presence penalty, from the model's makers or `silt model set --presence-penalty`;
+  - `silt model list` says which llama.cpp runs models, on what backend and whether Silt fetched it, and the most context each model keeps wholly on the GPU;
+  - search finds models that see images too, such as Qwen4-35B-A3B, and marks them; draft heads shipped beside a model are no longer listed as models.
