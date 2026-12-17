@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 
@@ -43,6 +44,8 @@ pub struct Launch {
     pub context: Option<u32>,
     pub kv_cache: KvCache,
     pub sampling: Sampling,
+    /// Tokens the model's MTP layer drafts ahead, if it does.
+    pub draft: Option<u32>,
     pub flags: Vec<String>,
     pub port: u16,
     pub key: String,
@@ -67,6 +70,7 @@ impl Launch {
             context: model.chosen_context,
             kv_cache: model.kv_cache,
             sampling: model.sampling,
+            draft: model.draft_tokens(),
             flags: model.flags.clone(),
             port,
             key,
@@ -75,7 +79,8 @@ impl Launch {
     }
 
     /// What decides how the model fits: `llama-fit-params` takes these too.
-    /// No `-ngl`, which would turn `--fit` off.
+    /// No `-ngl`, which would turn `--fit` off, and no drafting, which
+    /// `llama-fit-params` refuses.
     pub fn fitting_args(&self) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["-m".into(), self.weights.clone().into()];
         if let Some(projector) = &self.projector {
@@ -95,6 +100,9 @@ impl Launch {
         args.extend(["--port".into(), self.port.to_string().into()]);
         args.extend(["--api-key-file".into(), self.key_file.clone().into()]);
         args.extend(self.sampling.args().into_iter().map(OsString::from));
+        if let Some(tokens) = self.draft {
+            args.extend(crate::draft_args(tokens).into_iter().map(OsString::from));
+        }
         args.extend(self.flags.iter().map(OsString::from));
         args
     }
@@ -121,6 +129,106 @@ pub async fn fit_params(program: &Path, launch: &Launch) -> Result<Option<Fitted
     }
     let last = logged.lines().last().unwrap_or_default();
     Err(LlmError::Start(format!("llama-fit-params failed ({}): {last}", output.status)))
+}
+
+/// The most context tried for how much fits wholly on the GPU.
+pub const MOST_TRIED_CONTEXT: u32 = 1 << 20;
+/// The most tried for a model whose header doesn't say what it was
+/// trained for.
+const MOST_TRIED_UNKNOWN: u32 = 1 << 17;
+
+/// The contexts to try for how much fits wholly on the GPU, smallest first:
+/// powers of two from the least `--fit` may give up to what the model was
+/// trained for, and that itself when it's between two or below them all.
+pub fn gpu_context_candidates(trained: Option<u64>) -> Vec<u32> {
+    let most = trained.map_or(MOST_TRIED_UNKNOWN, |trained| u32::try_from(trained).unwrap_or(u32::MAX).min(MOST_TRIED_CONTEXT));
+    let mut candidates: Vec<u32> = std::iter::successors(Some(LEAST_FITTED_CONTEXT), |context| context.checked_mul(2))
+        .take_while(|context| *context <= most)
+        .collect();
+    if most > 0 && candidates.last() != Some(&most) {
+        candidates.push(most);
+    }
+    candidates
+}
+
+/// The most of `candidates`, smallest first, the model `launch` starts
+/// with keeps wholly on the GPU, weights and KV cache alike, as `program`,
+/// llama.cpp's `llama-fit-params`, places it: a binary search, as more
+/// context never takes less memory. `None` when not even the least does.
+/// It goes by the memory free now, so a model loaded meanwhile skews it.
+pub async fn most_context_on_gpu(
+    program: &Path,
+    launch: &Launch,
+    layers: Option<u64>,
+    candidates: &[u32],
+) -> Result<Option<u32>, LlmError> {
+    let (mut fits, mut doesnt) = (None, candidates.len());
+    let mut low = 0;
+    while low < doesnt {
+        let middle = low + (doesnt - low) / 2;
+        let context = candidates[middle];
+        let trying = Launch { context: Some(context), ..launch.clone() };
+        let wholly = fit_params(program, &trying)
+            .await?
+            .is_some_and(|fitted| fitted.context >= context && fitted.placement(layers) == crate::Placement::Gpu);
+        if wholly {
+            fits = Some(context);
+            low = middle + 1;
+        } else {
+            doesnt = middle;
+        }
+    }
+    Ok(fits)
+}
+
+/// What `llama-server --version` says of its build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerVersion {
+    /// Such as `1.2.0-dev`, which builds since v1.2.0 say.
+    pub version: Option<String>,
+    /// Its build number, as its `bNNNNN` release is tagged.
+    pub build: Option<u32>,
+    pub commit: Option<String>,
+}
+
+/// Reads `llama-server --version`'s `version: 1.2.0-dev (build 13368,
+/// commit 7b923e60a)`, or older builds' `version: 6000 (e2c1beb4)`.
+pub fn parse_version(output: &str) -> Option<ServerVersion> {
+    let line = output.lines().find_map(|line| line.trim().strip_prefix("version:"))?.trim();
+    let (head, details) = match line.split_once('(') {
+        Some((head, rest)) => (head.trim(), rest.trim_end_matches(')').trim()),
+        None => (line, ""),
+    };
+    let mut found = ServerVersion::default();
+    match head.parse::<u32>() {
+        Ok(build) => {
+            found.build = Some(build);
+            found.commit = Some(details.to_owned()).filter(|commit| !commit.is_empty());
+        }
+        Err(_) => {
+            found.version = Some(head.to_owned()).filter(|version| !version.is_empty());
+            for part in details.split(',').map(str::trim) {
+                if let Some(build) = part.strip_prefix("build ") {
+                    found.build = build.trim().parse().ok();
+                } else if let Some(commit) = part.strip_prefix("commit ") {
+                    found.commit = Some(commit.trim().to_owned());
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+/// What `program` says of its build.
+pub async fn server_version(program: &Path) -> Result<ServerVersion, LlmError> {
+    let mut command = Command::new(program);
+    command.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .map_err(|_| LlmError::Start("llama-server --version didn't answer".to_owned()))?
+        .map_err(|error| LlmError::Start(format!("could not run {}: {error}", program.display())))?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    parse_version(&text).ok_or_else(|| LlmError::Start(format!("{} didn't say its version", program.display())))
 }
 
 /// A free port on loopback, for the server to take.
@@ -256,6 +364,61 @@ mod tests {
     }
 
     #[test]
+    fn the_contexts_tried_are_powers_of_two_up_to_the_trained_one() {
+        assert_eq!(gpu_context_candidates(Some(65_536)), [8192, 16_384, 32_768, 65_536]);
+        assert_eq!(gpu_context_candidates(Some(40_960)), [8192, 16_384, 32_768, 40_960], "and the trained one");
+        assert_eq!(gpu_context_candidates(Some(4096)), [4096], "a model trained for little, for what it has");
+        assert_eq!(gpu_context_candidates(Some(1 << 24)).last(), Some(&MOST_TRIED_CONTEXT));
+        assert_eq!(gpu_context_candidates(None).last(), Some(&131_072));
+    }
+
+    #[test]
+    fn the_version_is_read_from_new_builds_and_old() {
+        let new = parse_version("version: 1.2.0-dev (build 13368, commit 7b923e60a)\nbuilt with GNU 13.3.0 for Linux x86_64\n");
+        assert_eq!(
+            new,
+            Some(ServerVersion { version: Some("1.2.0-dev".into()), build: Some(13_368), commit: Some("7b923e60a".into()) })
+        );
+        let old = parse_version("ggml_cuda_init: found 1 CUDA devices\nversion: 6000 (e2c1beb4)\nbuilt with cc\n");
+        assert_eq!(old, Some(ServerVersion { version: None, build: Some(6000), commit: Some("e2c1beb4".into()) }));
+        assert_eq!(parse_version("usage: llama-server"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_most_context_wholly_on_the_gpu_is_searched_for() {
+        let dir = tempfile::tempdir().expect("temp");
+        let program = dir.path().join("llama-fit-params");
+        let asked = dir.path().join("asked");
+        // Wholly on the GPU up to 65536, as llama-fit-params says; past it, experts go to the CPU.
+        let script = format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -c ] && c=$2; shift; done\necho $c >> {}\n\
+             if [ $c -le 65536 ]; then echo \"-c $c -ngl -1\"; else echo \"-c $c -ngl 42 -ot \\\"blk\\.40\\.ffn=CPU\\\"\"; fi\n",
+            asked.display()
+        );
+        std::fs::write(&program, script).expect("write");
+        silt_os::make_executable(&program).expect("executable");
+        let launch = Launch {
+            weights: "/m/model.gguf".into(),
+            projector: None,
+            context: None,
+            kv_cache: KvCache::Q8_0,
+            sampling: Sampling::default(),
+            draft: Some(2),
+            flags: Vec::new(),
+            port: 0,
+            key: String::new(),
+            key_file: PathBuf::new(),
+        };
+        let candidates = gpu_context_candidates(Some(1 << 20));
+        let most = most_context_on_gpu(&program, &launch, Some(41), &candidates).await.expect("searched");
+        assert_eq!(most, Some(65_536));
+        let tries = std::fs::read_to_string(&asked).expect("asked").lines().count();
+        assert!(tries <= 4, "a binary search over {} contexts asked {tries} times", candidates.len());
+        assert_eq!(most_context_on_gpu(&program, &launch, Some(41), &[131_072, 262_144]).await.expect("searched"), None);
+    }
+
+    #[test]
     fn a_launch_binds_loopback_with_its_key() {
         let mut launch = Launch {
             weights: "/m/model.gguf".into(),
@@ -263,6 +426,7 @@ mod tests {
             context: None,
             kv_cache: KvCache::Q8_0,
             sampling: Sampling { temperature: Some(0.6), top_k: Some(20), ..Sampling::default() },
+            draft: None,
             flags: vec!["--no-mmap".into()],
             port: 18431,
             key: "k".into(),
@@ -281,8 +445,13 @@ mod tests {
             args(&launch).join(" ").starts_with("-m /m/model.gguf -c 16384 --fit-ctx 8192 --jinja"),
             "a chosen context is kept"
         );
-        let seeing = Launch { projector: Some("/m/mmproj-F16.gguf".into()), ..launch };
+        let seeing = Launch { projector: Some("/m/mmproj-F16.gguf".into()), ..launch.clone() };
         let args: Vec<String> = seeing.args().into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..4], ["-m", "/m/model.gguf", "--mmproj", "/m/mmproj-F16.gguf"]);
+        let drafting = Launch { draft: Some(2), ..launch };
+        let joined =
+            |args: Vec<OsString>| args.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(joined(drafting.args()).ends_with("--top-k 20 --spec-type draft-mtp --spec-draft-n-max 2 --no-mmap"));
+        assert!(!joined(drafting.fitting_args()).contains("--spec"), "llama-fit-params refuses drafting's flags");
     }
 }

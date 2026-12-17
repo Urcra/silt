@@ -516,6 +516,8 @@ Set how a model runs; what isn't given stays as it is, and a loaded model restar
 - `--top-p <TOP_P>`: Top-p sampling, or `default`
 - `--top-k <TOP_K>`: Top-k sampling, or `default`
 - `--min-p <MIN_P>`: Min-p sampling, or `default`
+- `--presence-penalty <PRESENCE_PENALTY>`: Presence penalty, from -2 to 2, or `default`
+- `--draft <DRAFT>`: Tokens a model with an MTP layer drafts ahead for speculative decoding, 1 to 16, or `off`
 
 ### `silt model runtime`
 

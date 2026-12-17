@@ -3976,6 +3976,7 @@ mod tests {
             chosen_context: None,
             kv_cache: silt_llm::KvCache::default(),
             sampling: silt_llm::Sampling::default(),
+            draft: None,
             fit: None,
             placement: None,
             flags: Vec::new(),
