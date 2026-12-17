@@ -351,7 +351,9 @@ impl LocalModelsHere {
         let here = self.clone();
         tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let result = here.runtimes.pull(&here.client, &here.releases, &mut |done, total| here.progress(done, total)).await;
+            let gpu = silt_llm::find_gpu().await;
+            let result =
+                here.runtimes.pull(&here.client, &here.releases, gpu, &mut |done, total| here.progress(done, total)).await;
             if result.is_ok() {
                 *here.devices.lock().expect("lock") = None;
             }

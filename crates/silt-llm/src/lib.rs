@@ -23,7 +23,10 @@ pub use hub::{
 };
 pub use installed::{DEFAULT_CONTEXT, Installed, Models, Plan, Progress, Source};
 pub use names::{ModelId, Remote, Repo, SplitPart, checked_file, local_model, local_model_in_args, split_part};
-pub use runtime::{Asset, RELEASES, Release, Runtimes, choose_asset, parse_release};
+pub use runtime::{
+    Asset, Backend, Build, CudaVersion, Fetched, Gpu, Machine, RELEASES, Release, Runtimes, choose_build, find_gpu,
+    parse_nvidia_smi, parse_release, parse_releases, parse_tag_file,
+};
 pub use schedule::{Schedule, Step, Ticket};
 pub use server::{Launch, Server, find_server, fit_params, free_port, list_devices};
 pub use settings::{Fitted, KvCache, Placement, Sampling, find_fit_params, parse_fitted};
