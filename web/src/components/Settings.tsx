@@ -27,6 +27,7 @@ import { MemorySettings } from './Memory'
 import { StorageSettings } from './Storage'
 import { LogsSettings } from './Logs'
 import { WorkspacesSettings } from './Workspaces'
+import { AgentAccountsSettings } from './AgentAccounts'
 import { PluginsSettings } from './Plugins'
 import { AutoSettings } from './AutoSettings'
 import { ResearchSettings } from './ResearchSettings'
@@ -49,6 +50,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
     label: 'You',
     sections: [
       { id: 'devices', label: 'Devices and sync' },
+      ...(hosted() ? [] : [{ id: 'agent-accounts', label: 'Agent accounts' }]),
       ...(inDesktop() ? [{ id: 'machines', label: 'Machines' }] : []),
       ...(hosted() ? [] : [{ id: 'chats', label: 'Chats' }]),
       ...(hosted() ? [] : [{ id: 'memory', label: 'Memory' }]),
@@ -265,6 +267,7 @@ export function Settings() {
     models: <LocalModelsSettings />,
     dictation: <DictationSettings />,
     workspaces: <WorkspacesSettings />,
+    'agent-accounts': <AgentAccountsSettings />,
     plugins: <PluginsSettings />,
     auto: <AutoSettings />,
     research: <ResearchSettings />,
