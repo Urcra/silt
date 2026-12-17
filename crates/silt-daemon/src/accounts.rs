@@ -287,6 +287,7 @@ impl Core {
                 refused_in,
                 api_key: None,
                 sign_in: self.account_sign_in_view(&AgentKey::for_account(&key, &default)),
+                stored: None,
             });
             for account in own {
                 let (default_in, refused_in) = used(&account.name);
@@ -307,6 +308,7 @@ impl Core {
                         silt_workspace::ApiKey::Command { .. } => "command".to_owned(),
                     }),
                     sign_in: self.account_sign_in_view(&account.key()),
+                    stored: Some(account.clone()),
                 });
             }
         }

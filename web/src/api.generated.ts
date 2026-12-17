@@ -3241,7 +3241,12 @@ api_key: string | null,
 /**
  * The sign-in open for it, run without a thread.
  */
-sign_in: SignInAsked | null, };
+sign_in: SignInAsked | null, 
+/**
+ * It as `accounts.json` keeps it, to send back whole; none for a
+ * `default`. It holds no secret: a key in the keyring stays there.
+ */
+stored: Account | null, };
 
 export type Account = { agent: AgentKey, name: AccountName, label: string, colour?: Colour | null, 
 /**
@@ -3256,6 +3261,10 @@ api_key?: ApiKey | null, };
 export type Accounts = { accounts: Array<Account>, };
 
 export type Colour = "slate" | "olive" | "rust" | "honey";
+
+export type AccountName = string;
+
+export type ApiKey = { "kind": "keyring", variable?: string | null, } | { "kind": "command", command: string, variable?: string | null, };
 
 export type FolderRule = { 
 /**

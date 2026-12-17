@@ -4095,6 +4095,9 @@ pub struct AccountView {
     pub api_key: Option<String>,
     /// The sign-in open for it, run without a thread.
     pub sign_in: Option<silt_proto::SignInAsked>,
+    /// It as `accounts.json` keeps it, to send back whole; none for a
+    /// `default`. It holds no secret: a key in the keyring stays there.
+    pub stored: Option<silt_workspace::Account>,
 }
 
 /// The workspaces on this machine (ADR 0065).
@@ -4928,6 +4931,8 @@ mod tests {
             silt_workspace::Account::decl(&config),
             silt_workspace::Accounts::decl(&config),
             silt_workspace::Colour::decl(&config),
+            silt_workspace::AccountName::decl(&config),
+            silt_workspace::ApiKey::decl(&config),
             silt_workspace::FolderRule::decl(&config),
             silt_workspace::PluginPolicy::decl(&config),
             silt_workspace::AskPolicy::decl(&config),

@@ -231,6 +231,7 @@ fn view() -> Result<AccountsView, Exn<CliError>> {
                 refused_in: Vec::new(),
                 api_key: account.api_key.as_ref().map(|_| "key".to_owned()),
                 sign_in: None,
+                stored: Some(account.clone()),
             })
             .collect(),
         agents: Vec::new(),
