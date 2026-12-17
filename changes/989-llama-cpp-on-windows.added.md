@@ -1,0 +1,1 @@
+- **Download llama.cpp** and `silt model runtime` work on Windows too: the CUDA build with its libraries on an NVIDIA GPU, else Vulkan, else the CPU's. When Windows lacks Microsoft's Visual C++ Redistributable, which llama.cpp needs, Silt says so and where to get it ([Local models](docs/guide/local-models.md)).

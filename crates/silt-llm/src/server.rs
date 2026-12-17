@@ -29,6 +29,28 @@ pub fn find_server(chosen: Option<OsString>, path: Option<&OsStr>, is_file: impl
     std::env::split_paths(path?).map(|dir| dir.join(&name)).find(|candidate| is_file(candidate))
 }
 
+/// Windows' `STATUS_DLL_NOT_FOUND` (0xC0000135), what a program exits with
+/// when a library it needs isn't installed.
+const LIBRARY_NOT_FOUND: i32 = -1_073_741_515;
+
+/// Why a llama.cpp program on `os` exited with `code`, when it's a library
+/// missing on Windows: llama.cpp's Windows builds need Microsoft's Visual
+/// C++ runtime, which most machines have but a fresh one may not.
+fn missing_runtime_on(os: &str, arch: &str, code: Option<i32>) -> Option<String> {
+    (os == "windows" && code == Some(LIBRARY_NOT_FOUND)).then(|| {
+        let arch = if arch == "aarch64" { "arm64" } else { "x64" };
+        format!(
+            "llama.cpp needs Microsoft's Visual C++ Redistributable, which isn't installed here: install it from \
+             https://aka.ms/vs/17/release/vc_redist.{arch}.exe or with `winget install Microsoft.VCRedist.2015+.{arch}`, then try again"
+        )
+    })
+}
+
+/// [`missing_runtime_on`] this machine.
+pub(crate) fn missing_runtime(status: std::process::ExitStatus) -> Option<String> {
+    missing_runtime_on(std::env::consts::OS, std::env::consts::ARCH, status.code())
+}
+
 /// The least context `--fit` may shrink a model's to: less is too little
 /// for an agent's system prompt and tools.
 const LEAST_FITTED_CONTEXT: u32 = 8192;
@@ -117,6 +139,9 @@ pub async fn fit_params(program: &Path, launch: &Launch) -> Result<Option<Fitted
         .await
         .map_err(|_| LlmError::Start("llama-fit-params didn't answer".to_owned()))?
         .map_err(|error| LlmError::Start(format!("could not run {}: {error}", program.display())))?;
+    if let Some(missing) = missing_runtime(output.status) {
+        return Err(LlmError::Start(missing));
+    }
     let printed = String::from_utf8_lossy(&output.stdout);
     let logged = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
@@ -227,6 +252,9 @@ pub async fn server_version(program: &Path) -> Result<ServerVersion, LlmError> {
         .await
         .map_err(|_| LlmError::Start("llama-server --version didn't answer".to_owned()))?
         .map_err(|error| LlmError::Start(format!("could not run {}: {error}", program.display())))?;
+    if let Some(missing) = missing_runtime(output.status) {
+        return Err(LlmError::Start(missing));
+    }
     let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     parse_version(&text).ok_or_else(|| LlmError::Start(format!("{} didn't say its version", program.display())))
 }
@@ -244,6 +272,9 @@ pub async fn list_devices(program: &Path) -> Result<Vec<Device>, LlmError> {
         .await
         .map_err(|_| LlmError::Start("llama-server --list-devices didn't answer".to_owned()))?
         .map_err(|error| LlmError::Start(format!("could not run {}: {error}", program.display())))?;
+    if let Some(missing) = missing_runtime(output.status) {
+        return Err(LlmError::Start(missing));
+    }
     let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     Ok(parse_devices(&text))
 }
@@ -276,6 +307,9 @@ impl Server {
         let started = Instant::now();
         loop {
             if let Ok(Some(status)) = server.child.try_wait() {
+                if let Some(missing) = missing_runtime(status) {
+                    return Err(LlmError::Start(missing));
+                }
                 return Err(LlmError::Start(format!("llama-server exited ({status}): {}", server.last_lines())));
             }
             let health = client.get(format!("{}/health", server.url())).timeout(Duration::from_secs(2)).send().await;
@@ -351,6 +385,16 @@ fn keep_lines(stream: Option<impl AsyncRead + Unpin + Send + 'static>, log: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_missing_on_windows_names_the_visual_cpp_runtime() {
+        let missing = missing_runtime_on("windows", "x86_64", Some(LIBRARY_NOT_FOUND)).expect("explained");
+        assert!(missing.contains("vc_redist.x64.exe") && missing.contains("Microsoft.VCRedist.2015+.x64"), "{missing}");
+        let on_arm = missing_runtime_on("windows", "aarch64", Some(LIBRARY_NOT_FOUND)).expect("explained");
+        assert!(on_arm.contains("vc_redist.arm64.exe"), "{on_arm}");
+        assert_eq!(missing_runtime_on("windows", "x86_64", Some(1)), None);
+        assert_eq!(missing_runtime_on("linux", "x86_64", Some(LIBRARY_NOT_FOUND)), None);
+    }
 
     #[test]
     fn the_chosen_server_wins_then_the_paths() {
