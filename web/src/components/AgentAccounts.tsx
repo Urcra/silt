@@ -179,7 +179,7 @@ export function AgentAccountsSettings() {
   )
   return (
     <section aria-label="Agent accounts" className="flex flex-col gap-3.5">
-      {head(add)}
+      {head(withAccounts.length > 0 && add)}
       {LEAD}
       {form}
       {error && <p className="text-sm text-danger">{error}</p>}
@@ -209,26 +209,51 @@ export function AgentAccountsSettings() {
         )
       ) : (
         <>
-          {withAccounts.map(([key, name]) => (
-            <section key={key} aria-label={`${name} accounts`} className={CARD}>
-              <h3 className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 font-medium">
-                <AgentMark agent={key} name={name} className="h-4 w-4" />
-                {name}
-              </h3>
-              <ul>
-                {accountsOf(view, key).map((account) => (
-                  <AccountRow
-                    key={account.name}
-                    account={account}
-                    failed={failures[accountKey(account)]}
-                    onFailed={(why) => failed(accountKey(account), why)}
-                    onSignIn={() => signIn(account.agent, account.name)}
-                    onRemove={() => setRemoving(account)}
-                  />
-                ))}
-              </ul>
-            </section>
-          ))}
+          {withAccounts.map(([key, name]) => {
+            // Your own account, not signed in here, is a line rather than a row: it's what the agent is without Silt.
+            const own = accountsOf(view, key).find(
+              (account) =>
+                account.name === DEFAULT_ACCOUNT &&
+                account.signed_in === false &&
+                !account.sign_in &&
+                !account.api_key &&
+                !failures[accountKey(account)],
+            )
+            return (
+              <section key={key} aria-label={`${name} accounts`} className={CARD}>
+                <h3 className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 font-medium">
+                  <AgentMark agent={key} name={name} className="h-4 w-4" />
+                  {name}
+                </h3>
+                {own && (
+                  <p className="px-3 pb-2 text-xs text-fg-2">
+                    Your own {name}, <code className="font-mono">{accountKey(own)}</code>, isn&apos;t signed in on this machine.{' '}
+                    <button
+                      type="button"
+                      onClick={() => signIn(own.agent, own.name)}
+                      className="text-accent-fg underline underline-offset-2"
+                    >
+                      Sign in
+                    </button>
+                  </p>
+                )}
+                <ul>
+                  {accountsOf(view, key)
+                    .filter((account) => account !== own)
+                    .map((account) => (
+                      <AccountRow
+                        key={account.name}
+                        account={account}
+                        failed={failures[accountKey(account)]}
+                        onFailed={(why) => failed(accountKey(account), why)}
+                        onSignIn={() => signIn(account.agent, account.name)}
+                        onRemove={() => setRemoving(account)}
+                      />
+                    ))}
+                </ul>
+              </section>
+            )
+          })}
           {single.length > 0 && (
             <p className={SUB}>
               {listed(single)} {single.length === 1 ? 'has' : 'have'} one account each, their own folder in your home.
@@ -366,7 +391,7 @@ function AccountRow({
                   {left}% left
                 </span>
               )}
-              {!account.api_key && account.signed_in === false && (
+              {!account.api_key && account.signed_in === false && !failed && (
                 <Button variant="primary" onClick={signIn}>
                   Sign in
                 </Button>
@@ -627,6 +652,7 @@ function AddAccountForm({
                 <Input
                   type="password"
                   aria-label="API key"
+                  placeholder="Paste the key; it goes to your OS keyring"
                   autoComplete="off"
                   value={secret}
                   onChange={(event) => setSecret(event.target.value)}

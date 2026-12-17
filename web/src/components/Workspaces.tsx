@@ -423,6 +423,12 @@ export function WorkspacesSettings() {
         />
       </Section>
 
+      <WorkspaceAccounts
+        workspace={workspace}
+        view={shown}
+        onChange={(chosen) => change({ defaults: { ...workspace.defaults, accounts: chosen } })}
+      />
+
       <WorkspaceDictationSection
         workspace={workspace}
         saved={Boolean(shown) && view.data.saved}
@@ -445,11 +451,6 @@ export function WorkspacesSettings() {
         onChange={(mib) => change({ defaults: { ...workspace.defaults, record_limit_mib: mib } })}
       />
 
-      <WorkspaceAccounts
-        workspace={workspace}
-        view={shown}
-        onChange={(chosen) => change({ defaults: { ...workspace.defaults, accounts: chosen } })}
-      />
       <Section title="Other variables">
         {Object.entries(workspace.env).map(([name, value]) => (
           <div key={name} className="flex items-center gap-2 border-b border-line-subtle px-4 py-2.5 last:border-b-0">

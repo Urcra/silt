@@ -94,10 +94,10 @@ const ON = '\u0000'
 
 function accountSays(account: AccountView): ReactNode {
   const says =
-    account.name === DEFAULT_ACCOUNT
-      ? 'Your own sign-in'
-      : account.signed_in === false
-        ? 'Not signed in'
+    account.signed_in === false
+      ? 'Not signed in'
+      : account.name === DEFAULT_ACCOUNT
+        ? 'Your own sign-in'
         : account.signed_in
           ? 'Signed in'
           : null
