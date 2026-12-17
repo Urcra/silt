@@ -45,7 +45,7 @@ struct Running {
 }
 
 impl SignIn {
-    pub(super) fn asked(&self) -> SignInAsked {
+    pub(super) fn asked(&self, agent_id: &str) -> SignInAsked {
         SignInAsked {
             methods: self
                 .methods
@@ -59,11 +59,17 @@ impl SignIn {
                 .collect(),
             running: self.running.as_ref().map(|running| {
                 let screen = LoginScreen::read(&running.output);
+                // The browser can open without leaving a readable prompt in the terminal.
+                let accepts_code = running.keeps_token
+                    || matches!(running.method.as_str(), "claude-ai-login" | "console-login")
+                    || (agent_id == registry::ANTIGRAVITY_AGENT && running.method == "terminal-login");
+                let browser_code =
+                    accepts_code && !running.output.is_empty() && screen.code.is_none() && running.typed_at.is_none();
                 SignInShown {
                     method: running.method.clone(),
                     link: screen.link,
                     code: screen.code,
-                    asks_code: screen.asks_code && !running.code_sent,
+                    asks_code: (screen.asks_code || browser_code) && !running.code_sent,
                     code_sent: running.code_sent,
                     tail: screen.tail,
                 }
@@ -531,6 +537,46 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn browser_sign_in(method: &str, output: &[u8]) -> SignIn {
+        SignIn {
+            running: Some(Running {
+                method: method.into(),
+                token: 1,
+                login: None,
+                output: output.to_vec(),
+                code_sent: false,
+                typed_at: None,
+                cancelled: false,
+                keeps_token: false,
+            }),
+            ..SignIn::default()
+        }
+    }
+
+    #[test]
+    fn claude_accepts_a_browser_code_even_without_a_terminal_prompt() {
+        let mut sign_in =
+            browser_sign_in("claude-ai-login", b"https://claude.com/cai/oauth/authorize?code=true\r\nWaiting for browser");
+        assert!(sign_in.asked("claude-acp").running.unwrap().asks_code);
+        sign_in.running.as_mut().unwrap().output = b"Opening browser to sign in".to_vec();
+        assert!(sign_in.asked("claude-acp").running.unwrap().asks_code);
+        let running = sign_in.running.as_mut().unwrap();
+        running.typed_at = Some(running.output.len());
+        assert!(!sign_in.asked("claude-acp").running.unwrap().asks_code);
+    }
+
+    #[test]
+    fn only_agys_terminal_login_expects_a_pasted_google_code() {
+        let output = b"https://accounts.google.com/o/oauth2/auth?state=x\r\nWaiting for browser";
+        let mut sign_in = browser_sign_in("terminal-login", output);
+        assert!(sign_in.asked(registry::ANTIGRAVITY_AGENT).running.unwrap().asks_code);
+        assert!(!sign_in.asked("other").running.unwrap().asks_code);
+        sign_in.running.as_mut().unwrap().code_sent = true;
+        assert!(!sign_in.asked(registry::ANTIGRAVITY_AGENT).running.unwrap().asks_code);
+        let personal = browser_sign_in("oauth-personal", output);
+        assert!(!personal.asked(registry::ANTIGRAVITY_AGENT).running.unwrap().asks_code);
+    }
 
     fn command() -> AgentCommand {
         AgentCommand { program: "npx".into(), args: vec!["-y".into(), "adapter@1".into()], env: vec![("A".into(), "1".into())] }

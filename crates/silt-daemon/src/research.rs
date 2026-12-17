@@ -41,6 +41,40 @@ enum StageRole {
     Critic,
 }
 
+fn web_planner(run: &ResearchRunView) -> bool {
+    run.sandbox_available && !run.offline && run.sources_enabled.contains(&SourceScope::Web)
+}
+
+fn stage_sandbox(run: &ResearchRunView, role: StageRole) -> Result<Option<SandboxChoice>, CoreError> {
+    let network = match role {
+        StageRole::Planner if web_planner(run) => Network::Full,
+        StageRole::Planner => return Ok(None),
+        _ if run.sandbox_available => Network::None,
+        _ if run.unisolated_web || !run.workers.iter().any(|worker| worker.isolation.is_web()) => return Ok(None),
+        _ => return Err(CoreError::Invalid(IsolationError::SandboxRequiredForWeb.to_string())),
+    };
+    Ok(Some(SandboxChoice { on: true, network, ..SandboxChoice::default() }))
+}
+
+/// An automatic web plan isn't trusted to write instructions for a worker in the checkout.
+fn scope_local_tasks(run: &ResearchRunView, tasks: &mut Vec<PartitionedTask>) {
+    if !web_planner(run) || run.review_plan {
+        return;
+    }
+    let mut assigned = false;
+    tasks.retain_mut(|task| {
+        if task.isolation.is_web() {
+            return true;
+        }
+        if assigned {
+            return false;
+        }
+        task.question.clone_from(&run.question);
+        assigned = true;
+        true
+    });
+}
+
 #[derive(Default)]
 struct RunInternal {
     lead_thread: Option<ThreadId>,
@@ -222,13 +256,14 @@ impl ResearchState {
         self.role(thread).isolated() || self.unprimed.contains(&thread)
     }
 
-    /// For a run's own thread, the one plugin it may call: a web worker its
+    /// For a run's own thread, the one plugin it may call: a web worker or planner its
     /// run's search plugin, if any, and the rest none. `None` for every
     /// other thread, which the workspace's rules alone decide.
     pub(crate) fn plugin_restriction(&self, thread: ThreadId) -> Option<Option<&str>> {
         let (run_id, role) = self.threads.isolated.get(&thread)?;
         let search = self.internal.get(run_id).and_then(|internal| internal.search_plugin.as_deref());
-        Some(if *role == ResearchRole::WebWorker { search } else { None })
+        let planning = matches!(self.stage_threads.get(&thread), Some((_, StageRole::Planner)));
+        Some(if *role == ResearchRole::WebWorker || planning { search } else { None })
     }
 
     /// The latest run started in `thread`, for following it from there.
@@ -758,7 +793,7 @@ impl Core {
         self.announce(BusEvent::Research);
         self.announce(BusEvent::Threads);
 
-        let prompt = planner_prompt(&question, input.effort, &sources_enabled, has_repo, &related, None);
+        let prompt = planner_prompt(&question, input.effort, &sources_enabled, has_repo, web_planner(&view), &related, None);
         if let Err(error) =
             self.start_stage_turn(&id, parent_thread, StageRole::Planner, &lead_id, lead_model.as_deref(), prompt).await
         {
@@ -820,10 +855,9 @@ impl Core {
 
     /// Launches a Planner, Writer, or Critic ACP turn, each in a thread of
     /// its own, so the person's thread holds the run's cards and neither its
-    /// prompts nor their JSON answers. The planner works from the question
-    /// alone: it runs in a fork that starts without the parent's conversation,
-    /// where the parent is checked out. The writer and critic read what
-    /// workers brought back from the web: each runs in an isolated thread,
+    /// prompts nor their JSON answers. A web planner works in an empty
+    /// sandbox; only a non-browsing planner shares the checkout. The writer
+    /// and critic read worker findings, each in an isolated thread,
     /// offline in Silt's sandbox (ADR 0164).
     async fn start_stage_turn(
         &mut self,
@@ -839,8 +873,9 @@ impl Core {
             .ok_or_else(|| CoreError::Invalid(format!("agent {agent_id} is not available")))?
             .clone();
         let settings = model_setting_pair(&agent, model);
-        let isolated = role != StageRole::Planner;
-        let sandbox = if isolated { self.stage_sandbox(run_id)? } else { None };
+        let run = self.research.get(run_id).ok_or_else(|| no_run(run_id))?;
+        let sandbox = stage_sandbox(run, role)?;
+        let isolated = role != StageRole::Planner || web_planner(run);
 
         let label = match role {
             StageRole::Planner => "Research planner",
@@ -883,7 +918,7 @@ impl Core {
         Ok(target_thread)
     }
 
-    /// A thread of its own for a run's web worker, writer or critic: a chat
+    /// A thread of its own for a run's web planner, web worker, writer or critic: a chat
     /// in an empty folder under the run's, in the run's workspace, so it
     /// holds none of the parent thread's files or conversation (ADR 0164).
     async fn isolated_thread(&mut self, run_id: &str, folder: &str, title: String) -> Result<ThreadId, CoreError> {
@@ -907,20 +942,6 @@ impl Core {
         let actor = silt_types::ActorId(uuid::Uuid::new_v4().as_u128());
         let record = self.store.add_checkout(thread, &path, actor, false, now_ms()).await?;
         self.start_checkout(record, BTreeMap::new())
-    }
-
-    /// The sandbox a run's writer or critic starts in: Silt's, offline. Where
-    /// there is none, they run outside it only when nothing they read came
-    /// from the web, or the person allowed this run outside the sandbox.
-    fn stage_sandbox(&self, run_id: &str) -> Result<Option<SandboxChoice>, CoreError> {
-        let run = self.research.get(run_id).ok_or_else(|| CoreError::Invalid(format!("no research run {run_id}")))?;
-        if run.sandbox_available {
-            return Ok(Some(SandboxChoice { on: true, network: Network::None, ..SandboxChoice::default() }));
-        }
-        if run.unisolated_web || !run.workers.iter().any(|worker| worker.isolation.is_web()) {
-            return Ok(None);
-        }
-        Err(CoreError::Invalid(IsolationError::SandboxRequiredForWeb.to_string()))
     }
 
     /// Approves a drafted plan (with optional edits/effort/max_parallel overrides)
@@ -959,7 +980,7 @@ impl Core {
             has_repo,
             has_attachments: self.chat_folder_here(parent).is_some_and(|folder| holds_files(&folder)),
         };
-        let tasks = match partition_sub_questions(&sub_questions, iso_input) {
+        let mut tasks = match partition_sub_questions(&sub_questions, iso_input) {
             Ok(tasks) => tasks,
             Err(error @ (IsolationError::SandboxRequiredForWeb | IsolationError::SandboxRequiredByPolicy)) => {
                 if let Some(r) = self.research.get_mut(id) {
@@ -973,6 +994,7 @@ impl Core {
             }
             Err(err) => return Err(CoreError::Invalid(err.to_string())),
         };
+        scope_local_tasks(&run, &mut tasks);
         let unisolated_web = tasks.iter().any(|task| task.isolation == WorkerIsolation::WebUnsandboxed);
 
         let workers: Vec<WorkerView> = tasks
@@ -1127,7 +1149,11 @@ impl Core {
         self.announce(BusEvent::Research);
         self.announce(BusEvent::Threads);
 
-        let refined = run.plan.as_ref().map_or(run.question.as_str(), |p| p.refined_question.as_str());
+        let refined = if web_planner(run) && !task.isolation.is_web() {
+            run.question.as_str()
+        } else {
+            run.plan.as_ref().map_or(run.question.as_str(), |p| p.refined_question.as_str())
+        };
         let mut prompt =
             worker_prompt(run_id, &worker.id, refined, &task.question, task.isolation, task.counter_check, &run.steers);
         if let Some(plugin) = search_plugin.as_deref()
@@ -1154,9 +1180,21 @@ impl Core {
             return Err(CoreError::Invalid("only a plan awaiting approval can be revised".into()));
         }
         let parent = self.find_thread(&run.thread)?;
-        let current_plan = serde_json::to_string_pretty(&run.plan).unwrap_or_default();
-        let prompt = format!(
-            "Revise the deep research plan below according to the user's feedback, returning ONLY the updated JSON ResearchPlan.\n\nCurrent plan:\n```json\n{current_plan}\n```\n\nUser feedback: {note}"
+        let mut plan = run.plan.clone();
+        let browsing = web_planner(&run);
+        if browsing && let Some(plan) = &mut plan {
+            plan.related_reports.clear();
+        }
+        let current_plan = serde_json::to_string_pretty(&plan).unwrap_or_default();
+        let revision = format!("Revise this plan:\n```json\n{current_plan}\n```\n\nUser feedback: {note}");
+        let prompt = planner_prompt(
+            &run.question,
+            run.effort,
+            &run.sources_enabled,
+            !self.is_chat(parent),
+            browsing,
+            &[],
+            Some(&revision),
         );
         if let Some(r) = self.research.get_mut(id) {
             r.stage = ResearchStage::Scoping;
@@ -2301,6 +2339,46 @@ mod tests {
     }
 
     #[test]
+    fn only_web_planning_in_a_sandbox_gets_public_network_access() {
+        let mut run = sample_run("r1", ThreadId(1), ResearchStage::Scoping, vec![]);
+        let network = |run: &ResearchRunView, role| stage_sandbox(run, role).unwrap().map(|choice| choice.network);
+        assert_eq!(network(&run, StageRole::Planner), Some(Network::Full));
+        assert_eq!(network(&run, StageRole::Writer), Some(Network::None));
+        assert_eq!(network(&run, StageRole::Critic), Some(Network::None));
+        run.offline = true;
+        assert_eq!(network(&run, StageRole::Planner), None);
+        run.offline = false;
+        run.sources_enabled = vec![SourceScope::Repo];
+        assert_eq!(network(&run, StageRole::Planner), None);
+        run.sources_enabled.push(SourceScope::Web);
+        run.sandbox_available = false;
+        assert_eq!(network(&run, StageRole::Planner), None);
+    }
+
+    #[test]
+    fn automatic_web_plans_keep_generated_questions_out_of_the_checkout() {
+        let mut run = sample_run("r1", ThreadId(1), ResearchStage::Scoping, vec![]);
+        let task = |isolation| PartitionedTask {
+            id: "w1".into(),
+            sub_question_id: "q1".into(),
+            question: "from a page".into(),
+            sources: vec![],
+            isolation,
+            counter_check: false,
+        };
+        let local = task(WorkerIsolation::LocalOffline);
+        let web = task(WorkerIsolation::WebSandboxed);
+        let mut tasks = vec![local.clone(), web.clone(), local];
+        scope_local_tasks(&run, &mut tasks);
+        assert_eq!(tasks.len(), 3);
+        run.review_plan = false;
+        scope_local_tasks(&run, &mut tasks);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].question, run.question);
+        assert_eq!(tasks[1], web);
+    }
+
+    #[test]
     fn what_research_is_to_each_thread_outlives_a_restart() {
         let data = tempfile::tempdir().expect("temp dir");
         let mut state = ResearchState::load(data.path());
@@ -2315,6 +2393,12 @@ mod tests {
         assert_eq!(state.plugin_restriction(local), Some(None), "private plugins stay out of every worker");
         assert_eq!(state.plugin_restriction(writer), Some(None));
         assert_eq!(state.plugin_restriction(person), None);
+        let planner = ThreadId(5);
+        state.isolate(data.path(), planner, "r1", ResearchRole::Stage);
+        state.stage_threads.insert(planner, ("r1".into(), StageRole::Planner));
+        assert_eq!(state.plugin_restriction(planner), Some(Some("brave")));
+        state.stage_threads.remove(&planner);
+        assert_eq!(state.plugin_restriction(planner), Some(None));
 
         let again = ResearchState::load(data.path());
         assert_eq!(again.role(person), ResearchRole::On);
