@@ -40,7 +40,7 @@ When this machine is signed in to a server, search covers every thread you can s
 
 Hits are grouped by thread, with the turn they're from and whether they came before the agent compacted its context. The web UI's search shows the filters as chips.
 
-Search finds what was said, the agent's thinking, its tool calls and their output. A call or an output longer than 16 KiB is found by its distinct lines, and past that by its first 12 KiB and its last 4 KiB, where a command's errors and a test run's summary are; the thread still holds all of it ([ADR 0184](../adr/0184-a-recording-sessions-store-stays-under-its-transcript.md)).
+Search finds what was said, the agent's thinking, its tool calls and their output. A call or an output longer than 16 KiB is found by its distinct lines, and past that by its first 12 KiB and its last 4 KiB, where a command's errors and a test run's summary are; the thread still holds all of it.
 
 To see who else is working on something right now:
 
@@ -91,5 +91,3 @@ The web UI does the same with "revert to turn N" on each turn. The later turns s
 "copy link" next to a turn, a comment, a file or a merge request's file copies a link that opens the page scrolled to it, highlighted:
 - **A file's link** keeps showing the version it was copied at. Click line numbers to pick lines, and shift-click for a range.
 - **On a machine signed in to a server**, links open in the server's hosted app, so a teammate can follow them. The app shows files through one of your machines that's online.
-
-The design is in [ADR 0011](../adr/0011-history-tools-search-and-web-ui.md), [ADR 0029](../adr/0029-fork-from-and-revert-to-a-turn.md), [ADR 0030](../adr/0030-commits-and-turns.md) and [ADR 0031](../adr/0031-permalinks.md).

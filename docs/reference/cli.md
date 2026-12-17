@@ -292,7 +292,7 @@ Give a thread's agent the computer tools from its next start, or take them away 
 
 ### `silt thread publish`
 
-Publish one version of a thread's artifact to its server, without the thread, and print its page's link (ADR 0172)
+Publish one version of a thread's artifact to its server, without the thread, and print its page's link
 
 - `<THREAD>`
 - `<ARTIFACT>`

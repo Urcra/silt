@@ -730,7 +730,7 @@ enum ThreadCommand {
         remove: bool,
     },
     /// Publish one version of a thread's artifact to its server, without the
-    /// thread, and print its page's link (ADR 0172)
+    /// thread, and print its page's link
     Publish {
         thread: String,
         artifact: String,

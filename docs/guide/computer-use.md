@@ -1,6 +1,6 @@
 # Computer use: agents that see and drive a desktop
 
-An agent can work with a desktop as you would: take screenshots, move the pointer, click, scroll and type. It can check that the app it built opens and works, or use a program that has no command line. Each thread gets a virtual desktop of its own, so the agent works on your screen only if you let it, [app by app](#your-own-desktop) ([ADR 0161](../adr/0161-computer-use.md)).
+An agent can work with a desktop as you would: take screenshots, move the pointer, click, scroll and type. It can check that the app it built opens and works, or use a program that has no command line. Each thread gets a virtual desktop of its own, so the agent works on your screen only if you let it, [app by app](#your-own-desktop).
 
 Computer use is off in each thread until you add it, and only a workspace whose rules allow it lets its threads add it:
 
@@ -92,7 +92,7 @@ For now it works on Linux, with X11 or [Wayland](#on-wayland). Silt's daemon rea
 The agent can't start programs on your desktop: ask it to tell you what to open.
 
 ### On Wayland
-A Wayland desktop lets no program read other windows or send them input, so Silt asks your desktop's screen-sharing portal (xdg-desktop-portal) instead ([ADR 0165](../adr/0165-your-own-wayland-desktop-through-the-portal.md)). Once you allow apps on the card, the portal's own dialog asks you to **pick the windows to share** and to allow remote control. Pick the windows of the apps you allowed. Silt remembers that choice for the same apps, so the dialog doesn't ask again until you allow a different set, or revoke it in your desktop's settings.
+A Wayland desktop lets no program read other windows or send them input, so Silt asks your desktop's screen-sharing portal (xdg-desktop-portal) instead. Once you allow apps on the card, the portal's own dialog asks you to **pick the windows to share** and to allow remote control. Pick the windows of the apps you allowed. Silt remembers that choice for the same apps, so the dialog doesn't ask again until you allow a different set, or revoke it in your desktop's settings.
 
 It works where the portal offers remote control with single windows and input over EIS: GNOME 46 or later, and KDE Plasma 6. Sway, Hyprland and other wlroots desktops don't offer remote control through the portal yet. It also needs PipeWire's library (`libpipewire-0.3`), which every desktop that shares screens has; Silt loads it only when it needs it.
 
