@@ -30,6 +30,7 @@ use crate::conversation::{
 use crate::mcp::{self, Servers};
 use crate::model::{Ended, Failed, Gateway, Listed};
 use crate::tools::{self, Kind, Leeway, Planned};
+use crate::web::{Web, WebTools};
 
 pub const CHAT: &str = "chat";
 /// A new session's mode until the daemon chooses one by its preset.
@@ -62,6 +63,8 @@ struct State {
     gateway: Option<Gateway>,
     /// The run's computer, when its workspace's rules give it one.
     computer: Option<Computer>,
+    /// The run's web tools, as the daemon set them.
+    web: WebTools,
     sessions: HashMap<String, Session>,
 }
 
@@ -166,7 +169,8 @@ fn internal(error: impl std::fmt::Display) -> Error {
 /// with `computer` when the run has one.
 pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_protocol::Result<()> {
     let gateway = Gateway::from_env();
-    let state: Shared = Arc::new(Mutex::new(State { home, gateway: gateway.clone(), computer, sessions: HashMap::new() }));
+    let web = WebTools::from_env();
+    let state: Shared = Arc::new(Mutex::new(State { home, gateway: gateway.clone(), computer, web, sessions: HashMap::new() }));
     let (created, loading, moded, configured, prompted, cancelled) =
         (state.clone(), state.clone(), state.clone(), state.clone(), state.clone(), state.clone());
     Agent
@@ -362,13 +366,14 @@ async fn turn(
         return Ok((StopReason::EndTurn, None));
     };
     let leeway = Leeway::of_mode(conversation.mode.as_deref().unwrap_or(FIRST_MODE));
+    let web = Web::new(state.lock().expect("lock").web.clone(), model.context);
     // A computer only for a model that can see it, in its family's format for the whole turn.
     let desktop = computer.filter(|_| leeway != Leeway::None && model.vision).map(|computer| {
         let profile = computer.profile(&model);
         (computer, profile)
     });
     let offered = (leeway != Leeway::None).then(|| {
-        let mut definitions = tools::definitions();
+        let mut definitions = tools::definitions(&web.tools);
         if let Some(list) = definitions.as_array_mut() {
             if let Some((computer, profile)) = &desktop {
                 list.extend(computer.definitions(*profile));
@@ -454,7 +459,7 @@ async fn turn(
             } else if !servers.is_empty() && (call.name == mcp::FIND_TOOLS || call.name == mcp::CALL_TOOL || servers.find(&call.name).is_some()) {
                 Message::result(&call.id, use_mcp(connection, &session, call, &servers, leeway, receiver.clone()).await?.text)
             } else {
-                Message::result(&call.id, use_tool(connection, &session, call, &cwd, leeway, receiver.clone()).await?.text)
+                Message::result(&call.id, use_tool(connection, &session, call, &cwd, &web, leeway, receiver.clone()).await?.text)
             };
             conversation = record(state, &id, &file, Entry::Said(result)).await?;
         }
@@ -546,6 +551,7 @@ fn kind(kind: Kind) -> ToolKind {
         Kind::Search => ToolKind::Search,
         Kind::Edit => ToolKind::Edit,
         Kind::Execute => ToolKind::Execute,
+        Kind::Fetch => ToolKind::Fetch,
     }
 }
 
@@ -556,6 +562,7 @@ async fn use_tool(
     session: &SessionId,
     call: &Call,
     cwd: &Path,
+    web: &Web,
     leeway: Leeway,
     cancel: watch::Receiver<bool>,
 ) -> agent_client_protocol::Result<tools::Outcome> {
@@ -580,7 +587,7 @@ async fn use_tool(
     }
     let running = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
     notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), running)))?;
-    let outcome = tools::run(&planned, &call.name, cwd, cancel).await;
+    let outcome = tools::run(&planned, &call.name, cwd, web, cancel).await;
     let mut content: Vec<ToolCallContent> = Vec::new();
     if let Some((path, before, after)) = &outcome.diff {
         content.push(ToolCallContent::Diff(

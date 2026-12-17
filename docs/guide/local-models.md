@@ -55,7 +55,15 @@ In a new chat or thread, pick **Silt (local model)** and its model. Its modes:
 - **Chat:** it only talks.
 - **Ask for everything**, **Ask before commands** and **Full access:** it also reads, lists, finds and searches files, edits and writes them, and runs commands in the project, asking as the mode and Silt's preset say. Before it touches a path outside the project, it asks.
 
-Its conversations pick up again where they left off. As one nears the model's context, even partway through a long run of tool calls, it first cuts old tool results down to their beginning and end, then summarizes what came before the last few messages. It keeps the model's reasoning between tool calls, for models that plan across them. On a model that sees, in a workspace that allows computer use, it can also see and drive the thread's desktop, in its model's own format ([Computer use](computer-use.md#silts-own-agent-on-a-local-model)).
+It also searches and reads the web:
+- **web search** answers with results' titles, links and snippets. It runs without asking in any mode with tools, as it only sends the query to the search provider. The provider is DuckDuckGo unless you choose a SearXNG instance (with its JSON format turned on), Brave Search or Tavily with your key, or turn search off, in Settings › Local models. DuckDuckGo needs no key but sometimes refuses automated searches; the agent then says so, and another provider is the cure. In a Local only workspace, web search is off.
+- **web fetch** reads one `http://` or `https://` page as Markdown, or a text or JSON file, never a binary, and gives a long page to the model in parts sized to its context. It's asked for as a command is, with its URL shown, and runs unasked only under Full access. It goes through the proxy the environment names, so a sandboxed agent's fetches pass the sandbox's gateway as its commands do; without one, it refuses this machine's and private networks' addresses, redirects included. It's offered in Local only workspaces too: it's the permission prompts and the sandbox that keep it in.
+
+It has Silt's tools too, as every agent Silt starts has: searching the history of its threads, compacted parts included, asking an agent on another harness to do part of the work, memory, skills, and the MCP servers and plugins the workspace gives its agents. A tool its server marks as only reading runs as a read does; the rest ask as a command does. On a small context, the tools it uses most are offered whole and the rest through `find_tools` and `call_tool`, so their descriptions don't fill the context. It's told which model it runs on, the project folder, the OS and the day.
+
+While it works, the status line shows how fast its model writes, beside how much of the context it uses.
+
+Its conversations pick up again where they left off. As one nears the model's context, even partway through a long run of tool calls, it first cuts old tool results down to their beginning and end, then summarizes what came before the last few messages, which shows in the thread. A conversation too long for the context even then says so, and where to give the model more. It keeps the model's reasoning between tool calls, for models that plan across them. On a model that sees, in a workspace that allows computer use, it can also see and drive the thread's desktop, in its model's own format ([Computer use](computer-use.md#silts-own-agent-on-a-local-model)).
 
 ## Claude Code on a local model
 Choose a `local:<name>` model in Claude Code's model setting in the web UI, or in a terminal:
@@ -76,7 +84,7 @@ In it:
 - **only local models answer:** Silt (local model), and Claude Code on a local model. Any other agent, or Claude Code on Anthropic's models, is refused;
 - **an agent's history tools read only its own project's threads.** `silt workspace policy Logs --wide-history on` lets them read the whole workspace.
 
-What Local only doesn't cover: the commands an agent runs and the web tools it has are governed as for any agent, by its permission prompts and Silt's preset. Under Full access, a command could still reach the network. Choose the preset to match, and turn on the agent's sandbox where it has one (see [Workspaces](workspaces.md)).
+What Local only doesn't cover: the commands an agent runs and the web pages it fetches are governed as for any agent, by its permission prompts and Silt's preset; Silt's own agent doesn't search the web there. Under Full access, a command or a fetch could still reach the network. Choose the preset to match, and turn on the agent's sandbox where it has one (see [Workspaces](workspaces.md)).
 
 ## Erase a thread
 A Local only thread can be erased from this machine for good:
