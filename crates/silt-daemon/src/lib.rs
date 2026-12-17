@@ -76,6 +76,8 @@ mod media;
 mod memory;
 mod memory_threads;
 pub mod models;
+mod multi;
+mod multi_resume;
 pub mod network;
 mod notes;
 mod off_core;

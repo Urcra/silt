@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO multi_projects (project, name, folder) VALUES (?, ?, ?)\n             ON CONFLICT (project) DO UPDATE SET name = excluded.name, folder = COALESCE(excluded.folder, folder)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "0c5b0cb98fec24b8391c753c44fae6dd1368f805f8b6967db0b41a66163e278f"
+}

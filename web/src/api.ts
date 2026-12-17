@@ -146,6 +146,7 @@ import type {
   PeopleReply,
   PriceOverrides,
   Published,
+  Member,
   Resolution,
   ThreadUsageView,
   UsageOverview,
@@ -875,6 +876,12 @@ export const api = {
   importFound: (paths: string[] = []) => request<number>('POST', '/api/found/import', { paths }),
   cloneProject: (url: string, path: string) => request<string>('POST', '/api/projects/clone', { url, path }),
   newProject: (path: string) => request<string>('POST', '/api/projects/new', { path }),
+  /** Makes a multi-repo project in the new folder `folder` (ADR 0225); answers its key. */
+  makeMultiProject: (name: string, folder: string, members: Member[]) =>
+    request<string>('POST', '/api/projects/multi', { name, folder, members }),
+  setMultiMembers: (repo: string, name: string, members: Member[]) =>
+    request<string>('PUT', '/api/projects/multi', { repo, name, members }),
+  setMultiFolder: (repo: string, folder: string) => request<string>('PUT', '/api/projects/multi/folder', { repo, folder }),
   projectHome: (repo: string, home: string) => request<string>('PUT', '/api/projects/home', { repo, home }),
   // This machine's workspaces (ADR 0065).
   workspaces: () => request<WorkspacesView>('GET', '/api/workspaces'),

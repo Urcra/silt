@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { type ReactNode, useId, useState } from 'react'
 import { DEFAULT_PRESETS, PRESETS } from '../agentState'
 import { missingSystem } from '../artifacts'
-import { api, type GitNotes, type Project, type WorkspaceView } from '../api'
+import { api, type GitNotes, type Member, type Project, type WorkspaceView } from '../api'
 import { serverLine, workspaceOf } from '../rules'
 import { projectName } from '../projects'
 import { keys, message } from '../query'
@@ -541,10 +541,16 @@ export function Projects() {
       width="wide"
       actions={
         !hosted() && (
-          <Link to="/settings/$section" params={{ section: 'add' }} className={buttonClass('secondary')}>
-            <Icon name="plus" />
-            Add a project
-          </Link>
+          <span className="flex flex-wrap items-center gap-1.5">
+            <Link to="/" search={{ pick: 'new' }} className={buttonClass('secondary')}>
+              <Icon name="repos" />
+              New multi-repo project
+            </Link>
+            <Link to="/settings/$section" params={{ section: 'add' }} className={buttonClass('secondary')}>
+              <Icon name="plus" />
+              Add a project
+            </Link>
+          </span>
         )
       }
     >
@@ -603,9 +609,13 @@ export function Projects() {
                     ) : (
                       <span className="font-mono font-medium">{project.name}</span>
                     )}
-                    <span className="min-w-0 truncate font-mono text-2xs text-fg-2" title={project.repo}>
-                      {shortPath(project.repo)}
-                    </span>
+                    {project.members.length > 0 ? (
+                      <Tag>{project.members.length} repositories</Tag>
+                    ) : (
+                      <span className="min-w-0 truncate font-mono text-2xs text-fg-2" title={project.repo}>
+                        {shortPath(project.repo)}
+                      </span>
+                    )}
                     {several && project.server && <Tag>{serverName(project.server)}</Tag>}
                     <span className="ml-auto text-xs text-fg-2">
                       {project.threads} {project.threads === 1 ? 'thread' : 'threads'}
@@ -613,14 +623,17 @@ export function Projects() {
                         ` · ${project.open_mrs} open merge ${project.open_mrs === 1 ? 'request' : 'requests'}`}
                     </span>
                   </div>
+                  {project.members.length > 0 && <MembersTable members={project.members} indent={own} />}
                   <div className={cx('flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-fg-2', own && 'md:pl-5')}>
                     {project.clone ? (
                       <span>
-                        Cloned here at{' '}
+                        {project.members.length > 0 ? 'Its folder here at' : 'Cloned here at'}{' '}
                         <span className="font-mono" title={project.clone}>
                           {shortPath(project.clone)}
                         </span>
                       </span>
+                    ) : project.members.length > 0 ? (
+                      !hosted() && <MultiFolderHere project={project} />
                     ) : (
                       !hosted() && <CloneHere project={project} projects={all} />
                     )}
@@ -669,5 +682,82 @@ export function Projects() {
       {!hosted() && all.some((project) => project.clone) && <ProjectsRecordLimitNote />}
       {all.some(settable) && <p className="mt-2 text-2xs text-fg-2">{CHANGING}</p>}
     </Page>
+  )
+}
+
+/** A multi-repo project's members (ADR 0225): a member a thread holds keeps its folder. */
+function MembersTable({ members, indent }: { members: Member[]; indent: boolean }) {
+  const says = (source: Member['source']) =>
+    source.kind === 'folder'
+      ? source.path
+      : source.kind === 'subfolder'
+        ? `${source.project} › ${source.subfolder}`
+        : source.project
+  return (
+    <table className={cx('w-full text-xs', indent && 'md:ml-5 md:w-[calc(100%-1.25rem)]')}>
+      <thead>
+        <tr className="text-left text-2xs text-fg-3">
+          <th className="py-1 pr-3 font-normal">Folder</th>
+          <th className="py-1 pr-3 font-normal">Member</th>
+          <th className="py-1 font-normal">Kind</th>
+        </tr>
+      </thead>
+      <tbody>
+        {members.map((member) => (
+          <tr key={member.path} className="border-t border-line-subtle">
+            <td className="py-1.5 pr-3">
+              <span
+                className="rounded-sm bg-surface-2 px-1.5 font-mono text-2xs font-medium"
+                title={member.fixed ? 'A thread holds it, so its folder stays as it is' : undefined}
+              >
+                {member.path}/
+              </span>
+            </td>
+            <td className="py-1.5 pr-3 font-mono text-2xs">{says(member.source)}</td>
+            <td className="py-1.5 text-2xs text-fg-2">{member.source.kind}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+/** Gives a multi-repo project made elsewhere its folder on this machine (ADR 0225). */
+function MultiFolderHere({ project }: { project: Project }) {
+  const queries = useQueryClient()
+  const [folder, setFolder] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  return (
+    <form
+      className="flex flex-col gap-1"
+      onSubmit={(event) => {
+        event.preventDefault()
+        setBusy(true)
+        setError(undefined)
+        api
+          .setMultiFolder(project.repo, folder.trim())
+          .then(
+            () => queries.invalidateQueries({ queryKey: keys.projects }),
+            (failure: unknown) => setError(message(failure)),
+          )
+          .finally(() => setBusy(false))
+      }}
+    >
+      <span className="flex flex-wrap items-center gap-1.5">
+        <span>Its folder here</span>
+        <Input
+          aria-label={`${project.name}'s folder here`}
+          placeholder={`/home/me/code/${project.name}`}
+          value={folder}
+          onChange={(event) => setFolder(event.target.value)}
+          className="w-64 font-mono text-xs"
+        />
+        <Button type="submit" disabled={busy || !folder.trim()}>
+          {busy ? 'Making…' : 'Make it'}
+        </Button>
+      </span>
+      {error && <span className="text-danger">{error}</span>}
+    </form>
   )
 }

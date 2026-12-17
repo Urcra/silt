@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use silt_crdt::{Anchor, CharId, InodeId, InodeKind, Parent, TextOp, is_valid_name};
-use silt_types::{ArtifactId, BlobHash, CloudSessionId, DeltaId, DeltaSpan, DeviceId, Frontier, GitOid, ThreadId};
+use silt_types::{ArtifactId, BlobHash, CloudSessionId, DeltaId, DeltaSpan, DeviceId, Frontier, GitOid, MemberPath, ThreadId};
 
 /// One entry in a family's log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +310,10 @@ pub enum ShapeError {
     SelfReference,
     #[error("an artifact's page data is malformed: {0}")]
     Page(&'static str),
+    #[error("{0:?} is not a folder inside a repository")]
+    Subfolder(String),
+    #[error("a member's source is 1 to 2048 characters, none of them control characters")]
+    Source,
 }
 
 impl Delta {
@@ -323,7 +327,7 @@ impl Delta {
             | Op::SetContent { content: Content::Blob(hash) | Content::TextBlob(hash), .. }
             | Op::Conv(ConvOp::Attachment { blob: hash, .. })
             | Op::Conv(ConvOp::SessionTranslated { lines: hash, .. })
-            | Op::Git(GitOp::Bundle { blob: hash, .. })
+            | Op::Git(GitOp::Bundle { blob: hash, .. } | GitOp::MemberBundle { blob: hash, .. })
             | Op::Page(PageOp::Asset { blob: hash, .. }) => Some(*hash),
             _ => None,
         }
@@ -344,6 +348,14 @@ impl Delta {
             }
             Op::Fork { from } | Op::Merge { from, .. } if *from == self.thread => Err(ShapeError::SelfReference),
             Op::Page(op) => page_shape(op),
+            Op::Git(GitOp::MemberGenesis { subfolder: Some(subfolder), .. }) if !is_subfolder(subfolder) => {
+                Err(ShapeError::Subfolder(subfolder.clone()))
+            }
+            Op::Git(GitOp::MemberGenesis { source, .. })
+                if source.is_empty() || source.len() > 2048 || source.chars().any(char::is_control) =>
+            {
+                Err(ShapeError::Source)
+            }
             _ => Ok(()),
         }
     }
@@ -488,6 +500,50 @@ pub enum GitOp {
     Made {
         spans: Vec<DeltaSpan>,
     },
+    /// A member of a multi-repo project starts in the thread (ADR 0225):
+    /// its folder holds this commit's tree, or the tree of `subfolder` in it.
+    MemberGenesis {
+        member: MemberPath,
+        /// What the member is, so the thread finds its clone whatever the
+        /// project's members are later: a repository project's key, or a
+        /// folder's normalized path.
+        source: String,
+        commit: GitOid,
+        branch: Option<String>,
+        subfolder: Option<String>,
+    },
+    /// [`GitOp::Committed`] in a member's own repository.
+    MemberCommitted {
+        member: MemberPath,
+        commit: GitOid,
+        branch: Option<String>,
+    },
+    /// [`GitOp::Bundle`] of a member's own repository.
+    MemberBundle {
+        member: MemberPath,
+        commits: Vec<GitOid>,
+        blob: BlobHash,
+    },
+}
+
+impl GitOp {
+    /// The member of a multi-repo project the op is about, if it's about one.
+    pub fn member(&self) -> Option<&MemberPath> {
+        match self {
+            Self::MemberGenesis { member, .. } | Self::MemberCommitted { member, .. } | Self::MemberBundle { member, .. } => {
+                Some(member)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether `subfolder` names a folder inside a repository as git does:
+/// relative, `/`-separated, with no empty, `.` or `..` part (ADR 0016).
+pub fn is_subfolder(subfolder: &str) -> bool {
+    !subfolder.is_empty()
+        && subfolder.len() <= 1024
+        && subfolder.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', '\0']))
 }
 
 /// What an artifact's page op must be, whoever wrote it (ADR 0016).
@@ -548,5 +604,33 @@ mod tests {
         let boxed = CommentOp::Added { target: Box::new(target.clone()), text: "t".into(), by: "b".into() };
         let inline = Inline::Added { target, text: "t".into(), by: "b".into() };
         assert_eq!(postcard::to_allocvec(&boxed).unwrap(), postcard::to_allocvec(&inline).unwrap());
+    }
+
+    #[test]
+    fn a_member_genesis_names_a_folder_inside_its_repository() {
+        use silt_types::MemberPath;
+        let genesis = |subfolder: Option<&str>| {
+            let op = Op::Git(GitOp::MemberGenesis {
+                member: MemberPath::new("sdk").expect("valid"),
+                source: "github.com/acme/libs".into(),
+                commit: GitOid([1; 20]),
+                branch: None,
+                subfolder: subfolder.map(Into::into),
+            });
+            crate::Family::new().delta(silt_types::ActorId(1), ThreadId(1), Author::User, 0, Frontier::root(), op)
+        };
+        for good in [None, Some("packages/js-sdk"), Some("lib")] {
+            assert!(genesis(good).check_shape().is_ok(), "{good:?}");
+        }
+        for bad in ["", "/etc", "a//b", "../up", "a/./b", "a/", "a\\b"] {
+            assert!(matches!(genesis(Some(bad)).check_shape(), Err(ShapeError::Subfolder(_))), "{bad:?}");
+        }
+        for bad in ["", "a\nb"] {
+            let mut delta = genesis(None);
+            if let Op::Git(GitOp::MemberGenesis { source, .. }) = &mut delta.op {
+                *source = bad.into();
+            }
+            assert!(matches!(delta.check_shape(), Err(ShapeError::Source)), "{bad:?}");
+        }
     }
 }

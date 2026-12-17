@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use silt_crdt::{InodeId, VersionVector};
-use silt_types::{ActorId, DeltaId, Frontier, GitOid, Lamport, ThreadId};
+use silt_types::{ActorId, DeltaId, Frontier, GitOid, Lamport, MemberPath, ThreadId};
 
 use crate::delta::{Author, ConvOp, Delta, GitOp, MrOp, Op, TurnMark};
 
@@ -96,8 +96,10 @@ pub struct CommitMark {
     pub last: DeltaId,
     pub thread: ThreadId,
     pub commit: GitOid,
-    /// The family's files start at it.
+    /// The family's files start at it, or a member's do.
     pub genesis: bool,
+    /// The member of a multi-repo project whose repository has it (ADR 0225).
+    pub member: Option<MemberPath>,
 }
 
 /// How a merge request was merged.
@@ -286,12 +288,18 @@ impl Marks {
             Op::Conv(ConvOp::Turn { mark: TurnMark::PromptSubmitted, .. }) => {
                 self.threads.entry(delta.thread).or_default().prompts.push(delta.span.first());
             }
-            Op::Git(GitOp::Genesis { commit, .. } | GitOp::Committed { commit, .. }) => self.commits.push(CommitMark {
+            Op::Git(
+                op @ (GitOp::Genesis { commit, .. }
+                | GitOp::Committed { commit, .. }
+                | GitOp::MemberGenesis { commit, .. }
+                | GitOp::MemberCommitted { commit, .. }),
+            ) => self.commits.push(CommitMark {
                 delta: delta.span.first(),
                 last: delta.span.last(),
                 thread: delta.thread,
                 commit: *commit,
-                genesis: matches!(delta.op, Op::Git(GitOp::Genesis { .. })),
+                genesis: matches!(op, GitOp::Genesis { .. } | GitOp::MemberGenesis { .. }),
+                member: op.member().cloned(),
             }),
             Op::Merge { mr: Some(mr), .. } => {
                 let marks = self.mrs.entry(*mr).or_default();
