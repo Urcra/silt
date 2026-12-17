@@ -2,6 +2,7 @@
 //! threads sync with, and the rules for agents started in it. Pure: the
 //! daemon and the CLI read the files and enforce what this decides.
 
+mod accounts;
 mod asks;
 mod cloud;
 mod computer;
@@ -19,6 +20,9 @@ mod sandbox;
 mod seatbelt;
 mod workspace;
 
+pub use accounts::{
+    Account, AccountName, Accounts, AccountsError, BadAccountName, Colour, DEFAULT_ACCOUNT, Pick, PickRefusal, both_lists, list_allows,
+};
 pub use asks::{ASKS_AT_ONCE, AskPolicy, AskRefusal};
 pub use cloud::{CLOUD_AT_ONCE, CLOUD_PER_HOUR, CloudCaller, CloudPolicy, CloudRefusal, Vendor};
 pub use computer::{Computer, ComputerProfile, ComputerRules, Desktop, RunComputer};

@@ -1156,3 +1156,21 @@ fn labels_use_lww_and_do_not_inherit_on_fork() {
     family.apply(forked, &mut blob_bases()).expect("fork applies");
     assert!(family.thread(fork).expect("fork").labels().is_empty());
 }
+
+#[test]
+fn a_session_runs_on_its_agents_default_account_unless_one_is_recorded() {
+    let mut family = Family::new();
+    let session = SessionRef { agent: "antigravity-cli".into(), id: "s1".into() };
+    let other = SessionRef { agent: "claude-code".into(), id: "s2".into() };
+    let recorded = family.delta(
+        CHECKOUT_A,
+        THREAD,
+        Author::User,
+        1,
+        family.thread_head(THREAD),
+        Op::Conv(ConvOp::SessionAccount { session: session.clone(), account: "acme".into() }),
+    );
+    family.apply(recorded, &mut blob_bases()).expect("applies");
+    assert_eq!(family.session_account(&session), "acme");
+    assert_eq!(family.session_account(&other), "default");
+}

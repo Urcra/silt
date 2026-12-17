@@ -514,7 +514,7 @@ impl Core {
                 let model = own.1.map(|(_, name)| name);
                 model.map_or_else(|| own.0.name.clone(), |model| format!("{} on {model}", own.0.name))
             }
-            Judge::Agent { agent, model } => {
+            Judge::Agent { agent, model, .. } => {
                 let info = registry::all(&self.data_dir).into_iter().find(|info| info.id == *agent);
                 match info {
                     Some(info) => self.judge_name(&info, model.as_deref()),

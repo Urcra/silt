@@ -402,7 +402,7 @@ fn short_title(question: &str) -> String {
 fn judge_pick(judge: &Judge) -> (Option<String>, Option<String>) {
     match judge {
         Judge::Thread => (None, None),
-        Judge::Agent { agent, model } => (Some(agent.clone()), model.clone()),
+        Judge::Agent { agent, model, .. } => (Some(agent.clone()), model.clone()),
     }
 }
 

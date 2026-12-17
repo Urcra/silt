@@ -460,10 +460,17 @@ pub enum ConvOp {
         session: SessionRef,
     },
     /// Sets (`Some`) or removes (`None`) a key-value label on this thread
-    /// (ADR 0221). Last, as stored deltas name variants by position.
+    /// (ADR 0221).
     Label {
         key: String,
         value: Option<String>,
+    },
+    /// `session` runs on its agent's account `account`, by name, never its
+    /// home (ADR 0230); a session with none runs on its agent's `default`.
+    /// Last, as stored deltas name variants by position.
+    SessionAccount {
+        session: SessionRef,
+        account: String,
     },
 }
 

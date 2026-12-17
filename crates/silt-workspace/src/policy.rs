@@ -33,6 +33,21 @@ impl AgentKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// How rules name one of the agent's accounts: `agy:acme` (ADR 0230).
+    pub fn for_account(agent: &AgentKey, account: &crate::AccountName) -> Self {
+        Self(format!("{}:{account}", agent.agent().0))
+    }
+
+    /// The agent, without the account a rule may name with it.
+    pub fn agent(&self) -> AgentKey {
+        Self(self.0.split_once(':').map_or(self.0.as_str(), |(agent, _)| agent).to_owned())
+    }
+
+    /// The account a rule names with the agent, if any.
+    pub fn account(&self) -> Option<&str> {
+        self.0.split_once(':').map(|(_, account)| account)
+    }
 }
 
 impl fmt::Display for AgentKey {
@@ -66,6 +81,9 @@ pub enum AgentChoice {
     Known {
         key: AgentKey,
         name: String,
+        /// The account it runs on, once picked (ADR 0230); any of the
+        /// agent's the rules allow when unset.
+        account: Option<crate::AccountName>,
     },
     /// One of the person's own, from `agents.json`.
     Custom {
@@ -272,7 +290,7 @@ impl Policy {
         let (folders, folder_layers) = self.both_folder_rules(other);
         Self {
             agents: match (&self.agents, &other.agents) {
-                (Some(mine), Some(theirs)) => Some(mine.intersection(theirs).cloned().collect()),
+                (Some(mine), Some(theirs)) => Some(crate::both_lists(mine, theirs)),
                 (one, other) => one.clone().or_else(|| other.clone()),
             },
             custom_agents: match (self.custom_agents, other.custom_agents) {
@@ -644,10 +662,10 @@ impl Rules<'_> {
             (policy.local_only && !local).then(|| Broken::NotLocal { agent: agent.name().to_owned() })
         })?;
         self.check(|policy| match agent {
-            AgentChoice::Known { key, name } => policy
+            AgentChoice::Known { key, name, account } => policy
                 .agents
                 .as_ref()
-                .filter(|allowed| !allowed.contains(key))
+                .filter(|allowed| !crate::list_allows(allowed, key, account.as_ref()))
                 .map(|allowed| Broken::Agent { agent: name.clone(), allowed: allowed.iter().cloned().collect() }),
             // A custom agent is never one of those a list allows.
             AgentChoice::Custom { name } => match (&policy.agents, policy.custom_agents) {
@@ -886,12 +904,29 @@ mod tests {
         assert!(rules.check_agent(&known("codex", "Codex"), SandboxSupport::None).is_err(), "waits for every policy");
     }
 
+    #[test]
+    fn an_org_allowing_an_agent_and_a_workspace_one_of_its_accounts_allow_that_account() {
+        let org = acme(Policy { agents: keys(&["agy", "claude"]), ..Policy::default() });
+        let local = Policy { agents: keys(&["agy:acme", "claude"]), ..Policy::default() };
+        let rules = Rules { workspace: "Acme", local: &local, orgs: vec![Ok(&org)] };
+        assert_eq!(rules.effective().agents, keys(&["agy:acme", "claude"]));
+        let on = |account: &str| AgentChoice::Known {
+            key: AgentKey::new("agy"),
+            name: format!("Antigravity · {account}"),
+            account: Some(crate::AccountName::new(account).expect("a name")),
+        };
+        assert!(rules.check_agent(&on("acme"), SandboxSupport::None).is_ok());
+        let refused = rules.check_agent(&on("default"), SandboxSupport::None).expect_err("only Acme's");
+        assert_eq!(refused.origin, Source::Local);
+        assert!(rules.check_agent(&known("agy", "Antigravity"), SandboxSupport::None).is_ok(), "some account of it is allowed");
+    }
+
     fn keys(keys: &[&str]) -> Option<BTreeSet<AgentKey>> {
         Some(keys.iter().map(|key| AgentKey::new(*key)).collect())
     }
 
     fn known(key: &str, name: &str) -> AgentChoice {
-        AgentChoice::Known { key: AgentKey::new(key), name: name.into() }
+        AgentChoice::Known { key: AgentKey::new(key), name: name.into(), account: None }
     }
 
     fn acme(policy: Policy) -> OrgPolicy {
