@@ -2123,7 +2123,7 @@ test('a doc and a sheet are edited in place, and what was typed is kept (ADR 007
   const typedLive = page.waitForRequest(
     (request) => request.method() === 'POST' && /\/replica$/.test(new URL(request.url()).pathname),
   )
-  await text.press('ControlOrMeta+End')
+  await text.press(process.platform === 'darwin' ? 'Meta+ArrowDown' : 'Control+End')
   await text.pressSequentially('- review\n')
   await typedLive
   await expect(doc.getByText('Saved')).toBeVisible()
@@ -2155,7 +2155,7 @@ test('a doc and a sheet are edited in place, and what was typed is kept (ADR 007
   await doc.getByRole('button', { name: 'Rich text' }).click()
   const heading = doc.getByTestId('doc-rich').getByRole('heading', { name: 'Plan' })
   await heading.click()
-  await page.keyboard.press('End')
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End')
   await page.keyboard.type(' for Q4')
   await doc.getByRole('button', { name: 'Rich text' }).click()
   await expect(doc.getByText('Saved')).toBeVisible()

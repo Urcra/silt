@@ -1400,7 +1400,7 @@ mod tests {
         git(&seed, &["commit", "-qm", "start"]);
         git(&remotes, &["clone", "-q", "--bare", "seed", "acme/api.git"]);
         let bare = remotes.join("acme/api.git");
-        let main = git(&bare, &["rev-parse", "refs/heads/main"]);
+        let main = git(&bare, &["--git-dir=.", "rev-parse", "refs/heads/main"]);
         let thread = ThreadId(7).to_string();
         let work = data.path().join("work").join(&thread);
         std::fs::create_dir_all(&work).expect("made");
@@ -1431,7 +1431,8 @@ mod tests {
 
         // Reads go: the mirror is made where the agent sees it.
         let cloned = github(&mut core, "github_clone", json!({"repo": "acme/api"})).await;
-        let Outcome::Done { output } = outcome(cloned.await.expect("answers")) else { panic!("not cloned") };
+        let cloned = outcome(cloned.await.expect("answers"));
+        let Outcome::Done { output } = cloned else { panic!("not cloned: {cloned:?}") };
         assert!(output.contains("/silt/github/acme/api.git"), "{output}");
         let mirror = installed::thread_dir(data.path(), "silt.github", &thread).join("agent/acme/api.git");
         assert!(mirror.join("HEAD").is_file());
@@ -1450,20 +1451,20 @@ mod tests {
         assert!(shown.contains("Fix the thing") && shown.contains("fix.rs  +1 -0"), "{shown}");
         core.approval_answer(pending[0].id, true, &pending[0].hash, None).await.expect("approves");
         let Outcome::Done { .. } = outcome(waiting.await.expect("answers")) else { panic!("not pushed") };
-        assert_eq!(git(&bare, &["rev-parse", "refs/heads/ada/fix"]), first);
+        assert_eq!(git(&bare, &["--git-dir=.", "rev-parse", "refs/heads/ada/fix"]), first);
 
         // Approved where the branch was: moved meanwhile, nothing is pushed.
         std::fs::write(clone.join("fix.rs"), "fn fix() { 1 }\n").expect("written");
         git(&clone, &["commit", "-qam", "Fix it more"]);
         let waiting = github(&mut core, "github_push", push.clone()).await;
         let pending = core.approvals_view(None, false).await.expect("approvals");
-        git(&bare, &["update-ref", "refs/heads/ada/fix", &main]);
+        git(&bare, &["--git-dir=.", "update-ref", "refs/heads/ada/fix", &main]);
         core.approval_answer(pending[0].id, true, &pending[0].hash, None).await.expect("approves");
         assert!(!matches!(outcome(waiting.await.expect("answers")), Outcome::Done { .. }), "the lease holds");
-        assert_eq!(git(&bare, &["rev-parse", "refs/heads/ada/fix"]), main);
+        assert_eq!(git(&bare, &["--git-dir=.", "rev-parse", "refs/heads/ada/fix"]), main);
 
         // A branch rewritten from under what's there is a force-push: never.
-        git(&bare, &["update-ref", "refs/heads/ada/fix", &first]);
+        git(&bare, &["--git-dir=.", "update-ref", "refs/heads/ada/fix", &first]);
         git(&clone, &["reset", "-q", "--hard", &main]);
         std::fs::write(clone.join("other.rs"), "fn other() {}\n").expect("written");
         git(&clone, &["add", "."]);
@@ -1471,7 +1472,7 @@ mod tests {
         let forced = github(&mut core, "github_push", push.clone()).await;
         let Outcome::Refused { why } = outcome(forced.await.expect("answers")) else { panic!("not refused") };
         assert!(why.contains("Force-push"), "{why}");
-        assert_eq!(git(&bare, &["rev-parse", "refs/heads/ada/fix"]), first);
+        assert_eq!(git(&bare, &["--git-dir=.", "rev-parse", "refs/heads/ada/fix"]), first);
 
         // The default branch asks each time: no grant covers it.
         git(&clone, &["checkout", "-q", "main"]);
@@ -1482,7 +1483,7 @@ mod tests {
         assert!(pending[0].once, "{:?}", pending[0]);
         assert!(core.approval_answer(pending[0].id, true, &pending[0].hash, Some(GrantScope::Run)).await.is_err());
         core.approval_answer(pending[0].id, false, &pending[0].hash, None).await.expect("rejects");
-        assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), main);
+        assert_eq!(git(&bare, &["--git-dir=.", "rev-parse", "refs/heads/main"]), main);
 
         // A pull request is opened with exactly the text approved, and the token added on the way.
         let opened = github(

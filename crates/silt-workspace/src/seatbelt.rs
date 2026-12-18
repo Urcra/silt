@@ -51,7 +51,6 @@ const BASE: &str = r#"(version 1)
 (allow iokit-open)
 (allow pseudo-tty)
 (allow file-ioctl)
-(allow file-read*)
 (allow file-write*
   (literal "/dev/null")
   (literal "/dev/zero")
@@ -65,6 +64,16 @@ const BASE: &str = r#"(version 1)
 /// The profile for `plan`.
 pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
     let mut out = String::from(BASE);
+    if plan.restrict_seatbelt_reads {
+        // dyld reads the root directory itself even when all libraries are in /System.
+        out.push_str(
+            "(allow file-read-data (literal \"/\"))\n\
+             (allow file-read* (subpath \"/System\") (subpath \"/Library/Apple\"))\n\
+             (allow file-read* (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n",
+        );
+    } else {
+        out.push_str("(allow file-read*)\n");
+    }
     // Like the empty root bubblewrap starts from: nobody's home folder, and
     // the person's least of all, is read but for what the plan names.
     for hidden in [&paths.homes, &paths.home].into_iter().flatten() {
@@ -79,6 +88,10 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
             }
             MountKind::ReadWrite => {
                 let _ = writeln!(out, "(allow file-read* file-write* (subpath {path}))");
+                if mount.path.ends_with(".git") {
+                    // Pin the directory entry, not the index and objects Git writes inside it.
+                    let _ = writeln!(out, "(deny file-write* (literal {path}))");
+                }
             }
             MountKind::Device => {
                 let _ = writeln!(out, "(allow file-read* file-write* file-ioctl (literal {path}))");
@@ -90,6 +103,11 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
                 let _ = writeln!(out, "(deny file-read* file-write* (subpath {path}))");
             }
         }
+    }
+    // Git stats every ancestor of its working tree. Let it traverse the
+    // otherwise closed home without listing directories or reading siblings.
+    for parent in plan.cwd.ancestors().skip(1) {
+        let _ = writeln!(out, "(allow file-read-metadata (literal {}))", quoted(parent));
     }
     out.push_str(&network(plan));
     out
@@ -171,6 +189,8 @@ mod tests {
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/Documents/taxes.pdf"), Some(false));
         assert_eq!(decides(&profile, "file-read*", "/Users/bob/notes"), Some(false));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/main.rs"), Some(true));
+        assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git"), Some(false));
+        assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/index.lock"), Some(true));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/config"), Some(false));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/hooks/pre-commit"), Some(false));
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/Library/Application Support/silt/silt.sqlite"), Some(false));
@@ -180,6 +200,16 @@ mod tests {
         assert_eq!(decides(&profile, "file-read*", "/usr/bin/git"), Some(true));
         assert_eq!(decides(&profile, "file-write*", "/usr/bin/git"), Some(false));
         assert_eq!(decides(&profile, "file-write*", "/Applications/x"), None, "denied by default");
+    }
+
+    #[test]
+    fn a_restricted_profile_leaves_unmounted_files_closed() {
+        let (mut plan, paths) = run();
+        plan.restrict_seatbelt_reads = true;
+        let profile = profile(&plan, &paths);
+        assert_eq!(decides(&profile, "file-read*", "/private/tmp/another-process/file"), None);
+        assert_eq!(decides(&profile, "file-read*", "/usr/bin/git"), Some(true));
+        assert_eq!(decides(&profile, "file-read*", "/Users/ada/src/app/main.rs"), Some(true));
     }
 
     #[test]

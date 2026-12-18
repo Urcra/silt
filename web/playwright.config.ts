@@ -17,6 +17,9 @@ export default defineConfig({
   // its setup, so they run in order. SILT_E2E_WORKERS sets how many.
   fullyParallel: false,
   workers: Number(process.env.SILT_E2E_WORKERS ?? 2),
+  // The committed references are rendered by Linux CI. Keep running the
+  // browser interactions on macOS, where Chromium rasterizes them differently.
+  ignoreSnapshots: process.platform === 'darwin',
   projects: [
     { name: 'e2e', testIgnore: /(perf|real|hosted|machines)\.spec\.ts/ },
     // Timed (ADR 0034), so alone, once the others are done.

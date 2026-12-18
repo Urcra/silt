@@ -1,0 +1,1 @@
+- On macOS, sandboxed agents can stage changes in a checkout under your home folder without being able to move its `.git` directory aside.
