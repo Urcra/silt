@@ -173,7 +173,7 @@ function Heard({
       aria-live="polite"
       onKeyDown={onKeyDown}
       style={{ minHeight: height, maxHeight: limit }}
-      className="min-w-0 flex-1 overflow-y-auto px-1.5 py-1.5 text-sm leading-normal break-words whitespace-pre-wrap text-fg-1 focus:outline-none pointer-coarse:text-field"
+      className="min-w-0 flex-1 overflow-y-auto px-1.5 py-1.5 text-sm leading-normal break-words whitespace-pre-wrap text-fg-1 focus:outline-none max-md:not-pointer-coarse:text-base pointer-coarse:text-field"
     >
       {next.value.slice(0, heard ? start : next.caret)}
       {heard && (
@@ -585,7 +585,7 @@ export function ComposerBox({
                 aria-activedescendant={offered.length > 0 ? `${id}-command-${active}` : undefined}
                 onPaste={paste}
                 placeholder={ghost ? '' : placeholder}
-                className="col-start-1 row-start-1 w-full min-w-0 resize-none border-0 bg-transparent px-1.5 py-1.5 text-sm leading-normal text-fg-1 placeholder:text-fg-3 focus:outline-none pointer-coarse:text-field"
+                className="col-start-1 row-start-1 w-full min-w-0 resize-none border-0 bg-transparent px-1.5 py-1.5 text-sm leading-normal text-fg-1 placeholder:text-fg-3 focus:outline-none max-md:not-pointer-coarse:text-base pointer-coarse:text-field"
               />
               {ghost && (
                 <div
@@ -595,7 +595,7 @@ export function ComposerBox({
                     event.preventDefault()
                     box.current?.focus()
                   }}
-                  className="col-start-1 row-start-1 min-w-0 cursor-text px-1.5 py-1.5 text-sm leading-normal break-words whitespace-pre-wrap text-fg-3 pointer-coarse:text-field"
+                  className="col-start-1 row-start-1 min-w-0 cursor-text px-1.5 py-1.5 text-sm leading-normal break-words whitespace-pre-wrap text-fg-3 max-md:not-pointer-coarse:text-base pointer-coarse:text-field"
                 >
                   {ghost}
                   {!touch && (
