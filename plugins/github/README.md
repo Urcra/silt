@@ -1,6 +1,8 @@
 # GitHub
 
-Lets an agent in Silt's sandbox work with GitHub: clone and fetch, push, and read and change issues and pull requests. It never holds a token: Silt adds yours to each request it allows, and keeps the git work on mirrors of its own.
+Only agents running in Silt's sandbox get this plugin's tools, including `github_repo` and `github_push`. Silt adds your token to approved requests and keeps the Git mirrors on the host.
+
+Outside Silt's sandbox, an agent may still use Git or the GitHub CLI (`gh`) directly. Those commands use the machine's access and run independently of this plugin's rules.
 
 ## Setting it up
 1. Keep a token as a credential of the workspace, such as `gh auth token`'s:

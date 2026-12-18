@@ -1,6 +1,11 @@
-# Plugins: what sandboxed agents reach through Silt
+# Plugins and MCP servers
 
-A sandboxed agent holds no production keys and reaches nothing beyond its checkout but what you give it. Plugins are how it reaches the rest: more folders of this machine, GitHub, an API of yours, a test fleet over SSH, an MCP server. Each is a WebAssembly component Silt runs on this machine, outside the sandbox, with credentials the agent never sees, for the workspaces you turn it on in. Only runs in Silt's sandbox get a plugin's tools, as an agent outside it already reaches what they would; a plugin whose manifest says it's an MCP server is given to every run. [Workspaces](workspaces.md) says how a workspace sandboxes its agents and sets up Silt's own plugins; this page is about plugins themselves.
+Silt runs WebAssembly plugins on this machine, outside the agent's sandbox. The [workspace settings](workspaces.md) control which plugins are enabled. Which tools an agent gets depends on the plugin and how the agent started.
+
+- **Sandbox extensions** such as [GitHub](workspaces.md#github-through-its-plugin) give their tools only to agents running in Silt's sandbox in a workspace where the plugin is enabled.
+- **[MCP servers](#mcp-servers)** give their tools to both sandboxed and unsandboxed runs in the workspaces you choose.
+
+An agent outside Silt's sandbox may still use GitHub through Git or the GitHub CLI (`gh`). Those commands use the access available to the agent on the machine. The GitHub plugin's rules apply only to calls through the plugin.
 
 ## Where plugins come from
 - **Shipped with Silt:** Folders, GitHub, GraphQL API and SSH commands. They update with Silt. The Local MCP and Remote MCP plugins became [MCP servers](#mcp-servers): one set up is moved over, with its command, hosts, URL and token, the first time Silt starts.
