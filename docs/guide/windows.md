@@ -3,7 +3,7 @@
 Silt runs on Windows itself, and inside WSL 2 as on any Linux machine. Use whichever side your repository and your agent live on, or both.
 
 ## On Windows
-`silt.exe` is built from source, in either of two ways:
+Install the desktop app from the [nightly release](https://github.com/Urcra/silt/releases/tag/nightly), with its installer or MSI, which carries `silt.exe` ([Install and update](install.md)). Or build `silt.exe` from source, in either of two ways:
 
 - **With Cargo on Windows**, as in [Getting started](index.md): `cargo install --locked --git https://github.com/Urcra/silt silt-cli`. It installs into Cargo's `bin` folder, which rustup puts on your `PATH`, and updates the same way.
 - **From a clone in WSL**, with Rust installed on Windows too: `just install-wsl` builds with Windows' own cargo and installs `silt.exe`, the desktop app and the speech helper into `%LOCALAPPDATA%\Silt`, as well as Silt in the distribution. Add that folder to your `PATH` yourself. `silt://` links open the app only once something registers them, which this doesn't.

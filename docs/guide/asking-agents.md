@@ -1,6 +1,6 @@
 # Agents asking other agents
 
-An agent working through Silt can hand part of its work to an agent on another harness or model. Claude Code on Opus can ask Antigravity on Gemini 4 Neon to review its change, or ask Codex to write the tests. The asked agent works in a thread of its own, and its last message comes back to the agent that asked, as its report. The decision behind this is [ADR 0120](https://github.com/Urcra/silt/blob/main/docs/adr/0120-agents-ask-other-agents.md).
+An agent working through Silt can hand part of its work to an agent on another harness or model. Claude Code on Opus can ask Antigravity on Gemini 4 Neon to review its change, or ask Codex to write the tests. The asked agent works in a thread of its own, and its last message comes back to the agent that asked, as its report.
 
 It works for an agent in your terminal (`silt claude` and the others) and for one the web UI runs. The asked agent is always started by Silt's daemon over ACP, so it needs the daemon running and the agent installed and signed in on the same machine.
 
@@ -52,7 +52,7 @@ A workspace's rules, in Settings › Workspaces, decide what agents may ask. An 
 | Asks at once, per thread | 2 |
 | Asked agents may ask further | No: one level |
 
-Calling the unmodified Antigravity CLI (`agy`) as a subagent from another harness is explicitly permitted under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/) ([ADR 0157](https://github.com/Urcra/silt/blob/main/docs/adr/0157-re-enable-antigravity-asks-usage-and-auto-judge.md)), so Antigravity is allowed by default like any other workspace agent. Do not share or pool personal Google accounts across users or rotate multiple consumer accounts on one machine.
+Calling the unmodified Antigravity CLI (`agy`) as a subagent from another harness is explicitly permitted under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/), so Antigravity is allowed by default like any other workspace agent. Do not share or pool personal Google accounts across users or rotate multiple consumer accounts on one machine.
 
 A refused ask fails at once, with the reason, and nothing is started. The agent can then ask another agent or do the work itself.
 

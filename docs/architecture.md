@@ -14,6 +14,8 @@ This is the system as it is built, for people working on Silt and for agents sta
 - **Chat:** a thread of no project, in the reserved `silt:chats`. It works in a folder of its own, a repository whose first commit is the same on every machine, so it resumes and forks anywhere; no org holds it, so it's its person's alone ([ADR 0059](adr/0059-chats-without-a-project.md)).
 
 ## The pieces
+Silt is a control plane for coding agents ([ADR 0228](adr/0228-silt-is-a-control-plane-for-coding-agents.md)). Seen from a person's side: the desktop app shows the web UI of a machine's daemon; the daemon starts agents over ACP (`silt-acp`) with the same permission presets, Silt's MCP tools and, where a workspace asks, Silt's sandbox, gateway and plugins (`silt-workspace`, `silt-gateway`, `silt-plugin-host`); what the agents do goes into the store as deltas of a family's log, as a terminal session recorded through `silt claude` does; and sync carries the log to the family's home server, which others pull from.
+
 One binary, `silt`, holds all of it ([ADR 0004](adr/0004-crate-boundaries.md)):
 - **The CLI.** It wraps agent CLIs (`silt claude`, `silt codex`…), resumes and forks threads, and asks the daemon for everything else over a Unix socket.
 - **The daemon** (`silt daemon run`, started on demand). It owns this machine's replica:

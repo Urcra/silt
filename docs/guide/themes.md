@@ -92,8 +92,6 @@ A theme needs only three colours; Silt works out the rest:
   - `stroke`: `thin`, `regular` or `bold`;
   - `overrides`: a map from icon name to a non-empty array of SVG `d` path strings on a 16×16 viewBox (up to 8 paths per icon, validated to path commands and coordinates only).
 
-See [ADR 0174](https://github.com/Urcra/silt/blob/main/docs/adr/0174-expressive-themes.md).
-
 A family can hold several themes, as Catppuccin does. Give a theme the id of one of Silt's to replace it.
 
 ### Shipping fonts
@@ -139,7 +137,7 @@ A theme sets how Silt looks. **Settings › Text and layout** sets how big and h
 
 The command palette has **Zoom in**, **Zoom out**, **Reset zoom**, and bigger or smaller conversation and code text.
 
-Your daemon keeps these per machine in `appearance.json` in Silt's data folder, beside the theme you picked, so a laptop and a large monitor can differ; the hosted app keeps them in the browser. The file can be edited by hand: a value out of range is clamped, and one Silt can't read is left at its default. See [ADR 0107](https://github.com/Urcra/silt/blob/main/docs/adr/0107-text-and-layout.md).
+Your daemon keeps these per machine in `appearance.json` in Silt's data folder, beside the theme you picked, so a laptop and a large monitor can differ; the hosted app keeps them in the browser. The file can be edited by hand: a value out of range is clamped, and one Silt can't read is left at its default.
 
 ```json
 {
@@ -159,7 +157,7 @@ They take their colours from the theme you use, so the theme stays as it is, and
 
 At Christmas a thread left alone snows too. After three minutes without using Silt, while no agent is working on the thread, snow falls over the conversation and piles up on the composer. When you come back, the first move of the pointer, key or scroll wipes it off. With less motion the snow piles up without falling and goes without the wipe.
 
-**Settings › Appearance › Seasonal touches** chooses when they show: **Auto**, the default, Christmas from 1 to 30 December and New Year from 31 December to 6 January; **Always**, which follows the same dates and shows Christmas the rest of the year; or **Off**. **Falling snow and confetti** keeps the rest without anything falling. The browser and the hosted app don't show them. See [ADR 0133](https://github.com/Urcra/silt/blob/main/docs/adr/0133-december-decorations-in-the-desktop-app.md), [ADR 0153](https://github.com/Urcra/silt/blob/main/docs/adr/0153-new-year-touches-in-the-desktop-app.md) and [ADR 0162](https://github.com/Urcra/silt/blob/main/docs/adr/0162-snow-on-a-quiet-thread.md).
+**Settings › Appearance › Seasonal touches** chooses when they show: **Auto**, the default, Christmas from 1 to 30 December and New Year from 31 December to 6 January; **Always**, which follows the same dates and shows Christmas the rest of the year; or **Off**. **Falling snow and confetti** keeps the rest without anything falling. The browser and the hosted app don't show them.
 
 The choice is kept in `appearance.json` beside the theme you picked:
 
@@ -184,4 +182,4 @@ Bundled themes are in `crates/silt-theme/themes/`. A new one needs these:
 - a theme with fonts is a folder, `themes/<name>/theme.json` beside `fonts/`, with each file in `BUNDLED_FONTS` and its licence beside it;
 - a port needs its `author`, `license`, `source` and `copyright`, and a line in NOTICE.
 
-The crate's tests check every one of them. See [ADR 0098](https://github.com/Urcra/silt/blob/main/docs/adr/0098-themes-for-silts-ui.md) for how themes work.
+The crate's tests check every one of them.
