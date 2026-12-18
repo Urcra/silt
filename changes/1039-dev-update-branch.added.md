@@ -1,1 +1,1 @@
-- Dev builds can follow another trusted Git branch for updates. See the [guide](docs/guide/index.md) for the local opt-in.
+- Dev builds can follow another trusted Git branch in **Settings › Updates**. A custom GitHub source shows commits ahead of and behind upstream, with a sidebar reminder when behind. See the [guide](docs/guide/index.md).

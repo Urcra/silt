@@ -19,6 +19,7 @@ pub use run::{Outcome, Phase, RunState, RunView, StepStatus, StepView};
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct UpdateView {
     pub build: BuildView,
+    pub update_source: Option<check::UpdateSource>,
     /// The last check's answer, until the first check ends.
     pub availability: Option<Availability>,
     #[cfg_attr(feature = "ts", ts(type = "number | null"))]

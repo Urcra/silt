@@ -8,6 +8,7 @@ const NEW = 'f00ba12f00ba12f00ba12f00ba12f00ba12f00b'
 function view(changes: Partial<UpdateView> = {}): UpdateView {
   return {
     build: { version: '0.0.1', channel: 'dev', commit: OLD, branch: 'main', dirty: false, source: '/src/silt' },
+    update_source: null,
     availability: { kind: 'up_to_date' },
     checked_ms: 0,
     checking: false,

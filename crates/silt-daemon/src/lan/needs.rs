@@ -188,7 +188,7 @@ impl Request {
             // As is a desktop for the agent, which can reach the person's own.
             Self::AgentComputer { .. } => Machine,
             // Only the machine's own UI lets an agent drive its screen.
-            Self::HostAnswer { .. } => Machine,
+            Self::HostAnswer { .. } | Self::SetUpdateBranch { .. } => Machine,
             Self::AcpStart { options, .. } if options.sandbox.is_some() || options.computer == Some(true) => Machine,
             Self::AcpStart { .. }
             | Self::AcpStop { .. }

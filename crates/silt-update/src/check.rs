@@ -138,6 +138,101 @@ pub struct Facts {
     pub commits: Vec<NewCommit>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpdateSource {
+    /// Only a verified GitHub owner/name. Never expose a remote URL or credentials.
+    pub repository: Option<String>,
+    pub branch: Option<String>,
+    pub enabled: bool,
+    pub custom: bool,
+    pub divergence: Option<Divergence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Divergence {
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+fn github_repo(url: &str) -> Option<String> {
+    let path = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+        .iter()
+        .find_map(|prefix| url.strip_prefix(prefix))?
+        .trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    let valid =
+        |part: &str| !matches!(part, "" | "." | "..") && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    (valid(owner) && valid(repo)).then(|| path.to_owned())
+}
+
+fn enabled(source: &Source, branch: &str) -> bool {
+    branch == MAIN
+        || text(source, &["config", "--local", "--bool", "--get", &format!("branch.{branch}.siltUpdate")])
+            .is_ok_and(|value| value == "true")
+}
+
+fn installed_branch(build: &BuildInfo) -> Option<(&Source, &str)> {
+    if build.debug || build.channel != crate::Channel::Dev || build.commit.is_none() {
+        return None;
+    }
+    let source = build.source.as_ref()?;
+    let branch = build.branch.as_deref()?;
+    let current = text(source, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    (current == branch).then_some((source, branch))
+}
+
+/// The UI can change just this flag on the installed branch, never the remote or checkout.
+pub fn set_branch(build: &BuildInfo, allow: bool) -> Result<(), String> {
+    let Some((source, branch)) = installed_branch(build).filter(|(_, branch)| *branch != MAIN) else {
+        return Err("Only a dev build on its original non-main branch can change this setting.".into());
+    };
+    let key = format!("branch.{branch}.siltUpdate");
+    text(source, &["config", "--local", &key, if allow { "true" } else { "false" }])
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Compare the published update branch with Silt main. This fetch never changes the
+/// checkout, a tracking branch, or FETCH_HEAD. A failed comparison cannot block updates.
+fn compare(source: &Source) -> Option<Divergence> {
+    let tip = text(source, &["rev-parse", "--verify", "@{upstream}"]).ok().and_then(|s| Commit::parse(&s))?;
+    let dest = "refs/silt/update/main";
+    let spec = format!("+refs/heads/main:{dest}");
+    let result = ran(
+        source,
+        &["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", "--", "https://github.com/Urcra/silt.git", &spec],
+        FETCH_WAIT,
+    )
+    .ok()?;
+    if !result.status.success() || text(source, &["rev-parse", "--is-shallow-repository"]).ok()? != "false" {
+        return None;
+    }
+    let range = format!("{tip}...{dest}");
+    let counts = text(source, &["rev-list", "--left-right", "--count", &range]).ok()?;
+    let (ahead, behind) = counts.split_once('\t')?;
+    Some(Divergence { ahead: ahead.parse().ok()?, behind: behind.parse().ok()? })
+}
+
+pub fn update_source(build: &BuildInfo, fetch: bool) -> Option<UpdateSource> {
+    let (source, local) = installed_branch(build)?;
+    let enabled = enabled(source, local);
+    let remote = text(source, &["config", "--get", &format!("branch.{local}.remote")]).ok();
+    let repository = remote
+        .filter(|r| !r.starts_with('-'))
+        .and_then(|r| text(source, &["remote", "get-url", "--", &r]).ok())
+        .and_then(|url| github_repo(&url));
+    let branch = text(source, &["config", "--get", &format!("branch.{local}.merge")])
+        .ok()
+        .and_then(|r| r.strip_prefix("refs/heads/").map(str::to_owned));
+    let custom =
+        repository.as_ref().is_some_and(|repo| !repo.eq_ignore_ascii_case("Urcra/silt") || branch.as_deref() != Some(MAIN));
+    let divergence = if fetch && enabled && custom { compare(source) } else { None };
+    Some(UpdateSource { repository, branch, enabled, custom, divergence })
+}
+
 /// Check the build and any explicit branch opt-in before fetching. Return its clone and
 /// commit, or why it has no updates.
 pub fn updatable(build: &BuildInfo) -> Result<(&Source, &Commit), OffReason> {
@@ -147,12 +242,7 @@ pub fn updatable(build: &BuildInfo) -> Result<(&Source, &Commit), OffReason> {
     let (Some(source), Some(commit)) = (&build.source, &build.commit) else {
         return Err(OffReason::NoClone);
     };
-    let enabled = build.branch.as_deref().is_some_and(|branch| {
-        branch == MAIN
-            || text(source, &["config", "--local", "--bool", "--get", &format!("branch.{branch}.siltUpdate")])
-                .is_ok_and(|value| value == "true")
-    });
-    if !enabled {
+    if !build.branch.as_deref().is_some_and(|branch| enabled(source, branch)) {
         return Err(OffReason::BuiltOffMain { branch: build.branch.clone() });
     }
     if build.dirty {

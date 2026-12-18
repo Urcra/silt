@@ -373,6 +373,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/models/runtime", post(runtime_pull))
         .route("/api/update", get(update))
         .route("/api/update/check", post(update_check))
+        .route("/api/update/branch", post(update_branch))
         .route("/api/update/start", post(update_start))
         .route("/api/update/restart", post(update_restart))
         .route("/api/daemon", get(daemon_view))
@@ -2803,6 +2804,15 @@ struct UpdateQuery {
 
 async fn update(State(web): State<Web>, Query(query): Query<UpdateQuery>) -> HttpResponse {
     ask(&web, Request::Update { desktop: query.desktop }).await
+}
+
+#[derive(Deserialize)]
+struct UpdateBranchBody {
+    enabled: bool,
+}
+
+async fn update_branch(State(web): State<Web>, Json(body): Json<UpdateBranchBody>) -> HttpResponse {
+    ask(&web, Request::SetUpdateBranch { enabled: body.enabled }).await
 }
 
 async fn update_check(State(web): State<Web>) -> HttpResponse {

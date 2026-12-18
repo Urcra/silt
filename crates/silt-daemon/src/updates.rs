@@ -25,6 +25,7 @@ const OUTPUT_LINES: usize = 200;
 #[derive(Default)]
 struct Checked {
     availability: Option<Availability>,
+    source: Option<check::UpdateSource>,
     checked_ms: Option<i64>,
     at: Option<Instant>,
     checking: bool,
@@ -79,15 +80,42 @@ impl Updates {
         let here = self.clone();
         tokio::spawn(async move {
             let availability = here.check().await;
+            let build = here.build.clone();
+            let fetch = matches!(
+                availability,
+                Availability::Behind { .. }
+                    | Availability::UpToDate
+                    | Availability::Off { reason: OffReason::LocalCommits { .. } | OffReason::UnknownBuild }
+            );
+            let source = tokio::task::spawn_blocking(move || check::update_source(&build, fetch)).await.unwrap_or_default();
             if let Availability::Failed { message } = &availability {
                 warn!(%message, "could not check for an update");
             }
             let mut checked = here.checked.lock().expect("lock");
+            checked.source = source;
             checked.availability = Some(availability);
             checked.checked_ms = Some(now_ms());
             checked.at = Some(Instant::now());
             checked.checking = false;
         });
+    }
+
+    pub(crate) async fn set_branch(self: &Arc<Self>, enabled: bool) -> Result<(), CoreError> {
+        {
+            let mut checked = self.checked.lock().expect("lock");
+            if checked.checking || run::lock_held(&self.data_dir) {
+                return Err(CoreError::Invalid("Wait for the current update or check to finish.".into()));
+            }
+            checked.checking = true;
+        }
+        let build = self.build.clone();
+        let result = tokio::task::spawn_blocking(move || check::set_branch(&build, enabled))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        *self.checked.lock().expect("lock") = Checked::default();
+        result.map_err(CoreError::Invalid)?;
+        self.check_if_due();
+        Ok(())
     }
 
     async fn check(&self) -> Availability {
@@ -108,9 +136,9 @@ impl Updates {
     /// What Settings › Updates shows, for the desktop app built from
     /// `desktop` when the page is in one.
     pub(crate) async fn view(self: &Arc<Self>, desktop: Option<Commit>) -> UpdateView {
-        let (availability, checked_ms, checking) = {
+        let (availability, checked_ms, checking, mut update_source) = {
             let checked = self.checked.lock().expect("lock");
-            (checked.availability.clone(), checked.checked_ms, checked.checking)
+            (checked.availability.clone(), checked.checked_ms, checked.checking, checked.source.clone())
         };
         let data_dir = self.data_dir.clone();
         let here = self.clone();
@@ -132,7 +160,12 @@ impl Updates {
         })
         .await
         .unwrap_or_default();
+        if checked_ms.is_none() && !checking {
+            let build = self.build.clone();
+            update_source = tokio::task::spawn_blocking(move || check::update_source(&build, false)).await.unwrap_or_default();
+        }
         UpdateView {
+            update_source,
             build: self.build.view(),
             availability,
             checked_ms,

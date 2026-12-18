@@ -103,3 +103,38 @@ fn only_a_change_to_the_desktop_crate_needs_a_relaunch() {
     let unknown = Commit::parse("0123456789abcdef0123456789abcdef01234567").expect("hex");
     assert!(check::desktop_differs(&source, &unknown, &desktop));
 }
+
+#[test]
+fn a_custom_source_compares_the_published_tip_and_only_toggles_its_own_branch() {
+    let root = tempfile::tempdir().expect("dir");
+    let (upstream, clone, first) = clone_of_upstream(root.path());
+    let mut build = built(&clone, &first);
+    assert!(check::set_branch(&build, true).is_err());
+    git(&clone, &["remote", "set-url", "origin", "git@github.com:example/silt.git"]);
+    git(&clone, &["switch", "-c", "personal"]);
+    build.branch = Some("personal".into());
+    let published = commit(&clone, "fix", "fix", "personal");
+    git(&clone, &["update-ref", "refs/remotes/origin/published", published.as_str()]);
+    git(&clone, &["branch", "--set-upstream-to=origin/published"]);
+    let source = check::update_source(&build, false).expect("source");
+    assert_eq!(source.repository.as_deref(), Some("example/silt"));
+    assert_eq!(source.branch.as_deref(), Some("published"));
+    assert!(source.custom && !source.enabled && source.divergence.is_none());
+    check::set_branch(&build, true).expect("enable");
+    commit(&upstream, "one", "a", "one");
+    commit(&upstream, "two", "b", "two");
+    commit(&clone, "local", "c", "not published");
+    git(&clone, &["config", &format!("url.{}.insteadOf", upstream.display()), "https://github.com/Urcra/silt.git"]);
+    let source = check::update_source(&build, true).expect("source");
+    assert!(source.enabled);
+    assert_eq!(source.divergence, Some(check::Divergence { ahead: 1, behind: 2 }));
+    check::set_branch(&build, false).expect("disable");
+    assert!(!check::update_source(&build, false).expect("source").enabled);
+    git(&clone, &["switch", "main"]);
+    assert!(check::set_branch(&build, true).is_err());
+    build.branch = Some("main".into());
+    git(&clone, &["remote", "set-url", "origin", "https://user@example.org/repo"]);
+    assert_eq!(check::update_source(&build, false).expect("source").repository, None);
+    git(&clone, &["remote", "set-url", "origin", "git@github.com:Urcra/silt.git"]);
+    assert!(!check::update_source(&build, false).expect("source").custom);
+}

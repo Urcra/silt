@@ -10,7 +10,7 @@ import { useNow } from '../now'
 import { keys, message } from '../query'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { ago } from '../time'
-import { Button, Dot, Icon, Spinner, Tag, cx, toast } from '../ui'
+import { Button, Dot, Icon, Spinner, Switch, Tag, cx, toast } from '../ui'
 import { inFlight, offReason, sameCommit, took, updateState, useUpdate } from '../updates'
 
 /** Text with `code` spans, as the reasons are written. */
@@ -41,6 +41,73 @@ const CHANNEL = {
   nightly: { label: 'Nightly', tone: 'accent' },
   dev: { label: 'Dev', tone: 'info' },
 } as const
+
+function UpdateSourceCard({ view, busy, change }: { view: UpdateView; busy: boolean; change: (enabled: boolean) => void }) {
+  const source = view.update_source
+  if (!source) return null
+  const { repository, branch, enabled, custom, divergence } = source
+  const local = view.build.branch
+  const compare =
+    repository && branch && custom
+      ? `https://github.com/Urcra/silt/compare/main...${repository.split('/')[0]}:${encodeURIComponent(branch)}`
+      : undefined
+  return (
+    <div className="divide-y divide-line rounded-md border border-line bg-elevated text-sm">
+      <div className="flex flex-col gap-2 px-4 py-3">
+        <h3 className="font-medium">Update source</h3>
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
+          <dt className="text-fg-2">Repository</dt>
+          <dd className="break-all text-right font-mono">
+            {repository ?? (branch ? 'Configured Git remote' : 'No upstream configured')}
+          </dd>
+          <dt className="text-fg-2">Branch</dt>
+          <dd className="break-all text-right font-mono">{branch ?? '—'}</dd>
+        </dl>
+        {local && local !== 'main' && (
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <div>
+              <p>Allow updates from this branch</p>
+              <p className="text-xs text-fg-2">Updates build and run code from this source. Only enable it if you trust it.</p>
+            </div>
+            <Switch
+              label="Allow updates from this branch"
+              on={enabled}
+              onChange={change}
+              disabled={busy || view.checking || inFlight(view.run) || (!enabled && !branch)}
+            />
+          </div>
+        )}
+      </div>
+      {custom && enabled && (
+        <div className="flex flex-col gap-2 px-4 py-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h3 className="font-medium">Upstream</h3>
+            <span className="font-mono text-xs text-fg-2">Urcra/silt · main</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+            {divergence ? (
+              <>
+                <span>
+                  ↑ {divergence.ahead} {divergence.ahead === 1 ? 'commit' : 'commits'} ahead
+                </span>
+                <span>
+                  ↓ {divergence.behind} {divergence.behind === 1 ? 'commit' : 'commits'} behind
+                </span>
+              </>
+            ) : (
+              <span className="text-fg-2">{view.checking ? 'Comparing…' : 'Comparison unavailable'}</span>
+            )}
+            {compare && (
+              <a className="ml-auto underline underline-offset-2" href={compare} target="_blank" rel="noreferrer">
+                View differences
+              </a>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
 
 function BuildCard({ build }: { build: BuildView }) {
   const channel = CHANNEL[build.channel]
@@ -266,24 +333,28 @@ export function UpdatesSettings() {
   const queries = useQueryClient()
   const update = useUpdate()
   const now = useNow(30_000)
-  const [busy, setBusy] = useState<'check' | 'start' | 'restart'>()
+  const [busy, setBusy] = useState<'check' | 'start' | 'restart' | 'source'>()
   const [error, setError] = useState<string>()
   const view = update.data
   const state = updateState(view)
   const branch = view?.build.branch ?? 'main'
   const refresh = () => void queries.invalidateQueries({ queryKey: keys.update })
-  const act = (doing: 'check' | 'start' | 'restart', call: () => Promise<unknown>) => {
+  const act = (doing: 'check' | 'start' | 'restart' | 'source', call: () => Promise<unknown>) => {
     setBusy(doing)
     setError(undefined)
-    call().then(
-      () => {
-        refresh()
-        // The runner takes a moment to write its first state.
-        if (doing === 'start') window.setTimeout(refresh, 600)
-      },
-      (failure: unknown) => setError(message(failure)),
-    )
-    window.setTimeout(() => setBusy(undefined), doing === 'start' ? 1500 : 400)
+    call()
+      .then(
+        () => {
+          refresh()
+          // The runner takes a moment to write its first state.
+          if (doing === 'start') window.setTimeout(refresh, 600)
+        },
+        (failure: unknown) => setError(message(failure)),
+      )
+      .finally(() => {
+        if (doing === 'source') setBusy(undefined)
+      })
+    if (doing !== 'source') window.setTimeout(() => setBusy(undefined), doing === 'start' ? 1500 : 400)
   }
   // The daemon stops part-way and at the end: what it last said stands until the new one answers.
   const restarting = update.isError && view !== undefined && inFlight(view.run)
@@ -306,7 +377,7 @@ export function UpdatesSettings() {
     : view.checked_ms
       ? `checked ${ago(view.checked_ms, now)}${ago(view.checked_ms, now) === 'just now' ? '' : ' ago'}`
       : 'not checked yet'
-  const showCheck = !inFlight(view.run) && availability?.kind !== 'off'
+  const showCheck = !inFlight(view.run) && (availability?.kind !== 'off' || !!view.update_source)
   const run = view.run
   const waitingAgents = run?.outcome.kind === 'waiting' ? run.outcome.agents : 0
   return (
@@ -324,6 +395,11 @@ export function UpdatesSettings() {
         )}
       </div>
       <BuildCard build={view.build} />
+      <UpdateSourceCard
+        view={view}
+        busy={busy !== undefined}
+        change={(enabled) => act('source', () => api.setUpdateBranch(enabled))}
+      />
 
       {state === 'up-to-date' && (
         <div className="flex items-center gap-2 px-0.5 text-sm">
@@ -502,9 +578,14 @@ export function UpdatesSettings() {
         <div className="flex flex-col gap-2.5 rounded-md bg-info-tint px-4 py-3 text-sm">
           <span>
             <span className="font-medium">Updates are off for this build.</span>{' '}
-            <Ticked text={offReason(availability.reason, branch)} />
+            {view.update_source && availability.reason.kind === 'built_off_main' ? (
+              'Enable updates from this branch above.'
+            ) : (
+              <Ticked text={offReason(availability.reason, branch)} />
+            )}
           </span>
-          {view.build.source &&
+          {!view.update_source &&
+            view.build.source &&
             availability.reason.kind !== 'debug_build' &&
             (branch === 'main' || availability.reason.kind === 'built_off_main') && (
               <>

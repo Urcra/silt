@@ -41,6 +41,7 @@ struct Setup {
     clone: PathBuf,
     first: String,
     just: PathBuf,
+    branch: &'static str,
 }
 
 impl Setup {
@@ -69,7 +70,7 @@ impl Setup {
         silt_os::make_executable(&just).expect("chmod");
         let home = root.path().join("home");
         fs::create_dir_all(home.join("claude")).expect("dir");
-        Self { home, upstream, clone, first, just, _root: root }
+        Self { home, upstream, clone, first, just, branch: "main", _root: root }
     }
 
     fn silt(&self, args: &[&str], envs: &[(&str, &str)]) -> Command {
@@ -85,7 +86,7 @@ impl Setup {
             .env("COPILOT_HOME", self.home.join("copilot"))
             .env("SILT_BUILD_SOURCE", &self.clone)
             .env("SILT_BUILD_COMMIT", &self.first)
-            .env("SILT_BUILD_BRANCH", "main")
+            .env("SILT_BUILD_BRANCH", self.branch)
             .env("SILT_BUILD_CHANNEL", "dev")
             .env("SILT_UPDATE_JUST", &self.just)
             .env("SILT_ASK_AGENTS", "0")
@@ -217,6 +218,24 @@ impl Setup {
         let said = String::from_utf8_lossy(&output.stdout).into_owned();
         let (json, status) = said.rsplit_once('\n').expect("a status line");
         (status.to_owned(), serde_json::from_str(json).unwrap_or(serde_json::Value::Null))
+    }
+}
+
+#[test]
+fn settings_can_opt_the_installed_branch_in_and_out() {
+    let mut setup = Setup::new();
+    setup.branch = "personal";
+    git(&setup.clone, &["switch", "-c", "personal", "--track", "origin/main"]);
+    assert!(common::eventually(|| setup.web("GET", "/api/update").1["checking"] == false));
+    for enabled in [true, false] {
+        let (status, body) = setup.web_with("POST", "/api/update/branch", Some(serde_json::json!({ "enabled": enabled })));
+        assert_eq!(status, "200", "{body}");
+        assert!(common::eventually(|| {
+            let view = setup.web("GET", "/api/update").1;
+            view["update_source"]["enabled"] == enabled && view["checking"] == false
+        }));
+        assert_eq!(git(&setup.clone, &["config", "--local", "branch.personal.siltUpdate"]).trim(), enabled.to_string());
+        assert_eq!(git(&setup.clone, &["rev-parse", "--abbrev-ref", "@{upstream}"]).trim(), "origin/main");
     }
 }
 
