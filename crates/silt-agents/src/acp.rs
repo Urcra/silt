@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::conventions::NativeConventions;
 use crate::{
-    Agent, AgentError, CheckedSession, Entry, Found, Launch, LaunchPlan, Mark, Read, Reader, SessionIds, Stateless, Task,
+    Agent, AgentError, CheckedSession, Entry, Found, Launch, LaunchPlan, Mark, Read, Reader, SessionIds, Task,
     TaskKind, TaskStatus,
 };
 
@@ -250,6 +250,34 @@ pub fn usage_detailed(
     record.to_string()
 }
 
+/// What one model call took, as the agent's own log says, for a usage
+/// record that is never a running total; none for another entry.
+pub fn call_usage(entry: &Entry) -> Option<String> {
+    let Entry::Usage { message, input, output, cache_read, cache_write, cache_write_1h, reasoning, model, cost_micros, local } =
+        entry
+    else {
+        return None;
+    };
+    let mut record = json!({
+        "t": "usage", "id": message, "input": input, "output": output, "cache_read": cache_read,
+        "cache_write": cache_write, "cache_write_1h": cache_write_1h, "reasoning": reasoning, "call": true,
+    });
+    if let Some(model) = model {
+        record["model"] = json!(model);
+    }
+    if let Some(cost) = cost_micros {
+        record["cost_micros"] = json!(cost);
+    }
+    if *local {
+        record["local"] = json!(true);
+    }
+    Some(record.to_string())
+}
+
+fn is_call_usage(line: &str) -> bool {
+    line.contains("\"call\"") && serde_json::from_str::<Value>(line).is_ok_and(|record| record["call"] == true)
+}
+
 /// A record of what a subagent did, inside the tool call `parent` that
 /// started it; its entries are that subagent's, named by the call.
 pub fn within(record: &str, parent: &str) -> String {
@@ -443,6 +471,100 @@ pub fn read_line(line: &str) -> Read {
     read
 }
 
+/// Agents whose ACP turn usage is the session's running total so far, which
+/// ACP asks to be the turn's own: Copilot's, still in 1.0.127.
+fn reports_running_totals(agent: &str) -> bool {
+    agent == "github-copilot-cli"
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct UsageTotals {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+}
+
+impl UsageTotals {
+    /// What was spent since `before`; all of `self` when a count went down,
+    /// as when the agent started again and its totals with it.
+    fn since(self, before: Self) -> Self {
+        let rewound = self.input < before.input
+            || self.output < before.output
+            || self.cache_read < before.cache_read
+            || self.cache_write < before.cache_write
+            || self.reasoning < before.reasoning;
+        if rewound {
+            return self;
+        }
+        Self {
+            input: self.input - before.input,
+            output: self.output - before.output,
+            cache_read: self.cache_read - before.cache_read,
+            cache_write: self.cache_write - before.cache_write,
+            reasoning: self.reasoning - before.reasoning,
+        }
+    }
+}
+
+/// Reads [`read_line`]'s records, turning an agent's running usage totals
+/// into each turn's own.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AcpReader {
+    agent: String,
+    totals: Option<UsageTotals>,
+}
+
+impl AcpReader {
+    fn turn_usage(&mut self, entry: &mut Entry) {
+        let Entry::Usage { input, output, cache_read, cache_write, reasoning, .. } = entry else {
+            return;
+        };
+        let reading = UsageTotals {
+            input: *input,
+            output: *output,
+            cache_read: *cache_read,
+            cache_write: *cache_write,
+            reasoning: *reasoning,
+        };
+        let spent = self.totals.map_or(reading, |before| reading.since(before));
+        self.totals = Some(reading);
+        *input = spent.input;
+        *output = spent.output;
+        *cache_read = spent.cache_read;
+        *cache_write = spent.cache_write;
+        *reasoning = spent.reasoning;
+    }
+}
+
+impl Reader for AcpReader {
+    fn push(&mut self, line: &str) -> Read {
+        if let Some((agent, _)) = session_of(line) {
+            self.agent = agent;
+        }
+        let mut read = read_line(line);
+        if reports_running_totals(&self.agent) && !is_call_usage(line) {
+            for entry in &mut read.entries {
+                self.turn_usage(entry);
+            }
+        }
+        read
+    }
+
+    fn remembers(&self) -> bool {
+        reports_running_totals(&self.agent)
+    }
+
+    fn saved(&self) -> Option<Value> {
+        crate::saved_as(self)
+    }
+
+    fn restore(&mut self, saved: Value) -> bool {
+        crate::restore_as(self, saved)
+    }
+}
+
 /// Sessions Silt recorded itself; they continue in the web UI, or in any
 /// agent CLI through translation.
 pub struct Acp;
@@ -465,7 +587,7 @@ impl Agent for Acp {
     }
 
     fn reader(&self) -> Box<dyn Reader> {
-        Box::new(Stateless(read_line))
+        Box::new(AcpReader::default())
     }
 
     fn session_ids(&self) -> SessionIds {
@@ -492,6 +614,65 @@ impl Agent for Acp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turn_inputs(agent: &str, totals: &[u64]) -> Vec<u64> {
+        let mut reader = AcpReader::default();
+        reader.push(&session(agent, "Agent", "native-1"));
+        totals
+            .iter()
+            .enumerate()
+            .flat_map(|(n, total)| reader.push(&usage(&format!("u{n}"), *total, total / 10)).entries)
+            .filter_map(|entry| match entry {
+                Entry::Usage { input, .. } => Some(input),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copilot_s_running_totals_read_as_each_turn_s_own() {
+        assert_eq!(turn_inputs("github-copilot-cli", &[26_513, 54_273, 54_273, 60_000]), [26_513, 27_760, 0, 5_727]);
+        assert_eq!(
+            turn_inputs("github-copilot-cli", &[93_502_277, 9_504_766, 9_600_000]),
+            [93_502_277, 9_504_766, 95_234],
+            "a total that went down started again"
+        );
+        assert_eq!(turn_inputs("antigravity-acp", &[195_390, 162_086]), [195_390, 162_086], "others report turns");
+    }
+
+    #[test]
+    fn a_call_from_the_agent_s_own_log_is_taken_as_it_is() {
+        let mut reader = AcpReader::default();
+        reader.push(&session("github-copilot-cli", "Copilot", "native-1"));
+        reader.push(&usage("u1", 1_000, 10));
+        let call = Entry::Usage {
+            message: "msg_1".into(),
+            input: 4,
+            output: 464,
+            cache_read: 0,
+            cache_write: 23_755,
+            cache_write_1h: 0,
+            reasoning: 58,
+            model: Some("claude-opus-5.5".into()),
+            cost_micros: None,
+            local: false,
+        };
+        let read = reader.push(&call_usage(&call).expect("a usage"));
+        assert_eq!(read.entries, [call]);
+        let read = reader.push(&usage("u2", 1_500, 30));
+        assert!(matches!(read.entries[..], [Entry::Usage { input: 500, .. }]), "the running total reads on past it");
+    }
+
+    #[test]
+    fn a_running_total_reads_on_after_a_restore() {
+        let mut reader = AcpReader::default();
+        reader.push(&session("github-copilot-cli", "Copilot", "native-1"));
+        reader.push(&usage("u1", 1_000, 10));
+        let mut restored = AcpReader::default();
+        assert!(restored.restore(reader.saved().expect("saved")));
+        let read = restored.push(&usage("u2", 1_500, 30));
+        assert!(matches!(read.entries[..], [Entry::Usage { input: 500, output: 20, .. }]));
+    }
 
     #[test]
     fn auto_s_verdict_reads_back_on_its_call() {

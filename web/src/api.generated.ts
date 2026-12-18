@@ -1873,7 +1873,11 @@ plan_usage: boolean,
 /**
  * Fetching the ACP registry's list of agents.
  */
-agent_registry: boolean, };
+agent_registry: boolean, 
+/**
+ * Fetching a list of models' prices, for usage's costs.
+ */
+model_prices: boolean, };
 
 export type MemorySettings = { share: boolean, };
 
@@ -3982,13 +3986,18 @@ output: number,
  */
 reasoning: number, };
 
-export type ModelPrice = { input: number, cache_read?: number | null, cache_write?: number | null, cache_write_1h?: number | null, output: number, input_above_200k?: number | null, cache_read_above_200k?: number | null, cache_write_above_200k?: number | null, cache_write_1h_above_200k?: number | null, output_above_200k?: number | null, };
+export type ModelPrice = { input: number, cache_read?: number | null, cache_write?: number | null, cache_write_1h?: number | null, output: number, 
+/**
+ * Prompt size, in tokens, past which the `*_long_context` rates apply;
+ * 200K when unset.
+ */
+long_context_from?: number | null, input_long_context?: number | null, cache_read_long_context?: number | null, cache_write_long_context?: number | null, cache_write_1h_long_context?: number | null, output_long_context?: number | null, };
 
 export type PriceOverride = { input: number, cache_read?: number | null, cache_write?: number | null, output: number, };
 
 export type PriceOverrides = { overrides: { [key in string]: PriceOverride }, aliases: { [key in string]: string }, };
 
-export type CostSource = "bundled" | "override" | "reported" | "local" | "unpriced";
+export type CostSource = "bundled" | "fetched" | "override" | "reported" | "local" | "unpriced";
 
 export type CostBreakdown = { input: number, cache_read: number, cache_write: number, output: number, total: number, };
 

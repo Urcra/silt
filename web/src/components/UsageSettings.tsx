@@ -72,6 +72,8 @@ function sourceLabel(source: CostSource): string {
   switch (source) {
     case 'bundled':
       return 'Bundled price table'
+    case 'fetched':
+      return 'Fetched price list'
     case 'override':
       return 'Custom price override'
     case 'reported':

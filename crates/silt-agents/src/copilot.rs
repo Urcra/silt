@@ -67,39 +67,17 @@ impl Reader for CopilotReader {
         let parsed = serde_json::from_str::<Value>(line).ok();
         let kind = parsed.as_ref().and_then(|value| value.get("type").and_then(Value::as_str)).unwrap_or_default();
         if let Some(data) = parsed.as_ref().and_then(|value| value.get("data")) {
-            if let Some(model) =
-                data.get("selectedModel").or_else(|| data.get("model")).and_then(Value::as_str).filter(|m| !m.is_empty())
+            if let Some(model) = ["selectedModel", "newModel", "model"]
+                .iter()
+                .find_map(|key| data.get(*key).and_then(Value::as_str))
+                .filter(|m| !m.is_empty())
             {
                 self.model = Some(model.to_owned());
             }
-            if kind == "assistant.usage" {
-                let count = |keys: &[&str]| keys.iter().find_map(|k| data.get(*k).and_then(Value::as_u64)).unwrap_or(0);
-                let raw_in = count(&["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]);
-                let cache_read = count(&["cacheReadTokens", "cache_read_tokens", "cachedInputTokens", "cached_input_tokens"]);
-                let cache_write = count(&["cacheWriteTokens", "cache_write_tokens", "cacheCreationTokens"]);
-                let output = count(&["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
-                let reasoning = count(&["reasoningTokens", "reasoning_tokens", "thinkingTokens"]);
-                let uncached_in = raw_in.saturating_sub(cache_read);
-                if uncached_in + cache_read + cache_write + output > 0 {
-                    self.usage_seq += 1;
-                    let id = data
-                        .get("messageId")
-                        .or_else(|| parsed.as_ref().and_then(|v| v.get("id")))
-                        .and_then(Value::as_str)
-                        .map_or_else(|| format!("copilot-{}", self.usage_seq), str::to_owned);
-                    read.entries.push(Entry::Usage {
-                        message: id,
-                        input: uncached_in,
-                        output: output.max(reasoning),
-                        cache_read,
-                        cache_write,
-                        cache_write_1h: 0,
-                        reasoning,
-                        model: self.model.clone(),
-                        cost_micros: data.get("cost").and_then(Value::as_f64).and_then(crate::entry::usd_to_micros),
-                        local: false,
-                    });
-                }
+            if kind == "session.usage_record" {
+                self.usage_seq += 1;
+                let fallback = format!("copilot-{}", self.usage_seq);
+                read.entries.extend(usage_record(data, self.model.as_deref(), &fallback));
             }
         }
         // A subagent's events neither start nor end the session's turns.
@@ -161,6 +139,37 @@ impl CopilotReader {
             }
         }
     }
+}
+
+/// What one model call took, from a `session.usage_record` event's `data`.
+/// Copilot counts cache reads and writes inside `inputTokens`, and its `cost`
+/// is in premium requests, not dollars.
+pub(crate) fn usage_record(data: &Value, model: Option<&str>, fallback_id: &str) -> Option<Entry> {
+    let usage = data.get("usage")?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = count("cacheReadTokens");
+    let cache_write = count("cacheWriteTokens");
+    let input = count("inputTokens").saturating_sub(cache_read).saturating_sub(cache_write);
+    let output = count("outputTokens");
+    let reasoning = count("reasoningTokens");
+    if input + cache_read + cache_write + output == 0 {
+        return None;
+    }
+    let message =
+        usage.pointer("/accounting/usageId").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(fallback_id);
+    let model = usage.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).or(model);
+    Some(Entry::Usage {
+        message: message.to_owned(),
+        input,
+        output: output.max(reasoning),
+        cache_read,
+        cache_write,
+        cache_write_1h: 0,
+        reasoning,
+        model: model.map(str::to_owned),
+        cost_micros: None,
+        local: false,
+    })
 }
 
 /// The conversation steps and turn marks in one event.
@@ -283,6 +292,21 @@ pub fn compactions(lines: &str) -> Vec<Option<String>> {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.compaction_complete"))
         .filter_map(|event| applied_compaction(event.get("data")?))
+        .collect()
+}
+
+/// What each model call in `lines` of an `events.jsonl` took, which
+/// Copilot's ACP adapter sums up without its cache or its model.
+pub fn usage_of(lines: &str) -> Vec<Entry> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"session.usage_record\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.usage_record"))
+        .filter_map(|event| {
+            let id = event.get("id").and_then(Value::as_str).unwrap_or_default();
+            usage_record(event.get("data")?, None, id)
+        })
         .collect()
 }
 

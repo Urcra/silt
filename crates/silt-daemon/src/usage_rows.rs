@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use crate::core::CoreError;
 
 /// Format version of `usage_rows`; rows written in another format are rebuilt.
-pub(crate) const USAGE_ROWS_FORMAT: i64 = 1;
+pub(crate) const USAGE_ROWS_FORMAT: i64 = 2;
 
 /// Deltas taken in per transaction so SQLite write locks stay brief.
 const BATCH: i64 = 1000;
