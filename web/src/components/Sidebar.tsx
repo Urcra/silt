@@ -652,11 +652,12 @@ function backendLine(backend: Backend, listing: Listing | undefined): { said: st
 
 function kindLine(backend: Backend): { said: string; tone: DotTone } {
   if (backend.kind === 'ssh') {
-    if (backend.state === 'connected') return { said: 'over SSH · connected', tone: 'ok' }
-    if (backend.state === 'connecting') return { said: `over SSH · ${backend.step ?? 'connecting'}…`, tone: 'idle' }
+    const via = backend.viaTailscale ? 'over Tailscale' : 'over SSH'
+    if (backend.state === 'connected') return { said: `${via} · connected`, tone: 'ok' }
+    if (backend.state === 'connecting') return { said: `${via} · ${backend.step ?? 'connecting'}…`, tone: 'idle' }
     if (backend.state === 'failed')
       return { said: `couldn’t connect${backend.reason ? `: ${backend.reason}` : ''}`, tone: 'danger' }
-    return { said: 'over SSH · not connected', tone: 'idle' }
+    return { said: `${via} · not connected`, tone: 'idle' }
   }
   if (backend.kind === 'wsl') return wslLine(backend)
   return { said: 'this computer', tone: 'ok' }

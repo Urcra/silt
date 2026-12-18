@@ -16,6 +16,10 @@ pub struct Machine {
     pub name: String,
     /// `user@host`, `host`, or a `Host` alias from `~/.ssh/config`.
     pub destination: String,
+    /// Optional fallback destination (such as a Tailscale `user@host.ts.net`
+    /// when `destination` is a LAN host, or vice versa). Tried automatically
+    /// when the primary destination can't be reached.
+    pub fallback: Option<String>,
     pub port: Option<u16>,
     /// When the window last showed it, in milliseconds since the epoch.
     pub last_shown: Option<u64>,
@@ -25,6 +29,11 @@ impl Machine {
     /// The host part of the destination, as messages name it.
     pub fn host(&self) -> &str {
         self.destination.rsplit_once('@').map_or(&*self.destination, |(_, host)| host)
+    }
+
+    /// A copy targeting `destination` (used when connecting over the fallback).
+    pub fn via(&self, destination: &str) -> Self {
+        Self { destination: destination.to_owned(), ..self.clone() }
     }
 }
 
@@ -65,6 +74,14 @@ pub fn remembered_machines(text: &str) -> Vec<Machine> {
     for entry in entries {
         let name = entry.get("name").and_then(|name| name.as_str()).filter(|name| is_machine_name(name));
         let destination = entry.get("destination").and_then(|destination| destination.as_str()).filter(|it| is_destination(it));
+        let fallback = match entry.get("fallback") {
+            None | Some(serde_json::Value::Null) => Some(None),
+            Some(value) => value
+                .as_str()
+                .map(str::trim)
+                .filter(|it| it.is_empty() || is_destination(it))
+                .map(|it| (!it.is_empty()).then(|| it.to_owned())),
+        };
         let port = match entry.get("port") {
             None | Some(serde_json::Value::Null) => Some(None),
             Some(port) => port
@@ -74,10 +91,11 @@ pub fn remembered_machines(text: &str) -> Vec<Machine> {
                 .map(|port| Some(u16::try_from(port).expect("ports fit"))),
         };
         let last_shown = entry.get("last_shown").and_then(serde_json::Value::as_u64);
-        if let (Some(name), Some(destination), Some(port)) = (name, destination, port)
+        if let (Some(name), Some(destination), Some(fallback), Some(port)) = (name, destination, fallback, port)
             && !machines.iter().any(|machine| machine.name == name)
         {
-            machines.push(Machine { name: name.to_owned(), destination: destination.to_owned(), port, last_shown });
+            let fallback = fallback.filter(|alt| alt != destination);
+            machines.push(Machine { name: name.to_owned(), destination: destination.to_owned(), fallback, port, last_shown });
         }
     }
     machines
@@ -88,6 +106,9 @@ pub fn remember_machines(machines: &[Machine]) -> String {
         .iter()
         .map(|machine| {
             let mut entry = serde_json::json!({ "name": machine.name, "destination": machine.destination });
+            if let Some(fallback) = &machine.fallback {
+                entry["fallback"] = fallback.clone().into();
+            }
             if let Some(port) = machine.port {
                 entry["port"] = port.into();
             }
@@ -124,6 +145,13 @@ pub enum Edit {
         machine: Machine,
         add: bool,
     },
+    /// Refreshes Tailscale peer discovery.
+    Discover,
+    /// Reconnects `name` using its primary or fallback destination.
+    SwitchRoute {
+        name: String,
+        use_fallback: bool,
+    },
 }
 
 /// The edit a link asks for, if it's one and its fields pass the checks.
@@ -138,12 +166,17 @@ pub fn edit_of(link: &Url) -> Option<Edit> {
             None => None,
             Some(port) => Some(port.parse::<u16>().ok().filter(|port| is_port(u32::from(*port)))?),
         };
-        Some(Machine {
-            name: name()?,
-            destination: field("destination").filter(|it| is_destination(it))?,
-            port,
-            last_shown: None,
-        })
+        let destination = field("destination").filter(|it| is_destination(it))?;
+        let fallback = match field("fallback").filter(|it| !it.is_empty()) {
+            None => None,
+            Some(alt) => {
+                if !is_destination(&alt) || alt == destination {
+                    return None;
+                }
+                Some(alt)
+            }
+        };
+        Some(Machine { name: name()?, destination, fallback, port, last_shown: None })
     };
     match link.path() {
         "/add" => machine().map(Edit::Add),
@@ -152,6 +185,15 @@ pub fn edit_of(link: &Url) -> Option<Edit> {
         "/test" => Some(Edit::Test { machine: machine()?, add: field("add").as_deref() == Some("1") }),
         "/disconnect" => name().map(Edit::Disconnect),
         "/install" => Some(Edit::Install { machine: machine()?, add: field("add").as_deref() == Some("1") }),
+        "/discover" => Some(Edit::Discover),
+        "/switch-route" => {
+            let use_fallback = match field("route").as_deref() {
+                Some("fallback") => true,
+                Some("primary") => false,
+                _ => return None,
+            };
+            Some(Edit::SwitchRoute { name: name()?, use_fallback })
+        }
         _ => None,
     }
 }
@@ -551,6 +593,7 @@ impl TestReport {
         serde_json::json!({
             "name": self.machine.name,
             "destination": self.machine.destination,
+            "fallback": self.machine.fallback,
             "port": self.machine.port,
             "action": self.action,
             "steps": steps,
@@ -570,6 +613,8 @@ pub enum Failure {
     ChangedHost,
     /// No key or agent signed in.
     SignIn,
+    /// Tailscale SSH check mode requires interactive browser authentication.
+    TailscaleCheck,
     /// It can't be reached, with ssh's reason.
     Unreachable(String),
     /// There's no `ssh` here.
@@ -597,6 +642,8 @@ pub fn failure_of(stderr: &str, code: Option<i32>) -> Failure {
     }
     if has("REMOTE HOST IDENTIFICATION HAS CHANGED") || has("Host key for") && has("has changed") {
         Failure::ChangedHost
+    } else if has("tailscale.com/a/") || (has("Tailscale SSH") && (has("check") || has("authenticate"))) {
+        Failure::TailscaleCheck
     } else if has("Host key verification failed") || has("No ") && has("host key is known") {
         Failure::UnknownHost
     } else if has("Permission denied") || has("Too many authentication failures") {
@@ -642,6 +689,9 @@ impl Failure {
             Self::SignIn => format!(
                 "`{host}` refused the sign-in: none of your keys was accepted, and Silt can't type a password. Add one with `ssh-copy-id {destination}`, then retry."
             ),
+            Self::TailscaleCheck => format!(
+                "Tailscale SSH requires an interactive check on `{host}`. Run `{ssh}` once in a terminal to complete it, then retry."
+            ),
             Self::Unreachable(reason) => {
                 format!("Couldn't reach `{host}`: {}. Check it's on and reachable from here, then retry.", reason.to_lowercase())
             }
@@ -671,7 +721,7 @@ mod tests {
     use super::*;
 
     fn vps() -> Machine {
-        Machine { name: "vps".into(), destination: "me@vps.example.com".into(), port: None, last_shown: None }
+        Machine { name: "vps".into(), destination: "me@vps.example.com".into(), fallback: None, port: None, last_shown: None }
     }
 
     fn link(text: &str) -> Url {
@@ -697,27 +747,43 @@ mod tests {
 
     #[test]
     fn machines_are_remembered_and_what_doesn_t_pass_is_dropped() {
-        let machines =
-            [vps(), Machine { name: "gpu".into(), destination: "gpu-box".into(), port: Some(2222), last_shown: Some(7) }];
+        let machines = [
+            vps(),
+            Machine {
+                name: "gpu".into(),
+                destination: "gpu-box".into(),
+                fallback: Some("me@gpu-box.tail1234.ts.net".into()),
+                port: Some(2222),
+                last_shown: Some(7),
+            },
+        ];
         assert_eq!(remembered_machines(&remember_machines(&machines)), machines);
         let edited = r#"[{"name": "vps", "destination": "vps"}, {"name": "vps", "destination": "other"},
             {"name": "x", "destination": "-oProxyCommand=y"}, {"name": "y", "destination": "y", "port": 0}, "z"]"#;
         assert_eq!(
             remembered_machines(edited),
-            [Machine { name: "vps".into(), destination: "vps".into(), port: None, last_shown: None }]
+            [Machine { name: "vps".into(), destination: "vps".into(), fallback: None, port: None, last_shown: None }]
         );
         assert!(remembered_machines("not json").is_empty());
     }
 
     #[test]
     fn links_edit_machines_only_with_fields_that_pass() {
-        let gpu = Machine { name: "home gpu".into(), destination: "gpu-box".into(), port: Some(2222), last_shown: None };
+        let gpu = Machine {
+            name: "home gpu".into(),
+            destination: "gpu-box".into(),
+            fallback: Some("me@gpu.tail1234.ts.net".into()),
+            port: Some(2222),
+            last_shown: None,
+        };
         assert_eq!(
-            edit_of(&link("silt://machines/add?name=home%20gpu&destination=gpu-box&port=2222")),
+            edit_of(&link("silt://machines/add?name=home%20gpu&destination=gpu-box&fallback=me@gpu.tail1234.ts.net&port=2222")),
             Some(Edit::Add(gpu.clone()))
         );
         assert_eq!(
-            edit_of(&link("silt://machines/change?was=gpu&name=home%20gpu&destination=gpu-box&port=2222")),
+            edit_of(&link(
+                "silt://machines/change?was=gpu&name=home%20gpu&destination=gpu-box&fallback=me@gpu.tail1234.ts.net&port=2222"
+            )),
             Some(Edit::Change { was: "gpu".into(), machine: gpu.clone() })
         );
         assert_eq!(
@@ -726,15 +792,27 @@ mod tests {
         );
         assert_eq!(edit_of(&link("silt://machines/remove?name=vps")), Some(Edit::Remove("vps".into())));
         assert_eq!(edit_of(&link("silt://machines/disconnect?name=vps")), Some(Edit::Disconnect("vps".into())));
+        assert_eq!(edit_of(&link("silt://machines/discover")), Some(Edit::Discover));
+        assert_eq!(
+            edit_of(&link("silt://machines/switch-route?name=vps&route=fallback")),
+            Some(Edit::SwitchRoute { name: "vps".into(), use_fallback: true })
+        );
+        assert_eq!(
+            edit_of(&link("silt://machines/switch-route?name=vps&route=primary")),
+            Some(Edit::SwitchRoute { name: "vps".into(), use_fallback: false })
+        );
         assert_eq!(
             edit_of(&link("silt://machines/install?name=vps&destination=me@vps.example.com&add=1")),
             Some(Edit::Install { machine: vps(), add: true })
         );
         for wrong in [
             "silt://machines/add?name=vps&destination=-oProxyCommand=x",
+            "silt://machines/add?name=vps&destination=vps&fallback=-oProxyCommand=x",
+            "silt://machines/add?name=vps&destination=vps&fallback=vps",
             "silt://machines/add?name=vps&destination=vps&port=0",
             "silt://machines/add?name=vps&destination=vps&port=x",
             "silt://machines/add?destination=vps",
+            "silt://machines/switch-route?name=vps&route=other",
             "silt://machines/launch?name=vps",
             "silt://open/add?name=vps&destination=vps",
             "https://machines/add?name=vps&destination=vps",
@@ -861,6 +939,8 @@ mod tests {
             Failure::ChangedHost
         );
         assert_eq!(failure("me@vps: Permission denied (publickey).\n"), Failure::SignIn);
+        assert_eq!(failure("To authenticate, visit: https://login.tailscale.com/a/abc123\n"), Failure::TailscaleCheck);
+        assert!(Failure::TailscaleCheck.explain(&vps()).contains("Tailscale SSH requires an interactive check"));
         assert_eq!(
             failure("ssh: connect to host vps port 22: Connection refused\n"),
             Failure::Unreachable("Connection refused".into())

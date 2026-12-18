@@ -14,6 +14,15 @@ Open **Settings › Machines**, or pick **Add a machine** in the machine menu at
 
 Each machine's row shows whether it's connected, and its menu edits it, tests the connection, disconnects it or removes it from the list. The list is kept in `machines.json` in the app's data folder.
 
+### Tailscale peers and LAN ↔ Tailscale fallback
+When Tailscale is running on this computer, **Add a machine** lists SSH-capable machines on your tailnet automatically (with online status and a **Tailscale SSH** badge where enabled). Click **Use** to fill the machine's name and `*.ts.net` address in one click, or **Use as fallback** to pair it with a local LAN address.
+
+If you give a machine a **Fallback** destination (for example, `me@workstation.local` as the main destination and `me@workstation.tail1234.ts.net` as the fallback):
+- When the main destination can't be reached (such as when you leave home Wi-Fi), Silt tries the fallback automatically.
+- While connected over Tailscale, the machine's row and sidebar menu mark it as **Tailscale** / `over Tailscale`.
+- Use **Switch to …** in the machine's menu to switch manually between its main and fallback destinations at any time.
+- If a peer uses Tailscale SSH check mode, Silt tells you to run `ssh <destination>` once in a terminal to complete the browser check, then retry.
+
 ## Switch to it
 Pick it in the machine menu at the bottom of the sidebar, or **Open** on its row. The app connects only then, not at launch, so a machine that's off doesn't slow the app down. While it connects, the sidebar says so and the window stays where it is; if it can't, the window stays and says why. If it was the last machine shown, the app connects to it at the next launch while the window shows This computer, and you pick it once it's connected.
 

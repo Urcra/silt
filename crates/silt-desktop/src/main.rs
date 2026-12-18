@@ -20,6 +20,7 @@ mod microphone;
 mod pages;
 mod remembered;
 mod ssh;
+mod tailscale;
 mod theme;
 mod timeline;
 mod wsl;
@@ -120,6 +121,8 @@ struct State {
     pages: Mutex<Pages>,
     /// What each page is built with, once the window is.
     setup: OnceLock<PageSetup>,
+    /// Discovered Tailscale peers on this computer's tailnet, refreshed in the background.
+    tailscale_peers: Mutex<Vec<tailscale::TailscalePeer>>,
     /// Whether the loop that keeps the window's UI was started.
     keeping: AtomicBool,
     /// How far pages are zoomed, as text and layout last set it (ADR 0107).
@@ -162,6 +165,7 @@ impl State {
             failing: Arc::default(),
             pages: Mutex::new(Pages::start(FIRST_PAGE)),
             setup: OnceLock::new(),
+            tailscale_peers: Mutex::default(),
             keeping: AtomicBool::new(false),
             zoom: Mutex::default(),
             // Where kept pages misbehave without failing, `SILT_DESKTOP_ONE_PAGE=1` keeps one (ADR 0198).
@@ -274,6 +278,29 @@ impl State {
             let _ = window.eval(format!(
                 "window.__siltBackends = {}; window.dispatchEvent(new CustomEvent('silt-backends'));",
                 self.list()
+            ));
+        }
+    }
+
+    fn tell_switch_failed(&self, backend: &Backend, reason: &str) {
+        if let Some(window) = self.page() {
+            let failed = serde_json::json!({
+                "id": backend.id(),
+                "label": backend.label(),
+                "reason": reason,
+            });
+            let _ = window.eval(format!("window.dispatchEvent(new CustomEvent('silt-backend-failed', {{ detail: {failed} }}));"));
+        }
+    }
+
+    /// Refreshes Tailscale peers off the UI thread and pushes them to the page.
+    fn refresh_tailscale_peers(&self) {
+        let peers = tailscale::discover_peers();
+        let json = tailscale::peers_json(&peers);
+        *self.tailscale_peers.lock().expect("lock") = peers;
+        if let Some(window) = self.page() {
+            let _ = window.eval(format!(
+                "window.__siltTailscalePeers = {json}; window.dispatchEvent(new CustomEvent('silt-tailscale-peers'));"
             ));
         }
     }
@@ -396,6 +423,8 @@ fn main() {
                 timeline::write_to(local_dir);
             }
             let _ = state.remembered.set(remembered::Remembered::load(local_dir.map(|dir| dir.join(remembered::FILE))));
+            let discovering = state.clone();
+            std::thread::spawn(move || discovering.refresh_tailscale_peers());
             timeline::mark("Tauri set up");
             if let Some(file) = dir.as_ref().map(|dir| dir.join(elsewhere::VIEW)) {
                 *state.view.lock().expect("lock") = fs::read_to_string(&file).map(|text| View::parse(&text)).unwrap_or_default();
@@ -552,8 +581,9 @@ fn link_in(args: impl IntoIterator<Item = String>, known: &[Backend]) -> Option<
 /// window's own, and of this app.
 fn desktop_script(state: &State) -> String {
     let view = state.view.lock().expect("lock").for_page();
+    let peers = tailscale::peers_json(&state.tailscale_peers.lock().expect("lock"));
     format!(
-        "window.__siltBackends = {}; window.__siltDesktop = {};",
+        "window.__siltBackends = {}; window.__siltTailscalePeers = {peers}; window.__siltDesktop = {};",
         state.list(),
         serde_json::json!({
             "commit": env!("SILT_BUILD_COMMIT"),
@@ -931,6 +961,17 @@ fn edit_machines(state: &State, edit: Edit) {
         }
         Edit::Test { machine, add } => machines.test(&machine, add),
         Edit::Install { machine, add } => machines.install(&machine, add),
+        Edit::Discover => {
+            state.refresh_tailscale_peers();
+            return;
+        }
+        Edit::SwitchRoute { name, use_fallback } => {
+            let backend = Backend::Ssh(name.clone());
+            state.let_go_of(&backend);
+            if let Err(reason) = machines.switch_route(&name, use_fallback) {
+                state.tell_switch_failed(&backend, &reason);
+            }
+        }
     }
     state.tell();
 }

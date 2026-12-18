@@ -9,21 +9,25 @@ import {
   type Mark,
   type MachineTest,
   type SwitchFailure,
+  type TailscalePeer,
   type TestStep,
   addMachine,
   changeMachine,
   disconnectMachine,
+  discoverTailscalePeers,
   installSilt,
   removeMachine,
   setMachineColour,
   setMachinesList,
   setMark,
   switchBackend,
+  switchMachineRoute,
   testMachine,
   useBackends,
   useMachineTest,
   useMachinesView,
   useSwitchFailed,
+  useTailscalePeers,
 } from '../desktop'
 import { colourOf, machineName } from '../elsewhere'
 import { useNow } from '../now'
@@ -203,7 +207,15 @@ function MachineRow({
 }) {
   const now = useNow()
   const [report, setReport] = useMachineTest()
-  const fields: MachineFields = { name: machine.label, destination: machine.destination ?? '', port: machine.port }
+  const fields: MachineFields = {
+    name: machine.label,
+    destination: machine.destination ?? '',
+    ...(machine.fallback ? { fallback: machine.fallback } : {}),
+    port: machine.port,
+  }
+  const usingFallback = Boolean(machine.fallback && machine.activeDestination === machine.fallback)
+  const shownDestination = machine.activeDestination ?? machine.destination
+  const otherDestination = usingFallback ? machine.destination : machine.fallback
   const alias = machine.destination && !machine.destination.includes('@') && !machine.destination.includes('.')
   const install = report?.action === 'install' && report.name === machine.label ? report : undefined
   const verb = machine.canInstall ? 'installing' : 'updating'
@@ -228,9 +240,11 @@ function MachineRow({
             ? joined([
                 machine.version && `silt ${machine.version}`,
                 !shown && machine.since && `connected ${agoWithSuffix(machine.since, now)}`,
+                machine.fallback && (usingFallback ? `via fallback (${machine.fallback})` : `fallback ${machine.fallback}`),
               ])
             : joined([
                 machine.lastShown ? `Last shown ${agoWithSuffix(machine.lastShown, now)}` : 'Not shown yet',
+                machine.fallback && `fallback ${machine.fallback}`,
                 alias && (
                   <>
                     a <code className="font-mono">Host</code> in <code className="font-mono">~/.ssh/config</code>
@@ -242,8 +256,9 @@ function MachineRow({
     <Row
       name={machine.label}
       icon="terminal"
-      destination={machine.destination}
+      destination={shownDestination}
       port={machine.port}
+      tag={machine.viaTailscale ? 'Tailscale' : undefined}
       status={<Status backend={machine} shown={shown} installing={machine.installing ? `${verb}…` : undefined} />}
       colour={<ColourPicker backend={machine} />}
       meta={meta}
@@ -261,6 +276,14 @@ function MachineRow({
               items={[
                 { label: 'Edit…', onSelect: onEdit },
                 { label: 'Test the connection', onSelect: () => testMachine(fields, false) },
+                ...(otherDestination
+                  ? [
+                      {
+                        label: `Switch to ${otherDestination}`,
+                        onSelect: () => switchMachineRoute(machine.label, usingFallback ? 'primary' : 'fallback'),
+                      },
+                    ]
+                  : []),
                 ...(offered ? [{ label: 'Update Silt there', onSelect: () => installSilt(fields, false) }] : []),
                 { label: 'Disconnect', onSelect: () => disconnectMachine(machine.label), disabled: !live },
                 { label: 'Remove from this list', onSelect: () => removeMachine(machine.label), danger: true },
@@ -385,17 +408,87 @@ function Field({ id, label, hint, children }: { id: string; label: string; hint:
   )
 }
 
+/** Discovered Tailscale peers offered in Add/Edit machine so you can fill either destination in one click. */
+function TailscalePeers({
+  peers,
+  hasDestination,
+  disabled,
+  onPick,
+  onFallback,
+}: {
+  peers: TailscalePeer[]
+  hasDestination: boolean
+  disabled: boolean
+  onPick: (peer: TailscalePeer) => void
+  onFallback: (peer: TailscalePeer) => void
+}) {
+  if (peers.length === 0) return null
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-line-subtle bg-surface-1 p-3">
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase">On your Tailscale network</span>
+        <Button size="sm" variant="ghost" className="ml-auto" disabled={disabled} onClick={() => discoverTailscalePeers()}>
+          Refresh
+        </Button>
+      </div>
+      <ul aria-label="Tailscale peers" className="flex flex-col gap-1.5">
+        {peers.map((peer) => (
+          <li key={peer.destination} className="flex flex-wrap items-center gap-2 text-xs">
+            <Dot tone={peer.online ? 'ok' : 'idle'} />
+            <span className="font-medium text-fg-1">{peer.name}</span>
+            <code className="font-mono text-2xs text-fg-2">{peer.destination}</code>
+            {peer.os && <span className="text-2xs text-fg-3">{peer.os}</span>}
+            {peer.tailscaleSsh && (
+              <span className="inline-flex items-center rounded-sm bg-surface-2 px-1.5 font-mono text-label text-fg-2">
+                Tailscale SSH
+              </span>
+            )}
+            <span className="ml-auto inline-flex gap-1.5">
+              <Button size="sm" variant="secondary" disabled={disabled} onClick={() => onPick(peer)}>
+                Use
+              </Button>
+              {hasDestination && (
+                <Button size="sm" variant="ghost" disabled={disabled} onClick={() => onFallback(peer)}>
+                  Use as fallback
+                </Button>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 /** Adding a machine tests it first, step by step; editing one only saves it. */
-function MachineForm({ editing, taken, onDone }: { editing?: Backend; taken: string[]; onDone: () => void }) {
+function MachineForm({
+  editing,
+  taken,
+  knownDestinations,
+  onDone,
+}: {
+  editing?: Backend
+  taken: string[]
+  knownDestinations: string[]
+  onDone: () => void
+}) {
   const [form, setForm] = useState({
     name: editing?.label ?? '',
     destination: editing?.destination ?? '',
+    fallback: editing?.fallback ?? '',
     port: editing?.port ? String(editing.port) : '',
   })
   const [touched, setTouched] = useState(false)
   const [testing, setTesting] = useState(false)
   const [action, setAction] = useState<'test' | 'install'>('test')
   const [report, setReport] = useMachineTest()
+  const peers = useTailscalePeers()
+  useEffect(() => {
+    discoverTailscalePeers()
+  }, [])
+  const suggestedPeers = editing
+    ? peers
+    : peers.filter((peer) => !knownDestinations.includes(peer.destination) && (!peer.ip || !knownDestinations.includes(peer.ip)))
   const test = testing && report?.name === form.name && (report.action ?? 'test') === action ? report : undefined
   const added = test?.done && test.ok
   useEffect(() => {
@@ -409,6 +502,23 @@ function MachineForm({ editing, taken, onDone }: { editing?: Backend; taken: str
     setForm({ ...form, [field]: event.target.value })
     setTesting(false)
     // Only the Install button installs: Enter after an edit tests again.
+    setAction('test')
+  }
+  const pickPeer = (peer: TailscalePeer) => {
+    setForm((current) => ({
+      ...current,
+      name: current.name || peer.name,
+      destination: peer.destination,
+    }))
+    setTesting(false)
+    setAction('test')
+  }
+  const pickFallback = (peer: TailscalePeer) => {
+    setForm((current) => ({
+      ...current,
+      fallback: peer.destination,
+    }))
+    setTesting(false)
     setAction('test')
   }
   const start = (next: 'test' | 'install' = 'test') => {
@@ -430,6 +540,13 @@ function MachineForm({ editing, taken, onDone }: { editing?: Backend; taken: str
   return (
     <section aria-label={title} className="flex flex-col gap-3 rounded-md border border-line bg-elevated p-4">
       <h2 className="text-sm font-medium">{title}</h2>
+      <TailscalePeers
+        peers={suggestedPeers}
+        hasDestination={form.destination.trim() !== ''}
+        disabled={running}
+        onPick={pickPeer}
+        onFallback={pickFallback}
+      />
       <form
         className="grid grid-cols-[110px_minmax(0,1fr)] items-center gap-x-3 gap-y-2.5"
         onSubmit={(event) => {
@@ -467,6 +584,23 @@ function MachineForm({ editing, taken, onDone }: { editing?: Backend; taken: str
             spellCheck={false}
             value={form.destination}
             onChange={set('destination')}
+            disabled={running}
+          />
+        </Field>
+        <Field
+          id="machine-fallback"
+          label="Fallback"
+          hint="Optional: e.g. Tailscale address tried automatically if the main destination can’t be reached"
+        >
+          <Input
+            id="machine-fallback"
+            className="w-72 max-md:w-full"
+            placeholder="user@host.tailnet.ts.net"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            value={form.fallback}
+            onChange={set('fallback')}
             disabled={running}
           />
         </Field>
@@ -617,7 +751,13 @@ export function MachinesSettings() {
         ))}
       </div>
       {form ? (
-        <MachineForm key={form.editing?.id ?? 'new'} editing={form.editing} taken={taken} onDone={close} />
+        <MachineForm
+          key={form.editing?.id ?? 'new'}
+          editing={form.editing}
+          taken={taken}
+          knownDestinations={machines.flatMap((m) => [m.destination, m.fallback].filter((d): d is string => Boolean(d)))}
+          onDone={close}
+        />
       ) : (
         !remote &&
         machines.length === 0 && (

@@ -9,6 +9,12 @@ export interface Backend {
   kind?: 'native' | 'wsl' | 'ssh'
   /** A machine's `user@host`, or a `Host` from `~/.ssh/config`. */
   destination?: string
+  /** Optional fallback destination (e.g. Tailscale `user@host.ts.net`), tried when the primary is unreachable. */
+  fallback?: string | null
+  /** Which destination the active SSH tunnel connected over. */
+  activeDestination?: string | null
+  /** Whether this machine is connected (or configured) over Tailscale. */
+  viaTailscale?: boolean
   port?: number | null
   state?: 'idle' | 'connecting' | 'connected' | 'failed'
   /** Why it couldn't connect, when `state` is failed. */
@@ -60,7 +66,19 @@ export interface Listing {
 export interface MachineFields {
   name: string
   destination: string
+  fallback?: string | null
   port?: number | null
+}
+
+/** Another computer discovered on the person's Tailscale network. */
+export interface TailscalePeer {
+  name: string
+  dnsName?: string | null
+  ip?: string | null
+  destination: string
+  os?: string | null
+  online: boolean
+  tailscaleSsh: boolean
 }
 
 /** One step of testing a machine, as the desktop app reports it. */
@@ -91,6 +109,8 @@ declare global {
     /** Set by the desktop app's window: where it can show Silt from, sent again as that changes. */
     __siltBackends?: Backend[]
     __siltBackend?: string
+    /** Set by the desktop app's window: SSH-capable peers on this computer's Tailscale network. */
+    __siltTailscalePeers?: TailscalePeer[]
     /**
      * Set by the desktop app's window: the commit it was built from (ADR 0100), the key its machines links carry, how
      * threads are listed (ADR 0136), and whether it hands over files pasted or dropped from a file manager (ADR 0141).
@@ -224,6 +244,17 @@ export function useSwitchFailed(heard: (failure: SwitchFailure) => void) {
   useEvent('silt-backend-failed', heard)
 }
 
+/** SSH-capable peers discovered on the person's Tailscale network, or none outside the desktop app. */
+export function useTailscalePeers(): TailscalePeer[] {
+  const [peers, setPeers] = useState<TailscalePeer[]>(() => window.__siltTailscalePeers ?? [])
+  useEffect(() => {
+    const updated = () => setPeers(window.__siltTailscalePeers ?? [])
+    window.addEventListener('silt-tailscale-peers', updated)
+    return () => window.removeEventListener('silt-tailscale-peers', updated)
+  }, [])
+  return peers
+}
+
 /** The latest report of testing a machine, as its steps go by. */
 export function useMachineTest(): [MachineTest | undefined, (test: MachineTest | undefined) => void] {
   const [test, setTest] = useState<MachineTest>()
@@ -233,7 +264,7 @@ export function useMachineTest(): [MachineTest | undefined, (test: MachineTest |
 
 /** The link asking the desktop app to change its machines; it carries the window's key, so another page's can't (ADR 0108). */
 export function machinesLink(
-  action: 'add' | 'change' | 'remove' | 'test' | 'install' | 'disconnect',
+  action: 'add' | 'change' | 'remove' | 'test' | 'install' | 'disconnect' | 'discover' | 'switch-route',
   fields: Record<string, string | number | null | undefined>,
   key: string | undefined = window.__siltDesktop?.key,
 ): string {
@@ -245,7 +276,20 @@ export function machinesLink(
   return `silt://machines/${action}?${query}`
 }
 
-const asFields = (machine: MachineFields) => ({ name: machine.name, destination: machine.destination, port: machine.port })
+const asFields = (machine: MachineFields) => ({
+  name: machine.name,
+  destination: machine.destination,
+  fallback: machine.fallback,
+  port: machine.port,
+})
+
+export function discoverTailscalePeers() {
+  tellWindow(machinesLink('discover', {}))
+}
+
+export function switchMachineRoute(name: string, route: 'primary' | 'fallback') {
+  tellWindow(machinesLink('switch-route', { name, route }))
+}
 
 export function addMachine(machine: MachineFields) {
   tellWindow(machinesLink('add', asFields(machine)))
