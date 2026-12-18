@@ -5,11 +5,9 @@ import { keys, message } from '../query'
 import { agentKey } from '../rules'
 import { hosted } from '../served'
 import { agoWithSuffix, resetsAt } from '../time'
+import { READS_PLAN_USAGE } from '../usageFormat'
 import { Icon, Popover, cx } from '../ui'
 import { GHOST_CHIP } from './ChipSelect'
-
-/** Agents whose plan usage Silt reads, by `agentKey`; others aren't asked. */
-const READ = ['claude', 'codex', 'qudiks', 'copilot', 'agy']
 
 /** How full a limit is, as a colour: ok, then a warning from 75 %, then danger from 90 %. */
 function tone(percent: number): string {
@@ -120,30 +118,31 @@ export function UsagePanel({
  * How much of its plan the agent has used, as a ring in the composer's row that fills with the fullest limit;
  * opened, each limit with when it resets (ADR 0095). Nothing shows where the agent has no plan limits to read.
  */
-export function UsageRing({ agent, thread }: { agent: string; thread?: string }) {
+export function UsageRing({ agent, thread, account }: { agent: string; thread?: string; account?: string }) {
   const now = useNow()
   const queries = useQueryClient()
   const usage = useQuery({
-    queryKey: keys.usage(agent, thread),
-    queryFn: () => api.usage(agent, thread),
-    enabled: READ.includes(agentKey(agent)) && !hosted(),
+    queryKey: keys.usage(agent, thread, account),
+    queryFn: () => (account ? api.usage(agent, thread, { account }) : api.usage(agent, thread)),
+    enabled: READS_PLAN_USAGE.includes(agentKey(agent)) && !hosted(),
     // The daemon keeps an answer a minute, so this asks the provider at most that often.
     refetchInterval: (query) => (query.state.data ? 60_000 : false),
   })
   const refresh = useMutation({
-    mutationFn: async (target: { agent: string; thread?: string }) => {
-      const fresh = await api.usage(target.agent, target.thread, { refresh: true })
+    mutationFn: async (target: { agent: string; thread?: string; account?: string }) => {
+      const fresh = await api.usage(target.agent, target.thread, { refresh: true, account: target.account })
       if (fresh.limits.length === 0) throw new Error(fresh.unavailable ?? "Couldn't refresh plan usage.")
       return fresh
     },
     onSuccess: (fresh, target) => {
-      queries.setQueryData(keys.usage(target.agent, target.thread), fresh)
+      queries.setQueryData(keys.usage(target.agent, target.thread, target.account), fresh)
     },
   })
   const data = usage.data
   if (!data || data.limits.length === 0) return null
   const fullest = Math.max(...data.limits.map((limit) => limit.used_percent))
-  const sameTarget = refresh.variables?.agent === agent && refresh.variables?.thread === thread
+  const sameTarget =
+    refresh.variables?.agent === agent && refresh.variables?.thread === thread && refresh.variables?.account === account
   const refreshError = sameTarget && refresh.isError && usage.dataUpdatedAt <= refresh.submittedAt ? message(refresh.error) : null
   return (
     <Popover
@@ -161,7 +160,7 @@ export function UsageRing({ agent, thread }: { agent: string; thread?: string })
       <UsagePanel
         usage={data}
         now={now}
-        onRefresh={() => refresh.mutate({ agent, thread })}
+        onRefresh={() => refresh.mutate({ agent, thread, account })}
         refreshing={sameTarget && refresh.isPending}
         refreshError={refreshError}
       />

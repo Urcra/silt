@@ -382,6 +382,11 @@ fn api_routes() -> Router<Web> {
         .route("/api/models/{id}", delete(model_remove))
         .route("/api/threads/{id}/erase", post(thread_erase))
         .route("/api/workspaces", get(workspaces).put(set_workspaces))
+        .route("/api/accounts", get(accounts).put(set_accounts))
+        .route("/api/accounts/{agent}/{name}/key", axum::routing::put(set_account_key))
+        .route("/api/accounts/{agent}/{name}/sign-in", post(account_sign_in))
+        .route("/api/accounts/{agent}/{name}/sign-in/code", post(account_sign_in_code))
+        .route("/api/accounts/{agent}/{name}/sign-in/cancel", post(account_sign_in_cancel))
         .route("/api/credentials", get(credentials))
         .route("/api/design-systems", get(design_systems))
         .route("/api/design-systems/catalog", get(design_catalog))
@@ -2711,10 +2716,12 @@ struct UsageQuery {
     thread: Option<String>,
     #[serde(default)]
     refresh: bool,
+    #[serde(default)]
+    account: Option<String>,
 }
 
 async fn agent_usage(State(web): State<Web>, Path(agent): Path<String>, Query(query): Query<UsageQuery>) -> HttpResponse {
-    ask(&web, Request::AgentUsage { agent, thread: query.thread, refresh: query.refresh }).await
+    ask(&web, Request::AgentUsage { agent, thread: query.thread, refresh: query.refresh, account: query.account }).await
 }
 
 fn default_true() -> bool {
@@ -2900,6 +2907,58 @@ async fn set_chat_settings(State(web): State<Web>, Json(settings): Json<crate::p
 
 async fn workspaces(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::Workspaces).await
+}
+
+async fn accounts(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::Accounts).await
+}
+
+async fn set_accounts(State(web): State<Web>, Json(accounts): Json<silt_workspace::Accounts>) -> HttpResponse {
+    ask(&web, Request::SetAccounts { accounts }).await
+}
+
+#[derive(Deserialize)]
+struct AccountKeyBody {
+    secret: Option<String>,
+}
+
+async fn set_account_key(
+    State(web): State<Web>,
+    Path((agent, name)): Path<(String, String)>,
+    Json(body): Json<AccountKeyBody>,
+) -> HttpResponse {
+    ask(&web, Request::SetAccountKey { account: format!("{agent}:{name}"), secret: body.secret }).await
+}
+
+#[derive(Deserialize)]
+struct AccountSignInBody {
+    #[serde(default)]
+    method: Option<String>,
+}
+
+async fn account_sign_in(
+    State(web): State<Web>,
+    Path((agent, name)): Path<(String, String)>,
+    Json(body): Json<AccountSignInBody>,
+) -> HttpResponse {
+    ask(&web, Request::AccountSignIn { account: format!("{agent}:{name}"), method: body.method }).await
+}
+
+#[derive(Deserialize)]
+struct AccountCodeBody {
+    code: String,
+}
+
+async fn account_sign_in_code(
+    State(web): State<Web>,
+    Path((agent, name)): Path<(String, String)>,
+    Json(body): Json<AccountCodeBody>,
+) -> HttpResponse {
+    ask(&web, Request::AccountSignInCode { account: format!("{agent}:{name}"), code: body.code }).await
+}
+
+async fn account_sign_in_cancel(State(web): State<Web>, Path((agent, name)): Path<(String, String)>) -> HttpResponse {
+    ask(&web, Request::AccountSignInCancel { account: format!("{agent}:{name}") }).await
 }
 
 async fn credentials(State(web): State<Web>) -> HttpResponse {

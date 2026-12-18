@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 /// A way to sign the agent in, as it lists them when it starts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SignInMethod {
     pub id: String,
     pub name: String,
@@ -12,7 +12,7 @@ pub struct SignInMethod {
     pub how: SignInHow,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SignInHow {
     /// The agent's own command with these added, run in a terminal.
     Terminal { args: Vec<String>, env: Vec<(String, String)> },

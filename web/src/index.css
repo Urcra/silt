@@ -32,6 +32,16 @@
   --machine-ink: light-dark(#4a3f2e, #d8ccb6);
 }
 
+/* Agent accounts' colours (ADR 0230), tinting an agent's mark: muted, so a
+   tinted mark doesn't read as a thread's state, and each reads on
+   --bg-elevated. */
+:root {
+  --account-slate: light-dark(#2b6d99, #85bfe6);
+  --account-olive: light-dark(#5a7a14, #b3cc66);
+  --account-rust: light-dark(#b24a26, #ef926f);
+  --account-honey: light-dark(#9a6700, #e9be58);
+}
+
 /* Components use the Nous tokens through Tailwind's names for them, so a
    theme changes only nous.css. */
 
@@ -62,6 +72,10 @@
   --color-danger-tint: var(--danger-tint);
   --color-info-tint: var(--info-tint);
   --color-backdrop: var(--backdrop);
+  --color-account-slate: var(--account-slate);
+  --color-account-olive: var(--account-olive);
+  --color-account-rust: var(--account-rust);
+  --color-account-honey: var(--account-honey);
   --shadow-raised: var(--shadow-1);
   --shadow-overlay: var(--shadow-2);
 }

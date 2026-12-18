@@ -9,7 +9,7 @@ import { useNow } from '../now'
 import { message } from '../query'
 import { type ToolStep, duration, kindOf } from '../transcript'
 import { Button, Icon, Spinner, Tag, cx, toast } from '../ui'
-import { AgentMark } from './AgentMark'
+import { AccountMark, AgentMark } from './AgentMark'
 import { Markdown } from './Markdown'
 
 const STATE: Record<AskView['state'], { label: string; tone: 'ok' | 'danger' | 'neutral' | 'accent' | 'warn' }> = {
@@ -257,7 +257,7 @@ export function AskStrip({ thread }: { thread: string }) {
             <Spinner />
             <span className="shrink-0 text-fg-2">Asked</span>
             <span className="inline-flex max-w-[40%] shrink-0 items-center gap-1 truncate font-medium">
-              <AgentMark agent={ask.agent} name={ask.agent_name} className="h-3 w-3" />
+              <AccountMark agent={ask.agent} account={ask.account} name={ask.agent_name} className="h-3 w-3" />
               {ask.agent_name}
             </span>
             <span className="min-w-0 flex-1 truncate">{ask.title}</span>

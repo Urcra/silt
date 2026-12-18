@@ -93,6 +93,10 @@ impl Agent for Qudiks {
         self.homes(home, env).into_iter().map(|dir| dir.join("config.toml")).collect()
     }
 
+    fn account_env(&self, home: &Path) -> Vec<(&'static str, PathBuf)> {
+        vec![("QUDIKS_HOME", home.to_owned())]
+    }
+
     fn id(&self) -> &'static str {
         AGENT
     }

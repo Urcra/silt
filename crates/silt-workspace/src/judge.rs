@@ -19,6 +19,10 @@ pub enum Judge {
         agent: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// The account it judges on (ADR 0230); picked as an ask's is when
+        /// unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<crate::AccountName>,
     },
 }
 
@@ -28,7 +32,7 @@ impl Judge {
     pub fn agent_for<'a>(&'a self, own: &'a str, own_model: Option<&'a str>) -> (&'a str, Option<&'a str>) {
         match self {
             Self::Thread => (own, own_model),
-            Self::Agent { agent, model } => (agent, model.as_deref()),
+            Self::Agent { agent, model, .. } => (agent, model.as_deref()),
         }
     }
 }
@@ -61,7 +65,7 @@ mod tests {
     use crate::{OrgPolicy, Policy};
 
     fn copilot(model: &str) -> Judge {
-        Judge::Agent { agent: "github-copilot-cli".into(), model: Some(model.into()) }
+        Judge::Agent { agent: "github-copilot-cli".into(), model: Some(model.into()), account: None }
     }
 
     #[test]
@@ -94,7 +98,7 @@ mod tests {
     #[test]
     fn a_judge_reads_as_its_kind() {
         let read: Judge = serde_json::from_str(r#"{"kind":"agent","agent":"codex"}"#).expect("an agent");
-        assert_eq!(read, Judge::Agent { agent: "codex".into(), model: None });
+        assert_eq!(read, Judge::Agent { agent: "codex".into(), model: None, account: None });
         assert_eq!(serde_json::to_string(&Judge::Thread).expect("json"), r#"{"kind":"thread"}"#);
     }
 }

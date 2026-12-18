@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AgentMark } from './AgentMark'
+import { AccountMark, AgentMark } from './AgentMark'
+import { offeredOn, pickAccount, useAccounts } from '../accounts'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useId, useRef, useState } from 'react'
 import { PRESETS, checkedBySilt, nextPermission, ownModes, presetForOwnMode, startSettings, startingValue } from '../agentState'
@@ -15,7 +16,7 @@ import {
   type ThreadSummary,
   type WorkspaceView,
 } from '../api'
-import { agentName, agentRefused, capOf, modeRefused, presetRefused, rulesLine, serverLine, within, workspaceOf } from '../rules'
+import { agentRefused, capOf, modeRefused, presetRefused, rulesLine, serverLine, within, workspaceOf } from '../rules'
 import { threadDoing } from '../threadLook'
 import { useNow } from '../now'
 import { isMulti, projectName, shortPath } from '../projects'
@@ -932,8 +933,8 @@ function PickUp({ repo, drafts, onDraft }: { repo: string; drafts: Draft[]; onDr
             <span className="truncate text-xs text-fg-2">{pickUpSays(thread)}</span>
           </span>
           {/* A slot of its own, so the times line up whatever the agent (ADR 0114). */}
-          <span className="flex w-4 shrink-0 justify-center text-fg-2" title={thread.agent ? agentName(thread.agent) : undefined}>
-            {thread.agent && <AgentMark agent={thread.agent} labelled className="h-3.5 w-3.5" />}
+          <span className="flex w-4 shrink-0 justify-center text-fg-2">
+            {thread.agent && <AccountMark agent={thread.agent} account={thread.account} labelled className="h-3.5 w-3.5" />}
           </span>
           <span className="min-w-8 shrink-0 text-right font-mono text-2xs whitespace-nowrap text-fg-3" data-volatile>
             {ago(thread.last_ms, now)}
@@ -1049,6 +1050,9 @@ export function NewThread() {
     allowed(agents.find((candidate) => candidate.id === workspace?.workspace.defaults.agent)?.id) ??
     agents.find((candidate) => !agentRefused(workspace, candidate.id))?.id ??
     ''
+  const accounts = useAccounts().data
+  const [chosenAccount, setAccount] = useState<string>()
+  const account = pickAccount(accounts, agent, workspace, chosenAccount)
   const wanted: Preset =
     chosenPreset ??
     PRESETS.find((choice) => choice.id === defaults?.default_preset)?.id ??
@@ -1065,7 +1069,10 @@ export function NewThread() {
   const agentName = agents.find((candidate) => candidate.id === agent)?.name ?? ''
   // As this browser last saw the agent run; its mode is the permissions chip's to say.
   // As the agent last ran on this machine, kept by the daemon: its modes and its model, effort and the rest.
-  const seen = agents.find((candidate) => candidate.id === agent)
+  const seen = offeredOn(
+    agents.find((candidate) => candidate.id === agent),
+    account,
+  )
   const modes = seen?.modes?.available
   const settings = startSettings(seen?.settings ?? [], modes)
   const agentDefaults = workspace?.workspace.defaults.agents?.[agent]
@@ -1203,6 +1210,7 @@ export function NewThread() {
           attachments: attached,
           sandbox,
           computer: computer || null,
+          account: account ?? null,
         },
       )
       .then(
@@ -1342,16 +1350,20 @@ export function NewThread() {
                   ) : agents.length > 0 ? (
                     <AgentChip
                       value={agent}
+                      account={account}
+                      accounts={accounts}
                       agents={agents}
-                      onChange={(chosen) => {
+                      onChange={(chosen, name) => {
                         setAgent(chosen)
+                        setAccount(name)
+                        if (chosen === agent) return
                         setChosenSettings({})
                         if (chosenMode !== undefined) {
                           setChosenMode(undefined)
                           setChosenPreset(undefined)
                         }
                       }}
-                      refused={(id) => agentRefused(workspace, id)}
+                      refused={(id, name) => agentRefused(workspace, id, name)}
                     />
                   ) : (
                     choices.isSuccess && <span className="px-2 text-xs text-fg-2">No agent found</span>
@@ -1380,7 +1392,7 @@ export function NewThread() {
                     value={settingValue}
                     onSetting={(id, value) => setChosenSettings({ ...chosenSettings, [id]: value })}
                   />
-                  {agent && <UsageRing agent={agent} />}
+                  {agent && <UsageRing agent={agent} account={account} />}
                 </>
               )
             }
