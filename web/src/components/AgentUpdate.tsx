@@ -115,7 +115,7 @@ function reviewDialog(
         <p>
           Silt will run <code>{command} update</code> on this machine.
           {command === 'qudiks' && ' This replaces the installed copy, including any build from source.'}
-          {command === 'codex' && ' Codex may also update and restart its background server.'}
+          {command === 'codex' && ' Codex may also update and restart its managed background server for terminal sessions.'}
         </p>
         {command === 'qudiks' && (
           <p className="rounded-sm bg-warn-tint px-3 py-2.5 text-ui">
@@ -124,10 +124,9 @@ function reviewDialog(
           </p>
         )}
         <p className="text-xs text-fg-2">
-          Silt won’t restart running agents.{' '}
-          {command === 'codex' || command === 'claude'
-            ? 'This updates the installed CLI. The ACP adapter may run its own bundled version.'
-            : 'Your next launch uses the update.'}
+          Silt won’t restart running agents
+          {command === 'codex' || command === 'qudiks' ? ' (running threads use their own stdio app-server)' : ''}. Your next
+          launch uses the update.
         </p>
         <div className="mt-1 flex justify-end gap-2">
           <Button onClick={() => close(false)}>Cancel</Button>

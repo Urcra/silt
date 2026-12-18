@@ -1914,5 +1914,27 @@
       "icon": "https://cdn.agentclientprotocol.com/registry/v1/latest/vtcode.svg"
     }
   ],
+  "checked_clis": {
+    "claude-acp": {
+      "min": "2.1.327",
+      "max": "2.1.328"
+    },
+    "codex-acp": {
+      "min": "0.166.0",
+      "max": "0.166.0"
+    },
+    "github-copilot-cli": {
+      "min": "1.0.126",
+      "max": "1.0.126"
+    },
+    "antigravity-acp": {
+      "min": "1.5.0",
+      "max": "1.5.0"
+    },
+    "qudiks-acp": {
+      "min": "0.0.15",
+      "max": "0.0.15"
+    }
+  },
   "extensions": []
 }

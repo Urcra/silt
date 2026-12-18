@@ -94,7 +94,8 @@ test('New thread reviews the selected CLI and confirms only its own update', asy
   await badge.click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toContainText('codex update')
-  await expect(dialog).toContainText('bundled version')
+  await expect(dialog).toContainText('managed background server for terminal sessions')
+  await expect(dialog).toContainText('Your next launch uses the update')
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await pick(page, 'agent to start', { label: 'Antigravity' })
   await expect(badge).toBeHidden()
@@ -518,5 +519,37 @@ test("a project's memory goes to Copilot Memory only on GitHub, and says when it
     await expect(place.getByText('github.com/acme/repo · off')).toBeVisible()
   } finally {
     execFileSync('git', ['-C', clone, 'remote', 'remove', 'origin'])
+  }
+})
+
+test('Settings › Updates chooses bundled or installed CLI per agent and keeps the choice', async ({ page }) => {
+  const { url, siltHome } = fixture()
+  try {
+    await page.goto(url)
+    await page.goto(`${new URL(url).origin}/settings/update`)
+    const section = page.getByRole('region', { name: 'Agent CLIs' })
+    await expect(section).toBeVisible()
+    const claude = section.getByRole('radiogroup', { name: 'Claude Code CLI source' })
+    await expect(claude.getByRole('radio', { name: 'Bundled' })).toBeChecked()
+    await expect(section.getByText('Installed only')).toBeVisible()
+
+    await claude.getByRole('radio', { name: 'Installed' }).click()
+    await expect(claude.getByRole('radio', { name: 'Installed' })).toBeChecked()
+    expect(JSON.parse(readFileSync(join(siltHome, 'agent-clis.json'), 'utf8'))).toEqual({
+      'claude-acp': 'installed',
+    })
+
+    await page.reload()
+    await expect(
+      section.getByRole('radiogroup', { name: 'Claude Code CLI source' }).getByRole('radio', { name: 'Installed' }),
+    ).toBeChecked()
+
+    await section.getByRole('radiogroup', { name: 'Claude Code CLI source' }).getByRole('radio', { name: 'Bundled' }).click()
+    await expect(
+      section.getByRole('radiogroup', { name: 'Claude Code CLI source' }).getByRole('radio', { name: 'Bundled' }),
+    ).toBeChecked()
+    expect(JSON.parse(readFileSync(join(siltHome, 'agent-clis.json'), 'utf8'))).toEqual({})
+  } finally {
+    rmSync(join(siltHome, 'agent-clis.json'), { force: true })
   }
 })

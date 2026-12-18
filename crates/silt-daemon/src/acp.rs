@@ -695,6 +695,9 @@ impl Core {
                 tokio::spawn(registry::refresh(self.data_dir.clone()));
             }
         }
+        if !self.installed_clis_checked {
+            self.refresh_installed_clis();
+        }
         let mut clones: Vec<CloneInfo> =
             self.clones.iter().map(|(repo, path)| CloneInfo { repo: repo.clone(), path: path.clone() }).collect();
         // A multi-repo project starts its threads in its folder (ADR 0225).
@@ -748,8 +751,10 @@ impl Core {
                     if silt_workspace::agent_key(&agent.id).as_str() == "claude" {
                         offer_local_models(&mut settings, &self.models.installed_now());
                     }
-                    // Only the public registry lists it, at a version Silt hasn't checked (ADR 0142).
-                    let description = if agent.unverified {
+                    // Only the public registry lists it, or its installed CLI is newer than Silt checked (ADR 0142, ADR 0233).
+                    let unchecked_cli = registry::cli_source(&agent.id, &self.data_dir) == registry::CliSource::Installed
+                        && self.unchecked_installed.contains(&agent.id);
+                    let description = if agent.unverified || unchecked_cli {
                         format!("Not checked by Silt yet. {}", agent.description).trim_end().to_owned()
                     } else {
                         agent.description
@@ -769,6 +774,25 @@ impl Core {
                 .collect(),
             clones,
             cloud_agents: crate::cloud::cloud_agents(),
+        }
+    }
+
+    /// Checks installed-mode major CLIs against Silt's checked ranges off-core (ADR 0233).
+    pub(crate) fn refresh_installed_clis(&mut self) {
+        self.installed_clis_checked = true;
+        let data_dir = self.data_dir.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let unchecked = crate::agent_updates::unchecked_installed_agents(data_dir).await;
+            let _ = events.send(Event::InstalledClisChecked { unchecked });
+        });
+    }
+
+    pub(crate) fn installed_clis_checked(&mut self, unchecked: Vec<String>) {
+        let next: HashSet<String> = unchecked.into_iter().collect();
+        if self.unchecked_installed != next {
+            self.unchecked_installed = next;
+            self.announce(crate::protocol::BusEvent::Agents);
         }
     }
 

@@ -1448,7 +1448,7 @@ export function NewThread() {
           )}
           {error && <p className="mt-2 text-sm whitespace-pre-wrap text-danger">{error}</p>}
           {update.error && (
-            <p role="alert" className="mt-2 text-xs text-danger">
+            <p role="alert" className="mt-2 text-xs whitespace-pre-wrap text-danger">
               {update.error}
             </p>
           )}

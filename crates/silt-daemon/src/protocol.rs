@@ -1535,6 +1535,11 @@ pub enum Request {
     /// The agents the web UI can start, and the clones to start new threads
     /// in.
     AcpAgents,
+    AgentCliSettings,
+    SetAgentCliSource {
+        agent: String,
+        source: AgentCliSource,
+    },
     AgentUpdateCheck {
         agent: String,
     },
@@ -3119,6 +3124,49 @@ pub enum AgentUpdateStatus {
     Current,
     Available { offer: AgentUpdateOffer },
     Updating,
+}
+
+/// Which CLI a major agent's threads run (ADR 0233).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCliSource {
+    #[default]
+    Bundled,
+    Installed,
+}
+
+/// How an installed CLI on PATH compares with Silt's checked range (ADR 0233).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentCliVersionState {
+    NotFound,
+    Unknown,
+    Checked { version: String },
+    BelowMin { version: String, min: String },
+    AboveMax { version: String, max: String },
+}
+
+/// One major agent's CLI source setting and installed CLI status (ADR 0233).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AgentCliEntry {
+    pub agent: String,
+    pub name: String,
+    pub cli: String,
+    pub source: AgentCliSource,
+    pub has_bundled: bool,
+    pub min_checked: Option<String>,
+    pub max_checked: Option<String>,
+    pub installed_path: Option<PathBuf>,
+    pub version_state: AgentCliVersionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AgentCliSettingsView {
+    pub agents: Vec<AgentCliEntry>,
 }
 
 /// How much of its plan an agent has used (ADR 0095).
@@ -5166,6 +5214,10 @@ mod tests {
             AgentUsage::decl(&config),
             AgentUpdateOffer::decl(&config),
             AgentUpdateStatus::decl(&config),
+            AgentCliSource::decl(&config),
+            AgentCliVersionState::decl(&config),
+            AgentCliEntry::decl(&config),
+            AgentCliSettingsView::decl(&config),
             UsageLimit::decl(&config),
             Resolution::decl(&config),
             TokenCounts::decl(&config),

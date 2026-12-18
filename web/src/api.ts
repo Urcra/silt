@@ -20,6 +20,8 @@ import type {
   ThemeDetail,
   ThemeIconsView,
   ThemeSaved,
+  AgentCliSettingsView,
+  AgentCliSource,
   AgentChoices,
   AgentUsage,
   AgentUpdateOffer,
@@ -797,6 +799,8 @@ export const api = {
     return live
   },
   agents: () => request<AgentChoices>('GET', '/api/agents'),
+  agentClis: () => request<AgentCliSettingsView>('GET', '/api/agent-clis'),
+  setAgentCliSource: (agent: string, source: AgentCliSource) => request<void>('PUT', '/api/agent-clis', { agent, source }),
   agentUpdate: (agent: string) => request<AgentUpdateStatus>('GET', `/api/agents/${encodeURIComponent(agent)}/update`),
   updateAgent: (confirm: AgentUpdateOffer) =>
     request<string>('POST', `/api/agents/${encodeURIComponent(confirm.agent)}/update`, { confirm }),

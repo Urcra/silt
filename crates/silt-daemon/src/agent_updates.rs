@@ -6,15 +6,23 @@ use std::time::{Duration, Instant};
 
 use semver::Version;
 use serde::Deserialize;
-use silt_acp::registry::{ANTIGRAVITY_AGENT, CLAUDE_AGENT, CODEX_AGENT, QUDIKS_AGENT};
+use silt_acp::registry::{
+    ANTIGRAVITY_AGENT, CLAUDE_AGENT, CODEX_AGENT, CliSource, CliVersionCheck, MAJOR_CLIS, QUDIKS_AGENT, checked_cli_range,
+    cli_source, parse_cli_version, probe_cli_version,
+};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::core::CoreError;
-use crate::protocol::{AgentUpdateOffer, AgentUpdateStatus};
+use crate::protocol::{
+    AgentCliEntry, AgentCliSettingsView, AgentCliSource, AgentCliVersionState, AgentUpdateOffer, AgentUpdateStatus,
+};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const AGY_MANIFESTS: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
+const MAX_STDERR_LINES: usize = 6;
+const MAX_STDERR_CHARS: usize = 600;
+const CLAUDE_DISABLE_VARS: [&str; 3] = ["DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_UPDATES"];
 
 pub(crate) type Updates = HashMap<&'static str, Arc<Updater>>;
 
@@ -48,17 +56,30 @@ impl Updater {
         if !crate::network::allowed(data_dir).update_checks {
             return Ok(AgentUpdateStatus::Unsupported);
         }
+        // Only offer updates when this agent actually runs the installed CLI (ADR 0233).
+        if cli_source(self.agent, data_dir) != CliSource::Installed {
+            return Ok(AgentUpdateStatus::Unsupported);
+        }
         let Some(launcher) = self.launcher(data_dir) else {
             return Ok(AgentUpdateStatus::Unsupported);
         };
         let channel = if self.cli == "claude" {
             let dir =
                 silt_agents::claude::config_dir().ok_or_else(|| CoreError::Invalid("Cannot locate Claude settings.".into()))?;
-            Some(claude_channel(&dir.join("settings.json"))?)
+            let settings = read_claude_settings(&dir.join("settings.json"))?;
+            if claude_updates_disabled(&settings) {
+                return Ok(AgentUpdateStatus::Unsupported);
+            }
+            Some(claude_channel(&settings)?)
         } else {
             None
         };
         let installed = self.version(&launcher, data_dir).await?;
+        // Never offer an update beyond the highest version Silt checked (ADR 0233).
+        let checked_max = checked_cli_range(self.agent).map(|range| range.max);
+        if checked_max.as_ref().is_some_and(|max| !max.cmp_precedence(&installed).is_gt()) {
+            return Ok(AgentUpdateStatus::Current);
+        }
         let mut cached = self.latest.lock().await;
         let latest = match &*cached {
             Some((at, source, latest)) if !refresh && *source == channel && at.elapsed() < CHECK_INTERVAL => latest.clone(),
@@ -68,7 +89,11 @@ impl Updater {
                 latest
             }
         };
-        Ok(self.offer(launcher, installed, latest, channel))
+        let target = match checked_max {
+            Some(max) if latest.cmp_precedence(&max).is_gt() => max,
+            _ => latest,
+        };
+        Ok(self.offer(launcher, installed, target, channel))
     }
 
     pub(crate) fn install(
@@ -83,7 +108,7 @@ impl Updater {
             .map_err(|_| CoreError::Invalid(format!("{} is already updating.", self.cli)))?;
         Ok(async move {
             let _guard = guard;
-            // The upstream command always installs latest. Recheck both ends of the offer before running it.
+            // The upstream command installs the latest release. Recheck both ends of the offer before running it.
             let status = self.status(&data_dir, true).await?;
             self.install_confirmed(status, confirm, &data_dir).await
         })
@@ -107,7 +132,8 @@ impl Updater {
                 let launcher = silt_os::canonicalize(&launcher).ok()?;
                 (launcher.file_name()? == "qudiks" && launcher.with_file_name("qudiks-bin").is_file()).then_some(launcher)
             }
-            "claude" if std::env::var_os("DISABLE_UPDATES").is_some() || !native_claude(&launcher) => None,
+            "claude" if env_disables_claude_updates() || !native_claude(&launcher) => None,
+            "codex" if !native_codex(&launcher) => None,
             "agy" if agy_platform().is_none() => None,
             // Native Claude and Codex installs replace a symlink. Verify through the same launcher, not its old target.
             _ => Some(launcher),
@@ -135,15 +161,16 @@ impl Updater {
             AgentUpdateStatus::Available { offer } if offer == confirm => offer,
             _ => return Err(CoreError::Invalid("The installation or release changed. Review the update again.".into())),
         };
+        let expected = parse_version(&offer.latest)?;
         self.run(&offer.launcher, data_dir, "update", Duration::from_secs(300)).await?;
-        let installed = self.version(&offer.launcher, data_dir).await?.to_string();
-        if installed != offer.latest {
+        let installed = self.version(&offer.launcher, data_dir).await?;
+        if installed.cmp_precedence(&expected).is_lt() {
             return Err(CoreError::Invalid(format!(
-                "Expected {} {}, but the launcher reports {installed}.",
+                "Expected {} {} or newer, but the launcher reports {installed}.",
                 self.cli, offer.latest
             )));
         }
-        Ok(installed)
+        Ok(installed.to_string())
     }
 
     async fn version(&self, launcher: &Path, data_dir: &Path) -> Result<Version, CoreError> {
@@ -152,13 +179,8 @@ impl Updater {
     }
 
     fn parse_installed(&self, text: &str) -> Result<Version, CoreError> {
-        match (self.cli, text.split_whitespace().collect::<Vec<_>>().as_slice()) {
-            ("qudiks", ["qudiks" | "codex-cli" | "qudiks-cli", value])
-            | ("codex", ["codex-cli" | "codex", value])
-            | ("agy", [value])
-            | ("claude", [value, "(Claude", "Code)"]) => parse_version(value),
-            _ => Err(CoreError::Invalid(format!("Could not read the installed {} version.", self.cli))),
-        }
+        parse_cli_version(self.cli, text)
+            .ok_or_else(|| CoreError::Invalid(format!("Could not read the installed {} version.", self.cli)))
     }
 
     async fn run(&self, launcher: &Path, data_dir: &Path, arg: &str, limit: Duration) -> Result<Vec<u8>, CoreError> {
@@ -169,7 +191,7 @@ impl Updater {
             .env_clear()
             .envs(silt_acp::registry::agent_environment(self.agent, data_dir))
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         command.stdout(if arg == "--version" { Stdio::piped() } else { Stdio::null() });
         silt_os::own_group(&mut command);
@@ -182,10 +204,13 @@ impl Updater {
             CoreError::Invalid(format!("`{} {arg}` timed out.", self.cli))
         })??;
         if !output.status.success() {
-            return Err(CoreError::Invalid(format!(
-                "`{} {arg}` failed ({}). Check the installation and retry.",
-                self.cli, output.status
-            )));
+            let detail = tail_stderr(&output.stderr);
+            let message = if detail.is_empty() {
+                format!("`{} {arg}` failed ({}). Check the installation and retry.", self.cli, output.status)
+            } else {
+                format!("`{} {arg}` failed ({}):\n{detail}", self.cli, output.status)
+            };
+            return Err(CoreError::Invalid(message));
         }
         Ok(output.stdout)
     }
@@ -228,6 +253,91 @@ impl Updater {
     }
 }
 
+/// Inspects every major agent's Bundled/Installed setting and its CLI on PATH (ADR 0233).
+pub(crate) async fn cli_settings_view(data_dir: PathBuf) -> Result<AgentCliSettingsView, CoreError> {
+    let programs = silt_os::Programs::on(&silt_os::linux_path(&silt_os::program_path()));
+    let mut entries = Vec::with_capacity(MAJOR_CLIS.len());
+    for major in MAJOR_CLIS {
+        let source = match cli_source(major.agent_id, &data_dir) {
+            CliSource::Bundled => AgentCliSource::Bundled,
+            CliSource::Installed => AgentCliSource::Installed,
+        };
+        let range = checked_cli_range(major.agent_id);
+        let installed_path = programs.find(major.cli);
+        let version_state = match installed_path.as_deref() {
+            None => AgentCliVersionState::NotFound,
+            Some(path) => match probe_cli_version(major.agent_id, major.cli, path, &data_dir).await {
+                None => AgentCliVersionState::Unknown,
+                Some(version) => match range.as_ref().map(|r| r.check(&version)) {
+                    Some(CliVersionCheck::BelowMin { installed, min }) => {
+                        AgentCliVersionState::BelowMin { version: installed.to_string(), min: min.to_string() }
+                    }
+                    Some(CliVersionCheck::AboveMax { installed, max }) => {
+                        AgentCliVersionState::AboveMax { version: installed.to_string(), max: max.to_string() }
+                    }
+                    Some(CliVersionCheck::Checked) | None => AgentCliVersionState::Checked { version: version.to_string() },
+                },
+            },
+        };
+        entries.push(AgentCliEntry {
+            agent: major.agent_id.to_owned(),
+            name: major.name.to_owned(),
+            cli: major.cli.to_owned(),
+            source,
+            has_bundled: major.has_bundled,
+            min_checked: range.as_ref().map(|r| r.min.to_string()),
+            max_checked: range.as_ref().map(|r| r.max.to_string()),
+            installed_path,
+            version_state,
+        });
+    }
+    Ok(AgentCliSettingsView { agents: entries })
+}
+
+/// Returns the major agents currently in Installed mode whose CLI on PATH is newer than Silt checked.
+pub(crate) async fn unchecked_installed_agents(data_dir: PathBuf) -> Vec<String> {
+    let Ok(view) = cli_settings_view(data_dir).await else {
+        return Vec::new();
+    };
+    view.agents
+        .into_iter()
+        .filter(|entry| {
+            entry.source == AgentCliSource::Installed && matches!(entry.version_state, AgentCliVersionState::AboveMax { .. })
+        })
+        .map(|entry| entry.agent)
+        .collect()
+}
+
+pub(crate) fn set_cli_source(data_dir: &Path, agent: &str, source: AgentCliSource) -> Result<(), CoreError> {
+    let Some(major) = silt_acp::registry::major_cli(agent) else {
+        return Err(CoreError::Invalid(format!("Unknown agent CLI setting: {agent}.")));
+    };
+    if !major.has_bundled && source == AgentCliSource::Bundled {
+        return Err(CoreError::Invalid(format!("{} has no bundled build and always uses its installed CLI.", major.name)));
+    }
+    let mut sources = silt_acp::registry::cli_sources(data_dir);
+    let value = match source {
+        AgentCliSource::Bundled => CliSource::Bundled,
+        AgentCliSource::Installed => CliSource::Installed,
+    };
+    sources.insert(agent.to_owned(), value);
+    silt_acp::registry::save_cli_sources(data_dir, &sources)?;
+    Ok(())
+}
+
+fn tail_stderr(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(MAX_STDERR_LINES);
+    let joined = lines[start..].join("\n");
+    if joined.chars().count() <= MAX_STDERR_CHARS {
+        return joined;
+    }
+    let skip = joined.chars().count() - MAX_STDERR_CHARS;
+    let tail: String = joined.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
 fn parse_version(text: &str) -> Result<Version, CoreError> {
     Version::parse(text.strip_prefix('v').unwrap_or(text))
         .map_err(|_| CoreError::Invalid("Unrecognized CLI release number.".into()))
@@ -256,19 +366,60 @@ fn native_claude(launcher: &Path) -> bool {
         || (std::env::consts::OS == "windows" && target.ends_with(".local/bin/claude.exe"))
 }
 
-fn claude_channel(settings: &Path) -> Result<String, CoreError> {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(rename = "autoUpdatesChannel")]
-        channel: Option<String>,
-    }
+fn native_codex(launcher: &Path) -> bool {
+    // Homebrew, npm and Cargo own their copies. Codex's standalone installer
+    // unpacks releases under packages/standalone/releases/<release>/bin/codex[.exe].
+    let Ok(target) = silt_os::canonicalize(launcher) else { return false };
+    let Some(bin) = target.parent() else { return false };
+    let Some(release) = bin.parent() else { return false };
+    let Some(releases) = release.parent() else { return false };
+    let Some(standalone) = releases.parent() else { return false };
+    bin.file_name().is_some_and(|name| name == "bin")
+        && releases.file_name().is_some_and(|name| name == "releases")
+        && standalone.ends_with("packages/standalone")
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeSettings {
+    #[serde(rename = "autoUpdatesChannel")]
+    channel: Option<String>,
+    #[serde(default)]
+    env: HashMap<String, serde_json::Value>,
+}
+
+fn read_claude_settings(settings: &Path) -> Result<ClaudeSettings, CoreError> {
     let bytes = match std::fs::read(settings) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok("latest".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ClaudeSettings::default()),
         Err(error) => return Err(error.into()),
     };
-    let settings: Settings = serde_json::from_slice(&bytes)
-        .map_err(|_| CoreError::Invalid("Could not read the update channel in Claude’s settings.json.".into()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| CoreError::Invalid("Could not read the update settings in Claude’s settings.json.".into()))
+}
+
+fn is_truthy(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false")
+}
+
+fn json_value_truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(flag) => *flag,
+        serde_json::Value::Number(number) => number.as_i64() != Some(0),
+        serde_json::Value::String(text) => is_truthy(text),
+        _ => false,
+    }
+}
+
+fn env_disables_claude_updates() -> bool {
+    CLAUDE_DISABLE_VARS.iter().any(|name| std::env::var(name).is_ok_and(|value| is_truthy(&value)))
+}
+
+fn claude_updates_disabled(settings: &ClaudeSettings) -> bool {
+    env_disables_claude_updates() || CLAUDE_DISABLE_VARS.iter().any(|name| settings.env.get(*name).is_some_and(json_value_truthy))
+}
+
+fn claude_channel(settings: &ClaudeSettings) -> Result<String, CoreError> {
     match settings.channel.as_deref() {
         Some("stable") => Ok("stable".into()),
         None | Some("latest") => Ok("latest".into()),
@@ -305,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn leaves_package_managed_claude_to_its_package_manager() {
+    fn leaves_package_managed_claude_and_codex_to_their_package_managers() {
         let dir = tempfile::tempdir().unwrap();
         for (file, native) in [
             ("claude/versions/2.1.336", true),
@@ -315,12 +466,23 @@ mod tests {
             let target = dir.path().join(file);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(&target, "").unwrap();
-            assert_eq!(native_claude(&target), native);
+            assert_eq!(native_claude(&target), native, "{file}");
+        }
+        for (file, native) in [
+            (".codex/packages/standalone/releases/0.172.0-x86_64-unknown-linux-musl/bin/codex", true),
+            ("node_modules/@openai/codex/bin/codex.js", false),
+            ("Caskroom/codex/0.172.0/codex", false),
+            (".cargo/bin/codex", false),
+        ] {
+            let target = dir.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, "").unwrap();
+            assert_eq!(native_codex(&target), native, "{file}");
         }
     }
 
     #[test]
-    fn reads_each_native_version_and_respects_claudes_channel() {
+    fn reads_each_native_version_and_respects_claudes_channel_and_disable_env() {
         let updates = updaters();
         for (agent, output, expected) in [
             ("codex-acp", "codex-cli 0.172.0\n", "0.172.0"),
@@ -332,11 +494,35 @@ mod tests {
         assert!(updates["codex-acp"].parse_installed("2.1.336 (Claude Code)").is_err());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        assert_eq!(claude_channel(&path).unwrap(), "latest");
-        std::fs::write(&path, r#"{"autoUpdatesChannel":"stable"}"#).unwrap();
-        assert_eq!(claude_channel(&path).unwrap(), "stable");
+        let empty = read_claude_settings(&path).unwrap();
+        assert_eq!(claude_channel(&empty).unwrap(), "latest");
+        assert!(!claude_updates_disabled(&empty));
+
+        std::fs::write(&path, r#"{"autoUpdatesChannel":"stable","env":{"DISABLE_AUTOUPDATER":"1"}}"#).unwrap();
+        let stable = read_claude_settings(&path).unwrap();
+        assert_eq!(claude_channel(&stable).unwrap(), "stable");
+        assert!(claude_updates_disabled(&stable));
+
+        std::fs::write(&path, r#"{"env":{"DISABLE_AUTOUPDATER":"0","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"false"}}"#)
+            .unwrap();
+        assert!(!claude_updates_disabled(&read_claude_settings(&path).unwrap()));
+
+        std::fs::write(&path, r#"{"env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"}}"#).unwrap();
+        assert!(claude_updates_disabled(&read_claude_settings(&path).unwrap()));
+
         std::fs::write(&path, r#"{"autoUpdatesChannel":"other"}"#).unwrap();
-        assert!(claude_channel(&path).is_err());
+        assert!(claude_channel(&read_claude_settings(&path).unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn bundled_mode_offers_no_cli_update_and_qudiks_cannot_switch_to_bundled() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = updaters();
+        assert_eq!(all[CLAUDE_AGENT].clone().check(dir.path().to_path_buf()).await.unwrap(), AgentUpdateStatus::Unsupported);
+        assert_eq!(all[CODEX_AGENT].clone().check(dir.path().to_path_buf()).await.unwrap(), AgentUpdateStatus::Unsupported);
+        assert!(set_cli_source(dir.path(), QUDIKS_AGENT, AgentCliSource::Bundled).is_err());
+        set_cli_source(dir.path(), CLAUDE_AGENT, AgentCliSource::Installed).unwrap();
+        assert_eq!(cli_source(CLAUDE_AGENT, dir.path()), CliSource::Installed);
     }
 
     #[tokio::test]
@@ -360,7 +546,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn runs_only_the_reviewed_launcher_and_verifies_the_result() {
+    async fn runs_only_the_reviewed_launcher_accepts_newer_versions_and_keeps_stderr_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let launcher = dir.path().join("qudiks");
         std::fs::write(
@@ -368,7 +554,13 @@ mod tests {
             r#"#!/bin/sh
 case "$1" in
   --version) echo "codex-cli $(cat "$0.version")" ;;
-  update) echo 0.0.15 > "$0.version" ;;
+  update)
+    if [ -f "$0.fail" ]; then
+      echo "download error: 503 service unavailable" >&2
+      exit 1
+    fi
+    cat "$0.next" > "$0.version"
+    ;;
   *) exit 1 ;;
 esac
 "#,
@@ -376,6 +568,7 @@ esac
         .unwrap();
         silt_os::make_executable(&launcher).unwrap();
         std::fs::write(launcher.with_extension("version"), "0.0.9").unwrap();
+        std::fs::write(launcher.with_extension("next"), "0.0.15").unwrap();
         let all = updaters();
         let updater = &all["qudiks-acp"];
         let before = updater.version(&launcher, dir.path()).await.unwrap();
@@ -386,18 +579,44 @@ esac
         assert!(updater.install_confirmed(status.clone(), stale, dir.path()).await.is_err());
         assert_eq!(updater.version(&launcher, dir.path()).await.unwrap(), before);
         assert_eq!(updater.install_confirmed(status, confirmed, dir.path()).await.unwrap(), "0.0.15");
-        let unchanged = AgentUpdateOffer {
+
+        // A version newer than the offered release still succeeds (e.g. a release landed mid-update).
+        std::fs::write(launcher.with_extension("next"), "0.0.17").unwrap();
+        let newer = AgentUpdateOffer {
             agent: "qudiks-acp".into(),
-            launcher,
+            launcher: launcher.clone(),
             installed: Some("0.0.15".into()),
             latest: "0.0.16".into(),
             channel: None,
         };
+        assert_eq!(
+            updater.install_confirmed(AgentUpdateStatus::Available { offer: newer.clone() }, newer, dir.path()).await.unwrap(),
+            "0.0.17"
+        );
+
+        // Staying below the offered version still fails.
+        std::fs::write(launcher.with_extension("next"), "0.0.17").unwrap();
+        let unchanged = AgentUpdateOffer {
+            agent: "qudiks-acp".into(),
+            launcher: launcher.clone(),
+            installed: Some("0.0.17".into()),
+            latest: "0.0.18".into(),
+            channel: None,
+        };
         assert!(
             updater
-                .install_confirmed(AgentUpdateStatus::Available { offer: unchanged.clone() }, unchanged, dir.path())
+                .install_confirmed(AgentUpdateStatus::Available { offer: unchanged.clone() }, unchanged.clone(), dir.path())
                 .await
                 .is_err()
         );
+
+        // A non-zero exit keeps the tail of stderr in the error message.
+        std::fs::write(launcher.with_extension("fail"), "1").unwrap();
+        let err = updater
+            .install_confirmed(AgentUpdateStatus::Available { offer: unchanged.clone() }, unchanged, dir.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("503 service unavailable"), "expected stderr detail in: {err}");
     }
 }
