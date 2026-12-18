@@ -238,13 +238,14 @@ impl Core {
         Ok(())
     }
 
-    /// `families` in the order they were last used, by what their digests
-    /// say or else when their threads were made, so popping takes the
-    /// families someone works in first.
+    /// `families` in the order they're to be popped from the end: those with
+    /// no digest at all first, as every request waits for them, then those
+    /// used last, by what their digests say or else when their threads were
+    /// made, so the threads someone works in are current soonest.
     fn used_last_at_the_end(&self, families: Vec<FamilyId>) -> Vec<FamilyId> {
         let made = self.threads.values().map(|record| (record.family, record.created_ms));
         let used = self.digests.iter().filter_map(|(family, digest)| Some((*family, digest.last_used()?)));
-        by_last_use(families, made.chain(used))
+        by_last_use(families, made.chain(used), |family| !self.digests.contains_key(family))
     }
 
     /// Whether a stale digest has none to answer from meanwhile, which the
@@ -285,14 +286,19 @@ impl Core {
     }
 }
 
-/// `families` by the last of the times `uses` gives each, earliest first.
-fn by_last_use(mut families: Vec<FamilyId>, uses: impl IntoIterator<Item = (FamilyId, i64)>) -> Vec<FamilyId> {
+/// `families` by the last of the times `uses` gives each, earliest first,
+/// and those `missing` a digest after all the others.
+fn by_last_use(
+    mut families: Vec<FamilyId>,
+    uses: impl IntoIterator<Item = (FamilyId, i64)>,
+    missing: impl Fn(&FamilyId) -> bool,
+) -> Vec<FamilyId> {
     let mut last: HashMap<FamilyId, i64> = HashMap::new();
     for (family, at) in uses {
         let last = last.entry(family).or_insert(at);
         *last = (*last).max(at);
     }
-    families.sort_by_key(|family| (last.get(family).copied().unwrap_or(i64::MIN), *family));
+    families.sort_by_key(|family| (missing(family), last.get(family).copied().unwrap_or(i64::MIN), *family));
     families
 }
 
@@ -304,8 +310,17 @@ mod tests {
     fn stale_digests_are_taken_the_families_used_last_first() {
         let (old, busy, unknown, new) = (FamilyId(1), FamilyId(2), FamilyId(3), FamilyId(4));
         let uses = [(old, 10), (busy, 5), (busy, 90), (new, 50)];
-        let mut ordered = by_last_use(vec![new, unknown, busy, old], uses);
+        let mut ordered = by_last_use(vec![new, unknown, busy, old], uses, |_| false);
         assert_eq!(ordered.pop(), Some(busy), "its last use is the latest, though its first isn't");
         assert_eq!(ordered, [unknown, old, new], "one with no time goes last");
+    }
+
+    #[test]
+    fn a_family_with_no_digest_at_all_is_taken_before_any_other() {
+        let (old, busy, without) = (FamilyId(1), FamilyId(2), FamilyId(3));
+        let uses = [(old, 10), (busy, 90), (without, 1)];
+        let mut ordered = by_last_use(vec![busy, without, old], uses, |family| *family == without);
+        assert_eq!(ordered.pop(), Some(without), "every request waits for it, so it goes first");
+        assert_eq!(ordered.pop(), Some(busy));
     }
 }

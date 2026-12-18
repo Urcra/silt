@@ -56,9 +56,13 @@ impl Core {
                 return Some(event);
             }
             // They read no family, and the app shows nothing until `OpenWeb`
-            // answers: a daemon killed with the machine, as Windows does,
-            // starts with stale digests that take a cold store seconds.
-            Event::Request(Request::OpenWeb { .. } | Request::AgentHomes | Request::DaemonBuild, _) => {
+            // answers, nor starts a thread without its workspaces: a daemon
+            // killed with the machine, as Windows does, starts with stale
+            // digests that take a cold store seconds.
+            Event::Request(
+                Request::OpenWeb { .. } | Request::AgentHomes | Request::DaemonBuild | Request::Status | Request::Workspaces,
+                _,
+            ) => {
                 return Some(event);
             }
             // Views across families would load every family without a digest

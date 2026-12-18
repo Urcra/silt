@@ -1974,7 +1974,14 @@ mod tests {
         assert!(!core.stale_digests.is_empty(), "a family stored without the daemon has no digest yet");
         let (reply, _answer) = oneshot::channel();
         assert!(core.unless_loading(Event::Request(Request::Threads, reply)).is_none(), "a view across families waits");
-        for request in [Request::OpenWeb { cwd: None, once: false }, Request::AgentHomes, Request::DaemonBuild] {
+        let answered = [
+            Request::OpenWeb { cwd: None, once: false },
+            Request::AgentHomes,
+            Request::DaemonBuild,
+            Request::Status,
+            Request::Workspaces,
+        ];
+        for request in answered {
             let (reply, _answer) = oneshot::channel();
             assert!(core.unless_loading(Event::Request(request, reply)).is_some(), "what reads no family doesn't");
         }
