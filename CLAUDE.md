@@ -124,7 +124,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
    - Commit messages are Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `perf:`, `chore:`, `build:`), with an optional scope such as `feat(crdt): ...`.
    - They describe the change itself and never mention milestone or task ids (M1, M1-07, …).
    - Push after every commit.
-   - Pull requests follow `.github/pull_request_template.md`. A UI change needs screenshots of each new or changed screen in its description, uploaded to the PR rather than committed.
+   - Pull requests follow `.github/pull_request_template.md`. A UI change needs screenshots of each new or changed screen in its description, uploaded to the PR, never committed to its branch. Without a way to upload, commit them to a separate branch no PR merges and link them by commit (docs/contributing.md).
    - Commit with git. No local gate is required before committing or pushing: CI runs the whole gate on the pull request.
 3. **UI work starts with mockups:** before writing code for a feature that touches the UI, make artifact mockups of the finished feature, and share them so it can be seen and agreed on first.
    - Make one for each new or changed screen and state: empty, loading, error and full.
