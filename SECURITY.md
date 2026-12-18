@@ -10,8 +10,9 @@ Silt has no releases yet. Fixes land on `main`; build from it to get them.
 
 ## How Silt is meant to be used
 Silt records coding agents' sessions and syncs them through a server you run. Its threat model:
-- **Other people's work is untrusted.** Deltas from peers may be hostile. Silt checks them before they touch disk or become file names or arguments ([ADR 0016](docs/adr/0016-untrusted-peer-content.md)).
-- **What leaves your machine follows git.** Files sync as `git` would commit them. Secret-looking values in conversations are replaced before they're pushed ([ADR 0019](docs/adr/0019-redact-to-gits-threat-model.md)).
+- **Other people's work is untrusted.** Deltas from peers may be hostile. Silt checks them before they touch disk or become file names or arguments.
+- **What leaves your machine follows git.** Files sync as `git` would commit them. Secret-looking values in conversations are replaced before they're pushed.
+- **Your data stays with whoever runs Silt.** There is no Silt service and no telemetry; what Silt holds, where it goes and how it's erased is in [Data protection](docs/guide/data-protection.md).
 - **Agents are eager, not hostile.** Silt's sandbox keeps an agent that tries too hard away from what it shouldn't reach. It isn't built to contain an agent written to escape ([Silt's sandbox](docs/guide/sandbox.md)).
 
 ## Known limitations
@@ -23,7 +24,7 @@ These are known and accepted for now. Reports that find a way around what they d
   - values in the data directory's `secrets` file;
   - these token formats: `github_pat_`, `ghp_`, `gho_`, `ghs_`, `sk-ant-`, `sk-`, `xoxb-`, `xoxp-`, `AKIA`.
 
-  It misses other formats (private keys in PEM, JWTs, other providers' keys) and secrets in files, which sync as git would commit them. Placeholders name a secret by a hash keyed per machine ([ADR 0123](docs/adr/0123-redaction-ids-keyed-per-machine.md)). Ones pushed before that change used an unkeyed hash, so rotate a weak secret that may have been redacted then.
+  It misses other formats (private keys in PEM, JWTs, other providers' keys) and secrets in files, which sync as git would commit them. Placeholders name a secret by a hash keyed per machine. Ones pushed before that change used an unkeyed hash, so rotate a weak secret that may have been redacted then.
 - **Silt's sandbox is off until a workspace turns it on** (`silt workspace policy <name> --silt-sandbox on`). Outside it, agents run as you and could answer their own approvals through Silt's socket. Inside it:
   - the default network is any public host, so an agent can still send out what it reads; choose the gateway or no network to stop that;
   - shared build caches are writable;
