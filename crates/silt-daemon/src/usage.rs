@@ -56,6 +56,7 @@ impl Usage {
             (Provider::Copilot, Some(home)) => Some(copilot_token_of(home)),
             _ => None,
         };
+        let is_account = account_home.is_some();
         let home = match account_home {
             Some(home) => provider.of_account(home),
             None => provider.home(cwd).ok_or_else(|| CoreError::Invalid("HOME is not set".to_owned()))?,
@@ -84,7 +85,7 @@ impl Usage {
             return Ok(usage.clone());
         }
         let last = kept.get(&key).map(|(_, usage)| usage.clone()).filter(|usage| usage.unavailable.is_none());
-        let usage = self.ask(provider, &key.1, last, account_token).await;
+        let usage = self.ask(provider, &key.1, last, account_token, is_account).await;
         kept.insert(key, (Instant::now(), usage.clone()));
         Ok(usage)
     }
@@ -97,10 +98,11 @@ impl Usage {
         home: &Path,
         last: Option<AgentUsage>,
         account_token: Option<Option<String>>,
+        is_account: bool,
     ) -> AgentUsage {
         let now = now_ms();
         let asked = match provider {
-            Provider::Antigravity => self.ask_antigravity(home, now).await,
+            Provider::Antigravity => self.ask_antigravity(home, now, is_account).await,
             Provider::Claude | Provider::Codex | Provider::Copilot => {
                 let github = match (provider, account_token) {
                     (Provider::Copilot, Some(token)) => token,
@@ -133,7 +135,9 @@ impl Usage {
 
     /// Asks `agy` itself, with the sign-in it keeps in `home`, so Silt never
     /// reads Antigravity's OAuth tokens (ADR 0095, ADR 0157).
-    async fn ask_antigravity(&self, home: &Path, now: i64) -> Result<PlanUsage, String> {
+    /// An account's `agy` keeps its sign-in in its home, as its runs do, so
+    /// its usage is that account's, not the keyring's sign-in's.
+    async fn ask_antigravity(&self, home: &Path, now: i64, is_account: bool) -> Result<PlanUsage, String> {
         let agent = Provider::Antigravity.agent();
         if silt_agents::usage::antigravity_api_key(home) {
             return Err(UsageError::ApiKey(agent).to_string());
@@ -142,11 +146,12 @@ impl Usage {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let program = silt_os::find_program(&name, &path).ok_or_else(|| format!("{name} isn't on the daemon's PATH"))?;
         let couldnt_run = |_| format!("couldn't run {name} to check {agent}'s usage");
-        let version = run_briefly(&program, &["--version".to_owned()]).await.map_err(couldnt_run)?;
+        let version = run_briefly(&program, &["--version".to_owned()], &[]).await.map_err(couldnt_run)?;
         if !silt_agents::usage::antigravity_answers_usage(&version.stdout) {
             return Err(UsageError::Outdated(agent).to_string());
         }
-        let ran = run_briefly(&program, &silt_agents::usage::antigravity_usage_args(home)).await.map_err(couldnt_run)?;
+        let extra: &[(&str, &str)] = if is_account { silt_agents::antigravity::Antigravity.account_extra_env() } else { &[] };
+        let ran = run_briefly(&program, &silt_agents::usage::antigravity_usage_args(home), extra).await.map_err(couldnt_run)?;
         let failure = || silt_agents::usage::antigravity_failure(&format!("{}\n{}", ran.stdout, ran.stderr)).to_string();
         if !ran.finished {
             return Err(failure());
@@ -181,10 +186,11 @@ struct Ran {
 
 /// Runs `program` with nothing on stdin and stops it, with whatever it
 /// started, after [`WAIT`]: signed out, `agy` waits for a sign-in.
-async fn run_briefly(program: &Path, args: &[String]) -> std::io::Result<Ran> {
+async fn run_briefly(program: &Path, args: &[String], env: &[(&str, &str)]) -> std::io::Result<Ran> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
+        .envs(env.iter().copied())
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())

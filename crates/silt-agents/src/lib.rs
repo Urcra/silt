@@ -593,6 +593,12 @@ pub trait Agent: Send + Sync {
     fn sign_in_kept(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         self.sign_in(home, env)
     }
+    /// More variables an account's runs get, other than its own `default`'s,
+    /// such as one keeping its sign-in in the account's home rather than the
+    /// OS keyring every account on the machine would share (ADR 0230).
+    fn account_extra_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
     /// Whether two accounts' homes keep its sign-ins apart (ADR 0230).
     fn sign_in_apart(&self) -> SignInApart {
         if self.account_env(Path::new("")).is_empty() { SignInApart::No } else { SignInApart::Yes }
@@ -1141,7 +1147,8 @@ mod tests {
             assert!(env.iter().all(|(variable, folder)| HOME_VARIABLES.contains(variable) && folder == home));
         }
         assert_eq!(opencode::OpenCode.sign_in_apart(), SignInApart::No, "its sign-in file doesn't move with a home");
-        assert_eq!(antigravity::Antigravity.sign_in_apart(), SignInApart::Unchecked);
+        assert_eq!(antigravity::Antigravity.sign_in_apart(), SignInApart::Unchecked, "its own account may use the keyring");
+        assert_eq!(antigravity::Antigravity.account_extra_env(), [(antigravity::FILE_SIGN_IN, "1")], "another keeps a file");
         assert_eq!(claude::ClaudeCode.sign_in_apart(), SignInApart::Yes);
     }
 

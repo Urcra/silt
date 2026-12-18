@@ -94,8 +94,11 @@ pub fn env_for(
     if account.home.is_none() && !variables.is_empty() {
         std::fs::create_dir_all(home(data_dir, account))?;
     }
-    let mut env: Vec<(String, String)> =
-        variables.into_iter().map(|(variable, folder)| (variable.to_owned(), folder.to_string_lossy().into_owned())).collect();
+    let mut env: Vec<(String, String)> = variables
+        .into_iter()
+        .map(|(variable, folder)| (variable.to_owned(), folder.to_string_lossy().into_owned()))
+        .chain(agent.account_extra_env().iter().map(|(variable, value)| ((*variable).to_owned(), (*value).to_owned())))
+        .collect();
     if let Some(api_key) = &account.api_key {
         let variable = api_key
             .variable()
@@ -177,7 +180,8 @@ fn account_lookup(agent: &dyn Agent, home: &Path) -> impl Fn(&str) -> Option<Str
     }
 }
 
-/// Whether `account` is signed in here, where Silt can tell.
+/// Whether `account` is signed in here, where Silt can tell. An agent told
+/// to keep an account's sign-in in its home keeps it nowhere else.
 pub fn signed_in(data_dir: &Path, account: &Account) -> Option<bool> {
     if account.api_key.is_some() {
         return Some(true);
@@ -185,15 +189,19 @@ pub fn signed_in(data_dir: &Path, account: &Account) -> Option<bool> {
     let agent = adapter(&account.agent)?;
     let user_home = silt_os::home_dir()?;
     let files = agent.sign_in_kept(&user_home, &account_lookup(agent, &home(data_dir, account)));
+    if !agent.account_extra_env().is_empty() && !files.is_empty() {
+        return Some(files.iter().any(|file| file.exists()));
+    }
     signed_in_by(agent, &files)
 }
 
-/// Whether `account`'s sign-in is kept apart from its agent's others here:
-/// an agent that may keep it in the OS keyring keeps it apart once it's in
-/// the account's own home (ADR 0230).
+/// Whether `account`'s sign-in is kept apart from its agent's others here
+/// (ADR 0230): an agent that may keep a `default`'s in the OS keyring keeps
+/// another account's in its home, as it's told to.
 pub fn kept_apart(data_dir: &Path, account: &Account) -> silt_agents::SignInApart {
     let Some(agent) = adapter(&account.agent) else { return silt_agents::SignInApart::No };
     match agent.sign_in_apart() {
+        silt_agents::SignInApart::Unchecked if !agent.account_extra_env().is_empty() => silt_agents::SignInApart::Yes,
         silt_agents::SignInApart::Unchecked if signed_in(data_dir, account) == Some(true) => silt_agents::SignInApart::Yes,
         apart => apart,
     }
@@ -477,11 +485,12 @@ mod tests {
         let accounts = Accounts { accounts: vec![acme("agy"), acme("opencode")] };
         let name = AccountName::new("acme").expect("a name");
         let env = env_for(data.path(), &accounts, &AgentKey::new("agy"), &name).expect("its variables");
-        let home = data.path().join("accounts/agy/acme");
+        let home = data.path().join("accounts").join("agy").join("acme");
         assert_eq!(
             env,
             vec![
                 (silt_agents::antigravity::HOME_VARIABLE.to_owned(), home.to_string_lossy().into_owned()),
+                (silt_agents::antigravity::FILE_SIGN_IN.to_owned(), "1".to_owned()),
                 (ACCOUNT_VARIABLE.to_owned(), "acme".to_owned())
             ]
         );
@@ -528,12 +537,12 @@ mod tests {
     }
 
     #[test]
-    fn an_antigravity_account_keeps_its_sign_in_apart_once_it_is_in_its_home() {
+    fn an_antigravity_account_keeps_its_sign_in_in_its_own_home() {
         let data = tempfile::tempdir().expect("temp dir");
         let account = acme("agy");
-        assert_eq!(kept_apart(data.path(), &account), silt_agents::SignInApart::Unchecked);
-        assert_eq!(signed_in(data.path(), &account), None, "agy may keep it in a keyring instead");
-        let app = home(data.path(), &account).join(".gemini/antigravity-cli");
+        assert_eq!(kept_apart(data.path(), &account), silt_agents::SignInApart::Yes, "told to keep it in its home");
+        assert_eq!(signed_in(data.path(), &account), Some(false), "it keeps it nowhere else");
+        let app = home(data.path(), &account).join(".gemini").join("antigravity-cli");
         std::fs::create_dir_all(&app).expect("its folder");
         std::fs::write(app.join("antigravity-oauth-token"), "x").expect("its sign-in");
         assert_eq!(kept_apart(data.path(), &account), silt_agents::SignInApart::Yes);

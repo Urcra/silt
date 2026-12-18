@@ -27,6 +27,10 @@ const MCP_CONFIG: &str = "config/mcp_config.json";
 /// overlay of this folder's `.gemini`.
 pub const HOME_VARIABLE: &str = "SILT_ANTIGRAVITY_HOME";
 
+/// agy's own switch to keep its sign-in in a file in its `.gemini` rather
+/// than the OS keyring.
+pub const FILE_SIGN_IN: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
 /// The directory agy keeps its files in, `~/.gemini`, which it shares with
 /// Gemini CLI, or this process's account's.
 fn gemini_dir() -> Option<PathBuf> {
@@ -605,9 +609,16 @@ impl Agent for Antigravity {
         vec![app_dir(&crate::home_from(home, env, HOME_VARIABLE, "").join(".gemini")).join("antigravity-oauth-token")]
     }
 
-    /// agy may keep its sign-in in the OS keyring where there is one, which
-    /// two accounts' homes wouldn't keep apart; on Linux and WSL without a
-    /// keyring it's a file in `.gemini`.
+    /// agy keeps its sign-in in the OS keyring where there is one, under one
+    /// entry for every `--gemini_dir` (Windows' Credential Manager names it
+    /// `gemini:antigravity`): told so, it keeps an account's in a file in that
+    /// account's `.gemini` instead.
+    fn account_extra_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[(FILE_SIGN_IN, "1")]
+    }
+
+    /// Its `default` account may keep its sign-in in the keyring, where no
+    /// file shows it; every other account keeps it in a file.
     fn sign_in_apart(&self) -> crate::SignInApart {
         crate::SignInApart::Unchecked
     }

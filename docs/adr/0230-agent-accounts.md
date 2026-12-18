@@ -32,11 +32,11 @@ ADR 0065 gave each workspace an `env` for its agents, and the guide suggests set
 | Codex, Qudiks | `CODEX_HOME`, `QUDIKS_HOME` | `auth.json` |
 | GitHub Copilot | `COPILOT_HOME` | the keyring, under the login `config.json` names, so two logins stay apart |
 | Gemini CLI | `GEMINI_CLI_HOME` (the folder holding `.gemini`) | `.gemini/oauth_creds.json` |
-| Antigravity | the `.gemini` its `--gemini_dir` overlay links to, in place of `$HOME/.gemini` | a file where there's no keyring, as on Linux and WSL; with one, to be checked |
+| Antigravity | the `.gemini` its `--gemini_dir` overlay links to, in place of `$HOME/.gemini` | a file in it, `antigravity-cli/antigravity-oauth-token`, as it's told with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` |
 | OpenCode | none: its accounts sign in with a key | `~/.local/share/opencode/auth.json`, which moves only with every tool's data folder |
 
 - Each adapter's discovery, restore, import, memory, MCP configuration and settings paths read every account's home, not just the process's. Claude Code's, Codex's, Copilot's and Qudiks' already read every workspace's. Gemini CLI's and Antigravity's read only the process's home today, and so do the hook-less paths of OpenCode.
-- **An adapter says whether an account's home keeps its sign-in apart.** Where it can't, as for OpenCode, a second account signs in with a key. Antigravity keeps its sign-in in `.gemini/antigravity-cli/antigravity-oauth-token` where there's no keyring, as on Linux and WSL; where there is one it may keep it there instead. So an Antigravity account counts as apart once that file is in its own home, and until then its row says its sign-in may be shared with the agent's other accounts on this machine.
+- **An adapter says whether an account's home keeps its sign-in apart.** Where it can't, as for OpenCode, a second account signs in with a key. Antigravity keeps its sign-in in the OS keyring where there is one, under a single entry for every `--gemini_dir` (`gemini:antigravity` in Windows' Credential Manager), so an account's home alone didn't keep it apart. agy's own `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` makes it keep the sign-in in a file in the `.gemini` it's given instead, so Silt sets it for every Antigravity account but `default`: in its runs, its sign-ins and its plan usage. Silt never reads or moves the token itself, which Google's terms forbid. A `default` account stays as it was, keyring and all.
 
 **Workspace rules and defaults name accounts.**
 - **An account is allowed in every workspace until a workspace's rules say otherwise.** Adding one asks nothing about workspaces. Restricting it is the workspace's job, in its rules, as for agents.

@@ -387,19 +387,19 @@ fn free_name(accounts: &Accounts, agent: &AgentKey, wanted: &str) -> AccountName
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     #[test]
     fn a_workspaces_agent_home_becomes_its_default_account_in_the_same_folder() {
-        let mut workspaces: crate::Workspaces = serde_json::from_str(
-            r#"{"default":"personal","workspaces":[
-                {"id":"personal","name":"Personal"},
-                {"id":"acme","name":"Acme","env":{"CLAUDE_CONFIG_DIR":"/home/ada/.config/work/claude","AWS_PROFILE":"acme"}},
-                {"id":"acme-2","name":"Acme labs","env":{"CLAUDE_CONFIG_DIR":"/home/ada/.config/work/claude"}}
-            ]}"#,
-        )
+        let home = std::env::temp_dir().join("work-claude");
+        let mut workspaces: crate::Workspaces = serde_json::from_value(serde_json::json!({
+            "default": "personal",
+            "workspaces": [
+                {"id": "personal", "name": "Personal"},
+                {"id": "acme", "name": "Acme", "env": {"CLAUDE_CONFIG_DIR": home, "AWS_PROFILE": "acme"}},
+                {"id": "acme-2", "name": "Acme labs", "env": {"CLAUDE_CONFIG_DIR": home}}
+            ]
+        }))
         .expect("workspaces");
         let mut accounts = Accounts::default();
         let adopted = adopt_homes(&mut workspaces, &mut accounts, |variable| {
@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(adopted.iter().map(|a| a.account.to_string()).collect::<Vec<_>>(), ["claude:acme", "claude:acme"]);
         assert_eq!(accounts.accounts.len(), 1, "one folder, one account");
         let acme = &accounts.accounts[0];
-        assert_eq!((acme.label.as_str(), acme.home.as_deref()), ("Acme", Some(Path::new("/home/ada/.config/work/claude"))));
+        assert_eq!((acme.label.as_str(), acme.home.as_deref()), ("Acme", Some(home.as_path())));
         for workspace in workspaces.workspaces.iter().filter(|workspace| workspace.id.as_str() != "personal") {
             assert!(!workspace.env.contains_key("CLAUDE_CONFIG_DIR"));
             assert_eq!(workspace.defaults.accounts.get(&AgentKey::new("claude")), Some(&name("acme")));
