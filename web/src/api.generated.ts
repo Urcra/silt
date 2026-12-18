@@ -4118,7 +4118,7 @@ export type UpdateSource = {
 /**
  * Only a verified GitHub owner/name. Never expose a remote URL or credentials.
  */
-repository: string | null, branch: string | null, enabled: boolean, custom: boolean, divergence: Divergence | null, };
+repository: string | null, branch: string | null, enabled: boolean, custom: boolean, overridden: boolean, divergence: Divergence | null, };
 
 export type UpdateView = { build: BuildView, update_source: UpdateSource | null, 
 /**

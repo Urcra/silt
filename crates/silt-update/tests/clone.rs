@@ -138,3 +138,33 @@ fn a_custom_source_compares_the_published_tip_and_only_toggles_its_own_branch() 
     git(&clone, &["remote", "set-url", "origin", "git@github.com:Urcra/silt.git"]);
     assert!(!check::update_source(&build, false).expect("source").custom);
 }
+
+#[test]
+fn source_override_fetches_the_chosen_branch_and_preserves_git_tracking() {
+    let root = tempfile::tempdir().expect("dir");
+    let (upstream, clone, first) = clone_of_upstream(root.path());
+    let build = built(&clone, &first);
+    git(&upstream, &["switch", "-c", "my/fixes"]);
+    let newest = commit(&upstream, "fix", "one", "fix");
+    git(&clone, &["config", &format!("url.{}.insteadOf", upstream.display()), "https://github.com/example/silt.git"]);
+    let choose = |repo: &str, branch: &str| check::set_source(&build, Some((repo.into(), branch.into())));
+    choose("example/silt", "my/fixes").expect("valid override");
+    let view = check::update_source(&build, false).expect("source");
+    assert!(view.overridden);
+    assert_eq!(view.repository.as_deref(), Some("example/silt"));
+    assert_eq!(view.branch.as_deref(), Some("my/fixes"));
+    for (repo, branch) in [
+        ("example/silt", "missing"),
+        ("example/silt", "bad:ref"),
+        ("https://github.com/example/silt", "main"),
+        ("../silt", "main"),
+    ] {
+        assert!(choose(repo, branch).is_err());
+    }
+    assert!(matches!(check::dev(&build, true), Availability::Behind{target,..} if target == newest));
+    assert_eq!(git(&clone, &["rev-parse", "HEAD"]), first.as_str());
+    assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/main");
+    check::set_source(&build, None).expect("reset");
+    assert_eq!(check::dev(&build, true), Availability::UpToDate);
+    assert!(!check::update_source(&build, false).expect("source").overridden);
+}

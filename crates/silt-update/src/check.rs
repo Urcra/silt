@@ -146,6 +146,7 @@ pub struct UpdateSource {
     pub branch: Option<String>,
     pub enabled: bool,
     pub custom: bool,
+    pub overridden: bool,
     pub divergence: Option<Divergence>,
 }
 
@@ -166,6 +167,71 @@ fn github_repo(url: &str) -> Option<String> {
     let valid =
         |part: &str| !matches!(part, "" | "." | "..") && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
     (valid(owner) && valid(repo)).then(|| path.to_owned())
+}
+
+/// An update-only source leaves the developer's pull and push targets alone.
+struct Override {
+    repo: String,
+    branch: String,
+}
+
+impl Override {
+    fn parse(source: &Source, value: &str) -> Result<Self, CheckError> {
+        let (repo, branch) = value.split_once(':').ok_or(CheckError::InvalidSource)?;
+        if github_repo(&format!("https://github.com/{repo}")).as_deref() != Some(repo)
+            || branch.starts_with('-')
+            || branch.contains('\0')
+            || !ran(source, &["check-ref-format", &format!("refs/heads/{branch}")], GIT_WAIT)?.status.success()
+        {
+            return Err(CheckError::InvalidSource);
+        }
+        Ok(Self { repo: repo.into(), branch: branch.into() })
+    }
+
+    fn reference(&self) -> String {
+        format!("refs/silt/sources/{}/{}/tip", self.repo, self.branch)
+    }
+
+    fn fetch(&self, source: &Source) -> Result<(), CheckError> {
+        let url = format!("https://github.com/{}.git", self.repo);
+        let spec = format!("+refs/heads/{}:{}", self.branch, self.reference());
+        let args = ["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", "--", &url, &spec];
+        let result = ran(source, &args, FETCH_WAIT)?;
+        if !result.status.success() {
+            return Err(CheckError::SourceUnavailable);
+        }
+        Ok(())
+    }
+}
+
+fn override_source(source: &Source, local: &str) -> Result<Option<Override>, CheckError> {
+    let key = format!("branch.{local}.siltSource");
+    let args = ["config", "--local", "--get", &key];
+    let result = ran(source, &args, GIT_WAIT)?;
+    match result.status.code() {
+        Some(1) => Ok(None),
+        Some(0) => Override::parse(source, result.stdout.trim_end()).map(Some),
+        _ => Err(failed(&args, &result)),
+    }
+}
+
+/// Validate and fetch before replacing the previous setting. None restores Git tracking.
+pub fn set_source(build: &BuildInfo, target: Option<(String, String)>) -> Result<(), String> {
+    let (source, local) = installed_branch(build).ok_or("The checkout must be on the installed dev branch.")?;
+    let key = format!("branch.{local}.siltSource");
+    if let Some((repository, branch)) = target {
+        let value = format!("{}:{}", repository.trim(), branch.trim());
+        let selected = Override::parse(source, &value).map_err(|e| e.to_string())?;
+        selected.fetch(source).map_err(|e| e.to_string())?;
+        text(source, &["config", "--local", &key, &value]).map_err(|e| e.to_string())?;
+    } else {
+        let args = ["config", "--local", "--unset-all", &key];
+        let result = ran(source, &args, GIT_WAIT).map_err(|e| e.to_string())?;
+        if !matches!(result.status.code(), Some(0 | 5)) {
+            return Err(failed(&args, &result).to_string());
+        }
+    }
+    Ok(())
 }
 
 fn enabled(source: &Source, branch: &str) -> bool {
@@ -197,8 +263,8 @@ pub fn set_branch(build: &BuildInfo, allow: bool) -> Result<(), String> {
 
 /// Compare the published update branch with Silt main. This fetch never changes the
 /// checkout, a tracking branch, or FETCH_HEAD. A failed comparison cannot block updates.
-fn compare(source: &Source) -> Option<Divergence> {
-    let tip = text(source, &["rev-parse", "--verify", "@{upstream}"]).ok().and_then(|s| Commit::parse(&s))?;
+fn compare(source: &Source, reference: &str) -> Option<Divergence> {
+    let tip = text(source, &["rev-parse", "--verify", reference]).ok().and_then(|s| Commit::parse(&s))?;
     let dest = "refs/silt/update/main";
     let spec = format!("+refs/heads/main:{dest}");
     let result = ran(
@@ -219,18 +285,26 @@ fn compare(source: &Source) -> Option<Divergence> {
 pub fn update_source(build: &BuildInfo, fetch: bool) -> Option<UpdateSource> {
     let (source, local) = installed_branch(build)?;
     let enabled = enabled(source, local);
-    let remote = text(source, &["config", "--get", &format!("branch.{local}.remote")]).ok();
-    let repository = remote
-        .filter(|r| !r.starts_with('-'))
-        .and_then(|r| text(source, &["remote", "get-url", "--", &r]).ok())
-        .and_then(|url| github_repo(&url));
-    let branch = text(source, &["config", "--get", &format!("branch.{local}.merge")])
-        .ok()
-        .and_then(|r| r.strip_prefix("refs/heads/").map(str::to_owned));
+    let selected = override_source(source, local).ok()?;
+    let overridden = selected.is_some();
+    let (repository, branch, reference) = if let Some(target) = selected {
+        let reference = target.reference();
+        (Some(target.repo), Some(target.branch), reference)
+    } else {
+        let remote = text(source, &["config", "--get", &format!("branch.{local}.remote")]).ok();
+        let repository = remote
+            .filter(|r| !r.starts_with('-'))
+            .and_then(|r| text(source, &["remote", "get-url", "--", &r]).ok())
+            .and_then(|url| github_repo(&url));
+        let branch = text(source, &["config", "--get", &format!("branch.{local}.merge")])
+            .ok()
+            .and_then(|r| r.strip_prefix("refs/heads/").map(str::to_owned));
+        (repository, branch, "@{upstream}".to_owned())
+    };
     let custom =
         repository.as_ref().is_some_and(|repo| !repo.eq_ignore_ascii_case("Urcra/silt") || branch.as_deref() != Some(MAIN));
-    let divergence = if fetch && enabled && custom { compare(source) } else { None };
-    Some(UpdateSource { repository, branch, enabled, custom, divergence })
+    let divergence = if fetch && enabled && custom { compare(source, &reference) } else { None };
+    Some(UpdateSource { repository, branch, enabled, custom, overridden, divergence })
 }
 
 /// Check the build and any explicit branch opt-in before fetching. Return its clone and
@@ -373,6 +447,10 @@ fn utc_seconds(text: &str) -> Option<i64> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckError {
+    #[error("Enter a GitHub repository as owner/repo and a valid branch name.")]
+    InvalidSource,
+    #[error("Could not fetch this GitHub branch. Check the repository, branch and your access.")]
+    SourceUnavailable,
     #[error("could not run git: {0}")]
     Run(#[source] std::io::Error),
     #[error("`git {args}` failed: {reason}")]
@@ -432,37 +510,45 @@ fn facts(source: &Source, built: &Commit, branch_name: &str, fetch: bool) -> Res
     if facts.branch.as_deref() != Some(branch_name) || dirty {
         return Ok(facts);
     }
-    let remote_key = format!("branch.{branch_name}.remote");
-    let Ok(remote) = text(source, &["config", "--get", &remote_key]) else {
-        return Ok(facts);
-    };
-    if remote.is_empty() || remote.starts_with('-') {
-        return Ok(facts);
-    }
-    if fetch {
-        let merge_key = format!("branch.{branch_name}.merge");
-        let Ok(merge) = text(source, &["config", "--get", &merge_key]) else {
+    let upstream_ref = if let Some(target) = override_source(source, branch_name)? {
+        if fetch {
+            target.fetch(source)?;
+        }
+        target.reference()
+    } else {
+        let remote_key = format!("branch.{branch_name}.remote");
+        let Ok(remote) = text(source, &["config", "--get", &remote_key]) else {
             return Ok(facts);
         };
-        if !merge.starts_with("refs/heads/") || !ran(source, &["check-ref-format", &merge], GIT_WAIT)?.status.success() {
+        if remote.is_empty() || remote.starts_with('-') {
             return Ok(facts);
         }
-        let args = ["fetch", "--quiet", "--no-tags", "--", remote.as_str(), &merge];
-        let mut fetched = ran(source, &args, FETCH_WAIT)?;
-        for _ in 0..FETCH_RETRIES {
-            if fetched.status.success() || !another_fetch_ran(&fetched.stderr) {
-                break;
+        if fetch {
+            let merge_key = format!("branch.{branch_name}.merge");
+            let Ok(merge) = text(source, &["config", "--get", &merge_key]) else {
+                return Ok(facts);
+            };
+            if !merge.starts_with("refs/heads/") || !ran(source, &["check-ref-format", &merge], GIT_WAIT)?.status.success() {
+                return Ok(facts);
             }
-            std::thread::sleep(FETCH_RETRY_AFTER);
-            fetched = ran(source, &args, FETCH_WAIT)?;
+            let args = ["fetch", "--quiet", "--no-tags", "--", remote.as_str(), &merge];
+            let mut fetched = ran(source, &args, FETCH_WAIT)?;
+            for _ in 0..FETCH_RETRIES {
+                if fetched.status.success() || !another_fetch_ran(&fetched.stderr) {
+                    break;
+                }
+                std::thread::sleep(FETCH_RETRY_AFTER);
+                fetched = ran(source, &args, FETCH_WAIT)?;
+            }
+            if !fetched.status.success() {
+                return Err(failed(&args, &fetched));
+            }
         }
-        if !fetched.status.success() {
-            return Err(failed(&args, &fetched));
-        }
-    }
-    let upstream_ref = "@{upstream}";
+        "@{upstream}".to_owned()
+    };
+
     let Some(upstream) =
-        text(source, &["rev-parse", "--verify", "--quiet", upstream_ref]).ok().and_then(|hash| Commit::parse(&hash))
+        text(source, &["rev-parse", "--verify", "--quiet", &upstream_ref]).ok().and_then(|hash| Commit::parse(&hash))
     else {
         return Ok(facts);
     };

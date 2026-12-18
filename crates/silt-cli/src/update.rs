@@ -48,7 +48,12 @@ pub fn check() -> Result<(), Exn<CliError>> {
             .or_raise(|| CliError("could not start a runtime".into()))?
             .block_on(silt_daemon::updates::released(&silt_daemon::updates::release_client(), &build)),
     };
-    println!("{}", availability.explain(build.branch.as_deref().unwrap_or(check::MAIN)));
+    let target = if matches!(availability, Availability::Behind { .. }) {
+        check::update_source(&build, false).and_then(|source| source.branch)
+    } else {
+        None
+    };
+    println!("{}", availability.explain(target.as_deref().or(build.branch.as_deref()).unwrap_or(check::MAIN)));
     let listed = match &availability {
         Availability::Behind { commits, ahead, .. } | Availability::Nightly { commits, ahead, .. } => Some((commits, *ahead)),
         _ => None,

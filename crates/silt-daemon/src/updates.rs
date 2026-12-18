@@ -100,7 +100,10 @@ impl Updates {
         });
     }
 
-    pub(crate) async fn set_branch(self: &Arc<Self>, enabled: bool) -> Result<(), CoreError> {
+    pub(crate) async fn configure(
+        self: &Arc<Self>,
+        change: impl FnOnce(&BuildInfo) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), CoreError> {
         {
             let mut checked = self.checked.lock().expect("lock");
             if checked.checking || run::lock_held(&self.data_dir) {
@@ -109,9 +112,7 @@ impl Updates {
             checked.checking = true;
         }
         let build = self.build.clone();
-        let result = tokio::task::spawn_blocking(move || check::set_branch(&build, enabled))
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()));
+        let result = tokio::task::spawn_blocking(move || change(&build)).await.unwrap_or_else(|error| Err(error.to_string()));
         *self.checked.lock().expect("lock") = Checked::default();
         result.map_err(CoreError::Invalid)?;
         self.check_if_due();

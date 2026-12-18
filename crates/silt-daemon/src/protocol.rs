@@ -229,6 +229,10 @@ pub enum Request {
     SetUpdateBranch {
         enabled: bool,
     },
+    /// Set a GitHub update source, or restore the clone's tracking branch.
+    SetUpdateSource {
+        target: Option<(String, String)>,
+    },
     /// Starts updating this machine's Silt.
     UpdateStart,
     /// Whether an installed update waits for agents to finish before the

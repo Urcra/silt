@@ -1,1 +1,1 @@
-- Dev builds can follow another trusted Git branch in **Settings › Updates**. A custom GitHub source shows commits ahead of and behind upstream, with a sidebar reminder when behind. See the [guide](docs/guide/index.md).
+- Dev builds can follow a trusted GitHub repository and branch in **Settings › Updates**. A custom GitHub source shows commits ahead of and behind upstream, with a sidebar reminder when behind. **Restart daemon** waits for active turns to finish. See the [guide](docs/guide/index.md).

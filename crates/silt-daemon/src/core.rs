@@ -2180,7 +2180,17 @@ impl Core {
             }
             Request::SetUpdateBranch { enabled } => {
                 let updates = self.updates.clone();
-                return answer_later(reply, Ok(async move { updates.set_branch(enabled).await }));
+                return answer_later(
+                    reply,
+                    Ok(async move { updates.configure(move |build| silt_update::check::set_branch(build, enabled)).await }),
+                );
+            }
+            Request::SetUpdateSource { target } => {
+                let updates = self.updates.clone();
+                return answer_later(
+                    reply,
+                    Ok(async move { updates.configure(move |build| silt_update::check::set_source(build, target)).await }),
+                );
             }
             Request::UpdateCheck => {
                 self.updates.start_check();

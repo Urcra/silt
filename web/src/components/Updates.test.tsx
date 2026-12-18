@@ -19,6 +19,7 @@ function show(custom: boolean) {
       branch,
       enabled: true,
       custom,
+      overridden: custom,
       divergence: custom ? { ahead: 1, behind: 12 } : null,
     },
     availability: { kind: 'up_to_date' },
@@ -57,4 +58,32 @@ test('the installation can be current while the fork is behind', () => {
   )
   fireEvent.click(screen.getByRole('switch'))
   expect(save).toHaveBeenCalledWith(false)
+})
+
+test('editing checks the requested source and keeps the form open on failure', async () => {
+  const save = vi.spyOn(api, 'setUpdateSource').mockRejectedValue(new Error('Branch missing'))
+  show(false)
+  fireEvent.click(screen.getByRole('button', { name: 'Edit source' }))
+  fireEvent.change(screen.getByLabelText('Repository'), { target: { value: 'other/silt' } })
+  fireEvent.change(screen.getByLabelText('Branch'), { target: { value: 'my/fixes' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save source' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Branch missing')
+  expect(save).toHaveBeenCalledWith({ repository: 'other/silt', branch: 'my/fixes' })
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(screen.getByText('Urcra/silt')).toBeTruthy()
+})
+
+test('restoring Git tracking clears only the update override', () => {
+  const save = vi.spyOn(api, 'setUpdateSource').mockResolvedValue(null)
+  show(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Edit source' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Use Git tracking' }))
+  expect(save).toHaveBeenCalledWith(null)
+})
+
+test('restart waits for working agents', () => {
+  const restart = vi.spyOn(api, 'restartDaemon').mockResolvedValue(null)
+  show(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Restart daemon' }))
+  expect(restart).toHaveBeenCalledWith(false)
 })

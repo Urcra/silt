@@ -136,7 +136,7 @@ fn an_opted_in_branch_follows_its_own_upstream_and_leaves_main_alone() {
     assert!(text(&disabled).contains("updates are off"), "{}", text(&disabled));
     git(&setup.clone, &["config", "branch.my/build.siltUpdate", "true"]);
     let checked = setup.run(&["update", "--check"], &env);
-    assert!(text(&checked).contains("my/build is 3 commits ahead"), "{}", text(&checked));
+    assert!(text(&checked).contains("published is 3 commits ahead"), "{}", text(&checked));
     let updated = setup.run(&["update"], &env);
     assert!(updated.status.success(), "{}", text(&updated));
     assert_eq!(git(&setup.clone, &["rev-parse", "HEAD"]), git(&setup.upstream, &["rev-parse", "HEAD"]));
@@ -219,6 +219,28 @@ impl Setup {
         let (json, status) = said.rsplit_once('\n').expect("a status line");
         (status.to_owned(), serde_json::from_str(json).unwrap_or(serde_json::Value::Null))
     }
+}
+
+#[test]
+fn settings_can_change_and_restore_the_update_source_without_retargeting_git() {
+    let setup = Setup::new();
+    git(&setup.clone, &["config", &format!("url.{}.insteadOf", setup.upstream.display()), "https://github.com/Urcra/silt.git"]);
+    let ready = |overridden: bool| {
+        common::eventually(|| {
+            let view = setup.web("GET", "/api/update").1;
+            view["checking"] == false && view["update_source"]["overridden"] == overridden
+        })
+    };
+    assert!(ready(false));
+    let target = serde_json::json!({"repository":"Urcra/silt", "branch":"main"});
+    let (status, body) = setup.web_with("POST", "/api/update/source", Some(target));
+    assert_eq!(status, "200", "{body}");
+    assert!(ready(true));
+    assert_eq!(setup.web("GET", "/api/update").1["update_source"]["repository"], "Urcra/silt");
+    let (status, body) = setup.web_with("POST", "/api/update/source", Some(serde_json::Value::Null));
+    assert_eq!(status, "200", "{body}");
+    assert!(ready(false));
+    assert_eq!(git(&setup.clone, &["rev-parse", "--abbrev-ref", "@{upstream}"]).trim(), "origin/main");
 }
 
 #[test]

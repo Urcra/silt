@@ -10,7 +10,7 @@ import { useNow } from '../now'
 import { keys, message } from '../query'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { ago } from '../time'
-import { Button, Dot, Icon, Spinner, Switch, Tag, cx, toast } from '../ui'
+import { Button, Dot, Icon, Input, Spinner, Switch, Tag, cx, toast } from '../ui'
 import { inFlight, offReason, sameCommit, took, updateState, useUpdate } from '../updates'
 
 /** Text with `code` spans, as the reasons are written. */
@@ -42,7 +42,135 @@ const CHANNEL = {
   dev: { label: 'Dev', tone: 'info' },
 } as const
 
-function UpdateSourceCard({ view, busy, change }: { view: UpdateView; busy: boolean; change: (enabled: boolean) => void }) {
+function SourceEditor({
+  source,
+  close,
+  disabled,
+}: {
+  source: NonNullable<UpdateView['update_source']>
+  close: () => void
+  disabled: boolean
+}) {
+  const queries = useQueryClient()
+  const [repository, setRepository] = useState(source.repository ?? '')
+  const [branch, setBranch] = useState(source.branch ?? '')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string>()
+  const save = async (reset: boolean) => {
+    setSaving(true)
+    setError(undefined)
+    try {
+      await api.setUpdateSource(reset ? null : { repository: repository.trim(), branch: branch.trim() })
+      await queries.invalidateQueries({ queryKey: keys.update })
+      close()
+    } catch (failure) {
+      setError(message(failure))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <form
+      className="flex flex-col gap-3"
+      onSubmit={(event) => {
+        event.preventDefault()
+        void save(false)
+      }}
+    >
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="flex min-w-0 flex-col gap-1 text-xs">
+          Repository
+          <Input
+            className="w-full font-mono"
+            value={repository}
+            onChange={(event) => setRepository(event.target.value)}
+            placeholder="owner/repository"
+            required
+            disabled={saving}
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+        </label>
+        <label className="flex min-w-0 flex-col gap-1 text-xs">
+          Branch
+          <Input
+            className="w-full font-mono"
+            value={branch}
+            onChange={(event) => setBranch(event.target.value)}
+            placeholder="main"
+            required
+            disabled={saving}
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+        </label>
+      </div>
+      <p className="text-xs text-fg-2">
+        Only choose a GitHub source you trust. Updates run its code on this machine. Saving checks the branch and leaves your Git
+        remotes and checkout unchanged.
+      </p>
+      {error && (
+        <p role="alert" className="text-xs text-danger">
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {source.overridden && (
+          <Button type="button" disabled={disabled || saving} onClick={() => void save(true)}>
+            Use Git tracking
+          </Button>
+        )}
+        <span className="flex-1" />
+        <Button type="button" disabled={saving} onClick={close}>
+          Cancel
+        </Button>
+        <Button type="submit" variant="primary" disabled={disabled || saving || !repository.trim() || !branch.trim()}>
+          {saving ? 'Checking…' : 'Save source'}
+        </Button>
+      </div>
+    </form>
+  )
+}
+
+function RestartDaemon({ disabled }: { disabled: boolean }) {
+  const queries = useQueryClient()
+  const [pending, setPending] = useState(false)
+  const restart = async () => {
+    setPending(true)
+    try {
+      await api.restartDaemon(false)
+      toast('Restart requested. The daemon waits for active turns to finish.', 'ok')
+      void queries.invalidateQueries({ queryKey: keys.daemon })
+    } catch (failure) {
+      toast(message(failure), 'danger')
+    } finally {
+      setPending(false)
+    }
+  }
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+      <span className="text-xs text-fg-2">The daemon waits for active agents to finish their turns.</span>
+      <Button icon="reload" onClick={() => void restart()} disabled={disabled || pending}>
+        Restart daemon
+      </Button>
+    </div>
+  )
+}
+
+function UpdateSourceCard({
+  view,
+  busy,
+  change,
+  editing,
+  setEditing,
+}: {
+  view: UpdateView
+  busy: boolean
+  change: (enabled: boolean) => void
+  editing: boolean
+  setEditing: (editing: boolean) => void
+}) {
+  const disabled = busy || view.checking || inFlight(view.run)
   const source = view.update_source
   if (!source) return null
   const { repository, branch, enabled, custom, divergence } = source
@@ -54,28 +182,43 @@ function UpdateSourceCard({ view, busy, change }: { view: UpdateView; busy: bool
   return (
     <div className="divide-y divide-line rounded-md border border-line bg-elevated text-sm">
       <div className="flex flex-col gap-2 px-4 py-3">
-        <h3 className="font-medium">Update source</h3>
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
-          <dt className="text-fg-2">Repository</dt>
-          <dd className="break-all text-right font-mono">
-            {repository ?? (branch ? 'Configured Git remote' : 'No upstream configured')}
-          </dd>
-          <dt className="text-fg-2">Branch</dt>
-          <dd className="break-all text-right font-mono">{branch ?? '—'}</dd>
-        </dl>
-        {local && local !== 'main' && (
-          <div className="flex items-center justify-between gap-3 pt-1">
-            <div>
-              <p>Allow updates from this branch</p>
-              <p className="text-xs text-fg-2">Updates build and run code from this source. Only enable it if you trust it.</p>
-            </div>
-            <Switch
-              label="Allow updates from this branch"
-              on={enabled}
-              onChange={change}
-              disabled={busy || view.checking || inFlight(view.run) || (!enabled && !branch)}
-            />
-          </div>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-medium">Update source</h3>
+          {!editing && (
+            <Button size="sm" disabled={disabled} onClick={() => setEditing(true)}>
+              Edit source
+            </Button>
+          )}
+        </div>
+        {editing ? (
+          <SourceEditor source={source} disabled={disabled} close={() => setEditing(false)} />
+        ) : (
+          <>
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
+              <dt className="text-fg-2">Repository</dt>
+              <dd className="break-all text-right font-mono">
+                {repository ?? (branch ? 'Configured Git remote' : 'No upstream configured')}
+              </dd>
+              <dt className="text-fg-2">Branch</dt>
+              <dd className="break-all text-right font-mono">{branch ?? '—'}</dd>
+            </dl>
+            {local && local !== 'main' && (
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <div>
+                  <p>Allow updates from this branch</p>
+                  <p className="text-xs text-fg-2">
+                    Updates build and run code from this source. Only enable it if you trust it.
+                  </p>
+                </div>
+                <Switch
+                  label="Allow updates from this branch"
+                  on={enabled}
+                  onChange={change}
+                  disabled={busy || view.checking || inFlight(view.run) || (!enabled && !branch)}
+                />
+              </div>
+            )}
+          </>
         )}
       </div>
       {custom && enabled && (
@@ -332,12 +475,14 @@ function Output({ lines, open, failed }: { lines: string[]; open: boolean; faile
 export function UpdatesSettings() {
   const queries = useQueryClient()
   const update = useUpdate()
+  const [editing, setEditing] = useState(false)
   const now = useNow(30_000)
   const [busy, setBusy] = useState<'check' | 'start' | 'restart' | 'source'>()
   const [error, setError] = useState<string>()
   const view = update.data
   const state = updateState(view)
   const branch = view?.build.branch ?? 'main'
+  const targetBranch = view?.update_source?.branch ?? branch
   const refresh = () => void queries.invalidateQueries({ queryKey: keys.update })
   const act = (doing: 'check' | 'start' | 'restart' | 'source', call: () => Promise<unknown>) => {
     setBusy(doing)
@@ -388,7 +533,11 @@ export function UpdatesSettings() {
         {showCheck && (
           <>
             <span className="text-2xs text-fg-3">{checked}</span>
-            <Button icon="reload" onClick={() => act('check', api.checkUpdate)} disabled={view.checking || busy === 'check'}>
+            <Button
+              icon="reload"
+              onClick={() => act('check', api.checkUpdate)}
+              disabled={view.checking || busy !== undefined || (editing && !!view.update_source)}
+            >
               Check now
             </Button>
           </>
@@ -397,6 +546,8 @@ export function UpdatesSettings() {
       <BuildCard build={view.build} />
       <UpdateSourceCard
         view={view}
+        editing={editing && !!view.update_source}
+        setEditing={setEditing}
         busy={busy !== undefined}
         change={(enabled) => act('source', () => api.setUpdateBranch(enabled))}
       />
@@ -411,7 +562,7 @@ export function UpdatesSettings() {
               'This is the latest nightly.'
             ) : (
               <>
-                Up to date with <Code>{branch}</Code>
+                Up to date with <Code>{targetBranch}</Code>
               </>
             )}
           </span>
@@ -426,7 +577,7 @@ export function UpdatesSettings() {
             now={now}
             lead={
               <>
-                <Code>{branch}</Code> is
+                <Code>{targetBranch}</Code> is
               </>
             }
           />
@@ -462,7 +613,7 @@ export function UpdatesSettings() {
               size="lg"
               icon="arrowUp"
               onClick={() => act('start', api.startUpdate)}
-              disabled={busy === 'start'}
+              disabled={busy !== undefined || view.checking || (editing && !!view.update_source)}
             >
               Update now
             </Button>
@@ -513,7 +664,11 @@ export function UpdatesSettings() {
 
       {state === 'failed' && (
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="primary" onClick={() => act('start', api.startUpdate)} disabled={busy === 'start'}>
+          <Button
+            variant="primary"
+            onClick={() => act('start', api.startUpdate)}
+            disabled={busy !== undefined || view.checking || (editing && !!view.update_source)}
+          >
             Retry
           </Button>
           <Button
@@ -673,6 +828,7 @@ export function UpdatesSettings() {
         </p>
       )}
       {error && <p className="text-xs text-danger">{error}</p>}
+      <RestartDaemon disabled={inFlight(view.run) || busy !== undefined || (editing && !!view.update_source)} />
     </section>
   )
 }
