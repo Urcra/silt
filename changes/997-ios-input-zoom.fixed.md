@@ -1,0 +1,1 @@
+- Fixed: on an iPhone, tapping the prompt box zoomed the page in and cut off the send button. Text fields are 16 px on touch screens, which stops iOS zooming, and the suggestion shown over the prompt matches.
