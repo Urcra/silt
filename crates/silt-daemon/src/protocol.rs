@@ -118,6 +118,21 @@ impl Request {
     }
 }
 
+/// From the authenticated loopback UI only, never a socket or sync message.
+#[derive(Clone, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CopilotSignIn {
+    Saved,
+    Github,
+    Session { token: String },
+}
+
+impl std::fmt::Debug for CopilotSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CopilotSignIn")
+    }
+}
+
 /// One request per line on the daemon socket, answered by one response line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
@@ -2007,6 +2022,11 @@ pub enum Request {
     AcpSignIn {
         thread: String,
         method: String,
+    },
+    #[serde(skip)]
+    CopilotSignIn {
+        thread: String,
+        choice: CopilotSignIn,
     },
     /// A code from the sign-in's page, for the sign-in to take.
     AcpSignInCode {

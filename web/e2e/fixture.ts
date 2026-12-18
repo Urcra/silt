@@ -68,8 +68,23 @@ export function fixture(): Fixture {
 
 /** Runs `silt` against the fixture's data, as a person at a terminal would. */
 export function silt(...args: string[]): string {
-  const { siltHome } = fixture()
-  return execFileSync(SILT, args, { encoding: 'utf8', env: { ...process.env, SILT_HOME: siltHome } })
+  const { siltHome, work } = fixture()
+  return execFileSync(SILT, args, {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      SILT_HOME: siltHome,
+      HOME: join(work, 'home'),
+      CLAUDE_CONFIG_DIR: join(work, 'claude'),
+      SILT_CLAUDE_BIN: join(import.meta.dirname, 'fake-claude.sh'),
+      SILT_COPILOT_BIN: join(work, 'no-copilot'),
+      CODEX_HOME: undefined,
+      GEMINI_CLI_HOME: undefined,
+      COPILOT_HOME: undefined,
+      XDG_DATA_HOME: undefined,
+      XDG_CONFIG_HOME: undefined,
+    },
+  })
 }
 
 /** Stops the thread's agent, from the bottom of the composer's agent menu. Its panel opens over the whole page,

@@ -28,7 +28,7 @@ import {
 import { useNow } from '../now'
 import { tokens } from '../transcript'
 import { keys, message } from '../query'
-import { hosted } from '../served'
+import { hosted, onLan } from '../served'
 import { UsageRing } from './UsageRing'
 import { formatKeys, useActions, useShortcut } from '../shortcuts'
 import { Button, Dot, Icon, Input, Kbd, Spinner, buttonClass, toast } from '../ui'
@@ -304,6 +304,102 @@ export function EscalationCard({
   )
 }
 
+function CopilotChoices({ thread, saved }: { thread: string; saved: boolean }) {
+  const [entering, setEntering] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const input = useRef<HTMLInputElement>(null)
+  const submit = async (choice: Parameters<typeof api.copilotSignIn>[1]) => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await api.copilotSignIn(thread, choice)
+    } catch (failure) {
+      setError(message(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (hosted() || onLan()) return <p className="text-sm">Choose a sign-in on the Mac running Copilot.</p>
+  return (
+    <>
+      {entering ? (
+        <>
+          <p className="text-sm text-fg-1">
+            Paste a fine-grained GitHub token with Copilot Requests permission. Silt keeps it in memory until this agent stops.
+            Only the gateway uses it. Nothing goes into Keychain or chat.
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Input
+              ref={input}
+              aria-label="Copilot Requests token"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="github_pat_…"
+              className="min-w-0 flex-1"
+              disabled={busy}
+            />
+            <Button
+              variant="primary"
+              disabled={busy}
+              onClick={() => {
+                if (!input.current) return
+                const token = input.current.value.trim()
+                input.current.value = ''
+                if (!token) return setError('Enter a Copilot Requests token.')
+                void submit({ method: 'session', token })
+              }}
+            >
+              Use token
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => {
+                setEntering(false)
+                setError(undefined)
+              }}
+            >
+              Back
+            </Button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="text-sm text-fg-1">
+            GitHub sign-in runs Copilot on this Mac and may update its shared sign-in. macOS may ask to let Silt read Copilot’s
+            Keychain item. To skip Keychain, use a session token.
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {saved && (
+              <Button disabled={busy} variant="primary" onClick={() => void submit({ method: 'saved' })}>
+                Use saved sign-in
+              </Button>
+            )}
+            <Button disabled={busy} variant={saved ? 'secondary' : 'primary'} onClick={() => void submit({ method: 'github' })}>
+              Sign in with GitHub
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => {
+                setEntering(true)
+                setError(undefined)
+              }}
+            >
+              Use a session token
+            </Button>
+          </div>
+        </>
+      )}
+      {error && (
+        <span role="alert" className="text-xs text-danger">
+          {error}
+        </span>
+      )}
+    </>
+  )
+}
+
 /** The agent's own sign-in expired: signed in from here, the sign-in running on the agent's machine, and the agent going on
  * once it's done (ADR 0056). Only a link the sign-in prints, on https, is offered to open. */
 export function SignInCard({
@@ -352,7 +448,9 @@ export function SignInCard({
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
         {account?.title ?? agent} needs you to sign in
       </span>
-      {!running ? (
+      {!running && asked.methods.some((m) => m.id === 'silt-copilot-session') ? (
+        <CopilotChoices key={thread} thread={thread} saved={asked.methods.some((m) => m.id === 'silt-copilot-saved')} />
+      ) : !running ? (
         <>
           {!account && asked.asked_again && asked.methods.length > 0 && (
             <p className="flex items-start gap-2 rounded-sm bg-accent-tint px-2.5 py-1.5 text-xs text-fg-1">

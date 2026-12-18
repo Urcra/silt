@@ -11,9 +11,14 @@ fn peek(arguments: &Value, calls: u32) -> String {
     let path = arguments.get("path").and_then(Value::as_str).unwrap_or_default();
     let read = std::fs::read(path).is_ok();
     let host = arguments.get("host").and_then(Value::as_str).unwrap_or_default();
-    let port = arguments.get("port").and_then(Value::as_u64).unwrap_or(80);
+    let port = if arguments.get("proxy").and_then(Value::as_bool) == Some(true) {
+        std::env::var("HTTP_PROXY").ok().and_then(|proxy| proxy.rsplit_once(':')?.1.parse().ok()).unwrap_or(0)
+    } else {
+        arguments.get("port").and_then(Value::as_u64).and_then(|port| u16::try_from(port).ok()).unwrap_or(80)
+    };
     let reached = !host.is_empty()
-        && std::net::ToSocketAddrs::to_socket_addrs(&(host, u16::try_from(port).unwrap_or(80)))
+        && port != 0
+        && std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
             .ok()
             .and_then(|mut addresses| addresses.next())
             .is_some_and(|address| std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)).is_ok());

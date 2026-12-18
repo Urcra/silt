@@ -410,6 +410,10 @@ impl AcpRun {
 /// late events are ignored.
 pub enum AcpEvent {
     Started(Result<AgentHandle, String>),
+    CopilotSignIn {
+        saved: bool,
+        failed: bool,
+    },
     Agent(silt_acp::Event),
     /// What the sign-in `token` reports (ADR 0056).
     Login {
@@ -1108,6 +1112,7 @@ impl Core {
         let folders =
             if isolated { std::collections::BTreeMap::new() } else { self.folders_for(thread, &token, workspace.id.as_str()) };
         let sandbox = reach.map(|reach| AcpSandbox {
+            copilot: None,
             reach: crate::folders::widened(reach, &folders),
             token,
             scratch: run_scratch(&self.data_dir, thread, run),
@@ -2409,6 +2414,10 @@ impl Core {
                 self.research_ended_early(thread, why).await;
             }
             AcpEvent::Login { .. } => unreachable!("handled by acp_event"),
+            AcpEvent::CopilotSignIn { saved, failed } => {
+                run.state = AgentState::Stopped;
+                run.sign_in = Some(sign_in::SignIn::copilot(saved, failed));
+            }
             AcpEvent::Agent(silt_acp::Event::Ready {
                 session, loaded, modes, settings, accepts, reports_work, steers, ..
             }) => {
@@ -3298,22 +3307,29 @@ pub(crate) fn sandboxed(
         std::fs::create_dir_all(&everywhere)?;
         read_only.push(everywhere);
     }
-    let prepared = crate::sandbox::prepare(&crate::sandbox::Run {
-        data_dir,
-        thread: &sandbox.thread,
-        agent,
-        checkout: &start.cwd,
-        workspace: &sandbox.workspace,
-        scratch: &sandbox.scratch,
-        reach: &sandbox.reach,
-        token: &sandbox.token,
-        env: std::mem::take(&mut start.env),
-        given,
-        read_only,
-        // The gateway adds none of the workspace's credentials for a run's isolated thread.
-        gateway_credentials: sandbox.isolated.then(Vec::new),
-        relayed: sandbox.relayed.clone(),
-    })?;
+    let copilot = match &sandbox.copilot {
+        Some(sign_in::CopilotAuth::Session(token)) => Some(token.as_str()),
+        _ => None,
+    };
+    let prepared = crate::sandbox::prepare_agent(
+        &crate::sandbox::Run {
+            data_dir,
+            thread: &sandbox.thread,
+            agent,
+            checkout: &start.cwd,
+            workspace: &sandbox.workspace,
+            scratch: &sandbox.scratch,
+            reach: &sandbox.reach,
+            token: &sandbox.token,
+            env: std::mem::take(&mut start.env),
+            given,
+            read_only,
+            // The gateway adds none of the workspace's credentials for a run's isolated thread.
+            gateway_credentials: sandbox.isolated.then(Vec::new),
+            relayed: sandbox.relayed.clone(),
+        },
+        copilot,
+    )?;
     let all = prepared.command(&start.program, &start.args);
     start.program = all[0].to_string_lossy().into_owned();
     start.args = all[1..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -4032,6 +4048,7 @@ pub(crate) struct Confined {
 
 /// Silt's sandbox for an ACP agent's run (ADR 0093).
 pub(crate) struct AcpSandbox {
+    pub(crate) copilot: Option<sign_in::CopilotAuth>,
     pub(crate) reach: silt_workspace::Reach,
     pub(crate) token: String,
     pub(crate) scratch: PathBuf,
@@ -4115,7 +4132,27 @@ pub(crate) fn spawn_agent(
         // What answers the sandbox's relays, such as its gateway, for as
         // long as the agent runs.
         let mut outside = Vec::new();
-        if let Some(sandbox) = sandbox {
+        if let Some(mut sandbox) = sandbox {
+            if sign_in::copilot_gateway(&info.id, &sandbox.reach) && !isolated {
+                let lookup = |name: &str| start.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+                let reuse = matches!(sandbox.copilot, Some(sign_in::CopilotAuth::Saved));
+                if reuse {
+                    let account = sign_in::copilot_account(&lookup);
+                    let key = tokio::task::spawn_blocking(move || sign_in::read_copilot(account)).await;
+                    match key {
+                        Ok(key) => sandbox.copilot = key.map(sign_in::CopilotAuth::Session),
+                        Err(error) => {
+                            tracing::warn!(%error, "Copilot's keyring lookup stopped");
+                            sandbox.copilot = None;
+                        }
+                    }
+                }
+                if sandbox.copilot.is_none() && (reuse || lookup("COPILOT_GITHUB_TOKEN").is_none_or(|v| v.is_empty())) {
+                    let event = AcpEvent::CopilotSignIn { saved: sign_in::copilot_account(&lookup).is_some(), failed: reuse };
+                    let _ = events.send(Event::Acp { thread, run, event });
+                    return;
+                }
+            }
             start.env = inherited;
             match sandboxed(&mut start, given, &info, thread, &data_dir, &sandbox) {
                 Ok(started) => outside = started,

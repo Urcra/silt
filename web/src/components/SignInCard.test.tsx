@@ -29,6 +29,60 @@ const methods: SignInAsked['methods'] = [
 
 const plain: SignInAsked = { methods, running: null, failed: null, sandboxed: false, asked_again: false }
 
+const copilot = {
+  ...plain,
+  methods: ['github', 'session'].map((id) => ({ id: `silt-copilot-${id}`, name: id, description: null, by_agent: false })),
+}
+
+test('Copilot waits for a choice and offers Keychain only when a saved account is known', async () => {
+  const sent = posts()
+  const { rerender } = render(<SignInCard thread={THREAD} agent="Copilot" asked={copilot} />)
+  expect(screen.queryByText('Use saved sign-in')).not.toBeInTheDocument()
+  expect(sent).toEqual([])
+  fireEvent.click(screen.getByText('Sign in with GitHub'))
+  const path = `/api/threads/${THREAD}/agent/sign-in/copilot`
+  await waitFor(() => expect(sent).toEqual([[path, { method: 'github' }]]))
+  const saved = { ...copilot.methods[0], id: 'silt-copilot-saved' }
+  rerender(<SignInCard thread={THREAD} agent="Copilot" asked={{ ...copilot, methods: [saved, ...copilot.methods] }} />)
+  await waitFor(() => expect(screen.getByText('Use saved sign-in')).toBeEnabled())
+  fireEvent.click(screen.getByText('Use saved sign-in'))
+  await waitFor(() => expect(sent).toContainEqual([path, { method: 'saved' }]))
+})
+
+test('a session token is cleared even on rejection and never sent as a sign-in code', async () => {
+  const fetch = vi.fn(async () => new Response(JSON.stringify({ error: 'Token refused' }), { status: 400 }))
+  vi.stubGlobal('fetch', fetch)
+  render(<SignInCard thread={THREAD} agent="Copilot" asked={{ ...copilot, failed: 'Keychain unavailable' }} />)
+  expect(screen.getByText('Keychain unavailable')).toBeInTheDocument()
+  fireEvent.click(screen.getByText('Use a session token'))
+  const input = screen.getByLabelText('Copilot Requests token')
+  expect(input).toHaveAttribute('type', 'password')
+  fireEvent.change(input, { target: { value: 'github_pat_synthetic' } })
+  fireEvent.click(screen.getByText('Use token'))
+  expect(input).toHaveValue('')
+  expect(await screen.findByRole('alert')).toHaveTextContent('Token refused')
+  expect(fetch).toHaveBeenCalledWith(
+    `/api/threads/${THREAD}/agent/sign-in/copilot`,
+    expect.objectContaining({
+      body: JSON.stringify({ method: 'session', token: 'github_pat_synthetic' }),
+    }),
+  )
+})
+
+test('paired phones never offer a token input', () => {
+  const meta = document.createElement('meta')
+  meta.name = 'silt-served-by'
+  meta.content = 'lan'
+  document.head.append(meta)
+  try {
+    render(<SignInCard thread={THREAD} agent="Copilot" asked={copilot} />)
+    expect(screen.getByText(/on the Mac running Copilot/)).toBeInTheDocument()
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+  } finally {
+    meta.remove()
+  }
+})
+
 test('offers each way the agent lists to sign in, and says why the last one failed', async () => {
   const sent = posts()
   render(
