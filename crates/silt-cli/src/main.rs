@@ -898,12 +898,25 @@ enum ThreadCommand {
 
 #[derive(Debug, Subcommand)]
 enum LanCommand {
-    /// Let phones on this network reach this machine, over HTTPS with a certificate of its own
-    On,
+    /// Let phones on this network (or Tailscale) reach this machine over HTTPS
+    On {
+        /// Which networks to listen for: both, lan or tailscale
+        #[arg(long, value_parser = parse_lan_scope)]
+        scope: Option<silt_daemon::lan::LanScope>,
+    },
     /// Stop letting phones on this network reach this machine
     Off,
     /// Whether phones can reach this machine, where, and which are paired
     Status,
+    /// Change which networks phones may use, or Tailscale device auto-allow
+    Set {
+        /// Which networks to accept: both, lan or tailscale
+        #[arg(long, value_parser = parse_lan_scope)]
+        scope: Option<silt_daemon::lan::LanScope>,
+        /// Automatically allow personal devices on your own Tailscale account: on or off
+        #[arg(long, value_parser = admin::parse_on_off)]
+        tailscale_auto_allow: Option<bool>,
+    },
     /// Show a code a phone pairs with, then allow or deny the phone here
     Pair {
         /// Let the phone send prompts too, not only answer permissions and review
@@ -915,6 +928,15 @@ enum LanCommand {
         /// Its id, as `silt lan status` lists it
         phone: String,
     },
+}
+
+fn parse_lan_scope(raw: &str) -> Result<silt_daemon::lan::LanScope, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "both" => Ok(silt_daemon::lan::LanScope::Both),
+        "lan" => Ok(silt_daemon::lan::LanScope::Lan),
+        "tailscale" => Ok(silt_daemon::lan::LanScope::Tailscale),
+        _ => Err("expected both, lan or tailscale".to_owned()),
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1513,9 +1535,10 @@ fn run() -> Result<(), Exn<CliError>> {
             Some(InboxCommand::Read { ids, all }) => commands::inbox_read(ids, all),
         },
         Command::Lan { command } => match command {
-            LanCommand::On => commands::lan_turn(true),
-            LanCommand::Off => commands::lan_turn(false),
+            LanCommand::On { scope } => commands::lan_turn(true, scope),
+            LanCommand::Off => commands::lan_turn(false, None),
             LanCommand::Status => commands::lan_status(),
+            LanCommand::Set { scope, tailscale_auto_allow } => commands::lan_set(scope, tailscale_auto_allow),
             LanCommand::Pair { prompts } => commands::lan_pair(prompts),
             LanCommand::Revoke { phone } => commands::lan_revoke(&phone),
         },

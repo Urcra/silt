@@ -1713,6 +1713,13 @@ pub enum Request {
     LanTurn {
         on: bool,
     },
+    /// Changes network scope (`both`, `lan`, `tailscale`) or Tailscale auto-allow.
+    LanConfigure {
+        #[serde(default)]
+        scope: Option<crate::lan::LanScope>,
+        #[serde(default)]
+        tailscale_auto_allow: Option<bool>,
+    },
     /// A one-time code a phone on the network pairs with, and what it may do.
     LanPair {
         capabilities: silt_proto::Capabilities,
@@ -4814,6 +4821,8 @@ mod tests {
             silt_proto::Capabilities::decl(&config),
             crate::lan::LanView::decl(&config),
             crate::lan::LanState::decl(&config),
+            crate::lan::LanScope::decl(&config),
+            crate::lan::LanTailscale::decl(&config),
             crate::lan::LanAsk::decl(&config),
             crate::lan::LanPhone::decl(&config),
             crate::lan::LanPairing::decl(&config),

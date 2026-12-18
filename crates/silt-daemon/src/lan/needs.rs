@@ -388,6 +388,7 @@ impl Request {
             | Self::DaemonRestartCancel { .. }
             | Self::LanStatus { .. }
             | Self::LanTurn { .. }
+            | Self::LanConfigure { .. }
             | Self::LanPair { .. }
             | Self::LanAnswer { .. }
             | Self::LanPhoneChange { .. }

@@ -126,6 +126,7 @@ import type {
   Accounts,
   AccountsView,
   Capabilities,
+  LanScope,
   LanView,
   BlobState,
   WaitingFile,
@@ -182,6 +183,10 @@ export type LanMe = {
   capabilities: Capabilities
   notifies: boolean
   push_key: string | null
+  via: 'lan' | 'tailscale'
+  lan_url: string | null
+  tailscale_url: string | null
+  tailscale_https: boolean
 }
 
 const TOKEN_KEY = 'silt-token'
@@ -1138,6 +1143,7 @@ export const api = {
   // Phones on the local network (ADR 0112).
   lan: () => request<LanView>('GET', '/api/lan'),
   lanTurn: (on: boolean) => request<LanView>('PUT', '/api/lan', { on }),
+  lanConfigure: (change: { scope?: LanScope; tailscale_auto_allow?: boolean }) => request<LanView>('PATCH', '/api/lan', change),
   lanPair: (capabilities: Capabilities) => request<LanView>('POST', '/api/lan/pair', { capabilities }),
   lanAnswer: (ask: string, allow: boolean) =>
     request<LanView>('POST', `/api/lan/asks/${encodeURIComponent(ask)}`, {
@@ -1148,6 +1154,7 @@ export const api = {
   lanPhoneRevoke: (phone: string) => request<LanView>('POST', `/api/lan/phones/${encodeURIComponent(phone)}/revoke`),
   lanForget: () => request<LanView>('POST', '/api/lan/forget'),
   lanMe: () => request<LanMe>('GET', '/api/lan/me'),
+  lanSwitch: (target: 'lan' | 'tailscale') => request<{ url: string }>('POST', '/api/lan/switch', { target }),
   lanPush: (subscription: PushSubscriptionJSON) => request<string>('POST', '/api/lan/push', subscription),
   lanUnpush: () => request<string>('DELETE', '/api/lan/push'),
   subscribePush: (subscription: PushSubscriptionJSON) => request<null>('POST', '/api/push/subscriptions', subscription),

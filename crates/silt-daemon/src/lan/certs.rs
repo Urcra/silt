@@ -34,13 +34,14 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 }
 
 /// The names a certificate may carry: `host` alone, and the private
-/// address ranges, IPv4's and IPv6's unique local and link-local ones, as
-/// addresses change with the network.
+/// address ranges (RFC 1918, carrier NAT / Tailscale `100.64.0.0/10`, and
+/// IPv6 unique local and link-local), as addresses change with the network.
 fn constraints(host: &str) -> NameConstraints {
     NameConstraints {
         permitted_subtrees: vec![
             GeneralSubtree::DnsName(host.to_owned()),
             GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([10, 0, 0, 0], 8)),
+            GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([100, 64, 0, 0], 10)),
             GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([172, 16, 0, 0], 12)),
             GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([192, 168, 0, 0], 16)),
             GeneralSubtree::IpAddress(CidrSubnet::from_v6_prefix([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7)),
@@ -49,6 +50,10 @@ fn constraints(host: &str) -> NameConstraints {
         excluded_subtrees: Vec::new(),
     }
 }
+
+/// DER encoding of `GeneralSubtree::IpAddress(100.64.0.0/10)`: context-specific
+/// tag 7 (`0x87`), length 8 (`0x08`), network `100.64.0.0`, mask `255.192.0.0`.
+const SHARED_V4_CONSTRAINT_DER: [u8; 10] = [0x87, 0x08, 100, 64, 0, 0, 255, 192, 0, 0];
 
 /// Whether phones on the network can reach `address`: a private one.
 pub(crate) fn is_private(address: IpAddr) -> bool {
@@ -135,6 +140,13 @@ impl Authority {
         fingerprint(self.der.as_ref())
     }
 
+    /// Whether this CA's name constraints allow `100.64.0.0/10` (Tailscale IPv4).
+    /// Authorities created before Tailscale support omit it, so we avoid putting
+    /// `100.64.0.0/10` SANs into leaves signed by an older authority.
+    pub(crate) fn permits_shared_v4(&self) -> bool {
+        self.der.as_ref().windows(SHARED_V4_CONSTRAINT_DER.len()).any(|window| window == SHARED_V4_CONSTRAINT_DER)
+    }
+
     /// A certificate for `names`, lasting [`LEAF_LIFE`] from `now`.
     pub(crate) fn leaf(&self, names: &Names, now: SystemTime) -> io::Result<Leaf> {
         let mut params = CertificateParams::default();
@@ -200,23 +212,41 @@ impl Leaf {
     }
 }
 
-/// Hands every connection the current certificate, which a renewal swaps.
+/// Hands every connection the right certificate by SNI: a real Tailscale
+/// Let's Encrypt certificate for the machine's `*.ts.net` name when available,
+/// and the machine's own LAN certificate for `.local` and IP addresses.
 #[derive(Debug)]
-pub(crate) struct Current(RwLock<Arc<CertifiedKey>>);
+struct ActiveCerts {
+    lan: Arc<CertifiedKey>,
+    tailscale: Option<(String, Arc<CertifiedKey>)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Current(RwLock<ActiveCerts>);
 
 impl Current {
     pub(crate) fn new(key: Arc<CertifiedKey>) -> Self {
-        Self(RwLock::new(key))
+        Self(RwLock::new(ActiveCerts { lan: key, tailscale: None }))
     }
 
     pub(crate) fn replace(&self, key: Arc<CertifiedKey>) {
-        *self.0.write().expect("lock") = key;
+        self.0.write().expect("lock").lan = key;
+    }
+
+    pub(crate) fn set_tailscale(&self, cert: Option<(String, Arc<CertifiedKey>)>) {
+        self.0.write().expect("lock").tailscale = cert.map(|(domain, key)| (domain.to_ascii_lowercase(), key));
     }
 }
 
 impl ResolvesServerCert for Current {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.read().expect("lock").clone())
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let certs = self.0.read().expect("lock");
+        if let (Some(sni), Some((domain, key))) = (hello.server_name(), &certs.tailscale)
+            && sni.eq_ignore_ascii_case(domain)
+        {
+            return Some(key.clone());
+        }
+        Some(certs.lan.clone())
     }
 }
 
@@ -271,6 +301,11 @@ mod tests {
         assert!(verifies(&authority, &leaf.key, HOST));
         assert!(verifies(&authority, &leaf.key, "192.168.1.23"));
         assert!(!verifies(&authority, &leaf.key, "silt-other-0000.local"), "only the names it was made for");
+        assert!(authority.permits_shared_v4(), "new CAs permit Tailscale 100.64.0.0/10");
+        let ts_leaf = again.leaf(&Names { host: HOST.into(), addresses: vec!["100.101.102.103".parse().unwrap()] }, now).unwrap();
+        assert!(verifies(&authority, &ts_leaf.key, "100.101.102.103"));
+        let outside = again.leaf(&Names { host: HOST.into(), addresses: vec!["100.128.0.1".parse().unwrap()] }, now).unwrap();
+        assert!(!verifies(&authority, &outside.key, "100.128.0.1"), "100.128.0.1 is outside 100.64.0.0/10");
     }
 
     #[test]

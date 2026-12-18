@@ -91,27 +91,56 @@ pub fn show(lines: &[ShowLine]) -> String {
     out
 }
 
-/// Phones on the local network, as `silt lan status` shows them.
+/// Phones on the local network (and Tailscale), as `silt lan status` shows them.
 pub fn lan(view: &silt_daemon::lan::LanView) -> String {
-    use silt_daemon::lan::LanState;
+    use silt_daemon::lan::{LanScope, LanState};
     let mut out = String::new();
+    let primary = match (view.scope, view.tailscale.as_ref().and_then(|ts| ts.url.as_deref())) {
+        (LanScope::Tailscale, Some(url)) => url.to_owned(),
+        _ => format!("https://{}:{}", view.host, view.port),
+    };
     let state = match view.state {
         LanState::Off => "off: phones on this network can't reach this machine (`silt lan on`)".to_owned(),
-        LanState::On => format!("on, at https://{}:{}", view.host, view.port),
-        LanState::NoNetwork => format!("on, at https://{}:{}, but this machine isn't on a local network", view.host, view.port),
+        LanState::On => format!("on, at {primary}"),
+        LanState::NoNetwork => format!("on, at {primary}, but this machine isn't on a local network"),
         LanState::PortTaken => format!("off: another program is using port {} (set SILT_LAN_PORT to a free one)", view.port),
         LanState::Failed => format!("off: {}", view.error.as_deref().unwrap_or("it failed to start")),
     };
     out.push_str(&format!("phones on this network: {state}\n"));
     if view.state != LanState::Off {
-        if !view.addresses.is_empty() {
-            out.push_str(&format!("also at:     {}\n", view.addresses.join(", ")));
+        if view.scope != LanScope::Both {
+            let scope = match view.scope {
+                LanScope::Lan => "local network only",
+                LanScope::Tailscale => "Tailscale only",
+                LanScope::Both => "both",
+            };
+            out.push_str(&format!("scope:       {scope}\n"));
         }
-        if let Some(fingerprint) = &view.fingerprint {
-            out.push_str(&format!("certificate: {fingerprint}\n"));
+        if let Some(ts) = &view.tailscale
+            && view.scope != LanScope::Lan
+        {
+            if let Some(url) = &ts.url {
+                let kind = if ts.https_ready { "trusted HTTPS" } else { "Tailscale IP" };
+                out.push_str(&format!("tailscale:   {url} ({kind})\n"));
+            }
+            if let Some(hint) = &ts.cert_hint {
+                out.push_str(&format!("ts https:    {hint}\n"));
+            }
+            if view.tailscale_auto_allow {
+                let who = ts.self_login.as_deref().unwrap_or("your account");
+                out.push_str(&format!("auto-allow:  personal Tailscale devices ({who})\n"));
+            }
         }
-        if let Some(trust) = &view.trust_url {
-            out.push_str(&format!("trust it at: {trust}\n"));
+        if view.scope != LanScope::Tailscale {
+            if !view.addresses.is_empty() {
+                out.push_str(&format!("also at:     {}\n", view.addresses.join(", ")));
+            }
+            if let Some(fingerprint) = &view.fingerprint {
+                out.push_str(&format!("certificate: {fingerprint}\n"));
+            }
+            if let Some(trust) = &view.trust_url {
+                out.push_str(&format!("trust it at: {trust}\n"));
+            }
         }
     }
     if view.phones.is_empty() {
@@ -120,7 +149,12 @@ pub fn lan(view: &silt_daemon::lan::LanView) -> String {
     for phone in &view.phones {
         let online = if phone.online { "online" } else { "offline" };
         let notifies = if phone.notifies { ", notified" } else { "" };
-        out.push_str(&format!("{}  {} ({online}{notifies})\n", phone.id, phone.name));
+        let tailscale = match (&phone.tailscale_node, &phone.tailscale_user) {
+            (Some(_), Some(user)) => format!(", Tailscale {user}"),
+            (Some(_), None) => ", Tailscale".to_owned(),
+            (None, _) => String::new(),
+        };
+        out.push_str(&format!("{}  {} ({online}{notifies}{tailscale})\n", phone.id, phone.name));
     }
     out
 }

@@ -75,7 +75,12 @@ impl Phone {
         let output = command.arg(format!("https://{}:{}{path}", self.host, self.port)).output().expect("curl runs");
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         let (body, status) = text.rsplit_once('\n').unwrap_or(("", "0"));
-        (status.parse().unwrap_or(0), body.to_owned())
+        let code = status.parse().unwrap_or(0);
+        if code == 0 {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return (0, stderr.into_owned());
+        }
+        (code, body.to_owned())
     }
 
     fn get(&self, path: &str) -> (u16, String) {
@@ -196,4 +201,147 @@ fn a_phone_on_the_network_pairs_with_no_server_and_may_do_only_what_it_was_given
     assert!(eventually(|| phone.get("/api/threads").0 == 401), "listening again after the restart");
     machine.silt_with(&["lan", "off"], &envs);
     assert!(eventually(|| phone.get("/api/threads").0 == 0), "nothing listens once it's off");
+}
+
+#[test]
+fn tailscale_sni_device_auth_switch_and_auto_allow_work_end_to_end() {
+    let root = temp_root("silt-lan-tailscale");
+    let origin = origin(root.path());
+    let machine = Machine::without_server(root.path(), "workstation", &origin);
+    let port = free_ports();
+    let port_text = port.to_string();
+
+    // Stage a separate test CA + leaf cert for the Tailscale MagicDNS domain so we
+    // can prove TLS SNI serves the Tailscale cert for `*.ts.net` and Silt's CA for `.local`.
+    let ts_domain = "workstation.tail1234.ts.net";
+    let ts_dir = machine.silt_home.join("lan/tailscale");
+    std::fs::create_dir_all(&ts_dir).unwrap();
+    let ts_ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ts_ca_params = rcgen::CertificateParams::default();
+    ts_ca_params.distinguished_name = rcgen::DistinguishedName::new();
+    ts_ca_params.distinguished_name.push(rcgen::DnType::CommonName, "Test Tailscale Root CA");
+    ts_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ts_ca_params.key_usages =
+        vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign, rcgen::KeyUsagePurpose::DigitalSignature];
+    let ts_ca_pem = ts_ca_params.self_signed(&ts_ca_key).unwrap().pem();
+    let ts_ca_path = root.path().join("ts-ca.pem");
+    std::fs::write(&ts_ca_path, &ts_ca_pem).unwrap();
+    let ts_issuer = rcgen::Issuer::from_ca_cert_pem(&ts_ca_pem, ts_ca_key).unwrap();
+    let ts_leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut ts_leaf_params = rcgen::CertificateParams::new(vec![ts_domain.to_owned()]).unwrap();
+    ts_leaf_params.distinguished_name = rcgen::DistinguishedName::new();
+    ts_leaf_params.distinguished_name.push(rcgen::DnType::CommonName, ts_domain);
+    ts_leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    ts_leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let ts_leaf = ts_leaf_params.signed_by(&ts_leaf_key, &ts_issuer).unwrap();
+    std::fs::write(ts_dir.join(format!("{ts_domain}.crt")), format!("{}{ts_ca_pem}", ts_leaf.pem())).unwrap();
+    std::fs::write(ts_dir.join(format!("{ts_domain}.key")), ts_leaf_key.serialize_pem()).unwrap();
+
+    let ts_status = json!({
+        "BackendState": "Running",
+        "Self": {
+            "DNSName": format!("{ts_domain}."),
+            "TailscaleIPs": ["100.101.102.103"],
+            "UserID": 42
+        },
+        "CertDomains": [ts_domain],
+        "User": { "42": { "LoginName": "ada@example.com" } }
+    })
+    .to_string();
+    let ts_whois = json!({
+        "Node": {
+            "StableID": "n-iphone-1",
+            "ComputedName": "ada-iphone",
+            "Name": "ada-iphone.tail1234.ts.net."
+        },
+        "UserProfile": { "ID": 42, "LoginName": "ada@example.com" }
+    })
+    .to_string();
+    let envs = [
+        ("SILT_LAN_PORT", port_text.as_str()),
+        ("SILT_LAN_ADDRESSES", "192.168.1.23"),
+        ("SILT_LAN_TAILSCALE", ts_status.as_str()),
+        ("SILT_LAN_TAILSCALE_WHOIS", ts_whois.as_str()),
+    ];
+
+    let said = String::from_utf8_lossy(&machine.silt_with(&["lan", "on"], &envs).stdout).into_owned();
+    assert!(said.contains(ts_domain) && said.contains("trusted HTTPS"), "{said}");
+    let view = machine.web("GET", "/api/lan", None);
+    let lan_host = view["host"].as_str().expect("lan host").to_owned();
+    assert_eq!(view["tailscale"]["https_ready"], true);
+    assert_eq!(view["tailscale"]["url"], format!("https://{ts_domain}:{port}"));
+
+    // Phone trusting ONLY the Tailscale CA (not Silt's CA) connects via SNI to `*.ts.net`.
+    let ts_phone =
+        Phone { jar: root.path().join("ts-safari.cookies"), authority: ts_ca_path.clone(), host: ts_domain.to_owned(), port };
+    let (status, body) = ts_phone.get("/api/threads");
+    assert_eq!(status, 401, "unpaired before approval: {body}");
+
+    // Pair once via Safari over Tailscale.
+    let pairing = machine.web("POST", "/api/lan/pair", Some(json!({})))["pairing"].clone();
+    let code = pairing["code"].as_str().expect("code").replace('-', "");
+    assert_eq!(pairing["tailscale_url"], format!("https://{ts_domain}:{port}/pair/{code}"));
+    assert_eq!(ts_phone.get(&format!("/pair/{code}")).0, 200);
+    let asks = machine.web("GET", "/api/lan", None)["asks"].clone();
+    assert_eq!(asks[0]["tailscale_user"], "ada@example.com");
+    machine.web("POST", &format!("/api/lan/asks/{}", asks[0]["id"].as_str().unwrap()), Some(json!({"allow": true})));
+    let (status, paired_page) = ts_phone.get(&format!("/pair/{code}"));
+    assert_eq!(status, 200);
+    assert!(!paired_page.contains("Went past a certificate warning"), "trusted Tailscale HTTPS needs no CA note");
+
+    // A second browser / Home Screen PWA on the SAME Tailscale phone (empty cookie jar!)
+    // authenticates automatically via its WireGuard Tailscale Node ID, with no re-pairing.
+    let ts_pwa =
+        Phone { jar: root.path().join("ts-pwa-empty.cookies"), authority: ts_ca_path.clone(), host: ts_domain.to_owned(), port };
+    assert_eq!(ts_pwa.get("/api/threads").0, 200, "PWA on same Tailscale node signs in automatically");
+    let (status, me_body) = ts_pwa.get("/api/lan/me");
+    assert_eq!(status, 200);
+    let me: Value = serde_json::from_str(&me_body).unwrap();
+    assert_eq!(me["via"], "tailscale");
+    assert_eq!(me["tailscale_https"], true);
+    assert_eq!(me["lan_url"], format!("https://{lan_host}:{port}"));
+    assert_eq!(me["tailscale_url"], format!("https://{ts_domain}:{port}"));
+    assert_eq!(machine.web("GET", "/api/lan", None)["phones"].as_array().unwrap().len(), 1, "still one phone");
+    // CSRF protection still holds on Tailscale-authenticated writes.
+    assert_eq!(ts_pwa.ask("POST", "/api/lan/switch", Some(json!({"target": "lan"})), false).0, 403);
+
+    // One-tap switch from Tailscale to LAN: mints a single-use ticket and signs the LAN
+    // browser into the same phone record without re-approval.
+    let (status, switched) = ts_pwa.ask("POST", "/api/lan/switch", Some(json!({"target": "lan"})), true);
+    assert_eq!(status, 200, "{switched}");
+    let switch_url = serde_json::from_str::<Value>(&switched).unwrap()["url"].as_str().unwrap().to_owned();
+    let switch_path = switch_url.split(&format!("{lan_host}:{port}")).nth(1).expect("lan switch path");
+    let lan_phone = Phone::new(root.path(), "lan-after-switch", &machine, &lan_host, port);
+    assert_eq!(lan_phone.get(switch_path).0, 303, "switch sets cookie and redirects");
+    assert_eq!(lan_phone.get("/api/threads").0, 200, "authenticated on LAN after switch");
+    assert_eq!(lan_phone.get(switch_path).0, 410, "switch ticket is single-use");
+    assert_eq!(machine.web("GET", "/api/lan", None)["phones"].as_array().unwrap().len(), 1, "same phone record");
+
+    // Scope switching: LAN-only removes Tailscale cert & rejects Tailscale host;
+    // Tailscale-only rejects LAN host while serving Tailscale immediately.
+    machine.silt_with(&["lan", "set", "--scope", "lan"], &envs);
+    let lan_only_ts = ts_pwa.get("/api/threads").0;
+    assert!(matches!(lan_only_ts, 0 | 403), "Tailscale host rejected in LAN-only scope: {lan_only_ts}");
+    assert_eq!(lan_phone.get("/api/threads").0, 200, "LAN host still works in LAN-only scope");
+    machine.silt_with(&["lan", "set", "--scope", "tailscale"], &envs);
+    assert_eq!(lan_phone.get("/api/threads").0, 403, "LAN host rejected in Tailscale-only scope");
+    assert_eq!(ts_pwa.get("/api/threads").0, 200, "Tailscale host works in Tailscale-only scope");
+
+    // Revoking the phone signs it out and blocks its Tailscale node even with auto-allow on.
+    machine.silt_with(&["lan", "set", "--scope", "both"], &envs);
+    let phone_id = machine.web("GET", "/api/lan", None)["phones"][0]["id"].as_str().unwrap().to_owned();
+    machine.silt_with(&["lan", "set", "--tailscale-auto-allow", "on"], &envs);
+    machine.silt_with(&["lan", "revoke", &phone_id], &envs);
+    assert_eq!(ts_pwa.get("/api/threads").0, 401, "revoked node stays blocked even with auto-allow on");
+    assert_eq!(lan_phone.get("/api/threads").0, 401, "revoked LAN cookie also stops working");
+
+    // Forgetting clears the revocation list, so auto-allow admits this personal Tailscale device cleanly.
+    machine.web("POST", "/api/lan/forget", None);
+    assert_eq!(ts_pwa.get("/api/threads").0, 200, "auto-allow admits personal Tailscale device");
+    let phones = machine.web("GET", "/api/lan", None)["phones"].clone();
+    assert_eq!(phones.as_array().unwrap().len(), 1);
+    assert_eq!(phones[0]["name"], "ada-iphone");
+    assert_eq!(phones[0]["tailscale_user"], "ada@example.com");
+
+    machine.silt_with(&["lan", "off"], &envs);
 }

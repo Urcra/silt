@@ -103,11 +103,12 @@ struct Typed {
     code: Option<String>,
 }
 
-/// Pairing, on the HTTPS listener: no phone has a session yet.
+/// Pairing and origin-switch handoff, on the HTTPS listener: no phone has a session yet.
 pub(crate) fn pair_routes(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/pair", get(enter))
         .route("/pair/{code}", get(pair))
+        .route("/switch/{token}", get(switch_origin))
         .route("/fonts/{name}", get(pages::font))
         .with_state(shared)
 }
@@ -120,10 +121,30 @@ async fn enter(Query(typed): Query<Typed>) -> Response {
 }
 
 /// The certificate page on the host the phone came by, which `known_host`
-/// has checked is this machine's own name or address.
-fn trust_url(headers: &HeaderMap, shared: &Shared) -> String {
+/// has checked is this machine's own name or address; `None` when the phone
+/// already arrived over trusted Tailscale HTTPS.
+fn trust_url(headers: &HeaderMap, shared: &Shared) -> Option<String> {
     let host = headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or_default();
-    format!("http://{}:{}/trust", without_port(host), shared.port() + 1)
+    if shared.is_trusted_tailscale_host(host) {
+        return None;
+    }
+    Some(format!("http://{}:{}/trust", without_port(host), shared.port() + 1))
+}
+
+async fn switch_origin(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<super::serve::Peer>,
+    Path(token): Path<String>,
+) -> Response {
+    let Some(session_token) = shared.claim_switch(&token, peer).await else {
+        return pages::switch_expired(&shared.machine);
+    };
+    let mut response = Redirect::to("/needs-you").into_response();
+    let (name, value) = set_cookie(SESSION_COOKIE, &session_token, "/", SESSION_SECONDS);
+    if let Ok(value) = value.parse() {
+        response.headers_mut().append(name, value);
+    }
+    response
 }
 
 fn without_port(host: &str) -> &str {
@@ -140,15 +161,20 @@ fn set_cookie(name: &str, value: &str, path: &str, seconds: u32) -> (header::Hea
 /// couple of seconds, until the person answers on the machine.
 async fn pair(
     State(shared): State<Arc<Shared>>,
-    ConnectInfo(super::serve::Peer(peer)): ConnectInfo<super::serve::Peer>,
+    ConnectInfo(peer): ConnectInfo<super::serve::Peer>,
     headers: HeaderMap,
     Path(code): Path<String>,
 ) -> Response {
     let now = now_ms();
     let platform = Platform::of(user_agent(&headers));
-    // Paired already: opening the link again, or reloading, says so.
+    let trust = trust_url(&headers, &shared);
+    // Paired already (by cookie or WireGuard-verified Tailscale node): opening the link again says so.
     if let Some(caller) = cookie(&headers, SESSION_COOKIE).and_then(|token| shared.phone_by_token(&token)) {
-        return pages::paired(&shared.machine, platform, &describe(caller.capabilities), &trust_url(&headers, &shared));
+        shared.bind_tailscale_node(&caller.phone, peer).await;
+        return pages::paired(&shared.machine, platform, &describe(caller.capabilities), trust.as_deref());
+    }
+    if let Some(caller) = shared.phone_by_tailscale(peer).await {
+        return pages::paired(&shared.machine, platform, &describe(caller.capabilities), trust.as_deref());
     }
     if let Some(claim) = cookie(&headers, ASK_COOKIE) {
         let mut pairing = shared.pairing.lock().expect("lock");
@@ -168,12 +194,8 @@ async fn pair(
                         .iter()
                         .find(|found| found.id == phone)
                         .map(|found| found.capabilities);
-                    let mut response = pages::paired(
-                        &shared.machine,
-                        platform,
-                        &can.map(describe).unwrap_or_default(),
-                        &trust_url(&headers, &shared),
-                    );
+                    let mut response =
+                        pages::paired(&shared.machine, platform, &can.map(describe).unwrap_or_default(), trust.as_deref());
                     if let Some(token) = token {
                         let headers = response.headers_mut();
                         for (name, value) in
@@ -189,8 +211,13 @@ async fn pair(
             }
         }
     }
-    let asked =
-        shared.pairing.lock().expect("lock").ask(&code, phones::describe(user_agent(&headers)), peer.ip().to_string(), now);
+    let ts_peer = shared.tailscale_peer(peer).await;
+    let from = match &ts_peer {
+        Some(ts) => format!("{} ({})", ts.node_name, peer.remote.ip()),
+        None => peer.remote.ip().to_string(),
+    };
+    let tailscale = ts_peer.map(|ts| (ts.node_id, ts.login, ts.node_name));
+    let asked = shared.pairing.lock().expect("lock").ask(&code, phones::describe(user_agent(&headers)), from, tailscale, now);
     match asked {
         Ok((claim, ask)) => {
             shared.announce();
