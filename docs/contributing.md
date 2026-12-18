@@ -132,7 +132,10 @@ The first gate in a fresh clone or worktree builds everything, the `perf` profil
   - To look into a slow or stuck daemon, start from its warnings and the `loaded`, `first turn taken`, `health` and `answers` lines of the run, then the `parts` and `notes` of its slow turns: the part that took the time names the code that did.
 - **Watchers.** Keep checkouts on ext4. Under WSL, `/mnt/<drive>` has no inotify, and Silt falls back to polling there.
 - **Mockups before UI work.** A feature that touches the UI starts with artifact mockups of it finished, shared before its code is written. Make one for each new or changed screen and state (empty, loading, error and full), in light and dark, and at phone width where the screen works there. Build them from Silt as it actually looks, not from the Silt or Nous design system alone: use the app's own CSS (`web/src/nous.css`, `web/src/index.css`) and the markup its components render, checked against the running app on a `web/e2e/*fixture.sh` fixture. Put the new parts in the real screen around them (sidebar, breadcrumbs, panels and realistic data), so the mockup shows exactly how the feature will look.
-- **Pull requests** follow `.github/pull_request_template.md`. One that changes the UI shows each new or changed screen, pasted into its description.
+- **Pull requests** follow `.github/pull_request_template.md`. One that changes the UI shows each new or changed screen in its description.
+  - Screenshots never go in the pull request's own commits, where they would be merged into `main`.
+  - Paste or drag them into the description, and GitHub keeps them with the pull request.
+  - Where that can't be done, as for an agent without a browser, commit them to a branch of their own that no pull request merges, such as `screenshots/<topic>` on your fork. Link each by its commit rather than the branch, as `https://raw.githubusercontent.com/<owner>/silt/<commit>/<file>.png`, so later pushes don't change it. Keep that branch: once it's deleted, its commits can be removed and the images with them.
 
 ## Generated files
 Each one has a test that fails while it's out of date, and the failure says how to write it again.
