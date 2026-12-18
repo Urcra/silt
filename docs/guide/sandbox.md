@@ -53,6 +53,14 @@ On macOS, Silt uses Seatbelt. It can't give an agent a filesystem of its own, so
 - **The gateway.** Its HTTP(S) leaves through Silt's gateway, which refuses hosts the rules don't allow and addresses on this machine and its networks, however they're written, and adds the workspace's credentials for the hosts they're for. The sandbox trusts the gateway's own certificate authority, whose key stays outside.
 - **One channel to Silt.** Its hooks and Silt's tools reach the daemon through a socket that answers only requests carrying the run's token, and only for its own thread.
 
+## Tailscale and VPNs
+Tailscale's ranges (`100.64.0.0/10` and `fd7a:115c:a1e0::/48`, inside `fc00::/7`) are blocked by default alongside your local networks, so an eager agent cannot reach tailnet hosts without permission.
+
+- **Keep production behind a plugin.** For production hosts on your tailnet, leave the ranges blocked and expose only the specific operations the agent needs through a [plugin](plugins.md) (such as `silt.ssh-commands` or `silt.graphql`), which runs outside the sandbox with approvals.
+- **Open one Tailscale host.** To let a sandbox reach a single dev or lab peer, allow its IP alone: `silt workspace policy Work --ranges 100.101.102.103`. That opens `/32` only and keeps the rest of the tailnet—including Tailscale's local `100.100.100.100` service—blocked.
+- **Open the whole tailnet.** `silt workspace policy Work --ranges tailscale` expands to `100.64.0.0/10` and `fd7a:115c:a1e0::/48` while keeping LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback and cloud metadata blocked. Note that `100.64.0.0/10` includes Tailscale's `100.100.100.100` address.
+- **MagicDNS names.** In `--network full`, `pasta` forwards DNS queries to the host's resolver, so full Tailscale names (`host.tailnet.ts.net`) resolve inside the sandbox. Short MagicDNS hostnames without the `.ts.net` suffix do not resolve because the sandbox uses a minimal `/etc/resolv.conf` without search domains.
+
 ## Where it stops
 - **Host network** (`--network host`) gives the sandbox this machine's own network, `127.0.0.1` and Silt's web UI included. It's for when nothing else works.
 - **On macOS**, Seatbelt has no process namespace, so a process that detaches can outlive its run, and full internet goes through the gateway only.

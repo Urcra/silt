@@ -668,7 +668,7 @@ Change a workspace's rules; those its org sets apply as well
 - `--hosts <HOSTS>`: The hosts "through Silt only" reaches, comma-separated, such as `*.github.com`, or `any`
 - `--devices <DEVICES>`: Which devices its sandboxes get: none, relayed, named or all_usb
 - `--device-nodes <DEVICE_NODES>`: The device nodes `--devices named` gives, comma-separated, or `none`
-- `--ranges <RANGES>`: Address ranges its sandboxes reach past those always blocked, such as a VPN's, comma-separated, or `none`
+- `--ranges <RANGES>`: Address ranges its sandboxes reach past those always blocked, such as a VPN's or `tailscale`, comma-separated, or `none`
 - `--ports <PORTS>`: Ports on this machine its sandboxes reach, comma-separated, or `none`
 - `--paths <PATHS>`: More folders for its sandboxes, comma-separated, each read-only or with `:rw` writable, or `none`
 - `--ask-folders <ASK_FOLDERS>`: The folders its agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; or `none`

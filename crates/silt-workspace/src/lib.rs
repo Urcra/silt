@@ -45,8 +45,8 @@ pub use record_limit::{
 };
 pub use research::{RESEARCH_MAX_PARALLEL, ResearchDefaults, ResearchPolicy};
 pub use sandbox::{
-    ALWAYS_BLOCKED, Cidr, ExtraDir, ExtraRepo, HandedFile, Mount, MountKind, PathDir, Relay, RunPaths, SandboxPlan, expand_home,
-    handed_at, handed_refusal, plan, subtract,
+    ALWAYS_BLOCKED, Cidr, ExtraDir, ExtraRepo, HandedFile, Mount, MountKind, PathDir, Relay, RunPaths, SandboxPlan,
+    TAILSCALE_RANGES, expand_home, handed_at, handed_refusal, parse_range, plan, subtract,
 };
 pub use seatbelt::{SeatbeltPaths, profile as seatbelt_profile};
 pub use workspace::{

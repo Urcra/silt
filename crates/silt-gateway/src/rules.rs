@@ -148,6 +148,20 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_range_opens_only_tailscale_addresses() {
+        let rules = Rules {
+            blocked: silt_workspace::subtract(&silt_workspace::ALWAYS_BLOCKED.map(str::to_owned), &["tailscale".into()]),
+            ..rules(Network::Full)
+        };
+        for address in ["100.64.0.1", "100.101.102.103", "::ffff:100.101.102.103", "fd7a:115c:a1e0::1"] {
+            assert!(rules.address_allowed(address.parse().unwrap()), "{address} should be allowed");
+        }
+        for address in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.1", "::1", "fd00::1", "fe80::1"] {
+            assert!(!rules.address_allowed(address.parse().unwrap()), "{address} should stay blocked");
+        }
+    }
+
+    #[test]
     fn credentials_go_only_where_they_belong() {
         let full = rules(Network::Full);
         assert_eq!(full.credentials_for("api.github.com", "/repos/acme/api").count(), 1);

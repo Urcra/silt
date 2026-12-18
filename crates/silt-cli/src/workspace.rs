@@ -133,7 +133,7 @@ pub enum WorkspaceCommand {
         /// The device nodes `--devices named` gives, comma-separated, or `none`
         #[arg(long)]
         device_nodes: Option<String>,
-        /// Address ranges its sandboxes reach past those always blocked, such as a VPN's, comma-separated, or `none`
+        /// Address ranges its sandboxes reach past those always blocked, such as a VPN's or `tailscale`, comma-separated, or `none`
         #[arg(long)]
         ranges: Option<String>,
         /// Ports on this machine its sandboxes reach, comma-separated, or `none`
@@ -420,12 +420,14 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
                 policy.device_nodes = entries(&nodes).collect();
             }
             if let Some(ranges) = ranges {
-                policy.ranges = entries(&ranges)
-                    .map(|range| match silt_workspace::Cidr::parse(&range) {
-                        Some(cidr) => Ok(cidr.to_string()),
-                        None => Err(fail(format!("{range} isn't an address range, such as 10.20.0.0/16"))),
-                    })
-                    .collect::<Result<_, _>>()?;
+                let mut parsed = BTreeSet::new();
+                for range in entries(&ranges) {
+                    let cidrs = silt_workspace::parse_range(&range).ok_or_else(|| {
+                        fail(format!("{range} isn't an address range, such as 10.20.0.0/16, 100.64.0.1 or tailscale"))
+                    })?;
+                    parsed.extend(cidrs.into_iter().map(|cidr| cidr.to_string()));
+                }
+                policy.ranges = parsed;
             }
             if let Some(ports) = ports {
                 policy.ports = entries(&ports)
