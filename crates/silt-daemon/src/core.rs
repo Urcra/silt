@@ -439,6 +439,7 @@ pub struct Core {
     pub(crate) models: std::sync::Arc<crate::models::LocalModelsHere>,
     /// What each agent's plan has used (ADR 0095).
     pub(crate) usage: std::sync::Arc<crate::usage::Usage>,
+    pub(crate) agent_updates: crate::agent_updates::Updates,
     /// Whether a newer Silt is out, and the update installing it (ADR 0100).
     pub(crate) updates: std::sync::Arc<crate::updates::Updates>,
     /// Each server's last sync error, by URL.
@@ -1184,6 +1185,7 @@ impl Core {
             notes_settings: crate::notes::NotesSettings::default(),
             models,
             usage: std::sync::Arc::new(crate::usage::Usage::new()),
+            agent_updates: crate::agent_updates::updaters(),
             updates: std::sync::Arc::new(crate::updates::Updates::new(data_dir)),
             sync_errors: HashMap::new(),
             heads: HashMap::new(),
@@ -2392,6 +2394,20 @@ impl Core {
                 return answer_later(reply, self.presence(&thread, file, line, draft, leaving));
             }
             Request::AcpAgents => Response::ok(self.acp_agents()),
+            Request::AgentUpdateCheck { agent } => {
+                if let Some(updater) = self.agent_updates.get(agent.as_str()) {
+                    return answer_later(reply, Ok(updater.clone().check(self.data_dir.clone())));
+                }
+                Response::ok(crate::protocol::AgentUpdateStatus::Unsupported)
+            }
+            Request::AgentUpdate { agent, confirm } => {
+                let update = self
+                    .agent_updates
+                    .get(agent.as_str())
+                    .ok_or_else(|| CoreError::Invalid("This agent has no supported updater.".into()))
+                    .and_then(|updater| updater.clone().install(self.data_dir.clone(), confirm));
+                return answer_later(reply, update);
+            }
             Request::AgentUsage { agent, thread, refresh } => {
                 // A thread's folder may be in a workspace whose agents sign in apart; a thread not here asks as this machine.
                 let cwd = thread.and_then(|thread| self.find_thread(&thread).and_then(|thread| self.clone_of(thread)).ok());

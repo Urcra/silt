@@ -22,6 +22,8 @@ import type {
   ThemeSaved,
   AgentChoices,
   AgentUsage,
+  AgentUpdateOffer,
+  AgentUpdateStatus,
   ArtifactContent,
   ArtifactListed,
   ConnectorTool,
@@ -801,6 +803,9 @@ export const api = {
     return live
   },
   agents: () => request<AgentChoices>('GET', '/api/agents'),
+  agentUpdate: (agent: string) => request<AgentUpdateStatus>('GET', `/api/agents/${encodeURIComponent(agent)}/update`),
+  updateAgent: (confirm: AgentUpdateOffer) =>
+    request<string>('POST', `/api/agents/${encodeURIComponent(confirm.agent)}/update`, { confirm }),
   /** How much of its plan `agent` has used, with the sign-in it runs with in `thread` (ADR 0095); a daemon's only. */
   usage: (agent: string, thread?: string, options?: { refresh?: boolean }) => {
     const query = new URLSearchParams()

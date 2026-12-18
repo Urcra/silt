@@ -1,6 +1,7 @@
 mod acp;
 mod activity;
 mod agent_memory;
+mod agent_updates;
 mod artifacts;
 mod asks;
 mod attribution;

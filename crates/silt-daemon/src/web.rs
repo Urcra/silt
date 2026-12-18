@@ -327,6 +327,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/presence", post(presence))
         .route("/api/agents", get(agents))
         .route("/api/agents/start", post(agent_start).layer(DefaultBodyLimit::max(PROMPT_BODY_BYTES)))
+        .route("/api/agents/{agent}/update", get(agent_update_check).post(agent_update))
         .route("/api/agents/{agent}/usage", get(agent_usage))
         .route("/api/usage", get(usage_overview))
         .route("/api/threads/{id}/usage", get(thread_usage))
@@ -2689,6 +2690,19 @@ async fn live(State(web): State<Web>, Path(thread): Path<String>) -> HttpRespons
 
 async fn agents(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::AcpAgents).await
+}
+
+async fn agent_update_check(State(web): State<Web>, Path(agent): Path<String>) -> HttpResponse {
+    ask(&web, Request::AgentUpdateCheck { agent }).await
+}
+
+#[derive(Deserialize)]
+struct AgentUpdate {
+    confirm: crate::protocol::AgentUpdateOffer,
+}
+
+async fn agent_update(State(web): State<Web>, Path(agent): Path<String>, Json(body): Json<AgentUpdate>) -> HttpResponse {
+    ask(&web, Request::AgentUpdate { agent, confirm: body.confirm }).await
 }
 
 #[derive(Deserialize)]

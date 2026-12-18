@@ -38,6 +38,8 @@ import { useHeldSend } from '../heldSend'
 import { AttachedFiles } from './Attachments'
 import { ChipSelect } from './ChipSelect'
 import { UsageRing } from './UsageRing'
+import { useAgentUpdate } from './AgentUpdate'
+import { useMedia } from '../media'
 import { type CloudChoice, NO_CLOUD_CHOICE, cloudSays, cloudStart } from '../cloud'
 import { CloudLaunches, CloudPicker, CloudStarting } from './Cloud'
 import { ImportOffer } from './ImportOffer'
@@ -1085,6 +1087,7 @@ export function NewThread() {
   }
   const devices = status.data?.servers?.length ?? 0
   const device = status.data?.servers?.[0]?.name ?? 'this machine'
+  const update = useAgentUpdate(chosenWhere === 'cloud' ? '' : agent, device, useMedia('(max-width: 767px)'))
   const busyHere = (threads.data ?? []).some((thread) => thread.repo === repo && repo !== '' && thread.agent_state === 'working')
 
   const pick = (path: string) => {
@@ -1233,7 +1236,8 @@ export function NewThread() {
     start(background)
   })
 
-  const ready = !starting && Boolean(project) && (chosenWhere === 'cloud' ? Boolean(prompt.trim()) : Boolean(agent))
+  const ready =
+    !starting && !update.updating && Boolean(project) && (chosenWhere === 'cloud' ? Boolean(prompt.trim()) : Boolean(agent))
   const send = useHeldSend(choices.isPending, ready, () => start(false))
 
   if (choices.isSuccess && clones.length === 0) {
@@ -1352,6 +1356,7 @@ export function NewThread() {
                   ) : (
                     choices.isSuccess && <span className="px-2 text-xs text-fg-2">No agent found</span>
                   )}
+                  {update.badge}
                   <PermissionChip
                     checked={checkedBySilt(modes)}
                     value={preset}
@@ -1483,7 +1488,13 @@ export function NewThread() {
             </p>
           )}
           {error && <p className="mt-2 text-sm whitespace-pre-wrap text-danger">{error}</p>}
+          {update.error && (
+            <p role="alert" className="mt-2 text-xs text-danger">
+              {update.error}
+            </p>
+          )}
         </form>
+        {update.dialog}
         <CloudLaunches />
         {repo && (
           <div className="mt-6">

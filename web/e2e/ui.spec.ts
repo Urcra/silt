@@ -2,7 +2,111 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
-import { allThreads, compare, fixture, silt } from './fixture'
+import { allThreads, compare, fixture, pick, silt } from './fixture'
+
+test('New thread keeps the draft while Qudiks updates only after review', async ({ page }) => {
+  const offer = {
+    agent: 'qudiks-acp',
+    launcher: '/home/alice/.cargo/bin/qudiks',
+    installed: '0.0.9',
+    latest: '0.0.15',
+    channel: null,
+  }
+  let attempts = 0
+  await page.route('**/api/agents', async (route) => {
+    const response = await route.fetch()
+    const choices = await response.json()
+    await route.fulfill({ response, json: { ...choices, agents: [{ id: 'qudiks-acp', name: 'Qudiks', description: '' }] } })
+  })
+  await page.route('**/api/agents/qudiks-acp/update', async (route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({ json: attempts === 2 ? { state: 'current' } : { state: 'available', offer } })
+      return
+    }
+    expect(route.request().postDataJSON()).toEqual({ confirm: offer })
+    attempts++
+    if (attempts === 1) await route.fulfill({ status: 400, json: { error: 'Download failed' } })
+    else await route.fulfill({ json: offer.latest })
+  })
+  await page.goto(fixture().url)
+  const prompt = page.getByLabel('first prompt')
+  await prompt.fill('Add a greeting')
+  const badge = page.getByRole('button', { name: 'Update available' })
+  await badge.click()
+  const dialog = page.getByRole('dialog', { name: 'Update Qudiks?' })
+  await expect(dialog).toContainText('0.0.9 → 0.0.15')
+  await expect(dialog).toContainText(offer.launcher)
+  await expect(dialog).toContainText('turn off approval prompts and sandboxing')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(prompt).toHaveValue('Add a greeting')
+  expect(attempts).toBe(0)
+  await badge.click()
+  const confirm = dialog.getByRole('button', { name: 'Update Qudiks' })
+  await confirm.click()
+  await expect(page.getByRole('alert')).toContainText('Download failed')
+  await page.getByRole('button', { name: 'Review and retry' }).click()
+  await confirm.click()
+  await expect(page.getByText('Updated to 0.0.15')).toBeVisible()
+  await expect(prompt).toHaveValue('Add a greeting')
+  expect(attempts).toBe(2)
+})
+
+test('New thread reviews the selected CLI and confirms only its own update', async ({ page }) => {
+  const agents = [
+    { id: 'codex-acp', name: 'Codex' },
+    { id: 'antigravity-acp', name: 'Antigravity' },
+    { id: 'claude-acp', name: 'Claude Code' },
+  ]
+  const claude = {
+    agent: 'claude-acp',
+    launcher: '/home/alice/.local/bin/claude',
+    installed: '2.1.330',
+    latest: '2.1.336',
+    channel: 'stable',
+  }
+  const codex = {
+    agent: 'codex-acp',
+    launcher: '/home/alice/.local/bin/codex',
+    installed: '0.172.0',
+    latest: '0.178.0',
+    channel: null,
+  }
+  const confirmations: unknown[] = []
+  await page.route('**/api/agents', async (route) => {
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...(await response.json()), agents } })
+  })
+  await page.route('**/api/agents/*/update', async (route) => {
+    const request = route.request()
+    if (request.method() === 'POST') {
+      confirmations.push([new URL(request.url()).pathname, request.postDataJSON()])
+      await route.fulfill({ json: claude.latest })
+    } else if (request.url().includes('/antigravity-acp/')) {
+      await route.fulfill({ json: { state: 'unsupported' } })
+    } else if (request.url().includes('/claude-acp/') && confirmations.length) {
+      await route.fulfill({ json: { state: 'current' } })
+    } else {
+      await route.fulfill({ json: { state: 'available', offer: request.url().includes('/codex-acp/') ? codex : claude } })
+    }
+  })
+  await page.goto(fixture().url)
+  const badge = page.getByRole('button', { name: 'Update available' })
+  await badge.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('codex update')
+  await expect(dialog).toContainText('bundled version')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await pick(page, 'agent to start', { label: 'Antigravity' })
+  await expect(badge).toBeHidden()
+  await pick(page, 'agent to start', { label: 'Claude Code' })
+  await badge.click()
+  await expect(dialog).toContainText('claude update')
+  await expect(dialog).toContainText('stable')
+  await expect(dialog).not.toContainText('sandboxing')
+  await dialog.getByRole('button', { name: 'Update Claude Code' }).click()
+  await expect(page.getByText('Updated to 2.1.336')).toBeVisible()
+  expect(confirmations).toEqual([['/api/agents/claude-acp/update', { confirm: claude }]])
+})
 
 test('the prompt box undoes deleted text and restores its selection', async ({ page }) => {
   await page.goto(fixture().url)

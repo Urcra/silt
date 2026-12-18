@@ -849,6 +849,9 @@ impl Core {
         mut options: StartOptions,
     ) -> Result<StartPlan, CoreError> {
         let info = self.resolve_acp_agent(agent).ok_or_else(|| CoreError::Invalid(format!("no agent called {agent}")))?;
+        if self.agent_updates.get(info.id.as_str()).is_some_and(|updater| updater.updating()) {
+            return Err(CoreError::Invalid(format!("{} is updating. Try again when the update finishes.", info.name)));
+        }
         if options.prompt.as_ref().is_some_and(|prompt| prompt.trim().is_empty()) {
             return Err(CoreError::Invalid("the first prompt is empty".into()));
         }
