@@ -56,14 +56,18 @@ impl Core {
                 return Some(event);
             }
             // They read no family, and the app shows nothing until `OpenWeb`
-            // answers: a daemon killed with the machine, as Windows does,
-            // starts with stale digests that take a cold store seconds.
-            Event::Request(Request::OpenWeb { .. } | Request::AgentHomes | Request::DaemonBuild, _) => {
+            // answers, nor starts a thread without its workspaces: a daemon
+            // killed with the machine, as Windows does, starts with stale
+            // digests that take a cold store seconds.
+            Event::Request(
+                Request::OpenWeb { .. } | Request::AgentHomes | Request::DaemonBuild | Request::Status | Request::Workspaces,
+                _,
+            ) => {
                 return Some(event);
             }
             // Views across families would load every family without a digest
             // and hold them all; they wait for the digests instead.
-            Event::Request(..) if !self.stale_digests.is_empty() => {
+            Event::Request(..) if self.digests_missing() => {
                 self.waiting.1.push(event);
                 return None;
             }
@@ -95,10 +99,10 @@ impl Core {
     }
 
     /// The thread whose history the request reads, and whether it asks for
-    /// it cut, as a page of the web UI carries it. Not while the digests are
-    /// taken, which every request waits for.
+    /// it cut, as a page of the web UI carries it. Not while a family has no
+    /// digest, which every request waits for.
     fn history_asked(&self, event: &Event) -> Option<(ThreadId, bool)> {
-        if !self.stale_digests.is_empty() {
+        if self.digests_missing() {
             return None;
         }
         let (thread, cut) = match event {
@@ -289,9 +293,19 @@ impl Core {
         }
     }
 
-    /// Lets the requests that waited for the stale digests go on.
+    /// Lets the requests that waited for the stale digests go on, and has
+    /// the families' history and usage rows caught up only now: they write
+    /// to the store too, and competing for its one writer as every digest
+    /// was taken, writes waited out its timeout and failed (#1017).
     pub(crate) fn digests_taken(&mut self) {
         tracing::info!(waited = self.waiting.1.len(), "stale digests taken; the requests that waited go on");
+        self.release_digest_waiters();
+        self.take_in_history_rows();
+    }
+
+    /// Lets the requests that waited for the families without a digest go
+    /// on, once each has one, provisional or taken.
+    pub(crate) fn release_digest_waiters(&mut self) {
         for event in std::mem::take(&mut self.waiting.1) {
             self.send_on(event);
         }
