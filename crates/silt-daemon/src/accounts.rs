@@ -271,15 +271,13 @@ impl Core {
         let all = self.workspaces();
         let user_home = silt_os::home_dir().unwrap_or_default();
         let mut views = Vec::new();
+        let mut only_default = Vec::new();
         for agent in silt_agents::AGENTS {
             let key = agent_key(agent.id());
             if !takes_accounts(agent) {
                 continue;
             }
             let own: Vec<&Account> = accounts.of(&key).collect();
-            if own.is_empty() {
-                continue;
-            }
             let used = |name: &AccountName| {
                 let default_in = all
                     .workspaces
@@ -304,7 +302,7 @@ impl Core {
             let default_home = agent.homes(&user_home, &|name| std::env::var(name).ok()).into_iter().next().unwrap_or_default();
             let default_files = agent.sign_in_kept(&user_home, &|name| std::env::var(name).ok());
             let (default_in, refused_in) = used(&default);
-            views.push(crate::protocol::AccountView {
+            let default_view = crate::protocol::AccountView {
                 agent: key.to_string(),
                 agent_name: agent.display_name().to_owned(),
                 name: default.to_string(),
@@ -319,7 +317,12 @@ impl Core {
                 api_key: None,
                 sign_in: self.account_sign_in_view(&AgentKey::for_account(&key, &default)),
                 stored: None,
-            });
+            };
+            if own.is_empty() {
+                only_default.push(default_view);
+                continue;
+            }
+            views.push(default_view);
             for account in own {
                 let (default_in, refused_in) = used(&account.name);
                 views.push(crate::protocol::AccountView {
@@ -353,7 +356,7 @@ impl Core {
             .filter(|agent| takes_accounts(*agent) && !takes_home(*agent))
             .map(|agent| agent_key(agent.id()).to_string())
             .collect();
-        crate::protocol::AccountsView { accounts: views, agents, key_only, error }
+        crate::protocol::AccountsView { accounts: views, only_default, agents, key_only, error }
     }
 
     /// Replaces the accounts, checked first, and shares their homes with the

@@ -88,6 +88,11 @@ fn a_work_workspace_runs_its_agent_on_its_own_account_and_the_thread_says_which(
     let acme = acme.unwrap_or_else(|| panic!("Acme in the accounts: {view}"));
     assert_eq!(acme["default_in"], serde_json::json!(["Work"]), "{view}");
     assert_eq!(acme["colour"], "slate", "{view}");
+
+    let only_default: Vec<&str> =
+        view["only_default"].as_array().into_iter().flatten().filter_map(|account| account["agent"].as_str()).collect();
+    assert!(only_default.contains(&"codex"), "Codex's own sign-in is listed: {view}");
+    assert!(!only_default.contains(&"claude"), "Claude's own is among its accounts instead: {view}");
 }
 
 #[test]

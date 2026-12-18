@@ -160,8 +160,23 @@ export function AgentAccountsSettings() {
       </section>
     )
 
-  const withAccounts = view.agents.filter(([key]) => accountsOf(view, key).length > 0)
-  const single = view.agents.filter(([key]) => accountsOf(view, key).length === 0).map(([, name]) => name)
+  const added = view.agents.some(([key]) => accountsOf(view, key).length > 0)
+  const listedOf = (key: string) => {
+    const all = accountsOf(view, key)
+    return all.length > 0 ? all : view.only_default.filter((account) => account.agent === key)
+  }
+  // Your own account, not signed in here, is a line rather than a row: it's what the agent is without Silt.
+  const unsignedOwn = (key: string) =>
+    listedOf(key).find(
+      (account) =>
+        account.name === DEFAULT_ACCOUNT &&
+        account.signed_in === false &&
+        !account.sign_in &&
+        !account.api_key &&
+        !failures[accountKey(account)],
+    )
+  const carded = view.agents.filter(([key]) => listedOf(key).some((account) => account !== unsignedOwn(key)))
+  const notSignedIn = view.agents.filter(([key]) => accountsOf(view, key).length === 0 && unsignedOwn(key))
   const form = adding && (
     <AddAccountForm
       key={`${search.agent ?? ''}:${search.account ?? ''}`}
@@ -179,86 +194,87 @@ export function AgentAccountsSettings() {
   )
   return (
     <section aria-label="Agent accounts" className="flex flex-col gap-3.5">
-      {head(withAccounts.length > 0 && add)}
+      {head(added && add)}
       {LEAD}
       {form}
       {error && <p className="text-sm text-danger">{error}</p>}
-      {withAccounts.length === 0 ? (
-        !adding && (
-          <>
-            <div className="rounded-md border border-dashed border-line px-4 py-8 text-center">
-              <p className="text-sm font-medium text-fg-1">Add an account to keep a second sign-in apart</p>
-              <div className="mt-1 text-sm text-fg-2">
-                <p>
-                  Each agent signs in with the folder it keeps in your home. Add another, such as your employer&apos;s
-                  Antigravity, then restrict it in each workspace&apos;s rules.
-                </p>
-                <div className="mt-4 flex flex-wrap justify-center gap-2">
-                  <Button variant="primary" onClick={() => setAdding(true)}>
-                    Add an account
-                  </Button>
-                </div>
+      {carded.map(([key, name]) => {
+        const own = unsignedOwn(key)
+        return (
+          <section key={key} aria-label={`${name} accounts`} className={CARD}>
+            <h3 className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 font-medium">
+              <AgentMark agent={key} name={name} className="h-4 w-4" />
+              {name}
+            </h3>
+            {own && (
+              <p className="px-3 pb-2 text-xs text-fg-2">
+                Your own {name}, <code className="font-mono">{accountKey(own)}</code>, isn&apos;t signed in on this machine.{' '}
+                <button
+                  type="button"
+                  onClick={() => signIn(own.agent, own.name)}
+                  className="text-accent-fg underline underline-offset-2"
+                >
+                  Sign in
+                </button>
+              </p>
+            )}
+            <ul>
+              {listedOf(key)
+                .filter((account) => account !== own)
+                .map((account) => (
+                  <AccountRow
+                    key={account.name}
+                    account={account}
+                    failed={failures[accountKey(account)]}
+                    onFailed={(why) => failed(accountKey(account), why)}
+                    onSignIn={() => signIn(account.agent, account.name)}
+                    onRemove={() => setRemoving(account)}
+                  />
+                ))}
+            </ul>
+          </section>
+        )
+      })}
+      {notSignedIn.length > 0 && (
+        <p aria-label="not signed in" className={SUB}>
+          Not signed in on this machine:{' '}
+          {notSignedIn.map(([key, name], index) => (
+            <span key={key}>
+              {index > 0 && ' · '}
+              {name}{' '}
+              <button
+                type="button"
+                aria-label={`Sign in to ${name}`}
+                onClick={() => signIn(key, DEFAULT_ACCOUNT)}
+                className="text-accent-fg underline underline-offset-2"
+              >
+                Sign in
+              </button>
+            </span>
+          ))}
+        </p>
+      )}
+      {!added && !adding && (
+        <>
+          <div className="rounded-md border border-dashed border-line px-4 py-8 text-center">
+            <p className="text-sm font-medium text-fg-1">Add an account to keep a second sign-in apart</p>
+            <div className="mt-1 text-sm text-fg-2">
+              <p>
+                Each agent signs in with the folder it keeps in your home. Add another, such as your employer&apos;s Antigravity,
+                then restrict it in each workspace&apos;s rules.
+              </p>
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                <Button variant="primary" onClick={() => setAdding(true)}>
+                  Add an account
+                </Button>
               </div>
             </div>
-            <p className={SUB}>
-              A workspace with its own <code className="font-mono">CLAUDE_CONFIG_DIR</code>,{' '}
-              <code className="font-mono">CODEX_HOME</code>, <code className="font-mono">COPILOT_HOME</code> or{' '}
-              <code className="font-mono">GEMINI_CLI_HOME</code> gets an account for it here.
-            </p>
-          </>
-        )
-      ) : (
-        <>
-          {withAccounts.map(([key, name]) => {
-            // Your own account, not signed in here, is a line rather than a row: it's what the agent is without Silt.
-            const own = accountsOf(view, key).find(
-              (account) =>
-                account.name === DEFAULT_ACCOUNT &&
-                account.signed_in === false &&
-                !account.sign_in &&
-                !account.api_key &&
-                !failures[accountKey(account)],
-            )
-            return (
-              <section key={key} aria-label={`${name} accounts`} className={CARD}>
-                <h3 className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 font-medium">
-                  <AgentMark agent={key} name={name} className="h-4 w-4" />
-                  {name}
-                </h3>
-                {own && (
-                  <p className="px-3 pb-2 text-xs text-fg-2">
-                    Your own {name}, <code className="font-mono">{accountKey(own)}</code>, isn&apos;t signed in on this machine.{' '}
-                    <button
-                      type="button"
-                      onClick={() => signIn(own.agent, own.name)}
-                      className="text-accent-fg underline underline-offset-2"
-                    >
-                      Sign in
-                    </button>
-                  </p>
-                )}
-                <ul>
-                  {accountsOf(view, key)
-                    .filter((account) => account !== own)
-                    .map((account) => (
-                      <AccountRow
-                        key={account.name}
-                        account={account}
-                        failed={failures[accountKey(account)]}
-                        onFailed={(why) => failed(accountKey(account), why)}
-                        onSignIn={() => signIn(account.agent, account.name)}
-                        onRemove={() => setRemoving(account)}
-                      />
-                    ))}
-                </ul>
-              </section>
-            )
-          })}
-          {single.length > 0 && (
-            <p className={SUB}>
-              {listed(single)} {single.length === 1 ? 'has' : 'have'} one account each, their own folder in your home.
-            </p>
-          )}
+          </div>
+          <p className={SUB}>
+            A workspace with its own <code className="font-mono">CLAUDE_CONFIG_DIR</code>,{' '}
+            <code className="font-mono">CODEX_HOME</code>, <code className="font-mono">COPILOT_HOME</code> or{' '}
+            <code className="font-mono">GEMINI_CLI_HOME</code> gets an account for it here.
+          </p>
         </>
       )}
       <Dialog open={Boolean(removing)} onClose={() => setRemoving(undefined)} title={`Remove ${removing?.label ?? ''}?`}>

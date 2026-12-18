@@ -24,6 +24,7 @@ function account(agent: string, name: string, more: Partial<AccountView> = {}): 
 
 const view: AccountsView = {
   accounts: [account('agy', 'default'), account('agy', 'acme'), account('claude', 'default'), account('claude', 'acme')],
+  only_default: [account('codex', 'default')],
   agents: [
     ['agy', 'Antigravity'],
     ['claude', 'Claude Code'],

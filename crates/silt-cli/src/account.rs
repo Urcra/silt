@@ -234,6 +234,7 @@ fn view() -> Result<AccountsView, Exn<CliError>> {
                 stored: Some(account.clone()),
             })
             .collect(),
+        only_default: Vec::new(),
         agents: Vec::new(),
         key_only: Vec::new(),
         error: None,

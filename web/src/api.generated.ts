@@ -3191,6 +3191,12 @@ left?: LeftOrg | null, };
 
 export type AccountsView = { accounts: Array<AccountView>, 
 /**
+ * The `default` of each agent with no other account, kept out of
+ * `accounts` so pickers offer it as the agent alone, and listed so
+ * Settings can say whether it's signed in.
+ */
+only_default: Array<AccountView>, 
+/**
  * The agents an account can be added for, by rules key, with their
  * names.
  */

@@ -4059,6 +4059,11 @@ pub struct Askable {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AccountsView {
     pub accounts: Vec<AccountView>,
+    /// The `default` of each agent with no other account, kept out of
+    /// `accounts` so pickers offer it as the agent alone, and listed so
+    /// Settings can say whether it's signed in.
+    #[serde(default)]
+    pub only_default: Vec<AccountView>,
     /// The agents an account can be added for, by rules key, with their
     /// names.
     pub agents: Vec<(String, String)>,
