@@ -8,6 +8,7 @@ silt="$root/target/debug/silt"
 # As screens-fixture.sh: no background answer may land in a screen.
 export SILT_ASK_AGENTS=0
 work=$(mktemp -d /tmp/silt-busy-XXXXXX)
+work=$(cd "$work" && pwd -P)
 # A failure partway leaves nothing running or on disk.
 trap 'status=$?; [ "$status" -eq 0 ] || "$root/web/e2e/abandon.sh" "$work" "$silt"; exit "$status"' EXIT
 
@@ -31,7 +32,7 @@ export SILT_CLAUDE_BIN="$root/web/e2e/fake-claude-busy.sh"
 export SILT_HOOK="$silt hook"
 mkdir -p "$SILT_HOME" "$CLAUDE_CONFIG_DIR"
 cd "$work/repo"
-"$silt" claude > /dev/null 2>&1
+"$silt" claude >&2
 thread=$("$silt" log | awk 'NR == 1 { print $1 }')
 url=$("$silt" open --no-browser | tail -n 1)
 printf '{"url":"%s","thread":"%s","work":"%s"}\n' "$url" "$thread" "$work"
