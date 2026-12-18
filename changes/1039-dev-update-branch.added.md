@@ -1,0 +1,1 @@
+- Dev builds can follow another trusted Git branch for updates. See the [guide](docs/guide/index.md) for the local opt-in.
