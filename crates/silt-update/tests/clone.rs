@@ -90,16 +90,83 @@ fn a_clone_off_main_with_changes_or_gone_is_left_alone() {
 }
 
 #[test]
-fn only_a_change_to_the_desktop_crate_needs_a_relaunch() {
+fn desktop_and_loaded_web_changes_need_a_relaunch_but_docs_do_not() {
     let root = tempfile::tempdir().expect("dir");
     let (upstream, clone, first) = clone_of_upstream(root.path());
+    let docs = commit(&upstream, "docs/guide.md", "guide", "docs");
     let web_only = commit(&upstream, "web/src/App.tsx", "x", "feat(web): x");
     let desktop = commit(&upstream, "crates/silt-desktop/src/main.rs", "fn main() {}", "feat(desktop): y");
     git(&clone, &["pull", "--quiet", "--ff-only"]);
     let source = Source::Local(clone);
-    assert!(!check::desktop_differs(&source, &first, &web_only));
-    assert!(check::desktop_differs(&source, &first, &desktop));
+    assert!(!check::desktop_differs(&source, &first, &docs));
+    assert!(check::desktop_differs(&source, &docs, &web_only));
+    assert!(check::desktop_differs(&source, &web_only, &desktop));
     assert!(!check::desktop_differs(&source, &desktop, &desktop));
     let unknown = Commit::parse("0123456789abcdef0123456789abcdef01234567").expect("hex");
     assert!(check::desktop_differs(&source, &unknown, &desktop));
+}
+
+#[test]
+fn a_custom_source_compares_the_published_tip_and_only_toggles_its_own_branch() {
+    let root = tempfile::tempdir().expect("dir");
+    let (upstream, clone, first) = clone_of_upstream(root.path());
+    let mut build = built(&clone, &first);
+    assert!(check::set_branch(&build, true).is_err());
+    git(&clone, &["remote", "set-url", "origin", "git@github.com:example/silt.git"]);
+    git(&clone, &["switch", "-c", "personal"]);
+    build.branch = Some("personal".into());
+    let published = commit(&clone, "fix", "fix", "personal");
+    git(&clone, &["update-ref", "refs/remotes/origin/published", published.as_str()]);
+    git(&clone, &["branch", "--set-upstream-to=origin/published"]);
+    let source = check::update_source(&build, false).expect("source");
+    assert_eq!(source.repository.as_deref(), Some("example/silt"));
+    assert_eq!(source.branch.as_deref(), Some("published"));
+    assert!(source.custom && !source.enabled && source.divergence.is_none());
+    check::set_branch(&build, true).expect("enable");
+    commit(&upstream, "one", "a", "one");
+    commit(&upstream, "two", "b", "two");
+    commit(&clone, "local", "c", "not published");
+    git(&clone, &["config", &format!("url.{}.insteadOf", upstream.display()), "https://github.com/Urcra/silt.git"]);
+    let source = check::update_source(&build, true).expect("source");
+    assert!(source.enabled);
+    assert_eq!(source.divergence, Some(check::Divergence { ahead: 1, behind: 2 }));
+    check::set_branch(&build, false).expect("disable");
+    assert!(!check::update_source(&build, false).expect("source").enabled);
+    git(&clone, &["switch", "main"]);
+    assert!(check::set_branch(&build, true).is_err());
+    build.branch = Some("main".into());
+    git(&clone, &["remote", "set-url", "origin", "https://user@example.org/repo"]);
+    assert_eq!(check::update_source(&build, false).expect("source").repository, None);
+    git(&clone, &["remote", "set-url", "origin", "git@github.com:Urcra/silt.git"]);
+    assert!(!check::update_source(&build, false).expect("source").custom);
+}
+
+#[test]
+fn source_override_fetches_the_chosen_branch_and_preserves_git_tracking() {
+    let root = tempfile::tempdir().expect("dir");
+    let (upstream, clone, first) = clone_of_upstream(root.path());
+    let build = built(&clone, &first);
+    git(&upstream, &["switch", "-c", "my/fixes"]);
+    let newest = commit(&upstream, "fix", "one", "fix");
+    git(&clone, &["config", &format!("url.{}.insteadOf", upstream.display()), "https://github.com/example/silt.git"]);
+    let choose = |repo: &str, branch: &str| check::set_source(&build, Some((repo.into(), branch.into())));
+    choose("example/silt", "my/fixes").expect("valid override");
+    let view = check::update_source(&build, false).expect("source");
+    assert!(view.overridden);
+    assert_eq!(view.repository.as_deref(), Some("example/silt"));
+    assert_eq!(view.branch.as_deref(), Some("my/fixes"));
+    for (repo, branch) in [
+        ("example/silt", "missing"),
+        ("example/silt", "bad:ref"),
+        ("https://github.com/example/silt", "main"),
+        ("../silt", "main"),
+    ] {
+        assert!(choose(repo, branch).is_err());
+    }
+    assert!(matches!(check::dev(&build, true), Availability::Behind{target,..} if target == newest));
+    assert_eq!(git(&clone, &["rev-parse", "HEAD"]), first.as_str());
+    assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/main");
+    check::set_source(&build, None).expect("reset");
+    assert_eq!(check::dev(&build, true), Availability::UpToDate);
+    assert!(!check::update_source(&build, false).expect("source").overridden);
 }

@@ -225,6 +225,14 @@ pub enum Request {
     },
     /// Checks for a newer Silt now.
     UpdateCheck,
+    /// Opt the installed dev branch in or out of updates.
+    SetUpdateBranch {
+        enabled: bool,
+    },
+    /// Set a GitHub update source, or restore the clone's tracking branch.
+    SetUpdateSource {
+        target: Option<(String, String)>,
+    },
     /// Starts updating this machine's Silt.
     UpdateStart,
     /// Whether an installed update waits for agents to finish before the
@@ -4925,6 +4933,8 @@ mod tests {
             ModelPlacement::decl(&config),
             ModelPull::decl(&config),
             ModelFailure::decl(&config),
+            silt_update::check::Divergence::decl(&config),
+            silt_update::check::UpdateSource::decl(&config),
             silt_update::UpdateView::decl(&config),
             silt_update::BuildView::decl(&config),
             silt_update::Channel::decl(&config),
