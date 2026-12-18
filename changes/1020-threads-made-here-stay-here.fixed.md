@@ -1,0 +1,1 @@
+- A thread made on this machine no longer shows as "Not on this machine" once a later thread in the same clone takes its checkout over; that label is for threads only known from a server.

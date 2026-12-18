@@ -4,11 +4,11 @@ One server lets a team hand threads between machines, fork each other's work and
 
 ## What you need
 - **The server:** a Linux machine with `git`, reachable over HTTPS by your team's machines. 1 CPU and 1 GB of RAM are plenty for a small team; disk grows with your threads.
-- **Each person's machine:** Linux or WSL with `git` and the agent CLI they use: Claude Code, Codex, Qudiks, Gemini CLI, Antigravity CLI, OpenCode or GitHub Copilot CLI.
+- **Each person's machine:** Linux, WSL, Windows or macOS, with `git` and the agents they use: Claude Code, Codex, Qudiks, Gemini CLI, Antigravity CLI, OpenCode or GitHub Copilot CLI.
 - **The same Silt version everywhere.** Server and devices check that they speak the same protocol.
 
 ## 1. Install Silt
-Silt is one binary, `silt`, on the server and on every machine. Until there are published releases, build it with Rust 1.99 or newer:
+Silt is one binary, `silt`, on the server and on every machine. The [nightly release](https://github.com/Urcra/silt/releases/tag/nightly) has it for each platform, with the desktop app for people's machines. Or build it with Rust 1.99 or newer:
 
 ```sh install
 cargo install --locked --git https://github.com/Urcra/silt silt-cli
@@ -109,7 +109,7 @@ silt mr approve <mr>
 
 That's the whole loop. `silt resume <thread>` continues one of your own threads on another machine. `silt open` shows threads, history and merge requests in a browser.
 
-To edit a thread together in real time, or to start agents from the web UI, see [live-and-agents.md](guide/live-and-agents.md).
+To edit a thread together in real time, see [Live collaboration](guide/live-and-agents.md); agents started from the app are in [Your agents](guide/agents.md).
 
 ## Sign-in with GitHub or your identity provider
 Add a provider to `server.toml` and restart the server. With GitHub, create an OAuth app whose callback URL is `https://silt.example.com/auth/github/callback`:
@@ -183,7 +183,7 @@ In order:
 
 Admins claim the org's projects by their remotes, with `silt org claim 'github.com/acme/*'`. On every member's machine, a claimed project is in the org's workspace and under its policy, wherever it's cloned ([An org's workspace](guide/workspaces.md#an-org-s-workspace)). One server's claims can't overlap.
 
-Admins run the org from the web UI, where Settings has a group of its own named after it ([ADR 0172](adr/0172-a-server-is-one-org.md)):
+Admins run the org from the web UI, where Settings has a group of its own named after it:
 - **Members:** invite links, which make an account and sign it in whatever the sign-up policy, for a member or an admin; each person's role and machines, and whether each machine runs the current policy; making and unmaking admins, resetting a password, signing someone out everywhere, disabling an account, and removing a member, which signs out their devices and browsers and frees the org's workspace on their machines. The org always keeps an admin who can sign in.
 - **Policy**, **Claimed projects** and **Sync**: the org's name and default visibility, what new threads in its workspace start with on members' machines (`silt org defaults --agent claude-acp --preset ask_before_commands`), its policy, its claims, and [what reaches the server](#what-reaches-the-server).
 
@@ -194,7 +194,7 @@ Someone who works with several orgs signs in to each one's server ([several serv
 A fork without its own setting follows its source. A private thread reaches others only through the merge requests it offers. `silt fork --private <thread>` makes a fork that is private from the start; making a fork private afterwards leaves a moment in which others can pull it.
 
 ## What reaches the server
-A server takes its org's policy, and by default nothing more: members' machines fetch the policy and its claims, and keep their threads ([ADR 0172](adr/0172-a-server-is-one-org.md)). Admins turn on more in Settings › Org › Sync, or with `silt org sync`:
+A server takes its org's policy, and by default nothing more: members' machines fetch the policy and its claims, and keep their threads. Admins turn on more in Settings › Org › Sync, or with `silt org sync`:
 
 ```sh
 silt org sync --threads on --unclaimed off
@@ -219,7 +219,7 @@ To have viewers' browsers load them from the CDNs instead, set this in `server.t
 artifact_proxy = false
 ```
 
-Each machine has the same choice for its own web UI, in Settings › Network ([ADR 0134](adr/0134-no-telemetry-and-an-offline-switch.md)). [What Silt sends over the network](guide/network.md#a-server) lists everything a server connects to.
+Each machine has the same choice for its own web UI, in Settings › Network. [What Silt sends over the network](guide/network.md#a-server) lists everything a server connects to.
 
 ## Artifacts' files
 
@@ -231,7 +231,7 @@ artifact_assets_mib = 512
 
 ## Large files
 
-Images and videos agents show, and files attached to prompts, have no size limit ([ADR 0121](adr/0121-videos-and-images-without-a-size-limit.md)). A file over 8 MiB arrives in chunks after the messages that name it. To cap what the server keeps, set the largest file it takes, in MiB, in `server.toml`:
+Images and videos agents show, and files attached to prompts, have no size limit. A file over 8 MiB arrives in chunks after the messages that name it. To cap what the server keeps, set the largest file it takes, in MiB, in `server.toml`:
 
 ```toml
 max_file_mib = 2048
@@ -240,7 +240,7 @@ max_file_mib = 2048
 A larger file stays on the machine that made it, and the rest of the thread syncs without it. That machine shows it with a note that the server won't keep it; other machines say which machine has it and why.
 
 ## Memory
-The server keeps every family on disk and holds in memory only those in use: a family is loaded when someone first syncs or reads it, and let go of after 10 minutes unused, or sooner, least recently used first, once those held weigh more than 256 MiB as their deltas are stored ([ADR 0183](adr/0183-the-server-holds-the-rooms-in-use.md)). Change it in `server.toml`:
+The server keeps every family on disk and holds in memory only those in use: a family is loaded when someone first syncs or reads it, and let go of after 10 minutes unused, or sooner, least recently used first, once those held weigh more than 256 MiB as their deltas are stored. Change it in `server.toml`:
 
 ```toml
 room_budget_mib = 512
@@ -264,7 +264,7 @@ silt server restore /var/backups/silt/2026-10-20 --data /var/lib/silt --replace
 
 Devices that synced after the backup push back what the server lost. Any machine whose own data was restored from an older backup moves its newer work into a recovery fork.
 
-On a machine, `silt.sqlite` and `blobs/` in its data dir hold everything; back up those. `snapshots/` holds each family's projection as of its last snapshot, so a large thread opens without replaying its family. It needn't be backed up: a family whose snapshot is missing or damaged is replayed from its deltas the first time it's opened, which takes longer, and its snapshot is taken again ([ADR 0210](adr/0210-a-threads-first-page-is-read-before-its-family-loads.md)).
+On a machine, `silt.sqlite` and `blobs/` in its data dir hold everything; back up those. `snapshots/` holds each family's projection as of its last snapshot, so a large thread opens without replaying its family. It needn't be backed up: a family whose snapshot is missing or damaged is replayed from its deltas the first time it's opened, which takes longer, and its snapshot is taken again.
 
 A backup includes `vapid.key`, the key the server signs browser pushes with. Browsers subscribed against it, so keep it: a server with a new key reaches none of them until each allows notifications again.
 

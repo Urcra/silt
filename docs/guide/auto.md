@@ -1,6 +1,6 @@
 # Auto for every agent
 
-Auto is the permissions preset between Ask before commands and Full access: it lets what's safe through and asks about the rest. Claude Code has an auto mode of its own, and Auto moves it into that mode. Most agents have none, so Silt checks their commands itself. The decision behind this is [ADR 0132](https://github.com/Urcra/silt/blob/main/docs/adr/0132-auto-for-agents-without-an-auto-mode.md).
+Auto is the permissions preset between Ask before commands and Full access: it lets what's safe through and asks about the rest. Claude Code has an auto mode of its own, and Auto moves it into that mode. Most agents have none, so Silt checks their commands itself.
 
 This works for agents the web UI runs. An agent in your terminal keeps its own prompts.
 
@@ -31,7 +31,7 @@ Who checks is set per workspace, as only agents a workspace allows may judge the
 
 An org can set who checks for its workspaces; the card then shows it locked. A thread can choose another of its workspace's agents under Auto in its permissions menu, as **Checked by**. If the rules change so the agent chosen is no longer allowed, the thread's own agent checks instead.
 
-Running the unmodified Antigravity CLI (`agy`) over ACP as Auto's judge is permitted under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/) ([ADR 0157](https://github.com/Urcra/silt/blob/main/docs/adr/0157-re-enable-antigravity-asks-usage-and-auto-judge.md)), so Antigravity threads judge their own commands by default and any thread can choose Antigravity as its judge.
+Running the unmodified Antigravity CLI (`agy`) over ACP as Auto's judge is permitted under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/), so Antigravity threads judge their own commands by default and any thread can choose Antigravity as its judge.
 
 ## What it's not
 The judge reads what the agent wrote, which a prompt injection can shape, so it's a convenience that saves you answering, not a boundary. Silt's sandbox is the boundary: see [Silt's sandbox](sandbox.md). Auto's check only answers what you'd otherwise be asked, never lets the agent reach more than its sandbox does, and is the same step as Auto under a workspace's cap.

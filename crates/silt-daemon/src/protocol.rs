@@ -2232,11 +2232,13 @@ pub struct NetworkSettings {
     pub plan_usage: bool,
     /// Fetching the ACP registry's list of agents.
     pub agent_registry: bool,
+    /// Fetching a list of models' prices, for usage's costs.
+    pub model_prices: bool,
 }
 
 impl Default for NetworkSettings {
     fn default() -> Self {
-        Self { offline: false, update_checks: true, plan_usage: true, agent_registry: true }
+        Self { offline: false, update_checks: true, plan_usage: true, agent_registry: true, model_prices: true }
     }
 }
 

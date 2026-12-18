@@ -76,6 +76,7 @@ pub mod mcp_servers;
 mod media;
 mod memory;
 mod memory_threads;
+mod model_prices;
 pub mod models;
 mod multi;
 mod multi_resume;
