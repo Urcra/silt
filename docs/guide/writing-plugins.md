@@ -3,7 +3,7 @@
 A plugin is a git repository with a manifest, `silt-plugin.toml`, and a WebAssembly component built from it for `wasm32-wasip2`. Silt's own plugins are written exactly this way, in `plugins/` of Silt's repository, and are good examples: Folders is the smallest, GitHub the largest. [Plugins](plugins.md) says how people use them.
 
 ## Start from the template
-Copy `templates/plugin/` from Silt's repository. It's a plugin, Notes, that lists and adds notes through an HTTP API, with its tests and CI. The template and the crates it builds against (`silt-plugin-api` and its WIT world, `silt-plugin`, `silt-access`, `silt-plugin-test` and `silt-plugin-host`) are MIT, unlike the rest of Silt, so your plugin can be under any licence you choose ([ADR 0122](../adr/0122-the-plugin-sdk-is-mit.md)):
+Copy `templates/plugin/` from Silt's repository. It's a plugin, Notes, that lists and adds notes through an HTTP API, with its tests and CI. The template and the crates it builds against (`silt-plugin-api` and its WIT world, `silt-plugin`, `silt-access`, `silt-plugin-test` and `silt-plugin-host`) are MIT, unlike the rest of Silt, so your plugin can be under any licence you choose:
 
 ```sh
 cp -r silt/templates/plugin my-plugin && cd my-plugin
@@ -17,7 +17,7 @@ silt plugin dev .
 ## The manifest
 `silt-plugin.toml` declares everything the plugin can do, and Silt holds it to that:
 - **`id`, `name`, `version`, `publisher`, `description`, `license`:** its id is `<publisher>.<name>`, such as `acme.deploys`.
-- **`kind`:** what it's for, which decides the runs that get its tools ([ADR 0224](../adr/0224-mcp-servers-are-a-kind-of-plugin.md)):
+- **`kind`:** what it's for, which decides the runs that get its tools:
   - `sandbox-extension`, the default: how a sandboxed agent reaches what its sandbox keeps out, as Folders, GitHub and SSH commands do. Only runs in Silt's sandbox get its tools; an agent outside it reaches all that already, and its calls are refused.
   - `mcp-server`: the tools of an MCP server the person names. Every run in the workspaces it's on in gets them, sandboxed or not, each call going through Silt.
 - **`world`:** `silt:plugin@1`, the interface it's built for.

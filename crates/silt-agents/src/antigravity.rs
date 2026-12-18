@@ -90,6 +90,39 @@ pub fn compactions(lines: &str) -> Vec<Option<String>> {
         .collect()
 }
 
+/// What each model step in `lines` of a `transcript_full.jsonl` took, which
+/// agy's ACP adapter sums up without its cache or its model.
+pub fn usage_of(lines: &str) -> Vec<Entry> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"PLANNER_RESPONSE\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|step| step.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE"))
+        .filter_map(|step| step_usage(&step))
+        .collect()
+}
+
+/// What one `PLANNER_RESPONSE` step took; agy counts cache reads apart from
+/// its input.
+fn step_usage(step: &Value) -> Option<Entry> {
+    let tokens = |key: &str| step.get(key).and_then(Value::as_u64);
+    let (input, output) = (tokens("input_tokens")?, tokens("output_tokens")?);
+    let reasoning = tokens("thinking_tokens").or_else(|| tokens("reasoning_tokens")).unwrap_or(0);
+    let index = step.get("step_index").and_then(Value::as_u64).unwrap_or_default();
+    Some(Entry::Usage {
+        message: format!("step-{index}"),
+        input,
+        output: output.max(reasoning),
+        cache_read: tokens("cache_read_tokens").or_else(|| tokens("cached_tokens")).unwrap_or(0),
+        cache_write: tokens("cache_write_tokens").unwrap_or(0),
+        cache_write_1h: 0,
+        reasoning,
+        model: step.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned),
+        cost_micros: None,
+        local: false,
+    })
+}
+
 fn checkpoint_summary(step: &Value) -> Option<String> {
     step.get("content").and_then(Value::as_str).filter(|content| !content.trim().is_empty()).map(str::to_owned)
 }
@@ -326,25 +359,7 @@ impl Reader for AntigravityReader {
                 if !content.is_empty() {
                     read.entries.push(Entry::Assistant { text: content });
                 }
-                let tokens = |key: &str| step.get(key).and_then(Value::as_u64);
-                if let (Some(input), Some(output)) = (tokens("input_tokens"), tokens("output_tokens")) {
-                    let cache_read = tokens("cache_read_tokens").or_else(|| tokens("cached_tokens")).unwrap_or(0);
-                    let cache_write = tokens("cache_write_tokens").unwrap_or(0);
-                    let reasoning = tokens("thinking_tokens").or_else(|| tokens("reasoning_tokens")).unwrap_or(0);
-                    let model = step.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned);
-                    read.entries.push(Entry::Usage {
-                        message: format!("step-{index}"),
-                        input,
-                        output: output.max(reasoning),
-                        cache_read,
-                        cache_write,
-                        cache_write_1h: 0,
-                        reasoning,
-                        model,
-                        cost_micros: None,
-                        local: false,
-                    });
-                }
+                read.entries.extend(step_usage(&step));
                 let calls = step.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
                 for (number, call) in calls.iter().enumerate() {
                     let id = format!("step-{index}-{number}");

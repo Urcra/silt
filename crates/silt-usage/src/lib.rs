@@ -2,6 +2,7 @@
 //! aggregation across agents, projects, workspaces, models, threads, and time (ADR 0223).
 
 pub mod aggregate;
+pub mod catalog;
 pub mod pricing;
 
 pub use aggregate::{
@@ -66,11 +67,76 @@ mod tests {
         // cache_savings = 0.05 * (5.0 - 0.5) = 0.225
         assert!((priced.cache_savings_usd - 0.225).abs() < 1e-6);
 
-        // Above 200k context threshold triggers >200k rates on Claude 4.6
         let big = TokenCounts { input: 250_000, output: 10_000, ..Default::default() };
-        let priced_big = book.price(big, Some("claude-opus-4-6"), None, false);
-        assert!((priced_big.cost.input - 2.50).abs() < 1e-6);
-        assert!((priced_big.cost.output - 0.375).abs() < 1e-6);
+        let flat = book.price(big, Some("claude-opus-4-6"), None, false);
+        assert!((flat.cost.input - 1.25).abs() < 1e-6, "Opus 4.6 prices its whole 1M window alike");
+        let tiered = book.price(big, Some("claude-sonnet-4-5"), None, false);
+        assert!((tiered.cost.input - 1.50).abs() < 1e-6);
+        assert!((tiered.cost.output - 0.225).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_fetched_price_list_comes_before_the_bundled_one_and_overrides_before_both() {
+        let fetched = catalog::from_litellm(
+            &serde_json::json!({
+                "claude-opus-5-5": {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 3e-06, "output_cost_per_token": 1.5e-05},
+                "gpt-7": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06}
+            })
+            .to_string(),
+        )
+        .expect("reads");
+        let mut overrides = PriceOverrides::default();
+        overrides
+            .overrides
+            .insert("gpt-7".into(), PriceOverride { input: 9.0, cache_read: None, cache_write: None, output: 9.0 });
+        let book = PriceBook::new(overrides).with_fetched(fetched);
+        let source = |model: &str| book.lookup(model).map(|(price, source, _)| (source, price.input));
+        assert_eq!(source("claude-opus-5-5"), Some((CostSource::Fetched, 3.0)));
+        assert_eq!(source("Opus 5.5"), Some((CostSource::Fetched, 3.0)));
+        assert_eq!(source("claude-sonnet-5-5"), Some((CostSource::Bundled, 2.0)), "what it lacks is still priced");
+        assert_eq!(source("gpt-7"), Some((CostSource::Override, 9.0)));
+    }
+
+    #[test]
+    fn long_context_rates_start_where_each_model_says() {
+        let book = PriceBook::default();
+        let short = TokenCounts { input: 100_000, output: 1_000_000, ..Default::default() };
+        let long = TokenCounts { input: 100_001, output: 1_000_000, ..Default::default() };
+        let haiku = |tokens| book.price(tokens, Some("claude-haiku-5-5"), None, false).cost;
+        assert!((haiku(short).output - 0.50).abs() < 1e-6);
+        assert!((haiku(long).output - 2.50).abs() < 1e-6, "Haiku 5.5's higher rates start past 100K");
+
+        let gpt = |input| book.price(TokenCounts { input, ..Default::default() }, Some("gpt-6.2-sol"), None, false).cost;
+        assert!((gpt(250_000).input - 0.50).abs() < 1e-6);
+        assert!((gpt(300_000).input - 1.20).abs() < 1e-6, "GPT-6's higher rates start past 272K");
+    }
+
+    #[test]
+    fn current_models_are_priced_under_the_names_agents_give_them() {
+        let book = PriceBook::default();
+        for (raw, key) in [
+            ("claude-opus-5-5", "claude-opus-5-5"),
+            ("claude-opus-5-5[1m]", "claude-opus-5-5"),
+            ("claude-opus-5.5", "claude-opus-5-5"),
+            ("Opus 5.5", "claude-opus-5-5"),
+            ("Claude Sonnet 5.5", "claude-sonnet-5-5"),
+            ("Fable 5.2", "claude-fable-5-2"),
+            ("claude-sonnet-5", "claude-sonnet-5"),
+            ("claude-haiku-4.5", "claude-haiku-4-5"),
+            ("gemini-4-neon", "gemini-4-neon"),
+            ("Gemini 4 Neon", "gemini-4-neon"),
+            ("google/gemini-4-hydrogen", "gemini-4-hydrogen"),
+            ("gpt-6.3-astra", "gpt-6.3-astra"),
+            ("GPT-6.2 Sol", "gpt-6.2-sol"),
+            ("gpt-5.4/xhigh", "gpt-5.4"),
+            ("deepseek-v4-pro", "deepseek-v4-pro"),
+        ] {
+            let found = book.lookup(raw).map(|(_, _, key)| key);
+            assert_eq!(found.as_deref(), Some(key), "{raw}");
+        }
+        for alias in ["opus", "default", "auto"] {
+            assert!(book.lookup(alias).is_none(), "{alias} names no one model");
+        }
     }
 
     #[test]

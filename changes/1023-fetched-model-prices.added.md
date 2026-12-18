@@ -1,0 +1,1 @@
+- Usage fetches LiteLLM's public price list at most once a day, so models newer than the build are priced too; the bundled table stays for offline use, and the rates you set come first. **Model prices** in Settings › Network turns it off ([Network](docs/guide/network.md#model-prices)).

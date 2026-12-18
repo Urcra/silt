@@ -722,7 +722,7 @@ fn local_agent() -> Result<(), Exn<CliError>> {
 
 #[derive(Debug, Subcommand)]
 enum ThreadCommand {
-    /// Start a new thread and its agent from a script or terminal (ADR 0220)
+    /// Start a new thread and its agent from a script or terminal
     New {
         /// Clone to start the thread in; defaults to the current directory unless --chat is set
         #[arg(long)]
@@ -785,7 +785,7 @@ enum ThreadCommand {
         #[arg(long)]
         no_wait: bool,
     },
-    /// Post a prompt into an open thread, restarting its agent if stopped (ADR 0220)
+    /// Post a prompt into an open thread, restarting its agent if stopped
     Prompt {
         thread: String,
         /// Prompt text to send
@@ -810,7 +810,7 @@ enum ThreadCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Read a thread's agent and settled state, optionally waiting for a transition (ADR 0220)
+    /// Read a thread's agent and settled state, optionally waiting for a transition
     Status {
         thread: String,
         /// Emit machine-readable JSON on stdout
@@ -823,7 +823,7 @@ enum ThreadCommand {
         #[arg(long, default_value = "2m", value_parser = thread::parse_duration)]
         timeout: std::time::Duration,
     },
-    /// Mark a thread as settled (done), or reopen it with --unsettle (ADR 0220)
+    /// Mark a thread as settled (done), or reopen it with --unsettle
     Settle {
         thread: String,
         /// Reopen a settled thread instead of settling it
@@ -833,7 +833,7 @@ enum ThreadCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Set or remove key-value labels on a thread (ADR 0221)
+    /// Set or remove key-value labels on a thread
     Label {
         thread: String,
         /// Labels to set as key=value
@@ -876,7 +876,7 @@ enum ThreadCommand {
         remove: bool,
     },
     /// Publish one version of a thread's artifact to its server, without the
-    /// thread, and print its page's link (ADR 0172)
+    /// thread, and print its page's link
     Publish {
         thread: String,
         artifact: String,

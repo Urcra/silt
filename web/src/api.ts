@@ -784,7 +784,14 @@ export const api = {
   ) =>
     // The heartbeat sends again every few seconds, so one that hangs is given up rather than holding a connection.
     request<PresenceReply>('POST', `${thread(id)}/presence`, state, AbortSignal.timeout(PRESENCE_MS)),
-  live: (id: string) => fromOpened(id, 'live', () => request<LiveState>('GET', `${thread(id)}/live`)),
+  live: async (id: string) => {
+    const live = await fromOpened(id, 'live', () => request<LiveState>('GET', `${thread(id)}/live`))
+    // Only an explicit null means no agent runs. An interrupted body can decode as {}.
+    if (live?.agent === undefined || (live.agent !== null && typeof live.agent.state !== 'string')) {
+      throw new ApiError('Incomplete thread status')
+    }
+    return live
+  },
   agents: () => request<AgentChoices>('GET', '/api/agents'),
   /**
    * How much of its plan `agent` has used, with the sign-in of `account` if named, else the one it runs with in `thread`

@@ -256,7 +256,7 @@ Delete, restore, purge or share a thread, or add computer use to it
 
 ### `silt thread new`
 
-Start a new thread and its agent from a script or terminal (ADR 0220)
+Start a new thread and its agent from a script or terminal
 
 - `--clone <CLONE>`: Clone to start the thread in; defaults to the current directory unless --chat is set
 - `--chat`: Start a chat in a folder of its own rather than a clone
@@ -281,7 +281,7 @@ Start a new thread and its agent from a script or terminal (ADR 0220)
 
 ### `silt thread prompt`
 
-Post a prompt into an open thread, restarting its agent if stopped (ADR 0220)
+Post a prompt into an open thread, restarting its agent if stopped
 
 - `<THREAD>`
 - `--text <TEXT>`: Prompt text to send
@@ -294,7 +294,7 @@ Post a prompt into an open thread, restarting its agent if stopped (ADR 0220)
 
 ### `silt thread status`
 
-Read a thread's agent and settled state, optionally waiting for a transition (ADR 0220)
+Read a thread's agent and settled state, optionally waiting for a transition
 
 - `<THREAD>`
 - `--json`: Emit machine-readable JSON on stdout
@@ -303,7 +303,7 @@ Read a thread's agent and settled state, optionally waiting for a transition (AD
 
 ### `silt thread settle`
 
-Mark a thread as settled (done), or reopen it with --unsettle (ADR 0220)
+Mark a thread as settled (done), or reopen it with --unsettle
 
 - `<THREAD>`
 - `--unsettle`: Reopen a settled thread instead of settling it
@@ -311,7 +311,7 @@ Mark a thread as settled (done), or reopen it with --unsettle (ADR 0220)
 
 ### `silt thread label`
 
-Set or remove key-value labels on a thread (ADR 0221)
+Set or remove key-value labels on a thread
 
 - `<THREAD>`
 - `<SET>`: Labels to set as key=value
@@ -364,7 +364,7 @@ Give a thread's agent the computer tools from its next start, or take them away 
 
 ### `silt thread publish`
 
-Publish one version of a thread's artifact to its server, without the thread, and print its page's link (ADR 0172)
+Publish one version of a thread's artifact to its server, without the thread, and print its page's link
 
 - `<THREAD>`
 - `<ARTIFACT>`

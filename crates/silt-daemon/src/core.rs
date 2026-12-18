@@ -988,7 +988,9 @@ impl Core {
                 settled: true,
             });
         }
-        core.take_in_history_rows();
+        if core.stale_digests.is_empty() {
+            core.take_in_history_rows();
+        }
         Ok(core)
     }
 

@@ -357,6 +357,17 @@ impl AcpRun {
         Some((setting.current.clone(), name.clone()))
     }
 
+    /// The model its usage is priced as: the local model it runs, else the
+    /// one its model setting names.
+    fn usage_model(&self) -> Option<String> {
+        if let Some(model) = &self.local_model {
+            return Some(model.as_str().to_owned());
+        }
+        let setting = self.settings.iter().find(|setting| is_model(&setting.category, &setting.id))?;
+        let choice = setting.choices.iter().find(|choice| choice.id == setting.current);
+        Some(model_named_by(&setting.current, choice))
+    }
+
     /// Whether it has an auto mode of its own, which Auto moves it into
     /// rather than Silt's check (ADR 0114, ADR 0132).
     pub(crate) fn has_own_auto(&self) -> bool {
@@ -2516,18 +2527,37 @@ impl Core {
                 self.research_needs_sign_in(thread);
             }
             AcpEvent::Agent(silt_acp::Event::Context { used, size }) => run.context = Some(ContextUse { used, size }),
-            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output, cache_read, cache_write, reasoning }) => {
-                let model =
-                    run.local_model.as_ref().map(|model| model.as_str().to_owned()).or_else(|| run.model().map(|(id, _)| id));
+            AcpEvent::Agent(silt_acp::Event::TurnUsage { .. })
+                if run.transcript.as_ref().is_some_and(transcript::Transcript::tells_usage) => {}
+            AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output, cache_read, cache_write, reasoning, by_model }) => {
+                let model = run.usage_model();
                 let local = run.info.id == "local" || run.local_model.is_some();
                 // What the turn cost comes after what it said.
                 self.flush_acp(thread).await?;
                 let id = uuid::Uuid::now_v7().simple().to_string();
-                self.record_acp(
-                    thread,
-                    &acp::usage_detailed(&id, input, output, cache_read, cache_write, reasoning, model.as_deref(), local),
-                )
-                .await?;
+                let records: Vec<String> = if by_model.is_empty() {
+                    vec![acp::usage_detailed(&id, input, output, cache_read, cache_write, reasoning, model.as_deref(), local)]
+                } else {
+                    by_model
+                        .iter()
+                        .enumerate()
+                        .map(|(n, spent)| {
+                            acp::usage_detailed(
+                                &format!("{id}-{n}"),
+                                spent.input,
+                                spent.output,
+                                spent.cache_read,
+                                spent.cache_write,
+                                spent.reasoning,
+                                Some(&spent.model),
+                                local,
+                            )
+                        })
+                        .collect()
+                };
+                for record in records {
+                    self.record_acp(thread, &record).await?;
+                }
             }
             AcpEvent::Agent(silt_acp::Event::TurnEnded { reason }) => {
                 self.flush_acp(thread).await?;
@@ -2971,6 +3001,11 @@ impl Core {
             };
             let Some(run) = self.acp.get_mut(&thread) else { continue };
             run.transcript = Some(transcript);
+            for record in told.usage.iter().filter_map(acp::call_usage) {
+                if let Err(error) = self.record_acp(thread, &record).await {
+                    warn!(%error, %thread, "could not record what the agent's model calls took");
+                }
+            }
             let mut changed = false;
             for summary in told.compactions {
                 changed = true;
@@ -3449,6 +3484,23 @@ pub(crate) fn is_model(category: &Option<String>, id: &str) -> bool {
         Some(category) => category == "model",
         None => id == "model",
     }
+}
+
+/// The model a model setting's choice `id` stands for. An id without a
+/// version, like Claude's `opus` or `default`, follows whatever the agent
+/// takes it to mean today, which its name or description says (`Opus 5.5`).
+fn model_named_by(id: &str, choice: Option<&silt_acp::Choice>) -> String {
+    let versioned = |text: &str| text.bytes().any(|byte| byte.is_ascii_digit());
+    if versioned(id) {
+        return id.to_owned();
+    }
+    let short_and_versioned = |text: &&str| versioned(text) && text.split_whitespace().count() <= 4;
+    choice
+        .and_then(|choice| {
+            Some(choice.name.as_str()).filter(short_and_versioned).or(choice.description.as_deref().filter(short_and_versioned))
+        })
+        .unwrap_or(id)
+        .to_owned()
 }
 
 /// The name agent `agent` gives its model `model`, as last seen here.
@@ -4156,6 +4208,25 @@ mod tests {
     use silt_types::{ActorId, FamilyId};
 
     use super::*;
+
+    #[test]
+    fn usage_is_priced_as_the_model_an_unversioned_choice_stands_for() {
+        let choice = |id: &str, name: &str, description: &str| silt_acp::Choice {
+            id: id.into(),
+            name: name.into(),
+            description: Some(description.into()).filter(|d: &String| !d.is_empty()),
+        };
+        let named = |id: &str, choice: silt_acp::Choice| model_named_by(id, Some(&choice));
+        assert_eq!(named("opus", choice("opus", "Opus 5.5", "For complex work and everyday tasks")), "Opus 5.5");
+        assert_eq!(named("default", choice("default", "Default (recommended)", "Opus 5.5")), "Opus 5.5");
+        assert_eq!(
+            named("claude-opus-5.5", choice("claude-opus-5.5", "Claude Opus 5.5", "Powerful · High cost")),
+            "claude-opus-5.5"
+        );
+        assert_eq!(named("gemini-4-neon", choice("gemini-4-neon", "Gemini 4 Neon", "")), "gemini-4-neon");
+        assert_eq!(named("auto", choice("auto", "Auto", "Let Copilot pick the best model")), "auto");
+        assert_eq!(model_named_by("sonnet", None), "sonnet");
+    }
 
     #[test]
     fn local_is_told_its_computers_format_or_to_choose_its_models() {
