@@ -50,6 +50,13 @@ impl Usage {
         let provider = Provider::for_agent(silt_workspace::agent_key(agent).as_str())
             .ok_or_else(|| CoreError::Invalid(format!("Silt doesn't know how to read {agent}'s plan usage")))?;
         let home = provider.home(cwd).ok_or_else(|| CoreError::Invalid("HOME is not set".to_owned()))?;
+        let provider = match provider.configured(&home) {
+            Ok(provider) => provider,
+            Err(error) => {
+                let empty = PlanUsage { plan: None, limits: Vec::new() };
+                return Ok(view(provider, empty, Some(error.to_string()), false, now_ms()));
+            }
+        };
         if let Some(why) = off {
             let now = now_ms();
             return Ok(match provider.recorded(&home, now) {
@@ -65,7 +72,7 @@ impl Usage {
         let key = (provider, home);
         let keep = match provider {
             Provider::Antigravity => KEEP_ANTIGRAVITY,
-            Provider::Claude | Provider::Codex | Provider::Copilot => KEEP,
+            Provider::Claude | Provider::Codex | Provider::Copilot | Provider::Qudiks | Provider::QudiksCopilot => KEEP,
         };
         if !refresh
             && let Some((at, usage)) = kept.get(&key)
@@ -83,11 +90,8 @@ impl Usage {
         let now = now_ms();
         let asked = match provider {
             Provider::Antigravity => self.ask_antigravity(home, now).await,
-            Provider::Claude | Provider::Codex | Provider::Copilot => {
-                let github = match provider {
-                    Provider::Copilot => github_token().await,
-                    Provider::Claude | Provider::Codex | Provider::Antigravity => None,
-                };
+            Provider::Claude | Provider::Codex | Provider::Copilot | Provider::Qudiks | Provider::QudiksCopilot => {
+                let github = if provider == Provider::Copilot { github_token().await } else { None };
                 match provider.ask(home, github.as_deref(), now) {
                     Ok(ask) => self
                         .fetch(provider, ask)
