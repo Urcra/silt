@@ -1325,6 +1325,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn github_tools_require_both_workspace_enablement_and_a_sandboxed_run() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let core = core(data.path()).await;
+        installed::turn(data.path(), "silt.github", "work", true, &[]).expect("enabled");
+
+        let tools = tool_names(&core, "work-run").await;
+        for name in ["github_repo", "github_clone", "github_push"] {
+            assert!(tools.iter().any(|tool| tool == name), "missing {name}");
+        }
+        for run in ["unsandboxed", "other-thread"] {
+            assert!(!tool_names(&core, run).await.iter().any(|tool| tool.starts_with("github_")), "{run}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsandboxed_run_cannot_call_a_github_tool_by_name() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let mut core = core(data.path()).await;
+        installed::turn(data.path(), "silt.github", "work", true, &[]).expect("enabled");
+        installed::set_environment(data.path(), "silt.github", "acme", &["acme/*".into()]).expect("repos");
+
+        installed::set_rule(data.path(), "silt.github", "repo", Some(silt_plugin::Rule::Ask), None, None).expect("ask");
+
+        let input = json!({"repo": "acme/api"});
+        let (reply, answer) = oneshot::channel();
+        core.plugin_call("unsandboxed", "github_repo", input.clone(), reply).await;
+        assert!(core.approvals_view(None, false).await.expect("approvals").is_empty());
+        let Response::Error { message } = answer.await.expect("answer") else { panic!("GitHub accepted the call") };
+        assert!(message.contains("silt.github") && message.contains("isn't sandboxed"), "{message}");
+
+        let _waiting = github(&mut core, "github_repo", input).await;
+        assert_eq!(core.approvals_view(None, false).await.expect("approvals").len(), 1, "the sandboxed run can ask");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn github_pushes_exactly_the_approved_commit_from_its_own_mirror() {
         let data = tempfile::tempdir().expect("temp dir");
         let remotes = tempfile::tempdir().expect("temp dir");
