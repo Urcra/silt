@@ -193,6 +193,7 @@ impl HistoryRows {
         let mut grew: Vec<FamilyId> = Vec::new();
         let mut behind: VecDeque<FamilyId> = VecDeque::new();
         let mut taken_behind = 0_usize;
+        let mut retried: HashSet<FamilyId> = HashSet::new();
         loop {
             while let Ok(wake) = woken.try_recv() {
                 match wake {
@@ -221,7 +222,14 @@ impl HistoryRows {
                 match self.catch_up(family).await {
                     Ok(took) if took > 0 => taken_behind += 1,
                     Ok(_) => {}
-                    Err(error) => warn!(%error, %family, "could not keep a thread's history as rows"),
+                    Err(error) => {
+                        warn!(%error, %family, "could not keep a thread's history as rows");
+                        // Once more after the others, as a store busy for
+                        // longer than its timeout refuses a write.
+                        if retried.insert(family) {
+                            behind.push_back(family);
+                        }
+                    }
                 }
                 if behind.is_empty() && taken_behind > 0 {
                     info!(families = taken_behind, "threads' histories kept as rows");
