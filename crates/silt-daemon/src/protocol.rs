@@ -199,12 +199,15 @@ pub enum Request {
     },
     /// Sets how a model runs, all of it at once: the context it starts with
     /// (none lets llama.cpp size it, ADR 0166), its KV cache's type, `q8_0`
-    /// or `f16`, and its sampling. A loaded model restarts with them.
+    /// or `f16`, its sampling, and the tokens its MTP layer drafts ahead
+    /// (none for off). A loaded model restarts with them.
     ModelSet {
         model: String,
         context: Option<u32>,
         kv_cache: String,
         sampling: ModelSampling,
+        #[serde(default)]
+        draft: Option<u32>,
     },
     /// GGUF models on Hugging Face matching `query`, the most downloaded
     /// first; with an empty query, the most downloaded of all.
@@ -3125,6 +3128,8 @@ pub struct UsageLimit {
 pub struct LocalModels {
     /// The `llama-server` models run with, if one was found.
     pub server: Option<String>,
+    /// What that `llama-server` is.
+    pub runtime: Option<ModelRuntime>,
     pub devices: Vec<ModelDevice>,
     /// Bytes a model may use here: the devices', else the machine's memory.
     pub room: u64,
@@ -3133,6 +3138,85 @@ pub struct LocalModels {
     pub pull: Option<ModelPull>,
     /// Why the last download failed.
     pub failed: Option<ModelFailure>,
+}
+
+/// The build of llama.cpp models run with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ModelRuntime {
+    /// Such as `1.2.0-dev`, as `llama-server --version` says; builds before
+    /// v1.2.0 say only their build.
+    pub version: Option<String>,
+    /// Its build number, as its `bNNNNN` release is tagged.
+    pub build: Option<u32>,
+    pub commit: Option<String>,
+    /// The release Silt fetched it from, such as `v1.2.0`.
+    pub release: Option<String>,
+    pub backend: ModelBackend,
+    /// Whether Silt fetched it, rather than it being the person's own.
+    pub fetched: bool,
+}
+
+/// What llama.cpp runs models on, by the devices it lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBackend {
+    Cuda,
+    Vulkan,
+    Metal,
+    Rocm,
+    Sycl,
+    Cpu,
+    Other,
+}
+
+impl From<silt_llm::Backend> for ModelBackend {
+    fn from(backend: silt_llm::Backend) -> Self {
+        match backend {
+            silt_llm::Backend::Cuda => Self::Cuda,
+            silt_llm::Backend::Vulkan => Self::Vulkan,
+            silt_llm::Backend::Metal => Self::Metal,
+            silt_llm::Backend::Rocm => Self::Rocm,
+            silt_llm::Backend::Sycl => Self::Sycl,
+            silt_llm::Backend::Cpu => Self::Cpu,
+            silt_llm::Backend::Other => Self::Other,
+        }
+    }
+}
+
+/// The most context a model keeps wholly on the GPU with its KV cache, as
+/// llama.cpp's `llama-fit-params` works it out for the memory free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelGpuContext {
+    /// Being worked out, or waiting for the model loaded now to stop, as it
+    /// takes the memory that's measured.
+    Measuring,
+    /// Wholly on the GPU with up to this much context.
+    UpTo { context: u32 },
+    /// Not wholly on the GPU even with the least context an agent needs.
+    TooBig,
+    /// Can't be told here: no GPU, or no `llama-fit-params` beside
+    /// `llama-server`, or it failed.
+    Unknown,
+}
+
+/// How a model runs, as the web UI sets it (`POST /api/models/set`): all
+/// of it at once, as `Request::ModelSet`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ModelSettings {
+    pub model: String,
+    /// Tokens of context; none for llama.cpp to size it to the memory free
+    /// when it loads.
+    pub context: Option<u32>,
+    /// `q8_0` or `f16`.
+    pub kv_cache: String,
+    pub sampling: ModelSampling,
+    /// Tokens its MTP layer drafts ahead, 1 to 16; none for off.
+    pub draft: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3159,9 +3243,15 @@ pub struct LocalModel {
     /// Its KV cache's type: `q8_0` or `f16`.
     pub kv_cache: String,
     pub sampling: ModelSampling,
+    /// Whether it has an MTP layer to draft tokens ahead with.
+    pub mtp: bool,
+    /// Tokens its MTP layer drafts ahead; none when off or without one.
+    pub draft: Option<u32>,
     pub fit: ModelFit,
     /// Where it runs, where llama.cpp said before it loaded.
     pub placement: Option<ModelPlacement>,
+    /// The most context it keeps wholly on the GPU, with its KV cache's type.
+    pub gpu_context: ModelGpuContext,
     /// The file `llama-server` loads.
     pub path: PathBuf,
 }
@@ -3175,6 +3265,8 @@ pub struct FoundModel {
     /// Downloads in the last month.
     pub downloads: u64,
     pub updated: Option<String>,
+    /// Whether it sees images too.
+    pub vision: bool,
 }
 
 /// A repository's quantizations, as this machine would run each.
@@ -3222,17 +3314,32 @@ pub struct ModelSampling {
     pub top_p: Option<f64>,
     pub top_k: Option<u32>,
     pub min_p: Option<f64>,
+    /// -2 to 2.
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
 }
 
 impl From<silt_llm::Sampling> for ModelSampling {
     fn from(sampling: silt_llm::Sampling) -> Self {
-        Self { temperature: sampling.temperature, top_p: sampling.top_p, top_k: sampling.top_k, min_p: sampling.min_p }
+        Self {
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            top_k: sampling.top_k,
+            min_p: sampling.min_p,
+            presence_penalty: sampling.presence_penalty,
+        }
     }
 }
 
 impl From<ModelSampling> for silt_llm::Sampling {
     fn from(sampling: ModelSampling) -> Self {
-        Self { temperature: sampling.temperature, top_p: sampling.top_p, top_k: sampling.top_k, min_p: sampling.min_p }
+        Self {
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            top_k: sampling.top_k,
+            min_p: sampling.min_p,
+            presence_penalty: sampling.presence_penalty,
+        }
     }
 }
 
@@ -5051,6 +5158,10 @@ mod tests {
             ThreadUsageView::decl(&config),
             UsagePricesView::decl(&config),
             ModelDevice::decl(&config),
+            ModelRuntime::decl(&config),
+            ModelBackend::decl(&config),
+            ModelGpuContext::decl(&config),
+            ModelSettings::decl(&config),
             LocalModel::decl(&config),
             FoundModel::decl(&config),
             ModelFiles::decl(&config),

@@ -24,6 +24,8 @@ pub struct Found {
     /// Downloads in the last month, as Hugging Face counts them.
     pub downloads: u64,
     pub updated: Option<String>,
+    /// Whether the model sees images too, as Hugging Face tags it.
+    pub vision: bool,
 }
 
 /// One way a model was quantized: a file, or a split model's parts, then
@@ -88,7 +90,16 @@ fn file_name(path: &str) -> String {
 /// Files that ship beside a model and aren't one.
 fn is_weights(path: &str) -> bool {
     let name = file_name(path);
-    name.ends_with(".gguf") && !is_projector(path) && !name.contains("imatrix")
+    name.ends_with(".gguf") && !is_projector(path) && !name.contains("imatrix") && !is_draft_head(path)
+}
+
+/// A speculative decoding draft head shipped beside a model, such as
+/// unsloth's `MTP/mtp-…-Q8_0.gguf` or `MTP/dflash-…-Q4_K_M.gguf`, which
+/// runs only with the model it drafts for.
+fn is_draft_head(path: &str) -> bool {
+    let name = file_name(path);
+    let in_mtp_folder = path.rsplit_once('/').is_some_and(|(dir, _)| dir.split('/').any(|part| part.eq_ignore_ascii_case("mtp")));
+    in_mtp_folder || name.starts_with("mtp-") || name.starts_with("dflash-")
 }
 
 /// A vision model's projector, such as `mmproj-F16.gguf`.
@@ -204,17 +215,24 @@ fn base_model(named: &Value) -> Option<Repo> {
 }
 
 /// Reads a search's answer (`/api/models?…`), skipping what isn't a
-/// repository name Silt takes.
+/// repository name Silt takes and what isn't a model that writes text: one
+/// tagged for text, for images and text, or not tagged at all.
 pub fn parse_search(answer: &Value) -> Vec<Found> {
     answer
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|model| {
+            let vision = match model["pipeline_tag"].as_str() {
+                None | Some("text-generation") => false,
+                Some("image-text-to-text") => true,
+                Some(_) => return None,
+            };
             Some(Found {
                 repo: Repo::new(model["id"].as_str()?).ok()?,
                 downloads: model["downloads"].as_u64().unwrap_or(0),
                 updated: model["lastModified"].as_str().or_else(|| model["createdAt"].as_str()).map(str::to_owned),
+                vision,
             })
         })
         .collect()
@@ -247,6 +265,9 @@ impl Default for Hub {
 
 /// Repositories a search answers with, at most.
 pub const MOST_FOUND: usize = 50;
+/// How many more a search asks Hugging Face for than it answers with, as
+/// those that don't write text are left out after.
+const ASKED_PER_FOUND: usize = 4;
 
 impl Hub {
     pub fn new(base: impl Into<String>) -> Self {
@@ -265,18 +286,21 @@ impl Hub {
         response.json().await.map_err(|error| LlmError::Fetch(error.to_string()))
     }
 
-    /// GGUF text-generation models, the most downloaded first; with no
-    /// words, the most downloaded of all.
+    /// GGUF models that write text, seeing images or not, the most
+    /// downloaded first; with no words, the most downloaded of all. Hugging
+    /// Face takes one `pipeline_tag` at most, so the rest are left out here.
     pub async fn search(&self, client: &reqwest::Client, words: &str, limit: usize) -> Result<Vec<Found>, LlmError> {
-        let limit = limit.clamp(1, MOST_FOUND).to_string();
-        let mut query =
-            vec![("filter", "gguf"), ("pipeline_tag", "text-generation"), ("sort", "downloads"), ("limit", limit.as_str())];
+        let limit = limit.clamp(1, MOST_FOUND);
+        let asked = (limit * ASKED_PER_FOUND).to_string();
+        let mut query = vec![("filter", "gguf"), ("sort", "downloads"), ("limit", asked.as_str())];
         let words = words.trim();
         if !words.is_empty() {
             query.push(("search", words));
         }
         let answer = self.get(client, &format!("{}/api/models", self.base), &query).await?;
-        Ok(parse_search(&answer))
+        let mut found = parse_search(&answer);
+        found.truncate(limit);
+        Ok(found)
     }
 
     /// A repository's quantizations and what it says of the model.
@@ -343,6 +367,9 @@ mod tests {
                 file("Q4_K_M/Big-Q4_K_M-00003-of-00003.gguf", 2000, Some(A)),
                 file("Q6_K/Big-Q6_K-00001-of-00002.gguf", 10, Some(B)),
                 file("Unpinned-Q2_K.gguf", 100, None),
+                file("MTP/mtp-Big-Q8_0.gguf", 300, Some(A)),
+                file("MTP/dflash-Big-Q4_K_M.gguf", 200, Some(A)),
+                file("mtp-Big-BF16.gguf", 500, Some(A)),
             ],
         })
     }
@@ -365,7 +392,7 @@ mod tests {
                 ("Q4_K_M", "Q4_K_M/Big-Q4_K_M-00001-of-00003.gguf", 7910),
                 ("Q8_0", "Big-Q8_0.gguf", 8900),
             ],
-            "the imatrix, a split model missing a part and an unpinned file aren't offered; the projector comes with each"
+            "the imatrix, draft heads, a split model missing a part and an unpinned file aren't offered; the projector comes with each"
         );
         let parts = select(&model, "Q4_K_M/Big-Q4_K_M-00002-of-00003.gguf").expect("found by any part");
         assert_eq!(parts.len(), 4);
@@ -394,16 +421,53 @@ mod tests {
     #[test]
     fn a_search_answers_with_the_repositories_it_found() {
         let answer = json!([
-            {"id": "unsloth/Qwen3.6-27B-GGUF", "downloads": 229_032, "lastModified": "2026-10-01T00:00:00.000Z"},
+            {"id": "unsloth/Qwen4-35B-A3B-GGUF", "downloads": 33_426_285, "pipeline_tag": "image-text-to-text"},
+            {"id": "unsloth/Qwen3.6-27B-GGUF", "downloads": 229_032, "lastModified": "2026-10-01T00:00:00.000Z",
+                "pipeline_tag": "text-generation"},
             {"id": "not a repo", "downloads": 5},
+            {"id": "ggml-org/embeddinggemma-300M-GGUF", "downloads": 9000, "pipeline_tag": "sentence-similarity"},
             {"id": "ggml-org/gpt-oss-20b-GGUF", "createdAt": "2025-08-05T00:00:00.000Z"},
         ]);
         let found = parse_search(&answer);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].repo.as_str(), "unsloth/Qwen3.6-27B-GGUF");
-        assert_eq!(found[0].downloads, 229_032);
-        assert_eq!(found[1].updated.as_deref(), Some("2025-08-05T00:00:00.000Z"));
+        assert_eq!(found.len(), 3, "a model that doesn't write text is left out");
+        assert_eq!(found[0].repo.as_str(), "unsloth/Qwen4-35B-A3B-GGUF");
+        assert!(found[0].vision, "it sees images");
+        assert_eq!(found[1].downloads, 229_032);
+        assert!(!found[1].vision);
+        assert_eq!(found[2].updated.as_deref(), Some("2025-08-05T00:00:00.000Z"));
+        assert!(!found[2].vision, "untagged, as a text model");
         assert_eq!(parse_search(&json!({"error": "x"})), []);
+    }
+
+    #[tokio::test]
+    async fn a_search_asks_for_more_than_it_answers_with_and_no_pipeline() {
+        use axum::Router;
+        use axum::extract::RawQuery;
+        use axum::routing::get;
+
+        let app = Router::new().route(
+            "/api/models",
+            get(|RawQuery(query): RawQuery| async move {
+                let query = query.unwrap_or_default();
+                // Hugging Face ANDs two `pipeline_tag`s, and one alone hides vision models.
+                if query.contains("pipeline_tag") || !query.contains("limit=12") {
+                    return axum::Json(Vec::new());
+                }
+                let many: Vec<Value> = (0..8)
+                    .map(|index| {
+                        let tag = if index % 2 == 0 { "image-text-to-text" } else { "feature-extraction" };
+                        json!({"id": format!("o/m{index}-GGUF"), "pipeline_tag": tag})
+                    })
+                    .collect();
+                axum::Json(many)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let hub = Hub::new(format!("http://{}", listener.local_addr().expect("address")));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let found = hub.search(&reqwest::Client::new(), "qwen", 3).await.expect("searched");
+        assert_eq!(found.iter().map(|found| found.repo.as_str()).collect::<Vec<_>>(), ["o/m0-GGUF", "o/m2-GGUF", "o/m4-GGUF"]);
+        assert!(found.iter().all(|found| found.vision));
     }
 
     #[test]

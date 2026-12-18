@@ -215,6 +215,12 @@ impl Gateway {
         self.apply(&mut running, steps);
     }
 
+    /// Whether a model is loaded or loading, taking memory on the GPU.
+    pub(crate) async fn holds_a_model(&self) -> bool {
+        let running = self.running.lock().await;
+        running.server.is_some() || running.schedule.loading().is_some()
+    }
+
     /// Waits for `model` to be loaded and this request's turn.
     async fn place(self: &Arc<Self>, model: ModelId) -> Result<(Place, Ready), String> {
         let (sender, receiver) = oneshot::channel();

@@ -4025,7 +4025,11 @@ export type LocalModels = {
 /**
  * The `llama-server` models run with, if one was found.
  */
-server: string | null, devices: Array<ModelDevice>, 
+server: string | null, 
+/**
+ * What that `llama-server` is.
+ */
+runtime: ModelRuntime | null, devices: Array<ModelDevice>, 
 /**
  * Bytes a model may use here: the devices', else the machine's memory.
  */
@@ -4156,6 +4160,44 @@ export type UsagePricesView = { snapshot: string, editable: boolean, bundled: { 
 
 export type ModelDevice = { name: string, description: string, total: number, free: number, };
 
+export type ModelRuntime = { 
+/**
+ * Such as `1.2.0-dev`, as `llama-server --version` says; builds before
+ * v1.2.0 say only their build.
+ */
+version: string | null, 
+/**
+ * Its build number, as its `bNNNNN` release is tagged.
+ */
+build: number | null, commit: string | null, 
+/**
+ * The release Silt fetched it from, such as `v1.2.0`.
+ */
+release: string | null, backend: ModelBackend, 
+/**
+ * Whether Silt fetched it, rather than it being the person's own.
+ */
+fetched: boolean, };
+
+export type ModelBackend = "cuda" | "vulkan" | "metal" | "rocm" | "sycl" | "cpu" | "other";
+
+export type ModelGpuContext = { "state": "measuring" } | { "state": "up_to", context: number, } | { "state": "too_big" } | { "state": "unknown" };
+
+export type ModelSettings = { model: string, 
+/**
+ * Tokens of context; none for llama.cpp to size it to the memory free
+ * when it loads.
+ */
+context: number | null, 
+/**
+ * `q8_0` or `f16`.
+ */
+kv_cache: string, sampling: ModelSampling, 
+/**
+ * Tokens its MTP layer drafts ahead, 1 to 16; none for off.
+ */
+draft: number | null, };
+
 export type LocalModel = { id: string, name: string, 
 /**
  * Where it came from: `owner/repo:file` or a file here.
@@ -4172,11 +4214,23 @@ chosen_context: number | null,
 /**
  * Its KV cache's type: `q8_0` or `f16`.
  */
-kv_cache: string, sampling: ModelSampling, fit: ModelFit, 
+kv_cache: string, sampling: ModelSampling, 
+/**
+ * Whether it has an MTP layer to draft tokens ahead with.
+ */
+mtp: boolean, 
+/**
+ * Tokens its MTP layer drafts ahead; none when off or without one.
+ */
+draft: number | null, fit: ModelFit, 
 /**
  * Where it runs, where llama.cpp said before it loaded.
  */
 placement: ModelPlacement | null, 
+/**
+ * The most context it keeps wholly on the GPU, with its KV cache's type.
+ */
+gpu_context: ModelGpuContext, 
 /**
  * The file `llama-server` loads.
  */
@@ -4190,7 +4244,11 @@ repo: string,
 /**
  * Downloads in the last month.
  */
-downloads: number, updated: string | null, };
+downloads: number, updated: string | null, 
+/**
+ * Whether it sees images too.
+ */
+vision: boolean, };
 
 export type ModelFiles = { repo: string, architecture: string | null, 
 /**
@@ -4222,7 +4280,11 @@ context: number, };
 
 export type ModelFit = "fits" | "tight" | "too_big";
 
-export type ModelSampling = { temperature: number | null, top_p: number | null, top_k: number | null, min_p: number | null, };
+export type ModelSampling = { temperature: number | null, top_p: number | null, top_k: number | null, min_p: number | null, 
+/**
+ * -2 to 2.
+ */
+presence_penalty: number | null, };
 
 export type ModelPlacement = "gpu" | "gpu_and_cpu" | "cpu";
 

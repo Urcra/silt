@@ -10,8 +10,10 @@ use tokio::fs;
 use tokio::io::AsyncReadExt;
 
 use crate::download::{self, Wanted};
+use crate::gguf::META_VERSION;
 use crate::hub::{Hub, PinnedFile};
-use crate::{Fit, GgufError, KvCache, LlmError, Meta, ModelId, Placement, Remote, Sampling, parse_gguf};
+use crate::settings::DEFAULT_DRAFT;
+use crate::{Draft, Fit, GgufError, KvCache, LlmError, Meta, ModelId, Placement, Remote, Sampling, parse_gguf};
 
 const MANIFEST: &str = "model.json";
 /// The context a model the catalog doesn't know starts with, at most.
@@ -53,6 +55,10 @@ pub struct Installed {
     /// From its source model's `generation_config.json`, or the person.
     #[serde(default, skip_serializing_if = "Sampling::is_empty")]
     pub sampling: Sampling,
+    /// Tokens its MTP layer drafts ahead, as the person chose; with none,
+    /// [`DEFAULT_DRAFT`] for a model with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
     /// How it fits here and where it runs, as `llama-fit-params` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<Fit>,
@@ -61,6 +67,23 @@ pub struct Installed {
     pub flags: Vec<String>,
     #[serde(default)]
     pub meta: Meta,
+}
+
+impl Installed {
+    /// Tokens it drafts ahead with its MTP layer; none without one, or
+    /// with drafting off.
+    pub fn draft_tokens(&self) -> Option<u32> {
+        if !self.meta.has_mtp() {
+            return None;
+        }
+        self.draft.unwrap_or(Draft::Tokens(DEFAULT_DRAFT)).tokens()
+    }
+}
+
+/// What a new model drafts: [`DEFAULT_DRAFT`] tokens where it has an MTP
+/// layer.
+fn first_draft(meta: &Meta) -> Option<Draft> {
+    meta.has_mtp().then_some(Draft::Tokens(DEFAULT_DRAFT))
 }
 
 /// What to fetch for a model, before any of it is.
@@ -163,7 +186,37 @@ impl Models {
 
     pub async fn get(&self, id: &ModelId) -> Option<Installed> {
         let bytes = fs::read(self.model_dir(id).join(MANIFEST)).await.ok()?;
-        serde_json::from_slice::<Installed>(&bytes).ok().filter(|model| model.id == *id)
+        let model = serde_json::from_slice::<Installed>(&bytes).ok().filter(|model| model.id == *id)?;
+        Some(self.read_again_if_old(model).await)
+    }
+
+    /// A record whose header was read before Silt read all it reads now,
+    /// read again and kept, so a model installed then gets what was added
+    /// since, such as its MTP layer, and a split file of the person's own
+    /// counts all its parts, which it didn't then. As it was where its file
+    /// can't be read.
+    async fn read_again_if_old(&self, mut model: Installed) -> Installed {
+        if model.meta.version >= META_VERSION {
+            return model;
+        }
+        let weights = self.weights(&model);
+        let Ok(meta) = header(&weights).await else {
+            return model;
+        };
+        model.meta = meta;
+        if let (Source::File { .. }, Ok(size)) = (&model.source, file_size(&weights).await) {
+            model.size = size;
+        }
+        let _ = self.keep(&model).await;
+        model
+    }
+
+    async fn keep(&self, model: &Installed) -> Result<(), LlmError> {
+        let manifest = serde_json::to_vec_pretty(model).expect("a manifest serializes");
+        let path = self.model_dir(&model.id).join(MANIFEST);
+        let partial = path.with_extension("json.partial");
+        fs::write(&partial, manifest).await.map_err(LlmError::Disk)?;
+        fs::rename(&partial, &path).await.map_err(LlmError::Disk)
     }
 
     /// The file `llama-server` loads.
@@ -190,11 +243,7 @@ impl Models {
     pub async fn update(&self, id: &ModelId, change: impl FnOnce(&mut Installed)) -> Result<Installed, LlmError> {
         let mut model = self.get(id).await.ok_or_else(|| LlmError::NotHere(id.clone()))?;
         change(&mut model);
-        let manifest = serde_json::to_vec_pretty(&model).expect("a manifest serializes");
-        let path = self.model_dir(id).join(MANIFEST);
-        let partial = path.with_extension("json.partial");
-        fs::write(&partial, manifest).await.map_err(LlmError::Disk)?;
-        fs::rename(&partial, &path).await.map_err(LlmError::Disk)?;
+        self.keep(&model).await?;
         Ok(model)
     }
 
@@ -256,6 +305,7 @@ impl Models {
             chosen_context: None,
             kv_cache: KvCache::default(),
             sampling: plan.sampling,
+            draft: first_draft(&meta),
             fit: None,
             placement: None,
             flags: plan.flags,
@@ -279,7 +329,7 @@ impl Models {
         if let Some(model) = self.get(&id).await {
             return if model.source == source { Ok(model) } else { Err(LlmError::Taken(id)) };
         }
-        let size = fs::metadata(&path).await.map_err(LlmError::Disk)?.len();
+        let size = file_size(&path).await.map_err(LlmError::Disk)?;
         let meta = header(&path).await?;
         let model = Installed {
             context: context(None, &meta),
@@ -291,6 +341,7 @@ impl Models {
             chosen_context: None,
             kv_cache: KvCache::default(),
             sampling: Sampling::default(),
+            draft: first_draft(&meta),
             fit: None,
             placement: None,
             flags: Vec::new(),
@@ -302,6 +353,21 @@ impl Models {
         fs::write(dir.join(MANIFEST), manifest).await.map_err(LlmError::Disk)?;
         Ok(model)
     }
+}
+
+/// The bytes of a GGUF file the person has: of every part beside it, for a
+/// split model's first, as llama.cpp loads them all.
+async fn file_size(path: &Path) -> io::Result<u64> {
+    let own = fs::metadata(path).await?.len();
+    let Some(part) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".gguf")).and_then(crate::split_part) else {
+        return Ok(own);
+    };
+    let mut size = 0;
+    for index in 1..=part.count {
+        let name = format!("{}-{index:05}-of-{:05}.gguf", part.base, part.count);
+        size += fs::metadata(path.with_file_name(name)).await.map_or(0, |metadata| metadata.len());
+    }
+    Ok(size.max(own))
 }
 
 /// Whether a file left by an earlier try is the one `file` pins.
@@ -374,6 +440,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_with_an_mtp_layer_drafts_two_tokens_ahead_until_told_otherwise() {
+        let dir = tempfile::tempdir().expect("temp");
+        let file = dir.path().join("Drafter.gguf");
+        let mut bytes = Header::default()
+            .text("general.architecture", "qwen4exp")
+            .number("qwen4exp.context_length", 1_048_576)
+            .number("qwen4exp.nextn_predict_layers", 1)
+            .bytes();
+        bytes.extend([0u8; 64]);
+        std::fs::write(&file, bytes).expect("write");
+        let models = Models::new(dir.path().join("models"));
+        let model = models.add_file(&file).await.expect("added");
+        assert_eq!(model.draft, Some(Draft::Tokens(DEFAULT_DRAFT)));
+        assert_eq!(model.draft_tokens(), Some(2));
+        let off = models.update(&model.id, |model| model.draft = Some(Draft::Off)).await.expect("set");
+        assert_eq!(off.draft_tokens(), None);
+
+        let plain = dir.path().join("plain.gguf");
+        std::fs::write(&plain, model_bytes()).expect("write");
+        let plain = models.add_file(&plain).await.expect("added");
+        assert_eq!((plain.draft, plain.draft_tokens()), (None, None), "nothing to draft with");
+        let told = models.update(&plain.id, |model| model.draft = Some(Draft::Tokens(3))).await.expect("set");
+        assert_eq!(told.draft_tokens(), None, "not even when told to");
+    }
+
+    #[tokio::test]
+    async fn a_model_installed_before_mtp_was_read_learns_it_has_one() {
+        let dir = tempfile::tempdir().expect("temp");
+        let file = dir.path().join("Drafter.gguf");
+        let mut bytes =
+            Header::default().text("general.architecture", "qwen4exp").number("qwen4exp.nextn_predict_layers", 1).bytes();
+        bytes.extend([0u8; 64]);
+        std::fs::write(&file, bytes).expect("write");
+        let models = Models::new(dir.path().join("models"));
+        let model = models.add_file(&file).await.expect("added");
+        let manifest = dir.path().join("models").join(model.id.as_str()).join(MANIFEST);
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).expect("read")).expect("json");
+        old["meta"].as_object_mut().expect("meta").retain(|key, _| key != "version" && key != "nextn_predict_layers");
+        old.as_object_mut().expect("record").remove("draft");
+        std::fs::write(&manifest, serde_json::to_vec(&old).expect("json")).expect("write");
+
+        let read = models.get(&model.id).await.expect("listed");
+        assert!(read.meta.has_mtp(), "its header read again");
+        assert_eq!(read.draft, None, "never chosen");
+        assert_eq!(read.draft_tokens(), Some(DEFAULT_DRAFT));
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).expect("read")).expect("json");
+        assert_eq!(kept["meta"]["version"], META_VERSION, "kept, so it isn't read again");
+    }
+
+    #[tokio::test]
+    async fn a_split_file_the_person_has_counts_every_part() {
+        let dir = tempfile::tempdir().expect("temp");
+        let first = dir.path().join("Big-Q4-00001-of-00002.gguf");
+        let bytes = model_bytes();
+        std::fs::write(&first, &bytes).expect("write");
+        std::fs::write(dir.path().join("Big-Q4-00002-of-00002.gguf"), vec![0u8; 1000]).expect("write");
+        std::fs::write(dir.path().join("Big-Q4-00001-of-00003.gguf"), vec![0u8; 5000]).expect("write");
+        let models = Models::new(dir.path().join("models"));
+        let model = models.add_file(&first).await.expect("added");
+        assert_eq!(model.size, bytes.len() as u64 + 1000, "both parts, and no other split's");
+
+        let manifest = dir.path().join("models").join(model.id.as_str()).join(MANIFEST);
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).expect("read")).expect("json");
+        old["size"] = bytes.len().into();
+        old["meta"].as_object_mut().expect("meta").remove("version");
+        std::fs::write(&manifest, serde_json::to_vec(&old).expect("json")).expect("write");
+        assert_eq!(models.get(&model.id).await.expect("listed").size, bytes.len() as u64 + 1000, "a record from before too");
+    }
+
+    #[tokio::test]
     async fn what_isnt_a_gguf_is_refused() {
         let dir = tempfile::tempdir().expect("temp");
         let models = Models::new(dir.path().join("models"));
@@ -435,7 +571,7 @@ mod tests {
         assert_eq!(model.files[0].sha256, sha256);
         assert_eq!(
             model.sampling,
-            Sampling { temperature: Some(0.6), top_p: Some(0.95), top_k: Some(20), min_p: None },
+            Sampling { temperature: Some(0.6), top_p: Some(0.95), top_k: Some(20), min_p: None, presence_penalty: None },
             "as the source model's makers publish it"
         );
         assert_eq!(std::fs::read(models.weights(&model)).expect("read"), bytes);
