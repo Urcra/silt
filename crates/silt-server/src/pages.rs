@@ -174,6 +174,12 @@ fn provider_buttons(server: &Server, next: &str, invite: Option<&str>) -> String
             escape(&oidc.name)
         ));
     }
+    if let Some(tailscale) = &config.auth.tailscale {
+        buttons.push_str(&format!(
+            "<p><a class=\"button secondary\" href=\"/auth/tailscale/start?{query}\">Continue with {}</a></p>",
+            escape(&tailscale.name)
+        ));
+    }
     buttons
 }
 
@@ -519,7 +525,31 @@ pub(crate) async fn provider_start(
     State(server): State<Server>,
     UrlPath(provider): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Response {
+    if provider == "tailscale" {
+        let Some(ts_cfg) = server.config().auth.tailscale.as_ref() else {
+            return error_page(StatusCode::BAD_REQUEST, "Tailscale sign-in is not configured.");
+        };
+        let from_loopback = extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|axum::extract::ConnectInfo(addr)| addr.ip().to_canonical().is_loopback());
+        let identity = match sign_in::tailscale_identity(&headers, ts_cfg, from_loopback) {
+            Ok(identity) => identity,
+            Err(error) => return error_page(StatusCode::FORBIDDEN, &error.to_string()),
+        };
+        let next = safe_next(query.get("next").map(String::as_str));
+        let invite = query.get("invite").filter(|invite| !invite.is_empty()).map(String::as_str);
+        return match account_for(&server, &identity, invite).await {
+            Ok(Some(user)) => start_session(&server, user, &next).await,
+            Ok(None) => error_page(
+                StatusCode::FORBIDDEN,
+                "There is no account for you here, and this server needs an invite to create one.",
+            ),
+            Err(_) => error_page(StatusCode::INTERNAL_SERVER_ERROR, "Could not sign you in."),
+        };
+    }
     let endpoints = match sign_in::endpoints(server.config(), server.http(), &provider).await {
         Ok(endpoints) => endpoints,
         Err(error) => return error_page(StatusCode::BAD_REQUEST, &error.to_string()),

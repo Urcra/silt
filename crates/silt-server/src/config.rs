@@ -151,11 +151,15 @@ pub struct Auth {
     pub github: Option<GitHub>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<Oidc>,
+    /// Sign in with identity headers injected by `tailscale serve` on loopback
+    /// (`Tailscale-User-Login`, `Tailscale-User-Name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<Tailscale>,
 }
 
 impl Default for Auth {
     fn default() -> Self {
-        Self { passwords: true, github: None, oidc: None }
+        Self { passwords: true, github: None, oidc: None, tailscale: None }
     }
 }
 
@@ -208,6 +212,44 @@ fn oidc_name() -> String {
 
 fn oidc_scopes() -> String {
     "openid email profile".into()
+}
+
+/// Sign-in via `tailscale serve` identity headers (`Tailscale-User-Login` /
+/// `Tailscale-User-Name`), trusted only on loopback connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tailscale {
+    /// What the sign-in button says.
+    #[serde(default = "tailscale_name")]
+    pub name: String,
+    /// Optional allowlist of exact Tailscale logins (`ada@example.com`) or
+    /// email domains (`@example.com`). Empty allows any user forwarded by
+    /// `tailscale serve` (subject to `[signup]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+}
+
+impl Default for Tailscale {
+    fn default() -> Self {
+        Self { name: tailscale_name(), allow: Vec::new() }
+    }
+}
+
+impl Tailscale {
+    pub fn allows(&self, login: &str) -> bool {
+        if self.allow.is_empty() {
+            return true;
+        }
+        let lower = login.to_ascii_lowercase();
+        self.allow.iter().any(|entry| {
+            let entry = entry.trim().to_ascii_lowercase();
+            if entry.starts_with('@') { lower.ends_with(&entry) } else { lower == entry }
+        })
+    }
+}
+
+fn tailscale_name() -> String {
+    "Tailscale".into()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -267,6 +309,8 @@ mod tests {
             issuer = "https://sso.example.com"
             client_id = "silt"
             client_secret_file = "/etc/silt/oidc"
+            [auth.tailscale]
+            allow = ["@example.com", "contractor@other.test"]
             [[forges]]
             host = "codeberg.org"
             kind = "forgejo"
@@ -279,6 +323,11 @@ mod tests {
         assert_eq!(config.signup.policy, SignupPolicy::Domains);
         assert!(config.auth.passwords);
         assert_eq!(config.auth.oidc.as_ref().map(|oidc| oidc.scopes.as_str()), Some("openid email profile"));
+        let ts = config.auth.tailscale.as_ref().expect("tailscale auth");
+        assert_eq!(ts.name, "Tailscale");
+        assert!(ts.allows("Ada@example.com"));
+        assert!(ts.allows("contractor@other.test"));
+        assert!(!ts.allows("stranger@elsewhere.test"));
         assert_eq!(config.trash_days, 30);
         assert_eq!(config.forges[0].kind, crate::forge::ForgeKind::Forgejo);
         let again: Config = toml::from_str(&config.to_toml()).expect("round trips");
