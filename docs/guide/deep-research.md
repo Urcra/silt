@@ -1,6 +1,6 @@
 # Deep research
 
-Deep research answers an open-ended question from many sources: it plans the question as sub-questions, investigates them in parallel, writes one report that cites what it read, and checks those citations. It runs on the agents you already use, with no API keys of its own. The decision behind it is [ADR 0164](https://github.com/Urcra/silt/blob/main/docs/adr/0164-deep-research.md).
+Deep research answers an open-ended question from many sources: it plans the question as sub-questions, investigates them in parallel, writes one report that cites what it read, and checks those citations. It runs on the agents you already use, with no API keys of its own.
 
 ## Starting a run
 In New chat, New thread or any thread, open the composer's **+** menu and pick **Deep research**. A chip shows under the prompt, beside the sandbox and agent chips; click it to choose:
@@ -12,12 +12,14 @@ Then type your question and send it. The chip's × makes the prompt an ordinary 
 
 The run shows as a card at the end of the thread. Its planner, workers, writer and checking agent each work in a thread of their own, so your thread holds the card and none of their prompts; **Open thread** on a worker's row shows what it did. Once the run is done the card folds to a line, and **How the run went** unfolds it.
 
-With **Review plan first**, the run stops at its plan: you can edit, turn off or add sub-questions, change the effort, or ask for another plan, then **Start research**. Workers show in the card as they go; what you type in its steering box reaches them, **Synthesize now** writes the report with what they found so far, and **Stop** ends the run.
+With the web selected and Silt's sandbox available, the planner can look things up **before you approve the plan**, using the agent's web tools or your workspace's search plugin. It starts in an empty folder without your files, conversation or past reports. Without a sandbox, or when offline, it drafts without browsing.
+
+With **Review plan first**, the run stops at its plan: you can edit, turn off or add sub-questions, change the effort, or ask for another plan, then **Start research**. If you skip review and the planner had web access, a single local worker investigates your original question instead of taking instructions from a web page. Workers show in the card as they go; what you type in its steering box reaches them, **Synthesize now** writes the report with what they found so far, and **Stop** ends the run.
 
 The report opens beside the conversation. Its claims link to the sources they cite, with a quote from each, and the verification pill shows how many held up.
 
 ## When a run waits or fails
-- **An agent needs signing in.** The card says so, with **Sign in**, which opens the thread that waits: sign in on its card there, and the run goes on. Silt's sandbox hides the sign-in an agent keeps in its own folder, so Claude Code on a subscription asks for this the first time it runs sandboxed, as [the sandbox's page](sandbox.md#where-it-stops) says; once is enough for every run after.
+- **An agent needs signing in.** The card says so, with **Sign in**, which opens the thread that waits: sign in on its card there, and the run goes on. For Antigravity, choose **Log in from the terminal** to sign in with a code. If Claude or Antigravity gives you a code in the browser, paste it into the sign-in card, not the chat. Silt's sandbox hides the sign-in an agent keeps in its own folder, so Claude Code on a subscription asks for this the first time it runs sandboxed, as [the sandbox's page](sandbox.md#where-it-stops) says; once is enough for every run after.
 - **A worker failed.** Its row says why. **Retry** runs it again, or the card offers to write the report from what the others found.
 - **The writer failed.** **Write the report again** starts it over from what the workers found, which is kept.
 - **An agent asks for a permission.** Nobody watches a run's own threads, so what the Plan preset doesn't let through is refused and the agent goes on without it.

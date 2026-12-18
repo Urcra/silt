@@ -55,6 +55,7 @@ pub(crate) struct ThreadFold {
     last_ms: Option<i64>,
     /// The agent whose cloud it runs in, and its id there.
     cloud: Option<(String, String)>,
+    labels: BTreeMap<String, String>,
     /// When the thread last recorded anything.
     pub(crate) moved_ms: Option<i64>,
     /// Where its turns start and its agent compacted, to place search hits.
@@ -85,6 +86,16 @@ impl ThreadFold {
         }
         match conv {
             ConvOp::Title(title) => self.named = Some(title.clone()),
+            ConvOp::Label { key, value } => match value {
+                Some(value) => {
+                    if self.labels.contains_key(key) || self.labels.len() < silt_log::MAX_LABELS {
+                        self.labels.insert(key.clone(), value.clone());
+                    }
+                }
+                None => {
+                    self.labels.remove(key);
+                }
+            },
             ConvOp::CloudSession { .. } | ConvOp::CloudThread { .. } => {
                 if self.cloud.is_none() {
                     self.cloud = silt_proto::view::cloud_of(conv);
@@ -137,6 +148,8 @@ pub(crate) struct LoggedSummary {
     lease: Option<silt_types::DeviceId>,
     last_ms: Option<i64>,
     cloud: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, String>,
 }
 
 impl LoggedSummary {
@@ -185,7 +198,8 @@ impl Core {
                     "diverged"
                 } else if lease.is_some_and(|holder| Some(holder) != self.device_for(record.id)) {
                     "moved"
-                } else if checked_out {
+                } else if checked_out || !record.repo_root.as_os_str().is_empty() {
+                    // A later thread in the same folder takes its checkout over, and this one stays here.
                     "here"
                 } else {
                     "remote"
@@ -228,6 +242,7 @@ impl Core {
                         .filter(|run| !run.settings.is_empty())
                         .map(|run| silt_proto::view::KeptSettings { agent: run.agent.clone(), settings: run.settings.clone() }),
                     computer: self.computer_added(record.id),
+                    labels: logged.labels,
                 }
             })
             .collect();
@@ -315,6 +330,7 @@ impl Core {
             lease: fold.lease,
             last_ms: fold.last_ms,
             cloud: fold.cloud.clone(),
+            labels: fold.labels.clone(),
         }
     }
 

@@ -77,6 +77,13 @@ pub(crate) fn load_price_overrides(data_dir: &Path) -> PriceOverrides {
     })
 }
 
+/// Prices from the overrides, then the fetched list, then the bundled table;
+/// a fetched list a day old is fetched again for next time.
+fn price_book(data_dir: &Path, overrides: PriceOverrides) -> PriceBook {
+    crate::model_prices::refresh_when_old(data_dir);
+    PriceBook::new(overrides).with_fetched(crate::model_prices::kept(data_dir))
+}
+
 fn validate_rate(label: &str, value: f64) -> Result<(), CoreError> {
     if !value.is_finite() || value < 0.0 {
         return Err(CoreError::Invalid(format!("{label} must be a non-negative finite number")));
@@ -197,7 +204,7 @@ impl Core {
                 }
             }
             let overrides = load_price_overrides(&data_dir);
-            let prices = PriceBook::new(overrides);
+            let prices = price_book(&data_dir, overrides);
             let rows = store.usage_rows(params.since_ms, params.until_ms).await?;
             let records: Vec<UsageRecord> = rows
                 .into_iter()
@@ -243,7 +250,7 @@ impl Core {
                 }
             }
             let overrides = load_price_overrides(&data_dir);
-            let prices = PriceBook::new(overrides);
+            let prices = price_book(&data_dir, overrides);
             let rows = store.usage_rows_for_family(family).await?;
             let records: Vec<UsageRecord> =
                 rows.into_iter().filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info))).collect();
@@ -289,7 +296,7 @@ async fn build_prices_view(
         }
     }
     let overrides = load_price_overrides(&data_dir);
-    let prices = PriceBook::new(overrides.clone());
+    let prices = price_book(&data_dir, overrides.clone());
     let rows = store.usage_rows(None, None).await?;
     let records: Vec<UsageRecord> =
         rows.into_iter().filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info))).collect();

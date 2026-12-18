@@ -14,39 +14,51 @@ use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel,
 
 /// The sidebar's groups, each with its pages in order, by their path under `docs/`.
 pub const GROUPS: &[(&str, &[&str])] = &[
+    ("Start", &["guide/index.md", "guide/install.md", "guide/desktop.md", "guide/import.md"]),
     (
-        "Guide",
+        "Working with agents",
         &[
-            "guide/index.md",
-            "guide/import.md",
+            "guide/agents.md",
+            "guide/web-ui.md",
+            "guide/working-with-agents.md",
+            "guide/review.md",
+            "guide/auto.md",
+            "guide/artifacts.md",
+            "guide/asking-agents.md",
+            "guide/deep-research.md",
+            "guide/computer-use.md",
+            "guide/local-models.md",
+            "guide/usage.md",
+            "guide/tui.md",
+        ],
+    ),
+    (
+        "Safe by default",
+        &[
+            "guide/sandbox.md",
+            "guide/workspaces.md",
+            "guide/multi-repo-projects.md",
+            "guide/plugins.md",
+            "guide/network.md",
+            "guide/data-protection.md",
+        ],
+    ),
+    (
+        "Across machines and people",
+        &[
             "guide/handoff.md",
             "guide/forks-and-merge-requests.md",
             "guide/history-and-search.md",
-            "guide/agents.md",
-            "guide/asking-agents.md",
-            "guide/deep-research.md",
-            "guide/auto.md",
-            "guide/web-ui.md",
-            "guide/tui.md",
-            "guide/themes.md",
-            "guide/artifacts.md",
-            "guide/live-and-agents.md",
+            "guide/servers.md",
             "guide/sharing.md",
             "guide/hosted-app-and-phones.md",
-            "guide/servers.md",
-            "guide/workspaces.md",
-            "guide/plugins.md",
-            "guide/writing-plugins.md",
-            "guide/sandbox.md",
-            "guide/computer-use.md",
-            "guide/local-models.md",
+            "guide/machines.md",
+            "guide/live-and-agents.md",
             "guide/cloud.md",
             "guide/git-and-forges.md",
-            "guide/windows.md",
-            "guide/machines.md",
-            "guide/network.md",
         ],
     ),
+    ("Make it yours", &["guide/themes.md", "guide/writing-plugins.md", "guide/windows.md", "guide/nixos.md"]),
     ("Running a server", &["self-hosting.md"]),
     ("Reference", &["reference/cli.md"]),
     ("Changelog", &["changelog.md"]),
@@ -57,33 +69,41 @@ pub const GROUPS: &[(&str, &[&str])] = &[
 /// under `docs/`.
 pub const PAGES: &[&str] = &[
     "guide/index.md",
+    "guide/install.md",
+    "guide/desktop.md",
     "guide/import.md",
+    "guide/agents.md",
+    "guide/web-ui.md",
+    "guide/working-with-agents.md",
+    "guide/review.md",
+    "guide/auto.md",
+    "guide/artifacts.md",
+    "guide/asking-agents.md",
+    "guide/deep-research.md",
+    "guide/computer-use.md",
+    "guide/local-models.md",
+    "guide/usage.md",
+    "guide/tui.md",
+    "guide/sandbox.md",
+    "guide/workspaces.md",
+    "guide/multi-repo-projects.md",
+    "guide/plugins.md",
+    "guide/network.md",
+    "guide/data-protection.md",
     "guide/handoff.md",
     "guide/forks-and-merge-requests.md",
     "guide/history-and-search.md",
-    "guide/agents.md",
-    "guide/asking-agents.md",
-    "guide/deep-research.md",
-    "guide/auto.md",
-    "guide/web-ui.md",
-    "guide/tui.md",
-    "guide/themes.md",
-    "guide/artifacts.md",
-    "guide/live-and-agents.md",
+    "guide/servers.md",
     "guide/sharing.md",
     "guide/hosted-app-and-phones.md",
-    "guide/servers.md",
-    "guide/workspaces.md",
-    "guide/plugins.md",
-    "guide/writing-plugins.md",
-    "guide/sandbox.md",
-    "guide/computer-use.md",
-    "guide/local-models.md",
+    "guide/machines.md",
+    "guide/live-and-agents.md",
     "guide/cloud.md",
     "guide/git-and-forges.md",
+    "guide/themes.md",
+    "guide/writing-plugins.md",
     "guide/windows.md",
-    "guide/machines.md",
-    "guide/network.md",
+    "guide/nixos.md",
     "self-hosting.md",
     "reference/cli.md",
     "architecture.md",
@@ -118,6 +138,8 @@ pub enum SiteError {
     Unreachable { page: String },
     #[error("{page} names `silt {command}`, which isn't in the command-line reference")]
     UnknownCommand { page: String, command: String },
+    #[error("{page} cites an ADR; pages for people using Silt say what it does, without citing decision records")]
+    CitesAnAdr { page: String },
     #[error(transparent)]
     Changelog(#[from] changelog::ChangelogError),
     #[error(transparent)]
@@ -402,8 +424,9 @@ fn escape(text: &str) -> String {
 }
 
 /// Builds the site from `docs` into `out`. It fails on a link to a doc that
-/// isn't there, a guide page the site leaves out or can't reach, and a
-/// `silt` command the reference doesn't have. Returns the files written.
+/// isn't there, a guide page the site leaves out or can't reach, a `silt`
+/// command the reference doesn't have, and a page for people using Silt
+/// that cites an ADR. Returns the files written.
 pub fn build(docs: &Path, out: &Path) -> Result<Vec<PathBuf>, SiteError> {
     let mut pages = Vec::new();
     let mut markdowns = Vec::new();
@@ -423,6 +446,11 @@ pub fn build(docs: &Path, out: &Path) -> Result<Vec<PathBuf>, SiteError> {
     let known = check::reference_commands(&read(&docs.join(REFERENCE))?);
     for (page, markdown) in markdowns.iter().filter(|(page, _)| *page != REFERENCE) {
         check_commands(page, markdown, &known)?;
+    }
+    for (page, markdown) in markdowns.iter().filter(|(page, _)| is_for_people_using_silt(page)) {
+        if check::cites_an_adr(markdown) {
+            return Err(SiteError::CitesAnAdr { page: (*page).to_owned() });
+        }
     }
     let root = docs.join("..");
     let changelog = render(CHANGELOG_PAGE, &from_the_root(&folded_changelog(&root)?));
@@ -444,6 +472,9 @@ pub fn build(docs: &Path, out: &Path) -> Result<Vec<PathBuf>, SiteError> {
     }
     let markdown = read(&docs.join(LANDING))?;
     check_commands(LANDING, &markdown, &known)?;
+    if check::cites_an_adr(&markdown) {
+        return Err(SiteError::CitesAnAdr { page: LANDING.to_owned() });
+    }
     let landing = Landing::read(&markdown);
     if let Some(target) = landing.links().iter().find(|target| !docs.join(target).is_file()) {
         return Err(SiteError::BrokenLink { page: LANDING.to_owned(), target: target.clone() });
@@ -561,6 +592,12 @@ pub fn landing_document(landing: &Landing) -> String {
         next = checklist(&["Faster recording and smaller storage", "Docs for people and agents", "A desktop app"]),
         later = checklist(&["Capture you can rely on", "Your history from day one", "Git and forge interop", "macOS"]),
     )
+}
+
+/// Whether `page` is for people using Silt rather than working on it: the
+/// guide, self-hosting, the reference and the landing page.
+fn is_for_people_using_silt(page: &str) -> bool {
+    page.starts_with("guide/") || ["self-hosting.md", REFERENCE, LANDING].contains(&page)
 }
 
 /// Fails on the first `silt` command `markdown`, the doc at `page`, names
@@ -931,6 +968,17 @@ mod tests {
         let out = tempfile::tempdir().expect("temp dir");
         let error = build(&docs, out.path()).expect_err("the build fails");
         assert_eq!(error.to_string(), "guide/handoff.md names `silt frobnicate`, which isn't in the command-line reference");
+    }
+
+    #[test]
+    fn a_guide_page_citing_an_adr_fails_the_build() {
+        let (_copy, docs) = copy_of_the_docs();
+        let handoff = docs.join("guide/handoff.md");
+        let text = fs::read_to_string(&handoff).expect("read");
+        fs::write(&handoff, format!("{text}\nThe design is in [ADR 0009](../adr/0009-sync-and-handoff.md).\n")).expect("write");
+        let out = tempfile::tempdir().expect("temp dir");
+        let error = build(&docs, out.path()).expect_err("the build fails");
+        assert!(matches!(error, SiteError::CitesAnAdr { ref page } if page == "guide/handoff.md"), "{error}");
     }
 
     fn copy_dir(from: &Path, to: &Path) {

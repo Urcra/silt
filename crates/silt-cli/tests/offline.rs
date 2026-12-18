@@ -107,7 +107,10 @@ fn settings_turn_connections_off_while_the_daemon_runs() {
     laptop.silt_with(&["open", "--no-browser"], &[("SILT_CLAUDE_USAGE_URL", &format!("{provider}/claude"))]);
 
     let view = laptop.web("GET", "/api/network-settings", None);
-    assert_eq!(view["settings"], json!({"offline": false, "update_checks": true, "plan_usage": true, "agent_registry": true}));
+    assert_eq!(
+        view["settings"],
+        json!({"offline": false, "update_checks": true, "plan_usage": true, "agent_registry": true, "model_prices": true})
+    );
     assert_eq!((view["offline"].as_bool(), view["offline_env"].as_bool()), (Some(false), Some(false)));
 
     laptop.web(

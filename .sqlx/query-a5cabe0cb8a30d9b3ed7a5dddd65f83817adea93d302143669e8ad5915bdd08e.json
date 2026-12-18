@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.path, m.kind, m.source, m.subfolder, m.added_ms,\n            EXISTS (SELECT 1 FROM threads t WHERE t.repo = m.project AND t.created_ms >= m.added_ms) AS \"fixed!: bool\"\n        FROM project_members m WHERE m.project = ? ORDER BY m.position",
+  "describe": {
+    "columns": [
+      {
+        "name": "path",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "project_members",
+            "name": "path"
+          }
+        }
+      },
+      {
+        "name": "kind",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "project_members",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "source",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "project_members",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "name": "subfolder",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "project_members",
+            "name": "subfolder"
+          }
+        }
+      },
+      {
+        "name": "added_ms",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "project_members",
+            "name": "added_ms"
+          }
+        }
+      },
+      {
+        "name": "fixed!: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "a5cabe0cb8a30d9b3ed7a5dddd65f83817adea93d302143669e8ad5915bdd08e"
+}

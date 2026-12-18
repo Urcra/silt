@@ -98,7 +98,7 @@ version. silt_artifact_read gives back a version's source, to revise it after a 
 /// The tools that change something beyond the session: a message another
 /// agent then hears (ADR 0090), asking another agent (ADR 0120), and asking
 /// the person to allow a call Auto refused (ADR 0132), and proposing an
-/// MCP server (ADR 0224).
+/// MCP server (ADR 0224), and settling the thread (ADR 0220).
 pub const WRITING_TOOLS: &[&str] = &[
     "silt_message",
     "silt_ask",
@@ -109,6 +109,7 @@ pub const WRITING_TOOLS: &[&str] = &[
     "silt_cloud",
     "silt_cloud_send",
     MCP_ADD,
+    "silt_settle",
 ];
 
 /// The tool an agent proposes an MCP server with (ADR 0224); only a run
@@ -436,8 +437,21 @@ fn history_tools() -> Value {
         },
         {
             "name": "silt_thread_search",
-            "description": "Search the conversations of every thread on this machine, yours and your team's.",
-            "inputSchema": query(" in all threads")
+            "description": "Search the conversations of every thread on this machine, yours and your team's. Omit query when filtering by labels or dates (e.g. labels: [\"origin=nuc-watcher\"], since: \"7d\").",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Words to look for in all threads; optional when labels or dates are given"},
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Label filters (key=value or key), all must match"
+                    },
+                    "since": {"type": "string", "description": "Only threads active since YYYY-MM-DD or e.g. 7d"},
+                    "until": {"type": "string", "description": "Only threads active up to YYYY-MM-DD or e.g. 1d"},
+                    "limit": {"type": "integer"}
+                }
+            }
         },
         {
             "name": "silt_fork_read",
@@ -553,6 +567,11 @@ fn history_tools() -> Value {
             "name": "silt_ask_take",
             "description": "Take the changes an ask made in its own checkout into yours, by its id, as a pull. Asks in your working tree need nothing taken.",
             "inputSchema": {"type": "object", "properties": {"ask": {"type": "string"}}, "required": ["ask"]}
+        },
+        {
+            "name": "silt_settle",
+            "description": "Mark this thread as settled (done), syncing that state to every device so it leaves active lists. Does not stop your current turn; call it when your work is complete.",
+            "inputSchema": {"type": "object", "properties": {}}
         }
     ]);
     // Each only reads, which a client such as a page connector relies on
@@ -857,8 +876,16 @@ mod tests {
 
     #[test]
     fn every_tool_only_reads_but_messages_and_asks_to_other_agents() {
-        let writing =
-            ["silt_message", "silt_ask", "silt_ask_stop", "silt_ask_take", "silt_research", "silt_cloud", "silt_cloud_send"];
+        let writing = [
+            "silt_message",
+            "silt_ask",
+            "silt_ask_stop",
+            "silt_ask_take",
+            "silt_research",
+            "silt_cloud",
+            "silt_cloud_send",
+            "silt_settle",
+        ];
         for tool in tools(false).as_array().expect("a list").iter().chain(&every_research_tool()) {
             let name = tool["name"].as_str().expect("a name");
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(!writing.contains(&name)), "{name}");
@@ -966,8 +993,8 @@ mod tests {
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(18),
-            "the history tools, the peer tools, the ask tools and the cloud tools"
+            Some(19),
+            "the history tools, the peer tools, the ask tools, the cloud tools and silt_settle"
         );
         assert_eq!(replies[2]["result"]["content"][0]["text"], "searched \"lexer\"");
         assert_eq!(replies[3]["result"]["isError"], true);

@@ -36,6 +36,11 @@ export function shortPath(path: string): string {
 }
 
 /** The last part of a repository's identity, its name. */
+/** Whether `repo` is a multi-repo project's key (ADR 0225). */
+export function isMulti(repo: string): boolean {
+  return repo.startsWith('silt:multi/')
+}
+
 export function projectName(repo: string): string {
   if (isChat(repo)) return 'Chats'
   return repo.split('/').filter(Boolean).pop() ?? repo

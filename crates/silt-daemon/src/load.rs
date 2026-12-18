@@ -628,9 +628,10 @@ mod tests {
             marks.record(delta);
         }
         let saved = store.snapshot(family_id).await.expect("reads").expect("saved");
+        let data = silt_log::snapshot_before_labels(&saved.data).expect("re-encodes");
         let comments = postcard::to_allocvec(&Vec::<Delta>::new()).expect("encodes").len();
-        let unmarked = saved.data.len() - postcard::to_allocvec(&marks).expect("encodes").len() - comments;
-        let before = Snapshot { format: 7, covers: saved.covers, data: saved.data[..unmarked].to_vec(), parts: Vec::new() };
+        let unmarked = data.len() - postcard::to_allocvec(&marks).expect("encodes").len() - comments;
+        let before = Snapshot { format: 7, covers: saved.covers, data: data[..unmarked].to_vec(), parts: Vec::new() };
         store.put_snapshot_with_states(family_id, &before, &[]).await.expect("stores");
 
         let load = || async {

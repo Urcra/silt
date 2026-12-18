@@ -677,6 +677,17 @@ pub trait Agent: Send + Sync {
     fn model_apis(&self) -> &'static [ModelApi] {
         &[]
     }
+    /// What its sandbox holds in place of a model key the gateway adds, when
+    /// it checks a key's form before sending it.
+    fn key_placeholder(&self) -> Option<&'static str> {
+        None
+    }
+    /// Where its stored sign-in is kept in the system's keyring, which its
+    /// sandbox can't reach: the daemon reads it and hands it over as a model
+    /// key the gateway adds instead. `env` reads the run's variables.
+    fn keyring_keys(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<KeyringKey> {
+        Vec::new()
+    }
     /// The hosts it needs to work at all, sign-ins included, which a
     /// sandbox that reaches only listed hosts reaches too.
     fn model_hosts(&self) -> &'static [&'static str] {
@@ -689,27 +700,62 @@ pub trait Agent: Send + Sync {
 pub struct ModelApi {
     pub variable: &'static str,
     pub host: &'static str,
+    /// The paths on `host` it goes to: those starting with this.
+    pub path: &'static str,
     /// The header the key goes in, lower-case.
     pub header: &'static str,
     /// What goes before the key in it, such as `Bearer`; empty for none.
     pub scheme: &'static str,
 }
 
+/// A model key kept in the system's keyring under `service`, by the first of
+/// `users` it has, handed to the agent in `variable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyringKey {
+    pub variable: &'static str,
+    pub service: &'static str,
+    pub users: Vec<String>,
+}
+
 const ANTHROPIC: [ModelApi; 3] = [
-    ModelApi { variable: "ANTHROPIC_API_KEY", host: "api.anthropic.com", header: "x-api-key", scheme: "" },
-    ModelApi { variable: "ANTHROPIC_AUTH_TOKEN", host: "api.anthropic.com", header: "authorization", scheme: "Bearer" },
-    ModelApi { variable: "CLAUDE_CODE_OAUTH_TOKEN", host: "api.anthropic.com", header: "authorization", scheme: "Bearer" },
+    ModelApi { variable: "ANTHROPIC_API_KEY", host: "api.anthropic.com", path: "/", header: "x-api-key", scheme: "" },
+    ModelApi {
+        variable: "ANTHROPIC_AUTH_TOKEN",
+        host: "api.anthropic.com",
+        path: "/",
+        header: "authorization",
+        scheme: "Bearer",
+    },
+    ModelApi {
+        variable: "CLAUDE_CODE_OAUTH_TOKEN",
+        host: "api.anthropic.com",
+        path: "/",
+        header: "authorization",
+        scheme: "Bearer",
+    },
 ];
 const OPENAI: [ModelApi; 2] = [
-    ModelApi { variable: "OPENAI_API_KEY", host: "api.openai.com", header: "authorization", scheme: "Bearer" },
-    ModelApi { variable: "CODEX_API_KEY", host: "api.openai.com", header: "authorization", scheme: "Bearer" },
+    ModelApi { variable: "OPENAI_API_KEY", host: "api.openai.com", path: "/", header: "authorization", scheme: "Bearer" },
+    ModelApi { variable: "CODEX_API_KEY", host: "api.openai.com", path: "/", header: "authorization", scheme: "Bearer" },
 ];
 const GEMINI: [ModelApi; 2] = [
-    ModelApi { variable: "GEMINI_API_KEY", host: "generativelanguage.googleapis.com", header: "x-goog-api-key", scheme: "" },
-    ModelApi { variable: "GOOGLE_API_KEY", host: "generativelanguage.googleapis.com", header: "x-goog-api-key", scheme: "" },
+    ModelApi {
+        variable: "GEMINI_API_KEY",
+        host: "generativelanguage.googleapis.com",
+        path: "/",
+        header: "x-goog-api-key",
+        scheme: "",
+    },
+    ModelApi {
+        variable: "GOOGLE_API_KEY",
+        host: "generativelanguage.googleapis.com",
+        path: "/",
+        header: "x-goog-api-key",
+        scheme: "",
+    },
 ];
 const OPENROUTER: ModelApi =
-    ModelApi { variable: "OPENROUTER_API_KEY", host: "openrouter.ai", header: "authorization", scheme: "Bearer" };
+    ModelApi { variable: "OPENROUTER_API_KEY", host: "openrouter.ai", path: "/", header: "authorization", scheme: "Bearer" };
 
 pub(crate) const CLAUDE_APIS: [ModelApi; 3] = ANTHROPIC;
 pub(crate) const CODEX_APIS: [ModelApi; 2] = OPENAI;
@@ -1259,16 +1305,23 @@ mod tests {
             time::parse_timestamp("2026-01-02T03:04:05.250Z")
         );
 
-        // Copilot: tracks selectedModel and reads assistant.usage
+        // Copilot counts its cache inside inputTokens and names the model per call.
         let mut copilot = copilot::CopilotReader::default();
-        copilot.push(r#"{"type":"session.start","data":{"selectedModel":"claude-sonnet-4-6"}}"#);
+        copilot.push(r#"{"type":"session.model_change","data":{"newModel":"claude-sonnet-5.5"}}"#);
         let c = copilot.push(
-            r#"{"type":"assistant.usage","data":{"messageId":"c1","inputTokens":900,"cacheReadTokens":600,"outputTokens":100}}"#,
+            r#"{"type":"session.usage_record","data":{"usage":{"accounting":{"usageId":"msg_c1"},"model":"claude-opus-5.5","inputTokens":23759,"cacheReadTokens":0,"cacheWriteTokens":23755,"outputTokens":464,"reasoningTokens":58,"cost":15.0}}}"#,
         );
         assert!(c.entries.iter().any(|e| matches!(
             e,
-            Entry::Usage { message, input: 300, output: 100, cache_read: 600, model: Some(m), .. }
-            if message == "c1" && m == "claude-sonnet-4-6"
+            Entry::Usage { message, input: 4, output: 464, cache_read: 0, cache_write: 23_755, reasoning: 58, model: Some(m), cost_micros: None, .. }
+            if message == "msg_c1" && m == "claude-opus-5.5"
+        )));
+        let c = copilot.push(
+            r#"{"type":"session.usage_record","data":{"usage":{"inputTokens":1000,"cacheReadTokens":900,"outputTokens":10}}}"#,
+        );
+        assert!(c.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { input: 100, cache_read: 900, model: Some(m), .. } if m == "claude-sonnet-5.5"
         )));
 
         // ACP detailed usage round-trips
