@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AccountMark, AgentMark } from './AgentMark'
+import { AgentMark } from './AgentMark'
 import { offeredOn, pickAccount, useAccounts } from '../accounts'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useId, useRef, useState } from 'react'
@@ -13,15 +13,12 @@ import {
   type Preset,
   type Project,
   type SandboxChoice,
-  type ThreadSummary,
   type WorkspaceView,
 } from '../api'
 import { agentRefused, capOf, modeRefused, presetRefused, rulesLine, serverLine, within, workspaceOf } from '../rules'
-import { threadDoing } from '../threadLook'
 import { useNow } from '../now'
 import { isMulti, projectName, shortPath } from '../projects'
 import { keys, message } from '../query'
-import { byActivity } from '../sections'
 import type { NewThreadSearch } from '../router'
 import { formatKeys } from '../shortcuts'
 import { store, stored } from '../stored'
@@ -47,17 +44,9 @@ import { type Backend, newThreadOn, useBackends, useListings, useMachinesView } 
 import { countsOf, machineName } from '../elsewhere'
 import { ComposerBox } from './Composer'
 import { DeepResearchChip } from './DeepResearchChip'
-import {
-  type DeepResearchConfig,
-  NO_QUESTION,
-  defaultDeepResearchConfig,
-  researchItem,
-  researchOwnThreads,
-  useResearchRuns,
-} from '../research'
+import { type DeepResearchConfig, NO_QUESTION, defaultDeepResearchConfig, researchItem } from '../research'
 import { Page } from './Page'
 import { CloneHere } from './Projects'
-import { ThreadMark } from './ThreadMark'
 import { addSending } from '../sending'
 import { useTypeahead } from '../typeahead'
 import { usePathCompletion, withoutTrailingSeparator } from '../pathCompletion'
@@ -873,34 +862,15 @@ function Welcome() {
   )
 }
 
-/** The drafts and the threads of the project to pick up instead of starting anew. */
-function pickUpSays(thread: ThreadSummary): string {
-  if (thread.location === 'moved') return 'Last on another device · resume here or fork'
-  const doing = threadDoing(thread)
-  if (doing) return doing.charAt(0).toUpperCase() + doing.slice(1)
-  const said = [
-    thread.messages > 0 && `${thread.messages} ${thread.messages === 1 ? 'message' : 'messages'}`,
-    thread.edits > 0 && `${thread.edits} ${thread.edits === 1 ? 'edit' : 'edits'}`,
-  ].filter(Boolean)
-  return said.length > 0 ? said.join(' · ') : 'Nothing said yet'
-}
-
-function PickUp({ repo, drafts, onDraft }: { repo: string; drafts: Draft[]; onDraft: (draft: Draft) => void }) {
+/** The prompts saved as drafts for this project, to take up again. */
+function Drafts({ repo, drafts, onDraft }: { repo: string; drafts: Draft[]; onDraft: (draft: Draft) => void }) {
   const now = useNow()
-  const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
-  // A research run's own threads are picked up from its card, not here.
-  const ofRuns = researchOwnThreads(useResearchRuns())
-  const recent = (threads.data ?? [])
-    .filter((thread) => thread.repo === repo && !thread.mine.settled && !thread.merged && !ofRuns.has(thread.id))
-    .sort(byActivity)
-    .slice(0, 4)
   const mine = drafts.filter((draft) => !draft.project || draft.project === repo)
-  if (recent.length === 0 && mine.length === 0) return null
+  if (mine.length === 0) return null
   return (
-    <section aria-labelledby="pickup" className="flex flex-col">
-      <h2 id="pickup" className="flex px-2.5 pb-1.5 font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase">
-        <span className="flex-1">Pick up in {projectName(repo)}</span>
-        {mine.length > 0 && <span className="font-sans tracking-normal normal-case">Drafts · {mine.length}</span>}
+    <section aria-labelledby="drafts" className="flex flex-col">
+      <h2 id="drafts" className="flex px-2.5 pb-1.5 font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase">
+        Drafts · {mine.length}
       </h2>
       {mine.map((draft) => (
         <button
@@ -911,33 +881,10 @@ function PickUp({ repo, drafts, onDraft }: { repo: string; drafts: Draft[]; onDr
         >
           <Icon name="edit" className="h-3.5 w-3.5 shrink-0 text-fg-2" />
           <span className="min-w-0 flex-1 truncate">{draft.text}</span>
-          <span className="text-xs text-fg-2">draft</span>
           <span className="w-8 text-right font-mono text-2xs text-fg-3" data-volatile>
             {ago(draft.at, now)}
           </span>
         </button>
-      ))}
-      {recent.map((thread) => (
-        <Link
-          key={thread.id}
-          to="/t/$id"
-          params={{ id: thread.id }}
-          className="flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-fg-1 hover:bg-surface-2 max-md:min-h-11"
-        >
-          <ThreadMark thread={thread} />
-          {/* The title, then where it stands in words, so the row says what picking it up means. */}
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate">{thread.title ?? 'Untitled thread'}</span>
-            <span className="truncate text-xs text-fg-2">{pickUpSays(thread)}</span>
-          </span>
-          {/* A slot of its own, so the times line up whatever the agent (ADR 0114). */}
-          <span className="flex w-4 shrink-0 justify-center text-fg-2">
-            {thread.agent && <AccountMark agent={thread.agent} account={thread.account} labelled className="h-3.5 w-3.5" />}
-          </span>
-          <span className="min-w-8 shrink-0 text-right font-mono text-2xs whitespace-nowrap text-fg-3" data-volatile>
-            {ago(thread.last_ms, now)}
-          </span>
-        </Link>
       ))}
     </section>
   )
@@ -1499,7 +1446,7 @@ export function NewThread() {
         <CloudLaunches />
         {repo && (
           <div className="mt-6">
-            <PickUp
+            <Drafts
               repo={repo}
               drafts={drafts}
               onDraft={(draft) => {

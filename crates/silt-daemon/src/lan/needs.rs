@@ -190,6 +190,7 @@ impl Request {
             Self::AgentComputer { .. } => Machine,
             // Only the machine's own UI lets an agent drive its screen.
             Self::HostAnswer { .. } => Machine,
+            Self::SetUpdateBranch { .. } | Self::SetUpdateSource { .. } => Machine,
             Self::AcpStart { options, .. } if options.sandbox.is_some() || options.computer == Some(true) => Machine,
             Self::AcpStart { .. }
             | Self::AcpStop { .. }

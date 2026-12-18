@@ -503,6 +503,8 @@ export const api = {
   /** Whether a newer Silt is out and how an update goes (ADR 0100), for the desktop app built from `desktop`; a daemon's only. */
   update: (desktop?: string) =>
     request<UpdateView>('GET', `/api/update${desktop ? `?desktop=${encodeURIComponent(desktop)}` : ''}`),
+  setUpdateSource: (target: { repository: string; branch: string } | null) => request<null>('POST', '/api/update/source', target),
+  setUpdateBranch: (enabled: boolean) => request<null>('POST', '/api/update/branch', { enabled }),
   checkUpdate: () => request<string>('POST', '/api/update/check'),
   startUpdate: () => request<string>('POST', '/api/update/start'),
   /** Restarts the daemon on the installed update now, ending agents' turns. */
