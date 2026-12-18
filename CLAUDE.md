@@ -101,6 +101,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
 
 ## Pitfalls met so far
 - **The web UI is embedded.** Run `pnpm -C web build` before `cargo build`, or `silt` serves a stale UI.
+- **Don't set `SILT_SKIP_PLUGIN_BUILD` or `SILT_SKIP_WEB_BUILD` to save time.** Their build scripts rerun when either changes, rebuilding `silt-daemon`, `silt-cli` and all after them, so builds into the same target folder that set them differently undo each other's work. The plugins build once in their own target folder anyway, and without them the plugin and sandbox tests fail. They're for a machine that can't build those at all.
 - **The two serving modes.** The daemon's `/api` and the server's `/app/api` answer the same client. A change to what the UI reads needs both, through `silt_proto::view`.
 - **The protocol version.** A change to the wire format bumps `silt_proto::PROTOCOL` and `CHANGELOG.md`'s `Protocol version` line with it (a test holds them equal), and its changelog entry says to update every machine and the server together.
 - **Capture without a daemon.** Capture must stay correct with no daemon running. Put capture logic in the shared step, never only in the daemon's path (ADR 0018).
