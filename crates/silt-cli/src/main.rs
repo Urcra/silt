@@ -15,6 +15,7 @@ mod reference;
 mod render;
 mod sandbox;
 mod theme;
+mod thread;
 mod update;
 mod usage;
 mod workspace;
@@ -288,6 +289,18 @@ enum Command {
     Log {
         #[arg(long)]
         commit: Option<String>,
+        /// Filter by label: key=value or key (repeatable, all must match)
+        #[arg(long = "label", value_parser = silt_log::parse_label_filter)]
+        labels: Vec<(String, Option<String>)>,
+        /// Only threads active since YYYY-MM-DD or e.g. 7d
+        #[arg(long, value_parser = commands::parse_date)]
+        since: Option<i64>,
+        /// Exclude settled threads
+        #[arg(long)]
+        unsettled: bool,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Show a thread's conversation and the files each tool call changed
     Show { thread: String },
@@ -336,7 +349,7 @@ enum Command {
     },
     /// Search conversations: your team's through the server when connected
     Search {
-        #[arg(required = true)]
+        /// Words to search for; optional when --label or another filter is given
         query: Vec<String>,
         /// Repository, as its normalized origin URL (github.com/org/repo)
         #[arg(long)]
@@ -352,6 +365,9 @@ enum Command {
         /// Threads that changed this file, or anything under this directory
         #[arg(long)]
         file: Option<String>,
+        /// Filter by label: key=value or key (repeatable, all must match)
+        #[arg(long = "label")]
+        labels: Vec<String>,
         /// YYYY-MM-DD, or a number of days ago such as 7d
         #[arg(long, value_parser = commands::parse_date)]
         since: Option<i64>,
@@ -700,6 +716,130 @@ fn local_agent() -> Result<(), Exn<CliError>> {
 
 #[derive(Debug, Subcommand)]
 enum ThreadCommand {
+    /// Start a new thread and its agent from a script or terminal (ADR 0220)
+    New {
+        /// Clone to start the thread in; defaults to the current directory unless --chat is set
+        #[arg(long)]
+        clone: Option<PathBuf>,
+        /// Start a chat in a folder of its own rather than a clone
+        #[arg(long, conflicts_with = "clone")]
+        chat: bool,
+        /// Agent id or short name (e.g. claude, agy, codex, copilot, gemini, local)
+        #[arg(long)]
+        agent: String,
+        /// Agent setting as key=value (repeatable, e.g. --setting model=opus)
+        #[arg(long = "setting", value_parser = thread::parse_setting)]
+        settings: Vec<(String, String)>,
+        /// Initial agent mode
+        #[arg(long)]
+        mode: Option<String>,
+        /// Permissions preset: ask, auto, plan, or full
+        #[arg(long, value_parser = thread::parse_preset)]
+        preset: Option<silt_daemon::protocol::Preset>,
+        /// Work in a managed isolated checkout (default)
+        #[arg(long, conflicts_with = "here")]
+        isolated: bool,
+        /// Work in the clone itself instead of a managed checkout
+        #[arg(long, conflicts_with = "isolated")]
+        here: bool,
+        /// Branch, tag, or commit for the new checkout to start from
+        #[arg(long)]
+        base: Option<String>,
+        /// Visibility on the server: private or org
+        #[arg(long, value_parser = thread::parse_visibility)]
+        visibility: Option<silt_proto::Visibility>,
+        /// Workspace id (for chats or disambiguation)
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Title to record for the thread immediately
+        #[arg(long)]
+        title: Option<String>,
+        /// Label as key=value (repeatable, e.g. --label origin=nuc-triage)
+        #[arg(long = "label", value_parser = silt_log::parse_label)]
+        labels: Vec<(String, String)>,
+        /// First prompt text to send once the agent is ready
+        #[arg(long, conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        /// Read the first prompt from a file, or `-` for stdin
+        #[arg(long, conflicts_with = "prompt")]
+        prompt_file: Option<PathBuf>,
+        /// Send the first prompt as Plan first
+        #[arg(long)]
+        plan: bool,
+        /// Print only the new thread's id on stdout
+        #[arg(long, conflicts_with = "json")]
+        print_id: bool,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+        /// How long to wait for the agent to leave the starting state (e.g. 60s, 2m)
+        #[arg(long, default_value = "60s", value_parser = thread::parse_duration)]
+        start_timeout: std::time::Duration,
+        /// Return immediately after spawning without waiting for initialization
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Post a prompt into an open thread, restarting its agent if stopped (ADR 0220)
+    Prompt {
+        thread: String,
+        /// Prompt text to send
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+        /// Read the prompt from a file, or `-` for stdin
+        #[arg(long, conflicts_with = "text")]
+        file: Option<PathBuf>,
+        /// Steer a mid-turn agent instead of queueing behind its current turn
+        #[arg(long)]
+        steer: bool,
+        /// Send as Plan first
+        #[arg(long)]
+        plan: bool,
+        /// Reopen a settled thread before sending; without this, settled threads are refused
+        #[arg(long)]
+        unsettle: bool,
+        /// Agent id or short name to start if the thread has never run an ACP agent
+        #[arg(long)]
+        agent: Option<String>,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a thread's agent and settled state, optionally waiting for a transition (ADR 0220)
+    Status {
+        thread: String,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+        /// Wait until the thread reaches this state: active, idle, working, waiting, stopped, settled, or terminal
+        #[arg(long, value_parser = thread::WaitTarget::parse)]
+        wait_until: Option<thread::WaitTarget>,
+        /// Maximum time to wait with --wait-until (e.g. 2m, 30s)
+        #[arg(long, default_value = "2m", value_parser = thread::parse_duration)]
+        timeout: std::time::Duration,
+    },
+    /// Mark a thread as settled (done), or reopen it with --unsettle (ADR 0220)
+    Settle {
+        thread: String,
+        /// Reopen a settled thread instead of settling it
+        #[arg(long)]
+        unsettle: bool,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or remove key-value labels on a thread (ADR 0221)
+    Label {
+        thread: String,
+        /// Labels to set as key=value
+        #[arg(value_parser = silt_log::parse_label)]
+        set: Vec<(String, String)>,
+        /// Label keys to remove (repeatable)
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+        /// Emit machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
     /// Move a thread of yours to the trash, on every device
     Delete { thread: String },
     /// Bring a thread back from the trash
@@ -1173,9 +1313,25 @@ fn main() -> std::process::ExitCode {
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(coded) = find_coded(&error) {
+                if !coded.silent {
+                    eprintln!("silt: {}", render::safe(&coded.message));
+                }
+                return std::process::ExitCode::from(coded.code);
+            }
             eprintln!("silt: {}", render::safe(&explain(&error)));
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+fn find_coded(error: &Exn<CliError>) -> Option<&thread::CodedError> {
+    let mut frame = error.frame();
+    loop {
+        if let Some(coded) = frame.error().downcast_ref::<thread::CodedError>() {
+            return Some(coded);
+        }
+        frame = frame.children().first()?;
     }
 }
 
@@ -1275,6 +1431,54 @@ fn run() -> Result<(), Exn<CliError>> {
             AuthCommand::Status => commands::auth_status(),
         },
         Command::Thread { command } => match command {
+            ThreadCommand::New {
+                clone,
+                chat,
+                agent,
+                settings,
+                mode,
+                preset,
+                isolated: _,
+                here,
+                base,
+                visibility,
+                workspace,
+                title,
+                labels,
+                prompt,
+                prompt_file,
+                plan,
+                print_id,
+                json,
+                start_timeout,
+                no_wait,
+            } => thread::new(thread::NewThread {
+                clone,
+                chat,
+                agent,
+                settings,
+                mode,
+                preset,
+                here,
+                base,
+                visibility,
+                workspace,
+                title,
+                labels,
+                prompt,
+                prompt_file,
+                plan,
+                print_id,
+                json,
+                start_timeout,
+                no_wait,
+            }),
+            ThreadCommand::Prompt { thread, text, file, steer, plan, unsettle, agent, json } => {
+                thread::prompt(thread::PromptThread { thread, text, file, steer, plan, unsettle, agent, json })
+            }
+            ThreadCommand::Status { thread, json, wait_until, timeout } => thread::status(thread, json, wait_until, timeout),
+            ThreadCommand::Settle { thread, unsettle, json } => thread::settle(thread, unsettle, json),
+            ThreadCommand::Label { thread, set, remove, json } => thread::label(thread, set, remove, json),
             ThreadCommand::Delete { thread } => commands::thread_change(Request::ThreadDelete { thread }),
             ThreadCommand::Restore { thread } => commands::thread_change(Request::ThreadRestore { thread }),
             ThreadCommand::Purge { thread } => commands::thread_change(Request::ThreadPurge { thread }),
@@ -1411,8 +1615,8 @@ fn run() -> Result<(), Exn<CliError>> {
                 )
             })
         }
-        Command::Log { commit: None } => commands::log(),
-        Command::Log { commit: Some(commit) } => commands::find_commit(&commit),
+        Command::Log { commit: None, labels, since, unsettled, json } => commands::log(&labels, since, unsettled, json),
+        Command::Log { commit: Some(commit), .. } => commands::find_commit(&commit),
         Command::Show { thread } => commands::show(&thread),
         Command::Usage { days, by, project, agent, no_subagents, json } => {
             usage::run(usage::UsageArgs { days, by, project, agent, no_subagents, json })
@@ -1420,8 +1624,13 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Diff { thread, turn, to_turn, base, hide_git, hide_others } => {
             commands::diff(&thread, turn, to_turn, base, Hide { git: hide_git, others: hide_others })
         }
-        Command::Search { query, repo, author, status, branch, file, since, until } => {
-            commands::search(&query.join(" "), SearchFilters { repo, author, status, branch, file, since, until })
+        Command::Search { query, repo, author, status, branch, file, labels, since, until } => {
+            let filters = SearchFilters { repo, author, status, branch, file, since, until, labels };
+            let text = query.join(" ");
+            if text.trim().is_empty() && filters.is_empty() {
+                return Err(commands::fail("give a search query or at least one filter (e.g. --label)"));
+            }
+            commands::search(&text, filters)
         }
         Command::InFlight { path } => commands::in_flight(&path),
         Command::Blame { file, notes } => commands::blame(&file, notes),

@@ -272,7 +272,7 @@ A backup includes `vapid.key`, the key the server signs browser pushes with. Bro
 People who use the web app at `https://silt.example.com/app/` can allow notifications from its inbox page. The server then sends what notifies them as Web Push, through their browser vendor's push service, so it needs outbound HTTPS to those services. Without that, they still have the inbox, and notifications while a Silt tab is open.
 
 ## Upgrading
-Replace the binary on the server and on every machine, then restart the server (`sudo systemctl restart silt-server`). Each machine's daemon restarts with its next `silt` command, or with `silt daemon restart`, once agents the web UI started finish their turns.
+Replace the binary on the server and on every machine, then restart the server (`sudo systemctl restart silt-server`). Each machine's daemon restarts with its next `silt` command, or with `silt daemon restart`, once agents the web UI started finish their turns. On NixOS, see [Running Silt on NixOS](guide/nixos.md) for the flake, NixOS modules, idle-aware switches, and headless SSH sign-in.
 
 ## Troubleshooting
 - **"the server speaks protocol …"**: the machine and the server run different Silt versions.

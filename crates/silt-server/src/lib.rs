@@ -1404,17 +1404,116 @@ async fn search(
     Extension(caller): Extension<Caller>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<SearchReply>, ApiError> {
+    let label_filters: Vec<(String, Option<String>)> = match query.labels.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut parsed = Vec::new();
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Ok(filter) = silt_log::parse_label_filter(item) else {
+                    return Ok(Json(SearchReply { hits: Vec::new() }));
+                };
+                parsed.push(filter);
+            }
+            parsed
+        }
+        _ => Vec::new(),
+    };
+    let has_filters = query.repo.is_some()
+        || query.author.is_some()
+        || query.status.is_some()
+        || query.branch.is_some()
+        || query.file.is_some()
+        || query.since.is_some()
+        || query.until.is_some()
+        || !label_filters.is_empty();
     let terms = fts_query(&query.q);
-    if terms.is_empty() {
+    if terms.is_empty() && !has_filters {
         return Ok(Json(SearchReply { hits: Vec::new() }));
     }
     server.indexed().await;
     // Only the caller's threads are matched at all, and only a page of them,
     // so a common word doesn't fetch the whole index.
     let viewer = server.viewer(caller.user).await?;
-    let visible: Vec<String> = viewer.visible_threads().map(|thread| hex_upper(&id_bytes(thread.0))).collect();
+    let (visible_threads, labels_map, titles_map) = {
+        let index = server.shared.index.lock().await;
+        let mut kept = Vec::new();
+        let mut labels_map = HashMap::new();
+        let mut titles_map = HashMap::new();
+        for thread in viewer.visible_threads() {
+            let labels = index.thread_labels(thread);
+            if !label_filters.is_empty() && !silt_log::labels_match(&labels, &label_filters) {
+                continue;
+            }
+            if !labels.is_empty() {
+                labels_map.insert(thread, labels);
+            }
+            if let Some(title) = index.thread_title(thread) {
+                titles_map.insert(thread, title);
+            }
+            kept.push(thread);
+        }
+        (kept, labels_map, titles_map)
+    };
+    let visible: Vec<String> = visible_threads.iter().map(|thread| hex_upper(&id_bytes(thread.0))).collect();
     let visible = serde_json::to_string(&visible).map_err(ServerError::from)?;
     let limit = i64::from(query.limit.unwrap_or(SEARCH_LIMIT).min(500));
+
+    if terms.is_empty() {
+        let rows = sqlx::query(
+            "SELECT t.id AS thread_id, t.repo, u.name AS owner, a.branch,
+                    COALESCE(a.last_ms, t.created_ms) AS time_ms,
+                    CASE WHEN COALESCE(a.merged, 0) = 1 THEN 'merged'
+                         WHEN COALESCE(a.last_ms, 0) >= ?1 THEN 'active' ELSE 'idle' END AS status
+             FROM threads t
+             JOIN users u ON u.id = t.owner_id
+             LEFT JOIN thread_activity a ON a.thread_id = t.id
+             WHERE (?2 IS NULL OR t.repo = ?2)
+               AND (?3 IS NULL OR u.name = ?3)
+               AND (?4 IS NULL OR a.branch = ?4)
+               AND (?5 IS NULL OR COALESCE(a.last_ms, t.created_ms) >= ?5)
+               AND (?6 IS NULL OR COALESCE(a.last_ms, t.created_ms) <= ?6)
+               AND (?7 IS NULL OR EXISTS (SELECT 1 FROM touches th
+                                          WHERE th.thread_id = t.id AND (th.path = ?7 OR th.path LIKE ?7 || '/%')))
+               AND (?8 IS NULL OR status = ?8)
+               AND hex(t.id) IN (SELECT value FROM json_each(?9))
+             ORDER BY time_ms DESC
+             LIMIT ?10",
+        )
+        .bind(now_ms() - ACTIVE_MS)
+        .bind(&query.repo)
+        .bind(&query.author)
+        .bind(&query.branch)
+        .bind(query.since)
+        .bind(query.until)
+        .bind(query.file.as_deref().map(|file| file.trim_end_matches('/')))
+        .bind(query.status.map(ThreadStatus::as_str))
+        .bind(visible)
+        .bind(limit)
+        .fetch_all(&server.shared.db)
+        .await?;
+        let mut hits: Vec<SearchHit> = rows
+            .iter()
+            .map(|row| {
+                let thread = ThreadId(id_from(row.get("thread_id")));
+                let snippet = titles_map.get(&thread).cloned().unwrap_or_else(|| thread.short());
+                SearchHit {
+                    thread,
+                    repo: row.get("repo"),
+                    owner: row.get("owner"),
+                    status: thread_status(row.get("status")),
+                    branch: row.get("branch"),
+                    kind: "thread".into(),
+                    snippet,
+                    time_ms: row.get("time_ms"),
+                    artifact: None,
+                    labels: labels_map.get(&thread).cloned().unwrap_or_default(),
+                }
+            })
+            .filter(|hit| !silt_types::is_memory(&hit.repo))
+            .collect();
+        hits.truncate(usize::try_from(limit).unwrap_or(0));
+        return Ok(Json(SearchReply { hits }));
+    }
+
     // A runtime query: sqlx's macros crash the compiler describing FTS5
     // matches.
     let rows = sqlx::query(
@@ -1453,16 +1552,20 @@ async fn search(
     .bind(limit)
     .fetch_all(&server.shared.db)
     .await?;
-    let indexed = rows.iter().map(|row| SearchHit {
-        thread: ThreadId(id_from(row.get("thread_id"))),
-        repo: row.get("repo"),
-        owner: row.get("owner"),
-        status: thread_status(row.get("status")),
-        branch: row.get("branch"),
-        kind: row.get("kind"),
-        snippet: row.get("snippet"),
-        time_ms: row.get("time_ms"),
-        artifact: None,
+    let indexed = rows.iter().map(|row| {
+        let thread = ThreadId(id_from(row.get("thread_id")));
+        SearchHit {
+            thread,
+            repo: row.get("repo"),
+            owner: row.get("owner"),
+            status: thread_status(row.get("status")),
+            branch: row.get("branch"),
+            kind: row.get("kind"),
+            snippet: row.get("snippet"),
+            time_ms: row.get("time_ms"),
+            artifact: None,
+            labels: labels_map.get(&thread).cloned().unwrap_or_default(),
+        }
     });
     // A doc's or a sheet's hit comes first: it's the text as it stands.
     let limit = usize::try_from(limit).unwrap_or(0);

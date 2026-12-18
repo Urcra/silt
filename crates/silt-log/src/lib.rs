@@ -13,16 +13,16 @@ mod stored;
 pub use blame::{LineOrigin, Origins};
 pub use commits::{ThreadCommit, commits_in};
 pub use delta::{
-    Author, Axis, CommentOp, CommentTarget, Content, ConvOp, Delta, GitOp, MrOp, Op, PageOp, SessionFile, SessionRef, ShapeError,
-    TurnMark, is_subfolder,
+    Author, Axis, CommentOp, CommentTarget, Content, ConvOp, Delta, GitOp, MAX_LABELS, MrOp, Op, PageOp, SessionFile, SessionRef,
+    ShapeError, TurnMark, is_subfolder, is_valid_label_key, is_valid_label_value, labels_match, parse_label, parse_label_filter,
 };
 pub use family::{
     Applied, Base, BaseText, ChangesRequested, Comment, CommitMark, EndMark, Family, FileApart, FileView, FilesApart,
     HistoryItem, HistorySource, LogError, Marks, MemoryFiles, MergeRequest, MrMarks, MrStatus, NewFile, ReadCovered, ReadFile,
     ReadMarks, Reply, Rewinds, SNAPSHOT_FORMAT, SnapshotError, TakenSnapshot, ThreadMarks, ThreadState, ThreadView, ViewKey,
     comments_in, doc_crdt_in, doc_text_in, file_hash, first_scan_end, has_lineage_in, history_in, is_readable_format,
-    merge_requests_in, page_documents_in, rewound_in, sheet_cells_in, sheet_count_in, snapshot_cuts, snapshot_files,
-    thread_digest, thread_head_in, turn_end_by, turn_point, turn_point_by, with_first_scan,
+    merge_requests_in, page_documents_in, rewound_in, sheet_cells_in, sheet_count_in, snapshot_before_labels, snapshot_cuts,
+    snapshot_files, thread_digest, thread_head_in, turn_end_by, turn_point, turn_point_by, with_first_scan,
 };
 pub use git_made::GitMade;
 pub use graph::{GraphEvent, GraphItem, graph_of};

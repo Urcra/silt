@@ -21,6 +21,7 @@ Say so here when:
 
 <!--
 Required for any change to the UI (web/, the desktop app, the hosted app): a picture of each new or changed screen, state or dialog, pasted into this description. Not needed when nothing on screen changed.
+Never commit them to this pull request's branch. Where pasting isn't possible, commit them to a branch no pull request merges and link them by commit (docs/contributing.md, Working on it).
 Show dark mode and a phone's width too where the change looks different there.
 Regenerated screen references (`*.spec.ts-snapshots`) don't count: say which changed and why, under Tests.
 -->
