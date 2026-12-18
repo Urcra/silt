@@ -58,7 +58,7 @@ impl AskPolicy {
                 (one, other) => one.or(other),
             },
             agents: match (&self.agents, &other.agents) {
-                (Some(mine), Some(theirs)) => Some(mine.intersection(theirs).cloned().collect()),
+                (Some(mine), Some(theirs)) => Some(crate::both_lists(mine, theirs)),
                 (one, other) => one.clone().or_else(|| other.clone()),
             },
             max_preset: match (self.max_preset, other.max_preset) {
@@ -80,20 +80,28 @@ impl AskPolicy {
         self.at_once.unwrap_or(ASKS_AT_ONCE)
     }
 
-    pub fn allows_agent(&self, agent: &AgentKey) -> bool {
-        self.agents.as_ref().is_none_or(|agents| agents.contains(agent))
+    /// Whether `agent` may be asked on `account`, or on some account of its
+    /// with none given (ADR 0230).
+    pub fn allows_agent(&self, agent: &AgentKey, account: Option<&crate::AccountName>) -> bool {
+        self.agents.as_ref().is_none_or(|agents| crate::list_allows(agents, agent, account))
     }
 
-    /// Whether an agent may ask `agent`, being asked itself or not, with
-    /// `running` asks of its thread already running.
-    pub fn check(&self, agent: &AgentKey, asked_itself: bool, running: usize) -> Result<(), AskRefusal> {
+    /// Whether an agent may ask `agent` on `account`, being asked itself or
+    /// not, with `running` asks of its thread already running.
+    pub fn check(
+        &self,
+        agent: &AgentKey,
+        account: Option<&crate::AccountName>,
+        asked_itself: bool,
+        running: usize,
+    ) -> Result<(), AskRefusal> {
         if self.allowed == Some(false) {
             return Err(AskRefusal::Never);
         }
         if asked_itself && self.further != Some(true) {
             return Err(AskRefusal::NoFurther);
         }
-        if !self.allows_agent(agent) {
+        if !self.allows_agent(agent, account) {
             let named: Vec<&str> = self.agents.iter().flatten().map(AgentKey::as_str).collect();
             return Err(AskRefusal::NotThisAgent(if named.is_empty() { "none".to_owned() } else { named.join(", ") }));
         }
@@ -120,18 +128,18 @@ mod tests {
     #[test]
     fn asking_is_allowed_by_default_one_level_deep() {
         let rules = AskPolicy::default();
-        assert_eq!(rules.check(&AgentKey::new("agy"), false, 0), Ok(()));
-        assert_eq!(rules.check(&AgentKey::new("agy"), true, 0), Err(AskRefusal::NoFurther));
-        assert_eq!(rules.check(&AgentKey::new("agy"), false, 2), Err(AskRefusal::TooMany(2)));
+        assert_eq!(rules.check(&AgentKey::new("agy"), None, false, 0), Ok(()));
+        assert_eq!(rules.check(&AgentKey::new("agy"), None, true, 0), Err(AskRefusal::NoFurther));
+        assert_eq!(rules.check(&AgentKey::new("agy"), None, false, 2), Err(AskRefusal::TooMany(2)));
         assert_eq!(rules.preset_for(Preset::FullAccess), Preset::FullAccess, "no cap beyond the caller's");
     }
 
     #[test]
     fn rules_refuse_with_what_they_allow() {
         let rules = AskPolicy { agents: keys(&["codex"]), ..AskPolicy::default() };
-        assert_eq!(rules.check(&AgentKey::new("agy"), false, 0), Err(AskRefusal::NotThisAgent("codex".into())));
+        assert_eq!(rules.check(&AgentKey::new("agy"), None, false, 0), Err(AskRefusal::NotThisAgent("codex".into())));
         let never = AskPolicy { allowed: Some(false), ..AskPolicy::default() };
-        assert_eq!(never.check(&AgentKey::new("codex"), false, 0), Err(AskRefusal::Never));
+        assert_eq!(never.check(&AgentKey::new("codex"), None, false, 0), Err(AskRefusal::Never));
         let capped = AskPolicy { max_preset: Some(Preset::AskBeforeCommands), ..AskPolicy::default() };
         assert_eq!(capped.preset_for(Preset::Auto), Preset::AskBeforeCommands);
         assert_eq!(capped.preset_for(Preset::Plan), Preset::Plan, "never more than its caller");

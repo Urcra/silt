@@ -1,6 +1,20 @@
 import { expect, test } from 'vitest'
 import type { WorkspaceView } from './api'
-import { agentKey, agentName, agentRefused, capOf, presetRefused, rulesLine, within } from './rules'
+import {
+  agentKey,
+  agentName,
+  agentRefused,
+  capOf,
+  chipTicked,
+  entryName,
+  listAllows,
+  presetRefused,
+  ruleChips,
+  rulesLine,
+  splitEntry,
+  toggleChip,
+  within,
+} from './rules'
 
 function work(org: boolean): WorkspaceView {
   const policy = { agents: ['copilot'], max_preset: 'ask_before_commands' as const }
@@ -71,4 +85,37 @@ test("an agent in Silt's sandbox is held to the cap for it, else the one outside
   expect(presetRefused(view, 'full_access')).toBeUndefined()
   expect(presetRefused(view, 'full_access', false)).toBe('acme allows at most Ask before commands')
   expect(rulesLine(policy)).toBe("at most Ask before commands · in Silt's sandbox, up to Full access")
+})
+
+test('rules name an agent for every account, or one account of it (ADR 0230)', () => {
+  expect(splitEntry('agy:acme')).toEqual({ agent: 'agy', account: 'acme' })
+  expect(splitEntry('agy')).toEqual({ agent: 'agy' })
+  expect(listAllows(['agy'], 'antigravity-acp', 'acme')).toBe(true)
+  expect(listAllows(['agy:acme'], 'agy', 'acme')).toBe(true)
+  expect(listAllows(['agy:acme'], 'agy', 'default')).toBe(false)
+  expect(listAllows(['agy:acme'], 'agy')).toBe(true)
+  expect(listAllows(['claude'], 'agy')).toBe(false)
+  const view = { ...work(false), effective: { agents: ['agy:acme', 'claude'] } }
+  expect(agentRefused(view, 'agy', 'acme')).toBeUndefined()
+  expect(agentRefused(view, 'agy', 'default')).toBe('Not allowed in Work · your rules')
+  expect(agentRefused(view, 'antigravity-acp')).toBeUndefined()
+  expect(entryName('agy:acme', () => 'Acme')).toBe('Antigravity · Acme')
+  expect(rulesLine({ agents: ['agy:acme', 'claude'] })).toBe('Antigravity · acme, Claude Code only')
+})
+
+test('an agent with several accounts here gets a chip for each, and all of them ticked saves the agent (ADR 0230)', () => {
+  expect(ruleChips('agy', ['default', 'acme'])).toEqual(['agy:default', 'agy:acme'])
+  expect(ruleChips('codex', ['default'])).toEqual(['codex'])
+  expect(ruleChips('codex', [])).toEqual(['codex'])
+  const accounts = ['default', 'acme']
+  expect(chipTicked(['agy'], 'agy:acme')).toBe(true)
+  expect(chipTicked(['agy:acme'], 'agy:default')).toBe(false)
+  expect(toggleChip([], 'agy:acme', accounts)).toEqual(['agy:acme'])
+  expect(toggleChip(['agy:acme'], 'agy:default', accounts)).toEqual(['agy'])
+  expect(toggleChip(['agy', 'claude'], 'agy:default', accounts)).toEqual(['claude', 'agy:acme'])
+  expect(toggleChip(['agy:acme'], 'agy:acme', accounts)).toEqual([])
+  expect(toggleChip(['agy:work', 'agy:acme'], 'agy:acme', accounts)).toEqual(['agy:work'])
+  expect(toggleChip(['codex'], 'codex', ['default'])).toEqual([])
+  expect(toggleChip(['codex:default'], 'codex', ['default'])).toEqual([])
+  expect(toggleChip([], 'codex', [])).toEqual(['codex'])
 })

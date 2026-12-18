@@ -418,7 +418,13 @@ fn find_agent(name: &str) -> Result<&'static dyn Agent, Exn<CliError>> {
 
 /// Runs an agent CLI in a new thread, with Silt recording its session and
 /// every file edit.
-pub fn run_agent(name: &str, isolated: bool, computer: bool, args: &[String]) -> Result<(), Exn<CliError>> {
+pub fn run_agent(
+    name: &str,
+    isolated: bool,
+    computer: bool,
+    account: Option<&str>,
+    args: &[String],
+) -> Result<(), Exn<CliError>> {
     let cwd = current_dir()?;
     if silt_git::Repo::discover(&cwd).is_err() {
         let folder = silt_os::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
@@ -429,7 +435,7 @@ pub fn run_agent(name: &str, isolated: bool, computer: bool, args: &[String]) ->
             excludes.display()
         );
     }
-    run_agent_in(name, cwd, isolated, computer, args)
+    run_agent_in(name, cwd, isolated, computer, account, args)
 }
 
 /// Starts a chat (ADR 0059): `name`'s agent in a new folder of its own,
@@ -439,7 +445,7 @@ pub fn chat(name: &str, about: Option<&str>, workspace: Option<&str>, args: &[St
     let folder = silt_daemon::chats::new_folder_in(&paths::data_dir(), about.unwrap_or_default(), workspace)
         .or_raise(|| CliError("could not make the chat's folder".into()))?;
     eprintln!("silt: chatting in {}", folder.display());
-    run_agent_in(name, folder, false, false, args)
+    run_agent_in(name, folder, false, false, None, args)
 }
 
 /// Starts a Deep Research run (ADR 0164) in the current project or as a standalone chat.
@@ -488,10 +494,17 @@ pub fn research(
     Ok(())
 }
 
-fn run_agent_in(name: &str, cwd: PathBuf, isolated: bool, computer: bool, args: &[String]) -> Result<(), Exn<CliError>> {
+fn run_agent_in(
+    name: &str,
+    cwd: PathBuf,
+    isolated: bool,
+    computer: bool,
+    account: Option<&str>,
+    args: &[String],
+) -> Result<(), Exn<CliError>> {
     let agent = find_agent(name)?;
     // Before the session starts, so a refused run leaves no thread behind.
-    let mut held = workspace_rules(None, Some(&cwd), agent, args)?;
+    let mut held = workspace_rules(None, Some(&cwd), agent, args, account)?;
     if computer {
         let rules = held.policy.as_ref().map(silt_workspace::ComputerRules::of).unwrap_or_default();
         if !rules.allows_adding() {
@@ -895,6 +908,7 @@ fn workspace_rules(
     cwd: Option<&Path>,
     agent: &'static dyn Agent,
     args: &[String],
+    account: Option<&str>,
 ) -> Result<silt_daemon::workspaces::RunRules, Exn<CliError>> {
     // A local model runs through the daemon's gateway (ADR 0092).
     if silt_workspace::agent_key(agent.id()).as_str() == "claude"
@@ -910,6 +924,7 @@ fn workspace_rules(
             cwd: cwd.map(Path::to_owned),
             agent: agent.id().to_owned(),
             args: args.to_vec(),
+            account: account.map(str::to_owned),
         })?
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -917,11 +932,17 @@ fn workspace_rules(
             .build()
             .or_raise(|| CliError("cannot start the async runtime".into()))?;
         runtime
-            .block_on(silt_daemon::workspaces::run_rules(&paths::data_dir(), thread, cwd, agent, args))
+            .block_on(silt_daemon::workspaces::run_rules(&paths::data_dir(), thread, cwd, agent, args, account))
             .map_err(|error| fail(error.to_string()))?
     };
-    if rules.locks != silt_agents::Locks::default() || !rules.env.is_empty() || rules.reach.is_some() {
+    let account = (rules.account != silt_workspace::DEFAULT_ACCOUNT).then(|| format!("account {}", rules.account));
+    let told = |(name, _): &(String, String)| name == silt_daemon::accounts::ACCOUNT_VARIABLE;
+    let other_env = rules.env.iter().any(|variable| !told(variable));
+    if rules.locks != silt_agents::Locks::default() || other_env || rules.reach.is_some() || account.is_some() {
         let mut held = Vec::new();
+        if let Some(account) = &account {
+            held.push(account.as_str());
+        }
         let reach = rules.reach.as_ref().map(|reach| format!("sandboxed: {}", reach.summary()));
         if let Some(reach) = &reach {
             held.push(reach.as_str());
@@ -1093,7 +1114,7 @@ fn continue_session(resumed: Resumed, args: &[String]) -> Result<(), Exn<CliErro
             Start::Primed { id, prompt }
         }
     };
-    let held = workspace_rules(Some(&resumed.thread), None, agent, args)?;
+    let held = workspace_rules(Some(&resumed.thread), None, agent, args, None)?;
     let run = Run { agent, thread: &resumed.thread, checkout: &resumed.checkout, cwd: &resumed.agent_cwd, held: &held };
     let mut recording = Recording::by_daemon(&resumed.thread)?;
     let status = run.launch(start, held.args.as_deref().unwrap_or(args), &mut recording)?;
@@ -1271,6 +1292,11 @@ fn hook_input(agent: Option<&str>, event: &str, mut input: serde_json::Value) {
         // Copilot names its fields in camelCase.
         let session = input.get("sessionId").cloned().unwrap_or_default();
         input = serde_json::json!({ "session_id": session, "hook_event_name": event });
+    }
+    // Silt put the run's account in its environment; the agent doesn't
+    // pass it on in what it sends (ADR 0230).
+    if let (Some(fields), Ok(account)) = (input.as_object_mut(), std::env::var(silt_daemon::accounts::ACCOUNT_VARIABLE)) {
+        fields.insert("silt_account".into(), serde_json::Value::String(account));
     }
     let began = std::time::Instant::now();
     let (reply, how) = match forwarded(event, &input) {

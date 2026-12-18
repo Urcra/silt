@@ -104,17 +104,27 @@ impl Provider {
             Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
             Self::Codex => ("CODEX_HOME", ".codex"),
             Self::Copilot => ("COPILOT_HOME", ".copilot"),
-            Self::Antigravity => ("GEMINI_CLI_HOME", ".gemini"),
+            Self::Antigravity => (crate::antigravity::HOME_VARIABLE, ""),
         }
     }
 
     /// The agent's home for a run in `cwd`, whose workspace may set its own
-    /// (ADR 0065), else this machine's.
+    /// (ADR 0065), else this machine's. Antigravity's is its `.gemini`.
     pub fn home(self, cwd: Option<&Path>) -> Option<PathBuf> {
         let (variable, dir) = self.home_variable();
-        match cwd {
+        let home = match cwd {
             Some(cwd) => crate::agent_home_in(variable, dir, cwd),
             None => crate::agent_home(variable, dir),
+        };
+        home.map(|home| self.of_account(&home))
+    }
+
+    /// Where the sign-in of an account whose home is `home` is (ADR 0230):
+    /// the home itself, or for Antigravity the `.gemini` in it.
+    pub fn of_account(self, home: &Path) -> PathBuf {
+        match self {
+            Self::Antigravity => home.join(".gemini"),
+            Self::Claude | Self::Codex | Self::Copilot => home.to_owned(),
         }
     }
 
@@ -551,6 +561,13 @@ fn parse_time(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_accounts_sign_in_is_in_its_home_or_antigravitys_gemini_folder() {
+        let home = Path::new("/accounts/acme");
+        assert_eq!(Provider::Antigravity.of_account(home), home.join(".gemini"));
+        assert_eq!(Provider::Claude.of_account(home), home);
+    }
 
     const NOW: i64 = 1_763_380_800_000; // 2025-11-17T12:00:00Z
 
