@@ -90,15 +90,17 @@ fn a_clone_off_main_with_changes_or_gone_is_left_alone() {
 }
 
 #[test]
-fn only_a_change_to_the_desktop_crate_needs_a_relaunch() {
+fn desktop_and_loaded_web_changes_need_a_relaunch_but_docs_do_not() {
     let root = tempfile::tempdir().expect("dir");
     let (upstream, clone, first) = clone_of_upstream(root.path());
+    let docs = commit(&upstream, "docs/guide.md", "guide", "docs");
     let web_only = commit(&upstream, "web/src/App.tsx", "x", "feat(web): x");
     let desktop = commit(&upstream, "crates/silt-desktop/src/main.rs", "fn main() {}", "feat(desktop): y");
     git(&clone, &["pull", "--quiet", "--ff-only"]);
     let source = Source::Local(clone);
-    assert!(!check::desktop_differs(&source, &first, &web_only));
-    assert!(check::desktop_differs(&source, &first, &desktop));
+    assert!(!check::desktop_differs(&source, &first, &docs));
+    assert!(check::desktop_differs(&source, &docs, &web_only));
+    assert!(check::desktop_differs(&source, &web_only, &desktop));
     assert!(!check::desktop_differs(&source, &desktop, &desktop));
     let unknown = Commit::parse("0123456789abcdef0123456789abcdef01234567").expect("hex");
     assert!(check::desktop_differs(&source, &unknown, &desktop));

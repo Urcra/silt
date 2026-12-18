@@ -113,7 +113,11 @@ export function took(ms: number): string {
 export function useUpdate() {
   return useQuery({
     queryKey: keys.update,
-    queryFn: () => api.update(desktopCommit()),
+    queryFn: () => {
+      // An SSH daemon cannot tell whether the local desktop needs a relaunch.
+      const remote = window.__siltBackends?.some((backend) => backend.id === window.__siltBackend && backend.kind === 'ssh')
+      return api.update(remote ? undefined : desktopCommit())
+    },
     enabled: !hosted(),
     // Kept through the daemon's restart, whose page picks up where it was.
     retry: false,

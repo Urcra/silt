@@ -5,6 +5,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { type BuildView, type NewCommit, type StepView, type UpdateView, api } from '../api'
+import { RESTART_WAIT_MS } from '../daemons'
 import { inDesktop, relaunchDesktop } from '../desktop'
 import { useNow } from '../now'
 import { keys, message } from '../query'
@@ -135,22 +136,71 @@ function SourceEditor({
 function RestartDaemon({ disabled }: { disabled: boolean }) {
   const queries = useQueryClient()
   const [pending, setPending] = useState(false)
+  const [status, setStatus] = useState<string>()
+  const [failure, setFailure] = useState<string>()
+  const [from, setFrom] = useState<number>()
+  useEffect(() => {
+    if (from === undefined) return
+    let stopped = false
+    let timer: number
+    let lastWaiting = Date.now()
+    const check = async () => {
+      const current = await api.daemon().catch(() => undefined)
+      if (stopped) return
+      if (current && current.started_ms !== from) {
+        queries.setQueryData(keys.daemon, current)
+        void queries.invalidateQueries({ queryKey: keys.update })
+        setStatus(`Daemon restarted on ${current.version}.`)
+        setFrom(undefined)
+        return
+      }
+      if (current?.restart_waiting) {
+        lastWaiting = Date.now()
+        setStatus('Restart queued. Waiting for active agents to finish their turns.')
+      } else if (Date.now() - lastWaiting >= RESTART_WAIT_MS) {
+        setFailure('Could not confirm the restart. Check Settings › Daemons before retrying.')
+        setStatus(undefined)
+        setFrom(undefined)
+        return
+      } else {
+        setStatus('Restarting daemon…')
+      }
+      timer = window.setTimeout(() => void check(), current?.restart_waiting ? 3000 : 1000)
+    }
+    void check()
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+    }
+  }, [from, queries])
+
   const restart = async () => {
     setPending(true)
+    setFailure(undefined)
+    setStatus('Requesting restart…')
     try {
+      const before = await api.daemon()
       await api.restartDaemon(false)
-      toast('Restart requested. The daemon waits for active turns to finish.', 'ok')
-      void queries.invalidateQueries({ queryKey: keys.daemon })
-    } catch (failure) {
-      toast(message(failure), 'danger')
+      setFrom(before.started_ms)
+    } catch (error) {
+      setStatus(undefined)
+      setFailure(message(error))
     } finally {
       setPending(false)
     }
   }
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-      <span className="text-xs text-fg-2">The daemon waits for active agents to finish their turns.</span>
-      <Button icon="reload" onClick={() => void restart()} disabled={disabled || pending}>
+      {failure ? (
+        <span role="alert" className="text-xs text-danger">
+          {failure}
+        </span>
+      ) : (
+        <span role="status" className="text-xs text-fg-2">
+          {status ?? 'The daemon waits for active agents to finish their turns.'}
+        </span>
+      )}
+      <Button icon="reload" onClick={() => void restart()} disabled={disabled || pending || from !== undefined}>
         Restart daemon
       </Button>
     </div>
@@ -599,11 +649,9 @@ export function UpdatesSettings() {
               </Point>
               {inDesktop() &&
                 (view.relaunch ? (
-                  <Point tone="accent">
-                    The desktop app changed since this build (<Code>crates/silt-desktop</Code>), so you relaunch it at the end.
-                  </Point>
+                  <Point tone="accent">Relaunch the desktop app after updating to load the new window or interface.</Point>
                 ) : (
-                  <Point tone="idle">The desktop app hasn't changed, so there's no relaunch.</Point>
+                  <Point tone="idle">No desktop relaunch is expected.</Point>
                 ))}
             </ul>
           </div>
@@ -708,12 +756,12 @@ export function UpdatesSettings() {
 
       {state === 'relaunch' && (
         <div className="flex flex-wrap items-center gap-3.5 rounded-md border border-line bg-elevated px-4 py-3.5 text-sm">
-          <div className="flex min-w-[260px] flex-1 flex-col gap-0.5">
-            <span className="font-medium">Relaunch the desktop app to finish</span>
-            <span className="text-xs text-fg-2">Its own code changed. Threads and agents carry on through the relaunch.</span>
+          <div className="flex min-w-0 basis-56 flex-1 flex-col gap-0.5">
+            <span className="font-medium">This window is still on an earlier build</span>
+            <span className="text-xs text-fg-2">Relaunch to load the updated interface. Your agents keep running.</span>
           </div>
           <Button variant="primary" size="lg" icon="reload" onClick={relaunchDesktop}>
-            Relaunch Silt
+            Relaunch desktop
           </Button>
         </div>
       )}

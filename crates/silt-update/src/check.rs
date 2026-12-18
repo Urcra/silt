@@ -591,7 +591,7 @@ pub fn dev(build: &BuildInfo, fetch: bool) -> Availability {
     }
 }
 
-/// Whether the desktop app built from `from` differs from one built from
+/// Whether the desktop app or the web UI loaded in its window differs from
 /// `to`, so a window running it needs a relaunch to run `to`. A commit the
 /// clone doesn't know is taken to differ.
 pub fn desktop_differs(source: &Source, from: &Commit, to: &Commit) -> bool {
@@ -599,7 +599,7 @@ pub fn desktop_differs(source: &Source, from: &Commit, to: &Commit) -> bool {
         return false;
     }
     let range = [from.as_str(), to.as_str()];
-    let args = ["diff", "--quiet", range[0], range[1], "--", "crates/silt-desktop"];
+    let args = ["diff", "--quiet", range[0], range[1], "--", "crates/silt-desktop", "web/src", "web/index.html", "web/public"];
     !yes_or_no(source, &args).unwrap_or(false)
 }
 

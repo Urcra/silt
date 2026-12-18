@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
-import { api, type UpdateView } from '../api'
+import * as desktop from '../desktop'
+import { api, type DaemonView, type UpdateView } from '../api'
 import { keys } from '../query'
 import { UpdatesSettings } from './Updates'
 
@@ -10,7 +11,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function show(custom: boolean) {
+function show(custom: boolean, relaunch = false) {
   const branch = custom ? 'personal' : 'main'
   const view: UpdateView = {
     build: { version: '0.0.1', channel: 'dev', commit: '1234567', branch, dirty: false, source: '/src/silt' },
@@ -28,7 +29,7 @@ function show(custom: boolean) {
     run: null,
     output: [],
     output_path: '',
-    relaunch: false,
+    relaunch,
   }
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
   client.setQueryData(keys.update, view)
@@ -81,9 +82,56 @@ test('restoring Git tracking clears only the update override', () => {
   expect(save).toHaveBeenCalledWith(null)
 })
 
-test('restart waits for working agents', () => {
+const daemon: DaemonView = {
+  version: 'dev 1234567',
+  started_ms: 100,
+  working: 1,
+  restart_waiting: false,
+  replaced: false,
+  installed: null,
+  exe: null,
+  log: '',
+}
+
+test('a queued restart waits for agents and cannot be requested twice', async () => {
+  vi.spyOn(api, 'daemon')
+    .mockResolvedValueOnce(daemon)
+    .mockResolvedValue({ ...daemon, restart_waiting: true })
   const restart = vi.spyOn(api, 'restartDaemon').mockResolvedValue(null)
   show(true)
-  fireEvent.click(screen.getByRole('button', { name: 'Restart daemon' }))
+  const button = screen.getByRole('button', { name: 'Restart daemon' })
+  fireEvent.click(button)
+  expect(await screen.findByText(/Restart queued/)).toBeTruthy()
+  expect(button).toBeDisabled()
   expect(restart).toHaveBeenCalledWith(false)
+  expect(screen.queryByText(/Daemon restarted/)).toBeNull()
+})
+
+test('restart is confirmed by a new daemon start time and refreshes Updates', async () => {
+  vi.spyOn(api, 'daemon')
+    .mockResolvedValueOnce(daemon)
+    .mockResolvedValue({ ...daemon, started_ms: 200, version: 'dev abcdef0' })
+  vi.spyOn(api, 'restartDaemon').mockResolvedValue(null)
+  show(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Restart daemon' }))
+  expect(await screen.findByText('Daemon restarted on dev abcdef0.')).toBeTruthy()
+  expect(api.update).toHaveBeenCalled()
+})
+
+test('an outdated desktop can relaunch independently of a daemon restart', () => {
+  const relaunch = vi.spyOn(desktop, 'relaunchDesktop').mockImplementation(() => {})
+  show(true, true)
+  fireEvent.click(screen.getByRole('button', { name: 'Relaunch desktop' }))
+  expect(relaunch).toHaveBeenCalledOnce()
+})
+
+test('a refused restart stays visible and allows another attempt', async () => {
+  vi.spyOn(api, 'daemon').mockResolvedValue(daemon)
+  vi.spyOn(api, 'restartDaemon').mockRejectedValue(new Error('Restart refused'))
+  show(true)
+  const button = screen.getByRole('button', { name: 'Restart daemon' })
+  fireEvent.click(button)
+  expect(await screen.findByRole('alert')).toHaveTextContent('Restart refused')
+  expect(button).toBeEnabled()
+  expect(screen.queryByText(/Daemon restarted/)).toBeNull()
 })
