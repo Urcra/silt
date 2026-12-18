@@ -22,4 +22,14 @@ After updating, `silt daemon restart` starts the new daemon, once agents the app
 
 A nightly build says when a newer nightly is out: the sidebar shows **Update**, and Settings › Updates lists the new commits and links to the downloads.
 
-Built from a clone of your own with `just install`, Silt is a dev build and updates itself: when `main` moves past your build, the sidebar shows **Update**, and Settings › Updates lists the new commits, fast-forwards your clone's `main`, runs `just update` there and shows each step. The daemon restarts on the new build once no agent is mid-turn, or at once with **Restart now**, and the desktop app asks for a relaunch only when its own code changed. `silt update` does the same in a terminal, and `silt update --check` only says whether an update is out. It leaves a clone alone that's off `main` or has uncommitted changes, and says so.
+A build from your own clone is a dev build. By default it follows `main`. When an update is available, choose **Update** in the sidebar or run `silt update`. Silt fast-forwards the installed checkout and runs `just update` there. It leaves the checkout alone if you switched branches, edited tracked files or have commits missing from the source. Run `silt update --check` to check without installing.
+
+### Choosing an update source
+
+On a clean branch that tracks a trusted fork, run `just install` and turn on **Allow updates from this branch** in **Settings › Updates**. For a branch named `personal`, you can also run `git config --local branch.personal.siltUpdate true`. Updates run code from the selected source on your machine.
+
+Choose **Edit source** to enter a GitHub repository (`owner/repository`) and branch. **Save source** verifies the branch over HTTPS. This setting applies only to updates for the current local branch. Git pull and push settings stay unchanged. Choose **Use Git tracking** to follow the branch’s Git upstream again.
+
+For a custom GitHub source, **Upstream** compares the published branch with `Urcra/silt`’s `main`. The sidebar shows how many upstream commits your branch lacks. Select the count and choose **View differences** to compare on GitHub. Bring upstream changes into your fork separately.
+
+**Restart daemon** waits for active turns to finish and confirms the running version when the daemon returns. **Restart now** ends active turns. If the desktop app or its web interface changed, choose **Relaunch desktop** to load the new build. Your agents keep running through the relaunch.

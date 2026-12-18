@@ -3,8 +3,9 @@
 //! - the context is `-c`'s when given, else 16384;
 //! - `fit-params.json` in `FAKE_LOG_DIR`, while it's there, says more:
 //!   `{"overrides": "<-ot patterns>"}` puts a mixture of experts' experts
-//!   on the CPU, and `{"fails": true}` says the model doesn't fit, as
-//!   llama.cpp does.
+//!   on the CPU, `{"gpu_context": n}` does so only past n tokens of
+//!   context, keeping the model wholly on the GPU (`-ngl -1`) up to it, and
+//!   `{"fails": true}` says the model doesn't fit, as llama.cpp does.
 
 use std::env;
 use std::path::Path;
@@ -34,6 +35,13 @@ fn main() -> ExitCode {
     let mut line = format!("-c {context} -ngl 99");
     if let Some(overrides) = told["overrides"].as_str() {
         line.push_str(&format!(" -ot \"{overrides}\""));
+    }
+    if let Some(most) = told["gpu_context"].as_u64() {
+        line = if context.parse::<u64>().is_ok_and(|context| context <= most) {
+            format!("-c {context} -ngl -1")
+        } else {
+            format!("-c {context} -ngl 99 -ot \"blk\\.0\\.ffn_(up|down|gate)_(ch|)exps=CPU\"")
+        };
     }
     println!("{line}");
     ExitCode::SUCCESS

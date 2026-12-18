@@ -1,0 +1,1 @@
+- New thread no longer lists the project's latest threads under the composer, which the sidebar shows beside it; a project's saved drafts are listed there instead, when it has any.

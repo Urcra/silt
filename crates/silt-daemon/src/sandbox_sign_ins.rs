@@ -23,9 +23,14 @@ fn own(name: &str) -> bool {
 }
 
 /// The folder `agent` gets in the sandbox, and the variable naming it, when
-/// it can keep a sign-in in a folder of its own.
-pub(crate) fn folder(data_dir: &Path, agent: &dyn Agent) -> Option<(&'static str, PathBuf)> {
-    Some((agent.own_config()?, data_dir.join(DIR).join(agent.id())))
+/// it can keep a sign-in in a folder of its own: one per account, as each
+/// signs in for itself (ADR 0230).
+pub(crate) fn folder(data_dir: &Path, agent: &dyn Agent, account: Option<&str>) -> Option<(&'static str, PathBuf)> {
+    let name = match account.filter(|account| *account != silt_workspace::DEFAULT_ACCOUNT) {
+        Some(account) => format!("{}@{account}", agent.id()),
+        None => agent.id().to_owned(),
+    };
+    Some((agent.own_config()?, data_dir.join(DIR).join(name)))
 }
 
 /// Makes `folder`, linking it to what `person` holds but its own sign-in.
@@ -110,7 +115,7 @@ mod tests {
         for file in ["settings.json", ".credentials.json", ".credentials.json.lock"] {
             std::fs::write(person.join(file), "{}").unwrap();
         }
-        let (variable, folder) = folder(&dir.path().join("data"), claude()).unwrap();
+        let (variable, folder) = folder(&dir.path().join("data"), claude(), None).unwrap();
         assert_eq!(variable, "CLAUDE_CONFIG_DIR");
         prepare(&folder, &person).unwrap();
         prepare(&folder, &person).unwrap();
@@ -125,7 +130,7 @@ mod tests {
     #[test]
     fn an_agent_with_no_folder_of_its_own_gets_none() {
         let other = silt_agents::AGENTS.iter().copied().find(|agent| agent.own_config().is_none()).unwrap();
-        assert_eq!(folder(Path::new("/data"), other), None);
+        assert_eq!(folder(Path::new("/data"), other, None), None);
         assert!(sign_in_file(other, Path::new("/data/x"), Path::new("/home")).is_empty());
     }
 

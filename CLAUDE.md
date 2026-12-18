@@ -18,7 +18,7 @@ Silt is an open-source (AGPL-3.0), self-hostable control plane for coding agents
   - `silt-checkout`: disk ↔ tree, the write policy;
   - `silt-sync`: Sans-I/O `ClientSync`/`Room`;
   - `silt-proto`: the sync API types, `PROTOCOL`, and the views both serving modes answer with;
-  - `silt-workspace`: workspaces, the projects they match, and the rules for agents started in them (ADR 0065);
+  - `silt-workspace`: workspaces, the projects they match, the rules for agents started in them (ADR 0065), and agent accounts (ADR 0230);
   - `silt-design`: design systems' tokens, compiled to the CSS an artifact's frame gets (ADR 0071);
   - `silt-theme`: themes for Silt's UI: the format, derivation, the CSS a light and a dark theme compile to, contrast checks, and imports from VS Code and Zed (ADR 0098);
   - `silt-sheet`: sheets' formulas, evaluated alike on every surface (ADR 0077);
@@ -107,7 +107,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
 - **Capture without a daemon.** Capture must stay correct with no daemon running. Put capture logic in the shared step, never only in the daemon's path (ADR 0018).
 - **The daemon's two sides** (ADR 0169). The agent's side never waits for the files' side: it asks through `files.rs`'s doorway and goes on, and `Core::files_side()` refuses files' work reached there. A request is answered by the side `Request::routed` names. What one side keeps for the other to read (sessions' state, how far behind files are) is published at the end of its turns, so check which side a new field is written and read on.
 - **Peer content is untrusted.** Deltas come from possibly hostile peers. Writes to disk go through `silt_checkout::is_writable`, and ids are checked before they become file names or arguments (ADR 0016).
-- **The gate runs on the pull request** (ADR 0130, ADR 0131): CI runs the whole gate on every push, and `/claude merge` queues the PR once it passed. Mergify's merge queue gates it again on the latest `main`, batched with the PRs ahead of it, before it merges (`.mergify.yml`, ADR 0227). Running `scripts/gate.sh` locally is optional; `scripts/gate.sh --quick` takes a few minutes and catches most of what CI would.
+- **The gate runs on the pull request** (ADR 0130, ADR 0131): CI runs the whole gate on every push to a pull request that isn't a draft, and on `main`; a draft runs none until it's marked ready for review. `/claude merge` queues the PR once it passed. Mergify's merge queue gates it again on the latest `main`, batched with the PRs ahead of it, before it merges (`.mergify.yml`, ADR 0227). Running `scripts/gate.sh` locally is optional; `scripts/gate.sh --quick` takes a few minutes and catches most of what CI would.
 - **Screen references** are compared against the perf build, as the gate runs them: take them with `pnpm -C web e2e:update` and `SILT` set to the perf binary's absolute path, since the debug build renders some screens differently.
 - **A fresh worktree's first gate is slow:** it builds the `perf` profile and wasm too.
 - **In a Claude Code cloud session,** check the setup ran before running the gate there: `cargo nextest --version`, `bwrap --version`, and `debug = "line-tables-only"` in `~/.cargo/config.toml`. If not, run `sh silt/scripts/cloud-setup.sh` from the folder above the checkout. Run the gate in the background with its output in a file; it takes 20 to 30 minutes. Out of disk, delete `target/debug` and `target/perf`. docs/contributing.md has the rest.
@@ -116,15 +116,24 @@ Each one fails a test while it's out of date. Never edit them by hand.
 - **The docs site** fails when a page under `docs/guide/` isn't in `PAGES` (`crates/silt-site/src/lib.rs`) or isn't linked from the guide. It also fails when a doc names a `silt` command the reference lacks.
 - **The desktop app is its own workspace.** `cargo build --workspace` skips it; run `cargo` in `crates/silt-desktop`. The gate checks it only when `webkit2gtk-4.1` is installed. So is `crates/silt-voice`, which the gate checks on Linux.
 - **WSL watchers:** `/mnt/<drive>` has no inotify. See Rules.
-- **macOS and Windows.** `platforms.yml` runs clippy, the tests, the desktop app and, on Windows, the WSL handoff on every pull request. Its checks are advisory, so `/claude merge` doesn't wait for them (ADR 0139): look at them before merging. Locally, the gate cross-checks with clippy when `x86_64-pc-windows-gnu` and MinGW are installed, and Wine and `just install-wsl` on a real machine check the rest. Only the `silt-cli` tests that send Unix signals or need a Unix terminal are `#[cfg(unix)]`. Paths in deltas stay `/`-separated.
+- **macOS and Windows.** `platforms.yml` runs clippy, the tests, the desktop app and, on Windows, the WSL handoff on every pull request that isn't a draft. Its checks are advisory, so `/claude merge` doesn't wait for them (ADR 0139): look at them before merging. Locally, the gate cross-checks with clippy when `x86_64-pc-windows-gnu` and MinGW are installed, and Wine and `just install-wsl` on a real machine check the rest. Only the `silt-cli` tests that send Unix signals or need a Unix terminal are `#[cfg(unix)]`. Paths in deltas stay `/`-separated.
 
+
+## Every agent, every platform
+A new feature is built for every agent and platform people use Silt with, not only the one it was asked for.
+- **Agents:** it works for the major agents, Claude Code, Codex, GitHub Copilot and Antigravity (`agy`), through both their CLI (`silt <agent>`) and their ACP adapter. Gemini CLI, OpenCode, Qudiks, Silt's own `local` and the other ACP agents get it as far as they can. An agent that can't take it says so where the feature shows, in the UI and the guide, and gets an issue.
+- **Platforms:** it works on Linux, WSL, Windows and macOS as far as each allows. Platform code goes in `silt-os` (see Rules).
+- **Check, don't assume.** Agents behave differently per platform: agy keeps one sign-in in Windows' Credential Manager for every `--gemini_dir`, and Copilot in an empty `COPILOT_HOME` runs on the keyring's sign-in. Run the agent itself there to see what it does.
+  - From this WSL machine, Windows is reachable: its agent CLIs through `powershell.exe -NoProfile -NonInteractive -Command`, and Silt's tests with Windows' own cargo in `%LOCALAPPDATA%\silt-build`, synced as `scripts/install-windows.sh` syncs it.
+  - Build paths with `Path::join` per part, not `"a/b"`, and give tests an absolute path the platform accepts, such as one under `std::env::temp_dir()`.
+- **What can't be checked here,** such as macOS from this machine, gets an issue labelled `needs-real-hardware`, saying how to check it, and the pull request says so under Tests.
 
 ## Working agreement
 1. **Starting a session:** read `ROADMAP.md`, then the open pull requests and the GitHub issues of the milestones under Now. Continue what's in progress.
 2. **Starting a task:** work from its issue, and say on the issue that it's being worked on.
    - Commit messages are Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `perf:`, `chore:`, `build:`), with an optional scope such as `feat(crdt): ...`.
    - They describe the change itself and never mention milestone or task ids (M1, M1-07, …).
-   - Push after every commit.
+   - Push after every commit. Open the pull request as a draft while the work is in progress, and mark it ready for review when it's done: CI runs only then.
    - Pull requests follow `.github/pull_request_template.md`. A UI change needs screenshots of each new or changed screen in its description, uploaded to the PR, never committed to its branch. Without a way to upload, commit them to a separate branch no PR merges and link them by commit (docs/contributing.md).
    - Commit with git. No local gate is required before committing or pushing: CI runs the whole gate on the pull request.
 3. **UI work starts with mockups:** before writing code for a feature that touches the UI, make artifact mockups of the finished feature, and share them so it can be seen and agreed on first.

@@ -253,22 +253,29 @@ fi
 if $has_web; then
     step "end-to-end performance budgets"
     SILT="$PWD/target/perf/silt" pnpm -C web exec playwright test --project=perf --no-deps
-    # What a person sees in the browser on the real-shaped store, reported
-    # and never failed (ADR 0179); it takes the store silt-bench cached above.
-    step "browser on the real-shaped store (reported)"
-    if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
-        pnpm -C web exec playwright test --project=real --no-deps; then
-        echo "gate: the web.real.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
-    fi
-    step "hosted app on the real-shaped store (reported)"
-    if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
-        pnpm -C web exec playwright test --project=hosted --no-deps; then
-        echo "gate: the web.hosted.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
-    fi
-    step "switching machines in the UI (reported)"
-    if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
-        pnpm -C web exec playwright test --project=machines --no-deps; then
-        echo "gate: the web.machines.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+    # The reported scenarios never fail the gate, so CI leaves them to main's
+    # runs with SILT_GATE_SKIP_REPORTED=1, rather than make every pull request
+    # wait on them.
+    if [ "${SILT_GATE_SKIP_REPORTED:-0}" = 0 ]; then
+        # What a person sees in the browser on the real-shaped store, reported
+        # and never failed (ADR 0179); it takes the store silt-bench cached above.
+        step "browser on the real-shaped store (reported)"
+        if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
+            pnpm -C web exec playwright test --project=real --no-deps; then
+            echo "gate: the web.real.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+        fi
+        step "hosted app on the real-shaped store (reported)"
+        if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
+            pnpm -C web exec playwright test --project=hosted --no-deps; then
+            echo "gate: the web.hosted.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+        fi
+        step "switching machines in the UI (reported)"
+        if ! SILT="$PWD/target/perf/silt" SILT_BENCH_FIXTURES="${RUNNER_TEMP:+$RUNNER_TEMP/silt-bench}" \
+            pnpm -C web exec playwright test --project=machines --no-deps; then
+            echo "gate: the web.machines.* scenario didn't finish; it's reported only, so the gate goes on (ADR 0179)" >&2
+        fi
+    else
+        skip "the reported browser scenarios (web.real, web.hosted, web.machines), with SILT_GATE_SKIP_REPORTED=1"
     fi
 fi
 fi

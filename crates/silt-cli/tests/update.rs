@@ -41,6 +41,7 @@ struct Setup {
     clone: PathBuf,
     first: String,
     just: PathBuf,
+    branch: &'static str,
 }
 
 impl Setup {
@@ -69,7 +70,7 @@ impl Setup {
         silt_os::make_executable(&just).expect("chmod");
         let home = root.path().join("home");
         fs::create_dir_all(home.join("claude")).expect("dir");
-        Self { home, upstream, clone, first, just, _root: root }
+        Self { home, upstream, clone, first, just, branch: "main", _root: root }
     }
 
     fn silt(&self, args: &[&str], envs: &[(&str, &str)]) -> Command {
@@ -85,7 +86,7 @@ impl Setup {
             .env("COPILOT_HOME", self.home.join("copilot"))
             .env("SILT_BUILD_SOURCE", &self.clone)
             .env("SILT_BUILD_COMMIT", &self.first)
-            .env("SILT_BUILD_BRANCH", "main")
+            .env("SILT_BUILD_BRANCH", self.branch)
             .env("SILT_BUILD_CHANNEL", "dev")
             .env("SILT_UPDATE_JUST", &self.just)
             .env("SILT_ASK_AGENTS", "0")
@@ -120,6 +121,26 @@ impl Drop for Setup {
 
 fn text(output: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+}
+
+#[test]
+fn an_opted_in_branch_follows_its_own_upstream_and_leaves_main_alone() {
+    let setup = Setup::new();
+    git(&setup.upstream, &["switch", "-c", "published"]);
+    git(&setup.clone, &["fetch", "origin", "published"]);
+    git(&setup.clone, &["switch", "-c", "my/build"]);
+    git(&setup.clone, &["branch", "--set-upstream-to=origin/published"]);
+    git(&setup.upstream, &["commit", "--allow-empty", "-m", "personal fix"]);
+    let env = [("SILT_BUILD_BRANCH", "my/build")];
+    let disabled = setup.run(&["update", "--check"], &env);
+    assert!(text(&disabled).contains("updates are off"), "{}", text(&disabled));
+    git(&setup.clone, &["config", "branch.my/build.siltUpdate", "true"]);
+    let checked = setup.run(&["update", "--check"], &env);
+    assert!(text(&checked).contains("published is 3 commits ahead"), "{}", text(&checked));
+    let updated = setup.run(&["update"], &env);
+    assert!(updated.status.success(), "{}", text(&updated));
+    assert_eq!(git(&setup.clone, &["rev-parse", "HEAD"]), git(&setup.upstream, &["rev-parse", "HEAD"]));
+    assert_eq!(git(&setup.clone, &["rev-parse", "main"]).trim(), setup.first);
 }
 
 #[test]
@@ -197,6 +218,46 @@ impl Setup {
         let said = String::from_utf8_lossy(&output.stdout).into_owned();
         let (json, status) = said.rsplit_once('\n').expect("a status line");
         (status.to_owned(), serde_json::from_str(json).unwrap_or(serde_json::Value::Null))
+    }
+}
+
+#[test]
+fn settings_can_change_and_restore_the_update_source_without_retargeting_git() {
+    let setup = Setup::new();
+    git(&setup.clone, &["config", &format!("url.{}.insteadOf", setup.upstream.display()), "https://github.com/Urcra/silt.git"]);
+    let ready = |overridden: bool| {
+        common::eventually(|| {
+            let view = setup.web("GET", "/api/update").1;
+            view["checking"] == false && view["update_source"]["overridden"] == overridden
+        })
+    };
+    assert!(ready(false));
+    let target = serde_json::json!({"repository":"Urcra/silt", "branch":"main"});
+    let (status, body) = setup.web_with("POST", "/api/update/source", Some(target));
+    assert_eq!(status, "200", "{body}");
+    assert!(ready(true));
+    assert_eq!(setup.web("GET", "/api/update").1["update_source"]["repository"], "Urcra/silt");
+    let (status, body) = setup.web_with("POST", "/api/update/source", Some(serde_json::Value::Null));
+    assert_eq!(status, "200", "{body}");
+    assert!(ready(false));
+    assert_eq!(git(&setup.clone, &["rev-parse", "--abbrev-ref", "@{upstream}"]).trim(), "origin/main");
+}
+
+#[test]
+fn settings_can_opt_the_installed_branch_in_and_out() {
+    let mut setup = Setup::new();
+    setup.branch = "personal";
+    git(&setup.clone, &["switch", "-c", "personal", "--track", "origin/main"]);
+    assert!(common::eventually(|| setup.web("GET", "/api/update").1["checking"] == false));
+    for enabled in [true, false] {
+        let (status, body) = setup.web_with("POST", "/api/update/branch", Some(serde_json::json!({ "enabled": enabled })));
+        assert_eq!(status, "200", "{body}");
+        assert!(common::eventually(|| {
+            let view = setup.web("GET", "/api/update").1;
+            view["update_source"]["enabled"] == enabled && view["checking"] == false
+        }));
+        assert_eq!(git(&setup.clone, &["config", "--local", "branch.personal.siltUpdate"]).trim(), enabled.to_string());
+        assert_eq!(git(&setup.clone, &["rev-parse", "--abbrev-ref", "@{upstream}"]).trim(), "origin/main");
     }
 }
 

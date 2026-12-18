@@ -8,6 +8,7 @@ const NEW = 'f00ba12f00ba12f00ba12f00ba12f00ba12f00b'
 function view(changes: Partial<UpdateView> = {}): UpdateView {
   return {
     build: { version: '0.0.1', channel: 'dev', commit: OLD, branch: 'main', dirty: false, source: '/src/silt' },
+    update_source: null,
     availability: { kind: 'up_to_date' },
     checked_ms: 0,
     checking: false,
@@ -68,6 +69,7 @@ test('commits match by their prefix, and reasons and durations read plainly', ()
   expect(sameCommit(null, OLD)).toBe(false)
   expect(offReason({ kind: 'off_main', branch: 'feat/x' })).toBe('Its clone is on `feat/x`, not `main`.')
   expect(offReason({ kind: 'local_commits', count: 1 })).toContain('1 commit its')
+  expect(offReason({ kind: 'off_main', branch: 'main' }, 'personal')).toBe('Its clone is on `main`, not `personal`.')
   expect(took(2_000)).toBe('2s')
   expect(took(220_000)).toBe('3m 40s')
 })

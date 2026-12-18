@@ -271,7 +271,12 @@ takes_files: boolean | null,
 /**
  * The commands it offered when it last ran here.
  */
-commands: Array<AgentCommand>, };
+commands: Array<AgentCommand>, 
+/**
+ * What each of its accounts other than its `default` offered when it
+ * last ran here, by account (ADR 0230).
+ */
+accounts: { [key in string]: AccountOffer }, };
 
 export type AskView = { id: string, 
 /**
@@ -281,7 +286,12 @@ caller: string, caller_agent: string, caller_agent_id: string,
 /**
  * The thread the asked agent works in.
  */
-asked: string, agent: string, agent_name: string, model: string | null, effort: string | null, mode: AskMode, checkout: AskCheckout, title: string, prompt: string, state: AskState, 
+asked: string, agent: string, agent_name: string, 
+/**
+ * The account it runs on, where it's another than its agent's
+ * `default` (ADR 0230).
+ */
+account?: string | null, model: string | null, effort: string | null, mode: AskMode, checkout: AskCheckout, title: string, prompt: string, state: AskState, 
 /**
  * Its last message, once it ended.
  */
@@ -2871,7 +2881,12 @@ title: string | null,
 /**
  * Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).
  */
-labels: Array<[string, string]>, };
+labels: Array<[string, string]>, 
+/**
+ * The account the agent runs on (ADR 0230); its thread's session's for
+ * a thread, else picked by the workspace's rules and defaults.
+ */
+account: string | null, };
 
 export type ChatSettings = { 
 /**
@@ -3178,6 +3193,89 @@ org?: OrgPart | null,
  */
 left?: LeftOrg | null, };
 
+export type AccountsView = { accounts: Array<AccountView>, 
+/**
+ * The `default` of each agent with no other account, kept out of
+ * `accounts` so pickers offer it as the agent alone, and listed so
+ * Settings can say whether it's signed in.
+ */
+only_default: Array<AccountView>, 
+/**
+ * The agents an account can be added for, by rules key, with their
+ * names.
+ */
+agents: Array<[string, string]>, 
+/**
+ * Those of them whose accounts can only sign in with a key.
+ */
+key_only: Array<string>, 
+/**
+ * Why `accounts.json` can't be read, when it can't.
+ */
+error: string | null, };
+
+export type AccountOffer = { modes: AgentModes | null, settings: Array<AgentSetting>, };
+
+export type AccountView = { 
+/**
+ * Its agent, by rules key, and the agent's name.
+ */
+agent: string, agent_name: string, name: string, label: string, colour: Colour | null, 
+/**
+ * Its home here; for a `default`, wherever the agent's own variables
+ * point.
+ */
+home: string, 
+/**
+ * Whether Silt keeps its home, under its data.
+ */
+managed: boolean, 
+/**
+ * Whether it's signed in, where Silt can tell.
+ */
+signed_in: boolean | null, 
+/**
+ * Whether its agent's accounts keep their sign-ins apart: `yes`,
+ * `unchecked` or `no`.
+ */
+apart: string, 
+/**
+ * The workspaces it's the default in, and those whose rules refuse it.
+ */
+default_in: Array<string>, refused_in: Array<string>, 
+/**
+ * Where its key is, for one that signs in with a key: `keyring` or
+ * `command`.
+ */
+api_key: string | null, 
+/**
+ * The sign-in open for it, run without a thread.
+ */
+sign_in: SignInAsked | null, 
+/**
+ * It as `accounts.json` keeps it, to send back whole; none for a
+ * `default`. It holds no secret: a key in the keyring stays there.
+ */
+stored: Account | null, };
+
+export type Account = { agent: AgentKey, name: AccountName, label: string, colour?: Colour | null, 
+/**
+ * A folder the person named; Silt keeps one under its data when unset.
+ */
+home?: string | null, 
+/**
+ * Its model API key, when it signs in with one rather than in its home.
+ */
+api_key?: ApiKey | null, };
+
+export type Accounts = { accounts: Array<Account>, };
+
+export type Colour = "slate" | "olive" | "rust" | "honey";
+
+export type AccountName = string;
+
+export type ApiKey = { "kind": "keyring", variable?: string | null, } | { "kind": "command", command: string, variable?: string | null, };
+
 export type FolderRule = { 
 /**
  * A folder, `~/` for the home folder's.
@@ -3367,7 +3465,12 @@ export type ClaimAudit = { id: string, claim: string, source_ids: Array<string>,
 
 export type ReportDocument = { title: string, summary?: string | null, effort: Effort, duration_ms: number, lead_model?: string | null, verifier_model?: string | null, run_id?: string | null, plan_coverage?: Array<PlanCoverage>, sections: Array<ReportSection>, sources_used: Array<ReportSourceUsed>, sources_reviewed: Array<ReportSourceReviewed>, claims: Array<ClaimAudit>, };
 
-export type Judge = { "kind": "thread" } | { "kind": "agent", agent: string, model?: string | null, };
+export type Judge = { "kind": "thread" } | { "kind": "agent", agent: string, model?: string | null, 
+/**
+ * The account it judges on (ADR 0230); picked as an ask's is when
+ * unset.
+ */
+account?: AccountName | null, };
 
 export type OrgPlugin = { id: string, git: string, 
 /**
@@ -3415,6 +3518,11 @@ export type Defaults = { agent?: string | null, preset?: Preset | null, chats_pr
  * By agent id, as each agent's models and modes are its own.
  */
 agents?: { [key in string]: AgentDefaults }, 
+/**
+ * The account each agent starts on here, by the agent's rules key
+ * (ADR 0230); the steps of [`crate::Accounts::pick`] decide without one.
+ */
+accounts?: { [key in AgentKey]: AccountName }, 
 /**
  * The design system artifacts are styled with when the project names
  * none (ADR 0071).
@@ -3675,7 +3783,12 @@ export type ThreadSummary = { id: string, repo: string, title: string | null,
 /**
  * The command of the agent that recorded its latest session.
  */
-agent: string | null, created_ms: number, messages: number, edits: number, 
+agent: string | null, 
+/**
+ * The account that session runs on, where it's another than its
+ * agent's `default` (ADR 0230).
+ */
+account?: string | null, created_ms: number, messages: number, edits: number, 
 /**
  * Whether it records edits by other agents that worked in the same
  * clone, which a diff can leave out (ADR 0089).
@@ -3912,7 +4025,11 @@ export type LocalModels = {
 /**
  * The `llama-server` models run with, if one was found.
  */
-server: string | null, devices: Array<ModelDevice>, 
+server: string | null, 
+/**
+ * What that `llama-server` is.
+ */
+runtime: ModelRuntime | null, devices: Array<ModelDevice>, 
 /**
  * Bytes a model may use here: the devices', else the machine's memory.
  */
@@ -4047,6 +4164,44 @@ export type UsagePricesView = { snapshot: string, editable: boolean, bundled: { 
 
 export type ModelDevice = { name: string, description: string, total: number, free: number, };
 
+export type ModelRuntime = { 
+/**
+ * Such as `1.2.0-dev`, as `llama-server --version` says; builds before
+ * v1.2.0 say only their build.
+ */
+version: string | null, 
+/**
+ * Its build number, as its `bNNNNN` release is tagged.
+ */
+build: number | null, commit: string | null, 
+/**
+ * The release Silt fetched it from, such as `v1.2.0`.
+ */
+release: string | null, backend: ModelBackend, 
+/**
+ * Whether Silt fetched it, rather than it being the person's own.
+ */
+fetched: boolean, };
+
+export type ModelBackend = "cuda" | "vulkan" | "metal" | "rocm" | "sycl" | "cpu" | "other";
+
+export type ModelGpuContext = { "state": "measuring" } | { "state": "up_to", context: number, } | { "state": "too_big" } | { "state": "unknown" };
+
+export type ModelSettings = { model: string, 
+/**
+ * Tokens of context; none for llama.cpp to size it to the memory free
+ * when it loads.
+ */
+context: number | null, 
+/**
+ * `q8_0` or `f16`.
+ */
+kv_cache: string, sampling: ModelSampling, 
+/**
+ * Tokens its MTP layer drafts ahead, 1 to 16; none for off.
+ */
+draft: number | null, };
+
 export type LocalModel = { id: string, name: string, 
 /**
  * Where it came from: `owner/repo:file` or a file here.
@@ -4063,11 +4218,23 @@ chosen_context: number | null,
 /**
  * Its KV cache's type: `q8_0` or `f16`.
  */
-kv_cache: string, sampling: ModelSampling, fit: ModelFit, 
+kv_cache: string, sampling: ModelSampling, 
+/**
+ * Whether it has an MTP layer to draft tokens ahead with.
+ */
+mtp: boolean, 
+/**
+ * Tokens its MTP layer drafts ahead; none when off or without one.
+ */
+draft: number | null, fit: ModelFit, 
 /**
  * Where it runs, where llama.cpp said before it loaded.
  */
 placement: ModelPlacement | null, 
+/**
+ * The most context it keeps wholly on the GPU, with its KV cache's type.
+ */
+gpu_context: ModelGpuContext, 
 /**
  * The file `llama-server` loads.
  */
@@ -4081,7 +4248,11 @@ repo: string,
 /**
  * Downloads in the last month.
  */
-downloads: number, updated: string | null, };
+downloads: number, updated: string | null, 
+/**
+ * Whether it sees images too.
+ */
+vision: boolean, };
 
 export type ModelFiles = { repo: string, architecture: string | null, 
 /**
@@ -4113,7 +4284,11 @@ context: number, };
 
 export type ModelFit = "fits" | "tight" | "too_big";
 
-export type ModelSampling = { temperature: number | null, top_p: number | null, top_k: number | null, min_p: number | null, };
+export type ModelSampling = { temperature: number | null, top_p: number | null, top_k: number | null, min_p: number | null, 
+/**
+ * -2 to 2.
+ */
+presence_penalty: number | null, };
 
 export type ModelPlacement = "gpu" | "gpu_and_cpu" | "cpu";
 
@@ -4125,7 +4300,15 @@ total: number, };
 
 export type ModelFailure = { id: string, reason: string, };
 
-export type UpdateView = { build: BuildView, 
+export type Divergence = { ahead: number, behind: number, };
+
+export type UpdateSource = { 
+/**
+ * Only a verified GitHub owner/name. Never expose a remote URL or credentials.
+ */
+repository: string | null, branch: string | null, enabled: boolean, custom: boolean, overridden: boolean, divergence: Divergence | null, };
+
+export type UpdateView = { build: BuildView, update_source: UpdateSource | null, 
 /**
  * The last check's answer, until the first check ends.
  */

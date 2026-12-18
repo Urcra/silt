@@ -9,6 +9,7 @@ Run an agent CLI (claude, codex, qudiks, gemini, agy, opencode, copilot) with Si
 - `<AGENT>`
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt chat`
@@ -36,6 +37,7 @@ Run Claude Code with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt codex`
@@ -44,6 +46,7 @@ Run Codex with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt qudiks`
@@ -52,6 +55,7 @@ Run Qudiks, the Codex fork for GitHub Copilot and local endpoints, with Silt rec
 
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt gemini`
@@ -60,6 +64,7 @@ Run Gemini CLI with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt agy`
@@ -68,6 +73,7 @@ Run Antigravity CLI with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt opencode`
@@ -76,6 +82,7 @@ Run OpenCode with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt copilot`
@@ -84,6 +91,7 @@ Run GitHub Copilot CLI with Silt recording the session and every file edit
 
 - `--isolated`: Work in a managed checkout instead of the current one
 - `--computer`: Give the new thread computer use, when its workspace's rules allow it
+- `--account <ACCOUNT>`: Run on this account of the agent, such as `acme`; the workspace's default when unset
 - `<ARGS>`: Arguments passed on to the agent
 
 ## `silt track`
@@ -580,6 +588,8 @@ Set how a model runs; what isn't given stays as it is, and a loaded model restar
 - `--top-p <TOP_P>`: Top-p sampling, or `default`
 - `--top-k <TOP_K>`: Top-k sampling, or `default`
 - `--min-p <MIN_P>`: Min-p sampling, or `default`
+- `--presence-penalty <PRESENCE_PENALTY>`: Presence penalty, from -2 to 2, or `default`
+- `--draft <DRAFT>`: Tokens a model with an MTP layer drafts ahead for speculative decoding, 1 to 16, or `off`
 
 ### `silt model runtime`
 
@@ -640,7 +650,7 @@ Show or set the record limit: files over it are recorded by path and size, never
 Change a workspace's rules; those its org sets apply as well
 
 - `<WORKSPACE>`
-- `--agents <AGENTS>`: The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode), or `any`
+- `--agents <AGENTS>`: The agents allowed, comma-separated (claude, codex, qudiks, copilot, gemini, agy, opencode), each alone for all its accounts or as `agy:acme` for one, or `any`
 - `--custom-agents <CUSTOM_AGENTS>`: Whether agents from agents.json are allowed: on or off
 - `--max-preset <MAX_PRESET>`: The most an agent may do without asking: ask_for_everything, plan, ask_before_commands, auto, full_access, or `any`
 - `--max-preset-sandboxed <MAX_PRESET_SANDBOXED>`: The most an agent in Silt's sandbox may do without asking, or `same` for `--max-preset`'s
@@ -678,6 +688,14 @@ Set or unset a variable given to every agent started in a workspace, such as its
 
 - `<WORKSPACE>`
 - `<VARIABLE>`: `NAME=value` to set, or `NAME` with --unset
+- `--unset`
+
+### `silt workspace account`
+
+Set the account an agent starts on in a workspace, such as `agy:acme`, or with --unset leave it to the rules
+
+- `<WORKSPACE>`
+- `<ACCOUNT>`: `<agent>:<name>`, such as `agy:acme`; `<agent>` alone with --unset
 - `--unset`
 
 ### `silt workspace default`
@@ -719,6 +737,44 @@ Take a folder back from a thread's agents; they lose it when their turn ends
 
 - `<THREAD>`
 - `<PATH>`
+
+## `silt account`
+
+Agent accounts: an agent signed in more than once, such as your own Antigravity and your employer's, each in a home of its own
+
+### `silt account add`
+
+Add one: an agent's account by name, such as `agy:acme`, in a home Silt keeps unless `--home` names one. Every workspace may use it until its rules say otherwise
+
+- `<ACCOUNT>`: `<agent>:<name>`, such as `agy:acme` or `claude:acme`
+- `--label <LABEL>`: What the picker shows; its name when unset
+- `--colour <COLOUR>`: Its icon's colour: slate, olive, rust or honey; that of your other accounts by its name when unset
+- `--home <HOME>`: A folder you already have, such as `~/.config/work/claude`, instead of one Silt keeps
+- `--key`: It signs in with a model API key, read now from stdin and kept in the keyring
+- `--key-command <KEY_COMMAND>`: It signs in with the model API key this command prints as each run starts, such as `op read op://work/gemini/key`
+- `--key-variable <KEY_VARIABLE>`: The variable the agent reads the key from; the first it reads when unset, such as `GEMINI_API_KEY`
+
+### `silt account key`
+
+Keep a new model API key for an account that signs in with one, read from stdin
+
+- `<ACCOUNT>`: `<agent>:<name>`
+
+### `silt account list`
+
+List them, each with its home, where it's the default and whether it's signed in
+
+### `silt account remove`
+
+Remove one; its home, if Silt keeps it, stays on disk
+
+- `<ACCOUNT>`: `<agent>:<name>`
+
+### `silt account sign-in`
+
+Run the agent in the account's home, to sign it in there
+
+- `<ACCOUNT>`: `<agent>:<name>`
 
 ## `silt credential`
 

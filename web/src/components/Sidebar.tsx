@@ -36,7 +36,7 @@ import { ago, agoWithSuffix } from '../time'
 import { Button, Dot, type DotTone, Icon, type IconName, Kbd, Popover, SectionLabel, Skeleton, Spinner, cx } from '../ui'
 import { pillOf, useUpdate } from '../updates'
 import { useInWorkspace } from '../workspaceFilter'
-import { AgentMark } from './AgentMark'
+import { AccountMark, AgentMark } from './AgentMark'
 import { MachineChip, MachineInitial, MachineStripe } from './MachineMark'
 import { ThreadActions } from './RowActions'
 import { useRowActions } from './rowActions'
@@ -233,7 +233,7 @@ const ThreadItem = memo(function ThreadItem({
                 className="shrink-0 text-fg-3"
                 title={`${asked.agent_name}, asked by ${asked.caller_agent}`}
               >
-                <AgentMark agent={asked.agent} name={asked.agent_name} className="h-3 w-3" />
+                <AccountMark agent={asked.agent} account={asked.account} name={asked.agent_name} className="h-3 w-3" />
               </span>
               <span className={cx('truncate', unread(thread) && 'font-semibold')}>{title}</span>
             </span>
@@ -535,10 +535,27 @@ const STRIP = {
 /** The sidebar's word on an update (ADR 0100), above the machine: out, under way, waiting, done but for a relaunch, or failed. */
 function UpdateStrip() {
   const update = useUpdate()
-  const pill = pillOf(update.data)
+  const behind = update.data?.update_source?.divergence?.behind ?? 0
+  return (
+    <>
+      {behind > 0 && (
+        <Link
+          to="/settings/$section"
+          params={{ section: 'update' }}
+          className="rounded-md px-2 py-1 text-xs text-fg-2 hover:bg-surface-2"
+          title="Commits behind Urcra/silt main"
+        >
+          ↓ {behind} upstream
+        </Link>
+      )}
+      <InstallStrip pill={pillOf(update.data)} percent={update.data?.run?.percent ?? 0} />
+    </>
+  )
+}
+
+function InstallStrip({ pill, percent }: { pill: ReturnType<typeof pillOf>; percent: number }) {
   if (!pill) return null
   const { said, tone } = STRIP[pill.kind]
-  const percent = update.data?.run?.percent ?? 0
   const icon =
     pill.kind === 'running' ? (
       <Spinner />

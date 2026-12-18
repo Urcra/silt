@@ -29,7 +29,7 @@ pub enum Phase {
 impl Phase {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fetch => "Fast-forward main",
+            Self::Fetch => "Fast-forward branch",
             Self::WebDependencies => "Web dependencies",
             Self::WebBuild => "Build the web UI",
             Self::Cli => "Build silt",

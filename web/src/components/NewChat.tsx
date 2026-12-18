@@ -3,6 +3,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { checkedBySilt, nextPermission, ownModes, presetForOwnMode, startSettings, startingValue } from '../agentState'
 import { type AgentSetting, api, type Preset, type SandboxChoice } from '../api'
+import { offeredOn, pickAccount, useAccounts } from '../accounts'
 import { agentRefused, capOf, modeRefused, presetRefused, within } from '../rules'
 import { useWorkspace } from '../workspace'
 import { ATTACH, useAttachments } from '../attachments'
@@ -63,7 +64,13 @@ export function NewChat() {
     (chosenAgent && !agentRefused(workspace, chosenAgent) ? chosenAgent : undefined) ??
     agents.find((candidate) => !agentRefused(workspace, candidate.id))?.id ??
     ''
-  const seen = agents.find((candidate) => candidate.id === agent)
+  const accounts = useAccounts().data
+  const [chosenAccount, setAccount] = useState<string>()
+  const account = pickAccount(accounts, agent, workspace, chosenAccount)
+  const seen = offeredOn(
+    agents.find((candidate) => candidate.id === agent),
+    account,
+  )
   const agentName = seen?.name ?? ''
   const wanted: Preset = chosenPreset ?? workspace?.workspace.defaults.chats_preset ?? chatSettings.data?.preset ?? 'full_access'
   const sandboxed = sandbox ? sandbox.on : undefined
@@ -148,6 +155,7 @@ export function NewChat() {
           prompt: prompt.trim() ? prompt : null,
           attachments: attached,
           sandbox,
+          account: account ?? null,
         },
       )
       .then(
@@ -237,16 +245,20 @@ export function NewChat() {
                 {agents.length > 0 ? (
                   <AgentChip
                     value={agent}
+                    account={account}
+                    accounts={accounts}
                     agents={agents}
-                    onChange={(chosen) => {
+                    onChange={(chosen, name) => {
                       setAgent(chosen)
+                      setAccount(name)
+                      if (chosen === agent) return
                       setChosenSettings({})
                       if (chosenMode !== undefined) {
                         setChosenMode(undefined)
                         setChosenPreset(undefined)
                       }
                     }}
-                    refused={(id) => agentRefused(workspace, id)}
+                    refused={(id, name) => agentRefused(workspace, id, name)}
                   />
                 ) : choices.isPending ? (
                   <Skeleton className="h-6 w-20" />
@@ -269,7 +281,7 @@ export function NewChat() {
                   value={settingValue}
                   onSetting={(id, value) => setChosenSettings({ ...chosenSettings, [id]: value })}
                 />
-                {agent && <UsageRing agent={agent} />}
+                {agent && <UsageRing agent={agent} account={account} />}
               </>
             }
             voice={!hosted() && { workspace: workspaceId ?? undefined }}

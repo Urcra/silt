@@ -37,6 +37,9 @@ export interface SettingsSearch {
   /** An MCP server to add, by its name and its URL or command, opening Add a server with them. */
   add?: string
   target?: string
+  /** An agent account to add, by its agent's rules key and its name, opening Add an account with them (ADR 0230). */
+  agent?: string
+  account?: string
 }
 
 function settingsSearch(search: Record<string, unknown>): SettingsSearch {
@@ -46,6 +49,8 @@ function settingsSearch(search: Record<string, unknown>): SettingsSearch {
     ...(search.kind === 'extensions' ? { kind: 'extensions' as const } : {}),
     ...text('add'),
     ...text('target'),
+    ...text('agent'),
+    ...text('account'),
   }
 }
 
