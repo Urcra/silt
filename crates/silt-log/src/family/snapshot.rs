@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use silt_crdt::{CausalGraph, FileTree, InodeId};
-use silt_types::{BlobHash, DeltaId, ThreadId};
+use silt_crdt::{CausalGraph, FileTree, InodeId, Stamp};
+use silt_types::{BlobHash, CloudSessionId, DeltaId, DeviceId, Frontier, ThreadId};
 
 use super::{Family, FileState, Files, LazyMarks, Log, Marks, NewFile, ReadCovered, ReadFile, ReadMarks, ThreadState, Turns};
 use crate::delta::{Delta, SessionRef};
@@ -15,12 +15,18 @@ use crate::delta::{Delta, SessionRef};
 /// states, stored apart, and the rest (ADR 0116), with content held by
 /// reference to a blob or not recorded (ADR 0146), and the threads' marks
 /// after the rest (#654), and the comments' deltas after them (#802), with
-/// where each turn ended among the marks (#852), and the member of a
-/// multi-repo project each commit mark is of (ADR 0225).
-pub const SNAPSHOT_FORMAT: i64 = 11;
+/// where each turn ended among the marks (#852), the member of a
+/// multi-repo project each commit mark is of (ADR 0225), and threads'
+/// labels (ADR 0221).
+pub const SNAPSHOT_FORMAT: i64 = 12;
 
-/// [`SNAPSHOT_FORMAT`] before commit marks named their member, whose marks
-/// are found again from the log as [`BEFORE_TURN_ENDS`]'s are.
+/// [`SNAPSHOT_FORMAT`] before threads' labels. Builds with labels but not
+/// this format wrote it with them too, so it's read either way (#1017).
+const BEFORE_LABELS: i64 = 11;
+
+/// [`BEFORE_LABELS`] before commit marks named their member, whose marks
+/// are found again from the log as [`BEFORE_TURN_ENDS`]'s are. Read either
+/// way too: builds with labels wrote it with them before members came.
 const BEFORE_MEMBERS: i64 = 10;
 
 /// [`SNAPSHOT_FORMAT`] before the turns' ends, whose marks are found again
@@ -51,7 +57,14 @@ const FILES_WITHIN: i64 = 5;
 pub fn is_readable_format(format: i64) -> bool {
     matches!(
         format,
-        SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT | FILES_WITHIN
+        SNAPSHOT_FORMAT
+            | BEFORE_LABELS
+            | BEFORE_MEMBERS
+            | BEFORE_TURN_ENDS
+            | BEFORE_COMMENTS
+            | BEFORE_MARKS
+            | BEFORE_BLOB_TEXT
+            | FILES_WITHIN
     )
 }
 
@@ -82,7 +95,8 @@ pub struct TakenSnapshot {
 /// they're all there before reading it.
 pub fn snapshot_files(snapshot: &[u8], format: i64) -> Result<Vec<BlobHash>, SnapshotError> {
     match format {
-        SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT => {
+        SNAPSHOT_FORMAT | BEFORE_LABELS | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS
+        | BEFORE_BLOB_TEXT => {
             let (_, after) = framed(snapshot)?;
             let (index, _) = framed(after)?;
             let index: Vec<(InodeId, BlobHash)> = postcard::from_bytes(index)?;
@@ -132,6 +146,63 @@ struct Rest {
     log: Vec<Logged>,
 }
 
+/// [`Rest`] as formats before [`SNAPSHOT_FORMAT`] wrote it, its threads
+/// without labels: postcard names no fields, so a field a struct gains
+/// can't be read as defaulted from what was written without it.
+#[derive(Deserialize)]
+struct RestBeforeLabels {
+    graph: CausalGraph,
+    threads: BTreeMap<ThreadId, ThreadBeforeLabels>,
+    turns: HashMap<SessionRef, Turns>,
+    session_cwds: HashMap<SessionRef, String>,
+    log: Vec<Logged>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct ThreadBeforeLabels {
+    head: Frontier,
+    conversation: Vec<usize>,
+    title: Option<String>,
+    title_stamp: Option<Stamp>,
+    lease: Option<(DeviceId, u64)>,
+    forked_from: Option<ThreadId>,
+    fork_point: Option<Frontier>,
+    cloud: Option<CloudSessionId>,
+    merges: Vec<usize>,
+    page: Vec<usize>,
+}
+
+impl From<ThreadBeforeLabels> for ThreadState {
+    fn from(thread: ThreadBeforeLabels) -> Self {
+        Self {
+            head: thread.head,
+            conversation: thread.conversation,
+            title: thread.title,
+            title_stamp: thread.title_stamp,
+            labels: BTreeMap::new(),
+            lease: thread.lease,
+            forked_from: thread.forked_from,
+            fork_point: thread.fork_point,
+            cloud: thread.cloud,
+            merges: thread.merges,
+            page: thread.page,
+        }
+    }
+}
+
+impl From<RestBeforeLabels> for Rest {
+    fn from(rest: RestBeforeLabels) -> Self {
+        Self {
+            graph: rest.graph,
+            threads: rest.threads.into_iter().map(|(id, thread)| (id, thread.into())).collect(),
+            turns: rest.turns,
+            session_cwds: rest.session_cwds,
+            log: rest.log,
+        }
+    }
+}
+
 /// A snapshot, decoded.
 struct Read {
     tree: FileTree,
@@ -149,10 +220,15 @@ impl Read {
         let (files, rest) = framed(after)?;
         let files = match (format, read) {
             (
-                SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT,
+                SNAPSHOT_FORMAT | BEFORE_LABELS | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS
+                | BEFORE_BLOB_TEXT,
                 Some(read),
             ) => Part::Index(files, read),
-            (SNAPSHOT_FORMAT | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS | BEFORE_BLOB_TEXT, None) => {
+            (
+                SNAPSHOT_FORMAT | BEFORE_LABELS | BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS | BEFORE_MARKS
+                | BEFORE_BLOB_TEXT,
+                None,
+            ) => {
                 return Err(SnapshotError::Format(format));
             }
             (FILES_WITHIN, read) => Part::Within(files, read),
@@ -205,20 +281,33 @@ type DecodedRest = Decoded<(Rest, Option<Marks>)>;
 /// The rest, and the marks after it in a `format` that has them, with the
 /// comments' deltas after those in one that has them too.
 fn decode_rest(rest: &[u8], format: i64) -> DecodedRest {
-    let (rest, marks, comments) = match format {
-        SNAPSHOT_FORMAT => {
-            let (rest, after) = postcard::take_from_bytes(rest)?;
-            let (marks, after) = postcard::take_from_bytes::<Marks>(after)?;
-            (rest, marks, Some(postcard::from_bytes(after)?))
-        }
+    match format {
+        SNAPSHOT_FORMAT => decode_marked::<Rest>(rest, false),
+        // Read whole, to the end, either way: one read the wrong way rarely is.
+        BEFORE_LABELS => decode_marked::<RestBeforeLabels>(rest, true).or_else(|_| decode_marked::<Rest>(rest, true)),
         // Marks without the turns' ends or commits' members, found again with them.
-        BEFORE_MEMBERS | BEFORE_TURN_ENDS | BEFORE_COMMENTS => return Ok((postcard::take_from_bytes(rest)?.0, None)),
-        _ => return Ok((postcard::from_bytes(rest)?, None)),
-    };
-    let mut marks: Marks = marks;
-    marks.set_comments(comments);
+        BEFORE_MEMBERS => decode_unmarked::<RestBeforeLabels>(rest).or_else(|_| decode_unmarked::<Rest>(rest)),
+        BEFORE_TURN_ENDS | BEFORE_COMMENTS => decode_unmarked::<RestBeforeLabels>(rest),
+        _ => Ok((postcard::from_bytes::<RestBeforeLabels>(rest)?.into(), None)),
+    }
+}
+
+/// The rest, then its marks and the comments' deltas, which `whole` asks
+/// to end the encoding.
+fn decode_marked<R: serde::de::DeserializeOwned + Into<Rest>>(rest: &[u8], whole: bool) -> DecodedRest {
+    let (rest, after) = postcard::take_from_bytes::<R>(rest)?;
+    let (mut marks, after) = postcard::take_from_bytes::<Marks>(after)?;
+    let (comments, left) = postcard::take_from_bytes(after)?;
+    if whole && !left.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    marks.set_comments(Some(comments));
     marks.shrink_to_fit();
-    Ok((rest, Some(marks)))
+    Ok((rest.into(), Some(marks)))
+}
+
+fn decode_unmarked<R: serde::de::DeserializeOwned + Into<Rest>>(rest: &[u8]) -> DecodedRest {
+    Ok((postcard::take_from_bytes::<R>(rest)?.0.into(), None))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -599,7 +688,8 @@ mod tests {
 
         let comments = postcard::to_allocvec(&Vec::<Delta>::new()).expect("encodes").len();
         let without = postcard::to_allocvec(family.marks()).expect("encodes").len() + comments;
-        let before = &snapshot[..snapshot.len() - without];
+        let older = before_labels(&snapshot);
+        let before = &older[..older.len() - without];
         let covered = stored.clone();
         let refused =
             Family::from_snapshot_unread(before, BEFORE_MARKS, 2, last, Box::new(move || covered.clone()), Some(files.reader()));
@@ -664,7 +754,8 @@ mod tests {
 
         let kept: Vec<Delta> = stored.iter().filter(|delta| matches!(delta.op, Op::Comment(_))).cloned().collect();
         let without = postcard::to_allocvec(&kept).expect("encodes").len();
-        let before = &snapshot[..snapshot.len() - without];
+        let older = before_labels(&snapshot);
+        let before = &older[..older.len() - without];
         let older_rest = &before[*snapshot_cuts(before).last().expect("cut")..];
         assert_eq!(Family::snapshot_comments(older_rest, BEFORE_COMMENTS).expect("decodes"), None, "not kept then");
         // Its marks lack the turns' ends too: they're found again from the
@@ -1017,5 +1108,77 @@ mod tests {
         let restored = Family::from_snapshot(&snapshot, SNAPSHOT_FORMAT, &mut stored, Some(files.reader())).expect("matches");
         assert_eq!(restored.commit_marks(), family.commit_marks(), "the member is kept");
         assert!(is_readable_format(BEFORE_MEMBERS), "an older snapshot still reads, its marks found again from the log");
+    }
+
+    /// `snapshot` as a build before labels wrote it: its threads without
+    /// them, and its marks and comments after them as they were.
+    fn before_labels(snapshot: &[u8]) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Written {
+            graph: CausalGraph,
+            threads: BTreeMap<ThreadId, ThreadBeforeLabels>,
+            turns: HashMap<SessionRef, Turns>,
+            session_cwds: HashMap<SessionRef, String>,
+            log: Vec<Logged>,
+        }
+        let (tree, after) = framed(snapshot).expect("framed");
+        let (index, rest) = framed(after).expect("framed");
+        let (rest, marked) = postcard::take_from_bytes::<Rest>(rest).expect("decodes");
+        let threads = rest
+            .threads
+            .into_iter()
+            .map(|(id, thread)| {
+                let old = ThreadBeforeLabels {
+                    head: thread.head,
+                    conversation: thread.conversation,
+                    title: thread.title,
+                    title_stamp: thread.title_stamp,
+                    lease: thread.lease,
+                    forked_from: thread.forked_from,
+                    fork_point: thread.fork_point,
+                    cloud: thread.cloud,
+                    merges: thread.merges,
+                    page: thread.page,
+                };
+                (id, old)
+            })
+            .collect();
+        let written = Written { graph: rest.graph, threads, turns: rest.turns, session_cwds: rest.session_cwds, log: rest.log };
+        let mut encoded = Vec::new();
+        for part in [tree, index] {
+            encoded.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            encoded.extend_from_slice(part);
+        }
+        let mut encoded = postcard::to_extend(&written, encoded).expect("encodes");
+        encoded.extend_from_slice(marked);
+        encoded
+    }
+
+    #[test]
+    fn a_snapshot_from_before_labels_reads_in_the_formats_written_both_with_and_without_them() {
+        let files = MemoryFiles::default();
+        let mut plain = Family::new();
+        let plain_stored = vec![say(&mut plain, "hello"), say(&mut plain, "again")];
+        let unlabelled = before_labels(&take(&mut plain, &files));
+        let mut labelled = Family::new();
+        let labelled_stored = vec![
+            say(&mut labelled, "hello"),
+            write(&mut labelled, Op::Conv(ConvOp::Label { key: "team".into(), value: Some("core".into()) })),
+        ];
+        let with_labels = take(&mut labelled, &files);
+        let cases = [
+            (&unlabelled, BEFORE_LABELS, &plain, &plain_stored),
+            (&unlabelled, BEFORE_MEMBERS, &plain, &plain_stored),
+            (&with_labels, BEFORE_LABELS, &labelled, &labelled_stored),
+            (&with_labels, BEFORE_MEMBERS, &labelled, &labelled_stored),
+        ];
+        for (snapshot, format, family, stored) in cases {
+            let restored = Family::from_snapshot(snapshot, format, &mut stored.clone(), Some(files.reader())).expect("reads");
+            let (thread, kept) = (restored.thread(THREAD).expect("thread"), family.thread(THREAD).expect("thread"));
+            assert_eq!(thread.head(), kept.head(), "format {format}");
+            assert_eq!(thread.labels(), kept.labels(), "format {format}");
+            assert_eq!(restored.history(THREAD).len(), family.history(THREAD).len(), "format {format}");
+        }
+        assert!(Family::from_snapshot(&unlabelled, SNAPSHOT_FORMAT, &mut plain_stored.clone(), Some(files.reader())).is_err());
     }
 }
