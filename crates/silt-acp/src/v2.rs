@@ -676,18 +676,14 @@ impl Reading {
                 self.working = false;
                 self.said.clear();
                 let mut events = Vec::new();
-                if let Some(usage) = idle.usage {
-                    let cache_read = usage.cached_read_tokens.unwrap_or(0);
-                    let cache_write = usage.cached_write_tokens.unwrap_or(0);
-                    let reasoning = usage.thought_tokens.unwrap_or(0);
-                    events.push(Event::TurnUsage {
-                        input: usage.input_tokens,
-                        output: usage.output_tokens.max(reasoning),
-                        cache_read,
-                        cache_write,
-                        reasoning,
-                    });
-                }
+                let counts = idle.usage.as_deref().map(|usage| crate::turn_usage::Counts {
+                    input: usage.input_tokens,
+                    output: usage.output_tokens,
+                    cache_read: usage.cached_read_tokens,
+                    cache_write: usage.cached_write_tokens,
+                    reasoning: usage.thought_tokens,
+                });
+                events.extend(crate::turn_usage::event(counts, idle.meta.as_ref()));
                 if let Some(v2::StopReason::Error(stopped)) = &idle.stop_reason
                     && stopped.error.as_deref().is_some_and(crate::sign_in::needed)
                 {
@@ -1050,9 +1046,22 @@ mod tests {
         assert!(matches!(
             &ended[..],
             [
-                Event::TurnUsage { input: 6, output: 217, cache_read: 0, cache_write: 0, reasoning: 0 },
+                Event::TurnUsage { input: 6, output: 217, cache_read: 0, cache_write: 0, reasoning: 0, by_model },
                 Event::TurnEnded { reason: StopReason::EndTurn }
-            ]
+            ] if by_model.is_empty()
+        ));
+
+        read(&mut reading, &s, serde_json::json!({"sessionUpdate": "state_update", "state": "running"}));
+        let ended = read(
+            &mut reading,
+            &s,
+            serde_json::json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn",
+                "_meta": {"quota": {"model_usage": [{"model": "claude-opus-5-5", "token_count": {"totalTokens": 1_110, "inputTokens": 10, "cachedInputTokens": 1_000, "outputTokens": 100}}]}}}),
+        );
+        assert!(matches!(
+            &ended[..],
+            [Event::TurnUsage { input: 10, cache_read: 1_000, output: 100, by_model, .. }, Event::TurnEnded { .. }]
+                if by_model.len() == 1 && by_model[0].model == "claude-opus-5-5"
         ));
 
         assert!(matches!(

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 const RAW_PRICES: &str = include_str!("prices.json");
 const TOKENS_PER_MILLION: f64 = 1_000_000.0;
-const HIGH_CONTEXT_THRESHOLD: u64 = 200_000;
+const DEFAULT_LONG_CONTEXT_FROM: u64 = 200_000;
 
 /// Token counts for one usage record (or rolled-up total).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,16 +74,21 @@ pub struct ModelPrice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h: Option<f64>,
     pub output: f64,
+    /// Prompt size, in tokens, past which the `*_long_context` rates apply;
+    /// 200K when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_above_200k: Option<f64>,
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub long_context_from: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read_above_200k: Option<f64>,
+    pub input_long_context: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_above_200k: Option<f64>,
+    pub cache_read_long_context: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_1h_above_200k: Option<f64>,
+    pub cache_write_long_context: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_above_200k: Option<f64>,
+    pub cache_write_1h_long_context: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_long_context: Option<f64>,
 }
 
 /// User-defined USD per 1M rates for a model.
@@ -106,11 +111,12 @@ impl From<&PriceOverride> for ModelPrice {
             cache_write: o.cache_write.map(|v| v.max(0.0)),
             cache_write_1h: None,
             output: o.output.max(0.0),
-            input_above_200k: None,
-            cache_read_above_200k: None,
-            cache_write_above_200k: None,
-            cache_write_1h_above_200k: None,
-            output_above_200k: None,
+            long_context_from: None,
+            input_long_context: None,
+            cache_read_long_context: None,
+            cache_write_long_context: None,
+            cache_write_1h_long_context: None,
+            output_long_context: None,
         }
     }
 }
@@ -130,6 +136,8 @@ pub struct PriceOverrides {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum CostSource {
     Bundled,
+    /// The price list the daemon fetched, newer than the bundled one.
+    Fetched,
     Override,
     Reported,
     Local,
@@ -174,11 +182,13 @@ fn bundled_snapshot() -> &'static BundledSnapshot {
     SNAPSHOT.get_or_init(|| serde_json::from_str(RAW_PRICES).expect("bundled prices.json is valid"))
 }
 
-/// Price lookup combining the bundled offline table with user overrides and aliases.
+/// Price lookup combining the bundled offline table, a fetched price list
+/// where there is one, and user overrides and aliases, which win.
 #[derive(Debug, Clone)]
 pub struct PriceBook {
     snapshot: String,
     bundled: BTreeMap<String, ModelPrice>,
+    fetched: BTreeMap<String, ModelPrice>,
     overrides: PriceOverrides,
 }
 
@@ -191,7 +201,15 @@ impl Default for PriceBook {
 impl PriceBook {
     pub fn new(overrides: PriceOverrides) -> Self {
         let bundled = bundled_snapshot();
-        Self { snapshot: bundled.snapshot.clone(), bundled: bundled.models.clone(), overrides }
+        Self { snapshot: bundled.snapshot.clone(), bundled: bundled.models.clone(), fetched: BTreeMap::new(), overrides }
+    }
+
+    /// Prices models from `fetched` ([`crate::catalog::from_litellm`])
+    /// before the bundled table.
+    #[must_use]
+    pub fn with_fetched(mut self, fetched: BTreeMap<String, ModelPrice>) -> Self {
+        self.fetched = fetched;
+        self
     }
 
     pub fn snapshot(&self) -> &str {
@@ -206,7 +224,7 @@ impl PriceBook {
         &self.overrides
     }
 
-    /// Resolves a model identifier to its price and source (`Override` or `Bundled`).
+    /// Resolves a model identifier to its price, where that came from, and the key it was found under.
     pub fn lookup(&self, raw_model: &str) -> Option<(ModelPrice, CostSource, String)> {
         let mut current = normalize_model_key(raw_model);
         if current.is_empty() {
@@ -236,6 +254,9 @@ impl PriceBook {
             return Some((ModelPrice::from(o), CostSource::Override, raw_model.to_owned()));
         }
         for candidate in candidate_keys(&current) {
+            if let Some(price) = self.fetched.get(&candidate) {
+                return Some((price.clone(), CostSource::Fetched, candidate));
+            }
             if let Some(price) = self.bundled.get(&candidate) {
                 return Some((price.clone(), CostSource::Bundled, candidate));
             }
@@ -249,24 +270,24 @@ impl PriceBook {
             return PricedUsage { cost: CostBreakdown::default(), cache_savings_usd: 0.0, source: CostSource::Local };
         }
         if let Some((price, source, _)) = model.and_then(|m| self.lookup(m)) {
-            let above_200k = tokens.prompt_total() > HIGH_CONTEXT_THRESHOLD;
-            let input_rate = if above_200k { price.input_above_200k.unwrap_or(price.input) } else { price.input };
-            let output_rate = if above_200k { price.output_above_200k.unwrap_or(price.output) } else { price.output };
-            let cache_read_rate = if above_200k {
-                price.cache_read_above_200k.or(price.cache_read).unwrap_or(input_rate)
+            let long = tokens.prompt_total() > price.long_context_from.unwrap_or(DEFAULT_LONG_CONTEXT_FROM);
+            let input_rate = if long { price.input_long_context.unwrap_or(price.input) } else { price.input };
+            let output_rate = if long { price.output_long_context.unwrap_or(price.output) } else { price.output };
+            let cache_read_rate = if long {
+                price.cache_read_long_context.or(price.cache_read).unwrap_or(input_rate)
             } else {
                 price.cache_read.unwrap_or(input_rate)
             };
-            let cache_write_5m_rate = if above_200k {
-                price.cache_write_above_200k.or(price.cache_write).unwrap_or(input_rate)
+            let cache_write_5m_rate = if long {
+                price.cache_write_long_context.or(price.cache_write).unwrap_or(input_rate)
             } else {
                 price.cache_write.unwrap_or(input_rate)
             };
-            let cache_write_1h_rate = if above_200k {
+            let cache_write_1h_rate = if long {
                 price
-                    .cache_write_1h_above_200k
+                    .cache_write_1h_long_context
                     .or(price.cache_write_1h)
-                    .or(price.cache_write_above_200k)
+                    .or(price.cache_write_long_context)
                     .or(price.cache_write)
                     .unwrap_or(input_rate)
             } else {
@@ -347,7 +368,21 @@ pub fn normalize_model_key(raw: &str) -> String {
     if let Some(stripped) = s.strip_suffix("-v1").or_else(|| s.strip_suffix("-v2")) {
         s = stripped.to_owned();
     }
-    s.trim().to_owned()
+    s = without_slash_part(&s).to_owned();
+    // Agents' model pickers name models as people read them, `Gemini 4 Neon`,
+    // and Claude's without its family, `Opus 5.5`.
+    let s = s.split_whitespace().collect::<Vec<_>>().join("-");
+    let names_claude_tier = ["opus-", "sonnet-", "haiku-", "fable-", "mythos-"].iter().any(|tier| s.starts_with(tier));
+    if names_claude_tier { format!("claude-{s}") } else { s }
+}
+
+/// The model in `provider/model` or `model/effort`, as routers and Codex
+/// write them.
+fn without_slash_part(s: &str) -> &str {
+    let Some((head, tail)) = s.split_once('/') else {
+        return s;
+    };
+    if ["minimal", "none", "low", "medium", "high", "xhigh", "max"].contains(&tail) { head } else { tail }
 }
 
 /// Generates progressively generalized lookup keys for a normalized model name.

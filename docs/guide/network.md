@@ -7,6 +7,7 @@ Turn on **Offline** in Settings › Network, or set `SILT_OFFLINE=1` in the daem
 - it checks for no updates, for Silt or for its plugins;
 - it asks no provider for plan usage, so the message box shows only what the agent recorded on this machine;
 - it lists the agents built into Silt, without fetching the registry;
+- Usage prices models with the prices built into Silt, the last list it fetched, and your own;
 - artifacts get only the libraries and fonts Silt already kept, so a page you opened before still works, and a new one renders without what's missing.
 
 What you ask for still happens: downloading a model, installing a plugin or an agent, or **Check now** on the Updates page.
@@ -36,6 +37,9 @@ The sign-in goes only to the provider it belongs to, and the answer stays on thi
 
 ## The agent registry
 The agents Silt can start from the web UI, and the version each runs at, come from a copy of the ACP registry built into Silt: the agents Silt checked, at the versions it checked. The public registry, fetched from `cdn.agentclientprotocol.com` at most once a day, adds only the agents that copy doesn't have, marked **Not checked by Silt yet**; a newer version of an agent Silt checked waits until Silt checks it. With **Agent registry** off in Settings › Network, only the built-in copy is used.
+
+## Model prices
+Usage estimates what tokens would cost at each model's API prices. Silt is built with a price table, and fetches LiteLLM's public price list (`model_prices_and_context_window.json` from `raw.githubusercontent.com`) at most once a day when Usage opens, so models released since Silt was built are priced too. The request carries nothing about you or your usage, and the list is kept in `model-prices.json` in Silt's data folder. The prices you set in Usage › Prices come before both. With **Model prices** off in Settings › Network, only the built-in table and your own prices are used.
 
 ## Artifacts' libraries and fonts
 An agent's page can load libraries and fonts from a few CDNs: `cdnjs.cloudflare.com`, `cdn.jsdelivr.net`, `unpkg.com`, `cdn.tailwindcss.com`, `code.jquery.com`, and Google Fonts (`fonts.googleapis.com` and `fonts.gstatic.com`).
