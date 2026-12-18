@@ -535,10 +535,27 @@ const STRIP = {
 /** The sidebar's word on an update (ADR 0100), above the machine: out, under way, waiting, done but for a relaunch, or failed. */
 function UpdateStrip() {
   const update = useUpdate()
-  const pill = pillOf(update.data)
+  const behind = update.data?.update_source?.divergence?.behind ?? 0
+  return (
+    <>
+      {behind > 0 && (
+        <Link
+          to="/settings/$section"
+          params={{ section: 'update' }}
+          className="rounded-md px-2 py-1 text-xs text-fg-2 hover:bg-surface-2"
+          title="Commits behind Urcra/silt main"
+        >
+          ↓ {behind} upstream
+        </Link>
+      )}
+      <InstallStrip pill={pillOf(update.data)} percent={update.data?.run?.percent ?? 0} />
+    </>
+  )
+}
+
+function InstallStrip({ pill, percent }: { pill: ReturnType<typeof pillOf>; percent: number }) {
   if (!pill) return null
   const { said, tone } = STRIP[pill.kind]
-  const percent = update.data?.run?.percent ?? 0
   const icon =
     pill.kind === 'running' ? (
       <Spinner />

@@ -30,7 +30,7 @@ The machine menu at the bottom of the sidebar lists the machines the app knows: 
 On Linux, files copied in a file manager and pasted into the composer, or dragged onto it, are attached as if picked with **+**. The app hands each file to the page once, and only right after you pasted or dropped it.
 
 ## Updates
-The app says when a newer build is out, in the sidebar and in Settings › Updates. A nightly build links to the new nightly's downloads; a build of your own clone updates itself, and the app asks to relaunch only when its own code changed ([Install and update](install.md#updating)). Installing a newer nightly in place, from the app, comes later.
+The app says when a newer build is out, in the sidebar and in Settings › Updates. A nightly build links to the new nightly's downloads; a build of your own clone updates itself, and the app asks to relaunch when its code or the web interface changed ([Install and update](install.md#updating)). Installing a newer nightly in place, from the app, comes later.
 
 ## Not yet
 A tray icon with what needs you, native notifications, and signed packages that update themselves are planned in the [desktop app milestone](https://github.com/Urcra/silt/milestone/2). Until then, the hosted app and phones carry [notifications](hosted-app-and-phones.md).

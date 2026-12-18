@@ -1,5 +1,5 @@
 //! Which build this is, whether a newer one is out, and the update that
-//! installs it (ADR 0100, ADR 0129): a dev build pulls its clone's `main` and
+//! installs it (ADR 0100, ADR 0129): a dev build pulls its tracked branch and
 //! runs `just update` there; a nightly one learns of newer nightlies, and a
 //! stable one of newer releases.
 
@@ -19,6 +19,7 @@ pub use run::{Outcome, Phase, RunState, RunView, StepStatus, StepView};
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct UpdateView {
     pub build: BuildView,
+    pub update_source: Option<check::UpdateSource>,
     /// The last check's answer, until the first check ends.
     pub availability: Option<Availability>,
     #[cfg_attr(feature = "ts", ts(type = "number | null"))]
