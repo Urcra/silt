@@ -411,7 +411,10 @@ fn own_config(
     home: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<OwnConfig>, CoreError> {
-    let Some((variable, folder)) = crate::sandbox_sign_ins::folder(data_dir, agent) else { return Ok(None) };
+    let account = lookup(crate::accounts::ACCOUNT_VARIABLE);
+    let Some((variable, folder)) = crate::sandbox_sign_ins::folder(data_dir, agent, account.as_deref()) else {
+        return Ok(None);
+    };
     let Some(person) = agent.homes(home, lookup).into_iter().find(|dir| dir.extension().is_none()) else { return Ok(None) };
     crate::sandbox_sign_ins::prepare(&folder, &person)?;
     let sign_in = crate::sandbox_sign_ins::sign_in_file(agent, &folder, home);
@@ -1366,6 +1369,7 @@ mod tests {
         assert!(again.is_empty(), "a placeholder is no key");
     }
 
+    #[cfg(unix)]
     #[test]
     fn under_seatbelt_the_gateway_is_on_the_loopback_behind_a_password() {
         let data = tempfile::tempdir().unwrap();

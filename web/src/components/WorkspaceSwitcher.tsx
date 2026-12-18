@@ -2,7 +2,8 @@ import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { type ReactNode, useState } from 'react'
 import { api } from '../api'
-import { KNOWN_AGENTS, PRESET_LABELS, serverLine } from '../rules'
+import { PRESET_LABELS, entryName, serverLine, splitEntry } from '../rules'
+import { findAccount, useAccounts } from '../accounts'
 import { presetOf } from '../agentState'
 import { AgentMark } from './AgentMark'
 import { useNow } from '../now'
@@ -420,12 +421,17 @@ export function WorkspaceSwitcher() {
 
 /** The agents a workspace allows, as their marks: five at most, else four and how many more. */
 function AllowedMarks({ agents }: { agents: string[] }) {
-  const names = agents.map((key) => KNOWN_AGENTS.find((agent) => agent.key === key)?.name ?? key)
+  const accounts = useAccounts().data
+  const names = agents.map((entry) => entryName(entry, (agent, name) => findAccount(accounts, agent, name)?.label))
   const shown = agents.length > 5 ? agents.slice(0, 4) : agents
   const said = agents.length === 0 ? 'no agent' : `${names.join(', ')} only`
+  const mark = (entry: string) => {
+    const { agent, account } = splitEntry(entry)
+    return <AgentMark key={entry} agent={agent} colour={findAccount(accounts, agent, account)?.colour} className="h-3 w-3" />
+  }
   return (
     <span role="img" aria-label={said} title={said} className="inline-flex h-4 items-center gap-[3px]">
-      {agents.length === 0 ? 'no agent' : shown.map((key) => <AgentMark key={key} agent={key} className="h-3 w-3" />)}
+      {agents.length === 0 ? 'no agent' : shown.map(mark)}
       {agents.length > shown.length && (
         <span className="pl-px font-mono text-2xs text-fg-2">+{agents.length - shown.length}</span>
       )}

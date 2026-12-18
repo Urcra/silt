@@ -235,6 +235,7 @@ impl Core {
         let judge = self.rules(&workspace).judge(chosen.as_ref(), workspace.defaults.auto_judge.as_ref());
         let run = self.acp.get(&thread).ok_or_else(|| CoreError::Invalid("the agent isn't running".into()))?;
         let own = (run.info.clone(), run.model().map(|(id, _)| id));
+        let (own_account, own_id) = (run.account.clone(), run.info.id.clone());
         let (agent, model) = judge.agent_for(&own.0.id, own.1.as_deref());
         let (agent, model) = (agent.to_owned(), model.map(str::to_owned));
         let other = std::iter::once(registry::local_agent(&crate::acp::silt_exe()))
@@ -251,11 +252,13 @@ impl Core {
             }
         };
         let name = self.judge_name(&info, model.as_deref());
+        let account = self.judge_account(&workspace, &judge, &info.id, &own_id, &own_account);
+        let account_env = self.account_env(&info.id, &account).unwrap_or_default();
         let run = self.acp.get(&thread).expect("checked above");
         let mut start = Start {
             program: String::new(),
             args: Vec::new(),
-            env: workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect(),
+            env: workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).chain(account_env).collect(),
             cwd: run.checkout.clone(),
             mcp: None,
             computer: None,
@@ -282,13 +285,48 @@ impl Core {
         Ok((JudgeStart { info, model, start, sandbox, prompt: String::new() }, name))
     }
 
+    /// The account the judge runs on (ADR 0230): the thread's own when its
+    /// own agent judges; else the one the judge names, else the one named
+    /// as the thread's, else as any start picks one, else its `default`.
+    fn judge_account(
+        &self,
+        workspace: &silt_workspace::Workspace,
+        judge: &Judge,
+        judging: &str,
+        own: &str,
+        own_account: &silt_workspace::AccountName,
+    ) -> silt_workspace::AccountName {
+        let named = match judge {
+            Judge::Agent { account, .. } => account.as_ref(),
+            Judge::Thread => None,
+        };
+        if judging == own && named.is_none() {
+            return own_account.clone();
+        }
+        let key = silt_workspace::agent_key(judging);
+        let policy = self.effective_policy(workspace);
+        let pick = silt_workspace::Pick {
+            named,
+            caller: Some(own_account),
+            workspace_default: workspace.defaults.accounts.get(&key.agent()),
+        };
+        self.accounts()
+            .unwrap_or_default()
+            .pick(&key.agent(), pick, |name| crate::accounts::allowed(&policy, &key, name))
+            .unwrap_or_else(|_| silt_workspace::AccountName::default_account())
+    }
+
     /// Whether the workspace lets `info`'s agent run, and so judge.
     fn judge_allowed(&self, workspace: &silt_workspace::Workspace, info: &AgentInfo) -> bool {
         let custom = registry::custom(&self.data_dir).iter().any(|own| own.id == info.id);
         let choice = if custom {
             silt_workspace::AgentChoice::Custom { name: info.name.clone() }
         } else {
-            silt_workspace::AgentChoice::Known { key: silt_workspace::agent_key(&info.id), name: info.name.clone() }
+            silt_workspace::AgentChoice::Known {
+                key: silt_workspace::agent_key(&info.id),
+                name: info.name.clone(),
+                account: None,
+            }
         };
         let support = if self.effective_policy(workspace).silt_sandbox {
             silt_workspace::SandboxSupport::Isolate
@@ -514,7 +552,7 @@ impl Core {
                 let model = own.1.map(|(_, name)| name);
                 model.map_or_else(|| own.0.name.clone(), |model| format!("{} on {model}", own.0.name))
             }
-            Judge::Agent { agent, model } => {
+            Judge::Agent { agent, model, .. } => {
                 let info = registry::all(&self.data_dir).into_iter().find(|info| info.id == *agent);
                 match info {
                     Some(info) => self.judge_name(&info, model.as_deref()),

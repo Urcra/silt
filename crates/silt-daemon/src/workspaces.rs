@@ -443,17 +443,47 @@ impl Core {
     }
 
     /// Tells the agent adapters which agent homes each workspace's folders
-    /// use, so sessions there are found where their agent keeps them.
+    /// use, so sessions there are found where their agent keeps them: those
+    /// its variables set, and its default accounts' (ADR 0230). Every
+    /// account's home is shared too, wherever it's used.
     pub(crate) fn share_workspace_homes(&self) {
         let all = self.workspaces();
+        let accounts = self.accounts().unwrap_or_default();
+        let account_homes = |workspace: &Workspace| -> Vec<(String, PathBuf)> {
+            workspace
+                .defaults
+                .accounts
+                .iter()
+                .filter_map(|(key, name)| {
+                    let account = accounts.get(&key.agent(), name)?;
+                    let agent = crate::accounts::adapter(key)?;
+                    Some(agent.account_env(&crate::accounts::home(&self.data_dir, account)))
+                })
+                .flatten()
+                .map(|(variable, home)| (variable.to_owned(), home))
+                .collect()
+        };
         let homes_of = |workspace: &Workspace| -> Vec<(String, PathBuf)> {
             workspace
                 .env
                 .iter()
                 .filter(|(name, _)| silt_agents::HOME_VARIABLES.contains(&name.as_str()) && name.as_str() != "HOME")
                 .map(|(name, value)| (name.clone(), PathBuf::from(value)))
+                .chain(account_homes(workspace))
                 .collect()
         };
+        silt_agents::set_account_homes(
+            accounts
+                .accounts
+                .iter()
+                .filter_map(|account| {
+                    let agent = crate::accounts::adapter(&account.agent)?;
+                    Some(agent.account_env(&crate::accounts::home(&self.data_dir, account)))
+                })
+                .flatten()
+                .map(|(variable, home)| (variable.to_owned(), home))
+                .collect(),
+        );
         let mut homes = Vec::new();
         for workspace in &all.workspaces {
             for rule in &workspace.rules {
@@ -835,7 +865,8 @@ impl Core {
         mode: Option<&str>,
         on_local_model: bool,
         sandbox: Option<SandboxChoice>,
-    ) -> Result<(Option<Preset>, Option<silt_workspace::Reach>), CoreError> {
+        named: Option<&silt_workspace::AccountName>,
+    ) -> Result<(Option<Preset>, Option<silt_workspace::Reach>, silt_workspace::AccountName), CoreError> {
         let workspace = &choosing(workspace, sandbox);
         let rules = self.rules(workspace);
         let policy = rules.effective();
@@ -843,10 +874,16 @@ impl Core {
         rules.check_silt_sandbox(crate::sandbox::unavailable(policy.backend.unwrap_or_default())).map_err(refused)?;
         let ours = policy.silt_sandbox;
         let custom = silt_acp::registry::custom(&self.data_dir).iter().any(|own| own.id == agent.id);
+        let key = silt_workspace::agent_key(&agent.id);
+        let account = if custom {
+            silt_workspace::AccountName::default_account()
+        } else {
+            crate::workspaces::account_for(&self.data_dir, workspace, &policy, &key, named)?.0
+        };
         let choice = if custom {
             silt_workspace::AgentChoice::Custom { name: agent.name.clone() }
         } else {
-            silt_workspace::AgentChoice::Known { key: silt_workspace::agent_key(&agent.id), name: agent.name.clone() }
+            silt_workspace::AgentChoice::Known { key, name: agent.name.clone(), account: Some(account.clone()) }
         };
         // Silt's own sandbox holds the agent to every sandbox rule.
         let support = if ours { silt_agents::SandboxSupport::Isolate } else { silt_agents::SandboxSupport::None };
@@ -862,7 +899,7 @@ impl Core {
         if let Some(mode) = mode {
             rules.check_mode(mode, crate::acp::mode_meaning(&agent.id, mode, false, false)).map_err(refused)?;
         }
-        Ok((preset, ours.then(|| silt_workspace::Reach::of(&policy))))
+        Ok((preset, ours.then(|| silt_workspace::Reach::of(&policy)), account))
     }
 
     /// The preset Silt answers a thread's agent with: its own, held to its
@@ -911,16 +948,27 @@ pub(crate) fn sandbox_choice_of(run: Option<&silt_store::AgentRunRecord>) -> Opt
 }
 
 /// The folders other workspaces own, which an isolated workspace's sandbox
-/// denies: their folder rules and their agent homes.
-fn others_folders(all: &Workspaces, workspace: &WorkspaceId) -> Vec<PathBuf> {
+/// denies: their folder rules and their agent homes, and the homes of the
+/// accounts that are another's default or that its own rules refuse
+/// (ADR 0230), but for its own defaults'.
+fn others_folders(data_dir: &Path, all: &Workspaces, workspace: &Workspace, policy: &Policy) -> Vec<PathBuf> {
     let mut folders = Vec::new();
-    for other in all.workspaces.iter().filter(|other| other.id != *workspace) {
+    for other in all.workspaces.iter().filter(|other| other.id != workspace.id) {
         for rule in &other.rules {
             if let MatchRule::Folder(folder) = rule {
                 folders.push(PathBuf::from(folder));
             }
         }
         folders.extend(other.env.values().map(PathBuf::from).filter(|value| value.is_absolute()));
+    }
+    let accounts = crate::accounts::load(data_dir).unwrap_or_default();
+    for account in &accounts.accounts {
+        let default_of = |of: &Workspace| of.defaults.accounts.get(&account.agent) == Some(&account.name);
+        let theirs = all.workspaces.iter().any(|other| other.id != workspace.id && default_of(other));
+        let refused = !crate::accounts::allowed(policy, &account.agent, &account.name);
+        if (theirs || refused) && !default_of(workspace) {
+            folders.push(crate::accounts::home(data_dir, account));
+        }
     }
     folders
 }
@@ -932,7 +980,7 @@ fn locks_for(data_dir: &Path, all: &Workspaces, workspace: &Workspace, policy: &
     let mut deny = Vec::new();
     if policy.isolated {
         deny.push(data_dir.to_owned());
-        deny.extend(others_folders(all, &workspace.id));
+        deny.extend(others_folders(data_dir, all, workspace, policy));
     }
     silt_agents::Locks { no_bypass: !policy.allows_full_access(), sandbox: policy.sandbox_required(), deny }
 }
@@ -974,6 +1022,13 @@ pub struct RunRules {
     /// (ADR 0161).
     #[serde(default)]
     pub computer: bool,
+    /// The account it runs on (ADR 0230).
+    #[serde(default = "default_account")]
+    pub account: String,
+}
+
+fn default_account() -> String {
+    silt_workspace::DEFAULT_ACCOUNT.to_owned()
 }
 
 /// What a run of `agent` started from a terminal with `args` gets for
@@ -1065,7 +1120,9 @@ pub async fn run_rules(
     cwd: Option<&Path>,
     agent: &dyn silt_agents::Agent,
     args: &[String],
+    account: Option<&str>,
 ) -> Result<RunRules, CoreError> {
+    let named = crate::accounts::named(account)?;
     let store = silt_store::Store::open(data_dir).await?;
     let all = load(data_dir).unwrap_or_else(|| {
         Workspaces::single(
@@ -1132,11 +1189,11 @@ pub async fn run_rules(
     if silt_workspace::agent_key(agent.id()).as_str() == "claude" && silt_llm::local_model_in_args(args).is_some() {
         return Err(CoreError::Invalid("a local model runs through Silt's daemon; start it with `silt daemon start`".into()));
     }
-    let (locks, env, reach) = check_run(data_dir, &all, &workspace, &rules, agent, args)?;
+    let ((locks, env, reach), account) = check_run(data_dir, &all, &workspace, &rules, agent, args, named.as_ref())?;
     let policy = Some(rules.effective());
     let thread = record.as_ref().map_or(silt_types::ThreadId(0), |record| record.id);
     let token = mint_run_token(&store, thread, &workspace.id, project.as_deref(), reach.is_some()).await?;
-    Ok(RunRules { workspace, locks, env, token, reach, args: None, policy, computer })
+    Ok(RunRules { workspace, locks, env, token, reach, args: None, policy, computer, account: account.to_string() })
 }
 
 /// What a run is held to: the agent's own locks, the workspace's
@@ -1144,7 +1201,8 @@ pub async fn run_rules(
 type Held = (silt_agents::Locks, Vec<(String, String)>, Option<silt_workspace::Reach>);
 
 /// Whether `agent` may run with `args` under `rules`, and if so the locks
-/// and variables it runs with.
+/// and variables it runs with, and the account it runs on: `named`, else
+/// the one the rules and the workspace's defaults pick (ADR 0230).
 fn check_run(
     data_dir: &Path,
     all: &Workspaces,
@@ -1152,11 +1210,12 @@ fn check_run(
     rules: &Rules<'_>,
     agent: &dyn silt_agents::Agent,
     args: &[String],
-) -> Result<Held, CoreError> {
+    named: Option<&silt_workspace::AccountName>,
+) -> Result<(Held, silt_workspace::AccountName), CoreError> {
     let refused = |refusal: silt_workspace::Refusal| CoreError::Invalid(refusal.to_string());
     let policy = rules.effective();
-    let choice =
-        silt_workspace::AgentChoice::Known { key: silt_workspace::agent_key(agent.id()), name: agent.display_name().to_owned() };
+    let key = silt_workspace::agent_key(agent.id());
+    let choice = silt_workspace::AgentChoice::Known { key: key.clone(), name: agent.display_name().to_owned(), account: None };
     rules.check_silt_sandbox(crate::sandbox::unavailable(policy.backend.unwrap_or_default())).map_err(refused)?;
     let ours = policy.silt_sandbox;
     // Silt's own sandbox holds the agent to every sandbox rule.
@@ -1166,15 +1225,49 @@ fn check_run(
     if let Some(flag) = agent.bypass_flag(args) {
         rules.check_flag(&flag, agent.display_name()).map_err(refused)?;
     }
-    let env = workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+    let (account, account_env) = account_for(data_dir, workspace, &policy, &key, named)?;
+    let own_homes: Vec<PathBuf> = account_env.iter().map(|(_, value)| PathBuf::from(value)).collect();
+    let env = workspace.env.iter().map(|(name, value)| (name.clone(), value.clone())).chain(account_env).collect();
     if ours {
         // Silt's sandbox is the wall, and keeps out what the denies named;
         // the agent's own may run inside it as it pleases.
         let locks =
             silt_agents::Locks { no_bypass: locks_for(data_dir, all, workspace, &policy).no_bypass, ..Default::default() };
-        return Ok((locks, env, Some(silt_workspace::Reach::of(&policy))));
+        return Ok(((locks, env, Some(silt_workspace::Reach::of(&policy))), account));
     }
-    Ok((locks_for(data_dir, all, workspace, &policy), env, None))
+    let mut locks = locks_for(data_dir, all, workspace, &policy);
+    // The run's own account's home is never one it's denied.
+    locks.deny.retain(|denied| !own_homes.contains(denied));
+    Ok(((locks, env, None), account))
+}
+
+/// The account `key` runs on in `workspace` and the variables putting it
+/// there. Without a readable `accounts.json` an agent runs on its
+/// `default`, but not where the workspace's rules or defaults name an
+/// account, which it can't know is there.
+pub(crate) fn account_for(
+    data_dir: &Path,
+    workspace: &Workspace,
+    policy: &Policy,
+    key: &silt_workspace::AgentKey,
+    named: Option<&silt_workspace::AccountName>,
+) -> Result<(silt_workspace::AccountName, Vec<(String, String)>), CoreError> {
+    let accounts = match crate::accounts::load(data_dir) {
+        Ok(accounts) => accounts,
+        Err(why) => {
+            let names_one = policy.agents.iter().flatten().any(|entry| entry.account().is_some())
+                || !workspace.defaults.accounts.is_empty()
+                || named.is_some_and(|name| !name.is_default());
+            if names_one {
+                return Err(CoreError::Invalid(format!("{why}; {} names an agent account", workspace.name)));
+            }
+            silt_workspace::Accounts::default()
+        }
+    };
+    let account = crate::accounts::pick(&accounts, key, policy, workspace.defaults.accounts.get(&key.agent()), named, None)?;
+    crate::accounts::check_signed_in(data_dir, &accounts, key, &account)?;
+    let env = crate::accounts::env_for(data_dir, &accounts, key, &account)?;
+    Ok((account, env))
 }
 
 impl Core {
@@ -1186,6 +1279,7 @@ impl Core {
         cwd: Option<&Path>,
         agent: &str,
         args: &[String],
+        account: Option<&str>,
     ) -> Result<RunRules, CoreError> {
         let agent = silt_agents::AGENTS
             .iter()
@@ -1207,7 +1301,13 @@ impl Core {
             }
             (None, None) => return Err(CoreError::Invalid("name the thread or the folder the agent runs in".into())),
         };
-        let (locks, mut env, reach) = check_run(&self.data_dir, &all, &workspace, &self.rules(&workspace), agent, args)?;
+        let named = match crate::accounts::named(account)? {
+            Some(name) => Some(name),
+            None if thread.0 != 0 => self.thread_account(thread),
+            None => None,
+        };
+        let ((locks, mut env, reach), account) =
+            check_run(&self.data_dir, &all, &workspace, &self.rules(&workspace), agent, args, named.as_ref())?;
         let policy = Some(self.effective_policy(&workspace));
         let local =
             match silt_llm::local_model_in_args(args).filter(|_| silt_workspace::agent_key(agent.id()).as_str() == "claude") {
@@ -1222,7 +1322,17 @@ impl Core {
             }
             None => None,
         };
-        Ok(RunRules { workspace, locks, env, token, reach, args, policy, computer: self.computer_added(thread) })
+        Ok(RunRules {
+            workspace,
+            locks,
+            env,
+            token,
+            reach,
+            args,
+            policy,
+            computer: self.computer_added(thread),
+            account: account.to_string(),
+        })
     }
 }
 

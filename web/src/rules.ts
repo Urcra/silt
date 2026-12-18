@@ -28,6 +28,61 @@ export function agentName(id: string): string {
   return KNOWN_AGENTS.find((agent) => agent.key === key)?.name ?? id
 }
 
+/** A rule's entry as its agent and the account it names, if any: `agy:acme`, or `agy` for every account (ADR 0230). */
+export function splitEntry(entry: string): { agent: string; account?: string } {
+  const at = entry.indexOf(':')
+  return at < 0 ? { agent: entry } : { agent: entry.slice(0, at), account: entry.slice(at + 1) }
+}
+
+/**
+ * Whether a rule's list lets `agent` run on `account`, as `silt_workspace::list_allows` decides: it names the agent
+ * alone, which allows every account, or that account. With no account, whether it allows any of the agent's.
+ */
+export function listAllows(list: readonly string[], agent: string, account?: string): boolean {
+  const key = agentKey(agent)
+  if (list.includes(key)) return true
+  return account === undefined ? list.some((entry) => splitEntry(entry).agent === key) : list.includes(`${key}:${account}`)
+}
+
+/**
+ * The chips an Agents rule shows for an agent (ADR 0230): one per account where it has several on this machine, else one
+ * for the agent.
+ */
+export function ruleChips(key: string, accounts: readonly string[]): string[] {
+  return accounts.length > 1 ? accounts.map((name) => `${key}:${name}`) : [key]
+}
+
+/** Whether a rule's chip is ticked: its account's allowed, or for an agent's own chip, any of its accounts. */
+export function chipTicked(list: readonly string[], chip: string): boolean {
+  const { agent, account } = splitEntry(chip)
+  return listAllows(list, agent, account)
+}
+
+/**
+ * The list after `chip` is ticked or unticked. With every account of its agent on this machine ticked, the list keeps
+ * the bare agent, so accounts added later are allowed too; with some, it keeps those accounts, and any it names that
+ * aren't on this machine.
+ */
+export function toggleChip(list: readonly string[], chip: string, accounts: readonly string[]): string[] {
+  const { agent, account } = splitEntry(chip)
+  const others = list.filter((entry) => splitEntry(entry).agent !== agent)
+  if (account === undefined) return chipTicked(list, chip) ? others : [...others, agent]
+  const ticked = accounts.filter((name) => (name === account ? !chipTicked(list, chip) : listAllows(list, agent, name)))
+  if (ticked.length === accounts.length) return [...others, agent]
+  const elsewhere = list.filter((entry) => {
+    const named = splitEntry(entry)
+    return named.agent === agent && named.account !== undefined && !accounts.includes(named.account)
+  })
+  return [...others, ...elsewhere, ...ticked.map((name) => `${agent}:${name}`)]
+}
+
+/** What a rule's entry is called: `Antigravity`, or `Antigravity · Acme` with the account's label where it's known. */
+export function entryName(entry: string, label?: (agent: string, account: string) => string | undefined): string {
+  const { agent, account } = splitEntry(entry)
+  const name = KNOWN_AGENTS.find((known) => known.key === agent)?.name ?? agent
+  return account === undefined ? name : `${name} · ${label?.(agent, account) ?? account}`
+}
+
 const LATITUDE: Record<Preset, number> = {
   ask_for_everything: 0,
   plan: 1,
@@ -54,14 +109,14 @@ function whose(view: WorkspaceView, rule: (policy: Policy) => boolean): string {
   return org && rule(org.policy) ? `${org.org}'s policy` : 'your rules'
 }
 
-/** Why `agent` can't start in the workspace, or nothing when it can. */
-export function agentRefused(view: WorkspaceView | undefined, agent: string): string | undefined {
+/** Why `agent` can't start in the workspace, on `account` if named, else on any of its accounts; nothing when it can. */
+export function agentRefused(view: WorkspaceView | undefined, agent: string, account?: string): string | undefined {
   // A Local only workspace runs Silt's own agent, and Claude Code on a local model (ADR 0092).
   if (view?.effective.local_only && !LOCAL_AGENTS.includes(agentKey(agent)))
     return `Local only · ${view.workspace.name} runs local models only`
   const allowed = view?.effective.agents
-  if (!view || !allowed || allowed.includes(agentKey(agent))) return undefined
-  return `Not allowed in ${view.workspace.name} · ${whose(view, (policy) => Boolean(policy.agents && !policy.agents.includes(agentKey(agent))))}`
+  if (!view || !allowed || listAllows(allowed, agent, account)) return undefined
+  return `Not allowed in ${view.workspace.name} · ${whose(view, (policy) => Boolean(policy.agents && !listAllows(policy.agents, agent, account)))}`
 }
 
 /**
@@ -100,7 +155,7 @@ export function workspaceOf(
 export function rulesLine(policy: Policy): string {
   const parts: string[] = []
   if (policy.agents) {
-    const names = policy.agents.map((key) => KNOWN_AGENTS.find((agent) => agent.key === key)?.name ?? key)
+    const names = policy.agents.map((entry) => entryName(entry))
     parts.push(names.length === 0 ? 'no agent' : `${names.join(', ')} only`)
   }
   if (policy.max_preset && policy.max_preset !== 'full_access') parts.push(`at most ${PRESET_LABELS[policy.max_preset]}`)

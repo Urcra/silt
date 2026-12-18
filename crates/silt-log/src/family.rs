@@ -476,6 +476,9 @@ pub struct Family {
     turns: HashMap<SessionRef, Turns>,
     /// Where each session last started.
     session_cwds: HashMap<SessionRef, String>,
+    /// The account each session runs on, where it's another than its
+    /// agent's `default` (ADR 0230).
+    session_accounts: HashMap<SessionRef, String>,
     log: Log,
     shapes: Shapes,
     /// The ids and fingerprints snapshots took of the log's first deltas.
@@ -522,6 +525,12 @@ impl Family {
     /// looks there first (ADR 0117).
     pub fn recent_log(&self) -> (usize, &[Delta]) {
         self.log.recent()
+    }
+
+    /// The account the session runs on: its agent's `default` when none
+    /// was recorded (ADR 0230).
+    pub fn session_account(&self, session: &SessionRef) -> &str {
+        self.session_accounts.get(session).map_or("default", String::as_str)
     }
 
     /// Where the session last started, as its agent reported it.
@@ -1664,6 +1673,9 @@ impl Family {
         }
         if let Op::Conv(crate::delta::ConvOp::SessionStarted { session, cwd, .. }) = &delta.op {
             self.session_cwds.insert(session.clone(), cwd.clone());
+        }
+        if let Op::Conv(crate::delta::ConvOp::SessionAccount { session, account }) = &delta.op {
+            self.session_accounts.insert(session.clone(), account.clone());
         }
         self.marks.record(&delta);
         self.log.push(delta);

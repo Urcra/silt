@@ -467,6 +467,7 @@ pub(crate) async fn turn(
             core.compact_if_worth_it().await;
         }
         Event::Acp { thread, run, event } => core.acp_event(thread, run, event).await,
+        Event::AccountLogin { account, token, event } => core.account_login_event(&account, token, event).await,
         Event::AgentProbed { agent, offered } => core.agent_probed(agent, offered),
         Event::Judged(judged) => core.judged(*judged).await,
         Event::ResearchFetched { run_id, worker_id, result, reply } => {
@@ -582,6 +583,7 @@ fn label(event: &Event) -> String {
         Event::Drain { .. } => "Drain",
         Event::Compact => "Compact",
         Event::Acp { .. } => "Acp",
+        Event::AccountLogin { .. } => "AccountLogin",
         Event::AgentProbed { .. } => "AgentProbed",
         Event::Judged(_) => "Judged",
         Event::ResearchFetched { .. } => "ResearchFetched",

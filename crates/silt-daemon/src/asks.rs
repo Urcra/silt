@@ -150,6 +150,12 @@ fn agent_named<'a>(agents: &'a [AgentChoice], named: &str) -> Option<&'a AgentCh
         .or_else(|| agents.iter().find(|agent| agent_key(&agent.id) == key || agent.name.to_ascii_lowercase() == wanted))
 }
 
+/// The settings `account` of `agent` offered when it last ran here, else
+/// the agent's own.
+fn account_settings<'a>(agent: &'a AgentChoice, account: Option<&str>) -> &'a [AgentSetting] {
+    account.and_then(|account| agent.accounts.get(account)).map_or(&agent.settings, |offer| &offer.settings)
+}
+
 fn model_setting(settings: &[AgentSetting]) -> Option<&AgentSetting> {
     settings.iter().find(|setting| setting.category.as_deref() == Some("model") || setting.id == "model")
 }
@@ -257,6 +263,8 @@ pub(crate) struct Asking {
     effort: Option<String>,
     settings: Vec<(String, String)>,
     preset: crate::protocol::Preset,
+    /// The account it runs on (ADR 0230).
+    account: silt_workspace::AccountName,
     /// The caller's checkout, which the asked agent works in unless it
     /// gets its own.
     pub(crate) caller_checkout: PathBuf,
@@ -265,26 +273,47 @@ pub(crate) struct Asking {
 }
 
 impl Core {
-    /// What the agent of `caller` may ask, by its workspace's rules.
+    /// What the agent of `caller` may ask, by its workspace's rules: each
+    /// agent, and each of its accounts where the rules allow more than one
+    /// (ADR 0230).
     pub(crate) fn askable(&mut self, caller: ThreadId) -> Result<Vec<Askable>, CoreError> {
         let rules = self.ask_rules(caller)?;
+        let accounts = self.accounts().unwrap_or_default();
         let agents = self.acp_agents().agents;
-        Ok(agents
-            .into_iter()
-            .filter(|agent| rules.allows(&agent_key(&agent.id)))
-            .map(|agent| {
-                let model = model_setting(&agent.settings);
-                let effort = effort_setting(&agent.settings);
+        let mut askable = Vec::new();
+        for agent in agents {
+            let key = agent_key(&agent.id);
+            let entry = |id: String, name: String, account: Option<&silt_workspace::Account>| {
+                // Each account's plan offers its own models (ADR 0230).
+                let settings = account_settings(&agent, account.map(|account| account.name.as_str()));
+                let (model, effort) = (model_setting(settings), effort_setting(settings));
                 Askable {
-                    id: agent.id.clone(),
-                    name: agent.name.clone(),
+                    id,
+                    name,
+                    account: account.map(|account| account.name.to_string()),
+                    signed_in: account.and_then(|account| crate::accounts::signed_in(&self.data_dir, account)),
                     models: model.map(|setting| setting.choices.clone()).unwrap_or_default(),
                     model: model.map(|setting| setting.current.clone()),
                     efforts: effort.map(|setting| setting.choices.clone()).unwrap_or_default(),
                     effort: effort.map(|setting| setting.current.clone()),
                 }
-            })
-            .collect())
+            };
+            let names: Vec<silt_workspace::AccountName> = if crate::accounts::adapter(&key).is_some() {
+                accounts.names_of(&key).into_iter().filter(|name| rules.allows(&key, Some(name))).collect()
+            } else {
+                rules.allows(&key, None).then(silt_workspace::AccountName::default_account).into_iter().collect()
+            };
+            match names.as_slice() {
+                [] => {}
+                [only] => askable.push(entry(agent.id.clone(), agent.name.clone(), accounts.get(&key, only))),
+                several => askable.extend(several.iter().map(|name| {
+                    let account = accounts.get(&key, name);
+                    let label = account.map_or("your own", |account| account.label.as_str());
+                    entry(format!("{key}:{name}"), format!("{} · {label}", agent.name), account)
+                })),
+            }
+        }
+        Ok(askable)
     }
 
     /// The rules that hold for `caller`'s asks: its workspace's agents and
@@ -420,21 +449,25 @@ impl Core {
             .agent
             .clone()
             .ok_or_else(|| CoreError::Invalid("name the `agent` to ask, as silt_askable lists them".into()))?;
+        let (named, named_account) = split_account(&named)?;
         let rules = self.ask_rules(caller)?;
         let agents = self.acp_agents().agents;
-        let agent = agent_named(&agents, &named)
+        let agent = agent_named(&agents, named)
             .ok_or_else(|| CoreError::Invalid(format!("no agent {named} on this machine; silt_askable lists them")))?
             .clone();
         let key = agent_key(&agent.id);
-        if !rules.agents.as_ref().is_none_or(|agents| agents.contains(&key)) {
+        if !rules.agents.as_ref().is_none_or(|agents| silt_workspace::list_allows(agents, &key, None)) {
             return Err(CoreError::Invalid(format!("this workspace's rules don't allow {}", agent.name)));
         }
-        rules
-            .asks
-            .check(&key, self.asks.asked_in(caller).is_some(), self.asks.running_of(caller))
-            .map_err(|refusal| CoreError::Invalid(refusal.to_string()))?;
-        let model_choice = model_setting(&agent.settings);
-        let effort_choice = effort_setting(&agent.settings);
+        let (asked_itself, running) = (self.asks.asked_in(caller).is_some(), self.asks.running_of(caller));
+        let refused = |refusal: silt_workspace::AskRefusal| CoreError::Invalid(refusal.to_string());
+        // The agent first, so a refusal names the rule rather than its accounts.
+        rules.asks.check(&key, None, asked_itself, running).map_err(refused)?;
+        let account = self.asked_account(caller, &key, &rules, named_account.as_ref())?;
+        rules.asks.check(&key, Some(&account), asked_itself, running).map_err(refused)?;
+        let settings = account_settings(&agent, Some(account.as_str()));
+        let model_choice = model_setting(settings);
+        let effort_choice = effort_setting(settings);
         let picked = |wanted: Option<&str>, setting, fallback, what| {
             wanted
                 .map(str::trim)
@@ -481,6 +514,7 @@ impl Core {
             effort,
             settings,
             preset,
+            account,
             caller_checkout,
             own,
         })))
@@ -509,7 +543,7 @@ impl Core {
     /// The agent's side's second part: the ask, known before its agent
     /// starts, and the agent started in its thread's checkout.
     pub(crate) async fn ask_start(&mut self, asking: Asking) -> Result<String, CoreError> {
-        let Asking { caller, asked, input, agent_id, agent_name, model, effort, settings, preset, .. } = asking;
+        let Asking { caller, asked, input, agent_id, agent_name, model, effort, settings, preset, account, .. } = asking;
         let (caller_agent_id, caller_agent) = self.agent_in(caller);
         // Random, unlike a v7 id's start, which two asks a minute apart share.
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
@@ -521,6 +555,7 @@ impl Core {
             asked: asked.to_string(),
             agent: agent_id.clone(),
             agent_name: agent_name.clone(),
+            account: (!account.is_default()).then(|| account.to_string()),
             model,
             effort,
             mode: input.mode,
@@ -541,6 +576,7 @@ impl Core {
             settings,
             preset: Some(preset),
             prompt: Some(asked_prompt(&caller_agent, caller, &input)),
+            account: Some(account.to_string()),
             ..crate::protocol::StartOptions::default()
         };
         if let Err(error) = self.acp_start(Some(&asked.to_string()), None, &agent_id, options).await {
@@ -815,10 +851,57 @@ struct AskRules {
 }
 
 impl AskRules {
-    fn allows(&self, agent: &AgentKey) -> bool {
+    /// Whether `agent` may be asked on `account`, by the Agents rule and
+    /// the asks rule both; on some account of its with none given.
+    fn allows(&self, agent: &AgentKey, account: Option<&silt_workspace::AccountName>) -> bool {
         self.asks.allowed != Some(false)
-            && self.asks.allows_agent(agent)
-            && self.agents.as_ref().is_none_or(|agents| agents.contains(agent))
+            && self.asks.allows_agent(agent, account)
+            && self.agents.as_ref().is_none_or(|agents| silt_workspace::list_allows(agents, agent, account))
+    }
+}
+
+/// `agy:acme` as the agent `agy` and the account `acme`; a registry id
+/// such as `antigravity-acp` names no account.
+fn split_account(named: &str) -> Result<(&str, Option<silt_workspace::AccountName>), CoreError> {
+    match named.trim().split_once(':') {
+        Some((agent, account)) => Ok((agent, crate::accounts::named(Some(account))?)),
+        None => Ok((named.trim(), None)),
+    }
+}
+
+impl Core {
+    /// The account an asked agent runs on (ADR 0230): the one named; else
+    /// the one named as its caller's own; else as any start picks one. One
+    /// Silt can tell isn't signed in is refused, as nobody is there to sign
+    /// it in.
+    fn asked_account(
+        &self,
+        caller: ThreadId,
+        key: &AgentKey,
+        rules: &AskRules,
+        named: Option<&silt_workspace::AccountName>,
+    ) -> Result<silt_workspace::AccountName, CoreError> {
+        let accounts = self.accounts()?;
+        let callers = self.acp.get(&caller).map(|run| run.account.clone()).or_else(|| self.thread_account(caller));
+        let workspace = self.start_workspace(Some(&caller.to_string()), None, None)?;
+        let pick = silt_workspace::Pick {
+            named,
+            caller: callers.as_ref(),
+            workspace_default: workspace.defaults.accounts.get(&key.agent()),
+        };
+        let account = accounts
+            .pick(&key.agent(), pick, |name| rules.allows(key, Some(name)))
+            .map_err(|refusal| CoreError::Invalid(refusal.to_string()))?;
+        if let Some(found) = accounts.get(&key.agent(), &account)
+            && crate::accounts::signed_in(&self.data_dir, found) == Some(false)
+        {
+            return Err(CoreError::Invalid(format!(
+                "{} isn't signed in on this machine; `silt account sign-in {}` signs it in, or ask another",
+                found.key(),
+                found.key()
+            )));
+        }
+        Ok(account)
     }
 }
 
@@ -882,6 +965,7 @@ mod tests {
             takes_images: None,
             takes_files: None,
             commands: Vec::new(),
+            accounts: Default::default(),
         };
         let agents = [agent("claude-acp", "Claude Agent"), agent("antigravity-acp", "Antigravity")];
         assert_eq!(agent_named(&agents, "antigravity-acp").map(|a| a.name.as_str()), Some("Antigravity"));
@@ -920,6 +1004,7 @@ mod tests {
             asked: "0193abcd00007000".into(),
             agent: "antigravity-acp".into(),
             agent_name: "Antigravity".into(),
+            account: None,
             model: None,
             effort: None,
             mode: AskMode::Review,
@@ -961,6 +1046,7 @@ mod tests {
             asked: "a".into(),
             agent: "codex-acp".into(),
             agent_name: "Codex".into(),
+            account: None,
             model: None,
             effort: None,
             mode: AskMode::Work,
@@ -986,17 +1072,34 @@ mod tests {
         let agy = AgentKey::new("agy");
         let codex = AgentKey::new("codex");
         let default = AskRules { agents: None, asks: AskPolicy::default() };
-        assert!(default.allows(&agy));
-        assert!(default.allows(&codex));
+        assert!(default.allows(&agy, None));
+        assert!(default.allows(&codex, None));
         let excluded_from_asks = AskRules {
             agents: None,
             asks: AskPolicy { agents: Some(std::collections::BTreeSet::from([codex.clone()])), ..AskPolicy::default() },
         };
-        assert!(!excluded_from_asks.allows(&agy));
+        assert!(!excluded_from_asks.allows(&agy, None));
         let blocked_by_workspace = AskRules {
             agents: Some(std::collections::BTreeSet::from([codex])),
             asks: AskPolicy { agents: Some(std::collections::BTreeSet::from([agy.clone()])), ..AskPolicy::default() },
         };
-        assert!(!blocked_by_workspace.allows(&agy));
+        assert!(!blocked_by_workspace.allows(&agy, None));
+    }
+
+    #[test]
+    fn an_account_is_asked_where_both_rules_allow_it() {
+        let agy = AgentKey::new("agy");
+        let account = |name: &str| silt_workspace::AccountName::new(name).expect("a name");
+        let rules = AskRules {
+            agents: Some(std::collections::BTreeSet::from([AgentKey::new("agy:acme"), AgentKey::new("claude")])),
+            asks: AskPolicy { agents: Some(std::collections::BTreeSet::from([agy.clone()])), ..AskPolicy::default() },
+        };
+        assert!(rules.allows(&agy, Some(&account("acme"))));
+        assert!(!rules.allows(&agy, Some(&account("default"))), "the Agents rule allows only Acme's");
+        assert!(rules.allows(&agy, None), "some account of agy");
+        assert!(!rules.allows(&AgentKey::new("claude"), None), "the asks rule leaves it out");
+        assert_eq!(split_account("agy:acme").expect("split").1, Some(account("acme")));
+        assert_eq!(split_account("antigravity-acp").expect("split"), ("antigravity-acp", None));
+        assert!(split_account("agy:Acme Corp").is_err());
     }
 }
