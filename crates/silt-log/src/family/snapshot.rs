@@ -158,8 +158,7 @@ struct RestBeforeLabels {
     log: Vec<Logged>,
 }
 
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
+#[derive(Serialize, Deserialize)]
 struct ThreadBeforeLabels {
     head: Frontier,
     conversation: Vec<usize>,
@@ -201,6 +200,52 @@ impl From<RestBeforeLabels> for Rest {
             log: rest.log,
         }
     }
+}
+
+/// `snapshot`, in [`SNAPSHOT_FORMAT`], as builds before labels wrote it:
+/// its threads without them, and what follows them as it was. Only for the
+/// tests of reading older formats, here and in the crates that store them.
+#[doc(hidden)]
+pub fn snapshot_before_labels(snapshot: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+    #[derive(Serialize)]
+    struct Written {
+        graph: CausalGraph,
+        threads: BTreeMap<ThreadId, ThreadBeforeLabels>,
+        turns: HashMap<SessionRef, Turns>,
+        session_cwds: HashMap<SessionRef, String>,
+        log: Vec<Logged>,
+    }
+    let (tree, after) = framed(snapshot)?;
+    let (index, rest) = framed(after)?;
+    let (rest, marked) = postcard::take_from_bytes::<Rest>(rest)?;
+    let threads = rest
+        .threads
+        .into_iter()
+        .map(|(id, thread)| {
+            let old = ThreadBeforeLabels {
+                head: thread.head,
+                conversation: thread.conversation,
+                title: thread.title,
+                title_stamp: thread.title_stamp,
+                lease: thread.lease,
+                forked_from: thread.forked_from,
+                fork_point: thread.fork_point,
+                cloud: thread.cloud,
+                merges: thread.merges,
+                page: thread.page,
+            };
+            (id, old)
+        })
+        .collect();
+    let written = Written { graph: rest.graph, threads, turns: rest.turns, session_cwds: rest.session_cwds, log: rest.log };
+    let mut encoded = Vec::new();
+    for part in [tree, index] {
+        encoded.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(part);
+    }
+    let mut encoded = postcard::to_extend(&written, encoded)?;
+    encoded.extend_from_slice(marked);
+    Ok(encoded)
 }
 
 /// A snapshot, decoded.
@@ -1110,48 +1155,8 @@ mod tests {
         assert!(is_readable_format(BEFORE_MEMBERS), "an older snapshot still reads, its marks found again from the log");
     }
 
-    /// `snapshot` as a build before labels wrote it: its threads without
-    /// them, and its marks and comments after them as they were.
     fn before_labels(snapshot: &[u8]) -> Vec<u8> {
-        #[derive(Serialize)]
-        struct Written {
-            graph: CausalGraph,
-            threads: BTreeMap<ThreadId, ThreadBeforeLabels>,
-            turns: HashMap<SessionRef, Turns>,
-            session_cwds: HashMap<SessionRef, String>,
-            log: Vec<Logged>,
-        }
-        let (tree, after) = framed(snapshot).expect("framed");
-        let (index, rest) = framed(after).expect("framed");
-        let (rest, marked) = postcard::take_from_bytes::<Rest>(rest).expect("decodes");
-        let threads = rest
-            .threads
-            .into_iter()
-            .map(|(id, thread)| {
-                let old = ThreadBeforeLabels {
-                    head: thread.head,
-                    conversation: thread.conversation,
-                    title: thread.title,
-                    title_stamp: thread.title_stamp,
-                    lease: thread.lease,
-                    forked_from: thread.forked_from,
-                    fork_point: thread.fork_point,
-                    cloud: thread.cloud,
-                    merges: thread.merges,
-                    page: thread.page,
-                };
-                (id, old)
-            })
-            .collect();
-        let written = Written { graph: rest.graph, threads, turns: rest.turns, session_cwds: rest.session_cwds, log: rest.log };
-        let mut encoded = Vec::new();
-        for part in [tree, index] {
-            encoded.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            encoded.extend_from_slice(part);
-        }
-        let mut encoded = postcard::to_extend(&written, encoded).expect("encodes");
-        encoded.extend_from_slice(marked);
-        encoded
+        snapshot_before_labels(snapshot).expect("re-encodes")
     }
 
     #[test]
