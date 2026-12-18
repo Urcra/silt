@@ -184,6 +184,10 @@ pub struct Defaults {
     /// By agent id, as each agent's models and modes are its own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentDefaults>,
+    /// The account each agent starts on here, by the agent's rules key
+    /// (ADR 0230); the steps of [`crate::Accounts::pick`] decide without one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<crate::AgentKey, crate::AccountName>,
     /// The design system artifacts are styled with when the project names
     /// none (ADR 0071).
     #[serde(default, skip_serializing_if = "Option::is_none")]

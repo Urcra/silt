@@ -1407,6 +1407,7 @@ mod tests {
                     takes_images: None,
                     takes_files: None,
                     commands: Vec::new(),
+                    accounts: Default::default(),
                 }],
                 clones: vec![CloneInfo { path: PathBuf::from("/work/silt"), repo: "github.com/Urcra/silt".to_owned() }],
                 cloud_agents: Vec::new(),

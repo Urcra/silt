@@ -587,6 +587,7 @@ mod tests {
             takes_images: None,
             takes_files: None,
             commands: Vec::new(),
+            accounts: Default::default(),
         }
     }
 

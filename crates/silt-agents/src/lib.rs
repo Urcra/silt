@@ -581,6 +581,39 @@ pub trait Agent: Send + Sync {
     fn sign_in(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         Vec::new()
     }
+    /// The variables that put it in an account's home (ADR 0230), each with
+    /// the folder it names: empty for an agent that can't take one, which
+    /// then has only its `default` account.
+    fn account_env(&self, _home: &Path) -> Vec<(&'static str, PathBuf)> {
+        Vec::new()
+    }
+    /// The files in its homes its sign-in is kept in, to tell whether an
+    /// account is signed in (ADR 0230); those [`Agent::sign_in`] hides from
+    /// the sandbox unless it keeps one the sandbox needs.
+    fn sign_in_kept(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        self.sign_in(home, env)
+    }
+    /// More variables an account's runs get, other than its own `default`'s,
+    /// such as one keeping its sign-in in the account's home rather than the
+    /// OS keyring every account on the machine would share (ADR 0230).
+    fn account_extra_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+    /// Whether it's signed in in the home `env` names, where it can tell
+    /// without the files of [`Agent::sign_in_kept`]; none when it can't.
+    fn signed_in_at(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+        None
+    }
+    /// Whether, not signed in in an account's home, it runs on a sign-in
+    /// kept elsewhere, such as the person's own in the OS keyring: such an
+    /// account must sign in before it runs, or it would run as them.
+    fn borrows_sign_in(&self) -> bool {
+        false
+    }
+    /// Whether two accounts' homes keep its sign-ins apart (ADR 0230).
+    fn sign_in_apart(&self) -> SignInApart {
+        if self.account_env(Path::new("")).is_empty() { SignInApart::No } else { SignInApart::Yes }
+    }
     /// The variable that gives it a config folder of its own, when it can
     /// keep a sign-in there: in Silt's sandbox, where its stored sign-in is
     /// hidden, it gets one Silt makes, and signs in there for itself through
@@ -769,8 +802,8 @@ pub(crate) fn home_from(home: &Path, env: &dyn Fn(&str) -> Option<String>, varia
 }
 
 /// The environment variables that say where agents keep their sessions.
-pub const HOME_VARIABLES: [&str; 6] =
-    ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "QUDIKS_HOME", "GEMINI_CLI_HOME", "COPILOT_HOME"];
+pub const HOME_VARIABLES: [&str; 7] =
+    ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "QUDIKS_HOME", "GEMINI_CLI_HOME", "COPILOT_HOME", antigravity::HOME_VARIABLE];
 
 pub const AGENTS: [&dyn Agent; 7] = [
     &claude::ClaudeCode,
@@ -884,6 +917,19 @@ impl Transcripts {
     }
 }
 
+/// Whether an agent's accounts each keep a sign-in of their own (ADR 0230).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInApart {
+    /// Its sign-in lives in its home, or in a keyring entry its home names.
+    Yes,
+    /// It may keep its sign-in in the OS keyring, shared by every account on
+    /// the machine; not yet checked.
+    Unchecked,
+    /// It can't take an account's home: a second account signs in with a key.
+    No,
+}
+
 /// What [`Transcripts`]' readers remember: agent, session, file and state.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedTranscripts {
@@ -921,10 +967,23 @@ pub(crate) fn workspace_home(variable: &str, cwd: &Path) -> Option<PathBuf> {
         .map(|(_, _, home)| home.clone())
 }
 
-/// Every home `variable` names: this process's, then each workspace's.
+/// The homes of this machine's agent accounts (ADR 0230): variable, home.
+/// A workspace's default account is also one of its workspace homes; these
+/// are every account's, so their sessions are found wherever they ran.
+static ACCOUNT_HOMES: std::sync::RwLock<Vec<(String, PathBuf)>> = std::sync::RwLock::new(Vec::new());
+
+/// Sets the homes of the accounts, replacing those set before.
+pub fn set_account_homes(homes: Vec<(String, PathBuf)>) {
+    *ACCOUNT_HOMES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = homes;
+}
+
+/// Every home `variable` names: this process's, then each workspace's, then
+/// each account's.
 pub(crate) fn agent_homes(variable: &str, dir: &str) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = agent_home(variable, dir).into_iter().collect();
-    for home in workspace_homes(variable) {
+    let accounts = ACCOUNT_HOMES.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let account_homes = accounts.iter().filter(|(name, _)| name == variable).map(|(_, home)| home.clone());
+    for home in workspace_homes(variable).into_iter().chain(account_homes) {
         if !found.contains(&home) {
             found.push(home);
         }
@@ -1086,6 +1145,37 @@ mod tests {
             memory: None,
             own_computer,
         }
+    }
+
+    #[test]
+    fn every_agent_with_a_home_variable_takes_an_accounts_home() {
+        let home = Path::new("/accounts/acme");
+        let taking: Vec<(&str, Vec<(&str, PathBuf)>)> =
+            AGENTS.into_iter().map(|agent| (agent.id(), agent.account_env(home))).filter(|(_, env)| !env.is_empty()).collect();
+        let named: Vec<&str> = taking.iter().map(|(id, _)| *id).collect();
+        assert_eq!(named, ["claude-code", "codex", "qudiks", "gemini-cli", "antigravity-cli", "copilot-cli"]);
+        for (_, env) in &taking {
+            assert!(env.iter().all(|(variable, folder)| HOME_VARIABLES.contains(variable) && folder == home));
+        }
+        assert_eq!(opencode::OpenCode.sign_in_apart(), SignInApart::No, "its sign-in file doesn't move with a home");
+        assert_eq!(antigravity::Antigravity.sign_in_apart(), SignInApart::Unchecked, "its own account may use the keyring");
+        assert_eq!(antigravity::Antigravity.account_extra_env(), [(antigravity::FILE_SIGN_IN, "1")], "another keeps a file");
+        assert_eq!(claude::ClaudeCode.sign_in_apart(), SignInApart::Yes);
+    }
+
+    #[test]
+    fn antigravity_runs_on_its_accounts_gemini_folder() {
+        let scratch = tempfile::tempdir().expect("temp dir");
+        let account = scratch.path().join("account");
+        std::fs::create_dir_all(account.join(".gemini")).expect("account home");
+        std::fs::write(account.join(".gemini/GEMINI.md"), "acme's rules").expect("its rules");
+        let mut plan = plan_in(scratch.path(), false);
+        plan.env = vec![(antigravity::HOME_VARIABLE.into(), account.to_string_lossy().into_owned())];
+        let launch = antigravity::Antigravity.launch(&plan).expect("launches");
+        let at = launch.args.iter().position(|arg| arg == "--gemini_dir").expect("given a gemini dir");
+        let overlay = PathBuf::from(&launch.args[at + 1]);
+        assert_eq!(std::fs::read_to_string(overlay.join("GEMINI.md")).expect("rules"), "acme's rules");
+        assert!(account.join(".gemini/antigravity-cli").is_dir(), "its conversations land in the account's folder");
     }
 
     /// A CLI's own computer use is denied to every run not given it, as the
