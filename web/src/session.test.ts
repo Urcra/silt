@@ -47,6 +47,12 @@ describe('heard', () => {
     expect(live.agent?.streaming).toBe('')
   })
 
+  it('keeps the running agent on an incomplete update and clears it on explicit null', () => {
+    const incomplete = { event: 'agent', thread: 't' } as BusEvent
+    expect(heard(start, incomplete, 0)).toBe(start)
+    expect(heard(start, { event: 'agent', thread: 't', status: null }, 0).agent).toBeNull()
+  })
+
   it('ignores words with no agent to say them', () => {
     const none = { ...start, agent: null }
     expect(heard(none, text('message', 'x'), 0)).toBe(none)
