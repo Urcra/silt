@@ -109,7 +109,9 @@ impl ThreadFold {
             }
             ConvOp::Native { session, line, .. } => {
                 self.agent = Some(session.agent.clone());
-                self.session = Some(session.id.clone());
+                if self.session.as_deref() != Some(session.id.as_str()) {
+                    self.session = Some(session.id.clone());
+                }
                 if session.agent == silt_agents::acp::AGENT
                     && let Some(name) = silt_agents::acp::name_of(line)
                 {

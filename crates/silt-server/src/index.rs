@@ -343,7 +343,9 @@ impl Digest {
                     session.agent.clone()
                 };
                 own.agent = Some(session.agent.clone());
-                own.session = Some(session.id.clone());
+                if own.session.as_deref() != Some(session.id.as_str()) {
+                    own.session = Some(session.id.clone());
+                }
                 let usage_time_ms = silt_agents::time::line_time(line).unwrap_or(time_ms);
                 let shown = held.transcripts.line_with(&session.agent, &session.id, side, line, |entry| {
                     // A subagent's prompts and replies aren't the thread's own.
