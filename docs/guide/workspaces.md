@@ -98,7 +98,11 @@ silt workspace policy Work --ask-folders "~/code:ask,~/code/acme:allow:rw,~/code
 Nothing changes in the running sandbox. When the agent's turn ends, Silt stops it, starts its sandbox again with the folder at its own path, and resumes its session: in the web UI it's told what's now there and goes on by itself; `silt claude` says so in the terminal and resumes Claude Code. `silt access show <thread>` lists the folders granted, and `silt access unfolder <thread> <path>` takes one back, gone at the end of the agent's next turn. Grants are this machine's: a thread resumed elsewhere starts without them.
 
 ### GitHub through its plugin
-GitHub, shipped with Silt, gives a sandboxed agent clones, pushes and GitHub's API, each by your rules, without its ever holding a token. Turn it on in a workspace, name the repos each environment covers, and give it a credential:
+The GitHub plugin requires both an enabled workspace and a run inside Silt's sandbox. If `github_repo` is missing, check the shield in the thread's composer. A thread can override the workspace's sandbox setting. Restart the agent after turning the sandbox on.
+
+Outside Silt's sandbox, Git or `gh` may still work using the machine's credentials. The plugin's approval rules don't cover those commands.
+
+To set up the plugin, name the repositories each environment covers, link a credential and enable the plugin in the workspace.
 ```bash
 silt credential add work-github --workspace work --host api.github.com --scheme Bearer --command "gh auth token"
 silt plugin environment silt.github acme "acme/*"
