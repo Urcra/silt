@@ -93,6 +93,7 @@ pub fn seatbelt_args(plan_path: &Path, command: &[OsString]) -> Result<Vec<OsStr
         serde_json::from_slice(&bytes).or_raise(|| CliError("the sandbox's plan isn't one".into()))?;
     // Seatbelt matches what a path resolves to, such as `/private/tmp`
     // for `/tmp`.
+    plan.cwd = std::fs::canonicalize(&plan.cwd).unwrap_or(plan.cwd);
     for mount in &mut plan.mounts {
         if let Ok(real) = std::fs::canonicalize(&mount.path) {
             mount.path = real;

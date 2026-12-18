@@ -31,8 +31,13 @@ These are the folders whose changes outlive the run, and so the ones to review:
 - **What plugins give it:** a folder Folders granted writable, and the work area at `/silt/work` where it clones what GitHub's plugin keeps for the thread ([Plugins](plugins.md)).
 - **What the workspace hands over writable**, with `--paths /path:rw`, `--docker on` or `--ssh-agent on`. Docker is root on your machine, and the SSH agent signs as you, so a workspace that hands those over gives up much of the above.
 
+## Starting on a Mac
+In the desktop app, open **Settings → Workspaces**, choose the workspace, and check **Run its agents in Silt's sandbox**. Confirm **Seatbelt** is selected and save the workspace. Start a new thread in a test project. Ask the agent to edit a file and stage it, then stop and restart the agent and check the thread's access settings. Use **No network** for a local agent that doesn't need a connection. For a hosted model, allow its provider through the gateway.
+
+`silt access doctor` checks that macOS can apply a Seatbelt profile. It doesn't check an agent's sign-in or its connection to the model. Claude Code signs in separately inside the sandbox (below). Its personal prompt history is hidden and its personal `.claude.json` is read-only.
+
 ## How it works
-On Linux, Silt builds the sandbox with bubblewrap, from your distribution's `bubblewrap` package. `silt access doctor` says whether this machine can make one. On macOS it uses Seatbelt, which is written but hasn't been tried on a real Mac yet (below). Containers and virtual machines are to follow.
+On macOS, Silt uses Seatbelt. It restricts access to your home and Silt's data, but doesn't give an agent a filesystem of its own. Files outside those folders can still be readable. On Linux, Silt builds the sandbox with bubblewrap, from your distribution's `bubblewrap` package, with these additional protections:
 - **A root of its own.** The sandbox starts from an empty root and Silt mounts in what it needs: the system's folders and your toolchains read-only, then the checkout, the git dir and the agent's folder writable, then what must stay read-only on top of those. What isn't mounted can't be found, under any name: a link that leads to your home folder, Silt's data or a credential isn't followed into it.
 - **Its own processes and network.** It has its own process, user, IPC and host-name namespaces, so it sees and signals only its own processes, and stopping the run ends all of them. Its network is its own too: none at all, a relay to Silt's gateway only, or full internet through pasta, with routes it can't change that make this machine, its networks and cloud metadata unreachable.
 - **A filter on system calls.** It can't type into your terminal, use `io_uring`, open the kernel's keyrings, or reach a virtual machine's host over vsock.

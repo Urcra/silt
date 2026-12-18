@@ -328,15 +328,21 @@ fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool) -> Result<Sandboxe
         for dir in state.hide.iter().chain(&state.own) {
             std::fs::create_dir_all(dir)?;
         }
-        for (index, file) in state.fresh.iter().enumerate() {
-            let own = run.scratch.join(format!("fresh-{index}"));
-            std::fs::write(&own, "")?;
-            paths.fresh.push((file.clone(), own));
-        }
-        for (index, file) in state.copied.iter().enumerate().filter(|(_, file)| file.is_file()) {
-            let own = run.scratch.join(format!("copy-{index}"));
-            std::fs::copy(file, &own)?;
-            paths.fresh.push((file.clone(), own));
+        if run.seatbelt() {
+            // Seatbelt can't mount a scratch file over the person's file.
+            paths.hide.extend(state.fresh);
+            paths.pin_config.extend(state.copied);
+        } else {
+            for (index, file) in state.fresh.iter().enumerate() {
+                let own = run.scratch.join(format!("fresh-{index}"));
+                std::fs::write(&own, "")?;
+                paths.fresh.push((file.clone(), own));
+            }
+            for (index, file) in state.copied.iter().enumerate().filter(|(_, file)| file.is_file()) {
+                let own = run.scratch.join(format!("copy-{index}"));
+                std::fs::copy(file, &own)?;
+                paths.fresh.push((file.clone(), own));
+            }
         }
         paths.other_projects = state.hide;
         paths.own_project = state.own;

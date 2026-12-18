@@ -88,6 +88,10 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
             }
             MountKind::ReadWrite => {
                 let _ = writeln!(out, "(allow file-read* file-write* (subpath {path}))");
+                if mount.path.ends_with(".git") {
+                    // Pin the directory entry, not the index and objects Git writes inside it.
+                    let _ = writeln!(out, "(deny file-write* (literal {path}))");
+                }
             }
             MountKind::Device => {
                 let _ = writeln!(out, "(allow file-read* file-write* file-ioctl (literal {path}))");
@@ -99,6 +103,11 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
                 let _ = writeln!(out, "(deny file-read* file-write* (subpath {path}))");
             }
         }
+    }
+    // Git stats every ancestor of its working tree. Let it traverse the
+    // otherwise closed home without listing directories or reading siblings.
+    for parent in plan.cwd.ancestors().skip(1) {
+        let _ = writeln!(out, "(allow file-read-metadata (literal {}))", quoted(parent));
     }
     out.push_str(&network(plan));
     out
@@ -180,6 +189,8 @@ mod tests {
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/Documents/taxes.pdf"), Some(false));
         assert_eq!(decides(&profile, "file-read*", "/Users/bob/notes"), Some(false));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/main.rs"), Some(true));
+        assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git"), Some(false));
+        assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/index.lock"), Some(true));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/config"), Some(false));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/hooks/pre-commit"), Some(false));
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/Library/Application Support/silt/silt.sqlite"), Some(false));
