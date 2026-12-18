@@ -1,4 +1,5 @@
-# macOS and Windows on every pull request (ADR 0139): clippy, the
+# macOS and Windows on every pull request that isn't a draft, and on main
+# (ADR 0139): clippy, the
 # workspace's tests, silt-cli's integration tests and the desktop app on
 # each, and on Windows a WSL distribution beside the native silt. Linux has
 # the whole gate in ci.yml.
@@ -21,6 +22,10 @@ name: platforms
 
 on:
   pull_request:
+    # ready_for_review starts the gate a draft skipped; converted_to_draft
+    # replaces a running gate with a skipped one, through the concurrency
+    # group.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths-ignore: ["**.md"]
   push:
     branches: [main]
@@ -32,7 +37,9 @@ permissions:
 
 concurrency:
   group: platforms-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces a branch's run, but every run on main finishes:
+  # main's runs are the only ones that save the caches.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -47,7 +54,7 @@ env:
 jobs:
   check:
     name: ${{ matrix.name }} (advisory)
-    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') && !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +84,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: platforms
+          # Only main saves, as in ci.yml: a branch's caches only push main's out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
             crates/silt-desktop -> target
@@ -120,7 +129,7 @@ jobs:
   # its queueing. Only reads the run's jobs, as a fork's token can.
   macos-runner:
     name: macOS arm64 runner (advisory)
-    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -183,7 +192,7 @@ jobs:
   # The Linux `silt` the WSL distribution runs in `wsl`.
   linux-binaries:
     name: WSL's Linux silt (advisory)
-    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -195,6 +204,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: platforms-linux
+          # Only main saves, as in ci.yml: a branch's caches only push main's out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --locked -p silt-cli -p silt-fake-agent
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -241,6 +252,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: platforms-wsl
+          # Only main saves, as in ci.yml: a branch's caches only push main's out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
             crates/silt-desktop -> target
