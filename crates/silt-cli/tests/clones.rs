@@ -72,3 +72,17 @@ fn only_one_daemon_runs_per_data_directory() {
     assert!(String::from_utf8_lossy(&second.stderr).contains("another Silt daemon already runs"));
     assert!(laptop.stdout(&["daemon", "status"]).starts_with("running"), "the first one is untouched");
 }
+
+#[test]
+fn a_thread_stays_on_this_machine_after_a_later_one_takes_its_clone() {
+    let root = common::temp_root("silt-clones-here");
+    let origin = origin(root.path());
+    let laptop = Machine::without_server(root.path(), "laptop", &origin);
+    laptop.silt(&["claude"]);
+    laptop.silt(&["claude"]);
+
+    let listed = laptop.web("GET", "/api/threads", None);
+    let locations: Vec<&str> =
+        listed.as_array().expect("threads").iter().filter_map(|thread| thread["location"].as_str()).collect();
+    assert_eq!(locations, ["here", "here"], "{listed}");
+}
