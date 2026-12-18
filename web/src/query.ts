@@ -132,6 +132,7 @@ export const keys = {
     ['voice', thread ?? '', workspace ?? ''] as const,
   voiceSettings: ['voice', 'settings'] as const,
   models: ['models'] as const,
+  localWeb: ['local-web'] as const,
   modelSearch: (words: string) => ['models', 'search', words] as const,
   modelFiles: (repo: string) => ['models', 'files', repo] as const,
   branches: (clone: string) => ['branches', clone] as const,

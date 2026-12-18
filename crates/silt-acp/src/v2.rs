@@ -506,7 +506,9 @@ impl Reading {
             SessionUpdate::SessionMessage(message) => self.message(message),
             SessionUpdate::ConfigOptionUpdate(update) => self.settings(settings_v2(update.config_options)),
             SessionUpdate::AvailableCommandsUpdate(update) => vec![Event::Commands(commands_v2(update.available_commands))],
-            SessionUpdate::UsageUpdate(usage) => vec![Event::Context { used: usage.used, size: usage.size }],
+            SessionUpdate::UsageUpdate(usage) => {
+                vec![Event::Context { used: usage.used, size: usage.size, speed: crate::host::speed_of(usage.meta.as_ref()) }]
+            }
             SessionUpdate::PromptSuggestionsUpdate(update) => vec![Event::Suggestion(
                 update.suggestions.first().map(|suggestion| all_text(&suggestion.prompt)).and_then(crate::host::suggested),
             )],

@@ -63,6 +63,7 @@ mod listing;
 mod live;
 mod load;
 mod loading;
+mod local_web;
 pub mod log_files;
 mod log_hub;
 mod mcp_admin;

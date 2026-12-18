@@ -83,6 +83,32 @@ Silt's set is the common core, the same as llama.cpp's own. It has no todo or pl
   - **Reasoning is dropped between tool calls,** which models trained to keep it (gpt-oss, DeepSeek V3.2 and later, GLM, Kimi K2 thinking) handle poorly ([#559](https://github.com/Urcra/silt/issues/559)).
 - With those fixed and the server set up as above, `local` should come within a few points of Claude Code on the same model for coding tasks, and be faster. That is an expectation from the comparisons above, not a measurement: [#142](https://github.com/Urcra/silt/issues/142), real hardware, should measure it.
 
+## Web search and fetch, and Silt's tools (2026-12-17)
+Researched from each project's current source for [#569](https://github.com/Urcra/silt/issues/569) and [#564](https://github.com/Urcra/silt/issues/564); ADR 0229 records what Silt chose.
+
+| Harness | Web search | On a local model with nothing set up | Fetch |
+|---|---|---|---|
+| Unsloth Studio | `ddgs` metasearch (DuckDuckGo, Brave, Mojeek, …), Wikipedia as backstop, no key | Works | Own HTML→Markdown, sized to 35% of the context with a `start` offset; refuses non-public addresses with DNS pinning |
+| OpenCode (and Kilo, built on it) | Providers: Exa and TinyFish keyless hosted endpoints; Tavily, Perplexity, Firecrawl with keys; a paid hosted proxy. A failing provider cools down | Works, asking which provider on first use | HTML→Markdown, 5 MiB, large output kept in storage |
+| Jan | Exa's keyless endpoint by default; SearXNG, Tavily, You.com | Works | Length-bounded |
+| Crush | Scrapes DuckDuckGo Lite, no key | Works | html-to-markdown; `agentic_fetch` has a small-model subagent read pages |
+| Goose | No tool: a built-in skill runs `uvx ddgs`, then Tavily, then SearXNG through the shell | Works, through the shell | `curl \| html2text`, 15k characters |
+| Continue | Its own hosted proxy | Works, through Continue's service | Readability → Markdown, 20k characters |
+| Open WebUI | About 30 engines; DDGS keyless, SearXNG the usual self-hosted choice | Off until configured | Loaders with real protection against private addresses |
+| Qwen Code | Alibaba DashScope only; MCP servers otherwise | None: the tool is left out on local models | Turndown, then a fast model summarizes |
+| Cline | Only search a provider runs itself | None | HTML stripped to text, never auto-approved |
+| LM Studio | None built in; community DuckDuckGo plugins | None | Plugins |
+| Ollama | Hosted `api/web_search` and `api/web_fetch` | Needs a free key | Hosted |
+| pi, Aider | None | None | Aider's `/web` scrapes with Playwright |
+| llama.cpp | None; DuckDuckGo and SearXNG attempts closed unmerged | — | — |
+
+What carries over:
+- **llama.cpp gives an API client inference only.** Its browser tools, MCP client, tool permission modes and auto-compaction live in its web app; its server tools are behind an internal endpoint (`GET/POST /tools`) it tells downstream applications not to use. What a harness can use from its API: `n_ctx` from `/props`, token counts from `/v1/chat/completions/input_tokens`, `timings` (with `predicted_per_second`, and `draft_n_accepted` under speculative decoding) on each answer, and `exceed_context_size_error` with `n_prompt_tokens` and `n_ctx`.
+- **Its auto-compaction is worth copying:** cuts aligned to whole steps, a list of files touched and commands run appended by code rather than the model, the summary request sent with the prefix the model last read so the cache holds, and one retry after an overflow.
+- **Tool calls from small models need repair.** Common fixes: argument aliases and type coercion (OpenCode, Unsloth), calls recovered from text such as Qwen's `<function=…>` XML (Qwen Code, Unsloth), schemas loosened for llama.cpp's grammar while validating the strict one (Qwen Code, Unsloth), and stopping a call repeated in a loop (Crush).
+- **Many MCP tools are found, not offered** (Qwen Code, pi, Unsloth), to keep a small context free.
+- **MTP speculative decoding** is merged in llama.cpp (`--spec-type draft-mtp`, `--spec-draft-n-max`, default 3). Prompt processing gets slower with it, and nothing tests it together with grammar-constrained tool calls yet. On Qwen4-35B-A3B UD-Q4_K_XL on an RTX 5090 with b13368: 166 tok/s writing without it, 226 with 2 draft tokens; 5,719 tok/s reading a 2,048-token prompt.
+
 ## Smaller findings, not filed yet
 - `edit` takes only an exact match. Aider, OpenCode and Codex fall back to whitespace-tolerant matching, which local models need more often.
 - `grep` and `glob` skip a fixed list of folders, not what `.gitignore` says. The `ignore` crate would do that, as ripgrep does.
