@@ -29,6 +29,12 @@ const ROWS: Row[] = [
     text: 'Keeps the list of agents you can add from the web UI up to date, once a day. Off, Silt lists the agents it was built with.',
     hosts: 'cdn.agentclientprotocol.com',
   },
+  {
+    key: 'model_prices',
+    label: 'Model prices',
+    text: 'Keeps the prices Usage estimates costs with up to date, once a day, so newer models are priced too. Off, Silt uses the prices it was built with and any you set.',
+    hosts: 'raw.githubusercontent.com',
+  },
 ]
 
 const PROXY_LABEL = "Load artifacts' libraries and fonts through Silt"

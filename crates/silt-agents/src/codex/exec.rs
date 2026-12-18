@@ -23,7 +23,8 @@ pub(super) fn read(value: &Value, started: &mut HashSet<String>) -> Option<Read>
                 let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
                 let (cached, reasoning) = (count("cached_input_tokens"), count("reasoning_output_tokens"));
                 read.entries.push(Entry::Usage {
-                    message: "turn".into(),
+                    // Unnamed, each turn is told apart by where its line is.
+                    message: String::new(),
                     // As in a rollout, `input_tokens` includes the cached ones.
                     input: count("input_tokens").saturating_sub(cached),
                     output: count("output_tokens").max(reasoning),
