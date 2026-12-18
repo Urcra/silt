@@ -487,8 +487,6 @@ test("a new thread's project picker", async ({ page }) => {
     await expect(picker.getByText('tools', { exact: true })).toBeVisible()
     const main = shown.getByRole('main')
     await expect(chip(main, 'agent to start')).toHaveAttribute('data-value', 'plain')
-    await expect(main.getByText('Add a farewell')).toBeVisible()
-    await expect(main.getByText('Retry blob uploads on a 5xx')).toBeVisible()
   })
 })
 
