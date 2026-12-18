@@ -86,7 +86,9 @@ mod tests {
         )
         .expect("reads");
         let mut overrides = PriceOverrides::default();
-        overrides.overrides.insert("gpt-7".into(), PriceOverride { input: 9.0, cache_read: None, cache_write: None, output: 9.0 });
+        overrides
+            .overrides
+            .insert("gpt-7".into(), PriceOverride { input: 9.0, cache_read: None, cache_write: None, output: 9.0 });
         let book = PriceBook::new(overrides).with_fetched(fetched);
         let source = |model: &str| book.lookup(model).map(|(price, source, _)| (source, price.input));
         assert_eq!(source("claude-opus-5-5"), Some((CostSource::Fetched, 3.0)));

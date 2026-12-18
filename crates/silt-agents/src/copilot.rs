@@ -155,8 +155,7 @@ pub(crate) fn usage_record(data: &Value, model: Option<&str>, fallback_id: &str)
     if input + cache_read + cache_write + output == 0 {
         return None;
     }
-    let message =
-        usage.pointer("/accounting/usageId").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(fallback_id);
+    let message = usage.pointer("/accounting/usageId").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(fallback_id);
     let model = usage.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).or(model);
     Some(Entry::Usage {
         message: message.to_owned(),

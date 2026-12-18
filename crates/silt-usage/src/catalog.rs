@@ -110,7 +110,10 @@ mod tests {
             "text-embedding-9": {"litellm_provider": "openai", "mode": "embedding", "input_cost_per_token": 1e-08}
         });
         let models = from_litellm(&list.to_string()).expect("reads");
-        assert_eq!(models.keys().map(String::as_str).collect::<Vec<_>>(), ["claude-haiku-5-5", "claude-opus-5-5", "gemini-4-neon", "gpt-6.2-sol"]);
+        assert_eq!(
+            models.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["claude-haiku-5-5", "claude-opus-5-5", "gemini-4-neon", "gpt-6.2-sol"]
+        );
 
         let opus = &models["claude-opus-5-5"];
         assert_eq!((opus.input, opus.output), (4.0, 20.0));

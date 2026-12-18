@@ -4150,7 +4150,10 @@ mod tests {
         let named = |id: &str, choice: silt_acp::Choice| model_named_by(id, Some(&choice));
         assert_eq!(named("opus", choice("opus", "Opus 5.5", "For complex work and everyday tasks")), "Opus 5.5");
         assert_eq!(named("default", choice("default", "Default (recommended)", "Opus 5.5")), "Opus 5.5");
-        assert_eq!(named("claude-opus-5.5", choice("claude-opus-5.5", "Claude Opus 5.5", "Powerful · High cost")), "claude-opus-5.5");
+        assert_eq!(
+            named("claude-opus-5.5", choice("claude-opus-5.5", "Claude Opus 5.5", "Powerful · High cost")),
+            "claude-opus-5.5"
+        );
         assert_eq!(named("gemini-4-neon", choice("gemini-4-neon", "Gemini 4 Neon", "")), "gemini-4-neon");
         assert_eq!(named("auto", choice("auto", "Auto", "Let Copilot pick the best model")), "auto");
         assert_eq!(model_named_by("sonnet", None), "sonnet");

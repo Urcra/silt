@@ -109,7 +109,14 @@ mod tests {
         ]}}));
         assert_eq!(
             rows,
-            [ModelUsage { model: "gpt-6.2-sol".into(), input: 20_000, output: 500, cache_read: 100_000, cache_write: 0, reasoning: 200 }]
+            [ModelUsage {
+                model: "gpt-6.2-sol".into(),
+                input: 20_000,
+                output: 500,
+                cache_read: 100_000,
+                cache_write: 0,
+                reasoning: 200
+            }]
         );
     }
 
