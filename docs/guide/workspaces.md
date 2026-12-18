@@ -253,7 +253,7 @@ Or **Leave** on the org's workspace in Settings › Workspaces. Leaving takes ef
 An admin removing you does the same, and each of your machines frees the workspace at its next fetch.
 
 ## Agent accounts
-An agent can be signed in more than once, such as your own Antigravity and the one your employer gives you. Each sign-in is an account, with a home of its own for the agent's sign-in, settings and transcripts ([ADR 0230](../adr/0230-agent-accounts.md)):
+An agent can be signed in more than once, such as your own Antigravity and the one your employer gives you. Each sign-in is an account, with a home of its own for the agent's sign-in, settings and transcripts:
 ```bash
 silt account add agy:acme --label Acme --colour slate
 silt account sign-in agy:acme
