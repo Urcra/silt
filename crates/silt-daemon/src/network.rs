@@ -43,6 +43,7 @@ pub(crate) struct Allowed {
     pub(crate) update_checks: bool,
     pub(crate) plan_usage: bool,
     pub(crate) agent_registry: bool,
+    pub(crate) model_prices: bool,
 }
 
 impl Allowed {
@@ -77,6 +78,7 @@ fn resolve(offline: bool, settings: NetworkSettings, no_update_checks: bool) -> 
         update_checks: !offline && settings.update_checks && !no_update_checks,
         plan_usage: !offline && settings.plan_usage,
         agent_registry: !offline && settings.agent_registry,
+        model_prices: !offline && settings.model_prices,
     }
 }
 
@@ -108,13 +110,20 @@ mod tests {
 
     #[test]
     fn offline_turns_every_switch_off_and_keeps_their_values() {
-        let settings = NetworkSettings { offline: true, update_checks: true, plan_usage: false, agent_registry: true };
+        let settings =
+            NetworkSettings { offline: true, update_checks: true, plan_usage: false, agent_registry: true, model_prices: true };
         let allowed = resolve(true, settings, false);
-        assert_eq!(allowed, Allowed { offline: true, update_checks: false, plan_usage: false, agent_registry: false });
+        assert_eq!(
+            allowed,
+            Allowed { offline: true, update_checks: false, plan_usage: false, agent_registry: false, model_prices: false }
+        );
         assert_eq!(allowed.no_plan_usage(), Some("this machine is offline"));
         assert_eq!(allowed.vendor_reach(), silt_vendor::Reach::KeptOnly);
         let online = resolve(false, settings, true);
-        assert_eq!(online, Allowed { offline: false, update_checks: false, plan_usage: false, agent_registry: true });
+        assert_eq!(
+            online,
+            Allowed { offline: false, update_checks: false, plan_usage: false, agent_registry: true, model_prices: true }
+        );
         assert_eq!(online.no_plan_usage(), Some("plan usage is off in Settings › Network"));
     }
 

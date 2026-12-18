@@ -1305,16 +1305,23 @@ mod tests {
             time::parse_timestamp("2026-01-02T03:04:05.250Z")
         );
 
-        // Copilot: tracks selectedModel and reads assistant.usage
+        // Copilot counts its cache inside inputTokens and names the model per call.
         let mut copilot = copilot::CopilotReader::default();
-        copilot.push(r#"{"type":"session.start","data":{"selectedModel":"claude-sonnet-4-6"}}"#);
+        copilot.push(r#"{"type":"session.model_change","data":{"newModel":"claude-sonnet-5.5"}}"#);
         let c = copilot.push(
-            r#"{"type":"assistant.usage","data":{"messageId":"c1","inputTokens":900,"cacheReadTokens":600,"outputTokens":100}}"#,
+            r#"{"type":"session.usage_record","data":{"usage":{"accounting":{"usageId":"msg_c1"},"model":"claude-opus-5.5","inputTokens":23759,"cacheReadTokens":0,"cacheWriteTokens":23755,"outputTokens":464,"reasoningTokens":58,"cost":15.0}}}"#,
         );
         assert!(c.entries.iter().any(|e| matches!(
             e,
-            Entry::Usage { message, input: 300, output: 100, cache_read: 600, model: Some(m), .. }
-            if message == "c1" && m == "claude-sonnet-4-6"
+            Entry::Usage { message, input: 4, output: 464, cache_read: 0, cache_write: 23_755, reasoning: 58, model: Some(m), cost_micros: None, .. }
+            if message == "msg_c1" && m == "claude-opus-5.5"
+        )));
+        let c = copilot.push(
+            r#"{"type":"session.usage_record","data":{"usage":{"inputTokens":1000,"cacheReadTokens":900,"outputTokens":10}}}"#,
+        );
+        assert!(c.entries.iter().any(|e| matches!(
+            e,
+            Entry::Usage { input: 100, cache_read: 900, model: Some(m), .. } if m == "claude-sonnet-5.5"
         )));
 
         // ACP detailed usage round-trips

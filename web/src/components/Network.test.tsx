@@ -4,7 +4,13 @@ import { afterEach, expect, test, vi } from 'vitest'
 import type { NetworkSettings, NetworkView } from '../api'
 import { NetworkSettingsSection } from './Network'
 
-const DEFAULTS: NetworkSettings = { offline: false, update_checks: true, plan_usage: true, agent_registry: true }
+const DEFAULTS: NetworkSettings = {
+  offline: false,
+  update_checks: true,
+  plan_usage: true,
+  agent_registry: true,
+  model_prices: true,
+}
 
 afterEach(() => {
   cleanup()
