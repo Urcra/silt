@@ -1,0 +1,1 @@
+- A thread stays open and keeps your draft if its agent status arrives incomplete. Silt retries automatically.
