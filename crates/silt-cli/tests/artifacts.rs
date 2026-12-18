@@ -750,7 +750,7 @@ fn reads_a_threads_files_with_no_device_online(laptop_only_commit: bool) {
             else {
                 return false;
             };
-            common::git(&mirror.path(), &["for-each-ref", "--format=%(objectname)", "refs/silt/"]).contains(wip)
+            common::git(&mirror.path(), &["--git-dir=.", "for-each-ref", "--format=%(objectname)", "refs/silt/"]).contains(wip)
         };
         assert!(eventually(mirrored), "the laptop's commit is on the server's mirror");
     }

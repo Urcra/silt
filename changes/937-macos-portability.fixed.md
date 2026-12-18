@@ -1,0 +1,1 @@
+- Local MCP servers on macOS can start without reading unrelated files, and ADB forwarding works with long temporary paths. Silt's managed Git directories also work with `safe.bareRepository=explicit`.

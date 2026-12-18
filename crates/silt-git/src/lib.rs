@@ -354,7 +354,7 @@ impl Repo {
         std::fs::create_dir_all(path)?;
         run_git(path, &["init", "--quiet", "--initial-branch=main"], None)?;
         run_git(path, &["config", CHAT_KEY, project], None)?;
-        let commit = chat_root(path)?;
+        let commit = chat_root(path, None)?;
         run_git(path, &["update-ref", "refs/heads/main", &commit.to_string()], None)?;
         Self::discover(path)
     }
@@ -366,7 +366,7 @@ impl Repo {
         std::fs::create_dir_all(path)?;
         run_git(path, &["init", "--quiet", "--initial-branch=main"], None)?;
         run_git(path, &["config", CHAT_KEY, silt_types::CHATS], None)?;
-        let commit = chat_root(path)?;
+        let commit = chat_root(path, None)?;
         run_git(path, &["update-ref", "refs/heads/main", &commit.to_string()], None)?;
         Self::discover(path)
     }
@@ -742,23 +742,26 @@ const WORKSPACE_KEY: &str = "silt.workspace";
 /// Writes every chat's first commit in the repository at `dir`: the empty
 /// tree, with a fixed author, committer, date, message and encoding, so its
 /// id is the same everywhere.
-fn chat_root(dir: &Path) -> Result<GitOid, GitError> {
-    let tree = run_git(dir, &["mktree"], Some(b""))?;
+fn chat_root(dir: &Path, git_dir: Option<&Path>) -> Result<GitOid, GitError> {
+    let mut envs: Vec<(String, String)> =
+        git_dir.into_iter().map(|dir| ("GIT_DIR".to_owned(), dir.to_string_lossy().into_owned())).collect();
+    let tree = run_git_with(dir, &["mktree"], Some(b""), &envs)?;
     let tree = String::from_utf8_lossy(&tree).trim().to_owned();
-    let envs: Vec<(String, String)> = [
-        ("GIT_AUTHOR_NAME", "Silt"),
-        ("GIT_AUTHOR_EMAIL", "chats@silt.invalid"),
-        ("GIT_AUTHOR_DATE", "@0 +0000"),
-        ("GIT_COMMITTER_NAME", "Silt"),
-        ("GIT_COMMITTER_EMAIL", "chats@silt.invalid"),
-        ("GIT_COMMITTER_DATE", "@0 +0000"),
-        ("GIT_CONFIG_COUNT", "1"),
-        ("GIT_CONFIG_KEY_0", "i18n.commitEncoding"),
-        ("GIT_CONFIG_VALUE_0", "UTF-8"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-    .collect();
+    envs.extend(
+        [
+            ("GIT_AUTHOR_NAME", "Silt"),
+            ("GIT_AUTHOR_EMAIL", "chats@silt.invalid"),
+            ("GIT_AUTHOR_DATE", "@0 +0000"),
+            ("GIT_COMMITTER_NAME", "Silt"),
+            ("GIT_COMMITTER_EMAIL", "chats@silt.invalid"),
+            ("GIT_COMMITTER_DATE", "@0 +0000"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "i18n.commitEncoding"),
+            ("GIT_CONFIG_VALUE_0", "UTF-8"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    );
     let commit = run_git_with(dir, &["commit-tree", "--no-gpg-sign", "-m", "Silt chat", &tree], None, &envs)?;
     String::from_utf8_lossy(&commit)
         .trim()
@@ -768,6 +771,11 @@ fn chat_root(dir: &Path) -> Result<GitOid, GitError> {
 
 pub(crate) fn run_git(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, GitError> {
     run_git_with(dir, args, stdin, &[])
+}
+
+pub(crate) fn run_git_dir(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let args: Vec<_> = std::iter::once("--git-dir=.").chain(args.iter().copied()).collect();
+    run_git(dir, &args, None)
 }
 
 /// Settings for every git command Silt runs. A checkout holds other

@@ -21,6 +21,75 @@ fn fake_claude() -> PathBuf {
     fake
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_keeps_personal_claude_state_and_git_in_place_while_an_agent_stages_edits() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().join("Users/test");
+    let data = home.join(".local/share/silt");
+    let claude = home.join(".claude");
+    let checkout = home.join("projects/app");
+    fs::create_dir_all(&claude).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    fs::write(home.join("private.txt"), "private").unwrap();
+    let config = claude.join(".claude.json");
+    let history = claude.join("history.jsonl");
+    fs::write(&config, "{}").unwrap();
+    fs::write(&history, "personal").unwrap();
+    let scratch = data.join("runs/test");
+    let reach = silt_workspace::Reach::of(&silt_workspace::Policy {
+        backend: Some(silt_workspace::Backend::Seatbelt),
+        network: Some(silt_workspace::Network::None),
+        ..Default::default()
+    });
+    let run = silt_daemon::sandbox::prepare(&silt_daemon::sandbox::Run {
+        data_dir: &data,
+        thread: "t1",
+        agent: Some(&silt_agents::claude::ClaudeCode),
+        checkout: &checkout,
+        workspace: "default",
+        scratch: &scratch,
+        reach: &reach,
+        token: "test",
+        env: vec![("CLAUDE_CONFIG_DIR".into(), claude.to_string_lossy().into_owned())],
+        given: vec![],
+        read_only: vec![],
+        relayed: vec![],
+        gateway_credentials: None,
+    })
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_silt"))
+        .current_dir(&checkout)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .envs(run.env)
+        .args(["sandbox-run", "--plan"])
+        .arg(scratch.join("sandbox.json"))
+        .args(["--", "/bin/sh", "-ec"])
+        .arg(
+            r#"
+            echo edit > changes.txt
+            git add changes.txt
+            echo '{}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+            if cat "$HOME/private.txt"; then exit 10; fi
+            if cat "$1/history.jsonl"; then exit 11; fi
+            if echo changed >> "$1/history.jsonl"; then exit 12; fi
+            if echo changed > "$1/.claude.json"; then exit 13; fi
+            if /bin/mv .git moved; then exit 14; fi
+            "#,
+        )
+        .arg("agent")
+        .arg(&claude)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read_to_string(config).unwrap(), "{}");
+    assert_eq!(fs::read_to_string(history).unwrap(), "personal");
+    git(&checkout, &["ls-files", "--error-unmatch", "changes.txt"]);
+}
+
 struct Env {
     _dirs: Vec<tempfile::TempDir>,
     silt_home: PathBuf,
@@ -3636,10 +3705,10 @@ fn a_sandboxed_agent_asks_for_a_folder_and_is_restarted_with_it() {
 /// 0140): its agent runs sandboxed in a workspace that doesn't ask for it,
 /// the choice is kept for its later runs, and once forgotten the next run
 /// follows the workspace again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_thread_chooses_silts_sandbox_for_itself() {
-    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::Bubblewrap).is_some() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
         eprintln!("skipped: this machine can't make Silt's sandbox");
         return;
     }

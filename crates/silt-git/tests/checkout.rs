@@ -43,7 +43,7 @@ fn managed_checkout_borrows_objects_and_stays_out_of_the_source() {
     assert_eq!(stdout(git(&checkout.path, &["status", "--porcelain"])), "");
     assert_eq!(stdout(git(&checkout.path, &["rev-parse", "HEAD"])), base.to_string());
     assert_eq!(stdout(git(&checkout.path, &["remote"])), "local\norigin");
-    assert!(stdout(git(&checkout.git_dir, &["count-objects", "-v"])).contains("count: 0"));
+    assert!(stdout(git(&checkout.git_dir, &["--git-dir=.", "count-objects", "-v"])).contains("count: 0"));
     assert_eq!(stdout(git(repo.root(), &["status", "--porcelain"])), "", "source sees nothing new");
 }
 
@@ -59,7 +59,7 @@ fn a_made_checkout_is_kept_and_an_interrupted_one_made_again() {
     assert!(checkout.path.join("work.txt").exists(), "making it again keeps what is there");
 
     let interrupted = repo.create_managed_checkout("t7", base, None).expect("creates");
-    git(&interrupted.git_dir, &["config", "--unset", "silt.ready"]);
+    git(&interrupted.git_dir, &["--git-dir=.", "config", "--unset", "silt.ready"]);
     for entry in fs::read_dir(&interrupted.path).expect("lists").flatten() {
         if entry.file_name() != ".git" {
             fs::remove_file(entry.path()).expect("remove");

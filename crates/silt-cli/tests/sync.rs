@@ -664,7 +664,7 @@ fn mirrored(server_data: &Path) -> String {
     let Some(mirror) = fs::read_dir(server_data.join("git")).ok().and_then(|mut dirs| dirs.next()).and_then(Result::ok) else {
         return String::new();
     };
-    git(&mirror.path(), &["for-each-ref", "--format=%(objectname)", "refs/silt/threads/"])
+    git(&mirror.path(), &["--git-dir=.", "for-each-ref", "--format=%(objectname)", "refs/silt/threads/"])
 }
 
 fn dir_contains(dir: &Path, needle: &[u8]) -> bool {
