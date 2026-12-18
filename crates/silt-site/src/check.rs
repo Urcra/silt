@@ -1,5 +1,6 @@
 //! Checks over the docs as a whole: every page can be reached from the
-//! guide, and every `silt` command they name is in the reference.
+//! guide, every `silt` command they name is in the reference, and pages for
+//! people using Silt cite no decision records.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -112,6 +113,18 @@ pub fn is_documented(words: &[String], known: &BTreeSet<Vec<String>>) -> bool {
     !(has_subcommands && words.len() > length)
 }
 
+/// Whether `markdown` cites a decision record, by its number (`ADR 0123`)
+/// or by a link into `adr/`. Pages for people using Silt say what it does,
+/// not which record decided it (ADR 0228).
+pub fn cites_an_adr(markdown: &str) -> bool {
+    let links = Parser::new(markdown)
+        .any(|event| matches!(&event, Event::Start(Tag::Link { dest_url, .. }) if dest_url.contains("adr/")));
+    links
+        || markdown
+            .match_indices("ADR ")
+            .any(|(at, _)| markdown.as_bytes().get(at + 4..at + 8).is_some_and(|number| number.iter().all(u8::is_ascii_digit)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +167,14 @@ mod tests {
         assert!(!is_documented(&words("mr frobnicate"), &known));
         assert!(!is_documented(&words("frobnicate"), &known));
         assert!(is_documented(&words("server user"), &known));
+    }
+
+    #[test]
+    fn a_page_cites_an_adr_by_its_number_or_a_link_into_adr() {
+        assert!(cites_an_adr("The design is in ADR 0006."));
+        assert!(cites_an_adr("See [the decision](../adr/0006-product-direction.md)."));
+        assert!(cites_an_adr("See [why](https://github.com/Urcra/silt/blob/main/docs/adr/0006-product-direction.md)."));
+        assert!(!cites_an_adr("A link to `docs/adr/0164-deep-research.md` opens beside the conversation."));
+        assert!(!cites_an_adr("An ADR records a decision; ADR 12 is not a number of four digits."));
     }
 }
