@@ -23,19 +23,35 @@ The most specific rule decides: a remote beats a folder, and a longer match beat
 
 A project whose threads already sync with a server can only move to a workspace that syncs with the same server: threads never move between servers.
 
+## Examples
+```bash
+# Work: only Claude Code, asking before commands outside the sandbox and free inside it
+silt workspace new Work --server https://silt.acme.dev --remote 'github.com/acme/*'
+silt workspace policy Work --agents claude --silt-sandbox on \
+  --max-preset ask_before_commands --max-preset-sandboxed full_access \
+  --network gateway --hosts '*.github.com,registry.npmjs.org'
+
+# Personal: any agent, synced with your own server
+silt workspace new Personal --server https://silt.example.com --folder ~/src
+
+# Incidents: logs with personal data, local models only, never leaving the machine
+silt workspace new Incidents --local-only --folder ~/incidents
+```
+The rest of this page says what each part does.
+
 ## Rules
 ```bash
 silt workspace policy Work --agents copilot --max-preset ask_before_commands --sandbox on
 ```
 - `--agents`: the agents allowed, such as `claude`, `codex`, `copilot`, `gemini`, `agy` and `opencode`, or `any`. One name covers an agent's command-line program and its web UI adapter. `--custom-agents off` refuses the agents in your `agents.json`.
 - `--max-preset`: the most an agent may do without asking: `ask_for_everything`, `plan`, `ask_before_commands`, `auto` or `full_access`. It also caps the agent's own modes, such as Claude's auto mode and bypass permissions, and Copilot's Autopilot.
-- `--max-preset-sandboxed`: the same for an agent in Silt's sandbox, or `same` for `--max-preset`'s, which holds there when it isn't set. With `--max-preset ask_before_commands --max-preset-sandboxed full_access`, an agent asks before commands outside, and runs freely inside Silt's sandbox. An agent's own sandbox counts as outside, as Silt can't check what it allows ([ADR 0172](../adr/0172-a-server-is-one-org.md)).
+- `--max-preset-sandboxed`: the same for an agent in Silt's sandbox, or `same` for `--max-preset`'s, which holds there when it isn't set. With `--max-preset ask_before_commands --max-preset-sandboxed full_access`, an agent asks before commands outside, and runs freely inside Silt's sandbox. An agent's own sandbox counts as outside, as Silt can't check what it allows.
 - `--sandbox on`: agents run only with their own sandbox on, and fail rather than run without one. Silt's sandbox (below) also counts.
 - `--hide-other-workspaces on`: the sandbox also keeps the agent away from Silt's data and other workspaces' folders. It turns the agent's own sandbox on too. Silt's own sandbox always does. It isn't needed to keep history apart: Silt's history tools never show an agent another workspace's threads.
 - `--silt-sandbox on`: agents run in Silt's own sandbox (below).
 - `--home-locked on`: the workspace's projects keep its server, with no other and not this machine only.
 - `--connectors tracker,calendar`: the page connectors its artifacts' pages may call, by name, or `any`. A page calling another is refused. An org's list applies too, so a page may call only what both allow.
-- `--computer virtual`: agents may see and drive a computer ([ADR 0161](../adr/0161-computer-use.md)). `off` is the default; `virtual` gives each thread a desktop in a sandbox of its own, which you grant a run or the thread before an agent uses it; `host` allows your own desktop too, app by app, and never to a run in Silt's sandbox.
+- `--computer virtual`: agents may see and drive a computer. `off` is the default; `virtual` gives each thread a desktop in a sandbox of its own, which you grant a run or the thread before an agent uses it; `host` allows your own desktop too, app by app, and never to a run in Silt's sandbox.
   - `--computer-profile`: the format the computer tools mirror. `auto`, the default, gives each model the one it was trained on: Claude's, OpenAI's or Gemini's, and `agnostic` for the rest. `claude`, `openai`, `gemini` or `agnostic` gives every agent that one.
   - `--computer-builtin on`: Claude Code and Copilot use their own computer use instead of Silt's. It drives your real desktop under the CLI's own rules, so it runs only outside Silt's sandbox.
     - Only you can turn it on, in the CLI: in Claude Code with `/mcp` (select `computer-use`, then Enable; macOS only, not with `-p`), in Copilot with `/computer on` (macOS and Windows). `silt claude` and `silt copilot` remind you how when they start.
@@ -46,7 +62,7 @@ silt workspace policy Work --agents copilot --max-preset ask_before_commands --s
 
 A workspace's defaults only preselect. In Settings › Workspaces, under **New threads start with**, choose the agent and permissions new threads and chats start with, and for each agent its model, effort and mode. Silt offers the choices an agent listed when it last ran on this machine, so run an agent once before setting its defaults.
 
-Under **Dictation**, a workspace can choose its own engine rather than this machine's, and for ElevenLabs Scribe a key of its own, such as your employer's ElevenLabs account, kept in this machine's keyring ([Web UI](web-ui.md)).
+Under **Dictation**, a workspace can choose its own engine rather than this machine's, and for ElevenLabs Scribe a key of its own, such as your employer's ElevenLabs account, kept in this machine's keyring ([Dictation](working-with-agents.md#dictation)).
 
 Rules refuse; they don't just preselect. `silt claude` in a workspace that doesn't allow Claude stops and says which rule, and `silt claude --dangerously-skip-permissions` under a cap does too. So does the web UI, which also greys out what the rules refuse. Silt also passes each agent its own locks: Claude Code gets settings with bypass permissions turned off and its sandbox on, Codex its sandbox and approval modes.
 
@@ -98,7 +114,11 @@ silt workspace policy Work --ask-folders "~/code:ask,~/code/acme:allow:rw,~/code
 Nothing changes in the running sandbox. When the agent's turn ends, Silt stops it, starts its sandbox again with the folder at its own path, and resumes its session: in the web UI it's told what's now there and goes on by itself; `silt claude` says so in the terminal and resumes Claude Code. `silt access show <thread>` lists the folders granted, and `silt access unfolder <thread> <path>` takes one back, gone at the end of the agent's next turn. Grants are this machine's: a thread resumed elsewhere starts without them.
 
 ### GitHub through its plugin
-GitHub, shipped with Silt, gives a sandboxed agent clones, pushes and GitHub's API, each by your rules, without its ever holding a token. Turn it on in a workspace, name the repos each environment covers, and give it a credential:
+The GitHub plugin requires both an enabled workspace and a run inside Silt's sandbox. If `github_repo` is missing, check the shield in the thread's composer. A thread can override the workspace's sandbox setting. Restart the agent after turning the sandbox on.
+
+Outside Silt's sandbox, Git or `gh` may still work using the machine's credentials. The plugin's approval rules don't cover those commands.
+
+To set up the plugin, name the repositories each environment covers, link a credential and enable the plugin in the workspace.
 ```bash
 silt credential add work-github --workspace work --host api.github.com --scheme Bearer --command "gh auth token"
 silt plugin environment silt.github acme "acme/*"
@@ -224,7 +244,7 @@ Content the agent writes in the checkout is untrusted once it leaves the sandbox
 An org's admins can set the same rules on their server, in the Org page's Policy section, or with `silt org policy`. A server is one org, so they apply to every member's workspace bound to that server, together with the member's own rules: the stricter of each wins, so a member can add to the org's rules but never loosen them. Computer use stays each member's choice: `silt org policy --computer virtual` is the most a member may turn on, `--computer-profile` chooses the format for everyone, and `--refuse-computer-builtin` and `--refuse-screenshot-sync` refuse those two. A machine fetches the policy when it signs in and with each listing, and starts no agent in the workspace before it has.
 
 ## An org's workspace
-Signing in to a server makes a workspace for its org, named after it and bound to it. Each server gets its own. Default keeps the server it synced with before, and stays yours ([ADR 0172](../adr/0172-a-server-is-one-org.md)).
+Signing in to a server makes a workspace for its org, named after it and bound to it. Each server gets its own. Default keeps the server it synced with before, and stays yours.
 
 The org's admins claim the remote patterns of its projects:
 

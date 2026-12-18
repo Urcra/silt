@@ -10,7 +10,13 @@ fn text(error: &keyring::Error) -> String {
 
 /// Silt's secret named `name`, none when the keyring keeps none by it.
 pub fn secret(name: &str) -> Result<Option<String>, String> {
-    let entry = keyring::Entry::new(SERVICE, name).map_err(|error| text(&error))?;
+    keyring_secret(SERVICE, name)
+}
+
+/// Another program's secret, kept under `service` for `user`, none when the
+/// keyring keeps none by it.
+pub fn keyring_secret(service: &str, user: &str) -> Result<Option<String>, String> {
+    let entry = keyring::Entry::new(service, user).map_err(|error| text(&error))?;
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),

@@ -44,6 +44,8 @@ pub(crate) struct Viewer {
 struct Facts {
     /// Each project's own setting.
     projects: HashMap<String, Option<Visibility>>,
+    /// Each multi-repo project's members' projects (ADR 0225).
+    members: HashMap<String, Vec<String>>,
     /// The org's default, for a project without its own.
     default: Option<Visibility>,
     /// Threads that aren't deleted.
@@ -67,6 +69,10 @@ impl Facts {
             .into_iter()
             .map(|row| (row.repo, level(row.visibility)))
             .collect();
+        let mut members: HashMap<String, Vec<String>> = HashMap::new();
+        for row in sqlx::query!("SELECT project, source FROM project_members").fetch_all(db).await? {
+            members.entry(row.project).or_default().push(row.source);
+        }
         let default = Some(crate::orgs::settings(db).await?.default_visibility);
         let threads: HashMap<ThreadId, ThreadRow> = sqlx::query!(
             r#"SELECT id, family_id, owner_id AS "owner_id: UserId", visibility, repo FROM threads WHERE deleted_ms IS NULL"#
@@ -94,17 +100,25 @@ impl Facts {
             .collect();
         let known_threads =
             sqlx::query_scalar!("SELECT id FROM threads").fetch_all(db).await?.iter().map(|id| ThreadId(id_from(id))).collect();
-        Ok(Self { projects, default, threads, owned, known_threads })
+        Ok(Self { projects, members, default, threads, owned, known_threads })
     }
 
     /// The visibility the thread takes, following forks to their source and
     /// then the project and the org's default.
     fn effective(&self, mut thread: ThreadId) -> Visibility {
+        let project =
+            |repo: &str| self.projects.get(repo).cloned().flatten().or_else(|| self.default.clone()).unwrap_or(Visibility::Org);
         let fallback = |repo: &str| {
             if silt_types::is_personal(repo) {
                 return Visibility::Private;
             }
-            self.projects.get(repo).cloned().flatten().or_else(|| self.default.clone()).unwrap_or(Visibility::Org)
+            // Its threads hold every member's files, so they're seen only
+            // where every member is (ADR 0225).
+            let members = self.members.get(repo).map(Vec::as_slice).unwrap_or_default();
+            if members.iter().any(|member| project(member) == Visibility::Private) {
+                return Visibility::Private;
+            }
+            project(repo)
         };
         // Fork chains are short and acyclic, but stay safe against bad data.
         for _ in 0..64 {

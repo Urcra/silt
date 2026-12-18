@@ -356,6 +356,13 @@ impl Remote {
         Ok(())
     }
 
+    /// Makes a multi-repo project, or changes its members (ADR 0225).
+    pub async fn set_members(&self, set: &silt_proto::project::SetMembers) -> Result<(), RemoteError> {
+        let response = self.request(reqwest::Method::PUT, "/v1/projects/members").json(set).send().await?;
+        checked(response).await?;
+        Ok(())
+    }
+
     pub async fn projects(&self) -> Result<silt_proto::ProjectsReply, RemoteError> {
         let response = self.request(reqwest::Method::GET, "/v1/projects").send().await?;
         Ok(checked(response).await?.json().await?)

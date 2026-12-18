@@ -304,17 +304,15 @@ impl ConnectTo<Agent> for V1 {
                             connection.spawn(async move {
                                 match sent.block_task().await {
                                     Ok(response) => {
-                                        if let Some(usage) = &response.usage {
-                                            let cache_read = usage.cached_read_tokens.unwrap_or(0);
-                                            let cache_write = usage.cached_write_tokens.unwrap_or(0);
-                                            let reasoning = usage.thought_tokens.unwrap_or(0);
-                                            let _ = ended.send(Event::TurnUsage {
-                                                input: usage.input_tokens,
-                                                output: usage.output_tokens.max(reasoning),
-                                                cache_read,
-                                                cache_write,
-                                                reasoning,
-                                            });
+                                        let counts = response.usage.as_ref().map(|usage| crate::turn_usage::Counts {
+                                            input: usage.input_tokens,
+                                            output: usage.output_tokens,
+                                            cache_read: usage.cached_read_tokens,
+                                            cache_write: usage.cached_write_tokens,
+                                            reasoning: usage.thought_tokens,
+                                        });
+                                        if let Some(used) = crate::turn_usage::event(counts, response.meta.as_ref()) {
+                                            let _ = ended.send(used);
                                         }
                                         let _ = ended.send(Event::TurnEnded { reason: stop_reason(response.stop_reason) });
                                     }

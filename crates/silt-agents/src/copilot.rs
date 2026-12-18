@@ -67,39 +67,17 @@ impl Reader for CopilotReader {
         let parsed = serde_json::from_str::<Value>(line).ok();
         let kind = parsed.as_ref().and_then(|value| value.get("type").and_then(Value::as_str)).unwrap_or_default();
         if let Some(data) = parsed.as_ref().and_then(|value| value.get("data")) {
-            if let Some(model) =
-                data.get("selectedModel").or_else(|| data.get("model")).and_then(Value::as_str).filter(|m| !m.is_empty())
+            if let Some(model) = ["selectedModel", "newModel", "model"]
+                .iter()
+                .find_map(|key| data.get(*key).and_then(Value::as_str))
+                .filter(|m| !m.is_empty())
             {
                 self.model = Some(model.to_owned());
             }
-            if kind == "assistant.usage" {
-                let count = |keys: &[&str]| keys.iter().find_map(|k| data.get(*k).and_then(Value::as_u64)).unwrap_or(0);
-                let raw_in = count(&["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]);
-                let cache_read = count(&["cacheReadTokens", "cache_read_tokens", "cachedInputTokens", "cached_input_tokens"]);
-                let cache_write = count(&["cacheWriteTokens", "cache_write_tokens", "cacheCreationTokens"]);
-                let output = count(&["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
-                let reasoning = count(&["reasoningTokens", "reasoning_tokens", "thinkingTokens"]);
-                let uncached_in = raw_in.saturating_sub(cache_read);
-                if uncached_in + cache_read + cache_write + output > 0 {
-                    self.usage_seq += 1;
-                    let id = data
-                        .get("messageId")
-                        .or_else(|| parsed.as_ref().and_then(|v| v.get("id")))
-                        .and_then(Value::as_str)
-                        .map_or_else(|| format!("copilot-{}", self.usage_seq), str::to_owned);
-                    read.entries.push(Entry::Usage {
-                        message: id,
-                        input: uncached_in,
-                        output: output.max(reasoning),
-                        cache_read,
-                        cache_write,
-                        cache_write_1h: 0,
-                        reasoning,
-                        model: self.model.clone(),
-                        cost_micros: data.get("cost").and_then(Value::as_f64).and_then(crate::entry::usd_to_micros),
-                        local: false,
-                    });
-                }
+            if kind == "session.usage_record" {
+                self.usage_seq += 1;
+                let fallback = format!("copilot-{}", self.usage_seq);
+                read.entries.extend(usage_record(data, self.model.as_deref(), &fallback));
             }
         }
         // A subagent's events neither start nor end the session's turns.
@@ -161,6 +139,36 @@ impl CopilotReader {
             }
         }
     }
+}
+
+/// What one model call took, from a `session.usage_record` event's `data`.
+/// Copilot counts cache reads and writes inside `inputTokens`, and its `cost`
+/// is in premium requests, not dollars.
+pub(crate) fn usage_record(data: &Value, model: Option<&str>, fallback_id: &str) -> Option<Entry> {
+    let usage = data.get("usage")?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = count("cacheReadTokens");
+    let cache_write = count("cacheWriteTokens");
+    let input = count("inputTokens").saturating_sub(cache_read).saturating_sub(cache_write);
+    let output = count("outputTokens");
+    let reasoning = count("reasoningTokens");
+    if input + cache_read + cache_write + output == 0 {
+        return None;
+    }
+    let message = usage.pointer("/accounting/usageId").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or(fallback_id);
+    let model = usage.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).or(model);
+    Some(Entry::Usage {
+        message: message.to_owned(),
+        input,
+        output: output.max(reasoning),
+        cache_read,
+        cache_write,
+        cache_write_1h: 0,
+        reasoning,
+        model: model.map(str::to_owned),
+        cost_micros: None,
+        local: false,
+    })
 }
 
 /// The conversation steps and turn marks in one event.
@@ -283,6 +291,21 @@ pub fn compactions(lines: &str) -> Vec<Option<String>> {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.compaction_complete"))
         .filter_map(|event| applied_compaction(event.get("data")?))
+        .collect()
+}
+
+/// What each model call in `lines` of an `events.jsonl` took, which
+/// Copilot's ACP adapter sums up without its cache or its model.
+pub fn usage_of(lines: &str) -> Vec<Entry> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"session.usage_record\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event.get("type").and_then(Value::as_str) == Some("session.usage_record"))
+        .filter_map(|event| {
+            let id = event.get("id").and_then(Value::as_str).unwrap_or_default();
+            usage_record(event.get("data")?, None, id)
+        })
         .collect()
 }
 
@@ -435,21 +458,38 @@ pub fn event_lines(messages: &[(Role, String)], cwd: &Path, id: &str) -> Vec<Str
 pub struct Copilot;
 
 /// Copilot's token, added at the gateway for its model's API only, never
-/// held in a sandbox (ADR 0103).
-const COPILOT_APIS: [crate::ModelApi; 2] = [
-    crate::ModelApi {
-        variable: "COPILOT_GITHUB_TOKEN",
-        host: "api.githubcopilot.com",
-        header: "authorization",
-        scheme: "Bearer",
-    },
-    crate::ModelApi {
-        variable: "COPILOT_GITHUB_TOKEN",
-        host: "api.individual.githubcopilot.com",
-        header: "authorization",
-        scheme: "Bearer",
-    },
+/// held in a sandbox (ADR 0103): one host per plan, and on GitHub's API
+/// only where it looks up the account's Copilot and its MCP policy.
+const COPILOT_APIS: [crate::ModelApi; 6] = [
+    copilot_api("api.githubcopilot.com", "/"),
+    copilot_api("api.individual.githubcopilot.com", "/"),
+    copilot_api("api.business.githubcopilot.com", "/"),
+    copilot_api("api.enterprise.githubcopilot.com", "/"),
+    copilot_api("api.github.com", "/copilot_internal/"),
+    // Without its organization's MCP policy it blocks every MCP server, Silt's too.
+    copilot_api("api.github.com", "/copilot/mcp_registry"),
 ];
+
+const fn copilot_api(host: &'static str, path: &'static str) -> crate::ModelApi {
+    crate::ModelApi { variable: "COPILOT_GITHUB_TOKEN", host, path, header: "authorization", scheme: "Bearer" }
+}
+
+/// Where `copilot login` kept the sign-in `config` names as the last one, in
+/// the keyring: by `<host>:<login>:github`, or `<host>:<login>` before.
+/// Only github.com's, as the gateway adds it for github.com's Copilot alone.
+fn keyring_key(config: &str) -> Option<crate::KeyringKey> {
+    let json: String = config.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let config: Value = serde_json::from_str(&json).ok()?;
+    let user = config.get("lastLoggedInUser")?;
+    let host = user.get("host")?.as_str()?;
+    let login = user.get("login")?.as_str()?;
+    let valid = !login.is_empty() && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    (host == "https://github.com" && valid).then(|| crate::KeyringKey {
+        variable: "COPILOT_GITHUB_TOKEN",
+        service: "copilot-cli",
+        users: vec![format!("{host}:{login}:github"), format!("{host}:{login}")],
+    })
+}
 
 impl Agent for Copilot {
     fn model_apis(&self) -> &'static [crate::ModelApi] {
@@ -457,7 +497,24 @@ impl Agent for Copilot {
     }
 
     fn model_hosts(&self) -> &'static [&'static str] {
-        &["api.githubcopilot.com", "api.individual.githubcopilot.com", "api.github.com", "github.com"]
+        &[
+            "api.githubcopilot.com",
+            "api.individual.githubcopilot.com",
+            "api.business.githubcopilot.com",
+            "api.enterprise.githubcopilot.com",
+            "api.github.com",
+            "github.com",
+        ]
+    }
+
+    fn key_placeholder(&self) -> Option<&'static str> {
+        // It ignores a token whose prefix isn't a GitHub token's.
+        Some("gho_siltplaceholder00000000000000000000")
+    }
+
+    fn keyring_keys(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::KeyringKey> {
+        let config = crate::home_from(home, env, "COPILOT_HOME", ".copilot").join("config.json");
+        fs::read_to_string(config).ok().as_deref().and_then(keyring_key).into_iter().collect()
     }
     fn homes(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         vec![crate::home_from(home, env, "COPILOT_HOME", ".copilot")]
@@ -865,6 +922,18 @@ mod tests {
         assert_eq!(calls(&mut reader, started), vec![Some("call_3".into())], "woken by the message to an idle helper");
         assert_eq!(calls(&mut reader, completed), vec![None]);
         assert_eq!(calls(&mut reader, started), vec![Some("call_1".into())], "the message to it at work woke nothing");
+    }
+
+    #[test]
+    fn the_last_sign_in_is_found_in_the_keyring_by_host_and_login() {
+        let config = "// This file is managed automatically.\n{\n  \"lastLoggedInUser\": {\"host\": \"https://github.com\", \"login\": \"octo-cat\"}\n}\n";
+        let key = keyring_key(config).expect("a key");
+        assert_eq!((key.variable, key.service), ("COPILOT_GITHUB_TOKEN", "copilot-cli"));
+        assert_eq!(key.users, ["https://github.com:octo-cat:github", "https://github.com:octo-cat"]);
+        let elsewhere = r#"{"lastLoggedInUser": {"host": "https://acme.ghe.com", "login": "octo"}}"#;
+        assert_eq!(keyring_key(elsewhere), None, "only github.com's goes on at the gateway");
+        assert_eq!(keyring_key(r#"{"lastLoggedInUser": {"host": "https://github.com", "login": "a:b"}}"#), None);
+        assert_eq!(keyring_key("{}"), None);
     }
 
     #[test]

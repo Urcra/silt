@@ -994,3 +994,63 @@ async fn a_family_loads_from_its_snapshot_and_what_was_stored_since() {
     let reply: PushReply = client.push(all.clone()).await.json().await.expect("push reply");
     assert_eq!((reply.accepted, reply.seq), (1, 1203));
 }
+
+#[tokio::test]
+async fn multi_repo_projects_hold_their_members_and_see_as_their_members_do() {
+    use silt_proto::project::{Member, MemberSource, SetMembers};
+    use silt_types::{MemberPath, ProjectId, multi_project};
+    let data = tempfile::tempdir().expect("temp dir");
+    let base = start(data.path()).await;
+    let (admin, _) = Client::login(data.path(), &base).await;
+    let (alice, _) = Client::login_as(data.path(), &base, "alice").await;
+    let (bob, _) = Client::login_as(data.path(), &base, "bob").await;
+    let key = multi_project(ProjectId(7));
+    let member = |path: &str, project: &str| Member {
+        path: MemberPath::new(path).expect("valid"),
+        source: MemberSource::Repository { project: project.into() },
+        fixed: false,
+    };
+    let set = |client: &Client, members: Vec<Member>| {
+        let body = SetMembers { repo: key.clone(), name: "checkout".into(), members };
+        client.request(reqwest::Method::PUT, "/v1/projects/members").json(&body).send()
+    };
+    let projects = |client: &Client| client.request(reqwest::Method::GET, "/v1/projects").send();
+    let listed = |reply: silt_proto::ProjectsReply| reply.projects.into_iter().find(|project| project.repo == key);
+    let register = |client: &Client| {
+        let thread = ThreadInfo {
+            id: THREAD,
+            family: FAMILY,
+            repo: key.clone(),
+            created_ms: now(),
+            lease: None,
+            owner: String::new(),
+            collaborators: Vec::new(),
+        };
+        client.request(reqwest::Method::POST, "/v1/threads").json(&thread).send()
+    };
+
+    assert_eq!(register(&alice).await.expect("sends").status(), StatusCode::FORBIDDEN, "made before its threads");
+    let (api, web) = (member("api", "github.com/u/api"), member("web", "github.com/u/web"));
+    let twice = vec![api.clone(), member("API", "github.com/u/web")];
+    assert_eq!(set(&alice, twice).await.expect("sends").status(), StatusCode::BAD_REQUEST);
+    assert_eq!(set(&alice, vec![api.clone(), web.clone()]).await.expect("sends").status(), StatusCode::NO_CONTENT);
+    let seen = listed(projects(&bob).await.expect("sends").json().await.expect("projects")).expect("listed");
+    assert_eq!((seen.name.as_str(), seen.members.len()), ("checkout", 2));
+    assert!(seen.members.iter().all(|member| !member.fixed), "no thread holds them yet");
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(register(&alice).await.expect("sends").status(), StatusCode::NO_CONTENT);
+    let seen = listed(projects(&bob).await.expect("sends").json().await.expect("projects")).expect("listed");
+    assert!(seen.members.iter().all(|member| member.fixed), "a thread made since holds every member");
+    assert_eq!(bob.listing().await.threads.len(), 1, "seen where every member is");
+
+    let renamed = vec![member("backend", "github.com/u/api"), web.clone()];
+    assert_eq!(set(&alice, renamed.clone()).await.expect("sends").status(), StatusCode::FORBIDDEN, "admins change it now");
+    assert_eq!(set(&admin, renamed).await.expect("sends").status(), StatusCode::BAD_REQUEST, "a held member keeps its folder");
+    assert_eq!(set(&admin, vec![api]).await.expect("sends").status(), StatusCode::NO_CONTENT, "but can be removed");
+
+    let private_api = VisibilityRequest { repo: Some("github.com/u/api".into()), thread: None, visibility: Visibility::Private };
+    assert_eq!(admin.set_visibility(&private_api).await, StatusCode::NO_CONTENT);
+    assert!(bob.listing().await.threads.is_empty(), "a private member keeps the project's threads private");
+    assert_eq!(alice.listing().await.threads.len(), 1, "but not from their owner");
+}

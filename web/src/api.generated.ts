@@ -9,6 +9,8 @@ streaming: string, };
 
 export type AgentState = "starting" | "idle" | "working" | "awaiting_permission" | "awaiting_input" | "error" | "stopped";
 
+export type StartErrorKind = "unknown_agent" | "not_installed" | "sign_in_required" | "plan_limit" | "workspace_refused" | "sandbox_failed" | "start_timeout" | "process_failed";
+
 export type Capabilities = { answer_permissions: boolean, send_prompts: boolean, run_agents: boolean, review: boolean, 
 /**
  * Ask one of the person's computers' agents a page's question (ADR 0072).
@@ -433,7 +435,7 @@ sign_in: SignInAsked | null,
 /**
  * How much of its context window the session uses, when it says.
  */
-context: ContextUse | null, error: string | null, 
+context: ContextUse | null, start_error?: StartErrorKind | null, error: string | null, 
 /**
  * The agent's modes, when it has any.
  */
@@ -1002,7 +1004,11 @@ sent: boolean, location: CommentLocation,
  */
 replies: Array<ReplyView>, };
 
-export type CommitView = { commit: string, subject: string | null, branch: string | null, turn: number | null, time_ms: number, };
+export type CommitView = { commit: string, subject: string | null, branch: string | null, turn: number | null, time_ms: number, 
+/**
+ * The member of a multi-repo project whose repository has it (ADR 0225).
+ */
+member: string | null, };
 
 export type DiffStat = { 
 /**
@@ -1871,7 +1877,11 @@ plan_usage: boolean,
 /**
  * Fetching the ACP registry's list of agents.
  */
-agent_registry: boolean, };
+agent_registry: boolean, 
+/**
+ * Fetching a list of models' prices, for usage's costs.
+ */
+model_prices: boolean, };
 
 export type MemorySettings = { share: boolean, };
 
@@ -2674,7 +2684,22 @@ workspace: string | null, workspace_why: string | null,
  * through a git directory of Silt's own, whose threads work in it
  * (ADR 0147).
  */
-no_git: boolean, };
+no_git: boolean, 
+/**
+ * A multi-repo project's members; none for a project that is one
+ * repository or folder (ADR 0225).
+ */
+members: Array<Member>, };
+
+export type Member = { path: string, source: MemberSource, 
+/**
+ * Whether a thread already holds the member under its folder, which
+ * then can't change: set by whoever lists the members, never read
+ * from whoever sends them.
+ */
+fixed: boolean, };
+
+export type MemberSource = { "kind": "repository", project: string, } | { "kind": "folder", path: string, } | { "kind": "subfolder", project: string, subfolder: string, };
 
 export type PromptAttachment = { name: string, mime: string, 
 /**
@@ -2740,7 +2765,7 @@ agent: string, start: AgentStart | null,
  */
 unrestored: Array<Unrestored>, };
 
-export type SearchFilters = { repo: string | null, author: string | null, status: ThreadStatus | null, branch: string | null, file: string | null, since: number | null, until: number | null, };
+export type SearchFilters = { repo: string | null, author: string | null, status: ThreadStatus | null, branch: string | null, file: string | null, since: number | null, until: number | null, labels: Array<string>, };
 
 export type SearchResult = { thread: string, kind: string, snippet: string, 
 /**
@@ -2762,7 +2787,11 @@ before_compaction: boolean,
 /**
  * The doc or sheet whose text it's in.
  */
-artifact: string | null, };
+artifact: string | null, 
+/**
+ * The thread's labels (ADR 0221).
+ */
+labels?: { [key in string]: string }, };
 
 export type ShowLine = { "line": "entry", kind: string, text: string, } | { "line": "tool_call", id: string, name: string, input: string, } | { "line": "edits", tool_use_id: string | null, files: Array<FileEdit>, 
 /**
@@ -2838,7 +2867,15 @@ sandbox: SandboxChoice | null,
  * Whether the thread has computer use, kept for its later runs; what
  * it chose before, else none, when unset (ADR 0161).
  */
-computer: boolean | null, };
+computer: boolean | null, 
+/**
+ * Title recorded for a new thread immediately via `ConvOp::Title` (ADR 0220).
+ */
+title: string | null, 
+/**
+ * Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).
+ */
+labels: Array<[string, string]>, };
 
 export type ChatSettings = { 
 /**
@@ -3729,7 +3766,11 @@ agent_settings: KeptSettings | null,
  * its workspace's rules allow it (ADR 0161); a server never runs
  * agents, so it says no.
  */
-computer: boolean, };
+computer: boolean, 
+/**
+ * Generic key-value labels recorded in the thread's log (ADR 0221).
+ */
+labels?: { [key in string]: string }, };
 
 export type KeptSettings = { 
 /**
@@ -3967,13 +4008,18 @@ output: number,
  */
 reasoning: number, };
 
-export type ModelPrice = { input: number, cache_read?: number | null, cache_write?: number | null, cache_write_1h?: number | null, output: number, input_above_200k?: number | null, cache_read_above_200k?: number | null, cache_write_above_200k?: number | null, cache_write_1h_above_200k?: number | null, output_above_200k?: number | null, };
+export type ModelPrice = { input: number, cache_read?: number | null, cache_write?: number | null, cache_write_1h?: number | null, output: number, 
+/**
+ * Prompt size, in tokens, past which the `*_long_context` rates apply;
+ * 200K when unset.
+ */
+long_context_from?: number | null, input_long_context?: number | null, cache_read_long_context?: number | null, cache_write_long_context?: number | null, cache_write_1h_long_context?: number | null, output_long_context?: number | null, };
 
 export type PriceOverride = { input: number, cache_read?: number | null, cache_write?: number | null, output: number, };
 
 export type PriceOverrides = { overrides: { [key in string]: PriceOverride }, aliases: { [key in string]: string }, };
 
-export type CostSource = "bundled" | "override" | "reported" | "local" | "unpriced";
+export type CostSource = "bundled" | "fetched" | "override" | "reported" | "local" | "unpriced";
 
 export type CostBreakdown = { input: number, cache_read: number, cache_write: number, output: number, total: number, };
 

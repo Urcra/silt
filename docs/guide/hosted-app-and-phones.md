@@ -17,7 +17,7 @@ Daemons tell the server how the agents they run stand. The hosted app, and the w
 - answer a permission request, or approve a plan;
 - prompt, steer, cancel or stop the agent;
 - change its permissions or mode;
-- sign the agent in when its own sign-in has expired: open the link the card shows, here or on your phone, and paste back the code ([signing an agent in](web-ui.md)). It needs "start and stop agents", since it decides which account the agent's work goes to.
+- sign the agent in when its own sign-in has expired: open the link the card shows, here or on your phone, and paste back the code ([signing an agent in](working-with-agents.md#signing-an-agent-in)). It needs "start and stop agents", since it decides which account the agent's work goes to.
 
 The server passes each to the machine running the agent, which acts only on its own person's commands. An offline machine refuses them, except a prompt you choose to leave for when it's back.
 
@@ -55,7 +55,7 @@ If the phone can't open the page:
 - some networks don't pass `.local` names: use **Use the address instead**;
 - a firewall may block port 7419, such as `ufw` (`sudo ufw allow 7419/tcp`). Under WSL 2, phones reach Windows rather than the distribution unless networking is mirrored.
 
-`SILT_LAN_PORT` picks another port and `SILT_LAN_NAME` another machine name. **Start over** under the card signs every phone out and makes a new certificate and `.local` name. Several people on one network each pair with their own machine; to share threads between people, use a server. The design is in [ADR 0112](../adr/0112-phones-on-the-local-network.md).
+`SILT_LAN_PORT` picks another port and `SILT_LAN_NAME` another machine name. **Start over** under the card signs every phone out and makes a new certificate and `.local` name. Several people on one network each pair with their own machine; to share threads between people, use a server.
 
 ## Phones through your server
 The hosted app installs to a phone's home screen: open it in the phone's browser and add it from the browser's menu. On a phone it has a tab bar along the bottom, and the list of threads starts with what needs you, answerable in place. Merge requests show their files and diff, and take Seen ticks.
@@ -84,5 +84,3 @@ silt inbox read --all
 Answer a permission, or approve a plan, from the inbox in place. On the inbox page, choose which kinds notify you; permissions, plans, errors and machines going offline do by default. Notifications come in two ways:
 - **In an open tab.** An open Silt tab shows a browser notification while it isn't in front, once you allow it.
 - **As a push.** The hosted app gets Web Push, even when it's closed, if the server can reach the browser's push service ([Self-hosting](../self-hosting.md) has the details).
-
-The design is in [ADR 0026](../adr/0026-hosted-mode-and-remote-control.md) and [ADR 0028](../adr/0028-notifications-and-phones.md).

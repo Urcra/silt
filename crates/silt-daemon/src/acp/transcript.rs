@@ -42,12 +42,15 @@ pub(super) struct Transcript {
 }
 
 /// What the log said since it was last read.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Told {
     /// The tasks it reported ended.
     pub(super) ended: Vec<Task>,
     /// The compactions, each with the summary kept where there is one.
     pub(super) compactions: Vec<Option<String>>,
+    /// What each model call took, from a log that says it better than the
+    /// agent's ACP adapter does: see [`Transcript::tells_usage`].
+    pub(super) usage: Vec<silt_agents::Entry>,
 }
 
 impl Transcript {
@@ -68,6 +71,14 @@ impl Transcript {
         let path = find(log, cwd, session, None);
         let read = path.as_deref().and_then(|path| std::fs::metadata(path).ok()).map_or(0, |metadata| metadata.len());
         Some(Self { log, session: session.to_owned(), path, read })
+    }
+
+    /// Whether its usage is taken from this log rather than from what the
+    /// agent's ACP adapter says at a turn's end: Copilot's adapter gives a
+    /// running total with its cache inside its input, and agy's leaves its
+    /// cache out, while their logs give each call's, with its model.
+    pub(super) fn tells_usage(&self) -> bool {
+        matches!(self.log, Log::Copilot | Log::Antigravity) && self.path.is_some()
     }
 
     /// What it said since last read. It reads files, so it blocks.
@@ -94,13 +105,25 @@ impl Transcript {
         self.read += whole as u64;
         let lines = String::from_utf8_lossy(&added[..whole]);
         Ok(match self.log {
-            Log::Claude => {
-                Told { ended: silt_agents::claude::tasks_ended(&lines), compactions: silt_agents::claude::compactions(&lines) }
+            Log::Claude => Told {
+                ended: silt_agents::claude::tasks_ended(&lines),
+                compactions: silt_agents::claude::compactions(&lines),
+                usage: Vec::new(),
+            },
+            Log::Copilot => Told {
+                ended: Vec::new(),
+                compactions: silt_agents::copilot::compactions(&lines),
+                usage: silt_agents::copilot::usage_of(&lines),
+            },
+            Log::Codex | Log::Qudiks => {
+                Told { ended: Vec::new(), compactions: silt_agents::codex::compactions(&lines), usage: Vec::new() }
             }
-            Log::Copilot => Told { ended: Vec::new(), compactions: silt_agents::copilot::compactions(&lines) },
-            Log::Codex | Log::Qudiks => Told { ended: Vec::new(), compactions: silt_agents::codex::compactions(&lines) },
-            Log::Antigravity => Told { ended: Vec::new(), compactions: silt_agents::antigravity::compactions(&lines) },
-            Log::Local => Told { ended: Vec::new(), compactions: local_compactions(&lines) },
+            Log::Antigravity => Told {
+                ended: Vec::new(),
+                compactions: silt_agents::antigravity::compactions(&lines),
+                usage: silt_agents::antigravity::usage_of(&lines),
+            },
+            Log::Local => Told { ended: Vec::new(), compactions: local_compactions(&lines), usage: Vec::new() },
         })
     }
 }
@@ -212,7 +235,40 @@ mod tests {
         let event =
             r#"{"type":"session.compaction_complete","data":{"success":true,"outcome":"applied","summaryContent":"lexer"}}"#;
         std::fs::write(&copilot, format!("{event}\n")).unwrap();
-        assert_eq!(transcript.read(cwd).unwrap(), Told { ended: Vec::new(), compactions: vec![Some("lexer".to_owned())] });
+        assert_eq!(
+            transcript.read(cwd).unwrap(),
+            Told { ended: Vec::new(), compactions: vec![Some("lexer".to_owned())], usage: Vec::new() }
+        );
+    }
+
+    #[test]
+    fn copilot_s_and_antigravity_s_logs_tell_each_call_s_usage_with_its_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let events = dir.path().join("events.jsonl");
+        let mut transcript = at(Log::Copilot, &events);
+        assert!(transcript.tells_usage());
+        let call = r#"{"type":"session.usage_record","id":"e1","data":{"usage":{"accounting":{"usageId":"msg_1"},"model":"claude-opus-5.5","inputTokens":24000,"cacheReadTokens":23000,"cacheWriteTokens":900,"outputTokens":50}}}"#;
+        std::fs::write(&events, format!("{call}\n")).unwrap();
+        let usage = transcript.read(cwd).unwrap().usage;
+        assert!(matches!(
+            &usage[..],
+            [silt_agents::Entry::Usage { message, input: 100, cache_read: 23_000, cache_write: 900, model: Some(model), .. }]
+                if message == "msg_1" && model == "claude-opus-5.5"
+        ));
+
+        let steps = dir.path().join("transcript_full.jsonl");
+        let mut transcript = at(Log::Antigravity, &steps);
+        let step = r#"{"step_index":4,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":1200,"cache_read_tokens":68000,"output_tokens":300}"#;
+        std::fs::write(&steps, format!("{step}\n")).unwrap();
+        let usage = transcript.read(cwd).unwrap().usage;
+        assert!(matches!(
+            &usage[..],
+            [silt_agents::Entry::Usage { input: 1_200, cache_read: 68_000, output: 300, model: Some(model), .. }]
+                if model == "gemini-4-neon-high"
+        ));
+
+        assert!(!at(Log::Claude, &events).tells_usage(), "Claude's adapter says it per model itself");
     }
 
     #[test]

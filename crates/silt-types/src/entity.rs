@@ -50,6 +50,11 @@ hex_id!(
     "thread id"
 );
 hex_id!(
+    /// A multi-repo project (ADR 0225).
+    ProjectId,
+    "project id"
+);
+hex_id!(
     /// A machine running a Silt daemon.
     DeviceId,
     "device id"

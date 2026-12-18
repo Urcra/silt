@@ -80,4 +80,4 @@ silt comments <thread> --resolve <comment>
 
 Comments stay anchored to the code they're on as it changes, and show as outdated once that code is gone. Replies sit under the comment they answer. A reply tells the comment's author and everyone who replied before. In the web UI's changes panel, line comments from the gutter can be sent to the thread's agent.
 
-See [the reference](../reference/cli.md) for every option, and [ADR 0010](../adr/0010-forks-pulls-and-merge-requests.md) and [ADR 0025](../adr/0025-comment-replies-and-requested-changes.md) for the design.
+See [the reference](../reference/cli.md) for every option.

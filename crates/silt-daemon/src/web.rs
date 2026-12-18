@@ -354,6 +354,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/state", axum::routing::patch(thread_state))
         .route("/api/projects/clone", post(clone_project))
         .route("/api/projects/new", post(new_project))
+        .route("/api/projects/multi", post(make_multi_project).put(set_multi_members))
+        .route("/api/projects/multi/folder", put(set_multi_folder))
         .route("/api/found", get(found_folders))
         .route("/api/found/import", post(import_found))
         .route("/api/folders", get(subfolders))
@@ -1728,6 +1730,9 @@ async fn search(State(web): State<Web>, Query(query): Query<HashMap<String, Stri
             file: text("file"),
             since: number("since"),
             until: number("until"),
+            labels: text("labels")
+                .map(|raw| raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default(),
         },
     };
     ask(&web, request).await
@@ -2975,7 +2980,8 @@ async fn make_project(State(web): State<Web>, Path(thread): Path<String>) -> Htt
 }
 
 async fn agent_start(State(web): State<Web>, Json(body): Json<AgentStart>) -> HttpResponse {
-    let request = Request::AcpStart { thread: body.thread, clone: body.clone, agent: body.agent, options: body.options };
+    let request =
+        Request::AcpStart { thread: body.thread, clone: body.clone, agent: body.agent, options: Box::new(body.options) };
     ask(&web, request).await
 }
 
@@ -3184,6 +3190,33 @@ async fn add_clone(State(web): State<Web>, Json(body): Json<CloneQuery>) -> Http
 
 async fn new_project(State(web): State<Web>, Json(body): Json<CloneQuery>) -> HttpResponse {
     ask(&web, Request::NewProject { path: body.path }).await
+}
+
+/// A multi-repo project to make (ADR 0225).
+#[derive(serde::Deserialize)]
+struct MakeMulti {
+    name: String,
+    folder: PathBuf,
+    members: Vec<silt_proto::project::Member>,
+}
+
+async fn make_multi_project(State(web): State<Web>, Json(body): Json<MakeMulti>) -> HttpResponse {
+    ask(&web, Request::MakeMultiProject { name: body.name, folder: body.folder, members: body.members }).await
+}
+
+async fn set_multi_members(State(web): State<Web>, Json(body): Json<silt_proto::project::SetMembers>) -> HttpResponse {
+    ask(&web, Request::SetMultiMembers(body)).await
+}
+
+/// Where a multi-repo project made elsewhere goes on this machine.
+#[derive(serde::Deserialize)]
+struct MultiFolder {
+    repo: String,
+    folder: PathBuf,
+}
+
+async fn set_multi_folder(State(web): State<Web>, Json(body): Json<MultiFolder>) -> HttpResponse {
+    ask(&web, Request::SetMultiFolder { repo: body.repo, folder: body.folder }).await
 }
 
 async fn found_folders(State(web): State<Web>) -> HttpResponse {
