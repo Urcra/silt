@@ -1,8 +1,8 @@
 # Silt
 
-Silt is an open-source (AGPL-3.0), self-hostable workspace for coding with agents whose sessions (code + chat) can be resumed anywhere, forked and merged back, built on a CRDT version-control layer that interoperates with git.
+Silt is an open-source (AGPL-3.0), self-hostable control plane for coding agents: a desktop app (and the same web UI) that runs any agent behind one interface, adds to what each can do, and keeps them sandboxed, under the person's or org's rules, with their data on machines they control. Its threads (code + chat) can be resumed anywhere, forked and merged back, built on a CRDT version-control layer that interoperates with git.
 
-**Focus (ADR 0006):** async handoff between machines, forking in-progress work (code + chat), merge requests with approval, and full history and search across compaction. People keep using their own agent CLI (Claude Code first) and Silt captures underneath (ADR 0007). Live multiplayer comes last.
+**Focus (ADR 0228, amending ADR 0006):** any agent in one place with the same controls; abilities Silt adds to every agent; sandboxing and workspace/org rules; no telemetry and self-hosted data; and, as the foundation, handoff, forks with merge requests, and full history across compaction. The desktop app comes first; running an agent CLI through Silt in a terminal (ADR 0007) still works and is presented as another way in. A feature for one agent should come with a plan for the others. Docs never name other products as comparisons, and user-facing docs (README, ROADMAP.md, `docs/landing.md`, `docs/guide/`, `docs/self-hosting.md`, SECURITY.md, CLI help) never link to or cite ADRs; ADRs belong in `docs/architecture.md`, `docs/contributing.md`, other ADRs and code comments. Live multiplayer comes last.
 
 - How it's built: docs/architecture.md (crate by crate, with the ADR behind each part)
 - How to work on it: docs/contributing.md (building, the gate, tests, dev loops, generated files)
@@ -101,6 +101,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
 
 ## Pitfalls met so far
 - **The web UI is embedded.** Run `pnpm -C web build` before `cargo build`, or `silt` serves a stale UI.
+- **Don't set `SILT_SKIP_PLUGIN_BUILD` or `SILT_SKIP_WEB_BUILD` to save time.** Their build scripts rerun when either changes, rebuilding `silt-daemon`, `silt-cli` and all after them, so builds into the same target folder that set them differently undo each other's work. The plugins build once in their own target folder anyway, and without them the plugin and sandbox tests fail. They're for a machine that can't build those at all.
 - **The two serving modes.** The daemon's `/api` and the server's `/app/api` answer the same client. A change to what the UI reads needs both, through `silt_proto::view`.
 - **The protocol version.** A change to the wire format bumps `silt_proto::PROTOCOL` and `CHANGELOG.md`'s `Protocol version` line with it (a test holds them equal), and its changelog entry says to update every machine and the server together.
 - **Capture without a daemon.** Capture must stay correct with no daemon running. Put capture logic in the shared step, never only in the daemon's path (ADR 0018).
@@ -124,7 +125,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
    - Commit messages are Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `perf:`, `chore:`, `build:`), with an optional scope such as `feat(crdt): ...`.
    - They describe the change itself and never mention milestone or task ids (M1, M1-07, …).
    - Push after every commit.
-   - Pull requests follow `.github/pull_request_template.md`. A UI change needs screenshots of each new or changed screen in its description, uploaded to the PR rather than committed.
+   - Pull requests follow `.github/pull_request_template.md`. A UI change needs screenshots of each new or changed screen in its description, uploaded to the PR, never committed to its branch. Without a way to upload, commit them to a separate branch no PR merges and link them by commit (docs/contributing.md).
    - Commit with git. No local gate is required before committing or pushing: CI runs the whole gate on the pull request.
 3. **UI work starts with mockups:** before writing code for a feature that touches the UI, make artifact mockups of the finished feature, and share them so it can be seen and agreed on first.
    - Make one for each new or changed screen and state: empty, loading, error and full.

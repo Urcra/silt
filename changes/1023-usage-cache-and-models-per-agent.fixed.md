@@ -1,0 +1,7 @@
+- Usage counts every agent's tokens, cache and models as the agent itself records them:
+  - GitHub Copilot's and Antigravity's cache reads and writes, and each call's model, come from their own logs, also when Silt runs them, rather than all their input showing as uncached.
+  - Copilot run by Silt no longer counts each turn as the whole session so far, which multiplied its tokens; usage already recorded is counted again on the daemon's next start.
+  - The Copilot CLI's usage is counted at all, from the events its current versions write.
+  - Claude Code and Codex run by Silt record each turn's tokens per model, subagents' too, and a model picker's alias such as `opus` is priced as the model it stands for.
+  - Each of Codex's headless turns counts, not only the largest.
+  - Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and their predecessors, GPT-6, Gemini 4 and DeepSeek V4 are priced, with long-context rates starting where each model's do.

@@ -461,13 +461,16 @@ pub enum Event {
     /// opens its session or takes the prompt it refused (ADR 0056). The
     /// session ended if it hadn't opened.
     SignIn(Vec<crate::SignInMethod>),
-    /// What the turn that just ended took, in tokens, when the agent says.
+    /// What the turn that just ended took, in tokens, when the agent says;
+    /// `by_model` splits it by model where the agent does, counting all the
+    /// turn's calls, its subagents' too.
     TurnUsage {
         input: u64,
         output: u64,
         cache_read: u64,
         cache_write: u64,
         reasoning: u64,
+        by_model: Vec<crate::ModelUsage>,
     },
     /// How much of its context window the session uses, in tokens.
     Context {

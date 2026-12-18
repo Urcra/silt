@@ -1,6 +1,6 @@
 # Deep research
 
-Deep research answers an open-ended question from many sources: it plans the question as sub-questions, investigates them in parallel, writes one report that cites what it read, and checks those citations. It runs on the agents you already use, with no API keys of its own. The decision behind it is [ADR 0164](https://github.com/Urcra/silt/blob/main/docs/adr/0164-deep-research.md).
+Deep research answers an open-ended question from many sources: it plans the question as sub-questions, investigates them in parallel, writes one report that cites what it read, and checks those citations. It runs on the agents you already use, with no API keys of its own.
 
 ## Starting a run
 In New chat, New thread or any thread, open the composer's **+** menu and pick **Deep research**. A chip shows under the prompt, beside the sandbox and agent chips; click it to choose:
