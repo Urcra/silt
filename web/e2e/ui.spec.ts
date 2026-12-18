@@ -416,3 +416,40 @@ test("a project's memory goes to Copilot Memory only on GitHub, and says when it
     execFileSync('git', ['-C', clone, 'remote', 'remove', 'origin'])
   }
 })
+
+test('touch screens render text fields at 16 px in portrait and landscape so iOS does not zoom on focus', async ({
+  browser,
+  page,
+}) => {
+  const { url } = fixture()
+  await page.goto(url)
+  const desktopPrompt = page.getByRole('textbox', { name: 'first prompt' })
+  await expect(desktopPrompt).toBeVisible()
+  expect(await desktopPrompt.evaluate((el) => getComputedStyle(el).fontSize)).toBe('13px')
+
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 844, height: 390 },
+  ]) {
+    const context = await browser.newContext({
+      hasTouch: true,
+      isMobile: true,
+      viewport,
+    })
+    try {
+      const touchPage = await context.newPage()
+      await touchPage.goto(url)
+      const touchPrompt = touchPage.getByRole('textbox', { name: 'first prompt' })
+      await expect(touchPrompt).toBeVisible()
+      expect(await touchPage.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true)
+      expect(await touchPrompt.evaluate((el) => getComputedStyle(el).fontSize)).toBe('16px')
+
+      await touchPage.goto(`${new URL(url).origin}/settings/chats`)
+      const folder = touchPage.getByRole('textbox', { name: 'chats folder' })
+      await expect(folder).toBeVisible()
+      expect(await folder.evaluate((el) => getComputedStyle(el).fontSize)).toBe('16px')
+    } finally {
+      await context.close()
+    }
+  }
+})

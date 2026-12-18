@@ -229,6 +229,8 @@
   --text-dialog: calc(var(--ui-size) * 16 / 13);
   --text-display-sm: calc(var(--ui-size) * 22 / 13);
   --text-display: calc(var(--ui-size) * 26 / 13);
+  /* Not scaled: iOS zooms in on a field under 16 px. */
+  --text-field: 16px;
   --text-chat: var(--chat-size);
   --text-chat--line-height: var(--chat-leading);
   --text-code: var(--code-size);
