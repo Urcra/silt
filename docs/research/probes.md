@@ -199,7 +199,7 @@ scripts/local-model-probe.sh /path/to/model.gguf
 ```
 It writes `local-model-probe-<os>-<arch>.md` in the current directory, with paths under the home directory shortened to `~`. The report covers:
 - **The machine:** its GPU, driver, CUDA or Vulkan, and memory; on Strix Halo the GTT size and the TTM limits; on macOS the GPU's wired limit.
-- **llama.cpp's latest release:** the assets for this OS and their digests. It downloads the Metal, Vulkan, CPU and any CUDA build, and records each archive's SHA-256, what `--version` and `--list-devices` report, and missing shared libraries. A `llama-server` on the `PATH` or in `$LLAMA_SERVER` is tried first.
+- **llama.cpp's latest release:** the assets for this OS and their digests, from the build release its latest release's `nightly-tag.txt` names, as llama.cpp's latest release has no builds of its own since v1.2.0. It downloads the Metal, Vulkan, CPU and newest CUDA build, the CUDA one with its `cudart` libraries beside it, checks each archive against GitHub's SHA-256, and records what `--version` and `--list-devices` report, and missing shared libraries. A `llama-server` on the `PATH` or in `$LLAMA_SERVER` is tried first.
 - **The model on each build:** the load time and tokens per second.
 - **The first build that loads it:**
   - `/props` (context and chat template);
