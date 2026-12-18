@@ -539,7 +539,7 @@ impl Core {
         let unplaced: Vec<(FamilyId, Vec<ThreadId>)> = self
             .digests
             .iter()
-            .filter(|(family, _)| !self.families().is_loaded(family))
+            .filter(|(family, digest)| !digest.provisional && !self.families().is_loaded(family))
             .filter_map(|(family, digest)| {
                 let threads: Vec<ThreadId> = digest
                     .threads
@@ -589,7 +589,8 @@ impl Core {
             if self.families().is_loaded(&family) {
                 continue;
             }
-            let Some(digest) = self.digests.get_mut(&family).filter(|digest| digest.log_len == version) else {
+            let Some(digest) = self.digests.get_mut(&family).filter(|digest| !digest.provisional && digest.log_len == version)
+            else {
                 continue;
             };
             let mut changed = false;
