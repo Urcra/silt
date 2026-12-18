@@ -289,10 +289,14 @@ impl Core {
         }
     }
 
-    /// Lets the requests that waited for the stale digests go on.
+    /// Lets the requests that waited for the stale digests go on, and has
+    /// the families' history and usage rows caught up only now: they write
+    /// to the store too, and competing for its one writer as every digest
+    /// was taken, writes waited out its timeout and failed (#1017).
     pub(crate) fn digests_taken(&mut self) {
         tracing::info!(waited = self.waiting.1.len(), "stale digests taken; the requests that waited go on");
         self.release_digest_waiters();
+        self.take_in_history_rows();
     }
 
     /// Lets the requests that waited for the families without a digest go
