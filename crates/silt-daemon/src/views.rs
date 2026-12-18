@@ -198,7 +198,8 @@ impl Core {
                     "diverged"
                 } else if lease.is_some_and(|holder| Some(holder) != self.device_for(record.id)) {
                     "moved"
-                } else if checked_out {
+                } else if checked_out || !record.repo_root.as_os_str().is_empty() {
+                    // A later thread in the same folder takes its checkout over, and this one stays here.
                     "here"
                 } else {
                     "remote"

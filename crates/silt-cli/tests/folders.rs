@@ -102,11 +102,17 @@ fn a_folder_without_git_is_recorded_continued_and_kept_through_git_init() {
     git(folder, &["init", "-q"]);
     in_folder(laptop, folder, &["claude"]);
     let listed = laptop.web("GET", "/api/threads", None);
+    // The laptop keeps its own edit as a fork once the thread moved, so only threads started fresh count.
     let recorded_here = listed
         .as_array()
         .expect("threads")
         .iter()
-        .filter(|listed| listed["repo"] == project && listed["location"] == "here" && listed["id"] != thread.as_str())
+        .filter(|listed| {
+            listed["repo"] == project
+                && listed["location"] == "here"
+                && listed["id"] != thread.as_str()
+                && listed["forked_from"].is_null()
+        })
         .count();
     assert_eq!(recorded_here, 1, "the new thread is in the same project, which is the folder's: {listed}");
     let repo = silt_git::Repo::discover(folder).expect("a repository");
