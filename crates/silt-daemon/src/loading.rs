@@ -63,7 +63,7 @@ impl Core {
             }
             // Views across families would load every family without a digest
             // and hold them all; they wait for the digests instead.
-            Event::Request(..) if !self.stale_digests.is_empty() => {
+            Event::Request(..) if self.digests_missing() => {
                 self.waiting.1.push(event);
                 return None;
             }
@@ -95,10 +95,10 @@ impl Core {
     }
 
     /// The thread whose history the request reads, and whether it asks for
-    /// it cut, as a page of the web UI carries it. Not while the digests are
-    /// taken, which every request waits for.
+    /// it cut, as a page of the web UI carries it. Not while a family has no
+    /// digest, which every request waits for.
     fn history_asked(&self, event: &Event) -> Option<(ThreadId, bool)> {
-        if !self.stale_digests.is_empty() {
+        if self.digests_missing() {
             return None;
         }
         let (thread, cut) = match event {
@@ -292,6 +292,12 @@ impl Core {
     /// Lets the requests that waited for the stale digests go on.
     pub(crate) fn digests_taken(&mut self) {
         tracing::info!(waited = self.waiting.1.len(), "stale digests taken; the requests that waited go on");
+        self.release_digest_waiters();
+    }
+
+    /// Lets the requests that waited for the families without a digest go
+    /// on, once each has one, provisional or taken.
+    pub(crate) fn release_digest_waiters(&mut self) {
         for event in std::mem::take(&mut self.waiting.1) {
             self.send_on(event);
         }

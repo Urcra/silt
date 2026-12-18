@@ -1981,6 +1981,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_digest_in_an_older_format_answers_the_views_while_it_is_taken_again() {
+        let (data, _repo, store) = store_with_thread().await;
+        let (mut core, _inbox) = loaded_core(store.clone(), data.path()).await;
+        let position = store.position(FAMILY).await.expect("reads").expect("stored");
+        core.keep_digest(FAMILY, position).await.expect("keeps");
+        drop(core);
+        let kept = store.digests().await.expect("reads").remove(&FAMILY).expect("kept");
+        let older = silt_store::StoredDigest { format: crate::digest::DIGEST_FORMAT - 1, ..kept };
+        store.put_digest(FAMILY, &older).await.expect("stores");
+
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store.clone(), ActorId(1), data.path(), events).await.expect("loads");
+        assert_eq!(core.stale_digests, [FAMILY], "taken again in this build's format");
+        let (reply, _answer) = oneshot::channel();
+        assert!(core.unless_loading(Event::Request(Request::Threads, reply)).is_some(), "answered from it meanwhile");
+        assert!(core.thread_summaries().iter().any(|summary| summary.id == THREAD.to_string()));
+        assert!(!core.families.is_loaded(&FAMILY), "without loading the family");
+
+        core.take_stale_digest().await;
+        assert!(core.stale_digests.is_empty());
+        assert!(core.digests.get(&FAMILY).is_some_and(|digest| !digest.provisional), "taken again");
+        let stored = store.digests().await.expect("reads").remove(&FAMILY).expect("kept");
+        assert_eq!(stored.format, crate::digest::DIGEST_FORMAT);
+    }
+
+    #[tokio::test]
     async fn a_daemon_ended_without_shutdown_starts_with_the_digests_it_kept_meanwhile() {
         let (data, _repo, store) = store_with_thread().await;
         let (mut core, _inbox) = loaded_core(store.clone(), data.path()).await;
