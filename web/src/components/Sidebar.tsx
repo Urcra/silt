@@ -36,7 +36,7 @@ import { ago, agoWithSuffix } from '../time'
 import { Button, Dot, type DotTone, Icon, type IconName, Kbd, Popover, SectionLabel, Skeleton, Spinner, cx } from '../ui'
 import { pillOf, useUpdate } from '../updates'
 import { useInWorkspace } from '../workspaceFilter'
-import { AgentMark } from './AgentMark'
+import { AccountMark, AgentMark } from './AgentMark'
 import { MachineChip, MachineInitial, MachineStripe } from './MachineMark'
 import { ThreadActions } from './RowActions'
 import { useRowActions } from './rowActions'
@@ -233,7 +233,7 @@ const ThreadItem = memo(function ThreadItem({
                 className="shrink-0 text-fg-3"
                 title={`${asked.agent_name}, asked by ${asked.caller_agent}`}
               >
-                <AgentMark agent={asked.agent} name={asked.agent_name} className="h-3 w-3" />
+                <AccountMark agent={asked.agent} account={asked.account} name={asked.agent_name} className="h-3 w-3" />
               </span>
               <span className={cx('truncate', unread(thread) && 'font-semibold')}>{title}</span>
             </span>

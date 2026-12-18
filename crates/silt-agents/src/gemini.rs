@@ -27,6 +27,24 @@ fn gemini_dir() -> Option<PathBuf> {
     home().map(|home| home.join(".gemini"))
 }
 
+/// The `.gemini` of a run in `cwd`: its workspace's account's, else this
+/// process's.
+fn gemini_dir_in(cwd: &Path) -> Option<PathBuf> {
+    crate::workspace_home("GEMINI_CLI_HOME", cwd).map(|home| home.join(".gemini")).or_else(gemini_dir)
+}
+
+/// Every account's and workspace's `.gemini` on this machine.
+fn gemini_dirs() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = gemini_dir().into_iter().collect();
+    for home in crate::agent_homes("GEMINI_CLI_HOME", "") {
+        let gemini = home.join(".gemini");
+        if !found.contains(&gemini) {
+            found.push(gemini);
+        }
+    }
+    found
+}
+
 /// The directory holding the run's `.gemini`: its workspace's
 /// `GEMINI_CLI_HOME` or `HOME` where it gives one, else this process's.
 fn gemini_home(plan: &LaunchPlan) -> Option<PathBuf> {
@@ -625,6 +643,10 @@ impl Agent for Gemini {
         vec![crate::McpConfig { path, format: crate::McpFormat::McpServers }]
     }
 
+    fn account_env(&self, home: &Path) -> Vec<(&'static str, PathBuf)> {
+        vec![("GEMINI_CLI_HOME", home.to_owned())]
+    }
+
     fn id(&self) -> &'static str {
         AGENT
     }
@@ -674,20 +696,20 @@ impl Agent for Gemini {
     }
 
     fn transcript(&self, cwd: &Path, id: &str) -> Option<PathBuf> {
-        let dir = chats_dir(&gemini_dir()?, cwd)?;
+        let dir = chats_dir(&gemini_dir_in(cwd)?, cwd)?;
         session_files(&dir).into_iter().find(|path| file_session_id(path).as_deref() == Some(id))
     }
 
     fn discover(&self, cwd: &Path, since_ms: i64, known: &[String]) -> Option<Found> {
-        discover_in(&gemini_dir()?, cwd, since_ms, known)
+        discover_in(&gemini_dir_in(cwd)?, cwd, since_ms, known)
     }
 
     fn on_disk(&self, _dirs: &[PathBuf]) -> Vec<OnDisk> {
-        gemini_dir().map(|gemini| on_disk_in(&gemini)).unwrap_or_default()
+        gemini_dirs().iter().flat_map(|gemini| on_disk_in(gemini)).collect()
     }
 
     fn restore(&self, root: &Path, cwd: &Path, session: &CheckedSession) -> Result<PathBuf, AgentError> {
-        let gemini = gemini_dir().ok_or(AgentError::NoHome)?;
+        let gemini = gemini_dir_in(cwd).ok_or(AgentError::NoHome)?;
         restore_into(&gemini, root, cwd, session)
     }
 
