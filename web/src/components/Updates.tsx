@@ -12,6 +12,7 @@ import { keys, message } from '../query'
 import { SETTINGS_HEADING } from '../settingsContext'
 import { ago } from '../time'
 import { Button, Dot, Icon, Input, Spinner, Switch, Tag, cx, toast } from '../ui'
+import { AgentCliSettings } from './AgentCliSettings'
 import { inFlight, offReason, sameCommit, took, updateState, useUpdate } from '../updates'
 
 /** Text with `code` spans, as the reasons are written. */
@@ -877,6 +878,7 @@ export function UpdatesSettings() {
       )}
       {error && <p className="text-xs text-danger">{error}</p>}
       <RestartDaemon disabled={inFlight(view.run) || busy !== undefined || (editing && !!view.update_source)} />
+      <AgentCliSettings />
     </section>
   )
 }

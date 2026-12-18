@@ -1,11 +1,13 @@
 //! The agents Silt can start (ADR 0005): those of the registry bundled with
-//! Silt, at the versions Silt checked them at (ADR 0142), then those only
-//! the public ACP registry lists, marked unverified, plus the user's own.
+//! Silt, at the versions Silt checked them at (ADR 0142, ADR 0233), then those
+//! only the public ACP registry lists, marked unverified, plus the user's own.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
@@ -20,6 +22,10 @@ const CACHE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub enum RegistryError {
     #[error("the agent {0} has no build for this machine")]
     NoBuild(String),
+    #[error("{agent} is set to use the installed `{cli}` CLI, which was not found on PATH")]
+    CliNotFound { agent: String, cli: String },
+    #[error("{agent} {installed} is older than Silt supports; update `{cli}` to at least {min}")]
+    CliTooOld { agent: String, cli: String, installed: String, min: String },
     #[error("the download of {0} failed: {1}")]
     Download(String, String),
     #[error("the download of {0} did not match its checksum")]
@@ -30,6 +36,220 @@ pub enum RegistryError {
     UnsafeEntry(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// Which CLI a major agent's threads run (ADR 0233): the version Silt pinned
+/// and checked, or the CLI on this machine's `PATH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliSource {
+    #[default]
+    Bundled,
+    Installed,
+}
+
+/// The installed CLI version range Silt checked for an agent (ADR 0233).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedRange {
+    pub min: Version,
+    pub max: Version,
+}
+
+/// How an installed CLI version compares with Silt's checked range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliVersionCheck {
+    Checked,
+    BelowMin { installed: Version, min: Version },
+    AboveMax { installed: Version, max: Version },
+}
+
+impl CheckedRange {
+    pub fn check(&self, installed: &Version) -> CliVersionCheck {
+        if installed.cmp_precedence(&self.min).is_lt() {
+            CliVersionCheck::BelowMin { installed: installed.clone(), min: self.min.clone() }
+        } else if installed.cmp_precedence(&self.max).is_gt() {
+            CliVersionCheck::AboveMax { installed: installed.clone(), max: self.max.clone() }
+        } else {
+            CliVersionCheck::Checked
+        }
+    }
+}
+
+/// How Silt runs an installed CLI when `CliSource::Installed` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledKind {
+    /// Point the pinned adapter at the installed CLI through this environment variable.
+    AdapterEnv(&'static str),
+    /// Run the installed CLI's own ACP subcommand.
+    OwnCommand(&'static [&'static str]),
+}
+
+/// A major agent with a Bundled/Installed CLI choice (ADR 0233).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MajorCli {
+    pub agent_id: &'static str,
+    pub name: &'static str,
+    pub cli: &'static str,
+    /// Whether Silt ships a pinned bundled build or adapter-bundled CLI.
+    pub has_bundled: bool,
+    pub kind: InstalledKind,
+}
+
+pub const MAJOR_CLIS: [MajorCli; 5] = [
+    MajorCli {
+        agent_id: CLAUDE_AGENT,
+        name: "Claude Code",
+        cli: "claude",
+        has_bundled: true,
+        kind: InstalledKind::AdapterEnv("CLAUDE_CODE_EXECUTABLE"),
+    },
+    MajorCli {
+        agent_id: CODEX_AGENT,
+        name: "Codex",
+        cli: "codex",
+        has_bundled: true,
+        kind: InstalledKind::AdapterEnv("CODEX_PATH"),
+    },
+    MajorCli {
+        agent_id: COPILOT_AGENT,
+        name: "GitHub Copilot",
+        cli: "copilot",
+        has_bundled: true,
+        kind: InstalledKind::OwnCommand(&["--acp"]),
+    },
+    MajorCli {
+        agent_id: ANTIGRAVITY_AGENT,
+        name: "Google Antigravity",
+        cli: "agy",
+        has_bundled: true,
+        kind: InstalledKind::OwnCommand(&["acp"]),
+    },
+    MajorCli {
+        agent_id: QUDIKS_AGENT,
+        name: "Qudiks",
+        cli: "qudiks",
+        has_bundled: false,
+        kind: InstalledKind::AdapterEnv("CODEX_PATH"),
+    },
+];
+
+pub fn major_cli(agent_id: &str) -> Option<&'static MajorCli> {
+    MAJOR_CLIS.iter().find(|major| major.agent_id == agent_id)
+}
+
+const CLI_SOURCES_FILE: &str = "agent-clis.json";
+
+/// Per-agent CLI source overrides saved in `<data>/agent-clis.json` (ADR 0233).
+pub fn cli_sources(data_dir: &Path) -> BTreeMap<String, CliSource> {
+    let Ok(text) = std::fs::read_to_string(data_dir.join(CLI_SOURCES_FILE)) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Which CLI source applies to `agent_id` on this machine.
+pub fn cli_source(agent_id: &str, data_dir: &Path) -> CliSource {
+    let Some(major) = major_cli(agent_id) else {
+        return CliSource::Bundled;
+    };
+    if !major.has_bundled {
+        return CliSource::Installed;
+    }
+    cli_sources(data_dir).get(agent_id).copied().unwrap_or(CliSource::Bundled)
+}
+
+/// Saves per-agent CLI source choices to `<data>/agent-clis.json`.
+/// Defaults (`Bundled`) and agents without a bundled option are omitted.
+pub fn save_cli_sources(data_dir: &Path, sources: &BTreeMap<String, CliSource>) -> Result<(), std::io::Error> {
+    let stored: BTreeMap<&str, CliSource> = MAJOR_CLIS
+        .iter()
+        .filter(|major| major.has_bundled)
+        .filter_map(|major| {
+            let source = sources.get(major.agent_id).copied().unwrap_or(CliSource::Bundled);
+            (source == CliSource::Installed).then_some((major.agent_id, source))
+        })
+        .collect();
+    std::fs::create_dir_all(data_dir)?;
+    let bytes = serde_json::to_vec_pretty(&stored).map_err(std::io::Error::other)?;
+    let path = data_dir.join(CLI_SOURCES_FILE);
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+    let temp = data_dir.join(format!(".{CLI_SOURCES_FILE}.{}.{nanos}", std::process::id()));
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(&temp, &path)?;
+    Ok(())
+}
+
+/// The checked CLI version range from the built-in snapshot, if any (ADR 0233).
+pub fn checked_cli_range(agent_id: &str) -> Option<CheckedRange> {
+    #[derive(Deserialize)]
+    struct SnapshotRanges {
+        #[serde(default)]
+        checked_clis: HashMap<String, RawRange>,
+    }
+    #[derive(Deserialize)]
+    struct RawRange {
+        min: String,
+        max: String,
+    }
+    let snapshot: SnapshotRanges = serde_json::from_str(SNAPSHOT).ok()?;
+    let raw = snapshot.checked_clis.get(agent_id)?;
+    Some(CheckedRange { min: parse_semver(&raw.min)?, max: parse_semver(&raw.max)? })
+}
+
+fn parse_semver(text: &str) -> Option<Version> {
+    let trimmed = text.trim().trim_end_matches('.');
+    Version::parse(trimmed.strip_prefix('v').unwrap_or(trimmed)).ok()
+}
+
+/// Parses `--version` output for a major agent's CLI.
+pub fn parse_cli_version(cli: &str, text: &str) -> Option<Version> {
+    let first_line = text.lines().next().unwrap_or(text);
+    let tokens: Vec<&str> = first_line.split_whitespace().collect();
+    match (cli, tokens.as_slice()) {
+        ("qudiks", ["qudiks" | "codex-cli" | "qudiks-cli", value])
+        | ("codex", ["codex-cli" | "codex", value])
+        | ("agy", [value])
+        | ("claude", [value, "(Claude", "Code)"]) => parse_semver(value),
+        ("copilot", ["GitHub", "Copilot", "CLI", value, ..])
+        | ("copilot", ["copilot" | "copilot-cli", value])
+        | ("copilot", [value]) => parse_semver(value),
+        _ => None,
+    }
+}
+
+/// Runs `<launcher> --version` in the agent's allow-listed environment and
+/// parses its version. Returns `None` if it fails, times out, or prints an
+/// unrecognized format.
+pub async fn probe_cli_version(agent_id: &str, cli: &str, launcher: &Path, data_dir: &Path) -> Option<Version> {
+    let mut command = tokio::process::Command::new(launcher);
+    command
+        .arg("--version")
+        .env_clear()
+        .envs(agent_environment(agent_id, data_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if data_dir.is_dir() {
+        command.current_dir(data_dir);
+    }
+    silt_os::own_group(&mut command);
+    let child = command.spawn().ok()?;
+    let pid = child.id();
+    let output = match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            if let Some(pid) = pid {
+                silt_os::kill_tree(pid);
+            }
+            return None;
+        }
+    };
+    if !output.status.success() {
+        return None;
+    }
+    parse_cli_version(cli, &String::from_utf8_lossy(&output.stdout))
 }
 
 /// An agent to offer, and how to start it.
@@ -126,21 +346,15 @@ fn bare(name: &str) -> &str {
 /// and words too plain to be one agent's, such as Kilo's `@kilocode/cli`.
 const NOT_AGENTS: [&str; 9] = ["cli", "code", "cursor", "factory", "github", "kiro", "qoder", "windsurf", "zed"];
 
-/// Registry agents whose own CLI serves ACP, as a subcommand: Silt runs
-/// it when installed, signed in as the person signed it in, rather than
-/// download the registry's separate build.
-const OWN_CLIS: [(&str, &str, &[&str]); 1] = [("antigravity-acp", "agy", &["acp"])];
-
 /// Forks of a registry agent's CLI that its adapter runs as well, offered
-/// as agents of their own: the fork's id, the agent it forks, its CLI, its
-/// name and description, and the variable naming the CLI to the adapter.
+/// as agents of their own: the fork's id, the agent it forks, its CLI, and its
+/// name and description.
 struct Fork {
     id: &'static str,
     of: &'static str,
     cli: &'static str,
     name: &'static str,
     description: &'static str,
-    variable: &'static str,
 }
 
 /// Qudiks keeps Codex's app-server, which Codex's adapter drives, and
@@ -151,7 +365,6 @@ const FORKS: [Fork; 1] = [Fork {
     cli: "qudiks",
     name: "Qudiks",
     description: "Codex's fork for GitHub Copilot, OpenAI API credits and local endpoints, through Codex's ACP adapter",
-    variable: "CODEX_PATH",
 }];
 
 fn fork(agent_id: &str) -> Option<&'static Fork> {
@@ -176,10 +389,6 @@ fn forks_of(agents: &[AgentInfo]) -> Vec<AgentInfo> {
         .collect()
 }
 
-fn own_cli(agent_id: &str) -> Option<(&'static str, &'static [&'static str])> {
-    OWN_CLIS.into_iter().find(|(id, _, _)| *id == agent_id).map(|(_, program, args)| (program, args))
-}
-
 impl Entry {
     /// The names its CLI may go by. The registry doesn't say, so they're
     /// guessed from the id, the package and the binary's command.
@@ -193,7 +402,7 @@ impl Entry {
             .chain(self.id.split('-').next())
             .chain(packages)
             .chain(commands)
-            .chain(own_cli(&self.id).map(|(program, _)| program))
+            .chain(major_cli(&self.id).map(|major| major.cli))
             .flat_map(|name| [name, bare(name)])
             .filter(|name| is_plain_relative(name) && !NOT_AGENTS.contains(name))
             .map(str::to_owned)
@@ -540,15 +749,37 @@ pub async fn command(agent: &AgentInfo, data_dir: &Path) -> Result<AgentCommand,
 
 /// [`command`], finding programs in `programs`.
 async fn command_with(agent: &AgentInfo, data_dir: &Path, programs: &silt_os::Programs) -> Result<AgentCommand, RegistryError> {
-    if let Some(own) = own_command(agent, programs) {
-        return Ok(own);
+    if let Some(major) = major_cli(&agent.id)
+        && cli_source(&agent.id, data_dir) == CliSource::Installed
+    {
+        let cli_path = programs
+            .find(major.cli)
+            .ok_or_else(|| RegistryError::CliNotFound { agent: agent.name.clone(), cli: major.cli.to_owned() })?;
+        if let Some(range) = checked_cli_range(&agent.id)
+            && let Some(installed) = probe_cli_version(&agent.id, major.cli, &cli_path, data_dir).await
+            && let CliVersionCheck::BelowMin { installed, min } = range.check(&installed)
+        {
+            return Err(RegistryError::CliTooOld {
+                agent: agent.name.clone(),
+                cli: major.cli.to_owned(),
+                installed: installed.to_string(),
+                min: min.to_string(),
+            });
+        }
+        return match major.kind {
+            InstalledKind::OwnCommand(args) => Ok(AgentCommand {
+                program: cli_path.to_string_lossy().into_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                env: Vec::new(),
+            }),
+            InstalledKind::AdapterEnv(variable) => {
+                let mut command = adapter_command(agent, data_dir).await?;
+                command.env.push((variable.to_owned(), cli_path.to_string_lossy().into_owned()));
+                Ok(command)
+            }
+        };
     }
-    let mut command = adapter_command(agent, data_dir).await?;
-    if let Some(fork) = fork(&agent.id) {
-        let cli = programs.find(fork.cli).ok_or_else(|| RegistryError::NoBuild(agent.id.clone()))?;
-        command.env.push((fork.variable.to_owned(), cli.to_string_lossy().into_owned()));
-    }
-    Ok(command)
+    adapter_command(agent, data_dir).await
 }
 
 async fn adapter_command(agent: &AgentInfo, data_dir: &Path) -> Result<AgentCommand, RegistryError> {
@@ -562,13 +793,6 @@ async fn adapter_command(agent: &AgentInfo, data_dir: &Path) -> Result<AgentComm
         }
         Distribution::Unavailable => Err(RegistryError::NoBuild(agent.id.clone())),
     }
-}
-
-/// The agent's own CLI, when it serves ACP and is on `PATH`.
-fn own_command(agent: &AgentInfo, programs: &silt_os::Programs) -> Option<AgentCommand> {
-    let (program, args) = own_cli(&agent.id)?;
-    programs.find(program)?;
-    Some(AgentCommand { program: program.to_owned(), args: args.iter().map(|arg| (*arg).to_owned()).collect(), env: Vec::new() })
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -841,14 +1065,82 @@ mod tests {
         let expected: Vec<&str> =
             ["antigravity-acp", "claude-acp"].into_iter().chain(goose).chain(["claude", "/bin/sh"]).collect();
         assert_eq!(offered, expected);
-        let antigravity = parse(SNAPSHOT).into_iter().find(|agent| agent.id == "antigravity-acp").expect("listed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_agent_cli_source_defaults_to_bundled_and_guards_installed_versions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = tempfile::tempdir().expect("data");
+        let bin = tempfile::tempdir().expect("bin");
+        let write_cli = |name: &str, version_line: &str| {
+            let path = bin.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho '{version_line}'\n")).expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        };
+        let claude_path = write_cli("claude", "2.1.328 (Claude Code)");
+        let codex_path = write_cli("codex", "codex-cli 0.166.0");
+        let copilot_path = write_cli("copilot", "GitHub Copilot CLI 1.0.126.");
+        let agy_path = write_cli("agy", "1.5.0");
+        let programs = silt_os::Programs::on(bin.path().as_os_str());
+        let all = parse(SNAPSHOT);
+        let find = |id: &str| all.iter().find(|agent| agent.id == id).expect(id).clone();
+
+        // Default is Bundled for configurable agents and Installed for Qudiks.
+        assert_eq!(cli_source(CLAUDE_AGENT, data.path()), CliSource::Bundled);
+        assert_eq!(cli_source(CODEX_AGENT, data.path()), CliSource::Bundled);
+        assert_eq!(cli_source(COPILOT_AGENT, data.path()), CliSource::Bundled);
+        assert_eq!(cli_source(ANTIGRAVITY_AGENT, data.path()), CliSource::Bundled);
+        assert_eq!(cli_source(QUDIKS_AGENT, data.path()), CliSource::Installed);
+
+        // Bundled Claude, Codex and Copilot do not inject installed overrides or switch away from npx.
+        let bundled_claude = command_with(&find(CLAUDE_AGENT), data.path(), &programs).await.unwrap();
+        assert!(!bundled_claude.env.iter().any(|(k, _)| k == "CLAUDE_CODE_EXECUTABLE"));
+        let bundled_codex = command_with(&find(CODEX_AGENT), data.path(), &programs).await.unwrap();
+        assert!(!bundled_codex.env.iter().any(|(k, _)| k == "CODEX_PATH"));
+        let bundled_copilot = command_with(&find(COPILOT_AGENT), data.path(), &programs).await.unwrap();
+        assert_eq!(bundled_copilot.program, "npx");
+
+        // Switch all four to Installed.
+        let installed_all = BTreeMap::from([
+            (CLAUDE_AGENT.into(), CliSource::Installed),
+            (CODEX_AGENT.into(), CliSource::Installed),
+            (COPILOT_AGENT.into(), CliSource::Installed),
+            (ANTIGRAVITY_AGENT.into(), CliSource::Installed),
+            (QUDIKS_AGENT.into(), CliSource::Bundled), // Qudiks stays Installed.
+        ]);
+        save_cli_sources(data.path(), &installed_all).unwrap();
+        assert_eq!(cli_source(QUDIKS_AGENT, data.path()), CliSource::Installed);
+
+        let installed_claude = command_with(&find(CLAUDE_AGENT), data.path(), &programs).await.unwrap();
+        assert_eq!(installed_claude.env, [("CLAUDE_CODE_EXECUTABLE".to_owned(), claude_path.to_string_lossy().into_owned())]);
+        let installed_codex = command_with(&find(CODEX_AGENT), data.path(), &programs).await.unwrap();
+        assert_eq!(installed_codex.env, [("CODEX_PATH".to_owned(), codex_path.to_string_lossy().into_owned())]);
+        let installed_copilot = command_with(&find(COPILOT_AGENT), data.path(), &programs).await.unwrap();
         assert_eq!(
-            own_command(&antigravity, &programs),
-            Some(AgentCommand { program: "agy".into(), args: vec!["acp".into()], env: Vec::new() }),
-            "its own CLI rather than the registry's build"
+            installed_copilot,
+            AgentCommand { program: copilot_path.to_string_lossy().into_owned(), args: vec!["--acp".into()], env: Vec::new() }
         );
-        let elsewhere = silt_os::Programs::on(data.path().as_os_str());
-        assert_eq!(own_command(&antigravity, &elsewhere), None);
+        let installed_agy = command_with(&find(ANTIGRAVITY_AGENT), data.path(), &programs).await.unwrap();
+        assert_eq!(
+            installed_agy,
+            AgentCommand { program: agy_path.to_string_lossy().into_owned(), args: vec!["acp".into()], env: Vec::new() }
+        );
+
+        // Below minimum refuses to start with the required version.
+        write_cli("claude", "2.1.320 (Claude Code)");
+        let too_old = command_with(&find(CLAUDE_AGENT), data.path(), &programs).await;
+        assert!(
+            matches!(too_old, Err(RegistryError::CliTooOld { ref min, .. }) if min == "2.1.327"),
+            "expected CliTooOld, got {too_old:?}"
+        );
+
+        // Above highest checked is allowed to start (and CheckedRange reports AboveMax).
+        write_cli("claude", "2.1.350 (Claude Code)");
+        assert!(command_with(&find(CLAUDE_AGENT), data.path(), &programs).await.is_ok());
+        let range = checked_cli_range(CLAUDE_AGENT).unwrap();
+        assert!(matches!(range.check(&Version::new(2, 1, 350)), CliVersionCheck::AboveMax { .. }));
     }
 
     #[test]
@@ -868,7 +1160,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = tempfile::tempdir().expect("tempdir");
         let qudiks = bin.path().join("qudiks");
-        std::fs::write(&qudiks, "#!/bin/sh\n").expect("write");
+        std::fs::write(&qudiks, "#!/bin/sh\necho 'codex-cli 0.0.15'\n").expect("write");
         std::fs::set_permissions(&qudiks, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let agent = parse(SNAPSHOT).into_iter().find(|agent| agent.id == "qudiks-acp").expect("listed");
         let programs = silt_os::Programs::on(bin.path().as_os_str());

@@ -4065,6 +4065,18 @@ unavailable: string | null,
  */
 recorded: boolean, read_ms: number, };
 
+export type AgentUpdateOffer = { agent: string, launcher: string, installed: string | null, latest: string, channel: string | null, };
+
+export type AgentUpdateStatus = { "state": "unsupported" } | { "state": "current" } | { "state": "available", offer: AgentUpdateOffer, } | { "state": "updating" };
+
+export type AgentCliSource = "bundled" | "installed";
+
+export type AgentCliVersionState = { "kind": "not_found" } | { "kind": "unknown" } | { "kind": "checked", version: string, } | { "kind": "below_min", version: string, min: string, } | { "kind": "above_max", version: string, max: string, };
+
+export type AgentCliEntry = { agent: string, name: string, cli: string, source: AgentCliSource, has_bundled: boolean, min_checked: string | null, max_checked: string | null, installed_path: string | null, version_state: AgentCliVersionState, };
+
+export type AgentCliSettingsView = { agents: Array<AgentCliEntry>, };
+
 export type UsageLimit = { 
 /**
  * Such as 5-hour limit or Premium requests.

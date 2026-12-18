@@ -469,6 +469,7 @@ pub(crate) async fn turn(
         Event::Acp { thread, run, event } => core.acp_event(thread, run, event).await,
         Event::AccountLogin { account, token, event } => core.account_login_event(&account, token, event).await,
         Event::AgentProbed { agent, offered } => core.agent_probed(agent, offered),
+        Event::InstalledClisChecked { unchecked } => core.installed_clis_checked(unchecked),
         Event::Judged(judged) => core.judged(*judged).await,
         Event::ResearchFetched { run_id, worker_id, result, reply } => {
             core.finish_research_fetch(run_id, worker_id, *result, reply).await;
@@ -585,6 +586,7 @@ fn label(event: &Event) -> String {
         Event::Acp { .. } => "Acp",
         Event::AccountLogin { .. } => "AccountLogin",
         Event::AgentProbed { .. } => "AgentProbed",
+        Event::InstalledClisChecked { .. } => "InstalledClisChecked",
         Event::Judged(_) => "Judged",
         Event::ResearchFetched { .. } => "ResearchFetched",
         Event::ResearchDoiChecked { .. } => "ResearchDoiChecked",

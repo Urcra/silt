@@ -20,8 +20,12 @@ import type {
   ThemeDetail,
   ThemeIconsView,
   ThemeSaved,
+  AgentCliSettingsView,
+  AgentCliSource,
   AgentChoices,
   AgentUsage,
+  AgentUpdateOffer,
+  AgentUpdateStatus,
   ArtifactContent,
   ArtifactListed,
   ConnectorTool,
@@ -795,6 +799,11 @@ export const api = {
     return live
   },
   agents: () => request<AgentChoices>('GET', '/api/agents'),
+  agentClis: () => request<AgentCliSettingsView>('GET', '/api/agent-clis'),
+  setAgentCliSource: (agent: string, source: AgentCliSource) => request<void>('PUT', '/api/agent-clis', { agent, source }),
+  agentUpdate: (agent: string) => request<AgentUpdateStatus>('GET', `/api/agents/${encodeURIComponent(agent)}/update`),
+  updateAgent: (confirm: AgentUpdateOffer) =>
+    request<string>('POST', `/api/agents/${encodeURIComponent(confirm.agent)}/update`, { confirm }),
   /**
    * How much of its plan `agent` has used, with the sign-in of `account` if named, else the one it runs with in `thread`
    * (ADR 0095, ADR 0230); a daemon's only.

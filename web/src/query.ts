@@ -103,6 +103,8 @@ export const keys = {
   mrFile: (id: string, hidden: Hidden, path: string) => ['mrs', id, 'file', hidden, path] as const,
   inbox: (all: boolean) => ['inbox', all] as const,
   agents: ['agents'] as const,
+  agentClis: ['agent-clis'] as const,
+  agentUpdate: (agent: string) => ['agent-update', agent] as const,
   designSystems: ['design-systems'] as const,
   designCatalog: ['design-systems', 'catalog'] as const,
   designSystem: (where: object) => ['design-systems', 'system', where] as const,

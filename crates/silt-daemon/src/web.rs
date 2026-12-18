@@ -326,7 +326,9 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/live", get(live))
         .route("/api/threads/{id}/presence", post(presence))
         .route("/api/agents", get(agents))
+        .route("/api/agent-clis", get(agent_cli_settings).put(set_agent_cli_source))
         .route("/api/agents/start", post(agent_start).layer(DefaultBodyLimit::max(PROMPT_BODY_BYTES)))
+        .route("/api/agents/{agent}/update", get(agent_update_check).post(agent_update))
         .route("/api/agents/{agent}/usage", get(agent_usage))
         .route("/api/usage", get(usage_overview))
         .route("/api/threads/{id}/usage", get(thread_usage))
@@ -2674,6 +2676,33 @@ async fn live(State(web): State<Web>, Path(thread): Path<String>) -> HttpRespons
 
 async fn agents(State(web): State<Web>) -> HttpResponse {
     ask(&web, Request::AcpAgents).await
+}
+
+async fn agent_cli_settings(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::AgentCliSettings).await
+}
+
+#[derive(Deserialize)]
+struct SetAgentCli {
+    agent: String,
+    source: crate::protocol::AgentCliSource,
+}
+
+async fn set_agent_cli_source(State(web): State<Web>, Json(body): Json<SetAgentCli>) -> HttpResponse {
+    ask(&web, Request::SetAgentCliSource { agent: body.agent, source: body.source }).await
+}
+
+async fn agent_update_check(State(web): State<Web>, Path(agent): Path<String>) -> HttpResponse {
+    ask(&web, Request::AgentUpdateCheck { agent }).await
+}
+
+#[derive(Deserialize)]
+struct AgentUpdate {
+    confirm: crate::protocol::AgentUpdateOffer,
+}
+
+async fn agent_update(State(web): State<Web>, Path(agent): Path<String>, Json(body): Json<AgentUpdate>) -> HttpResponse {
+    ask(&web, Request::AgentUpdate { agent, confirm: body.confirm }).await
 }
 
 #[derive(Deserialize)]

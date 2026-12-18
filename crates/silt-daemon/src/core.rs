@@ -212,6 +212,10 @@ pub enum Event {
         agent: String,
         offered: Option<crate::acp::Offered>,
     },
+    /// Installed-mode major agents whose CLI on PATH is newer than Silt checked (ADR 0233).
+    InstalledClisChecked {
+        unchecked: Vec<String>,
+    },
     Control(crate::control::ControlEvent),
     /// The web UI was opened from this folder, whose clone to remember.
     RememberClone {
@@ -448,6 +452,11 @@ pub struct Core {
     pub(crate) models: std::sync::Arc<crate::models::LocalModelsHere>,
     /// What each agent's plan has used (ADR 0095).
     pub(crate) usage: std::sync::Arc<crate::usage::Usage>,
+    pub(crate) agent_updates: crate::agent_updates::Updates,
+    /// Installed-mode major agents whose CLI version is above Silt's checked range (ADR 0233).
+    pub(crate) unchecked_installed: HashSet<String>,
+    /// Whether this daemon has kicked off a background installed-CLI version check.
+    pub(crate) installed_clis_checked: bool,
     /// Whether a newer Silt is out, and the update installing it (ADR 0100).
     pub(crate) updates: std::sync::Arc<crate::updates::Updates>,
     /// Each server's last sync error, by URL.
@@ -1195,6 +1204,9 @@ impl Core {
             notes_settings: crate::notes::NotesSettings::default(),
             models,
             usage: std::sync::Arc::new(crate::usage::Usage::new()),
+            agent_updates: crate::agent_updates::updaters(),
+            unchecked_installed: HashSet::new(),
+            installed_clis_checked: false,
             updates: std::sync::Arc::new(crate::updates::Updates::new(data_dir)),
             sync_errors: HashMap::new(),
             heads: HashMap::new(),
@@ -2409,6 +2421,60 @@ impl Core {
                 return answer_later(reply, self.presence(&thread, file, line, draft, leaving));
             }
             Request::AcpAgents => Response::ok(self.acp_agents()),
+            Request::AgentCliSettings => {
+                let data_dir = self.data_dir.clone();
+                let events = self.events.clone();
+                return answer_later(
+                    reply,
+                    Ok(async move {
+                        let view = crate::agent_updates::cli_settings_view(data_dir).await?;
+                        let unchecked = view
+                            .agents
+                            .iter()
+                            .filter(|entry| {
+                                entry.source == crate::protocol::AgentCliSource::Installed
+                                    && matches!(entry.version_state, crate::protocol::AgentCliVersionState::AboveMax { .. })
+                            })
+                            .map(|entry| entry.agent.clone())
+                            .collect();
+                        let _ = events.send(Event::InstalledClisChecked { unchecked });
+                        Ok(view)
+                    }),
+                );
+            }
+            Request::SetAgentCliSource { agent, source } => {
+                let result = crate::agent_updates::set_cli_source(&self.data_dir, &agent, source);
+                if result.is_ok() {
+                    self.installed_clis_checked = false;
+                    self.refresh_installed_clis();
+                    self.announce(crate::protocol::BusEvent::Agents);
+                }
+                to_response(result)
+            }
+            Request::AgentUpdateCheck { agent } => {
+                if let Some(updater) = self.agent_updates.get(agent.as_str()) {
+                    return answer_later(reply, Ok(updater.clone().check(self.data_dir.clone())));
+                }
+                Response::ok(crate::protocol::AgentUpdateStatus::Unsupported)
+            }
+            Request::AgentUpdate { agent, confirm } => {
+                let events = self.events.clone();
+                let data_dir = self.data_dir.clone();
+                let update = self
+                    .agent_updates
+                    .get(agent.as_str())
+                    .ok_or_else(|| CoreError::Invalid("This agent has no supported updater.".into()))
+                    .and_then(|updater| updater.clone().install(data_dir.clone(), confirm))
+                    .map(|future| async move {
+                        let result = future.await;
+                        if result.is_ok() {
+                            let unchecked = crate::agent_updates::unchecked_installed_agents(data_dir).await;
+                            let _ = events.send(Event::InstalledClisChecked { unchecked });
+                        }
+                        result
+                    });
+                return answer_later(reply, update);
+            }
             Request::AgentUsage { agent, thread, refresh, account } => {
                 // A thread's folder may be in a workspace whose agents sign in apart; a thread not here asks as this machine.
                 let found = thread.as_deref().and_then(|thread| self.find_thread(thread).ok());
