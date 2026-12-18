@@ -1224,6 +1224,8 @@ impl Core {
         }
         if run.agent == registry::LOCAL_AGENT {
             env.extend(self.local_env(run.token).await?);
+            let local_only = self.workspace_policy(run.workspace.id.as_str()).unwrap_or_default().local_only;
+            env.push(crate::local_web::variable(&self.data_dir, local_only));
             if let Some((_, most)) = run.computer {
                 let policy = self.workspace_policy(run.workspace.id.as_str()).unwrap_or_default();
                 let socket = crate::paths::socket_path_in(&self.data_dir);
@@ -2526,7 +2528,9 @@ impl Core {
                 self.ask_ended_early(thread, why).await;
                 self.research_needs_sign_in(thread);
             }
-            AcpEvent::Agent(silt_acp::Event::Context { used, size }) => run.context = Some(ContextUse { used, size }),
+            AcpEvent::Agent(silt_acp::Event::Context { used, size, speed }) => {
+                run.context = Some(ContextUse { used, size, speed });
+            }
             AcpEvent::Agent(silt_acp::Event::TurnUsage { .. })
                 if run.transcript.as_ref().is_some_and(transcript::Transcript::tells_usage) => {}
             AcpEvent::Agent(silt_acp::Event::TurnUsage { input, output, cache_read, cache_write, reasoning, by_model }) => {

@@ -1,6 +1,7 @@
-//! `local`'s tools: reading, searching, editing and writing files, and
-//! running commands. They act inside the project as the mode allows, and
-//! always ask before touching a path outside it (ADR 0092).
+//! `local`'s tools: reading, searching, editing and writing files, running
+//! commands, and searching and fetching the web. They act inside the
+//! project as the mode allows, and always ask before touching a path
+//! outside it (ADR 0092).
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -11,6 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 use crate::conversation::Call;
+use crate::web::{self, Web, WebTools};
 
 const MOST_READ_LINES: usize = 2000;
 /// How much of a file a read looks at; a larger one is read in parts by line.
@@ -23,6 +25,9 @@ const MOST_TIMEOUT: u64 = 600;
 /// Folders a search doesn't go into.
 const SKIPPED: [&str; 4] = [".git", "node_modules", "target", ".silt"];
 
+/// The tools `local` has of its own, which an MCP server's mustn't shadow.
+pub const NAMES: &[&str] = &["read_file", "list", "glob", "grep", "edit", "write", "run", "web_search", "web_fetch"];
+
 /// What a call does, as ACP names its kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -30,6 +35,7 @@ pub enum Kind {
     Search,
     Edit,
     Execute,
+    Fetch,
 }
 
 /// How much the mode lets `local` do without asking, least first.
@@ -37,9 +43,9 @@ pub enum Kind {
 pub enum Leeway {
     /// Chat: no tools at all.
     None,
-    /// Reads alone; edits and commands are asked for.
+    /// Reads and web searches alone; edits, commands and fetches are asked for.
     Reads,
-    /// Reads and edits; commands are asked for.
+    /// Reads and edits; commands and fetches are asked for.
     Edits,
     Everything,
 }
@@ -73,13 +79,15 @@ impl Planned {
             || match self.kind {
                 Kind::Read | Kind::Search => false,
                 Kind::Edit => leeway < Leeway::Edits,
-                Kind::Execute => leeway < Leeway::Everything,
+                // A fetch can carry anything the model knows to any address, as a command can.
+                Kind::Execute | Kind::Fetch => leeway < Leeway::Everything,
             }
     }
 }
 
-/// What the model is offered, as OpenAI's API takes it.
-pub fn definitions() -> Value {
+/// What the model is offered, as OpenAI's API takes it: `web_search` only
+/// when the run has a provider for it.
+pub fn definitions(web: &WebTools) -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({"type": "function", "function": {
             "name": name,
@@ -88,7 +96,30 @@ pub fn definitions() -> Value {
         }})
     };
     let path = json!({"type": "string", "description": "Relative to the project folder"});
-    json!([
+    let search = web.search.is_some().then(|| {
+        tool(
+            "web_search",
+            "Search the web: answers with results' titles, URLs and snippets. Read a result with web_fetch",
+            json!({
+                "query": {"type": "string"},
+                "count": {"type": "integer", "description": "How many results; 8 by default, 20 at most"},
+            }),
+            &["query"],
+        )
+    });
+    let fetch = tool(
+        "web_fetch",
+        "Fetch a web page or file as Markdown or text, its readable part without the page's markup; use it rather than curl \
+         to read a page, as raw HTML takes far more of your context. A long page comes in parts: call again with the offset \
+         it gives to read on",
+        json!({
+            "url": {"type": "string", "description": "An http:// or https:// URL"},
+            "offset": {"type": "integer", "description": "The character to start at; 0 by default"},
+            "timeout": {"type": "integer", "description": "Seconds; 30 by default, 120 at most"},
+        }),
+        &["url"],
+    );
+    let mut offered = json!([
         tool(
             "read_file",
             "Read a text file, with line numbers",
@@ -147,7 +178,12 @@ pub fn definitions() -> Value {
             }),
             &["command"]
         ),
-    ])
+    ]);
+    if let Some(list) = offered.as_array_mut() {
+        list.extend(search);
+        list.push(fetch);
+    }
+    offered
 }
 
 /// `path` against `root`, with `.` and `..` worked out without the disk.
@@ -197,10 +233,33 @@ pub fn plan(call: &Call, root: &Path) -> Result<Planned, String> {
             (Kind::Edit, format!("{verb} {}", shown(root, &path)), vec![path])
         }
         "run" => (Kind::Execute, format!("$ {}", text_arg(&input, "command")?), Vec::new()),
+        "web_search" | "web_fetch" => return plan_web(&call.name, &input),
         other => return Err(format!("there's no tool {other}")),
     };
     let outside = paths.iter().any(|path| is_outside(root, path));
     Ok(Planned { kind, title, paths, outside, input })
+}
+
+/// A web call, with its arguments as the model may have named them put in
+/// order, so what's shown and run is what was understood.
+fn plan_web(name: &str, input: &Value) -> Result<Planned, String> {
+    let planned = |kind, title, input| Ok(Planned { kind, title, paths: Vec::new(), outside: false, input });
+    if name == "web_search" {
+        let query = web::text_arg(input, &["query", "q", "search_query", "search", "text"]).ok_or("`query` is missing")?;
+        let count = web::number_arg(input, &["count", "max_results", "num_results", "limit", "n"])
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(web::DEFAULT_COUNT)
+            .clamp(1, web::MOST_COUNT);
+        return planned(Kind::Search, format!("Search the web for {query}"), json!({"query": query, "count": count}));
+    }
+    let url = web::text_arg(input, &["url", "uri", "href", "link"]).ok_or("`url` is missing")?;
+    let url = web::checked_url(url).map_err(|error| error.to_string())?;
+    let offset = web::number_arg(input, &["offset", "start", "start_index"]).unwrap_or(0);
+    let timeout = web::number_arg(input, &["timeout", "timeout_seconds"])
+        .unwrap_or(web::DEFAULT_TIMEOUT.as_secs())
+        .clamp(1, web::MOST_TIMEOUT.as_secs());
+    let title = if offset > 0 { format!("Fetch {url} from character {offset}") } else { format!("Fetch {url}") };
+    planned(Kind::Fetch, title, json!({"url": url.as_str(), "offset": offset, "timeout": timeout}))
 }
 
 /// Whether `path` is outside `root`, as written or once its symlinks are
@@ -249,7 +308,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn ok(text: impl Into<String>) -> Self {
+    pub fn ok(text: impl Into<String>) -> Self {
         Self { text: text.into(), failed: false, diff: None }
     }
 
@@ -270,11 +329,21 @@ fn capped(mut text: String) -> String {
     text
 }
 
-/// Does what `planned` says, in `root`, unless `cancel` stops it first.
-pub async fn run(planned: &Planned, name: &str, root: &Path, cancel: watch::Receiver<bool>) -> Outcome {
+/// Does what `planned` says, in `root` and on the `web` the run has,
+/// unless `cancel` stops it first.
+pub async fn run(planned: &Planned, name: &str, root: &Path, web: &Web, cancel: watch::Receiver<bool>) -> Outcome {
     let input = &planned.input;
     let first = planned.paths.first().cloned().unwrap_or_else(|| root.to_owned());
     let result = match name {
+        "web_search" | "web_fetch" => {
+            let work = async {
+                if name == "web_search" { web_search(input, &web.tools).await } else { web_fetch(input, web.window).await }
+            };
+            return tokio::select! {
+                outcome = work => outcome,
+                () = crate::model::cancelled(cancel) => Outcome::failed("stopped: the turn was cancelled"),
+            };
+        }
         "read_file" => read(&first, input).await,
         "list" => list(&first).await,
         "glob" => found(root, &first, input, false).await,
@@ -285,6 +354,33 @@ pub async fn run(planned: &Planned, name: &str, root: &Path, cancel: watch::Rece
         other => Err(format!("there's no tool {other}")),
     };
     result.unwrap_or_else(Outcome::failed)
+}
+
+async fn web_search(input: &Value, tools: &WebTools) -> Outcome {
+    let Some(provider) = &tools.search else {
+        return Outcome::failed("there's no tool web_search");
+    };
+    let query = input["query"].as_str().unwrap_or_default();
+    let count = input["count"].as_u64().and_then(|count| usize::try_from(count).ok()).unwrap_or(web::DEFAULT_COUNT);
+    match web::search(provider, query, count).await {
+        Ok(hits) => Outcome::ok(capped(web::said(provider, query, &hits))),
+        Err(why) => Outcome::failed(why.to_string()),
+    }
+}
+
+async fn web_fetch(input: &Value, window: usize) -> Outcome {
+    let request = web::Fetch {
+        url: input["url"].as_str().unwrap_or_default().to_owned(),
+        timeout: Duration::from_secs(input["timeout"].as_u64().unwrap_or(web::DEFAULT_TIMEOUT.as_secs())),
+    };
+    let offset = input["offset"].as_u64().and_then(|offset| usize::try_from(offset).ok()).unwrap_or(0);
+    match web::fetch(&web::Network::from_env(), &request).await {
+        Ok(fetched) => {
+            let text = capped(web::page_text(&fetched, offset, window));
+            if fetched.succeeded() { Outcome::ok(text) } else { Outcome::failed(text) }
+        }
+        Err(why) => Outcome::failed(format!("couldn't fetch {}: {why}", request.url)),
+    }
 }
 
 async fn read(path: &Path, input: &Value) -> Result<Outcome, String> {
@@ -579,6 +675,49 @@ mod tests {
     }
 
     #[test]
+    fn a_search_runs_unasked_and_a_fetch_asks_as_a_command_does() {
+        let root = Path::new("/work/app");
+        let search = plan(&call("web_search", json!({"q": "rust sumtree", "max_results": "50"})), root).expect("planned");
+        assert_eq!((search.kind, search.title.as_str()), (Kind::Search, "Search the web for rust sumtree"));
+        assert_eq!(search.input, json!({"query": "rust sumtree", "count": 20}));
+        assert!(!search.needs_asking(Leeway::Reads));
+        let fetch = plan(&call("web_fetch", json!({"link": "https://example.com/a", "offset": "16000"})), root).expect("planned");
+        assert_eq!(fetch.kind, Kind::Fetch);
+        assert_eq!(fetch.title, "Fetch https://example.com/a from character 16000");
+        assert_eq!(fetch.input, json!({"url": "https://example.com/a", "offset": 16000, "timeout": 30}));
+        assert!(fetch.needs_asking(Leeway::Edits));
+        assert!(!fetch.needs_asking(Leeway::Everything));
+        let slow = plan(&call("web_fetch", json!({"url": "http://example.com", "timeout": 999})), root).expect("planned");
+        assert_eq!(slow.input["timeout"], 120);
+        assert_eq!(plan(&call("web_search", json!({})), root), Err("`query` is missing".to_owned()));
+        assert!(plan(&call("web_fetch", json!({"url": "file:///etc/passwd"})), root).is_err_and(|why| why.contains("file:")));
+    }
+
+    #[test]
+    fn web_search_is_offered_only_with_a_provider() {
+        let names = |web: &WebTools| -> Vec<String> {
+            definitions(web)
+                .as_array()
+                .expect("a list")
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let offered = names(&WebTools::default());
+        assert!(offered.contains(&"web_search".to_owned()) && offered.contains(&"web_fetch".to_owned()));
+        let local_only = names(&WebTools { search: None });
+        assert!(!local_only.contains(&"web_search".to_owned()) && local_only.contains(&"web_fetch".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_search_that_isnt_offered_isnt_run() {
+        let (_, idle) = watch::channel(false);
+        let planned = plan(&call("web_search", json!({"query": "x"})), Path::new("/r")).expect("planned");
+        let ran = run(&planned, "web_search", Path::new("/r"), &Web::new(WebTools { search: None }, 0), idle).await;
+        assert_eq!(ran, Outcome::failed("there's no tool web_search"));
+    }
+
+    #[test]
     fn what_the_model_gets_wrong_is_said_back() {
         let root = Path::new("/r");
         assert_eq!(plan(&call("delete_all", json!({})), root), Err("there's no tool delete_all".to_owned()));
@@ -608,7 +747,7 @@ mod tests {
             let planned = plan(&call(name, input), root).expect("planned");
             let idle = idle.clone();
             let name = name.to_owned();
-            async move { run(&planned, &name, root, idle).await }
+            async move { run(&planned, &name, root, &Web::new(WebTools::default(), 0), idle).await }
         };
         let wrote = go("write", json!({"path": "logs/app.log", "content": "ok\nERROR disk full\nok\n"})).await;
         assert!(!wrote.failed && wrote.diff.as_ref().is_some_and(|(_, before, _)| before.is_none()));
@@ -636,7 +775,7 @@ mod tests {
             let planned = plan(&call("run", json!({"command": line})), dir.path()).expect("planned");
             let idle = idle.clone();
             let root = dir.path().to_owned();
-            async move { run(&planned, "run", &root, idle).await }
+            async move { run(&planned, "run", &root, &Web::new(WebTools::default(), 0), idle).await }
         };
         let fine = ran("echo hello").await;
         assert_eq!((fine.text.trim(), fine.failed), ("hello", false));

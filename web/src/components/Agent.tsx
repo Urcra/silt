@@ -668,7 +668,10 @@ export function AgentTail({
       )}
       {status.streaming && <StreamingMarkdown text={status.streaming} />}
       {working(status) && (
-        <div role="status" className="flex items-center gap-2.5 text-xs whitespace-nowrap text-fg-2">
+        <div
+          role="status"
+          className="flex items-center gap-x-2.5 gap-y-0.5 text-xs whitespace-nowrap text-fg-2 max-md:flex-wrap max-md:whitespace-normal"
+        >
           {/* Blocked on the person, not busy: no spinner. */}
           {status.state === 'awaiting_permission' ? <Dot tone="warn" /> : <Spinner />}
           <span data-testid="agent-state" className="min-w-0 truncate text-fg-1">
@@ -682,6 +685,11 @@ export function AgentTail({
           {status.context && (
             <span className="font-mono" data-volatile title="How much of the agent's context window the session uses">
               · {tokens(status.context.used)} of {tokens(status.context.size)} context
+            </span>
+          )}
+          {status.context?.speed && (
+            <span className="font-mono" data-volatile title="How fast the model writes">
+              · {status.context.speed} tok/s
             </span>
           )}
           {/* The composer's round button stops the turn; here only its key is named. */}

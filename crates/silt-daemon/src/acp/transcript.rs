@@ -1,6 +1,6 @@
 //! The agent's own log of the session its ACP adapter runs (Claude Code's,
-//! Copilot's, Codex's, Qudiks' and Antigravity's), read for what ACP
-//! doesn't say:
+//! Copilot's, Codex's, Qudiks', Antigravity's and Silt's own `local`'s),
+//! read for what ACP doesn't say:
 //! - compactions, which ACP has no update for;
 //! - Claude Code's ends of commands left in the background: its adapter
 //!   reports only those of the Bash tool, not of PowerShell's, so one
@@ -27,6 +27,8 @@ enum Log {
     Qudiks,
     /// Antigravity's `transcript_full.jsonl`.
     Antigravity,
+    /// `local`'s session file, under the daemon's data folder.
+    Local,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +64,7 @@ impl Transcript {
             registry::CODEX_AGENT => Log::Codex,
             registry::QUDIKS_AGENT => Log::Qudiks,
             registry::ANTIGRAVITY_AGENT => Log::Antigravity,
+            registry::LOCAL_AGENT => Log::Local,
             _ => return None,
         };
         // A session loaded may be of any day.
@@ -120,6 +123,7 @@ impl Transcript {
                 compactions: silt_agents::antigravity::compactions(&lines),
                 usage: silt_agents::antigravity::usage_of(&lines),
             },
+            Log::Local => Told { ended: Vec::new(), compactions: local_compactions(&lines), usage: Vec::new() },
         })
     }
 }
@@ -133,7 +137,28 @@ fn find(log: Log, cwd: &Path, session: &str, since_ms: Option<i64>) -> Option<Pa
         Log::Codex => silt_agents::codex::rollout_of(cwd, session, since_ms),
         Log::Qudiks => silt_agents::qudiks::rollout_of(cwd, session, since_ms),
         Log::Antigravity => silt_agents::antigravity::transcript_of(session),
+        Log::Local => silt_local::is_session_id(session)
+            .then(|| crate::paths::data_dir().join("local").join("sessions").join(format!("{session}.jsonl"))),
     }
+}
+
+/// `local`'s compactions, each with its summary: a session file line
+/// `{"kind": "compacted", "summary": …}`. A summary holds the ones before
+/// it too, so only what it added is told.
+fn local_compactions(lines: &str) -> Vec<Option<String>> {
+    let mut told: Vec<Option<String>> = Vec::new();
+    let mut before = String::new();
+    for line in lines.lines().filter(|line| line.contains("\"compacted\"")) {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if entry["kind"] != "compacted" {
+            continue;
+        }
+        let summary = entry["summary"].as_str().unwrap_or_default();
+        let added = summary.strip_prefix(&before).map_or(summary, |rest| rest.trim_start());
+        told.push((!added.trim().is_empty()).then(|| added.trim().to_owned()));
+        before = summary.to_owned();
+    }
+    told
 }
 
 #[cfg(test)]
@@ -177,6 +202,17 @@ mod tests {
 
         std::fs::write(&path, format!("{}\n", report("b2"))).unwrap();
         assert_eq!(ended(&mut transcript, cwd), [("b2".to_owned(), TaskStatus::Completed)], "written anew");
+    }
+
+    #[test]
+    fn local_s_compactions_are_told_with_what_each_summary_added() {
+        let lines = [
+            r#"{"kind":"said","role":"user","text":"compacted is a word here"}"#,
+            r#"{"kind":"compacted","summary":"first","kept":4}"#,
+            r#"{"kind":"compacted","summary":"first\n\nsecond","kept":4}"#,
+        ]
+        .join("\n");
+        assert_eq!(local_compactions(&lines), [Some("first".to_owned()), Some("second".to_owned())]);
     }
 
     #[test]

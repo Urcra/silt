@@ -88,6 +88,7 @@ impl Request {
             | Self::ArtifactSettings { .. }
             | Self::NetworkSettings { .. }
             | Self::VoiceSettings
+            | Self::LocalWebSettings
             | Self::DictationPlan { take: false, .. }
             | Self::Storage
             | Self::LargeScans
@@ -292,6 +293,8 @@ impl Request {
             | Self::SetUsagePrices { .. }
             | Self::SetVoiceSettings { .. }
             | Self::SetVoiceKey { .. }
+            | Self::SetLocalWebSettings { .. }
+            | Self::SetLocalWebKey { .. }
             | Self::SetMemory { .. }
             | Self::ForgetMemory { .. }
             | Self::MoveMemory { .. }
