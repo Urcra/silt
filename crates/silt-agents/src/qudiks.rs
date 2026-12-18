@@ -38,7 +38,7 @@ pub fn home() -> Option<PathBuf> {
 
 /// [`home`] for a session in `cwd`, whose workspace may set its own (ADR
 /// 0065). A workspace's variable is set on top of this process's.
-fn home_in(cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn home_in(cwd: &Path) -> Option<PathBuf> {
     resolve(|variable| crate::workspace_home(variable, cwd).or_else(|| process_value(variable)), crate::home())
 }
 
