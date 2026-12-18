@@ -146,6 +146,7 @@ impl Request {
             | Self::Devices { .. }
             | Self::ThreadLinks { .. }
             | Self::Workspaces { .. }
+            | Self::Accounts { .. }
             | Self::RecordLimit { .. }
             | Self::Queue { .. }
             | Self::Models { .. }
@@ -364,6 +365,11 @@ impl Request {
             | Self::Subfolders { .. }
             | Self::RunRules { .. }
             | Self::SetWorkspaces { .. }
+            | Self::SetAccounts { .. }
+            | Self::SetAccountKey { .. }
+            | Self::AccountSignIn { .. }
+            | Self::AccountSignInCode { .. }
+            | Self::AccountSignInCancel { .. }
             | Self::Credentials
             | Self::AssignProject { .. }
             | Self::ProjectHome { .. }

@@ -119,6 +119,8 @@ import type {
   UpdateView,
   Workspaces,
   WorkspacesView,
+  Accounts,
+  AccountsView,
   Capabilities,
   LanView,
   BlobState,
@@ -332,6 +334,7 @@ export interface SearchForm {
 }
 
 const thread = (id: string) => `/api/threads/${encodeURIComponent(id)}`
+const account = (agent: string, name: string) => `/api/accounts/${encodeURIComponent(agent)}/${encodeURIComponent(name)}`
 
 /**
  * A blob of the thread's, raw, for an `<img>` or a `<video>` to read by range (ADR 0121); `preview` asks for an
@@ -792,11 +795,15 @@ export const api = {
     return live
   },
   agents: () => request<AgentChoices>('GET', '/api/agents'),
-  /** How much of its plan `agent` has used, with the sign-in it runs with in `thread` (ADR 0095); a daemon's only. */
-  usage: (agent: string, thread?: string, options?: { refresh?: boolean }) => {
+  /**
+   * How much of its plan `agent` has used, with the sign-in of `account` if named, else the one it runs with in `thread`
+   * (ADR 0095, ADR 0230); a daemon's only.
+   */
+  usage: (agent: string, thread?: string, options?: { refresh?: boolean; account?: string }) => {
     const query = new URLSearchParams()
     if (thread) query.set('thread', thread)
     if (options?.refresh) query.set('refresh', 'true')
+    if (options?.account) query.set('account', options.account)
     const suffix = query.size > 0 ? `?${query}` : ''
     return request<AgentUsage>('GET', `/api/agents/${encodeURIComponent(agent)}/usage${suffix}`)
   },
@@ -895,6 +902,18 @@ export const api = {
   projectHome: (repo: string, home: string) => request<string>('PUT', '/api/projects/home', { repo, home }),
   // This machine's workspaces (ADR 0065).
   workspaces: () => request<WorkspacesView>('GET', '/api/workspaces'),
+  // This machine's agent accounts (ADR 0230); a daemon's only.
+  accounts: () => request<AccountsView>('GET', '/api/accounts'),
+  setAccounts: (accounts: Accounts) => request<string>('PUT', '/api/accounts', accounts),
+  /** Opens an account's sign-in, with `method` running it, else offering the agent's; by the agent's rules key. */
+  accountSignIn: (agent: string, name: string, method: string | null) =>
+    request<unknown>('POST', `${account(agent, name)}/sign-in`, { method }),
+  accountSignInCode: (agent: string, name: string, code: string) =>
+    request<unknown>('POST', `${account(agent, name)}/sign-in/code`, { code }),
+  cancelAccountSignIn: (agent: string, name: string) => request<unknown>('POST', `${account(agent, name)}/sign-in/cancel`),
+  /** The model API key of an account that keeps it in the OS keyring. */
+  setAccountKey: (agent: string, name: string, secret: string) =>
+    request<unknown>('PUT', `${account(agent, name)}/key`, { secret }),
   // The person's design systems and Silt's own, for a workspace's default (ADR 0071).
   designSystems: (clone?: string) =>
     request<DesignSystemView[]>('GET', clone ? `/api/design-systems?clone=${encodeURIComponent(clone)}` : '/api/design-systems'),

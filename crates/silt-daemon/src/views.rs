@@ -46,6 +46,9 @@ pub(crate) struct ThreadFold {
     messages: usize,
     /// The agent of the last line its sessions recorded.
     agent: Option<String>,
+    /// That line's session, and the account each session runs on.
+    session: Option<String>,
+    accounts: HashMap<String, String>,
     /// The name an ACP session's latest `session` record gives its agent.
     acp_name: Option<String>,
     edits: usize,
@@ -101,8 +104,14 @@ impl ThreadFold {
                     self.cloud = silt_proto::view::cloud_of(conv);
                 }
             }
+            ConvOp::SessionAccount { session, account } => {
+                self.accounts.insert(session.id.clone(), account.clone());
+            }
             ConvOp::Native { session, line, .. } => {
                 self.agent = Some(session.agent.clone());
+                if self.session.as_deref() != Some(session.id.as_str()) {
+                    self.session = Some(session.id.clone());
+                }
                 if session.agent == silt_agents::acp::AGENT
                     && let Some(name) = silt_agents::acp::name_of(line)
                 {
@@ -150,6 +159,8 @@ pub(crate) struct LoggedSummary {
     cloud: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
 }
 
 impl LoggedSummary {
@@ -210,6 +221,7 @@ impl Core {
                     title: logged.title,
                     created_ms: record.created_ms,
                     agent: logged.agent,
+                    account: logged.account,
                     messages: logged.messages,
                     edits: logged.edits,
                     shared: logged.shared,
@@ -331,6 +343,12 @@ impl Core {
             last_ms: fold.last_ms,
             cloud: fold.cloud.clone(),
             labels: fold.labels.clone(),
+            account: fold
+                .session
+                .as_ref()
+                .and_then(|session| fold.accounts.get(session))
+                .filter(|account| account.as_str() != silt_workspace::DEFAULT_ACCOUNT)
+                .cloned(),
         }
     }
 
