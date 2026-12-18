@@ -14,7 +14,7 @@ import { useNow } from '../now'
 import { keys, message } from '../query'
 import { agentName } from '../rules'
 import { SETTINGS_HEADING } from '../settingsContext'
-import { ago } from '../time'
+import { ago, agoWithSuffix } from '../time'
 import { Button, EmptyState, Icon, Select, Skeleton, Switch, Tag, Textarea, cx, toast, type Tone } from '../ui'
 import { AgentMark } from './AgentMark'
 import { Markdown } from './Markdown'
@@ -75,12 +75,6 @@ function amount(count: MemoryCount): string {
     count.files > 0 && plural(count.files, 'file', 'files'),
   ].filter(Boolean)
   return parts.length > 0 ? parts.join(' · ') : 'nothing yet'
-}
-
-/** `ago`'s dense form as a phrase: "2h ago", "yesterday". */
-function since(ms: number, now: number): string {
-  const said = ago(ms, now)
-  return /^\d/.test(said) && !said.includes(' ') ? `${said} ago` : said
 }
 
 function Chevron() {
@@ -153,7 +147,7 @@ function Overview() {
   const total = everywhere.memories + projects.reduce((sum, project) => sum + project.count.memories, 0)
   const unread = [...new Set([...everywhere.unread, ...projects.flatMap((project) => project.count.unread)])]
   const nothing = total === 0 && everywhere.files === 0 && projects.every((project) => project.count.files === 0)
-  const changed = (count: MemoryCount) => (count.changed_ms ? ` · changed ${since(count.changed_ms, now)}` : '')
+  const changed = (count: MemoryCount) => (count.changed_ms ? ` · changed ${agoWithSuffix(count.changed_ms, now)}` : '')
 
   return (
     <section aria-label="Memory" className="flex flex-col gap-3.5">
@@ -468,7 +462,7 @@ function CopilotRow({ clone, copilot }: { clone: string; copilot: CopilotMemoryV
           ? copilot.sending
             ? 'sending'
             : copilot.sent_ms
-              ? `sent ${since(copilot.sent_ms, now)}`
+              ? `sent ${agoWithSuffix(copilot.sent_ms, now)}`
               : 'not sent yet'
           : 'off',
         copilot.on && copilot.waiting > 0 ? `${copilot.waiting} to send` : '',
@@ -633,7 +627,7 @@ function MemoryRow({
             {when && (
               <>
                 <dt className="font-mono text-fg-2">changed</dt>
-                <dd className="min-w-0 text-fg-1">{entry.modified_ms ? since(entry.modified_ms, now) : ''}</dd>
+                <dd className="min-w-0 text-fg-1">{entry.modified_ms ? agoWithSuffix(entry.modified_ms, now) : ''}</dd>
               </>
             )}
             <dt className="font-mono text-fg-2">file</dt>

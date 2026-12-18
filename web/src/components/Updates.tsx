@@ -9,7 +9,7 @@ import { inDesktop, relaunchDesktop } from '../desktop'
 import { useNow } from '../now'
 import { keys, message } from '../query'
 import { SETTINGS_HEADING } from '../settingsContext'
-import { ago } from '../time'
+import { ago, agoWithSuffix } from '../time'
 import { Button, Dot, Icon, Spinner, Tag, cx, toast } from '../ui'
 import { inFlight, offReason, sameCommit, took, updateState, useUpdate } from '../updates'
 
@@ -303,7 +303,7 @@ export function UpdatesSettings() {
   const checked = view.checking
     ? 'checking…'
     : view.checked_ms
-      ? `checked ${ago(view.checked_ms, now)}${ago(view.checked_ms, now) === 'just now' ? '' : ' ago'}`
+      ? `checked ${agoWithSuffix(view.checked_ms, now)}`
       : 'not checked yet'
   const showCheck = !inFlight(view.run) && availability?.kind !== 'off'
   const run = view.run
