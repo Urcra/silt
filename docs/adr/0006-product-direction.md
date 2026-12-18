@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-10-20
+- Amended by: [ADR 0228](0228-silt-is-a-control-plane-for-coding-agents.md): Silt is a control plane for coding agents
 
 ## Context
 One way to build this is real-time multiplayer, where several people and agents work in one live thread. The user's actual pain points are different:

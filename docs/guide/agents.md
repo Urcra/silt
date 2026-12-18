@@ -1,25 +1,67 @@
 # Your agents
 
-Silt doesn't run a model of its own. You keep using your agent CLI, and Silt records it. This page covers which agents work, several agents in one project, moving a thread between them, and what Silt gives an agent: its history tools, your repository's skills and rules, and a prepared checkout. Running agents from the web UI over ACP is in [Live collaboration and agents](live-and-agents.md).
+Silt runs the coding agents you already use, signed in as you sign them in, and an agent of its own on a model this machine runs. Each gets the same controls in Silt, and more than it has alone. This page covers which agents run, what Silt gives each of them, where they differ, running them from a terminal, several agents in one project, and moving a thread between them.
 
-## Recording an agent
-| Agent | Run it with |
-|---|---|
-| Claude Code | `silt claude` |
-| Codex | `silt codex` |
-| Qudiks | `silt qudiks` |
-| Gemini CLI | `silt gemini` |
-| Antigravity CLI | `silt agy` |
-| OpenCode | `silt opencode` |
-| GitHub Copilot CLI | `silt copilot` |
+## Which agents
+| Agent | In the app | In a terminal |
+|---|---|---|
+| Claude Code | yes | `silt claude` |
+| Codex | yes | `silt codex` |
+| Qudiks | yes, when `qudiks` is installed | `silt qudiks` |
+| Gemini CLI | yes | `silt gemini` |
+| Antigravity CLI | yes, as `agy acp` | `silt agy` |
+| OpenCode | yes | `silt opencode` |
+| GitHub Copilot CLI | yes | `silt copilot` |
+| Silt (local model) | yes | |
+| Any ACP agent | from the registry, or your own | |
 
-`silt run <agent>` does the same for any of them. Arguments after the command go to the agent. With `--isolated`, the agent works in a managed checkout instead of the current one.
+In the app, the agent chip under the prompt box picks one, with its model and how hard it thinks, and lists the agents installed on the machine the thread runs on:
+- **The ACP registry's agents**, such as Claude Code, Codex, Gemini CLI, OpenCode and GitHub Copilot CLI, through their ACP adapters, and dozens of other agents the registry lists. OpenCode also runs on your own API key for any provider, including local models. Each runs at the version Silt checked it at, from a copy of the registry built into Silt, rather than the newest the registry lists; agents only the public registry lists, refreshed daily, are offered too, marked **Not checked by Silt yet**. Agents distributed through `npx` or `uvx` need those commands; binary ones are downloaded once and checked against their checksum. The picker lists only the ones installed on the machine: those whose CLI is on the daemon's `PATH` (`claude` for Claude Code, `codex`, `gemini`, `opencode`, …) and binary ones downloaded already. Google Antigravity runs as `agy acp` when `agy` is installed, signed in as you signed agy in, rather than as the registry's separate download; when it needs signing in, the card's **Log in from the terminal** runs `agy acp --login`. [Qudiks](https://github.com/viterkim/qudiks), the Codex fork, is listed when `qudiks` is installed, and runs through Codex's adapter with `CODEX_PATH` naming your `qudiks`, so it works with the provider you set it up with, such as GitHub Copilot.
+- **Silt (local model)**, Silt's own agent, on a model this machine runs with llama.cpp: download one in Settings › Local models or with `silt model pull`. In Chat mode it only talks; its other modes give it tools to read, search, edit and write files and run commands in the project, asking as the preset says. What you send it stays on this machine. Claude Code runs on a local model too: choose `local:<name>` in its model setting, or run `silt claude --model local:<name>`.
+- **Your own**, from `agents.json` in Silt's data directory (`~/.local/share/silt` unless `SILT_HOME` is set):
+  ```json
+  [{"id": "my-agent", "name": "My agent", "command": "/usr/local/bin/my-agent", "args": ["--acp"], "env": {"MY_AGENT_MODE": "fast"}}]
+  ```
+
+Agents get only part of the daemon's environment:
+- what tools need, such as `PATH`, `HOME` and the locale, plus proxy and certificate settings;
+- their own vendor's variables: `ANTHROPIC_*` for Claude, `OPENAI_*` for Codex, and `QUDIKS_*` besides for Qudiks, `GEMINI_*` and `GOOGLE_*` for Gemini, and `AGY_*` and `ANTIGRAVITY_*` besides for Antigravity, `GITHUB_*` and `GH_*` for Copilot.
+
+To give agents more, list the variable names in `agent-env` in Silt's data directory, one per line. A custom agent can also name them in `"pass_env": [...]` in `agents.json`. Start the daemon (`silt daemon stop`, then any `silt` command) with the keys the agents need.
+
+Agents the registry distributes as binaries are checked against the registry's checksum before they run. One without a checksum is refused unless `SILT_ALLOW_UNVERIFIED_AGENTS=1` is set.
+
+A workspace decides which of these its threads may run ([Workspaces](workspaces.md)).
+
+## What Silt gives every agent
+Whichever agent a thread runs, Silt gives it:
+- **The same controls:** the composer, five permission presets with Plan and Auto, steering and queueing, questions, a sign-in card, and the same review of its changes ([Working with an agent](working-with-agents.md), [Reviewing an agent's changes](review.md)).
+- **Its whole history,** before and after compaction, through Silt's MCP tools, with the threads it was forked from and who else is changing a path ([History tools](#history-tools)).
+- **Your repository's skills and rules,** for agents that don't read them themselves ([Skills and rules](#skills-and-rules)).
+- **Auto,** for agents without an auto mode of their own: a judge checks each command ([Auto for every agent](auto.md)).
+- **Other agents:** it hears which agents work in the project and can message them ([Several agents in one project](#several-agents-in-one-project)), and can ask an agent on another harness or model for part of its work ([Agents asking other agents](asking-agents.md)).
+- **Artifacts, deep research and computer use:** pages and documents beside the conversation ([Artifacts](artifacts.md)), cited reports ([Deep research](deep-research.md)), and a desktop to see and drive, in each model's own format ([Computer use](computer-use.md)).
+- **Silt's sandbox,** where a workspace or the thread asks for it, without your credentials ([Silt's sandbox](sandbox.md)).
+- **Usage and cost,** counted the same way across agents ([Usage and cost](usage.md)).
+
+### Where agents differ
+Silt offers each of these to every agent, but how far an agent takes them depends on it:
+- **Steering mid-turn:** Claude Code, Codex, Copilot and OpenCode hear a prompt sent while they work in the same turn; other agents queue it, and **Steer now** cancels their turn.
+- **Auto:** Claude Code uses its own auto mode; for the others, Silt's judge checks each command.
+- **Skills:** Claude Code and Copilot read them natively; the others get them in their instructions and through Silt's tools.
+- **Built-in computer use:** Claude Code and Copilot have their own, which a workspace can choose instead of Silt's; the others get Silt's.
+- **Continuing in another agent:** see [Moving a thread to another agent](#moving-a-thread-to-another-agent).
+
+## From a terminal
+Prefer the terminal? Run your agent CLI through Silt in a clone, with the command in [the table above](#which-agents), and work as usual. `silt run <agent>` does the same for any of them. Arguments after the command go to the agent. With `--isolated`, the agent works in a managed checkout instead of the current one.
 
 Silt records the session as the agent writes it, and every file edit, credited to the tool call or the person that made it. To record a session you started without Silt, run `silt track` in its directory.
 
 Recording doesn't need the daemon. Without one, the agent's hooks record in their own process, and the session is pushed to the server with `silt sync --once` when the agent stops. A daemon, started by any `silt` command or kept running by `packaging/systemd/silt-daemon.service`, also pulls others' work in the background.
 
 The agent needs no setup. Silt passes it hooks, its MCP server and instructions for this run only, in each agent's own way of configuring a run, and leaves your agent's configuration as it was.
+
+`silt tui` shows your threads and chats in the terminal too ([The terminal UI](tui.md)).
 
 ## Several agents in one project
 Agents working in one project on this machine are told about each other, whether they share a clone or each has its own checkout.
@@ -64,7 +106,7 @@ silt resume <thread> --agent codex
 
 The composer's usage ring follows `model_provider` in Qudiks' `config.toml`. It shows GitHub Copilot quotas for a GitHub.com sign-in or Codex limits for a ChatGPT sign-in. A provider flag passed to a single terminal run leaves that setting unchanged. API and local providers have no ring.
 
-Antigravity CLI is what Google moved most Gemini CLI users to in June 2026; Gemini CLI still works with a paid API key or a Gemini Code Assist licence. `silt agy` runs agy with a `.gemini` of the run's own, through its `--gemini_dir`, that links everything to yours and adds Silt's MCP server and instructions. Silt runs the unmodified `agy` binary through its supported ACP and headless CLI interfaces—explicitly permitted under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/) ([ADR 0157](https://github.com/Urcra/silt/blob/main/docs/adr/0157-re-enable-antigravity-asks-usage-and-auto-judge.md))—and never reads or reuses Antigravity's OAuth tokens directly. Under those Terms, do not share or pool personal Google accounts across users or rotate multiple consumer accounts on one machine.
+Antigravity CLI is what Google moved most Gemini CLI users to in June 2026; Gemini CLI still works with a paid API key or a Gemini Code Assist licence. `silt agy` runs agy with a `.gemini` of the run's own, through its `--gemini_dir`, that links everything to yours and adds Silt's MCP server and instructions. Silt runs the unmodified `agy` binary through its supported ACP and headless CLI interfaces—explicitly permitted under Clause 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/)—and never reads or reuses Antigravity's OAuth tokens directly. Under those Terms, do not share or pool personal Google accounts across users or rotate multiple consumer accounts on one machine.
 
 ## History tools
 Every agent run through Silt gets Silt's MCP server. Its tools search and read the thread's whole history, before and after compaction, the threads it was forked from, and other threads. They also find which prompt changed a file, and who else is changing a path. [History and search](history-and-search.md) lists them.
@@ -85,6 +127,11 @@ A managed checkout, from `silt resume`, `silt fork` or `--isolated`, starts with
 Your own clone, used with `--here`, is left as it is.
 
 ## Secrets
-Before anything from the conversation leaves your machine, Silt replaces values that look like secrets: environment variables named like keys or tokens, values in the `secrets` file of Silt's data dir, and tokens in well-known formats. Files follow git: what you would commit is synced as it is. [Live collaboration and agents](live-and-agents.md) has the details.
+Files follow git: what you would commit is synced as it is, so keep secrets out of tracked files as you would for git, for example in a git-ignored `.env`. The conversation is different, because agents read your environment and print what they find. Before a message, tool call or transcript leaves your machine, Silt replaces:
+- values of environment variables whose names contain `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or the like;
+- values listed in the `secrets` file in Silt's data directory, one per line (`#` starts a comment);
+- tokens in well-known formats, such as GitHub's `ghp_…` and Anthropic's `sk-ant-…`.
 
-The design is in [ADR 0007](../adr/0007-agent-session-capture.md), [ADR 0012](../adr/0012-agent-adapters-and-repo-conventions.md) and [ADR 0019](../adr/0019-redact-to-gits-threat-model.md).
+The replacements name the secret by a short hash (`[REDACTED:<id>]`), keyed with a key that never leaves the machine, so nobody can test a guess against it. They stay in place everywhere, including on your own machines. A machine keeps redacting a secret it has redacted once, even after it leaves the environment.
+
+[Data protection](data-protection.md) covers the rest of what Silt keeps and sends.

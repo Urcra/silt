@@ -1,6 +1,6 @@
 # Running Silt on NixOS
 
-Silt ships a Nix flake at the repository root with a `silt` package and NixOS modules for both `silt-server` and `silt-daemon` ([ADR 0222](../adr/0222-nixos-packaging-and-idle-upgrades.md)).
+Silt ships a Nix flake at the repository root with a `silt` package and NixOS modules for both `silt-server` and `silt-daemon`.
 
 ## 1. Add Silt to your flake
 
@@ -73,7 +73,7 @@ sudo -u agent -H silt auth status
 
 ## 5. Starting unattended threads from scripts
 
-Once signed in, systemd timers or alert hooks running as `agent` can start, prompt, watch, and settle threads directly without touching internal web endpoints ([ADR 0220](../adr/0220-headless-thread-control.md), [ADR 0221](../adr/0221-thread-labels.md)):
+Once signed in, systemd timers or alert hooks running as `agent` can start, prompt, watch, and settle threads directly without touching internal web endpoints:
 
 ```sh
 # Check whether an open triage thread already exists for this problem key
