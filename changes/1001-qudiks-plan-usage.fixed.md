@@ -1,0 +1,1 @@
+- The composer now shows Qudiks’ GitHub Copilot credits or Codex plan limits using the sign-in in its [Qudiks home](docs/guide/agents.md).
