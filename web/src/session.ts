@@ -45,6 +45,7 @@ export function heard(live: Live, event: BusEvent, entries: number): Live {
     return live.deltas === event.deltas ? live : { ...live, deltas: event.deltas, changes: live.changes + 1 }
   }
   if (event.event === 'agent') {
+    if (event.status === undefined) return live
     const working = event.status?.state === 'working' || event.status?.state === 'awaiting_permission'
     const before = live.agent
     const now = event.status
@@ -98,6 +99,7 @@ export function useLive(thread: string, total = 0): Live & { heard: boolean; set
   useEffect(() => {
     let current = true
     const before = agentEvents.current
+    let retry: ReturnType<typeof setTimeout> | undefined
     readLive(thread).then(
       (state) => {
         if (!current) return
@@ -112,10 +114,14 @@ export function useLive(thread: string, total = 0): Live & { heard: boolean; set
           ...(newer ? {} : { agent: state.agent, said: NOTHING_SAID, began: state.agent?.said_after ?? entries.current }),
         }))
       },
-      () => current && setHeardFor(thread),
+      () => {
+        // A failed read cannot tell the composer whether it may start an agent.
+        if (current) retry = setTimeout(() => setRound((value) => value + 1), 3000)
+      },
     )
     return () => {
       current = false
+      clearTimeout(retry)
     }
   }, [thread, round])
   useEffect(() => {
@@ -145,7 +151,10 @@ export function useLive(thread: string, total = 0): Live & { heard: boolean; set
     }
     if (!('thread' in event) || event.thread !== thread) return
     if (event.event !== 'thread' && event.event !== 'agent' && event.event !== 'agent_text') return
-    if (event.event === 'agent') agentEvents.current += 1
+    if (event.event === 'agent') {
+      if (event.status === undefined) return
+      agentEvents.current += 1
+    }
     heldEvents.current.push(event)
     flushing.current ??= nextFrame(() => {
       flushing.current = null
