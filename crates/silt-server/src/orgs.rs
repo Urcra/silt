@@ -151,9 +151,21 @@ pub(crate) async fn require_thread(db: &SqlitePool, project: &str) -> Result<(),
     if !sync.threads {
         return Err(forbidden("this server takes only its org's policy, not threads; its admins can turn threads on"));
     }
-    if !sync.takes_thread(project, &claims(db).await?) {
+    let claims = claims(db).await?;
+    // A multi-repo project's thread holds every member's files, so the org
+    // must take each member's threads (ADR 0225).
+    let projects = if silt_types::is_multi(project) {
+        let members = crate::projects::member_projects(db, project).await?;
+        if members.is_empty() {
+            return Err(forbidden(format!("{project} isn't a multi-repo project this server knows; make it first")));
+        }
+        members
+    } else {
+        vec![project.to_owned()]
+    };
+    if let Some(refused) = projects.iter().find(|project| !sync.takes_thread(project, &claims)) {
         return Err(forbidden(format!(
-            "this server takes threads only of the projects its org claims, and {project} isn't one of them"
+            "this server takes threads only of the projects its org claims, and {refused} isn't one of them"
         )));
     }
     Ok(())

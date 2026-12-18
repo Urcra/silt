@@ -37,6 +37,7 @@ To share threads between machines and people, set up a server: see [Self-hosting
 **Safe by default**
 - [Silt's sandbox: what it protects, and what it doesn't](sandbox.md)
 - [Workspaces: work and personal projects apart](workspaces.md)
+- [Multi-repo projects: one thread across several repositories](multi-repo-projects.md)
 - [Plugins: what sandboxed agents reach through Silt](plugins.md)
 - [What Silt sends over the network](network.md)
 - [Data protection](data-protection.md)
@@ -60,6 +61,7 @@ To share threads between machines and people, set up a server: see [Self-hosting
 
 **Platforms**
 - [Windows and WSL](windows.md)
+- [Running Silt on NixOS](nixos.md)
 
 **Reference**
 - [Command-line reference](../reference/cli.md)

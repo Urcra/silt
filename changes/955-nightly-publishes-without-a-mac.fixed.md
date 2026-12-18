@@ -1,0 +1,1 @@
+- The nightly release is published when a macOS or Windows build fails or never finds a runner, rather than not at all, and a failed build is tried again up to three times. The releases page shows the night it was built, rather than the date of the first nightly.

@@ -334,12 +334,15 @@ function ProjectGroup({
   repo,
   name,
   clone,
+  members = [],
   threads,
   now,
   older = false,
 }: {
   repo: string
   name: string
+  /** A multi-repo project's members' folders (ADR 0225). */
+  members?: string[]
   clone?: string
   threads: ThreadSummary[]
   now: number
@@ -368,6 +371,7 @@ function ProjectGroup({
         >
           <Icon name={open ? 'chevronDown' : 'chevronRight'} className="h-3 w-3 shrink-0 text-fg-2" />
           <span className="truncate font-mono font-medium">{name}</span>
+          {members.length > 0 && <Icon name="repos" label="multi-repo project" className="h-3 w-3 shrink-0 text-fg-3" />}
           <span className="ml-auto shrink-0 font-mono text-2xs text-fg-3">
             {working > 0 ? `${working} working` : !open ? threads.length : ''}
           </span>
@@ -383,6 +387,9 @@ function ProjectGroup({
           </Link>
         )}
       </div>
+      {open && members.length > 0 && (
+        <p className="truncate pr-2 pb-1 pl-[26px] font-mono text-2xs text-fg-3">{members.join(' · ')}</p>
+      )}
       {open && (
         <>
           <SidebarRows
@@ -957,6 +964,8 @@ export const Sidebar = memo(function Sidebar() {
   const inbox = useQuery({ queryKey: keys.inbox(false), queryFn: () => api.inbox(false), retry: false })
   const nameOf = (repo: string) => named.data?.find((project) => project.repo === repo)?.name ?? projectName(repo)
   const cloneOf = (repo: string) => named.data?.find((project) => project.repo === repo && project.clone)?.clone ?? undefined
+  const membersOf = (repo: string) =>
+    named.data?.find((project) => project.repo === repo)?.members.map((member) => member.path) ?? []
   const now = useNow()
   const shown = useInWorkspace()
   const machines = useAllMachines(threads.data ?? [])
@@ -1101,7 +1110,15 @@ export const Sidebar = memo(function Sidebar() {
           <p className="px-2 py-1 text-xs text-fg-2">None yet.</p>
         )}
         {recentProjects.map(([repo, inRepo]) => (
-          <ProjectGroup key={repo} repo={repo} name={nameOf(repo)} clone={cloneOf(repo)} threads={inRepo} now={now} />
+          <ProjectGroup
+            key={repo}
+            repo={repo}
+            name={nameOf(repo)}
+            clone={cloneOf(repo)}
+            members={membersOf(repo)}
+            threads={inRepo}
+            now={now}
+          />
         ))}
         {olderProjects.length > 0 && (
           <button
@@ -1118,7 +1135,16 @@ export const Sidebar = memo(function Sidebar() {
         )}
         {showOlder &&
           olderProjects.map(([repo, inRepo]) => (
-            <ProjectGroup key={repo} repo={repo} name={nameOf(repo)} clone={cloneOf(repo)} threads={inRepo} now={now} older />
+            <ProjectGroup
+              key={repo}
+              repo={repo}
+              name={nameOf(repo)}
+              clone={cloneOf(repo)}
+              members={membersOf(repo)}
+              threads={inRepo}
+              now={now}
+              older
+            />
           ))}
       </nav>
       {/* Outside the list, so a long one never scrolls Settings and this machine out of reach. */}

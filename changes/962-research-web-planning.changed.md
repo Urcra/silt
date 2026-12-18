@@ -1,0 +1,1 @@
+- With the web selected and Silt's sandbox available, [deep research](docs/guide/deep-research.md) can check public sources while drafting or revising a plan, before approval.

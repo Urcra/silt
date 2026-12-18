@@ -86,6 +86,9 @@ pub(crate) struct ThreadDigest {
     /// Its deltas told in a number, as a device's
     /// [`silt_log::ThreadMarks::digest`] tells those it holds (ADR 0192).
     pub(crate) marks: u64,
+    /// Generic key-value labels recorded in the thread's log (ADR 0221).
+    #[serde(default)]
+    pub(crate) labels: BTreeMap<String, String>,
 }
 
 /// The version of what [`Digest`] holds; a digest of another is worked out
@@ -391,6 +394,21 @@ impl Digest {
                 own.title = Some(title.clone());
                 None
             }
+            Op::Conv(ConvOp::Label { key, value }) => {
+                if silt_log::is_valid_label_key(key) && value.as_deref().is_none_or(silt_log::is_valid_label_value) {
+                    match value {
+                        Some(value) => {
+                            if own.labels.contains_key(key) || own.labels.len() < silt_log::MAX_LABELS {
+                                own.labels.insert(key.clone(), value.clone());
+                            }
+                        }
+                        None => {
+                            own.labels.remove(key);
+                        }
+                    }
+                }
+                None
+            }
             Op::Conv(conv @ (ConvOp::CloudSession { .. } | ConvOp::CloudThread { .. })) => {
                 if own.cloud.is_none() {
                     own.cloud = silt_proto::view::cloud_of(conv);
@@ -632,6 +650,19 @@ impl Index {
 
     pub(crate) fn digest(&self, family: FamilyId) -> Option<&Digest> {
         self.families.get(&family)
+    }
+
+    /// The projected labels of `thread` from its family's digest, if any (ADR 0221).
+    pub(crate) fn thread_labels(&self, thread: ThreadId) -> BTreeMap<String, String> {
+        self.families
+            .values()
+            .find_map(|digest| digest.threads.get(&thread).map(|entry| entry.labels.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The projected title of `thread` from its family's digest, if any.
+    pub(crate) fn thread_title(&self, thread: ThreadId) -> Option<String> {
+        self.families.values().find_map(|digest| digest.threads.get(&thread).and_then(ThreadDigest::title))
     }
 
     pub(crate) fn digest_mut(&mut self, family: FamilyId) -> &mut Digest {

@@ -96,6 +96,9 @@ pub struct ThreadSummary {
     /// agents, so it says no.
     #[serde(default)]
     pub computer: bool,
+    /// Generic key-value labels recorded in the thread's log (ADR 0221).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// The settings a thread's agent ran with, such as its model.
@@ -270,9 +273,12 @@ pub struct SearchResult {
     /// The doc or sheet whose text it's in.
     #[serde(default)]
     pub artifact: Option<String>,
+    /// The thread's labels (ADR 0221).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
-/// Server search filters (ADR 0011); dates are milliseconds since the epoch.
+/// Server search filters (ADR 0011, ADR 0221); dates are milliseconds since the epoch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SearchFilters {
@@ -283,6 +289,8 @@ pub struct SearchFilters {
     pub file: Option<String>,
     pub since: Option<i64>,
     pub until: Option<i64>,
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 impl SearchFilters {
@@ -1114,6 +1122,10 @@ pub struct Project {
     /// (ADR 0147).
     #[serde(default)]
     pub no_git: bool,
+    /// A multi-repo project's members; none for a project that is one
+    /// repository or folder (ADR 0225).
+    #[serde(default)]
+    pub members: Vec<crate::project::Member>,
 }
 
 /// Where a new comment goes.
@@ -1291,6 +1303,9 @@ pub struct CommitView {
     pub branch: Option<String>,
     pub turn: Option<usize>,
     pub time_ms: i64,
+    /// The member of a multi-repo project whose repository has it (ADR 0225).
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// Which file of a thread a permalink shows, and at which version (ADR 0031):

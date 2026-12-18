@@ -228,6 +228,8 @@ pub enum Event {
     NotesSettings {
         server: String,
         projects: Vec<(String, silt_proto::GitNotes)>,
+        /// Its multi-repo projects, with their members (ADR 0225).
+        multi: Vec<silt_proto::ProjectInfo>,
     },
 }
 
@@ -364,6 +366,8 @@ pub struct Core {
     /// Clones this machine knows by repository, for projecting families
     /// that started elsewhere.
     pub(crate) clones: HashMap<String, PathBuf>,
+    /// The multi-repo projects this machine knows, by key (ADR 0225).
+    pub(crate) multi_projects: std::collections::BTreeMap<String, silt_store::MultiProjectRecord>,
     /// The cloud sessions started here, newest last (ADR 0040).
     pub(crate) cloud_launches: Vec<crate::protocol::CloudLaunch>,
     /// The Codex Cloud threads whose turn a `codex` this daemon runs is
@@ -441,6 +445,9 @@ pub struct Core {
     pub(crate) sync_errors: HashMap<String, String>,
     /// The HEAD commit each checkout was last seen at.
     pub(crate) heads: HashMap<CheckoutId, GitOid>,
+    /// Each member's commit as last recorded, in a multi-repo project's
+    /// checkouts (ADR 0225).
+    pub(crate) member_heads: HashMap<(CheckoutId, silt_types::MemberPath), GitOid>,
     /// What each checkout's HEAD files looked like then.
     pub(crate) head_stamps: HashMap<CheckoutId, silt_git::HeadStamp>,
     /// Checkouts whose commit is checked once their family is loaded: the
@@ -858,6 +865,8 @@ impl Core {
             .into_iter()
             .filter(|(_, path)| path.join(".git").exists() || silt_git::is_recorded_folder(path))
             .collect();
+        core.multi_projects =
+            core.store.multi_projects().await?.into_iter().map(|record| (record.project.clone(), record)).collect();
         steps.then("homes");
         core.homes =
             core.store.family_homes().await?.into_iter().map(|(family, home)| (family, Home::from_stored(home))).collect();
@@ -908,7 +917,12 @@ impl Core {
             // The agent's side holds a checkout to know where it is, not
             // what's recorded of it.
             let entries = if files { stored_entries(&core.store, record.id).await? } else { BTreeMap::new() };
-            core.start_checkout(record, entries)?;
+            // One that can't be held, as a folder left without its git,
+            // mustn't keep the daemon from starting.
+            let (id, path) = (record.id, record.path.clone());
+            if let Err(error) = core.start_checkout(record, entries) {
+                warn!(%error, checkout = %id, path = %path.display(), "could not take on a checkout; passing it over");
+            }
         }
         if files {
             steps.then("parked_writes");
@@ -1138,6 +1152,7 @@ impl Core {
             collaborators,
             visibility: HashMap::new(),
             clones: HashMap::new(),
+            multi_projects: std::collections::BTreeMap::new(),
             cloud_launches: Vec::new(),
             cloud_turns: crate::cloud::CloudTurns::default(),
             pull_paused: HashMap::new(),
@@ -1170,6 +1185,7 @@ impl Core {
             updates: std::sync::Arc::new(crate::updates::Updates::new(data_dir)),
             sync_errors: HashMap::new(),
             heads: HashMap::new(),
+            member_heads: HashMap::new(),
             head_stamps: HashMap::new(),
             commits_waiting: HashSet::new(),
             kept: crate::memory::Kept::default(),
@@ -1407,6 +1423,26 @@ impl Core {
                     Err(error) => to_response::<()>(Err(error)),
                 };
                 let _ = reply.send(answer);
+                return;
+            }
+            if let Request::ThreadSettle { settled } = *asking {
+                let answer = match self.run_thread(&token).await {
+                    Ok(thread) => self
+                        .change_thread_state(
+                            &thread,
+                            crate::protocol::StateChange {
+                                pinned: None,
+                                snooze: None,
+                                settled: Some(settled),
+                                seen: false,
+                                reviewed_turn: None,
+                            },
+                        )
+                        .await
+                        .map(|_| if settled { "Thread settled." } else { "Thread reopened." }),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(to_response(answer));
                 return;
             }
             if let Request::PutArtifact { artifact } = *asking {
@@ -2378,7 +2414,7 @@ impl Core {
             Request::UsagePrices => return answer_later(reply, Ok(self.usage_prices())),
             Request::SetUsagePrices { overrides } => return answer_later(reply, Ok(self.set_usage_prices(overrides))),
             Request::AcpStart { thread, clone, agent, options } => {
-                to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, options).await)
+                to_response(self.acp_start(thread.as_deref(), clone.as_deref(), &agent, *options).await)
             }
             Request::DesignStart(start) => to_response(self.design_start(start).await),
             Request::Branches { clone } => to_response(self.branches(&clone)),
@@ -2447,9 +2483,30 @@ impl Core {
             }
             Request::LeaveOrg { server } => to_response(self.leave_org(server).await),
             Request::PeopleChange { change } => return answer_later(reply, self.people_change(change)),
+            Request::ThreadPrompt { thread, text, steer, plan, unsettle, agent } => {
+                let outcome = match self.prepare_thread_prompt(&thread, text, steer, plan, unsettle, agent).await {
+                    Ok(crate::acp::PreparedPrompt::Done(reply)) => Ok(reply),
+                    Ok(crate::acp::PreparedPrompt::Start { thread, agent, options }) => self
+                        .acp_start(Some(&thread), None, &agent, *options)
+                        .await
+                        .map(|started| crate::protocol::ThreadPromptReply { thread: started, delivery: "started".to_owned() }),
+                    Err(error) => Err(error),
+                };
+                to_response(outcome)
+            }
+            Request::ThreadStatus { thread } => to_response(self.thread_status(&thread).await),
+            Request::ThreadLabel { thread, set, remove } => to_response(self.thread_label(&thread, set, remove).await),
+            Request::ThreadSettle { .. } => {
+                Response::error("only an agent's run settles its own thread with its token; use ThreadState")
+            }
             Request::ThreadState { thread, change } => to_response(self.change_thread_state(&thread, change).await),
             Request::AddClone { path } => to_response(self.add_clone(&path).await),
             Request::NewProject { path } => to_response(self.new_project(&path).await),
+            Request::MakeMultiProject { name, folder, members } => {
+                return answer_later(reply, Box::pin(self.make_multi_project(&name, &folder, members)).await);
+            }
+            Request::SetMultiMembers(set) => return answer_later(reply, Box::pin(self.set_multi_members(set)).await),
+            Request::SetMultiFolder { repo, folder } => to_response(Box::pin(self.set_multi_folder(&repo, &folder)).await),
             Request::Subfolders { dir } => return answer_later(reply, Ok(crate::projects::subfolders(dir))),
             Request::CloneProject { url, path } => return answer_later(reply, self.clone_project(&url, &path)),
             Request::ProjectHome { repo, home } => to_response(self.set_project_home(&repo, &home).await),
@@ -3784,7 +3841,7 @@ impl Core {
     async fn disk_file(&self, checkout: CheckoutId, path: &str, scanned: Scanned) -> Result<DiskFile, CoreError> {
         let content = match &scanned.body {
             Body::Text(bytes) => {
-                let clean = self.checkout(checkout)?.repo.filters()?.to_git(path, bytes)?;
+                let clean = self.checkout(checkout)?.repo.to_git_at(path, bytes)?;
                 match String::from_utf8(clean) {
                     Ok(text) => DiskContent::Text(text),
                     Err(error) => DiskContent::Blob(self.store.blobs().put(error.as_bytes()).await?),
@@ -3987,7 +4044,7 @@ impl Core {
                     // Never read, so there's nothing to write (ADR 0146).
                     DiskContent::Unrecorded { .. } => return Ok(None),
                     DiskContent::Text(text) => {
-                        WriteSource::Bytes(self.checkout(checkout_id)?.repo.filters()?.to_worktree(&path, text.as_bytes())?)
+                        WriteSource::Bytes(self.checkout(checkout_id)?.repo.to_worktree_at(&path, text.as_bytes())?)
                     }
                     DiskContent::Blob(hash) => {
                         let family = self.checkout(checkout_id)?.family;
@@ -4006,7 +4063,7 @@ impl Core {
                     }
                     DiskContent::GitBlob(oid) => {
                         let repo = &self.checkout(checkout_id)?.repo;
-                        WriteSource::Bytes(repo.filters()?.to_worktree(&path, &repo.blob(oid)?)?)
+                        WriteSource::Bytes(repo.to_worktree_at(&path, &repo.blob(oid)?)?)
                     }
                 };
                 let checkout = self.checkout(checkout_id)?;
@@ -4550,6 +4607,9 @@ impl Core {
         for id in ids {
             if let Err(error) = self.check_commit(id, Defer::UntilLoaded).await {
                 warn!(%error, checkout = %id, "could not record a new commit");
+            }
+            if let Err(error) = Box::pin(self.check_member_commits(id)).await {
+                warn!(%error, checkout = %id, "could not record a member's new commit");
             }
         }
         Ok(())
@@ -5526,6 +5586,12 @@ impl Core {
         let Some(exe) = self.front.take_restart() else {
             return;
         };
+        if self.front.supervised() {
+            tracing::info!("no agent works now; exiting cleanly for supervisor restart");
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let _ = self.events.send(Event::Request(crate::protocol::Request::Shutdown, tx));
+            return;
+        }
         let mut command = std::process::Command::new(&exe);
         command.args(["daemon", "restart"]).current_dir("/").stdin(std::process::Stdio::null());
         match silt_os::spawn_detached(&mut command) {
