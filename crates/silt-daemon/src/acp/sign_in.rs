@@ -44,6 +44,27 @@ struct Running {
     cancelled: bool,
 }
 
+impl Running {
+    /// What the sign-in printed: kept from its end, and a code it says
+    /// failed while it waits ends it.
+    fn took(&mut self, chunk: Vec<u8>) {
+        self.output.extend(chunk);
+        let over = self.output.len().saturating_sub(KEPT_OUTPUT);
+        self.output.drain(..over);
+        self.typed_at = self.typed_at.map(|at| at.saturating_sub(over));
+        let screen = LoginScreen::read(&self.output);
+        // A code pasted back was taken once the program says more.
+        self.code_sent &= screen.asks_code;
+        let since_typed = self.typed_at.map(|at| LoginScreen::read(&self.output[at..]));
+        if since_typed.as_ref().and_then(LoginScreen::failure).is_some() && screen.failure().is_some() {
+            self.typed_at = None;
+            if let Some(login) = self.login.as_mut() {
+                login.stop();
+            }
+        }
+    }
+}
+
 impl SignIn {
     pub(super) fn asked(&self, agent_id: &str) -> SignInAsked {
         SignInAsked {
@@ -180,9 +201,9 @@ fn in_sandbox(agent_id: &str, methods: Vec<SignInMethod>) -> Vec<SignInMethod> {
 
 /// What a sign-in for an agent in the sandbox is told, so it signs in to the
 /// folder the agent has there rather than the person's own.
-fn sandbox_env(data_dir: &std::path::Path, agent_id: &str) -> std::io::Result<Vec<(String, String)>> {
+fn sandbox_env(data_dir: &std::path::Path, agent_id: &str, account: Option<&str>) -> std::io::Result<Vec<(String, String)>> {
     let Some((variable, folder)) =
-        super::native_agent(agent_id).and_then(|agent| crate::sandbox_sign_ins::folder(data_dir, agent))
+        super::native_agent(agent_id).and_then(|agent| crate::sandbox_sign_ins::folder(data_dir, agent, account))
     else {
         return Ok(Vec::new());
     };
@@ -210,12 +231,18 @@ impl Core {
         if run.state == AgentState::Working {
             run.resend = run.last_prompt.take();
         }
+        let agent_id = run.info.id.clone();
+        let remembered = methods.clone();
         let methods = followable(&run.info.id, methods);
         let sandboxed = run.sandbox.is_some();
         let methods = if sandboxed { in_sandbox(&run.info.id, methods) } else { methods };
         let asked_again = sandboxed && asked_again(&self.data_dir, &run.info.id);
         run.sign_in = Some(SignIn { methods, running: None, failed, sandboxed, asked_again });
         run.error = None;
+        // So an account can sign in later without a thread (ADR 0230).
+        let mut seen = super::read_seen(&self.data_dir).remove(&agent_id).unwrap_or_default();
+        seen.sign_in = remembered;
+        self.keep_seen(agent_id, seen);
         Ok(())
     }
 
@@ -242,7 +269,8 @@ impl Core {
             .find(|offered| offered.id == method)
             .cloned()
             .ok_or_else(|| CoreError::Invalid(format!("the agent lists no sign-in called {method}")))?;
-        let (info, cwd, sandboxed) = (run.info.clone(), run.checkout.clone(), run.sandbox.is_some());
+        let (info, cwd, sandboxed, account) =
+            (run.info.clone(), run.checkout.clone(), run.sandbox.is_some(), run.account.clone());
         self.next_token += 1;
         let token = self.next_token;
         if chosen.how == SignInHow::Agent {
@@ -265,13 +293,19 @@ impl Core {
         let command = registry::command(&info, &self.data_dir).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
         let LoginCommand { program, args, env } = program_for(&info.id, &chosen.how, &command).expect("a terminal method");
         let own = if sandboxed {
-            sandbox_env(&self.data_dir, &info.id)
+            sandbox_env(&self.data_dir, &info.id, Some(account.as_str()))
                 .map_err(|error| CoreError::Invalid(format!("couldn't make the sandbox's folder for {}: {error}", info.name)))?
         } else {
             Vec::new()
         };
-        let env: Vec<(String, String)> =
-            registry::agent_environment(&info.id, &self.data_dir).into_iter().chain(command.env).chain(env).chain(own).collect();
+        let account_env = self.account_env(&info.id, &account)?;
+        let env: Vec<(String, String)> = registry::agent_environment(&info.id, &self.data_dir)
+            .into_iter()
+            .chain(command.env)
+            .chain(env)
+            .chain(account_env)
+            .chain(own)
+            .collect();
         let (events, run_token) = (self.events.clone(), self.acp[&thread].run);
         let report = move |event| {
             let _ = events.send(Event::Acp { thread, run: run_token, event: AcpEvent::Login { token, event } });
@@ -340,21 +374,7 @@ impl Core {
         let Some(running) = sign_in.running.as_mut().filter(|running| running.token == token) else { return };
         match event {
             LoginEvent::Output(chunk) => {
-                running.output.extend(chunk);
-                let over = running.output.len().saturating_sub(KEPT_OUTPUT);
-                running.output.drain(..over);
-                running.typed_at = running.typed_at.map(|at| at.saturating_sub(over));
-                let screen = LoginScreen::read(&running.output);
-                // A code pasted back was taken once the program says more.
-                running.code_sent &= screen.asks_code;
-                // A program that says the code failed, and waits, is done.
-                let since_typed = running.typed_at.map(|at| LoginScreen::read(&running.output[at..]));
-                if since_typed.as_ref().and_then(LoginScreen::failure).is_some() && screen.failure().is_some() {
-                    running.typed_at = None;
-                    if let Some(login) = running.login.as_mut() {
-                        login.stop();
-                    }
-                }
+                running.took(chunk);
                 self.announce_agent(thread);
             }
             LoginEvent::Exited { success: true } => {
@@ -400,6 +420,7 @@ impl Core {
             run.computer,
         ));
         let isolated = self.research.role(thread).isolated();
+        let account_env = self.account_env(&run.info.id, &run.account)?;
         let started_as = RunStart {
             agent: &run.info.id,
             token: &run.token,
@@ -407,6 +428,7 @@ impl Core {
             local_model: local_model.as_ref(),
             computer,
             isolated,
+            account_env: &account_env,
         };
         self.agent_start(thread, &run.checkout, load, started_as).await
     }
@@ -533,6 +555,208 @@ impl Core {
     }
 }
 
+/// An account's sign-in, run without a thread (ADR 0230): the agent it
+/// signs in, its account, and the sign-in itself, as a thread's card has it.
+#[derive(Debug)]
+pub(crate) struct AccountSignIn {
+    agent: registry::AgentInfo,
+    account: silt_workspace::AccountName,
+    sign_in: SignIn,
+}
+
+/// `agy:acme` as the agent `agy` and the account `acme`.
+fn account_named(account: &str) -> Result<(silt_workspace::AgentKey, silt_workspace::AccountName), CoreError> {
+    let (agent, name) = account
+        .split_once(':')
+        .ok_or_else(|| CoreError::Invalid(format!("name the account as <agent>:<name>, not {account}")))?;
+    let name = silt_workspace::AccountName::new(name).map_err(|error| CoreError::Invalid(error.to_string()))?;
+    Ok((silt_workspace::AgentKey::new(agent), name))
+}
+
+/// Claude's adapter signs in through its CLI, whose sign-in Silt knows
+/// before the adapter ever asks for one.
+fn known_sign_in(agent_id: &str) -> Vec<SignInMethod> {
+    if agent_id != registry::CLAUDE_AGENT {
+        return Vec::new();
+    }
+    let whole_ui = SignInMethod {
+        id: "claude-cli".into(),
+        name: "Claude".into(),
+        description: None,
+        how: SignInHow::Terminal { args: vec!["--cli".into()], env: Vec::new() },
+    };
+    followable(agent_id, vec![whole_ui])
+}
+
+impl Core {
+    /// The sign-in open for `account` (`agy:acme`), if one is.
+    pub(crate) fn account_sign_in_view(&self, account: &silt_workspace::AgentKey) -> Option<SignInAsked> {
+        let open = self.account_sign_ins.get(account.as_str())?;
+        Some(open.sign_in.asked(&open.agent.id))
+    }
+
+    /// The registry agent an account of `key` signs in through, and the ways
+    /// it can without a thread: in a terminal, as it last offered them here.
+    fn account_sign_in_ways(
+        &self,
+        key: &silt_workspace::AgentKey,
+    ) -> Result<(registry::AgentInfo, Vec<SignInMethod>), CoreError> {
+        let candidates: Vec<registry::AgentInfo> =
+            registry::all(&self.data_dir).into_iter().filter(|info| silt_workspace::agent_key(&info.id) == key.agent()).collect();
+        let in_a_terminal = |methods: Vec<SignInMethod>| -> Vec<SignInMethod> {
+            methods.into_iter().filter(|method| method.how != SignInHow::Agent).collect()
+        };
+        for info in &candidates {
+            let methods = in_a_terminal(followable(&info.id, super::seen_sign_in(&self.data_dir, &info.id)));
+            let methods = if methods.is_empty() { known_sign_in(&info.id) } else { methods };
+            if !methods.is_empty() {
+                return Ok((info.clone(), methods));
+            }
+        }
+        let name = candidates.first().map_or_else(|| key.to_string(), |info| info.name.clone());
+        Err(CoreError::Invalid(format!(
+            "Silt hasn't seen how {name} signs in outside a thread yet; start it once on this account in a thread or a chat, where it asks"
+        )))
+    }
+
+    /// Opens a sign-in for `account` (`agy:acme`): offers its ways, or runs
+    /// `method`, or the only one.
+    pub(crate) async fn account_sign_in(&mut self, account: &str, method: Option<&str>) -> Result<SignInAsked, CoreError> {
+        let (key, name) = account_named(account)?;
+        if !name.is_default() && self.accounts()?.get(&key, &name).is_none() {
+            return Err(CoreError::Invalid(format!("there's no account {account}")));
+        }
+        if self.account_sign_ins.get(account).is_some_and(|open| open.sign_in.running.is_some()) {
+            return Err(CoreError::Invalid("a sign-in is under way; cancel it first".into()));
+        }
+        let (info, methods) = self.account_sign_in_ways(&key)?;
+        let chosen = match method {
+            Some(method) => Some(
+                methods
+                    .iter()
+                    .find(|offered| offered.id == method)
+                    .cloned()
+                    .ok_or_else(|| CoreError::Invalid(format!("{} lists no sign-in called {method}", info.name)))?,
+            ),
+            None if methods.len() == 1 => methods.first().cloned(),
+            None => None,
+        };
+        let open = AccountSignIn {
+            agent: info.clone(),
+            account: name.clone(),
+            sign_in: SignIn { methods, running: None, failed: None, sandboxed: false, asked_again: false },
+        };
+        self.account_sign_ins.insert(account.to_owned(), open);
+        if let Some(chosen) = chosen {
+            let command =
+                registry::command(&info, &self.data_dir).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
+            let LoginCommand { program, args, env } =
+                program_for(&info.id, &chosen.how, &command).ok_or_else(|| CoreError::Invalid("it signs in by itself".into()))?;
+            let account_env = self.account_env(&info.id, &name)?;
+            let env: Vec<(String, String)> = registry::agent_environment(&info.id, &self.data_dir)
+                .into_iter()
+                .chain(command.env)
+                .chain(env)
+                .chain(account_env)
+                .collect();
+            self.next_token += 1;
+            let token = self.next_token;
+            let (events, told) = (self.events.clone(), account.to_owned());
+            let report = move |event| {
+                let _ = events.send(Event::AccountLogin { account: told.clone(), token, event });
+            };
+            let login = Login::start(&program, &args, &env, &self.data_dir, report)
+                .map_err(|error| CoreError::Invalid(format!("could not run {program}: {error}")))?;
+            let open = self.account_sign_ins.get_mut(account).expect("inserted above");
+            open.sign_in.running = Some(Running {
+                method: chosen.id,
+                token,
+                login: Some(login),
+                output: Vec::new(),
+                code_sent: false,
+                typed_at: None,
+                cancelled: false,
+            });
+        }
+        Ok(self.account_sign_ins[account].sign_in.asked(&info.id))
+    }
+
+    /// Types a code from the sign-in's page into `account`'s sign-in.
+    pub(crate) fn account_sign_in_code(&mut self, account: &str, code: &str) -> Result<&'static str, CoreError> {
+        if code.trim().is_empty() || code.contains(['\n', '\r']) {
+            return Err(CoreError::Invalid("paste the code on one line".into()));
+        }
+        let running = self.account_sign_ins.get_mut(account).and_then(|open| open.sign_in.running.as_mut());
+        let Some(running) = running else {
+            return Err(CoreError::Invalid("no sign-in is waiting for a code".into()));
+        };
+        let login = running.login.as_mut().ok_or_else(|| CoreError::Invalid("no sign-in is waiting for a code".into()))?;
+        login.type_line(code).map_err(|error| CoreError::Invalid(format!("could not pass the code on: {error}")))?;
+        running.code_sent = true;
+        running.typed_at = Some(running.output.len());
+        Ok("sent")
+    }
+
+    /// Cancels `account`'s sign-in, or closes its card when none runs.
+    pub(crate) fn account_sign_in_cancel(&mut self, account: &str) -> Result<&'static str, CoreError> {
+        let open = self.account_sign_ins.get_mut(account).ok_or_else(|| CoreError::Invalid("no sign-in is open".into()))?;
+        match open
+            .sign_in
+            .running
+            .as_mut()
+            .and_then(|running| running.login.as_mut().map(|login| (login, &mut running.cancelled)))
+        {
+            Some((login, cancelled)) => {
+                *cancelled = true;
+                login.stop();
+            }
+            None => {
+                self.account_sign_ins.remove(account);
+            }
+        }
+        Ok("cancelled")
+    }
+
+    /// What an account's sign-in printed, or that it ended: signed in, the
+    /// threads waiting on that account's sign-in start again.
+    pub(crate) async fn account_login_event(&mut self, account: &str, token: u64, event: LoginEvent) {
+        let Some(open) = self.account_sign_ins.get_mut(account) else { return };
+        let name = open.agent.name.clone();
+        let Some(running) = open.sign_in.running.as_mut().filter(|running| running.token == token) else { return };
+        match event {
+            LoginEvent::Output(chunk) => running.took(chunk),
+            LoginEvent::Exited { success: true } => {
+                let open = self.account_sign_ins.remove(account).expect("checked above");
+                let key = silt_workspace::agent_key(&open.agent.id);
+                let waiting: Vec<ThreadId> = self
+                    .acp
+                    .iter()
+                    .filter(|(_, run)| {
+                        silt_workspace::agent_key(&run.info.id) == key && run.account == open.account && run.sign_in.is_some()
+                    })
+                    .map(|(thread, _)| *thread)
+                    .collect();
+                for thread in waiting {
+                    self.signed_in_elsewhere(thread).await;
+                }
+            }
+            LoginEvent::Exited { .. } => {
+                let cancelled = running.cancelled;
+                let last = LoginScreen::read(&running.output).tail.lines().last().map(str::to_owned);
+                open.sign_in.running = None;
+                if cancelled {
+                    self.account_sign_ins.remove(account);
+                } else {
+                    open.sign_in.failed = Some(match last {
+                        Some(last) => format!("the sign-in ended without signing {name} in: {last}"),
+                        None => format!("the sign-in ended without signing {name} in"),
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +786,15 @@ mod tests {
         let running = sign_in.running.as_mut().unwrap();
         running.typed_at = Some(running.output.len());
         assert!(!sign_in.asked("claude-acp").running.unwrap().asks_code);
+    }
+
+    #[test]
+    fn claude_signs_in_without_a_thread_through_its_cli_and_others_once_seen() {
+        let ids: Vec<String> = known_sign_in(registry::CLAUDE_AGENT).into_iter().map(|method| method.id).collect();
+        assert_eq!(ids, ["claude-ai-login", "console-login"]);
+        assert!(known_sign_in(registry::ANTIGRAVITY_AGENT).is_empty());
+        assert!(account_named("agy").is_err());
+        assert_eq!(account_named("agy:acme").expect("named").1.as_str(), "acme");
     }
 
     #[test]
@@ -630,11 +863,13 @@ mod tests {
     #[test]
     fn a_sign_in_in_the_sandbox_goes_to_the_agent_s_own_folder() {
         let data = tempfile::tempdir().unwrap();
-        let env = sandbox_env(data.path(), "claude-acp").unwrap();
+        let env = sandbox_env(data.path(), "claude-acp", None).unwrap();
         let folder = data.path().join("sandbox-sign-ins").join(silt_agents::claude::AGENT);
         assert_eq!(env, [("CLAUDE_CONFIG_DIR".to_owned(), folder.to_string_lossy().into_owned())]);
         assert!(folder.is_dir());
-        assert!(sandbox_env(data.path(), "github-copilot-cli").unwrap().is_empty());
+        assert!(sandbox_env(data.path(), "github-copilot-cli", None).unwrap().is_empty());
+        let acme = sandbox_env(data.path(), "claude-acp", Some("acme")).unwrap();
+        assert!(acme[0].1.ends_with("claude-code@acme"), "each account signs in for itself: {acme:?}");
     }
 
     #[test]

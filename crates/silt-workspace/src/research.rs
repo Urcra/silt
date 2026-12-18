@@ -131,7 +131,7 @@ mod tests {
             sandbox_web_workers: Some(true),
             agents: keys(&["codex", "gemini"]),
             search_plugin: Some("tavily".into()),
-            verifier: Some(Judge::Agent { agent: "codex-acp".into(), model: Some("gpt-5.4".into()) }),
+            verifier: Some(Judge::Agent { agent: "codex-acp".into(), model: Some("gpt-5.4".into()), account: None }),
         };
         let combined = local.stricter(&org);
         assert_eq!(combined.mcp_allowed, Some(false));
@@ -139,7 +139,10 @@ mod tests {
         assert_eq!(combined.sandbox_web_workers, Some(true));
         assert_eq!(combined.agents, keys(&["codex"]));
         assert_eq!(combined.search_plugin.as_deref(), Some("tavily"));
-        assert_eq!(combined.verifier, Some(Judge::Agent { agent: "codex-acp".into(), model: Some("gpt-5.4".into()) }));
+        assert_eq!(
+            combined.verifier,
+            Some(Judge::Agent { agent: "codex-acp".into(), model: Some("gpt-5.4".into()), account: None })
+        );
         assert!(combined.explicitly_names(&AgentKey::new("codex")));
         assert!(!combined.explicitly_names(&AgentKey::new("agy")));
     }

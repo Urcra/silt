@@ -1,4 +1,5 @@
 mod access;
+mod account;
 mod admin;
 mod artifact_check;
 mod commands;
@@ -235,6 +236,11 @@ enum Command {
     Access {
         #[command(subcommand)]
         command: access::AccessCommand,
+    },
+    /// Agent accounts: an agent signed in more than once, such as your own Antigravity and your employer's, each in a home of its own
+    Account {
+        #[command(subcommand)]
+        command: account::AccountCommand,
     },
     /// Credentials Silt's gateway adds for a workspace's sandboxed agents, which never see them, and those handed to the agent, which holds them
     Credential {
@@ -1278,6 +1284,9 @@ struct AgentRun {
     /// Give the new thread computer use, when its workspace's rules allow it
     #[arg(long)]
     computer: bool,
+    /// Run on this account of the agent, such as `acme`; the workspace's default when unset
+    #[arg(long)]
+    account: Option<String>,
     /// Arguments passed on to the agent
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<String>,
@@ -1367,12 +1376,13 @@ fn run() -> Result<(), Exn<CliError>> {
         desktop::refuse_wsl_folder(&cwd).map_err(commands::fail)?;
     }
     match cli.command {
-        Command::Run { agent, run } => commands::run_agent(&agent, run.isolated, run.computer, &run.args),
+        Command::Run { agent, run } => commands::run_agent(&agent, run.isolated, run.computer, run.account.as_deref(), &run.args),
         Command::Chat { agent, about, workspace, args } => commands::chat(&agent, about.as_deref(), workspace.as_deref(), &args),
         Command::Research { question, effort, chat, skip_plan, workspace } => {
             commands::research(&question, &effort, chat, skip_plan, workspace)
         }
         Command::Workspace { command } => workspace::run(command),
+        Command::Account { command } => account::run(command),
         Command::Credential { command } => credential::run(command),
         Command::Plugin { command } => plugin::run(command),
         Command::McpServer { command } => mcp_server::run(command),
@@ -1383,13 +1393,13 @@ fn run() -> Result<(), Exn<CliError>> {
         Command::Design { command } => design::run(command),
         Command::Theme { command } => theme::run(command),
         Command::Model { command } => model::run(command),
-        Command::Claude(run) => commands::run_agent("claude", run.isolated, run.computer, &run.args),
-        Command::Codex(run) => commands::run_agent("codex", run.isolated, run.computer, &run.args),
-        Command::Qudiks(run) => commands::run_agent("qudiks", run.isolated, run.computer, &run.args),
-        Command::Gemini(run) => commands::run_agent("gemini", run.isolated, run.computer, &run.args),
-        Command::Agy(run) => commands::run_agent("agy", run.isolated, run.computer, &run.args),
-        Command::Opencode(run) => commands::run_agent("opencode", run.isolated, run.computer, &run.args),
-        Command::Copilot(run) => commands::run_agent("copilot", run.isolated, run.computer, &run.args),
+        Command::Claude(run) => commands::run_agent("claude", run.isolated, run.computer, run.account.as_deref(), &run.args),
+        Command::Codex(run) => commands::run_agent("codex", run.isolated, run.computer, run.account.as_deref(), &run.args),
+        Command::Qudiks(run) => commands::run_agent("qudiks", run.isolated, run.computer, run.account.as_deref(), &run.args),
+        Command::Gemini(run) => commands::run_agent("gemini", run.isolated, run.computer, run.account.as_deref(), &run.args),
+        Command::Agy(run) => commands::run_agent("agy", run.isolated, run.computer, run.account.as_deref(), &run.args),
+        Command::Opencode(run) => commands::run_agent("opencode", run.isolated, run.computer, run.account.as_deref(), &run.args),
+        Command::Copilot(run) => commands::run_agent("copilot", run.isolated, run.computer, run.account.as_deref(), &run.args),
         Command::Track { agent, session, from_hook } => {
             if from_hook {
                 // A failed hook must not stop the agent's session.

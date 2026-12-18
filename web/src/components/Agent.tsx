@@ -41,6 +41,8 @@ import { useSandboxChoice } from '../sandbox'
 import { addComputerItem, useComputerChoice } from '../computerView'
 import { ComputerChip } from './ComputerChip'
 import { agentRefused, modeRefused, presetRefused, workspaceOf } from '../rules'
+import { DEFAULT_ACCOUNT, colourFor, continueOn, missingAccount, offeredOn, pickAccount, useAccounts } from '../accounts'
+import { MissingAccountCard } from './MissingAccount'
 import { ATTACH, useAttachments } from '../attachments'
 import { AttachedFiles } from './Attachments'
 import { ChipSelect } from './ChipSelect'
@@ -304,19 +306,41 @@ export function EscalationCard({
 
 /** The agent's own sign-in expired: signed in from here, the sign-in running on the agent's machine, and the agent going on
  * once it's done (ADR 0056). Only a link the sign-in prints, on https, is offered to open. */
-export function SignInCard({ thread, asked, agent }: { thread: string; asked: SignInAsked; agent: string }) {
+export function SignInCard({
+  thread,
+  asked,
+  agent,
+  account,
+}: {
+  thread?: string
+  asked: SignInAsked
+  agent: string
+  /** An account's sign-in from Settings, with no thread (ADR 0230): what it's called, why, and what it sends. */
+  account?: {
+    title: string
+    says: string
+    signIn: (method: string) => Promise<unknown>
+    code: (code: string) => Promise<unknown>
+    cancel: () => Promise<unknown>
+  }
+}) {
   const [error, setError] = useState<string>()
   const [code, setCode] = useState('')
   const act = (action: Promise<unknown>) => {
     setError(undefined)
     action.catch((failure: unknown) => setError(message(failure)))
   }
+  const sends = account ?? {
+    signIn: (method: string) => api.signIn(thread!, method),
+    code: (code: string) => api.signInCode(thread!, code),
+    cancel: () => api.cancelSignIn(thread!),
+  }
   const running = asked.running
   const byAgent = running && asked.methods.find((method) => method.id === running.method)?.by_agent
   const link = running?.link?.startsWith('https://') ? running.link : null
   const send = () => {
     if (!code.trim()) return
-    act(api.signInCode(thread, code.trim()).then(() => setCode('')))
+    act(sends.code(code.trim()).then(() => setCode('')))
   }
   return (
     <div
@@ -326,11 +350,11 @@ export function SignInCard({ thread, asked, agent }: { thread: string; asked: Si
     >
       <span className="flex min-w-0 items-center gap-2 text-xs text-fg-2">
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
-        {agent} needs you to sign in
+        {account?.title ?? agent} needs you to sign in
       </span>
       {!running ? (
         <>
-          {asked.asked_again && asked.methods.length > 0 && (
+          {!account && asked.asked_again && asked.methods.length > 0 && (
             <p className="flex items-start gap-2 rounded-sm bg-accent-tint px-2.5 py-1.5 text-xs text-fg-1">
               <Icon name="info" className="mt-px h-3.5 w-3.5 shrink-0 text-accent-fg" />
               <span>
@@ -342,9 +366,11 @@ export function SignInCard({ thread, asked, agent }: { thread: string; asked: Si
           <p className="text-sm text-fg-1">
             {asked.methods.length === 0
               ? `It lists no way to sign in that Silt can follow; sign it in on the machine it runs on, then start it again.`
-              : asked.sandboxed
-                ? `It runs in this workspace's sandbox, which keeps a sign-in of its own, apart from your ${agent}'s. Signing in opens its own sign-in page. The sign-in stays in the sandbox's folder, and Silt never reads it.`
-                : `Its own sign-in has expired, or was never made. Signing in runs where ${agent} runs, and then it goes on with what you asked.`}
+              : account
+                ? account.says
+                : asked.sandboxed
+                  ? `It runs in this workspace's sandbox, which keeps a sign-in of its own, apart from your ${agent}'s. Signing in opens its own sign-in page. The sign-in stays in the sandbox's folder, and Silt never reads it.`
+                  : `Its own sign-in has expired, or was never made. Signing in runs where ${agent} runs, and then it goes on with what you asked.`}
           </p>
           {asked.sandboxed && asked.methods.length > 0 && (
             <p className="flex items-start gap-2 rounded-sm bg-warn-tint px-2.5 py-1.5 text-xs text-fg-1">
@@ -362,7 +388,7 @@ export function SignInCard({ thread, asked, agent }: { thread: string; asked: Si
                 key={method.id}
                 variant={index === 0 ? 'primary' : 'secondary'}
                 title={method.description ?? undefined}
-                onClick={() => act(api.signIn(thread, method.id))}
+                onClick={() => act(sends.signIn(method.id))}
               >
                 {method.name}
               </Button>
@@ -452,9 +478,11 @@ export function SignInCard({ thread, asked, agent }: { thread: string; asked: Si
                 </pre>
               </details>
             )}
-            <Button variant="ghost" className="ml-auto" onClick={() => act(api.cancelSignIn(thread))}>
-              Cancel
-            </Button>
+            {!account && (
+              <Button variant="ghost" className="ml-auto" onClick={() => act(sends.cancel())}>
+                Cancel
+              </Button>
+            )}
           </span>
         </>
       )}
@@ -757,6 +785,17 @@ export function AgentDock({
   const agent =
     (chosenAgent && !agentRefused(workspace, chosenAgent) ? chosenAgent : undefined) ??
     threadAgent(agents, stopped, summary?.agent, (id) => agentRefused(workspace, id))
+  const accounts = useAccounts().data
+  const [chosenAccount, setAccount] = useState<string>()
+  // A thread on an account this machine doesn't have waits for a choice of how to go on (ADR 0230).
+  const missing =
+    live || chosenAgent !== undefined || chosenAccount !== undefined
+      ? undefined
+      : missingAccount(accounts, summary?.agent, summary?.account)
+  const onward = missing && continueOn(accounts, agents, workspace, missing)
+  const account = live
+    ? (summary?.account ?? undefined)
+    : pickAccount(accounts, agent, workspace, chosenAccount ?? summary?.account)
   const [error, setError] = useState<string>()
   const act = (action: Promise<unknown>, after?: () => void) => {
     setError(undefined)
@@ -765,7 +804,10 @@ export function AgentDock({
   const elsewhere = people.find((person) => person.agent)
   const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches
   // Before an agent runs here, the modes and settings to start it with: the thread's own, else as it last ran on this machine.
-  const seen = agents.find((choice) => choice.id === agent)
+  const seen = offeredOn(
+    agents.find((choice) => choice.id === agent),
+    account,
+  )
   const restart = restartChoices(
     agent,
     stopped,
@@ -792,14 +834,17 @@ export function AgentDock({
   const startValue = (setting: AgentSetting) => restart.value(setting, chosenSettings[setting.id])
   const { attached, add, remove, clear, restore, busy, failure } = useAttachments()
   const [deepResearch, setDeepResearch] = useState<DeepResearchConfig | null>(null)
-  const chooseAgent = (chosen: string) => {
+  const chooseAgent = (chosen: string, name?: string) => {
     setAgent(chosen)
+    setAccount(name)
+    if (chosen === agent) return
     setChosenSettings({})
     setChosenMode(undefined)
   }
-  // Another agent takes the thread over: this one stops, keeping all it did, and the other starts here.
-  const switchAgent = (chosen: string) => {
-    if (live && chosen !== status.agent_id) act(api.restartAgent(thread, chosen, { preset }))
+  // Another agent or account takes the thread over: this one stops, keeping all it did, and the other starts here.
+  const switchAgent = (chosen: string, name?: string) => {
+    const same = chosen === status?.agent_id && (name === undefined || name === (account ?? DEFAULT_ACCOUNT))
+    if (live && !same) act(api.restartAgent(thread, chosen, { preset, account: name ?? null }))
   }
   const turning = working(status)
   const sandbox = useSandboxChoice(thread)
@@ -812,7 +857,7 @@ export function AgentDock({
       : []),
   ])
   const sendable = live && draft.trim() !== ''
-  const startable = !live && !elsewhere && !hosted() && agent !== ''
+  const startable = !live && !elsewhere && !hosted() && agent !== '' && !missing
   // What was written while the request was under way stays to be sent next.
   const sent = (text: string) => () => {
     onDraft((current) => (current === text ? '' : current))
@@ -846,14 +891,23 @@ export function AgentDock({
     starting.current = undefined
   }, [state, thread])
   // Idle, the box starts an agent here with the draft as its first prompt, as New thread does.
-  const start = () => {
-    if (!startable) return
-    const settings = seenSettings.map((setting): [string, string] => [setting.id, startValue(setting)])
+  // `onward`: another agent or account than the one shown, chosen where the thread's account isn't here (ADR 0230).
+  const start = (onward?: { agent: string; account: string }) => {
+    if (!startable && !onward) return
+    const own = !onward || onward.agent === agent
+    const settings = own ? seenSettings.map((setting): [string, string] => [setting.id, startValue(setting)]) : []
     optimistic((text, files) => {
       const started = api.startAgent(
-        agent,
+        onward?.agent ?? agent,
         { thread },
-        { preset, mode: inOwn ?? null, settings, prompt: text.trim() ? text : null, attachments: files },
+        {
+          preset,
+          mode: own ? (inOwn ?? null) : null,
+          settings,
+          prompt: text.trim() ? text : null,
+          attachments: files,
+          account: onward?.account ?? account ?? null,
+        },
       )
       starting.current = started
       const failed = () => {
@@ -1096,9 +1150,11 @@ export function AgentDock({
       {live ? (
         <AgentChip
           value={runningId}
+          account={account}
+          accounts={switchable ? accounts : undefined}
           agents={switchable ? agents : [{ id: runningId, name: status.agent }]}
-          onChange={(chosen) => switchable && switchAgent(chosen)}
-          refused={(id) => agentRefused(workspace, id)}
+          onChange={(chosen, name) => switchable && switchAgent(chosen, name)}
+          refused={(id, name) => agentRefused(workspace, id, name)}
           footer={switchable ? 'Another agent here takes the thread over' : undefined}
           onStop={() => act(api.stopAgent(thread))}
         />
@@ -1106,7 +1162,21 @@ export function AgentDock({
         !elsewhere &&
         !hosted() &&
         agents.length > 0 && (
-          <AgentChip value={agent} agents={agents} onChange={chooseAgent} refused={(id) => agentRefused(workspace, id)} />
+          <AgentChip
+            value={agent}
+            account={account}
+            accounts={accounts}
+            agents={agents}
+            onChange={chooseAgent}
+            refused={(id, name) => agentRefused(workspace, id, name)}
+            away={
+              missing && {
+                agent: missing.agent,
+                title: `${missing.title} (${missing.agent}:${missing.name}), not on this machine`,
+                colour: colourFor(accounts, missing.name),
+              }
+            }
+          />
         )
       )}
       {(live || !hosted()) && (live || startable || elsewhere || agents.length > 0) && (
@@ -1157,7 +1227,9 @@ export function AgentDock({
           />
         )
       )}
-      {(live ? status.agent_id : startable && agent) && <UsageRing agent={live ? status.agent_id : agent} thread={thread} />}
+      {(live ? status.agent_id : startable && agent) && (
+        <UsageRing agent={live ? status.agent_id : agent} thread={thread} account={live ? undefined : account} />
+      )}
     </>
   )
 
@@ -1179,7 +1251,15 @@ export function AgentDock({
               : 'Queues your draft for when the agent is ready',
         }
       : undefined
-  const enter = startable ? `start ${startName}` : live && !ready(status) ? (steers ? 'steer' : 'queue') : 'send'
+  const enter = missing
+    ? 'choose above how to go on'
+    : startable
+      ? `start ${startName}`
+      : live && !ready(status)
+        ? steers
+          ? 'steer'
+          : 'queue'
+        : 'send'
   const note =
     turning &&
     draft.trim() &&
@@ -1208,6 +1288,20 @@ export function AgentDock({
   return (
     <section aria-label="agent at work" className="flex flex-col gap-2">
       <LargeScanCard thread={thread} />
+      {missing && !elsewhere && (
+        <MissingAccountCard
+          missing={missing}
+          accounts={accounts}
+          machine={summary?.machine}
+          onward={onward}
+          onContinue={() => {
+            if (!onward) return
+            setAgent(onward.agent)
+            setAccount(onward.account)
+            start(onward)
+          }}
+        />
+      )}
       <ComposerBox
         id={`draft-${thread}`}
         label="draft"
@@ -1228,7 +1322,7 @@ export function AgentDock({
           deepResearch
             ? 'Ask a question to research; sending starts the run'
             : !live
-              ? startable
+              ? startable || missing
                 ? 'Ask for the next step; sending starts the agent'
                 : 'Draft the next prompt; everyone here sees it'
               : status.state === 'awaiting_input'
