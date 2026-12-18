@@ -18,7 +18,7 @@ import { observeRect, observedSize, windowRect } from '../virtualRows'
 import { Page } from './Page'
 import { allLabelOptions, matchesLabelFilters } from '../threadLabels'
 import { ThreadActions } from './RowActions'
-import { useRowActions } from './rowActions'
+import { useRowActions } from './useRowActions'
 import { LabelFilterPopover, ThreadLabelChip, ThreadLabelChips } from './ThreadLabels'
 import { ThreadMark } from './ThreadMark'
 

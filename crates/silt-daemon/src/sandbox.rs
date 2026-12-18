@@ -226,14 +226,18 @@ impl Run<'_> {
 
 /// Writes the run's plan and works out how to start it sandboxed.
 pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
-    prepare_plan(run, false)
+    prepare_plan(run, false, None)
+}
+
+pub(crate) fn prepare_agent(run: &Run<'_>, copilot: Option<&str>) -> Result<Sandboxed, CoreError> {
+    prepare_plan(run, false, copilot)
 }
 
 pub(crate) fn prepare_local_mcp(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
-    prepare_plan(run, true)
+    prepare_plan(run, true, None)
 }
 
-fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool) -> Result<Sandboxed, CoreError> {
+fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool, copilot: Option<&str>) -> Result<Sandboxed, CoreError> {
     let lookup = |name: &str| {
         run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
     };
@@ -368,7 +372,7 @@ fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool) -> Result<Sandboxe
             });
         }
     }
-    let Relays { outside, env: mut extra_env, mut missing } = relays(run, &mut plan)?;
+    let Relays { outside, env: mut extra_env, mut missing } = relays(run, &mut plan, copilot)?;
     missing.extend(handed_missing);
     extra_env.extend(devices(run, &mut plan));
     if let Some(own) = &own_config {
@@ -379,6 +383,10 @@ fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool) -> Result<Sandboxe
         let tmp = run.scratch.join("tmp");
         std::fs::create_dir_all(&tmp)?;
         extra_env.push(("TMPDIR".to_owned(), tmp.to_string_lossy().into_owned()));
+        if run.agent.is_some_and(|agent| agent.id() == silt_agents::copilot::AGENT) {
+            // Copilot unpacks its runtime before ACP starts, independently of COPILOT_HOME.
+            extra_env.push(("COPILOT_CACHE_HOME".into(), run.scratch.join("copilot-cache").to_string_lossy().into_owned()));
+        }
     }
     let plan_path = run.scratch.join("sandbox.json");
     // What `silt sandbox-run` reads to make the sandbox, read-only inside it;
@@ -537,7 +545,7 @@ struct Relays {
 /// The relays the run's rules give it: to the gateway, and to the ports its
 /// workspace hands it.
 #[cfg(unix)]
-fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relays, CoreError> {
+fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan, copilot: Option<&str>) -> Result<Relays, CoreError> {
     let mut relays = Relays::default();
     // Where GitHub's plugin is on, GitHub is reached through it alone.
     let github = crate::plugins::wasm::github_on(run.data_dir, run.workspace);
@@ -554,8 +562,13 @@ fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relay
         let set = |name: &str| {
             run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
         };
-        let stored = keyring_keys(run.agent, &set);
+        let stored = if copilot.is_some() { Vec::new() } else { keyring_keys(run.agent, &set) };
         let (model_credentials, model_placeholders) = model_keys(run.agent, &|name| {
+            if name == "COPILOT_GITHUB_TOKEN"
+                && let Some(token) = copilot
+            {
+                return Some(token.to_owned());
+            }
             set(name).or_else(|| stored.iter().find(|(variable, _)| *variable == name).map(|(_, key)| key.clone()))
         });
         credentials.extend(model_credentials);
@@ -626,7 +639,7 @@ fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relay
 }
 
 #[cfg(not(unix))]
-fn relays(_run: &Run<'_>, _plan: &mut silt_workspace::SandboxPlan) -> Result<Relays, CoreError> {
+fn relays(_run: &Run<'_>, _plan: &mut silt_workspace::SandboxPlan, _copilot: Option<&str>) -> Result<Relays, CoreError> {
     Ok(Relays::default())
 }
 
@@ -1385,6 +1398,42 @@ mod tests {
         assert!(placeholders.iter().all(|(name, value)| name == "COPILOT_GITHUB_TOKEN" && value == placeholder));
         let (again, _) = model_keys(Some(copilot), &|_| Some(placeholder.to_owned()));
         assert!(again.is_empty(), "a placeholder is no key");
+    }
+
+    #[test]
+    fn copilot_session_token_is_not_in_the_seatbelt_plan_or_agent_environment() {
+        let data = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let reach = Reach::of(&silt_workspace::Policy { backend: Some(silt_workspace::Backend::Seatbelt), ..Default::default() });
+        let scratch = data.path().join("runs/session");
+        let run = Run {
+            data_dir: data.path(),
+            thread: "t1",
+            agent: Some(&silt_agents::copilot::Copilot),
+            checkout: checkout.path(),
+            workspace: "work",
+            scratch: &scratch,
+            reach: &reach,
+            token: "t",
+            env: vec![],
+            read_only: vec![],
+            given: vec![("COPILOT_CACHE_HOME".into(), "/outside".into())],
+            gateway_credentials: None,
+            relayed: vec![],
+        };
+        let secret = "github_pat_synthetic";
+        let sandbox = prepare_agent(&run, Some(secret)).unwrap();
+        let cache = scratch.join("copilot-cache");
+        let caches: Vec<_> =
+            sandbox.env.iter().filter(|(name, _)| name == "COPILOT_CACHE_HOME").map(|(_, v)| Path::new(v)).collect();
+        assert_eq!(caches, [cache.as_path()]);
+        let plan: silt_workspace::SandboxPlan =
+            serde_json::from_slice(&std::fs::read(scratch.join("sandbox.json")).unwrap()).unwrap();
+        assert_eq!(plan.sees(&cache.join("pkg/darwin-arm64")), Some(true));
+        assert!(sandbox.env.iter().all(|(_, value)| !value.contains(secret)));
+        assert!(sandbox.env.iter().any(|(name, value)| name == "COPILOT_GITHUB_TOKEN" && value == placeholder(run.agent)));
+        assert!(!std::fs::read_to_string(scratch.join("sandbox.json")).unwrap().contains(secret));
+        assert!(matches!(sandbox.outside.as_slice(), [Outside::GatewayTcp { .. }]));
     }
 
     #[test]

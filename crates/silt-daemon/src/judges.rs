@@ -271,6 +271,7 @@ impl Core {
             reach: crate::folders::widened(reach.clone(), &run.folders),
             token: token.clone(),
             scratch: judge_scratch(&self.data_dir, thread),
+            copilot: None,
             workspace: workspace.clone(),
             thread: thread.to_string(),
             relayed: Vec::new(),

@@ -798,6 +798,47 @@ fn start_fake_acp_in(env: &Env, api: &Api, start: &serde_json::Value) -> String 
     started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
+    let env = Env::new();
+    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on"]);
+    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    let home = tempfile::tempdir().unwrap();
+    let fake = env.fake.with_file_name("silt-fake-agent");
+    let agent = "github-copilot-cli";
+    let agents = serde_json::json!([{"id":agent,"name":"Fake Copilot","command":fake,
+        "env":{"COPILOT_HOME":home.path(), "COPILOT_GITHUB_TOKEN":""}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).unwrap();
+    let api = Api::open(&env);
+    let start = serde_json::json!({"clone": env.repo, "agent": agent, "prompt": "hello"});
+    let started = api.ok("POST", "/api/agents/start", Some(start));
+    let thread = started.as_str().or_else(|| started["thread"].as_str()).unwrap();
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"].clone();
+    let waiting = || live()["sign_in"]["methods"][0]["id"] == "silt-copilot-github";
+    assert!(eventually(waiting), "{}", live());
+    let path = format!("/api/threads/{thread}/agent/sign-in");
+    assert!(!api.call("POST", &path, Some(serde_json::json!({"method":"silt-copilot-github"}))).0);
+    let local = format!("{path}/copilot");
+    api.ok("POST", &local, Some(serde_json::json!({"method":"github"})));
+    assert!(eventually(|| live()["sign_in"]["running"]["code"] == "WDJB-MJH7"), "{}", live());
+    assert_eq!(live()["sign_in"]["running"]["link"], "https://github.com/login/device");
+    assert!(!api.call("POST", &format!("{path}/code"), Some(serde_json::json!({"code":"unrelated"}))).0);
+    api.ok("POST", &format!("{path}/cancel"), None);
+    assert!(eventually(|| live()["sign_in"]["running"].is_null()));
+    assert!(!api.call("POST", &local, Some(serde_json::json!({"method":"session","token":"bad"}))).0);
+    let secret = "github_pat_synthetic";
+    api.ok("POST", &local, Some(serde_json::json!({"method":"session","token":secret})));
+    let history = settled_history(&api, thread, "Done: hello");
+    assert!(!format!("{history:?}").contains(secret));
+    assert!(!live().to_string().contains(secret));
+    api.ok("POST", &format!("/api/threads/{thread}/agent/stop"), None);
+    assert!(eventually(|| live()["state"] == "stopped"));
+    api.ok("POST", "/api/agents/start", Some(serde_json::json!({"thread":thread,"agent":agent,"prompt":"again"})));
+    assert!(eventually(waiting), "{}", live());
+    assert!(!fs::read_to_string(&api.log).unwrap().contains(secret));
+}
+
 /// An agent whose own sign-in expired waits on a card, not an error
 /// (ADR 0056): its sign-in runs on its machine, the card shows the link and
 /// takes the code from its page, and the agent goes on with what it was
@@ -3699,6 +3740,29 @@ fn a_sandboxed_agent_asks_for_a_folder_and_is_restarted_with_it() {
     let peek = format!("Look in {}", secret.display());
     api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": peek})));
     settled_history(&api, &thread, &format!("Done: {peek}: nothing there"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_sandboxed_agent_lists_and_messages_peers_through_the_run_channel() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
+        eprintln!("skipped: this machine can't make Silt's sandbox");
+        return;
+    }
+    let env = Env::new();
+    let api = Api::open(&env);
+    let other = start_fake_acp_in(&env, &api, &serde_json::json!({"clone":env.repo,"agent":"v1","prompt":"Hello"}));
+    settled_history(&api, &other, "Done: Hello");
+    let choice = serde_json::json!({"on":true,"network":"none","devices":"none","gpu":false,"docker":false,"ssh_agent":false});
+    let start = serde_json::json!({"clone":env.repo,"agent":"v1","prompt":"Show me other agents","sandbox":choice});
+    let thread = start_fake_acp_in(&env, &api, &start);
+    let peers = settled_history(&api, &thread, "Done: Show me other agents");
+    let short = &other[other.len() - 12..];
+    assert!(peers.iter().any(|(kind, text)| kind == "tool_result" && text.contains(short)), "{peers:?}");
+    let prompt = format!("Show me delivery to {short}");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text":prompt})));
+    let sent = settled_history(&api, &thread, &format!("Done: {prompt}"));
+    assert!(sent.iter().any(|(kind, text)| kind == "tool_result" && text.contains("Sent to thread")), "{sent:?}");
 }
 
 /// A thread chooses Silt's sandbox for itself from the composer (ADR

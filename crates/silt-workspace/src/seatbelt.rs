@@ -18,6 +18,8 @@ pub struct SeatbeltPaths {
     pub home: Option<PathBuf>,
     /// The folder of everyone's homes, `/Users`.
     pub homes: Option<PathBuf>,
+    /// The run's writable folder, containing its sandbox plan.
+    pub scratch: Option<PathBuf>,
 }
 
 /// SBPL's string: quoted, with its own escapes.
@@ -104,9 +106,9 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
             }
         }
     }
-    // Git stats every ancestor of its working tree. Let it traverse the
-    // otherwise closed home without listing directories or reading siblings.
-    for parent in plan.cwd.ancestors().skip(1) {
+    // Git stats its working tree's ancestors and Node does the same for
+    // modules in scratch. Neither needs directory listings or siblings.
+    for parent in plan.cwd.ancestors().skip(1).chain(paths.scratch.iter().flat_map(|dir| dir.ancestors().skip(1))) {
         let _ = writeln!(out, "(allow file-read-metadata (literal {}))", quoted(parent));
     }
     out.push_str(&network(plan));
@@ -156,7 +158,7 @@ mod tests {
         };
         let mut plan = plan(&paths, &Reach::default());
         plan.gateway_port = Some(41234);
-        (plan, SeatbeltPaths { home: Some(home), homes: Some("/Users".into()) })
+        (plan, SeatbeltPaths { home: Some(home), homes: Some("/Users".into()), scratch: Some(paths.scratch) })
     }
 
     /// The rule that decides `path` for `operation`: Seatbelt's last match.
@@ -194,6 +196,9 @@ mod tests {
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/config"), Some(false));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/src/app/.git/hooks/pre-commit"), Some(false));
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/Library/Application Support/silt/silt.sqlite"), Some(false));
+        assert_eq!(decides(&profile, "file-read-metadata", "/Users/ada/Library/Application Support/silt/runs"), Some(true));
+        assert_eq!(decides(&profile, "file-read*", "/Users/ada/Library/Application Support/silt/runs"), Some(false));
+        assert_eq!(decides(&profile, "file-read-metadata", "/Users/ada/Library/Application Support/silt/runs/r2"), None);
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/Library/Application Support/silt/runs/r1/tmp/x"), Some(true));
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/.cargo/bin/cargo"), Some(true));
         assert_eq!(decides(&profile, "file-write*", "/Users/ada/.cargo/bin/cargo"), Some(false));
