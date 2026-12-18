@@ -73,7 +73,7 @@ export function pillOf(view: UpdateView | undefined): Pill | undefined {
 }
 
 /** Why there are no updates, in a sentence. */
-export function offReason(reason: OffReason): string {
+export function offReason(reason: OffReason, branch = 'main'): string {
   switch (reason.kind) {
     case 'debug_build':
       return 'This is a debug build. Install one with `just install` to get updates.'
@@ -86,17 +86,19 @@ export function offReason(reason: OffReason): string {
         ? `It was built from \`${reason.branch}\`, not \`main\`.`
         : 'It was built from a detached HEAD, not `main`.'
     case 'built_with_changes':
-      return 'It was built with local changes, not from a clean `main`.'
+      return 'It was built with local changes.'
     case 'off_main':
-      return reason.branch ? `Its clone is on \`${reason.branch}\`, not \`main\`.` : 'Its clone has a detached HEAD, not `main`.'
+      return reason.branch
+        ? `Its clone is on \`${reason.branch}\`, not \`${branch}\`.`
+        : `Its clone has a detached HEAD, not \`${branch}\`.`
     case 'local_changes':
       return 'Its clone has uncommitted changes.'
     case 'no_upstream':
-      return '`main` in its clone has no upstream to follow.'
+      return `\`${branch}\` in its clone has no upstream to follow.`
     case 'local_commits':
-      return `\`main\` in its clone has ${reason.count} ${reason.count === 1 ? 'commit' : 'commits'} its upstream lacks.`
+      return `\`${branch}\` in its clone has ${reason.count} ${reason.count === 1 ? 'commit' : 'commits'} its upstream lacks.`
     case 'unknown_build':
-      return "Its clone doesn't have the commit it was built from on `main`."
+      return `Its clone doesn't have the commit it was built from on \`${branch}\`.`
   }
 }
 

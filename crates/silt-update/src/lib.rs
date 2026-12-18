@@ -1,5 +1,5 @@
 //! Which build this is, whether a newer one is out, and the update that
-//! installs it (ADR 0100, ADR 0129): a dev build pulls its clone's `main` and
+//! installs it (ADR 0100, ADR 0129): a dev build pulls its tracked branch and
 //! runs `just update` there; a nightly one learns of newer nightlies, and a
 //! stable one of newer releases.
 

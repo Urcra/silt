@@ -166,7 +166,7 @@ impl Updates {
     /// restart part-way and at its end.
     pub(crate) fn start(&self, exe: Option<&Path>) -> Result<(), CoreError> {
         if let Err(reason) = check::updatable(&self.build) {
-            return Err(CoreError::Invalid(format!("no update: {}", reason.explain())));
+            return Err(CoreError::Invalid(format!("no update: {}", reason.explain(check::MAIN))));
         }
         match self.build.channel {
             Channel::Dev => {}

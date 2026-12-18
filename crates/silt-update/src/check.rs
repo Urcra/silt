@@ -1,4 +1,4 @@
-//! Whether a newer build is out: for a dev build, whether `main` has moved
+//! Whether a newer build is out: for a dev build, whether its branch has moved
 //! past it in its clone; for a nightly one, whether the `nightly` release has;
 //! for a stable one, whether a newer release is out (ADR 0100, ADR 0129).
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::info::{BuildInfo, Commit, Source};
 use crate::shell::{self, Ran};
 
-/// The branch dev and nightly builds follow.
+/// The default branch for dev builds.
 pub const MAIN: &str = "main";
 
 /// How many of the new commits a check lists.
@@ -25,7 +25,7 @@ const FETCH_RETRY_AFTER: Duration = Duration::from_secs(1);
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Availability {
     UpToDate,
-    /// `main` is `ahead` commits past the build; the newest come first.
+    /// The tracked branch is `ahead` commits past the build; the newest come first.
     Behind {
         target: Commit,
         ahead: u32,
@@ -82,17 +82,17 @@ pub enum OffReason {
     },
     LocalChanges,
     NoUpstream,
-    /// `main` has commits its upstream lacks, so it can't fast-forward.
+    /// The branch has commits its upstream lacks, so it can't fast-forward.
     LocalCommits {
         count: u32,
     },
-    /// The clone doesn't have the build's commit, or it isn't in `main`.
+    /// The clone doesn't have the build's commit, or it isn't in the upstream.
     UnknownBuild,
 }
 
 impl OffReason {
     /// Why there are no updates, as `silt update --check` says it.
-    pub fn explain(&self) -> String {
+    pub fn explain(&self, branch_name: &str) -> String {
         match self {
             Self::DebugBuild => "this is a debug build; install one with `just install` to get updates".to_owned(),
             Self::NoClone => "this build doesn't say which clone it came from".to_owned(),
@@ -100,22 +100,22 @@ impl OffReason {
             Self::BuiltOffMain { branch: Some(branch) } => format!("it was built from `{branch}`, not `{MAIN}`"),
             Self::BuiltOffMain { branch: None } => format!("it was built from a detached HEAD, not `{MAIN}`"),
             Self::BuiltWithChanges => "it was built with local changes".to_owned(),
-            Self::OffMain { branch: Some(branch) } => format!("its clone is on `{branch}`, not `{MAIN}`"),
-            Self::OffMain { branch: None } => format!("its clone has a detached HEAD, not `{MAIN}`"),
+            Self::OffMain { branch: Some(branch) } => format!("its clone is on `{branch}`, not `{branch_name}`"),
+            Self::OffMain { branch: None } => format!("its clone has a detached HEAD, not `{branch_name}`"),
             Self::LocalChanges => "its clone has uncommitted changes".to_owned(),
-            Self::NoUpstream => format!("`{MAIN}` in its clone has no upstream to follow"),
-            Self::LocalCommits { count } => format!("`{MAIN}` in its clone has {count} commits its upstream lacks"),
-            Self::UnknownBuild => format!("its clone doesn't have the commit it was built from on `{MAIN}`"),
+            Self::NoUpstream => format!("`{branch_name}` in its clone has no upstream to follow"),
+            Self::LocalCommits { count } => format!("`{branch_name}` in its clone has {count} commits its upstream lacks"),
+            Self::UnknownBuild => format!("its clone doesn't have the commit it was built from on `{branch_name}`"),
         }
     }
 }
 
 impl Availability {
-    pub fn explain(&self) -> String {
+    pub fn explain(&self, branch_name: &str) -> String {
         match self {
             Self::UpToDate => "up to date".to_owned(),
-            Self::Behind { target, ahead, .. } => format!("{MAIN} is {ahead} commits ahead, at {}", target.short()),
-            Self::Off { reason } => format!("updates are off: {}", reason.explain()),
+            Self::Behind { target, ahead, .. } => format!("{branch_name} is {ahead} commits ahead, at {}", target.short()),
+            Self::Off { reason } => format!("updates are off: {}", reason.explain(branch_name)),
             Self::Release { tag, url } => format!("{tag} is out: {url}"),
             Self::Nightly { ahead, url, .. } => format!("the nightly release is {ahead} commits ahead: {url}"),
             Self::Failed { message } => format!("could not check: {message}"),
@@ -129,7 +129,7 @@ pub struct Facts {
     pub branch: Option<String>,
     pub dirty: bool,
     pub upstream: Option<Commit>,
-    /// `main`'s commits its upstream lacks.
+    /// Local commits its upstream lacks.
     pub local_commits: u32,
     /// The build's commit is in the upstream's history.
     pub built_in_upstream: bool,
@@ -138,7 +138,7 @@ pub struct Facts {
     pub commits: Vec<NewCommit>,
 }
 
-/// What can be said of a dev build alone, before asking git: its clone and
+/// Check the build and any explicit branch opt-in before fetching. Return its clone and
 /// commit, or why it has no updates.
 pub fn updatable(build: &BuildInfo) -> Result<(&Source, &Commit), OffReason> {
     if build.debug {
@@ -147,7 +147,12 @@ pub fn updatable(build: &BuildInfo) -> Result<(&Source, &Commit), OffReason> {
     let (Some(source), Some(commit)) = (&build.source, &build.commit) else {
         return Err(OffReason::NoClone);
     };
-    if build.branch.as_deref() != Some(MAIN) {
+    let enabled = build.branch.as_deref().is_some_and(|branch| {
+        branch == MAIN
+            || text(source, &["config", "--local", "--bool", "--get", &format!("branch.{branch}.siltUpdate")])
+                .is_ok_and(|value| value == "true")
+    });
+    if !enabled {
         return Err(OffReason::BuiltOffMain { branch: build.branch.clone() });
     }
     if build.dirty {
@@ -157,9 +162,9 @@ pub fn updatable(build: &BuildInfo) -> Result<(&Source, &Commit), OffReason> {
 }
 
 /// What a dev build's clone offers, from what git said of it.
-pub fn decide(facts: &Facts) -> Availability {
+fn decide_on(facts: &Facts, expected: &str) -> Availability {
     let off = |reason| Availability::Off { reason };
-    if facts.branch.as_deref() != Some(MAIN) {
+    if facts.branch.as_deref() != Some(expected) {
         return off(OffReason::OffMain { branch: facts.branch.clone() });
     }
     if facts.dirty {
@@ -328,13 +333,16 @@ pub fn is_clone(source: &Source) -> bool {
     text(source, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|answer| answer == "true")
 }
 
-/// Fetches `main`'s upstream, unless `fetch` is false, and says what the
+/// Fetches the build branch's upstream, unless `fetch` is false, and says what the
 /// clone holds against `built`.
-pub fn facts(source: &Source, built: &Commit, fetch: bool) -> Result<Facts, CheckError> {
+fn facts(source: &Source, built: &Commit, branch_name: &str, fetch: bool) -> Result<Facts, CheckError> {
     let branch = text(source, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().filter(|branch| !branch.is_empty());
     let dirty = !text(source, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
     let mut facts = Facts { branch, dirty, ..Facts::default() };
-    let remote_key = format!("branch.{MAIN}.remote");
+    if facts.branch.as_deref() != Some(branch_name) || dirty {
+        return Ok(facts);
+    }
+    let remote_key = format!("branch.{branch_name}.remote");
     let Ok(remote) = text(source, &["config", "--get", &remote_key]) else {
         return Ok(facts);
     };
@@ -342,7 +350,14 @@ pub fn facts(source: &Source, built: &Commit, fetch: bool) -> Result<Facts, Chec
         return Ok(facts);
     }
     if fetch {
-        let args = ["fetch", "--quiet", "--no-tags", "--", remote.as_str(), MAIN];
+        let merge_key = format!("branch.{branch_name}.merge");
+        let Ok(merge) = text(source, &["config", "--get", &merge_key]) else {
+            return Ok(facts);
+        };
+        if !merge.starts_with("refs/heads/") || !ran(source, &["check-ref-format", &merge], GIT_WAIT)?.status.success() {
+            return Ok(facts);
+        }
+        let args = ["fetch", "--quiet", "--no-tags", "--", remote.as_str(), &merge];
         let mut fetched = ran(source, &args, FETCH_WAIT)?;
         for _ in 0..FETCH_RETRIES {
             if fetched.status.success() || !another_fetch_ran(&fetched.stderr) {
@@ -355,13 +370,13 @@ pub fn facts(source: &Source, built: &Commit, fetch: bool) -> Result<Facts, Chec
             return Err(failed(&args, &fetched));
         }
     }
-    let upstream_ref = format!("{MAIN}@{{upstream}}");
+    let upstream_ref = "@{upstream}";
     let Some(upstream) =
-        text(source, &["rev-parse", "--verify", "--quiet", &upstream_ref]).ok().and_then(|hash| Commit::parse(&hash))
+        text(source, &["rev-parse", "--verify", "--quiet", upstream_ref]).ok().and_then(|hash| Commit::parse(&hash))
     else {
         return Ok(facts);
     };
-    let local = format!("{upstream_ref}..{MAIN}");
+    let local = format!("{upstream}..HEAD");
     facts.local_commits = text(source, &["rev-list", "--count", &local])?.parse().unwrap_or(0);
     let built_commit = format!("{built}^{{commit}}");
     let known = yes_or_no(source, &["cat-file", "-e", &built_commit]).unwrap_or(false);
@@ -393,8 +408,9 @@ pub fn dev(build: &BuildInfo, fetch: bool) -> Availability {
     if !is_clone(source) {
         return Availability::Off { reason: OffReason::CloneGone { path: source.shown() } };
     }
-    match facts(source, built, fetch) {
-        Ok(facts) => decide(&facts),
+    let branch = build.branch.as_deref().unwrap_or(MAIN);
+    match facts(source, built, branch, fetch) {
+        Ok(facts) => decide_on(&facts, branch),
         Err(error) => Availability::Failed { message: error.to_string() },
     }
 }
@@ -435,13 +451,13 @@ mod tests {
     fn main_past_the_build_is_an_update() {
         let commits = vec![NewCommit { hash: commit("f00ba12f00ba12"), subject: "feat: x".into(), time: 1 }];
         let facts = Facts { ahead: 3, commits: commits.clone(), ..on_main() };
-        assert_eq!(decide(&facts), Availability::Behind { target: commit("f00ba12f00ba12"), ahead: 3, commits });
-        assert_eq!(decide(&on_main()), Availability::UpToDate);
+        assert_eq!(decide_on(&facts, MAIN), Availability::Behind { target: commit("f00ba12f00ba12"), ahead: 3, commits });
+        assert_eq!(decide_on(&on_main(), MAIN), Availability::UpToDate);
     }
 
     #[test]
     fn a_clone_off_main_or_with_changes_is_left_alone() {
-        let off = |facts: Facts| match decide(&facts) {
+        let off = |facts: Facts| match decide_on(&facts, MAIN) {
             Availability::Off { reason } => reason,
             other => panic!("expected off, got {other:?}"),
         };

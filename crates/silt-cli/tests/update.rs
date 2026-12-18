@@ -123,6 +123,26 @@ fn text(output: &Output) -> String {
 }
 
 #[test]
+fn an_opted_in_branch_follows_its_own_upstream_and_leaves_main_alone() {
+    let setup = Setup::new();
+    git(&setup.upstream, &["switch", "-c", "published"]);
+    git(&setup.clone, &["fetch", "origin", "published"]);
+    git(&setup.clone, &["switch", "-c", "my/build"]);
+    git(&setup.clone, &["branch", "--set-upstream-to=origin/published"]);
+    git(&setup.upstream, &["commit", "--allow-empty", "-m", "personal fix"]);
+    let env = [("SILT_BUILD_BRANCH", "my/build")];
+    let disabled = setup.run(&["update", "--check"], &env);
+    assert!(text(&disabled).contains("updates are off"), "{}", text(&disabled));
+    git(&setup.clone, &["config", "branch.my/build.siltUpdate", "true"]);
+    let checked = setup.run(&["update", "--check"], &env);
+    assert!(text(&checked).contains("my/build is 3 commits ahead"), "{}", text(&checked));
+    let updated = setup.run(&["update"], &env);
+    assert!(updated.status.success(), "{}", text(&updated));
+    assert_eq!(git(&setup.clone, &["rev-parse", "HEAD"]), git(&setup.upstream, &["rev-parse", "HEAD"]));
+    assert_eq!(git(&setup.clone, &["rev-parse", "main"]).trim(), setup.first);
+}
+
+#[test]
 fn an_update_fast_forwards_main_builds_it_and_restarts_the_daemon() {
     let setup = Setup::new();
     let checked = setup.run(&["update", "--check"], &[]);

@@ -270,6 +270,7 @@ export function UpdatesSettings() {
   const [error, setError] = useState<string>()
   const view = update.data
   const state = updateState(view)
+  const branch = view?.build.branch ?? 'main'
   const refresh = () => void queries.invalidateQueries({ queryKey: keys.update })
   const act = (doing: 'check' | 'start' | 'restart', call: () => Promise<unknown>) => {
     setBusy(doing)
@@ -334,7 +335,7 @@ export function UpdatesSettings() {
               'This is the latest nightly.'
             ) : (
               <>
-                Up to date with <Code>main</Code>
+                Up to date with <Code>{branch}</Code>
               </>
             )}
           </span>
@@ -349,7 +350,7 @@ export function UpdatesSettings() {
             now={now}
             lead={
               <>
-                <Code>main</Code> is
+                <Code>{branch}</Code> is
               </>
             }
           />
@@ -357,7 +358,7 @@ export function UpdatesSettings() {
             <p className="text-xs font-medium text-fg-2">What happens</p>
             <ul className="flex flex-col gap-1.5">
               <Point tone="idle">
-                Fast-forwards <Code>main</Code>
+                Fast-forwards <Code>{branch}</Code>
                 {view.build.source && (
                   <>
                     {' '}
@@ -500,18 +501,21 @@ export function UpdatesSettings() {
       {state === 'off' && availability?.kind === 'off' && (
         <div className="flex flex-col gap-2.5 rounded-md bg-info-tint px-4 py-3 text-sm">
           <span>
-            <span className="font-medium">Updates are off for this build.</span> <Ticked text={offReason(availability.reason)} />
+            <span className="font-medium">Updates are off for this build.</span>{' '}
+            <Ticked text={offReason(availability.reason, branch)} />
           </span>
-          {view.build.source && availability.reason.kind !== 'debug_build' && (
-            <>
-              <span className="text-xs text-fg-2">
-                To turn them back on, install from a clean <Code>main</Code> in <Code>{view.build.source}</Code>:
-              </span>
-              <pre className="rounded-md border border-line bg-elevated px-3 py-2 font-mono text-xs text-fg-1">
-                git switch main && git pull && just install
-              </pre>
-            </>
-          )}
+          {view.build.source &&
+            availability.reason.kind !== 'debug_build' &&
+            (branch === 'main' || availability.reason.kind === 'built_off_main') && (
+              <>
+                <span className="text-xs text-fg-2">
+                  To turn them back on, install from a clean <Code>main</Code> in <Code>{view.build.source}</Code>:
+                </span>
+                <pre className="rounded-md border border-line bg-elevated px-3 py-2 font-mono text-xs text-fg-1">
+                  git switch main && git pull && just install
+                </pre>
+              </>
+            )}
         </div>
       )}
 
