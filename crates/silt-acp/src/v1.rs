@@ -477,7 +477,9 @@ fn event_of(update: SessionUpdate) -> Option<(Option<String>, Event)> {
         SessionUpdate::CurrentModeUpdate(update) => Event::ModeChanged(update.current_mode_id.0.to_string()),
         SessionUpdate::ConfigOptionUpdate(update) => Event::Settings(settings_of(update.config_options)),
         SessionUpdate::AvailableCommandsUpdate(update) => Event::Commands(commands_of(update.available_commands)),
-        SessionUpdate::UsageUpdate(update) => Event::Context { used: update.used, size: update.size },
+        SessionUpdate::UsageUpdate(update) => {
+            Event::Context { used: update.used, size: update.size, speed: crate::host::speed_of(update.meta.as_ref()) }
+        }
         update => Event::Update(simplify(update)?),
     };
     Some((agent, event))

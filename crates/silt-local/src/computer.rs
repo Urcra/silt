@@ -175,7 +175,7 @@ mod tests {
         assert_eq!(names, ["computer_use", "ax", LAUNCH]);
         assert_eq!(qwen[0]["type"], "function");
         assert_eq!(qwen[0]["function"]["parameters"]["required"], json!(["action"]));
-        let own = crate::tools::definitions();
+        let own = crate::tools::definitions(&crate::web::WebTools::default());
         for profile in [Profile::Claude, Profile::OpenAi, Profile::Gemini, Profile::Agnostic, Profile::Qwen] {
             for tool in own.as_array().into_iter().flatten() {
                 assert!(!computer(Choice::Auto).offers(profile, tool["function"]["name"].as_str().unwrap_or_default()));

@@ -507,6 +507,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/voice/token", post(voice_token))
         .route("/api/voice/settings", get(voice_settings).put(set_voice_settings))
         .route("/api/voice/key", put(set_voice_key))
+        .route("/api/local-web", get(local_web_settings).put(set_local_web_settings))
+        .route("/api/local-web/key", put(set_local_web_key))
         .route("/api/lan", get(lan_status).put(lan_turn))
         .route("/api/lan/pair", post(lan_pair))
         .route("/api/lan/asks/{id}", post(lan_answer))
@@ -1263,6 +1265,26 @@ fn minting_failed(error: crate::scribe::MintError) -> Failed {
         crate::scribe::MintError::Unreachable(_) | crate::scribe::MintError::Other { .. } => StatusCode::BAD_GATEWAY,
     };
     Failed { status, message: error.to_string() }
+}
+
+async fn local_web_settings(State(web): State<Web>) -> HttpResponse {
+    ask(&web, Request::LocalWebSettings).await
+}
+
+async fn set_local_web_settings(State(web): State<Web>, Json(settings): Json<crate::protocol::LocalWebSettings>) -> HttpResponse {
+    ask(&web, Request::SetLocalWebSettings { settings }).await
+}
+
+#[derive(Deserialize)]
+struct LocalWebKeyBody {
+    provider: crate::protocol::WebSearch,
+    /// Forgets the key when unset.
+    #[serde(default)]
+    key: Option<String>,
+}
+
+async fn set_local_web_key(State(web): State<Web>, Json(body): Json<LocalWebKeyBody>) -> HttpResponse {
+    ask(&web, Request::SetLocalWebKey { provider: body.provider, key: body.key }).await
 }
 
 async fn voice_settings(State(web): State<Web>) -> HttpResponse {

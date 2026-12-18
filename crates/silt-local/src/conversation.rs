@@ -198,6 +198,23 @@ pub fn is_nearly_full(tokens: u64, context: u64) -> bool {
     context > 0 && tokens.saturating_mul(5) >= context.saturating_mul(4)
 }
 
+/// What a summary is asked to keep.
+const SUMMARIZE: &str = "Summarize the conversation so far for yourself to carry on from: what was asked, what was found \
+    and decided, what was changed, and what's still open. Keep names, paths and numbers exact.";
+
+/// The bytes a summary request's messages may take in a context of
+/// `context` tokens: about half, leaving room for the system prompt, the
+/// model's reasoning and the summary itself.
+pub fn summary_budget(context: u64) -> usize {
+    usize::try_from(context.saturating_mul(BYTES_PER_TOKEN) / 2).unwrap_or(usize::MAX)
+}
+
+/// About how many bytes a message takes on the wire.
+fn wire_size(message: &Message) -> usize {
+    let calls: usize = message.calls.iter().map(|call| call.name.len() + call.arguments.len() + 32).sum();
+    message.text.len() + calls + 64
+}
+
 /// Tool results are cut to about this many bytes once the context fills.
 pub const SHORTENED_TO: usize = 2048;
 /// What a cut must save at least, so a result is cut only once.
@@ -241,6 +258,12 @@ pub struct Conversation {
     pub said: Vec<Message>,
     pub model: Option<String>,
     pub mode: Option<String>,
+    /// What the model is told of where it runs: its own name, the folder,
+    /// the OS and the day. Set by the session, not kept in its file.
+    pub about: String,
+    /// What its MCP servers say about their tools, told when tools are
+    /// offered.
+    pub instructions: String,
 }
 
 impl Conversation {
@@ -284,6 +307,13 @@ impl Conversation {
             Offered::Tools => SYSTEM_WITH_TOOLS.to_owned(),
             Offered::Computer => format!("{SYSTEM_WITH_TOOLS} {SYSTEM_WITH_COMPUTER}"),
         };
+        let mut base = base;
+        if !self.about.is_empty() {
+            base = format!("{base}\n\n{}", self.about);
+        }
+        if offered != Offered::Nothing && !self.instructions.is_empty() {
+            base = format!("{base}\n\n{}", self.instructions);
+        }
         match &self.summary {
             Some(summary) => format!("{base}\n\nWhat was said earlier in this conversation, summarized:\n{summary}"),
             None => base,
@@ -377,18 +407,54 @@ impl Conversation {
     pub fn compaction_request(&self, model: &str) -> Option<Value> {
         let dropped = self.kept_from()?;
         let mut messages = self.wire(&self.messages[..dropped], Offered::Nothing, false, false);
-        messages.push(json!({"role": "user", "content": "Summarize the conversation so far for yourself to carry on from: \
-            what was asked, what was found and decided, what was changed, and what's still open. Keep names, paths and \
-            numbers exact."}));
+        messages.push(json!({"role": "user", "content": SUMMARIZE}));
         Some(json!({"model": model, "messages": messages, "stream": false}))
     }
 
-    /// The entry a summary makes.
+    /// What compaction summarizes, in runs each small enough to summarize
+    /// in one request of about `budget` bytes, so a conversation far longer
+    /// than the model's context can still be summarized. A run never starts
+    /// at a tool's result, which would part it from its call, and a message
+    /// too large alone is cut down to fit.
+    pub fn compaction_runs(&self, budget: usize) -> Option<Vec<Vec<Message>>> {
+        let dropped = self.kept_from()?;
+        let mut runs = Vec::new();
+        let mut run: Vec<Message> = Vec::new();
+        let mut size = 0;
+        for message in &self.messages[..dropped] {
+            let mut message = message.clone();
+            message.reasoning.clear();
+            if let Some(short) = shorten(&message.text, budget / 2) {
+                message.text = short;
+            }
+            let bytes = wire_size(&message);
+            if size + bytes > budget && !run.is_empty() && message.role != Role::Tool {
+                runs.push(std::mem::take(&mut run));
+                size = 0;
+            }
+            size += bytes;
+            run.push(message);
+        }
+        if !run.is_empty() {
+            runs.push(run);
+        }
+        Some(runs)
+    }
+
+    /// A request for a summary of `run`, carrying on from `earlier`, what
+    /// the runs before it were summarized as.
+    pub fn summary_request(&self, model: &str, run: &[Message], earlier: Option<&str>) -> Value {
+        let mut messages = self.wire(run, Offered::Nothing, false, false);
+        let before =
+            earlier.map(|earlier| format!("What came before these messages, summarized:\n{earlier}\n\n")).unwrap_or_default();
+        messages.push(json!({"role": "user", "content": format!("{before}{SUMMARIZE}")}));
+        json!({"model": model, "messages": messages, "stream": false})
+    }
+
+    /// The entry a summary makes. It replaces the summary before it, which
+    /// the request for it showed the model, rather than adding to it, so the
+    /// system prompt doesn't grow with every compaction until nothing fits.
     pub fn compacted(&self, summary: String) -> Entry {
-        let summary = match &self.summary {
-            Some(earlier) => format!("{earlier}\n\n{summary}"),
-            None => summary,
-        };
         let kept = self.kept_from().map_or(self.messages.len(), |from| self.messages.len() - from);
         Entry::Compacted { summary, kept }
     }
@@ -545,6 +611,27 @@ mod tests {
         assert_eq!(conversation.said.len(), 6, "a load still replays everything");
         let next = conversation.request("m", None, Offered::Tools, false);
         assert!(next["messages"][0]["content"].as_str().is_some_and(|system| system.contains("they said m0 and m1")));
+    }
+
+    #[test]
+    fn a_conversation_longer_than_the_context_is_summarized_in_runs_that_fit() {
+        let mut long = Conversation::default();
+        long.apply(said(Role::User, "review every file"));
+        for step in 0..12 {
+            long.apply(Entry::Said(call(&format!("c{step}"))));
+            long.apply(Entry::Said(Message::result(&format!("c{step}"), "x".repeat(6000))));
+        }
+        long.apply(said(Role::Assistant, "done"));
+        long.apply(said(Role::User, "now explain"));
+        let budget = 16_000;
+        let runs = long.compaction_runs(budget).expect("something to summarize");
+        assert!(runs.len() > 1, "{} runs", runs.len());
+        assert!(runs.iter().all(|run| run[0].role != Role::Tool), "no run starts at a result");
+        let summarized: usize = runs.iter().map(Vec::len).sum();
+        assert_eq!(summarized, long.kept_from().unwrap(), "every message dropped is summarized, once");
+        assert!(runs.iter().flatten().all(|message| message.text.len() <= budget / 2 + 200), "a huge one is cut to fit");
+        let ask = long.summary_request("m", &runs[1], Some("read c0 to c2")).to_string();
+        assert!(ask.contains("read c0 to c2"), "a run carries on from the summary so far");
     }
 
     #[test]

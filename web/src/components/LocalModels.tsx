@@ -1,9 +1,19 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { api, type FoundModel, type LocalModel, type ModelFit } from '../api'
+import {
+  api,
+  type FoundModel,
+  type LocalModel,
+  type ModelBackend,
+  type ModelFit,
+  type ModelPlacement,
+  type ModelSampling,
+  type ModelSettings,
+} from '../api'
 import { keys, message } from '../query'
 import { SETTINGS_HEADING } from '../settingsContext'
-import { Button, EmptyState, Input, cx, toast } from '../ui'
+import { Button, Dot, EmptyState, Icon, Input, Switch, cx, toast } from '../ui'
+import { LocalAgentWeb } from './LocalAgentWeb'
 
 const FIT: Record<ModelFit, { label: string; tone: string }> = {
   fits: { label: 'Fits', tone: 'text-ok' },
@@ -22,20 +32,251 @@ function Fit({ fit }: { fit: ModelFit }) {
   return <span className={cx('text-2xs font-medium', FIT[fit].tone)}>{FIT[fit].label}</span>
 }
 
-function Installed({ model, onRemove }: { model: LocalModel; onRemove: () => void }) {
+const BACKEND: Record<ModelBackend, string> = {
+  cuda: 'CUDA',
+  vulkan: 'Vulkan',
+  metal: 'Metal',
+  rocm: 'ROCm',
+  sycl: 'SYCL',
+  cpu: 'CPU',
+  other: '',
+}
+
+const PLACEMENT: Record<ModelPlacement, string> = {
+  gpu: 'On the GPU',
+  gpu_and_cpu: 'Partly on the CPU',
+  cpu: 'On the CPU',
+}
+
+const ROW = 'grid grid-cols-1 gap-2 border-b border-line-subtle px-4 py-3 last:border-b-0 md:grid-cols-[200px_minmax(0,1fr)]'
+const FIELD = 'h-7 rounded-sm border border-line bg-surface-1 px-2 text-xs text-fg-1 disabled:opacity-50 max-md:min-h-11'
+
+function Label({ title, hint }: { title: string; hint: string }) {
   return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line-subtle px-4 py-3 text-sm last:border-b-0">
-      <span className="min-w-0 flex-1">
-        <span className="font-medium">{model.name}</span>
-        <span className="ml-2 font-mono text-2xs text-fg-2">{model.id}</span>
-        <span className="block text-xs text-fg-2">
-          From {model.source} · {gigabytes(model.size)} · {model.context.toLocaleString()} tokens of context
+    <div className="flex flex-col">
+      <span>{title}</span>
+      <span className="text-2xs text-fg-3">{hint}</span>
+    </div>
+  )
+}
+
+/** A number typed in a field, or nothing when it's empty; `NaN` when it isn't a number. */
+function parsed(text: string): number | null {
+  const trimmed = text.trim().replace(/[\s.,_](?=\d{3}\b)/g, '')
+  return trimmed === '' ? null : Number(trimmed)
+}
+
+const SAMPLING: { key: keyof ModelSampling; label: string }[] = [
+  { key: 'temperature', label: 'Temperature' },
+  { key: 'top_p', label: 'Top-p' },
+  { key: 'top_k', label: 'Top-k' },
+  { key: 'min_p', label: 'Min-p' },
+  { key: 'presence_penalty', label: 'Presence penalty' },
+]
+
+/** How a model runs: its context, KV cache, sampling and drafting ahead (#574). Saving restarts it if it's loaded. */
+function ModelSettingsForm({ model, onDone }: { model: LocalModel; onDone: () => void }) {
+  const [context, setContext] = useState(model.chosen_context?.toLocaleString() ?? '')
+  const [kvCache, setKvCache] = useState(model.kv_cache)
+  const [sampling, setSampling] = useState<Record<keyof ModelSampling, string>>(
+    () =>
+      Object.fromEntries(SAMPLING.map(({ key }) => [key, model.sampling[key]?.toString() ?? ''])) as Record<
+        keyof ModelSampling,
+        string
+      >,
+  )
+  const [drafting, setDrafting] = useState(model.draft !== null)
+  const [draft, setDraft] = useState((model.draft ?? 2).toString())
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string>()
+  const chosen = parsed(context)
+  const contextBad = chosen !== null && (!Number.isInteger(chosen) || chosen < 512)
+  const samplingBad = SAMPLING.some(({ key }) => Number.isNaN(parsed(sampling[key]) ?? 0))
+  const draftBad = drafting && !(Number.isInteger(Number(draft)) && Number(draft) >= 1 && Number(draft) <= 16)
+  const gpu = model.gpu_context
+  const save = () => {
+    setSaving(true)
+    setError(undefined)
+    const settings: ModelSettings = {
+      model: model.id,
+      context: chosen,
+      kv_cache: kvCache,
+      sampling: Object.fromEntries(SAMPLING.map(({ key }) => [key, parsed(sampling[key])])) as ModelSampling,
+      draft: model.mtp && drafting ? Number(draft) : null,
+    }
+    api.setModel(settings).then(
+      (said) => {
+        setSaving(false)
+        toast(said, 'ok')
+        onDone()
+      },
+      (failure: unknown) => {
+        setSaving(false)
+        setError(message(failure))
+      },
+    )
+  }
+  return (
+    <form
+      aria-label={`settings of ${model.id}`}
+      className="border-t border-line-subtle"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (!contextBad && !samplingBad && !draftBad) save()
+      }}
+    >
+      {error && (
+        <div
+          role="alert"
+          className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-danger bg-danger-tint px-2.5 py-2 text-xs text-fg-1"
+        >
+          {error}
+        </div>
+      )}
+      <div className={ROW}>
+        <Label title="Context" hint="The tokens it can hold: prompt, files, tool results and answer together" />
+        <div className="flex flex-col gap-1.5">
+          <span className="flex flex-wrap items-center gap-2">
+            <Input
+              aria-label="context in tokens"
+              aria-invalid={contextBad || undefined}
+              placeholder="auto"
+              value={context}
+              onChange={(event) => setContext(event.target.value)}
+              className={cx('w-32 font-mono text-xs', contextBad && 'border-danger')}
+            />
+            <span className="text-xs text-fg-2">tokens</span>
+            <Button variant="ghost" size="sm" disabled={context === ''} onClick={() => setContext('')}>
+              Use auto
+            </Button>
+          </span>
+          <span className="text-2xs text-fg-2">
+            {gpu.state === 'up_to' &&
+              `Fits wholly on the GPU up to ${gpu.context.toLocaleString()} tokens here, with this KV cache. `}
+            {gpu.state === 'measuring' &&
+              'How much fits wholly on the GPU shows once it’s measured, while the model isn’t loaded. '}
+            {gpu.state === 'too_big' && 'Part of it runs on the CPU at any context here. '}
+            It runs with {model.context.toLocaleString()} now. Auto takes what fits when the model starts, at least 8,192.
+          </span>
+        </div>
+      </div>
+      <div className={ROW}>
+        <Label title="KV cache" hint="How the context is kept in memory" />
+        <span>
+          <select aria-label="KV cache" value={kvCache} onChange={(event) => setKvCache(event.target.value)} className={FIELD}>
+            <option value="q8_0">q8_0: half of f16's memory, for little loss</option>
+            <option value="f16">f16: for a model that does worse with q8_0</option>
+          </select>
         </span>
-      </span>
-      <Fit fit={model.fit} />
-      <Button variant="ghost" size="sm" onClick={onRemove}>
-        Remove
-      </Button>
+      </div>
+      <div className={ROW}>
+        <Label title="Sampling" hint="How it picks each next token" />
+        <div className="flex flex-col gap-1.5">
+          <div className="grid max-w-xl grid-cols-2 gap-2 md:grid-cols-5">
+            {SAMPLING.map(({ key, label }) => (
+              <label key={key} className="flex flex-col gap-1 text-2xs text-fg-2">
+                {label}
+                <Input
+                  aria-label={label}
+                  placeholder="default"
+                  value={sampling[key]}
+                  onChange={(event) => setSampling({ ...sampling, [key]: event.target.value })}
+                  className="w-full font-mono text-xs"
+                />
+              </label>
+            ))}
+          </div>
+          <span className="text-2xs text-fg-2">
+            Empty takes llama.cpp's default. Loops, rambling or broken tool calls usually mean the sampling doesn't suit the
+            model; its makers' are read from its card when it's downloaded.
+          </span>
+        </div>
+      </div>
+      {model.mtp && (
+        <div className={ROW}>
+          <Label title="Draft ahead" hint="Speculative decoding, with the model's own MTP layer" />
+          <div className="flex flex-col gap-1.5">
+            <span className="flex flex-wrap items-center gap-2 text-xs">
+              <Switch on={drafting} label="Draft ahead with the MTP layer" onChange={setDrafting} />
+              Draft
+              <Input
+                aria-label="tokens to draft"
+                disabled={!drafting}
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                className={cx('w-12 font-mono text-xs', draftBad && 'border-danger')}
+              />
+              tokens ahead
+            </span>
+            <span className="text-2xs text-fg-2">The same answers, sooner. Only models with an MTP layer offer it.</span>
+          </div>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+        <Button variant="primary" type="submit" disabled={saving || contextBad || samplingBad || draftBad}>
+          {saving ? 'Saving…' : 'Save'}
+        </Button>
+        <Button onClick={onDone}>Cancel</Button>
+        <span className="text-xs text-fg-2">Saving restarts the model if it's loaded.</span>
+      </div>
+    </form>
+  )
+}
+
+/** Where a model came from: its repository, or a file's name, whose whole path is in the title. */
+function shownSource(source: string): string {
+  return /^(\/|[A-Za-z]:[\\/])/.test(source) ? (source.split(/[\\/]/).pop() ?? source) : source
+}
+
+function Installed({ model, onRemove, onChanged }: { model: LocalModel; onRemove: () => void; onChanged: () => void }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <li className="border-b border-line-subtle text-sm last:border-b-0">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
+        <span className="min-w-0 flex-1 basis-64">
+          <span className="font-medium">{model.name}</span>
+          <span className="ml-2 font-mono text-2xs text-fg-2">{model.id}</span>
+          <span className="block text-xs text-fg-2">
+            From{' '}
+            <span title={model.source} className="break-all">
+              {shownSource(model.source)}
+            </span>{' '}
+            · {gigabytes(model.size)} · {model.context.toLocaleString()} tokens of context
+            {model.draft !== null && ` · drafts ${model.draft} ahead`}
+          </span>
+        </span>
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {model.placement ? (
+            <span
+              className={cx(
+                'inline-flex items-center gap-1.5 text-2xs font-medium',
+                model.placement === 'gpu' ? 'text-ok' : 'text-warn-fg',
+              )}
+            >
+              <Dot tone={model.placement === 'gpu' ? 'ok' : 'warn'} />
+              {PLACEMENT[model.placement]}
+            </span>
+          ) : (
+            <Fit fit={model.fit} />
+          )}
+          <Button variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+            <Icon name="chevronRight" className={cx('h-3 w-3 transition-transform', open && 'rotate-90')} />
+            Settings
+          </Button>
+          <Button variant="ghost" size="sm" onClick={onRemove}>
+            Remove
+          </Button>
+        </span>
+      </div>
+      {open && (
+        <ModelSettingsForm
+          model={model}
+          onDone={() => {
+            setOpen(false)
+            onChanged()
+          }}
+        />
+      )}
     </li>
   )
 }
@@ -57,6 +298,7 @@ function Found({ found, busy, onPull }: { found: FoundModel; busy: boolean; onPu
         className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-surface-2 max-md:min-h-11"
       >
         <span className="min-w-0 flex-1 truncate font-mono text-xs">{found.repo}</span>
+        {found.vision && <span className="rounded-sm bg-info-tint px-1.5 font-mono text-2xs text-fg-1">sees images</span>}
         <span className="text-2xs text-fg-2">{found.downloads.toLocaleString()} downloads</span>
       </button>
       {open && (
@@ -148,7 +390,19 @@ export function LocalModelsSettings() {
       </p>
       {current && (
         <p className="text-xs text-fg-2">
-          {current.server ? (
+          {current.server && current.runtime?.version ? (
+            <span title={current.server}>
+              llama.cpp <code className="font-mono">{current.runtime.version.replace(/-dev$/, '')}</code>
+              {current.runtime.build !== null && (
+                <>
+                  {' '}
+                  (build <code className="font-mono">b{current.runtime.build}</code>
+                  {BACKEND[current.runtime.backend] && `, ${BACKEND[current.runtime.backend]}`})
+                </>
+              )}
+              {current.runtime.fetched ? ', which Silt fetched' : ', your own'}
+            </span>
+          ) : current.server ? (
             <>
               llama-server: <code className="font-mono">{current.server}</code>
             </>
@@ -174,7 +428,7 @@ export function LocalModelsSettings() {
       {current && current.models.length > 0 && (
         <ul aria-label="models here" className="overflow-hidden rounded-md border border-line bg-elevated">
           {current.models.map((model) => (
-            <Installed key={model.id} model={model} onRemove={() => remove(model.id)} />
+            <Installed key={model.id} model={model} onRemove={() => remove(model.id)} onChanged={refresh} />
           ))}
         </ul>
       )}
@@ -189,6 +443,7 @@ export function LocalModelsSettings() {
           {current.failed.id} didn't download: {current.failed.reason}
         </p>
       )}
+      <LocalAgentWeb />
       <h3 className="text-sm font-medium">Find a model</h3>
       <form
         className="flex gap-1.5"

@@ -10,13 +10,13 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource, ImageContent, Implementation,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
-    PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    Usage as AcpUsage, UsageUpdate,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind, Usage as AcpUsage, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio};
 use tokio::io::AsyncWriteExt;
@@ -25,9 +25,12 @@ use tokio::sync::watch;
 use crate::computer::{self, Computer};
 use crate::conversation::{
     Call, Conversation, Entry, Image, Measured, Message, Offered, Role, estimate, is_nearly_full, is_session_id, size,
+    summary_budget,
 };
-use crate::model::{Ended, Gateway, Listed};
+use crate::mcp::{self, Servers};
+use crate::model::{Ended, Failed, Gateway, Listed};
 use crate::tools::{self, Kind, Leeway, Planned};
+use crate::web::{Web, WebTools};
 
 pub const CHAT: &str = "chat";
 /// A new session's mode until the daemon chooses one by its preset.
@@ -51,6 +54,8 @@ struct Session {
     cancel: Option<watch::Sender<bool>>,
     /// The last request's size, as the model counted it.
     measured: Option<Measured>,
+    /// Its MCP servers, such as `silt mcp`, started with it.
+    servers: Arc<Servers>,
 }
 
 struct State {
@@ -58,6 +63,8 @@ struct State {
     gateway: Option<Gateway>,
     /// The run's computer, when its workspace's rules give it one.
     computer: Option<Computer>,
+    /// The run's web tools, as the daemon set them.
+    web: WebTools,
     sessions: HashMap<String, Session>,
 }
 
@@ -162,7 +169,8 @@ fn internal(error: impl std::fmt::Display) -> Error {
 /// with `computer` when the run has one.
 pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_protocol::Result<()> {
     let gateway = Gateway::from_env();
-    let state: Shared = Arc::new(Mutex::new(State { home, gateway: gateway.clone(), computer, sessions: HashMap::new() }));
+    let web = WebTools::from_env();
+    let state: Shared = Arc::new(Mutex::new(State { home, gateway: gateway.clone(), computer, web, sessions: HashMap::new() }));
     let (created, loading, moded, configured, prompted, cancelled) =
         (state.clone(), state.clone(), state.clone(), state.clone(), state.clone(), state.clone());
     Agent
@@ -177,6 +185,7 @@ pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_pr
                         .agent_capabilities(
                             AgentCapabilities::new()
                                 .load_session(true)
+                                .mcp_capabilities(McpCapabilities::new().http(true))
                                 .prompt_capabilities(PromptCapabilities::new().embedded_context(true).image(sees)),
                         )
                         .agent_info(Implementation::new("silt-local", env!("CARGO_PKG_VERSION"))),
@@ -200,7 +209,9 @@ pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_pr
                     conversation.apply(entry);
                 }
                 let current = conversation.model.clone().unwrap_or_default();
-                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None };
+                let servers = Arc::new(Servers::start(&request.mcp_servers).await);
+                conversation.instructions = instructions(&servers);
+                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None, servers };
                 created.lock().expect("lock").sessions.insert(id.clone(), session);
                 responder.respond(
                     NewSessionResponse::new(SessionId::new(id))
@@ -224,7 +235,9 @@ pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_pr
                 let Ok(lines) = tokio::fs::read_to_string(&file).await else {
                     return responder.respond_with_error(Error::invalid_params().data("no such session"));
                 };
-                let conversation = Conversation::replay(&lines);
+                let mut conversation = Conversation::replay(&lines);
+                let servers = Arc::new(Servers::start(&request.mcp_servers).await);
+                conversation.instructions = instructions(&servers);
                 for message in conversation.said.iter().filter(|message| !message.text.is_empty()) {
                     let chunk = text(message.text.clone());
                     let update = match message.role {
@@ -237,7 +250,7 @@ pub async fn serve(home: PathBuf, computer: Option<Computer>) -> agent_client_pr
                 let models = listed(gateway.as_ref()).await;
                 let current = chosen(&models, conversation.model.as_deref()).map(|model| model.id.clone()).unwrap_or_default();
                 let mode = conversation.mode.clone().unwrap_or_else(|| FIRST_MODE.to_owned());
-                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None };
+                let session = Session { cwd: request.cwd, file, conversation, cancel: None, measured: None, servers };
                 loading.lock().expect("lock").sessions.insert(id, session);
                 responder.respond(LoadSessionResponse::new().modes(modes(&mode)).config_options(settings(&models, &current)))
             },
@@ -326,7 +339,7 @@ async fn turn(
     let id = request.session_id.to_string();
     let (said, images) = prompt_of(&request.prompt);
     let said = Message::said(Role::User, said).with_images(images);
-    let (receiver, file, cwd, gateway, computer, conversation, mut measured) = {
+    let (receiver, file, cwd, gateway, computer, conversation, mut measured, servers) = {
         let mut state = state.lock().expect("lock");
         let (gateway, computer) = (state.gateway.clone(), state.computer.clone());
         let Some(session) = state.sessions.get_mut(&id) else {
@@ -335,7 +348,16 @@ async fn turn(
         let (sender, receiver) = watch::channel(false);
         session.cancel = Some(sender);
         session.conversation.apply(Entry::Said(said.clone()));
-        (receiver, session.file.clone(), session.cwd.clone(), gateway, computer, session.conversation.clone(), session.measured)
+        (
+            receiver,
+            session.file.clone(),
+            session.cwd.clone(),
+            gateway,
+            computer,
+            session.conversation.clone(),
+            session.measured,
+            session.servers.clone(),
+        )
     };
     append(&file, &Entry::Said(said)).await.map_err(internal)?;
     let models = listed(gateway.as_ref()).await;
@@ -344,15 +366,19 @@ async fn turn(
         return Ok((StopReason::EndTurn, None));
     };
     let leeway = Leeway::of_mode(conversation.mode.as_deref().unwrap_or(FIRST_MODE));
+    let web = Web::new(state.lock().expect("lock").web.clone(), model.context);
     // A computer only for a model that can see it, in its family's format for the whole turn.
     let desktop = computer.filter(|_| leeway != Leeway::None && model.vision).map(|computer| {
         let profile = computer.profile(&model);
         (computer, profile)
     });
     let offered = (leeway != Leeway::None).then(|| {
-        let mut definitions = tools::definitions();
-        if let (Some(list), Some((computer, profile))) = (definitions.as_array_mut(), &desktop) {
-            list.extend(computer.definitions(*profile));
+        let mut definitions = tools::definitions(&web.tools);
+        if let Some(list) = definitions.as_array_mut() {
+            if let Some((computer, profile)) = &desktop {
+                list.extend(computer.definitions(*profile));
+            }
+            list.extend(servers.definitions(model.context));
         }
         definitions
     });
@@ -360,6 +386,7 @@ async fn turn(
     let session = request.session_id.clone();
     let room = Room { state, id: &id, file: &file, gateway: &gateway, model: &model, offered: offered.as_ref(), saying };
     let mut conversation = conversation;
+    conversation.about = about(&model, &cwd);
     let mut stop = StopReason::EndTurn;
     let mut retried = false;
     let mut turn_input = 0_u64;
@@ -395,11 +422,7 @@ async fn turn(
                 continue;
             }
             Err(failed) => {
-                notify(
-                    connection,
-                    &session,
-                    SessionUpdate::AgentMessageChunk(text(format!("The local model failed: {failed}"))),
-                )?;
+                notify(connection, &session, SessionUpdate::AgentMessageChunk(text(failure(&failed, &model))))?;
                 break;
             }
         };
@@ -412,7 +435,11 @@ async fn turn(
             turn_output = turn_output.saturating_add(usage.completion.max(usage.reasoning));
             turn_reasoning = turn_reasoning.saturating_add(usage.reasoning);
             let used = usage.prompt + usage.completion;
-            notify(connection, &session, SessionUpdate::UsageUpdate(UsageUpdate::new(used, model.context)))?;
+            let mut update = UsageUpdate::new(used, model.context);
+            if let Some(speed) = usage.speed {
+                update = update.meta(speed_meta(speed));
+            }
+            notify(connection, &session, SessionUpdate::UsageUpdate(update))?;
             measured = Some(Measured {
                 tokens: used,
                 bytes: size(&conversation.request(&model.id, offered.as_ref(), saying, model.vision)),
@@ -429,8 +456,12 @@ async fn turn(
             {
                 let answer = use_computer(connection, &session, call, computer, *profile, leeway, receiver.clone()).await?;
                 Message::result(&call.id, answer.text).with_images(answer.images)
+            } else if !servers.is_empty()
+                && (call.name == mcp::FIND_TOOLS || call.name == mcp::CALL_TOOL || servers.find(&call.name).is_some())
+            {
+                Message::result(&call.id, use_mcp(connection, &session, call, &servers, leeway, receiver.clone()).await?.text)
             } else {
-                Message::result(&call.id, use_tool(connection, &session, call, &cwd, leeway, receiver.clone()).await?.text)
+                Message::result(&call.id, use_tool(connection, &session, call, &cwd, &web, leeway, receiver.clone()).await?.text)
             };
             conversation = record(state, &id, &file, Entry::Said(result)).await?;
         }
@@ -490,9 +521,7 @@ impl Room<'_> {
             }
         }
         // A summary that fails leaves the conversation as it was; the request after says why, if it fails too.
-        if let Some(ask) = conversation.compaction_request(&self.model.id)
-            && let Ok(summary) = self.gateway.complete(&ask).await
-        {
+        if let Some(summary) = self.summarized(&conversation).await {
             let compacted = conversation.compacted(summary);
             conversation = record(self.state, self.id, self.file, compacted).await?;
             if roomy(&conversation) {
@@ -503,6 +532,20 @@ impl Room<'_> {
             conversation = record(self.state, self.id, self.file, shortened).await?;
         }
         Ok(conversation)
+    }
+}
+
+impl Room<'_> {
+    /// A summary of what compaction drops, made run by run where it's longer
+    /// than one request can hold, each carrying on from the summary so far.
+    async fn summarized(&self, conversation: &Conversation) -> Option<String> {
+        let runs = conversation.compaction_runs(summary_budget(self.model.context))?;
+        let mut summary: Option<String> = None;
+        for run in &runs {
+            let ask = conversation.summary_request(&self.model.id, run, summary.as_deref());
+            summary = Some(self.gateway.complete(&ask).await.ok()?);
+        }
+        summary
     }
 }
 
@@ -522,6 +565,7 @@ fn kind(kind: Kind) -> ToolKind {
         Kind::Search => ToolKind::Search,
         Kind::Edit => ToolKind::Edit,
         Kind::Execute => ToolKind::Execute,
+        Kind::Fetch => ToolKind::Fetch,
     }
 }
 
@@ -532,6 +576,7 @@ async fn use_tool(
     session: &SessionId,
     call: &Call,
     cwd: &Path,
+    web: &Web,
     leeway: Leeway,
     cancel: watch::Receiver<bool>,
 ) -> agent_client_protocol::Result<tools::Outcome> {
@@ -556,7 +601,7 @@ async fn use_tool(
     }
     let running = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
     notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), running)))?;
-    let outcome = tools::run(&planned, &call.name, cwd, cancel).await;
+    let outcome = tools::run(&planned, &call.name, cwd, web, cancel).await;
     let mut content: Vec<ToolCallContent> = Vec::new();
     if let Some((path, before, after)) = &outcome.diff {
         content.push(ToolCallContent::Diff(
@@ -569,6 +614,171 @@ async fn use_tool(
     let done = ToolCallUpdateFields::new().status(status).content(content).raw_output(serde_json::json!(outcome.text));
     notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), done)))?;
     Ok(outcome)
+}
+
+/// One call to an MCP server's tool, directly or through
+/// [`mcp::CALL_TOOL`], or a [`mcp::FIND_TOOLS`] search. A tool its server
+/// marks as reading runs as a read does; the rest ask as a command does.
+async fn use_mcp(
+    connection: &ConnectionTo<Client>,
+    session: &SessionId,
+    call: &Call,
+    servers: &Servers,
+    leeway: Leeway,
+    cancel: watch::Receiver<bool>,
+) -> agent_client_protocol::Result<tools::Outcome> {
+    let fail = |why: String| -> agent_client_protocol::Result<tools::Outcome> {
+        let shown =
+            ToolCall::new(call.id.clone(), call.name.clone()).status(ToolCallStatus::Failed).raw_output(serde_json::json!(why));
+        notify(connection, session, SessionUpdate::ToolCall(shown))?;
+        Ok(tools::Outcome::failed(why))
+    };
+    let given: serde_json::Value = if call.arguments.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&call.arguments) {
+            Ok(given) => given,
+            Err(error) => return fail(format!("{}'s arguments aren't JSON: {error}", call.name)),
+        }
+    };
+    if call.name == mcp::FIND_TOOLS {
+        let query = ["query", "q", "name"].iter().find_map(|key| given[*key].as_str()).unwrap_or_default();
+        let found = servers.found(query);
+        let shown = ToolCall::new(call.id.clone(), format!("Find tools: {query}"))
+            .kind(ToolKind::Search)
+            .status(ToolCallStatus::Completed)
+            .raw_input(given.clone())
+            .raw_output(serde_json::json!(found));
+        notify(connection, session, SessionUpdate::ToolCall(shown))?;
+        return Ok(tools::Outcome::ok(found));
+    }
+    let (tool, arguments) = if call.name == mcp::CALL_TOOL {
+        let name = ["tool", "name"].iter().find_map(|key| given[*key].as_str()).unwrap_or_default();
+        let Some(tool) = servers.find(name) else {
+            return fail(format!("There's no tool named \"{name}\"; {} lists them.", mcp::FIND_TOOLS));
+        };
+        let arguments = match &given["arguments"] {
+            serde_json::Value::String(text) => serde_json::from_str(text).unwrap_or(serde_json::Value::Null),
+            other => other.clone(),
+        };
+        (tool, arguments)
+    } else {
+        let Some(tool) = servers.find(&call.name) else { return fail(format!("There's no tool named \"{}\".", call.name)) };
+        (tool, given)
+    };
+    let title = format!("{} {}", tool.name, brief(&arguments));
+    let shown = ToolCall::new(call.id.clone(), title.trim_end().to_owned())
+        .kind(ToolKind::Other)
+        .status(ToolCallStatus::Pending)
+        .raw_input(arguments.clone());
+    notify(connection, session, SessionUpdate::ToolCall(shown))?;
+    if !tool.reads && leeway < Leeway::Everything && !allowed(connection, session, &call.id, &title).await? {
+        return Ok(tools::Outcome::failed(DECLINED));
+    }
+    let running = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
+    notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), running)))?;
+    let outcome = servers.call(tool, arguments, cancel).await;
+    let status = if outcome.failed { ToolCallStatus::Failed } else { ToolCallStatus::Completed };
+    let done = ToolCallUpdateFields::new()
+        .status(status)
+        .content(vec![ToolCallContent::from(text_block(&outcome.text))])
+        .raw_output(serde_json::json!(outcome.text));
+    notify(connection, session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), done)))?;
+    Ok(outcome)
+}
+
+/// A call's arguments in a line, for its title.
+fn brief(arguments: &serde_json::Value) -> String {
+    let line = match arguments {
+        serde_json::Value::Object(object) if object.is_empty() => String::new(),
+        serde_json::Value::Object(object) => object
+            .iter()
+            .map(|(key, value)| match value {
+                serde_json::Value::String(text) => format!("{key}: {text}"),
+                other => format!("{key}: {other}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let line = line.replace('\n', " ");
+    match line.char_indices().nth(120) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+/// What the session's servers say about their tools, for the system prompt.
+fn instructions(servers: &Servers) -> String {
+    servers
+        .instructions
+        .iter()
+        .map(|(name, said)| format!("About the tools of the MCP server `{name}`:\n{said}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// What the model is told of where it runs. It changes at most daily, so
+/// the prompt's prefix stays cached.
+fn about(model: &Listed, cwd: &Path) -> String {
+    format!(
+        "You run on {} (`{}`), a model on this machine, with {} tokens of context. The project folder is {}. The OS is {}, \
+         and today is {}.",
+        model.name_or_id(),
+        model.id,
+        model.context,
+        cwd.display(),
+        std::env::consts::OS,
+        today(),
+    )
+}
+
+/// Today's date, `YYYY-MM-DD`, in UTC.
+fn today() -> String {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let (year, month, day) = civil(seconds / 86_400);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The date `days` after 1970-01-01 (Howard Hinnant's `civil_from_days`).
+fn civil(days: u64) -> (i64, u32, u32) {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// What the person is told when the model fails; a context that's too
+/// small says where to give it more.
+fn failure(failed: &Failed, model: &Listed) -> String {
+    if failed.overflow {
+        return format!(
+            "The conversation is too long for {}'s context of {} tokens, even after summarizing what came before. Give it \
+             more context in Settings › Local models, or with `silt model set {} --context <tokens>`, then send your prompt \
+             again. (llama.cpp: {})",
+            model.name_or_id(),
+            model.context,
+            model.id,
+            failed.why,
+        );
+    }
+    format!("The local model failed: {failed}")
+}
+
+/// How fast the model wrote, for the daemon to show beside the context.
+fn speed_meta(tokens_per_second: u32) -> agent_client_protocol::v1::schema::Meta {
+    let mut silt = serde_json::Map::new();
+    silt.insert("tokensPerSecond".into(), serde_json::json!(tokens_per_second));
+    let mut meta = serde_json::Map::new();
+    meta.insert("silt".into(), serde_json::Value::Object(silt));
+    meta
 }
 
 const DECLINED: &str = "The person declined this; don't try it again unasked.";

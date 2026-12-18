@@ -68,9 +68,12 @@ import type {
   KindSetting,
   LiveState,
   LocalModels,
+  LocalWebSettings,
+  LocalWebSettingsView,
   MarkSeen,
   Mine,
   ModelFiles,
+  ModelSettings,
   MrDetails,
   MrSide,
   MrSummary,
@@ -115,6 +118,7 @@ import type {
   VoiceSettings,
   VoiceSettingsView,
   VoiceWhere,
+  WebSearch,
   ScribeTake,
   UpdateView,
   Workspaces,
@@ -489,10 +493,17 @@ export const api = {
       key,
       workspace: workspace ?? null,
     }),
+  /** What Silt's own agent searches the web with on this machine (ADR 0229); a daemon's only. */
+  localWebSettings: () => request<LocalWebSettingsView>('GET', '/api/local-web'),
+  setLocalWebSettings: (settings: LocalWebSettings) => request<string>('PUT', '/api/local-web', settings),
+  /** Keeps a search API's key in the keyring; `null` forgets it. */
+  setLocalWebKey: (provider: WebSearch, key: string | null) => request<string>('PUT', '/api/local-web/key', { provider, key }),
   /** The local models here, and the llama-server that runs them (ADR 0092); a daemon's only. */
   models: () => request<LocalModels>('GET', '/api/models'),
   /** Starts a download: `owner/repo:file.gguf`, or a GGUF file's path. Answers with the model's name. */
   pullModel: (source: string) => request<string>('POST', '/api/models/pull', { source }),
+  /** Sets how a model runs: its context (`null` for llama.cpp's choice), KV cache, sampling and drafting; a loaded one restarts. */
+  setModel: (settings: ModelSettings) => request<string>('POST', '/api/models/set', settings),
   removeModel: (id: string) => request<string>('DELETE', `/api/models/${encodeURIComponent(id)}`),
   /** GGUF models on Hugging Face, the most downloaded first; with no words, the most downloaded of all. */
   searchModels: (words: string) => request<FoundModel[]>('GET', `/api/models/search?q=${encodeURIComponent(words)}`),
