@@ -26,9 +26,16 @@ pub enum GgufError {
     Malformed(&'static str),
 }
 
+/// What a header read now records; a record of an older read lacks what was
+/// added since, so its header is read again.
+pub const META_VERSION: u32 = 1;
+
 /// The header's facts about the model.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
+    /// [`META_VERSION`] when it was read; 0 for a record from before.
+    #[serde(default)]
+    pub version: u32,
     pub architecture: Option<String>,
     pub name: Option<String>,
     pub context_length: Option<u64>,
@@ -40,9 +47,18 @@ pub struct Meta {
     pub key_length: Option<u64>,
     pub value_length: Option<u64>,
     pub chat_template: bool,
+    /// Layers trained to predict the tokens after the next (MTP), with
+    /// which llama.cpp drafts tokens ahead for speculative decoding.
+    #[serde(default)]
+    pub nextn_predict_layers: Option<u64>,
 }
 
 impl Meta {
+    /// Whether the model has an MTP layer to draft with.
+    pub fn has_mtp(&self) -> bool {
+        self.nextn_predict_layers.is_some_and(|layers| layers > 0)
+    }
+
     /// Bytes of an f16 KV cache per token of context, where the header says
     /// enough to tell.
     pub fn kv_bytes_per_token(&self) -> Option<u64> {
@@ -201,6 +217,8 @@ pub fn parse(bytes: &[u8]) -> Result<Meta, GgufError> {
         values.get(&format!("{arch}.{field}")).and_then(Value::number)
     };
     Ok(Meta {
+        version: META_VERSION,
+        nextn_predict_layers: of_model("nextn_predict_layers"),
         name: values.get("general.name").and_then(Value::text),
         context_length: of_model("context_length"),
         block_count: of_model("block_count"),
@@ -300,6 +318,29 @@ pub(crate) mod tests {
         assert!(meta.chat_template);
         // 48 layers × 4 heads × (128 + 64 from 2048 / 32) × 2 bytes.
         assert_eq!(meta.kv_bytes_per_token(), Some(48 * 4 * (128 + 64) * 2));
+        assert_eq!(meta.version, META_VERSION);
+        assert!(!meta.has_mtp());
+    }
+
+    #[test]
+    fn an_mtp_layer_is_read_as_qwen4_writes_it() {
+        let meta = parse(&qwen().number("qwen3moe.nextn_predict_layers", 1).bytes()).expect("parses");
+        assert_eq!(meta.nextn_predict_layers, Some(1));
+        assert!(meta.has_mtp());
+        let none = parse(&qwen().number("qwen3moe.nextn_predict_layers", 0).bytes()).expect("parses");
+        assert!(!none.has_mtp());
+    }
+
+    #[test]
+    fn a_record_from_before_reads_as_an_old_read() {
+        let old: Meta = serde_json::from_str(
+            r#"{"architecture": "qwen4exp", "name": null, "context_length": 1048576,
+            "block_count": 41, "head_count": 16, "head_count_kv": 2, "embedding_length": 2048, "key_length": 256,
+            "value_length": 256, "chat_template": true}"#,
+        )
+        .expect("reads");
+        assert_eq!(old.version, 0);
+        assert_eq!(old.nextn_predict_layers, None);
     }
 
     #[test]

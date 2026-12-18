@@ -112,45 +112,97 @@ if [ "${PROBE_SKIP_DOWNLOAD:-0}" = 1 ]; then
 elif ! have python3; then
     say "Skipped: python3 is needed to read the release's asset list."
 else
+    api=https://api.github.com/repos/ggml-org/llama.cpp/releases
+    has_builds='any(a["name"].startswith("llama-") for a in d.get("assets", []))'
     note "reading llama.cpp's latest release"
-    curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest -o "$tmp/release.json" || say "Couldn't read the release (curl exit $?)."
-    if [ -s "$tmp/release.json" ]; then
-        say "Tag: $(json 'd["tag_name"]' <"$tmp/release.json")"
+    curl -fsSL "$api/latest" -o "$tmp/latest.json" || say "Couldn't read the release (curl exit $?)."
+    if [ -s "$tmp/latest.json" ]; then
+        say "Latest release: $(json 'd["tag_name"]' <"$tmp/latest.json")"
+        cp "$tmp/latest.json" "$tmp/release.json"
+        # Since v1.2.0 the latest release is a version with no builds, naming
+        # in nightly-tag.txt the build it was cut from.
+        tag_file=$(json "next((a['browser_download_url'] for a in d['assets'] if a['name'] == 'nightly-tag.txt'), '')" <"$tmp/latest.json")
+        if [ "$(json "$has_builds" <"$tmp/release.json")" != True ] && [ -n "$tag_file" ]; then
+            build=$(curl -fsSL --proto =https "$tag_file" | tr -d '[:space:]')
+            case $build in
+            '' | *[!A-Za-z0-9._-]*) say "Its nightly-tag.txt names no build." ;;
+            *)
+                say "It names the build $build."
+                curl -fsSL "$api/tags/$build" -o "$tmp/release.json" || say "Couldn't read release $build (curl exit $?)."
+                ;;
+            esac
+        fi
+        if [ "$(json "$has_builds" <"$tmp/release.json")" != True ]; then
+            note "looking for the newest release with builds"
+            curl -fsSL "$api?per_page=20" -o "$tmp/releases.json" || say "Couldn't list the releases (curl exit $?)."
+            json "json.dumps(next((r for r in d if any(a['name'].startswith('llama-') for a in r['assets'])), {}))" <"$tmp/releases.json" >"$tmp/release.json"
+        fi
+    fi
+    if [ -s "$tmp/release.json" ] && [ "$(json "$has_builds" <"$tmp/release.json")" = True ]; then
+        tag=$(json 'd["tag_name"]' <"$tmp/release.json")
+        say "Builds from: $tag"
         say ""
         say "Assets for this OS:"
         say '```'
         json '"\n".join(a["name"]+"  "+str(a.get("digest")) for a in d["assets"] if ("macos" if sys.platform=="darwin" else "ubuntu") in a["name"] or "linux" in a["name"])' <"$tmp/release.json" >>"$out"
         say '```'
         case $os-$arch in
-        Darwin-arm64) wanted='bin-macos-arm64' ;;
-        Linux-x86_64) wanted='bin-ubuntu-vulkan-x64 bin-ubuntu-x64 cuda' ;;
-        Linux-aarch64) wanted='bin-ubuntu-arm64 bin-ubuntu-vulkan-arm64' ;;
+        Darwin-arm64) wanted="macos-arm64" ;;
+        Linux-x86_64) wanted="ubuntu-vulkan-x64 ubuntu-x64 cuda-x64" ;;
+        Linux-aarch64) wanted="ubuntu-arm64 ubuntu-vulkan-arm64 cuda-arm64" ;;
         *) wanted= ;;
         esac
-        for pattern in $wanted; do
-            url=$(json "next((a['browser_download_url'] for a in d['assets'] if '$pattern' in a['name'] and ('ubuntu' in a['name'] or 'macos' in a['name'] or 'linux' in a['name']) and a['name'].endswith(('.zip','.tar.gz'))), '')" <"$tmp/release.json")
-            [ -z "$url" ] && continue
-            name=$(basename "$url")
-            note "downloading $name"
-            dir=$tmp/release/$pattern
+        for kind in $wanted; do
+            case $kind in
+            # The newest CUDA build, with the CUDA libraries published beside it.
+            cuda-*) name=$(json "max((a['name'] for a in d['assets'] if a['name'].startswith('llama-$tag-bin-ubuntu-cuda-') and a['name'].endswith('-${kind#cuda-}.tar.gz')), key=lambda n: [int(x) for x in n.split('-cuda-')[1].split('-')[0].split('.')], default='')" <"$tmp/release.json") ;;
+            *) name=$(json "next((a['name'] for a in d['assets'] if a['name'] in ('llama-$tag-bin-$kind.tar.gz', 'llama-$tag-bin-$kind.zip')), '')" <"$tmp/release.json") ;;
+            esac
+            [ -z "$name" ] && continue
+            dir=$tmp/release/$kind
             mkdir -p "$dir"
-            if ! curl -fsSL --proto =https -o "$dir/$name" "$url"; then
-                say "- \`$name\`: download failed"
+            names=$name
+            case $kind in cuda-*) names="$name cudart-$name" ;; esac
+            fetched=1
+            for asset in $names; do
+                url=$(json "next((a['browser_download_url'] for a in d['assets'] if a['name'] == '$asset'), '')" <"$tmp/release.json")
+                digest=$(json "next((a.get('digest') or '' for a in d['assets'] if a['name'] == '$asset'), '')" <"$tmp/release.json")
+                if [ -z "$url" ]; then
+                    say "- \`$asset\`: not in the release"
+                    fetched=0
+                    continue
+                fi
+                note "downloading $asset"
+                if ! curl -fsSL --proto =https -o "$dir/$asset" "$url"; then
+                    say "- \`$asset\`: download failed"
+                    fetched=0
+                    continue
+                fi
+                got=$(sha256 "$dir/$asset")
+                if [ -n "$digest" ] && [ "sha256:$got" != "$digest" ]; then
+                    say "- \`$asset\`: sha256 $got isn't the $digest GitHub publishes; skipped"
+                    fetched=0
+                    continue
+                fi
+                say "- \`$asset\` sha256 $got, as published"
+                case $asset in
+                *.zip) if have unzip; then (cd "$dir" && unzip -q "$asset"); else (cd "$dir" && python3 -m zipfile -e "$asset" .); fi ;;
+                *) (cd "$dir" && tar -xzf "$asset") ;;
+                esac
+            done
+            [ "$fetched" = 1 ] || continue
+            found=$(find "$dir" -name llama-server -type f | head -1)
+            if [ -z "$found" ]; then
+                say "  (no llama-server in it)"
                 continue
             fi
-            say "- \`$name\` sha256 $(sha256 "$dir/$name")"
-            case $name in
-            *.zip) if have unzip; then (cd "$dir" && unzip -q "$name"); else (cd "$dir" && python3 -m zipfile -e "$name" .); fi ;;
-            *) (cd "$dir" && tar -xzf "$name") ;;
-            esac
-            found=$(find "$dir" -name llama-server -type f | head -1)
-            if [ -n "$found" ]; then
-                chmod +x "$found"
-                echo "$found" >>"$candidates"
-            else
-                say "  (no llama-server in it)"
-            fi
+            chmod +x "$found"
+            # llama.cpp's builds find CUDA's libraries beside themselves.
+            find "$dir" -path "$dir/cudart-*" -type f -name 'lib*' -exec mv {} "$(dirname "$found")/" \;
+            echo "$found" >>"$candidates"
         done
+    elif [ -s "$tmp/latest.json" ]; then
+        say "No release has builds."
     fi
 fi
 
