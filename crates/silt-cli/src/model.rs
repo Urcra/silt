@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use exn::{Exn, ResultExt};
-use silt_daemon::protocol::{FoundModel, LocalModel, LocalModels, ModelFiles, ModelFit, ModelPlacement, ModelSampling, Request};
+use silt_daemon::protocol::{
+    FoundModel, LocalModel, LocalModels, ModelBackend, ModelFiles, ModelFit, ModelGpuContext, ModelPlacement, ModelRuntime,
+    ModelSampling, Request,
+};
 
 use crate::CliError;
 use crate::commands::{call, ensure_daemon, fail};
@@ -44,6 +47,12 @@ pub enum ModelCommand {
         /// Min-p sampling, or `default`
         #[arg(long)]
         min_p: Option<String>,
+        /// Presence penalty, from -2 to 2, or `default`
+        #[arg(long, allow_hyphen_values = true)]
+        presence_penalty: Option<String>,
+        /// Tokens a model with an MTP layer drafts ahead for speculative decoding, 1 to 16, or `off`
+        #[arg(long)]
+        draft: Option<String>,
     },
     /// Download llama.cpp's latest build of llama-server for this machine
     Runtime,
@@ -62,7 +71,8 @@ pub fn run(command: ModelCommand) -> Result<(), Exn<CliError>> {
                 println!("Nothing found.");
             }
             for model in &found {
-                println!("{}  {} downloads", model.repo, model.downloads);
+                let sees = if model.vision { ", sees images" } else { "" };
+                println!("{}  {} downloads{sees}", model.repo, model.downloads);
             }
             if !found.is_empty() {
                 println!("\n`silt model files <owner/repo>` lists one's quantizations.");
@@ -83,7 +93,7 @@ pub fn run(command: ModelCommand) -> Result<(), Exn<CliError>> {
             println!("{said}");
             Ok(())
         }
-        ModelCommand::Set { model, context, kv_cache, temperature, top_p, top_k, min_p } => {
+        ModelCommand::Set { model, context, kv_cache, temperature, top_p, top_k, min_p, presence_penalty, draft } => {
             let view: LocalModels = call(&Request::Models)?;
             let Some(here) = view.models.iter().find(|here| here.id == model) else {
                 return Err(fail(format!("there's no local model {model} here")));
@@ -93,6 +103,12 @@ pub fn run(command: ModelCommand) -> Result<(), Exn<CliError>> {
             change(&mut sampling.top_p, top_p.as_deref(), "--top-p")?;
             change(&mut sampling.top_k, top_k.as_deref(), "--top-k")?;
             change(&mut sampling.min_p, min_p.as_deref(), "--min-p")?;
+            change(&mut sampling.presence_penalty, presence_penalty.as_deref(), "--presence-penalty")?;
+            let draft = match draft.as_deref() {
+                None => here.draft,
+                Some("off") => None,
+                Some(tokens) => Some(tokens.parse().map_err(|_| fail(format!("--draft takes tokens or `off`, not {tokens}")))?),
+            };
             let mut chosen = here.chosen_context;
             match context.as_deref() {
                 None => {}
@@ -106,6 +122,7 @@ pub fn run(command: ModelCommand) -> Result<(), Exn<CliError>> {
                 context: chosen,
                 kv_cache: kv_cache.unwrap_or_else(|| here.kv_cache.clone()),
                 sampling,
+                draft,
             };
             let said: String = call(&request)?;
             println!("{said}");
@@ -182,6 +199,9 @@ fn list(view: &LocalModels) {
         Some(server) => println!("llama-server: {server}"),
         None => println!("llama-server: not found; `silt model runtime` downloads llama.cpp's, or install one on the PATH"),
     }
+    if let Some(runtime) = &view.runtime {
+        println!("  {}", runtime_text(runtime));
+    }
     for device in &view.devices {
         println!("  {}: {} ({})", device.name, device.description, size(device.total));
     }
@@ -231,6 +251,34 @@ fn files(model: &ModelFiles) {
     }
 }
 
+/// Which llama.cpp it is, on what, and whose.
+fn runtime_text(runtime: &ModelRuntime) -> String {
+    let mut said = vec![match (&runtime.version, runtime.build) {
+        (Some(version), Some(build)) => format!("llama.cpp {version}, build {build}"),
+        (Some(version), None) => format!("llama.cpp {version}"),
+        (None, Some(build)) => format!("llama.cpp build {build}"),
+        (None, None) => "llama.cpp".to_owned(),
+    }];
+    said.push(
+        match runtime.backend {
+            ModelBackend::Cuda => "CUDA",
+            ModelBackend::Vulkan => "Vulkan",
+            ModelBackend::Metal => "Metal",
+            ModelBackend::Rocm => "ROCm",
+            ModelBackend::Sycl => "SYCL",
+            ModelBackend::Cpu => "CPU only",
+            ModelBackend::Other => "another backend",
+        }
+        .to_owned(),
+    );
+    said.push(match (&runtime.release, runtime.fetched) {
+        (Some(release), true) => format!("fetched by Silt from release {release}"),
+        (None, true) => "fetched by Silt".to_owned(),
+        (_, false) => "your own".to_owned(),
+    });
+    said.join(", ")
+}
+
 /// Where a model runs, and with what.
 fn how_it_runs(model: &LocalModel) -> String {
     let mut said = Vec::new();
@@ -245,6 +293,16 @@ fn how_it_runs(model: &LocalModel) -> String {
         None => "context sized by llama.cpp".to_owned(),
     });
     said.push(format!("{} KV cache", model.kv_cache));
+    match model.gpu_context {
+        ModelGpuContext::UpTo { context } => said.push(format!("wholly on the GPU up to {context} tokens of context")),
+        ModelGpuContext::TooBig => said.push("never wholly on the GPU".to_owned()),
+        ModelGpuContext::Measuring | ModelGpuContext::Unknown => {}
+    }
+    match (model.mtp, model.draft) {
+        (true, Some(tokens)) => said.push(format!("drafts {tokens} tokens ahead with its MTP layer")),
+        (true, None) => said.push("doesn't draft ahead with its MTP layer".to_owned()),
+        (false, _) => {}
+    }
     let sampling = sampling_text(&model.sampling);
     said.push(if sampling.is_empty() { "llama-server's sampling".to_owned() } else { sampling });
     said.join(", ")
@@ -256,6 +314,7 @@ fn sampling_text(sampling: &ModelSampling) -> String {
         ("top-p", sampling.top_p.map(|value| value.to_string())),
         ("top-k", sampling.top_k.map(|value| value.to_string())),
         ("min-p", sampling.min_p.map(|value| value.to_string())),
+        ("presence-penalty", sampling.presence_penalty.map(|value| value.to_string())),
     ];
     named.into_iter().filter_map(|(name, value)| Some(format!("{name} {}", value?))).collect::<Vec<_>>().join(" ")
 }
@@ -285,6 +344,28 @@ mod tests {
         change(&mut value, Some("default"), "--x").expect("unset");
         assert_eq!(value, None);
         assert!(change(&mut value, Some("hot"), "--x").is_err());
+    }
+
+    #[test]
+    fn the_runtime_says_its_build_backend_and_whose_it_is() {
+        let fetched = ModelRuntime {
+            version: Some("1.2.0-dev".into()),
+            build: Some(13_368),
+            commit: Some("7b923e60a".into()),
+            release: Some("v1.2.0".into()),
+            backend: ModelBackend::Cuda,
+            fetched: true,
+        };
+        assert_eq!(runtime_text(&fetched), "llama.cpp 1.2.0-dev, build 13368, CUDA, fetched by Silt from release v1.2.0");
+        let own = ModelRuntime {
+            version: None,
+            build: Some(6000),
+            release: None,
+            backend: ModelBackend::Vulkan,
+            fetched: false,
+            ..fetched
+        };
+        assert_eq!(runtime_text(&own), "llama.cpp build 6000, Vulkan, your own");
     }
 
     #[test]

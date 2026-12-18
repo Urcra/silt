@@ -2222,9 +2222,12 @@ impl Core {
                 let models = self.models.clone();
                 return answer_later(reply, Ok(async move { models.remove(&model).await }));
             }
-            Request::ModelSet { model, context, kv_cache, sampling } => {
+            Request::ModelSet { model, context, kv_cache, sampling, draft } => {
                 let models = self.models.clone();
-                return answer_later(reply, Ok(async move { models.set(&model, context, &kv_cache, sampling.into()).await }));
+                return answer_later(
+                    reply,
+                    Ok(async move { models.set(&model, context, &kv_cache, sampling.into(), draft).await }),
+                );
             }
             Request::VoiceSettings => Response::ok(self.voice_settings_view()),
             Request::SetVoiceSettings { settings } => {

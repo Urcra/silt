@@ -25,6 +25,20 @@ fn gguf(name: &str) -> Vec<u8> {
     bytes
 }
 
+/// [`gguf`]'s header with numbers of the model's own, such as
+/// `llama.nextn_predict_layers`.
+fn gguf_with(name: &str, numbers: &[(&str, u32)]) -> Vec<u8> {
+    let mut bytes = gguf(name);
+    bytes[16..24].copy_from_slice(&(2 + numbers.len() as u64).to_le_bytes());
+    for (key, value) in numbers {
+        bytes.extend((key.len() as u64).to_le_bytes());
+        bytes.extend(key.as_bytes());
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes
+}
+
 fn said(machine: &Machine, thread: &str, text: &str) -> bool {
     eventually(|| {
         let history = machine.web("GET", &format!("/api/threads/{thread}/history"), None);
@@ -506,4 +520,64 @@ fn llama_cpp_places_a_model_and_its_settings_are_kept() {
     fs::write(&told, json!({"fails": true}).to_string()).expect("write");
     laptop.silt(&["model", "set", "tiny", "--kv-cache", "q8_0"]);
     assert!(laptop.stdout(&["model", "list"]).contains("too big here"));
+}
+
+#[test]
+fn a_model_with_an_mtp_layer_drafts_ahead_and_says_how_much_context_stays_on_the_gpu() {
+    let root = common::temp_root("silt-local-mtp");
+    let origin = origin(root.path());
+    let server = Server::start(&root.path().join("server"));
+    let laptop = Machine::new(root.path(), "laptop", &origin, &server);
+    let model = root.path().join("Drafter.gguf");
+    fs::write(&model, gguf_with("Drafter", &[("llama.context_length", 262_144), ("llama.nextn_predict_layers", 1)]))
+        .expect("write");
+    let told = laptop.agents.join("logs/fit-params.json");
+    fs::write(&told, json!({"gpu_context": 65_536}).to_string()).expect("write");
+    laptop.silt(&["model", "pull", &model.to_string_lossy()]);
+
+    let measured = eventually(|| {
+        laptop.web("GET", "/api/models", None)["models"][0]["gpu_context"] == json!({"state": "up_to", "context": 65_536})
+    });
+    assert!(measured, "{}", laptop.web("GET", "/api/models", None));
+    let view = laptop.web("GET", "/api/models", None);
+    let drafter = &view["models"][0];
+    assert_eq!((drafter["mtp"].clone(), drafter["draft"].clone()), (json!(true), json!(2)), "two ahead by default: {view}");
+    assert_eq!(view["runtime"]["fetched"], false, "the fake server is its own: {view}");
+    assert_eq!(view["runtime"]["build"], 0, "as `--version` says: {view}");
+    assert_eq!(view["runtime"]["backend"], "other", "FAKE0 is no backend Silt knows: {view}");
+    let listed = laptop.stdout(&["model", "list"]);
+    assert!(listed.contains("wholly on the GPU up to 65536 tokens of context"), "{listed}");
+    assert!(listed.contains("drafts 2 tokens ahead with its MTP layer"), "{listed}");
+
+    let set = json!({"model": "drafter", "context": null, "kv_cache": "q8_0", "draft": 3,
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5}});
+    laptop.web("POST", "/api/models/set", Some(set));
+    let view = laptop.web("GET", "/api/models", None);
+    assert_eq!(view["models"][0]["draft"], 3, "{view}");
+    assert_eq!(view["models"][0]["sampling"]["presence_penalty"], 1.5, "{view}");
+
+    let started = laptop.web("POST", "/api/agents/start", Some(json!({"agent": "local", "chat": true, "prompt": "Hi"})));
+    let thread = started.as_str().expect("the new chat").to_owned();
+    assert!(said(&laptop, &thread, "Heard: Hi"));
+    let log = fs::read_to_string(laptop.agents.join("logs/model-requests.jsonl")).expect("the log");
+    let start: Value = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["path"] == "start")
+        .expect("a start");
+    let args: Vec<&str> = start["args"].as_array().expect("args").iter().filter_map(Value::as_str).collect();
+    let args = args.join(" ");
+    assert!(args.contains("--spec-type draft-mtp --spec-draft-n-max 3"), "{args}");
+    assert!(args.contains("--presence-penalty 1.5"), "{args}");
+
+    laptop.silt(&["model", "set", "drafter", "--draft", "off", "--presence-penalty", "-0.5"]);
+    let listed = laptop.stdout(&["model", "list"]);
+    assert!(listed.contains("doesn't draft ahead with its MTP layer"), "{listed}");
+    assert!(listed.contains("presence-penalty -0.5"), "{listed}");
+    let tiny = root.path().join("Tiny.gguf");
+    fs::write(&tiny, gguf("Tiny")).expect("write");
+    laptop.silt(&["model", "pull", &tiny.to_string_lossy()]);
+    let refused = laptop.run(&["model", "set", "tiny", "--draft", "2"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("no MTP layer"), "{}", String::from_utf8_lossy(&refused.stderr));
 }
