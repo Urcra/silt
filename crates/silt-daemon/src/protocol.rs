@@ -1571,7 +1571,7 @@ pub enum Request {
         clone: Option<PathBuf>,
         agent: String,
         #[serde(default)]
-        options: StartOptions,
+        options: Box<StartOptions>,
     },
     /// The branches a new thread of `clone` can start from.
     Branches {
@@ -1619,6 +1619,38 @@ pub enum Request {
     },
     /// The projects the person works in, here and on the server.
     Projects,
+    /// Sends a prompt to a thread from a script: refuses settled threads unless
+    /// `unsettle` is true, and restarts a stopped thread's agent with its kept
+    /// settings (ADR 0220).
+    ThreadPrompt {
+        thread: String,
+        text: String,
+        #[serde(default)]
+        steer: bool,
+        #[serde(default)]
+        plan: bool,
+        #[serde(default)]
+        unsettle: bool,
+        #[serde(default)]
+        agent: Option<String>,
+    },
+    /// Machine-readable status of a thread and its agent (ADR 0220).
+    ThreadStatus {
+        thread: String,
+    },
+    /// Sets or removes key-value labels on a thread (ADR 0221).
+    ThreadLabel {
+        thread: String,
+        #[serde(default)]
+        set: Vec<(String, String)>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    /// Marks this run's thread settled or unsettled; only inside [`Request::Scoped`]
+    /// (ADR 0220).
+    ThreadSettle {
+        settled: bool,
+    },
     /// Pins, snoozes, settles or marks seen a thread, for this person.
     ThreadState {
         thread: String,
@@ -1726,6 +1758,20 @@ pub enum Request {
     /// (ADR 0053).
     NewProject {
         path: PathBuf,
+    },
+    /// Makes a multi-repo project in the new folder `folder` from members
+    /// on this machine (ADR 0225).
+    MakeMultiProject {
+        name: String,
+        folder: PathBuf,
+        members: Vec<silt_proto::project::Member>,
+    },
+    /// Changes a multi-repo project's name and members.
+    SetMultiMembers(silt_proto::project::SetMembers),
+    /// Gives a multi-repo project made elsewhere its folder on this machine.
+    SetMultiFolder {
+        repo: String,
+        folder: PathBuf,
     },
     /// The folders in `dir`, for completing a path as it's typed.
     Subfolders {
@@ -2763,6 +2809,11 @@ pub struct DaemonBuild {
     /// The agents working in it, which stopping it would end: those the web
     /// UI started, unless idle.
     pub working: usize,
+    /// Running under a service supervisor such as systemd (`SILT_SUPERVISED` or
+    /// `NOTIFY_SOCKET`): idle restarts exit cleanly rather than spawning a
+    /// detached daemon (ADR 0222).
+    #[serde(default)]
+    pub supervised: bool,
 }
 
 /// Settings › Daemons: this daemon, and whether restarting it now would end
@@ -3579,6 +3630,8 @@ pub struct AgentStatus {
     pub sign_in: Option<SignInAsked>,
     /// How much of its context window the session uses, when it says.
     pub context: Option<ContextUse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<silt_proto::StartErrorKind>,
     pub error: Option<String>,
     /// The agent's modes, when it has any.
     pub modes: Option<AgentModes>,
@@ -3713,6 +3766,38 @@ pub struct StartOptions {
     /// Whether the thread has computer use, kept for its later runs; what
     /// it chose before, else none, when unset (ADR 0161).
     pub computer: Option<bool>,
+    /// Title recorded for a new thread immediately via `ConvOp::Title` (ADR 0220).
+    pub title: Option<String>,
+    /// Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).
+    #[serde(default)]
+    pub labels: Vec<(String, String)>,
+}
+
+/// Machine-readable snapshot of a thread's agent and settled state (ADR 0220).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadStatusView {
+    pub thread: String,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub state: silt_proto::AgentState,
+    pub waiting_on_owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<silt_proto::StartErrorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub queued: usize,
+    pub settled: bool,
+}
+
+/// How [`Request::ThreadPrompt`] delivered the prompt (ADR 0220).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadPromptReply {
+    pub thread: String,
+    /// `sent`, `queued`, `steering`, or `started`.
+    pub delivery: String,
 }
 
 /// What an asked agent is to do (ADR 0120).
@@ -4404,6 +4489,7 @@ mod tests {
         let declarations = [
             silt_proto::AgentActivity::decl(&config),
             silt_proto::AgentState::decl(&config),
+            silt_proto::StartErrorKind::decl(&config),
             silt_proto::Capabilities::decl(&config),
             crate::lan::LanView::decl(&config),
             crate::lan::LanState::decl(&config),
@@ -4681,6 +4767,8 @@ mod tests {
             EscalationAsked::decl(&config),
             Preset::decl(&config),
             Project::decl(&config),
+            silt_proto::project::Member::decl(&config),
+            silt_proto::project::MemberSource::decl(&config),
             PromptAttachment::decl(&config),
             Queued::decl(&config),
             ReplyView::decl(&config),

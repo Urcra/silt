@@ -9,8 +9,10 @@ import { Button, Dot, EmptyState, Icon, Input, Kbd, Skeleton, cx } from '../ui'
 import { Mock } from './Mock'
 import { Page } from './Page'
 import { Snippet } from './Snippet'
+import { ThreadLabelChips } from './ThreadLabels'
 
 const FILTERS: [Exclude<keyof SearchForm, 'status'>, string][] = [
+  ['labels', 'label'],
   ['repo', 'repo'],
   ['author', 'author'],
   ['branch', 'branch'],
@@ -47,6 +49,7 @@ function ThreadHits({
   hits,
   title,
   project,
+  labels,
   tone,
 }: {
   thread: string
@@ -54,6 +57,7 @@ function ThreadHits({
   title: string
   /** The thread's project, which hits found on this machine don't carry. */
   project: string | undefined
+  labels: Record<string, string> | undefined
   tone: ReturnType<typeof threadTone>
 }) {
   const [all, setAll] = useState(false)
@@ -65,6 +69,7 @@ function ThreadHits({
         <Link className="font-medium text-fg-1 hover:text-accent-fg" to="/t/$id" params={{ id: thread }}>
           {title}
         </Link>
+        <ThreadLabelChips labels={labels} limit={4} />
         <span className="font-mono text-2xs text-fg-2">
           <span data-volatile>{short(thread)}</span>
           {[projectName(hits[0].repo ?? project ?? ''), hits[0].owner, hits[0].status]
@@ -169,7 +174,7 @@ export function Search() {
   const setFilter = (name: keyof SearchForm, value: string | undefined) => {
     const next = { ...filters, [name]: value }
     setFilters(next)
-    if (results) void run(query, next)
+    if (results || value) void run(query, next)
   }
 
   return (
@@ -293,6 +298,7 @@ export function Search() {
                     hits={hits}
                     title={summary?.title ?? short(thread)}
                     project={summary?.repo}
+                    labels={hits[0].labels ?? summary?.labels}
                     tone={summary ? threadTone(summary) : 'idle'}
                   />
                 )

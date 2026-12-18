@@ -146,6 +146,7 @@ import type {
   PeopleReply,
   PriceOverrides,
   Published,
+  Member,
   Resolution,
   ThreadUsageView,
   UsageOverview,
@@ -327,6 +328,7 @@ export interface SearchForm {
   branch?: string
   file?: string
   since?: string
+  labels?: string
 }
 
 const thread = (id: string) => `/api/threads/${encodeURIComponent(id)}`
@@ -779,7 +781,14 @@ export const api = {
   ) =>
     // The heartbeat sends again every few seconds, so one that hangs is given up rather than holding a connection.
     request<PresenceReply>('POST', `${thread(id)}/presence`, state, AbortSignal.timeout(PRESENCE_MS)),
-  live: (id: string) => fromOpened(id, 'live', () => request<LiveState>('GET', `${thread(id)}/live`)),
+  live: async (id: string) => {
+    const live = await fromOpened(id, 'live', () => request<LiveState>('GET', `${thread(id)}/live`))
+    // Only an explicit null means no agent runs. An interrupted body can decode as {}.
+    if (live?.agent === undefined || (live.agent !== null && typeof live.agent.state !== 'string')) {
+      throw new ApiError('Incomplete thread status')
+    }
+    return live
+  },
   agents: () => request<AgentChoices>('GET', '/api/agents'),
   /** How much of its plan `agent` has used, with the sign-in it runs with in `thread` (ADR 0095); a daemon's only. */
   usage: (agent: string, thread?: string, options?: { refresh?: boolean }) => {
@@ -875,6 +884,12 @@ export const api = {
   importFound: (paths: string[] = []) => request<number>('POST', '/api/found/import', { paths }),
   cloneProject: (url: string, path: string) => request<string>('POST', '/api/projects/clone', { url, path }),
   newProject: (path: string) => request<string>('POST', '/api/projects/new', { path }),
+  /** Makes a multi-repo project in the new folder `folder` (ADR 0225); answers its key. */
+  makeMultiProject: (name: string, folder: string, members: Member[]) =>
+    request<string>('POST', '/api/projects/multi', { name, folder, members }),
+  setMultiMembers: (repo: string, name: string, members: Member[]) =>
+    request<string>('PUT', '/api/projects/multi', { repo, name, members }),
+  setMultiFolder: (repo: string, folder: string) => request<string>('PUT', '/api/projects/multi/folder', { repo, folder }),
   projectHome: (repo: string, home: string) => request<string>('PUT', '/api/projects/home', { repo, home }),
   // This machine's workspaces (ADR 0065).
   workspaces: () => request<WorkspacesView>('GET', '/api/workspaces'),

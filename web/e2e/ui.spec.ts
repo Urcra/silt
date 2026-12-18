@@ -22,6 +22,27 @@ test('the prompt box undoes deleted text and restores its selection', async ({ p
   await expect(prompt).toHaveValue('Please bug')
 })
 
+test('a phone thread keeps its draft when the first live response is incomplete', async ({ page }) => {
+  const { url, thread } = fixture()
+  await page.setViewportSize({ width: 393, height: 852 })
+  await page.goto(url)
+  await expect(page.getByRole('textbox', { name: 'first prompt' })).toBeVisible()
+  // Force the live read down its own route even when the thread opens with a bundled response.
+  await page.route('**/api/threads/*/opened', (route) => route.fulfill({ json: {} }))
+  let incomplete = true
+  await page.route('**/api/threads/*/live', async (route) => {
+    if (incomplete) await route.fulfill({ status: 200, body: '' })
+    else await route.fulfill({ json: { deltas: 1, agent: null, preset: 'full_access' } })
+  })
+  await page.goto(new URL(`/t/${thread}`, url).href)
+  const draft = page.getByRole('textbox', { name: 'draft' })
+  await draft.fill('Keep this draft', { timeout: 5000 })
+  incomplete = false
+  await expect(page.getByText(/Full access: nothing asks/)).toBeVisible({ timeout: 8000 })
+  await expect(draft).toHaveValue('Keep this draft')
+  await expect(page.getByText('Please add a farewell line to main')).toBeVisible()
+})
+
 test('a thread page shows what changes elsewhere without a reload', async ({ page }) => {
   const { url, thread } = fixture()
   await page.goto(url)

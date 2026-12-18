@@ -1,10 +1,16 @@
 import { afterEach, expect, test, vi } from 'vitest'
+import { api } from './api'
 import type { ThreadOpened } from './api.generated'
 import { KEPT_MS, fromOpened, hold, letGo } from './opened'
 
 afterEach(() => {
   letGo()
   vi.useRealTimers()
+})
+
+test('an incomplete bundled status cannot tell the composer that the thread has no agent', async () => {
+  hold('t', 'agent', Promise.resolve({ live: {} } as ThreadOpened))
+  await expect(api.live('t')).rejects.toThrow('Incomplete thread status')
 })
 
 const turns = [{ number: 1 }] as unknown as ThreadOpened['turns']

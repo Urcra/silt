@@ -10,3 +10,9 @@ rustflags = ["-Csplit-debuginfo=unpacked"]
 
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-Csplit-debuginfo=unpacked"]
+
+# A debug build gives each arm of `Core::request`'s match its own room in one
+# frame of about 1.5 MB. The daemon runs it on threads of 32 MiB; tests run it
+# on libtest's, which are 2 MiB unless this says otherwise.
+[env]
+RUST_MIN_STACK = "8388608"

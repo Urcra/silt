@@ -75,6 +75,8 @@ const PATHS = {
   moon: <path d="M13 9.5A5.5 5.5 0 0 1 6.5 3 5.5 5.5 0 1 0 13 9.5z" />,
   monitor: <path d="M2.5 3h11v8h-11zM6 14h4M8 11v3" />,
   copy: <path d="M5.5 5.5h7v8h-7zM3.5 10.5v-8h7" />,
+  /** A multi-repo project (ADR 0225). */
+  repos: <path d="M2.5 6h8v7.5h-8zM5.5 6V2.5h8V10h-3" />,
   more: <path d="M4 8h.01M8 8h.01M12 8h.01" />,
   fork: (
     <>

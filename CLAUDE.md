@@ -101,6 +101,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
 
 ## Pitfalls met so far
 - **The web UI is embedded.** Run `pnpm -C web build` before `cargo build`, or `silt` serves a stale UI.
+- **Don't set `SILT_SKIP_PLUGIN_BUILD` or `SILT_SKIP_WEB_BUILD` to save time.** Their build scripts rerun when either changes, rebuilding `silt-daemon`, `silt-cli` and all after them, so builds into the same target folder that set them differently undo each other's work. The plugins build once in their own target folder anyway, and without them the plugin and sandbox tests fail. They're for a machine that can't build those at all.
 - **The two serving modes.** The daemon's `/api` and the server's `/app/api` answer the same client. A change to what the UI reads needs both, through `silt_proto::view`.
 - **The protocol version.** A change to the wire format bumps `silt_proto::PROTOCOL` and `CHANGELOG.md`'s `Protocol version` line with it (a test holds them equal), and its changelog entry says to update every machine and the server together.
 - **Capture without a daemon.** Capture must stay correct with no daemon running. Put capture logic in the shared step, never only in the daemon's path (ADR 0018).
@@ -124,7 +125,7 @@ Each one fails a test while it's out of date. Never edit them by hand.
    - Commit messages are Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `perf:`, `chore:`, `build:`), with an optional scope such as `feat(crdt): ...`.
    - They describe the change itself and never mention milestone or task ids (M1, M1-07, …).
    - Push after every commit. Open the pull request as a draft while the work is in progress, and mark it ready for review when it's done: CI runs only then.
-   - Pull requests follow `.github/pull_request_template.md`. A UI change needs screenshots of each new or changed screen in its description, uploaded to the PR rather than committed.
+   - Pull requests follow `.github/pull_request_template.md`. A UI change needs screenshots of each new or changed screen in its description, uploaded to the PR, never committed to its branch. Without a way to upload, commit them to a separate branch no PR merges and link them by commit (docs/contributing.md).
    - Commit with git. No local gate is required before committing or pushing: CI runs the whole gate on the pull request.
 3. **UI work starts with mockups:** before writing code for a feature that touches the UI, make artifact mockups of the finished feature, and share them so it can be seen and agreed on first.
    - Make one for each new or changed screen and state: empty, loading, error and full.

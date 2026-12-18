@@ -242,6 +242,15 @@ impl Events {
             Err(_) => Ok(None),
         }
     }
+
+    /// The next event within `timeout`, or [`ClientError::TimedOut`] when none arrives.
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<BusEvent>, ClientError> {
+        match self.incoming.recv_timeout(timeout) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(ClientError::TimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
 }
 
 impl Topics {

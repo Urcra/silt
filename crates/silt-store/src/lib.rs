@@ -9,6 +9,7 @@ mod folder_dirs;
 mod folder_files;
 mod histories;
 mod history_rows;
+mod multi;
 mod named;
 mod not_kept;
 mod packed;
@@ -43,6 +44,7 @@ pub use histories::StoredHistory;
 pub use history_rows::{
     HistoryBatch, HistoryRewind, HistoryRow, HistoryRowsAsked, HistoryRowsPage, HistoryThreadRow, HistoryTurnRow,
 };
+pub use multi::{MemberRecord, MultiProjectRecord};
 pub use named::Naming;
 pub use not_kept::NotKeptNote;
 pub use plugin_calls::{GrantRecord, PluginCallRecord};
@@ -55,9 +57,9 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("database error")]
+    #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
-    #[error("could not migrate the database")]
+    #[error("could not migrate the database: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("stored record could not be decoded")]
     Decode(#[from] postcard::Error),

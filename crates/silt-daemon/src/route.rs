@@ -41,9 +41,11 @@ impl Request {
                 },
                 side => side,
             },
-            Self::StartSession { .. } | Self::CloudThreadStarted { .. } | Self::AcpStart { .. } | Self::DesignStart(_) => {
-                Routed::Carried
-            }
+            Self::StartSession { .. }
+            | Self::CloudThreadStarted { .. }
+            | Self::AcpStart { .. }
+            | Self::ThreadPrompt { .. }
+            | Self::DesignStart(_) => Routed::Carried,
             // Recorded and compared by the files' side, written by the
             // agent's, whose deltas they are, and a merge then written to
             // the checkouts by the files' side (#667).
@@ -258,7 +260,25 @@ async fn carry(agents: &Reach, files: &Reach, request: Request) -> Response {
             to_response(started)
         }
         Request::AcpStart { thread, clone, agent, options } => {
-            to_response(start_agent(agents, files, thread, clone, agent, options).await)
+            to_response(start_agent(agents, files, thread, clone, agent, *options).await)
+        }
+        Request::ThreadPrompt { thread, text, steer, plan, unsettle, agent } => {
+            let outcome = async {
+                let prepared = agents
+                    .call("route: thread prompt", move |core| {
+                        Box::pin(async move { core.prepare_thread_prompt(&thread, text, steer, plan, unsettle, agent).await })
+                    })
+                    .await??;
+                match prepared {
+                    crate::acp::PreparedPrompt::Done(reply) => Ok::<_, CoreError>(reply),
+                    crate::acp::PreparedPrompt::Start { thread, agent, options } => {
+                        let started = start_agent(agents, files, Some(thread), None, agent, *options).await?;
+                        Ok(crate::protocol::ThreadPromptReply { thread: started, delivery: "started".to_owned() })
+                    }
+                }
+            }
+            .await;
+            to_response(outcome)
         }
         Request::CloudThreadStarted { clone, session_id, transcript } => {
             let started = async {
