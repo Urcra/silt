@@ -1265,6 +1265,7 @@ pub(crate) fn account_for(
         }
     };
     let account = crate::accounts::pick(&accounts, key, policy, workspace.defaults.accounts.get(&key.agent()), named, None)?;
+    crate::accounts::check_signed_in(data_dir, &accounts, key, &account)?;
     let env = crate::accounts::env_for(data_dir, &accounts, key, &account)?;
     Ok((account, env))
 }

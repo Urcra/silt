@@ -118,6 +118,15 @@ Each one fails a test while it's out of date. Never edit them by hand.
 - **macOS and Windows.** `platforms.yml` runs clippy, the tests, the desktop app and, on Windows, the WSL handoff on every pull request. Its checks are advisory, so `/claude merge` doesn't wait for them (ADR 0139): look at them before merging. Locally, the gate cross-checks with clippy when `x86_64-pc-windows-gnu` and MinGW are installed, and Wine and `just install-wsl` on a real machine check the rest. Only the `silt-cli` tests that send Unix signals or need a Unix terminal are `#[cfg(unix)]`. Paths in deltas stay `/`-separated.
 
 
+## Every agent, every platform
+A new feature is built for every agent and platform people use Silt with, not only the one it was asked for.
+- **Agents:** it works for the major agents, Claude Code, Codex, GitHub Copilot and Antigravity (`agy`), through both their CLI (`silt <agent>`) and their ACP adapter. Gemini CLI, OpenCode, Qudiks, Silt's own `local` and the other ACP agents get it as far as they can. An agent that can't take it says so where the feature shows, in the UI and the guide, and gets an issue.
+- **Platforms:** it works on Linux, WSL, Windows and macOS as far as each allows. Platform code goes in `silt-os` (see Rules).
+- **Check, don't assume.** Agents behave differently per platform: agy keeps one sign-in in Windows' Credential Manager for every `--gemini_dir`, and Copilot in an empty `COPILOT_HOME` runs on the keyring's sign-in. Run the agent itself there to see what it does.
+  - From this WSL machine, Windows is reachable: its agent CLIs through `powershell.exe -NoProfile -NonInteractive -Command`, and Silt's tests with Windows' own cargo in `%LOCALAPPDATA%\silt-build`, synced as `scripts/install-windows.sh` syncs it.
+  - Build paths with `Path::join` per part, not `"a/b"`, and give tests an absolute path the platform accepts, such as one under `std::env::temp_dir()`.
+- **What can't be checked here,** such as macOS from this machine, gets an issue labelled `needs-real-hardware`, saying how to check it, and the pull request says so under Tests.
+
 ## Working agreement
 1. **Starting a session:** read `ROADMAP.md`, then the open pull requests and the GitHub issues of the milestones under Now. Continue what's in progress.
 2. **Starting a task:** work from its issue, and say on the issue that it's being worked on.

@@ -599,6 +599,17 @@ pub trait Agent: Send + Sync {
     fn account_extra_env(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
+    /// Whether it's signed in in the home `env` names, where it can tell
+    /// without the files of [`Agent::sign_in_kept`]; none when it can't.
+    fn signed_in_at(&self, _home: &Path, _env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+        None
+    }
+    /// Whether, not signed in in an account's home, it runs on a sign-in
+    /// kept elsewhere, such as the person's own in the OS keyring: such an
+    /// account must sign in before it runs, or it would run as them.
+    fn borrows_sign_in(&self) -> bool {
+        false
+    }
     /// Whether two accounts' homes keep its sign-ins apart (ADR 0230).
     fn sign_in_apart(&self) -> SignInApart {
         if self.account_env(Path::new("")).is_empty() { SignInApart::No } else { SignInApart::Yes }

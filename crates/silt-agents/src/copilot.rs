@@ -451,6 +451,15 @@ const fn copilot_api(host: &'static str, path: &'static str) -> crate::ModelApi 
     crate::ModelApi { variable: "COPILOT_GITHUB_TOKEN", host, path, header: "authorization", scheme: "Bearer" }
 }
 
+/// Whether `config` names a login Copilot last signed in as.
+fn names_a_login(config: &str) -> bool {
+    let json: String = config.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    serde_json::from_str::<Value>(&json)
+        .ok()
+        .and_then(|config| config.get("lastLoggedInUser")?.get("login")?.as_str().map(|login| !login.is_empty()))
+        .unwrap_or(false)
+}
+
 /// Where `copilot login` kept the sign-in `config` names as the last one, in
 /// the keyring: by `<host>:<login>:github`, or `<host>:<login>` before.
 /// Only github.com's, as the gateway adds it for github.com's Copilot alone.
@@ -487,6 +496,20 @@ impl Agent for Copilot {
     fn key_placeholder(&self) -> Option<&'static str> {
         // It ignores a token whose prefix isn't a GitHub token's.
         Some("gho_siltplaceholder00000000000000000000")
+    }
+
+    /// Signed in, its home's `config.json` names the login it last signed in
+    /// as; its token is the keyring's for that login.
+    fn signed_in_at(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+        let config = crate::home_from(home, env, "COPILOT_HOME", ".copilot").join("config.json");
+        Some(fs::read_to_string(config).ok().as_deref().is_some_and(names_a_login))
+    }
+
+    /// A home naming no login runs on the first Copilot sign-in in the OS
+    /// keyring, the person's own: on Windows an empty `COPILOT_HOME` answers
+    /// prompts as them.
+    fn borrows_sign_in(&self) -> bool {
+        true
     }
 
     fn keyring_keys(&self, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<crate::KeyringKey> {
@@ -755,6 +778,15 @@ pub fn memory_import_launch(jsonl: &Path) -> Launch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_is_signed_in_once_its_config_names_a_login() {
+        assert!(names_a_login(r#"{"lastLoggedInUser": {"host": "https://github.com", "login": "ada"}}"#));
+        assert!(names_a_login("// Copilot's own comment\n{\"lastLoggedInUser\": {\"login\": \"ada\"}}"));
+        assert!(!names_a_login(r#"{"banner": "never"}"#), "a fresh home names none, and would run as the keyring's");
+        assert!(!names_a_login(r#"{"lastLoggedInUser": {"login": ""}}"#));
+        assert!(Copilot.borrows_sign_in());
+    }
 
     #[test]
     fn a_projects_memory_goes_to_copilot_as_its_facts() {

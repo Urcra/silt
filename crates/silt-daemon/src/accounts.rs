@@ -188,7 +188,12 @@ pub fn signed_in(data_dir: &Path, account: &Account) -> Option<bool> {
     }
     let agent = adapter(&account.agent)?;
     let user_home = silt_os::home_dir()?;
-    let files = agent.sign_in_kept(&user_home, &account_lookup(agent, &home(data_dir, account)));
+    let account_home = home(data_dir, account);
+    let lookup = account_lookup(agent, &account_home);
+    if let Some(signed_in) = agent.signed_in_at(&user_home, &lookup) {
+        return Some(signed_in);
+    }
+    let files = agent.sign_in_kept(&user_home, &lookup);
     if !agent.account_extra_env().is_empty() && !files.is_empty() {
         return Some(files.iter().any(|file| file.exists()));
     }
@@ -205,6 +210,24 @@ pub fn kept_apart(data_dir: &Path, account: &Account) -> silt_agents::SignInApar
         silt_agents::SignInApart::Unchecked if signed_in(data_dir, account) == Some(true) => silt_agents::SignInApart::Yes,
         apart => apart,
     }
+}
+
+/// Refuses to start an account that isn't signed in when its agent would
+/// run it on another's sign-in instead, as Copilot runs on the person's own
+/// from the keyring.
+pub fn check_signed_in(data_dir: &Path, accounts: &Accounts, key: &AgentKey, name: &AccountName) -> Result<(), CoreError> {
+    if name.is_default() {
+        return Ok(());
+    }
+    let Some(account) = accounts.get(&key.agent(), name) else { return Ok(()) };
+    let borrows = adapter(key).is_some_and(|agent| agent.borrows_sign_in());
+    if borrows && account.api_key.is_none() && signed_in(data_dir, account) == Some(false) {
+        let key = account.key();
+        return Err(CoreError::Invalid(format!(
+            "{key} isn't signed in, and would run on your own sign-in instead; sign it in first, from Settings › Agent accounts or `silt account sign-in {key}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `policy`'s Agents rule lets `key` run on `name`.
@@ -547,6 +570,24 @@ mod tests {
         std::fs::write(app.join("antigravity-oauth-token"), "x").expect("its sign-in");
         assert_eq!(kept_apart(data.path(), &account), silt_agents::SignInApart::Yes);
         assert_eq!(signed_in(data.path(), &account), Some(true));
+    }
+
+    #[test]
+    fn a_copilot_account_runs_only_once_it_is_signed_in_as_itself() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let accounts = Accounts { accounts: vec![acme("copilot")] };
+        let (copilot, name) = (AgentKey::new("copilot"), AccountName::new("acme").expect("a name"));
+        let refused = check_signed_in(data.path(), &accounts, &copilot, &name).expect_err("not signed in");
+        assert!(refused.to_string().contains("would run on your own sign-in"), "{refused}");
+        assert!(check_signed_in(data.path(), &accounts, &copilot, &AccountName::default_account()).is_ok());
+        let home = home(data.path(), &accounts.accounts[0]);
+        std::fs::create_dir_all(&home).expect("its home");
+        std::fs::write(home.join("config.json"), r#"{"lastLoggedInUser": {"host": "https://github.com", "login": "ada-acme"}}"#)
+            .expect("signed in");
+        assert!(check_signed_in(data.path(), &accounts, &copilot, &name).is_ok());
+        assert_eq!(signed_in(data.path(), &accounts.accounts[0]), Some(true));
+        let claude = Accounts { accounts: vec![acme("claude")] };
+        assert!(check_signed_in(data.path(), &claude, &AgentKey::new("claude"), &name).is_ok(), "it asks for its own sign-in");
     }
 
     #[test]
