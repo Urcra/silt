@@ -2178,6 +2178,20 @@ impl Core {
                 let desktop = desktop.as_deref().and_then(silt_update::Commit::parse);
                 return answer_later(reply, Ok(async move { Ok::<_, CoreError>(updates.view(desktop).await) }));
             }
+            Request::SetUpdateBranch { enabled } => {
+                let updates = self.updates.clone();
+                return answer_later(
+                    reply,
+                    Ok(async move { updates.configure(move |build| silt_update::check::set_branch(build, enabled)).await }),
+                );
+            }
+            Request::SetUpdateSource { target } => {
+                let updates = self.updates.clone();
+                return answer_later(
+                    reply,
+                    Ok(async move { updates.configure(move |build| silt_update::check::set_source(build, target)).await }),
+                );
+            }
             Request::UpdateCheck => {
                 self.updates.start_check();
                 to_response(Ok::<_, CoreError>("checking"))

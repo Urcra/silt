@@ -18,7 +18,7 @@ The switches are kept in `network.json` in Silt's data folder, and take effect a
 A machine talks to the servers you sign in to, and only those. A thread syncs with its home server alone, and a project kept on this machine syncs nowhere ([Several servers](servers.md)). Before a conversation leaves the machine, secret-looking values in it are replaced ([Secrets](agents.md#secrets)).
 
 ## Checks for updates
-- **A build of a clone,** on the dev channel, runs `git fetch` in that clone when the daemon starts and every six hours after, to see whether `main` moved.
+- **A build of a clone,** on the dev channel, runs `git fetch` in that clone when the daemon starts and every six hours after, to check the [selected update source](install.md#choosing-an-update-source). For custom GitHub sources it also fetches `Urcra/silt`’s `main` to compare commits.
 - **A release,** stable or nightly, asks `api.github.com` for Silt's latest release as often. The request carries Silt's version in its user agent, and nothing else.
 - **Plugins** installed from git are checked for newer versions once a day, from their own repositories.
 

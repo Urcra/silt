@@ -1,4 +1,4 @@
-//! `silt update`: a dev build fast-forwards its clone's `main`, runs
+//! `silt update`: a dev build fast-forwards its clone's tracked branch, runs
 //! `just update` there and restarts the daemon on what it installed, while
 //! writing how far it got for the web UI to show (ADR 0100). Nightly and
 //! stable builds only check for a newer release (ADR 0129).
@@ -48,7 +48,12 @@ pub fn check() -> Result<(), Exn<CliError>> {
             .or_raise(|| CliError("could not start a runtime".into()))?
             .block_on(silt_daemon::updates::released(&silt_daemon::updates::release_client(), &build)),
     };
-    println!("{}", availability.explain());
+    let target = if matches!(availability, Availability::Behind { .. }) {
+        check::update_source(&build, false).and_then(|source| source.branch)
+    } else {
+        None
+    };
+    println!("{}", availability.explain(target.as_deref().or(build.branch.as_deref()).unwrap_or(check::MAIN)));
     let listed = match &availability {
         Availability::Behind { commits, ahead, .. } | Availability::Nightly { commits, ahead, .. } => Some((commits, *ahead)),
         _ => None,
@@ -95,7 +100,7 @@ pub fn run(echo: bool) -> Result<(), Exn<CliError>> {
     }
     let (source, built) = check::updatable(&build)
         .map(|(source, built)| (source.clone(), built.clone()))
-        .map_err(|reason| fail(format!("no update: {}", reason.explain())))?;
+        .map_err(|reason| fail(format!("no update: {}", reason.explain(check::MAIN))))?;
     // Held through `silt update restart` so the daemon never thinks the
     // runner died if wall-clock boot time drifts or the restart waits on agents.
     let Some(_lock) = run::RunnerLock::acquire(&data).or_raise(|| CliError("cannot lock the update directory".into()))? else {
@@ -266,19 +271,20 @@ impl Runner {
         self.take(&format!("$ {line}"));
     }
 
-    /// Fast-forwards `main` and runs `just update`: an error says what failed.
+    /// Fast-forwards the branch and runs `just update`: an error says what failed.
     fn install(&mut self, build: &BuildInfo, source: &Source) -> Result<(), String> {
         self.state.begin(Phase::Fetch, now_ms());
         self.save();
+        let branch = build.branch.as_deref().unwrap_or(check::MAIN);
         let target = match check::dev(build, true) {
             Availability::Behind { target, .. } => target,
-            Availability::UpToDate => return Err("already up to date with main".to_owned()),
-            other => return Err(other.explain()),
+            Availability::UpToDate => return Err(format!("already up to date with {branch}")),
+            other => return Err(other.explain(branch)),
         };
         self.say(&format!("git merge --ff-only {}", target.short()));
         let merged = self.stream(shell::git(source, &["merge", "--ff-only", target.as_str()]))?;
         if !merged.0.success() {
-            return Err(format!("could not fast-forward main: {}", merged.1.unwrap_or_default()));
+            return Err(format!("could not fast-forward {branch}: {}", merged.1.unwrap_or_default()));
         }
         let head = shell::run_within(shell::git(source, &["rev-parse", "HEAD"]), Duration::from_secs(20))
             .ok()
