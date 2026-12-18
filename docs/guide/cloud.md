@@ -1,8 +1,8 @@
 # Record cloud sessions
 
-> **Experimental.** This works, but its design is still a proposal ([ADR 0038](../adr/0038-cloud-sessions.md)), and it depends on how Claude Code on the web starts sessions, which can change.
+> **Experimental.** This works, but it depends on how Claude Code on the web starts sessions, which can change.
 
-Claude Code on the web runs each session in a container that is thrown away afterwards. Silt can record those sessions as threads and push them to your server, so that you can search them, resume them on your own machine, or fork them. See [ADR 0038](../adr/0038-cloud-sessions.md) for why it works this way.
+Claude Code on the web runs each session in a container that is thrown away afterwards. Silt can record those sessions as threads and push them to your server, so that you can search them, resume them on your own machine, or fork them.
 
 There, Claude Code starts itself, so `silt claude` can't start it. Instead, hooks in the repository start the recording.
 
@@ -25,7 +25,7 @@ There, Claude Code starts itself, so `silt claude` can't start it. Instead, hook
 Start a cloud session in that repository. Its first hook starts the recording, and every `Stop` pushes the thread to the server. Then, on your machine, `silt log` or `silt search` finds it, and `silt resume <thread>` continues it there.
 
 ## Start and steer them from the web UI
-On a machine where `claude` is signed in to your claude.ai account, Silt's web UI starts cloud sessions and talks to them, without a terminal ([ADR 0040](../adr/0040-cloud-sessions-from-the-web-ui.md)). It runs your own `claude`, so your sign-in never leaves it.
+On a machine where `claude` is signed in to your claude.ai account, Silt's web UI starts cloud sessions and talks to them, without a terminal. It runs your own `claude`, so your sign-in never leaves it.
 - **Start one.** On a new thread, pick **Cloud** under the composer, describe the task, and start it. Silt runs `claude --cloud` in the project's clone, which starts the session from the clone's GitHub remote at its current branch, so push the branch first. The session is listed under **Cloud sessions**, with a link to claude.ai, until its thread arrives. A repository set up as above records it; elsewhere, only the link is shown.
 - **Send it a follow-up.** A cloud thread says so at its top, links to claude.ai, and has a box for a follow-up. Silt passes it on with `claude -p --cloud`, and the reply arrives as the thread's next turn.
 - **Bring it here.** **Resume** brings the thread's code and conversation to this machine, like any thread. From then on it follows the session here rather than the cloud one, so its follow-up box goes away.
@@ -33,7 +33,7 @@ On a machine where `claude` is signed in to your claude.ai account, Silt's web U
 The server's hosted app shows cloud threads and their links, but can't start or steer them: only a machine with `claude` signed in can.
 
 ## Codex Cloud threads
-On a machine with `codex` 0.174 or later, signed in with ChatGPT, the web UI also starts and steers Codex Cloud threads ([ADR 0218](../adr/0218-codex-cloud-threads-from-the-web-ui.md)). It runs your own `codex`, and never reads its sign-in.
+On a machine with `codex` 0.174 or later, signed in with ChatGPT, the web UI also starts and steers Codex Cloud threads. It runs your own `codex`, and never reads its sign-in.
 - **Start one.** On a new thread, pick **Cloud**, then **Codex**, and describe the task. Silt runs `codex exec --cloud --json` in the project's clone. Without an environment, Codex starts from the clone's GitHub `origin`, so the clone needs one; to use one of your saved Codex Cloud environments instead, give its id under **environment**.
 - **Watch it.** The thread opens as soon as Codex names it, and records what Codex prints as it works. Unlike a Claude Code cloud session, it needs no setup in the repository.
 - **Send it a follow-up.** The thread's composer sends `codex exec --cloud resume`, recorded as the next turn. It waits while a turn is running, and the thread keeps its model and environment. Only the machine that started the thread sends follow-ups, as only it records the thread.
@@ -42,7 +42,7 @@ On a machine with `codex` 0.174 or later, signed in with ChatGPT, the web UI als
 When a thread stops to wait for approval or input, its turn ends with a note saying so. Continue it in an interactive client with `codex resume --cloud <id>`; Silt never answers for you. A usage limit or any other failure ends the turn with Codex's message, and Silt doesn't retry.
 
 ## Let agents start and steer them
-An agent Silt runs can hand a whole task in its project to a cloud session, as it would ask another agent ([Agents asking other agents](asking-agents.md), [ADR 0217](../adr/0217-agents-start-and-steer-cloud-sessions.md)). The daemon runs your own `claude`, as **In the cloud** does, so this needs a machine where `claude` is signed in, and your sign-in never leaves it.
+An agent Silt runs can hand a whole task in its project to a cloud session, as it would ask another agent ([Agents asking other agents](asking-agents.md)). The daemon runs your own `claude`, as **In the cloud** does, so this needs a machine where `claude` is signed in, and your sign-in never leaves it.
 - `silt_cloud` starts a session for the agent's project, from its GitHub remote at its current branch, with only the task it gives. It answers with the call's id and the session's link.
 - `silt_cloud_send` sends a session it started a follow-up, through `claude -p --cloud`, as you would.
 - `silt_cloud_wait` waits for what comes next: your answer, the start, or the session's next turn ending, whose last message it returns. Turns come back only from a repository set up as above.
@@ -68,7 +68,7 @@ A call the rules refuse fails at once, with the reason, and nothing is started o
 ## Start Antigravity Remote Agents from the web UI
 > **Experimental, and untried on a real account.** Silt follows Antigravity's documented flags, but nobody has yet run it against an account with Remote Agents (#888). The parts marked *unverified* below are what that run would settle.
 
-Antigravity's Remote Agents run `agy` conversations in Google's cloud. They need Antigravity CLI 1.4.12 or later, and a personal Google AI Pro or Ultra account; Google is rolling them out gradually. Silt runs your own `agy`, signed in as you signed it in, and never reads its sign-in ([ADR 0216](../adr/0216-antigravity-remote-agents-started-through-agy.md)).
+Antigravity's Remote Agents run `agy` conversations in Google's cloud. They need Antigravity CLI 1.4.12 or later, and a personal Google AI Pro or Ultra account; Google is rolling them out gradually. Silt runs your own `agy`, signed in as you signed it in, and never reads its sign-in.
 - **Start one.** On a new thread, pick **Cloud**, then **on Antigravity**. Pick its remote project:
   - **this machine's project**, the `CLI Project (<hostname>)` agy makes on its first remote run;
   - **a new project**, named after the folder;

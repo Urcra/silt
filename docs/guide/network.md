@@ -15,7 +15,7 @@ What you ask for still happens: downloading a model, installing a plugin or an a
 The switches are kept in `network.json` in Silt's data folder, and take effect at once. `SILT_OFFLINE=1` overrides the setting, and Settings › Network says so. If `network.json` can't be read, Silt stays offline until it's fixed or you change a switch, which writes it again.
 
 ## Your servers
-A machine talks to the servers you sign in to, and only those. A thread syncs with its home server alone, and a project kept on this machine syncs nowhere ([Several servers](servers.md)). Before a conversation leaves the machine, secret-looking values in it are replaced ([Live collaboration and agents](live-and-agents.md)).
+A machine talks to the servers you sign in to, and only those. A thread syncs with its home server alone, and a project kept on this machine syncs nowhere ([Several servers](servers.md)). Before a conversation leaves the machine, secret-looking values in it are replaced ([Secrets](agents.md#secrets)).
 
 ## Checks for updates
 - **A build of a clone,** on the dev channel, runs `git fetch` in that clone when the daemon starts and every six hours after, to see whether `main` moved.
@@ -25,7 +25,7 @@ A machine talks to the servers you sign in to, and only those. A thread syncs wi
 **Check for updates** in Settings › Network turns all of them off, as does `SILT_UPDATE_CHECK=never` in the daemon's environment. A debug build never checks.
 
 ## Plan usage
-When the message box opens for Claude Code, Codex, GitHub Copilot or Antigravity, the web UI shows how much of your plan is left. To find out, the daemon reads that agent's own sign-in on this machine and asks the agent's provider directly (or for Antigravity, runs the unmodified `agy -p /usage --output-format json` in headless mode, which asks Google with its own sign-in without Silt touching OAuth tokens, as permitted under [Google's Antigravity Additional Terms](https://antigravity.google/terms/) and [ADR 0157](https://github.com/Urcra/silt/blob/main/docs/adr/0157-re-enable-antigravity-asks-usage-and-auto-judge.md)). For Copilot that's a GitHub token from `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, or the sign-in GitHub's Copilot editors keep. It asks:
+When the message box opens for Claude Code, Codex, GitHub Copilot or Antigravity, the web UI shows how much of your plan is left. To find out, the daemon reads that agent's own sign-in on this machine and asks the agent's provider directly (or for Antigravity, runs the unmodified `agy -p /usage --output-format json` in headless mode, which asks Google with its own sign-in without Silt touching OAuth tokens, as permitted under [Google's Antigravity Additional Terms](https://antigravity.google/terms/)). For Copilot that's a GitHub token from `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, or the sign-in GitHub's Copilot editors keep. It asks:
 - `api.anthropic.com` for Claude Code;
 - `chatgpt.com` for Codex;
 - `api.github.com` for Copilot;
@@ -57,7 +57,7 @@ The agent CLIs you run through Silt talk to their own providers: Claude Code to 
 - **Adding an agent from the registry** downloads it from where the registry says: an npm or PyPI package, or a release archive whose checksum the registry gives.
 - **Local models:** searching for and downloading a model from Hugging Face, and llama.cpp's release from GitHub ([Local models](local-models.md)).
 - **Dictation:** the speech models, from Hugging Face and the speech engine's GitHub releases, the first time you dictate, checked against pinned hashes.
-- **Dictation through ElevenLabs:** off until you choose ElevenLabs Scribe in Settings › Dictation, or for a workspace. Then each take sends your voice to ElevenLabs: the daemon asks `api.elevenlabs.io` for a token that works once, with your key, and your browser streams the microphone straight to ElevenLabs with it. Silt never sees or keeps the audio. Offline turns it off, as can a workspace's rules or its org's ([ADR 0168](../adr/0168-dictation-through-elevenlabs-scribe.md)).
+- **Dictation through ElevenLabs:** off until you choose ElevenLabs Scribe in Settings › Dictation, or for a workspace. Then each take sends your voice to ElevenLabs: the daemon asks `api.elevenlabs.io` for a token that works once, with your key, and your browser streams the microphone straight to ElevenLabs with it. Silt never sees or keeps the audio. Offline turns it off, as can a workspace's rules or its org's.
 - **Plugins:** installing a plugin from git clones its repository with your own sign-in ([Plugins](plugins.md)). What a plugin reaches is what its manifest declares and you granted.
 - **Forges:** pushing to GitHub or opening a pull request goes to the forge with your own sign-in ([Git and forges](git-and-forges.md)).
 - **Copilot Memory:** off until you turn it on for a project in Settings › Memory. Then the daemon sends that project's memory to Copilot Memory on GitHub with the Copilot CLI and your own sign-in, at once and every few minutes after, only what changed and never while offline.

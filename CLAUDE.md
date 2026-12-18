@@ -1,8 +1,8 @@
 # Silt
 
-Silt is an open-source (AGPL-3.0), self-hostable workspace for coding with agents whose sessions (code + chat) can be resumed anywhere, forked and merged back, built on a CRDT version-control layer that interoperates with git.
+Silt is an open-source (AGPL-3.0), self-hostable control plane for coding agents: a desktop app (and the same web UI) that runs any agent behind one interface, adds to what each can do, and keeps them sandboxed, under the person's or org's rules, with their data on machines they control. Its threads (code + chat) can be resumed anywhere, forked and merged back, built on a CRDT version-control layer that interoperates with git.
 
-**Focus (ADR 0006):** async handoff between machines, forking in-progress work (code + chat), merge requests with approval, and full history and search across compaction. People keep using their own agent CLI (Claude Code first) and Silt captures underneath (ADR 0007). Live multiplayer comes last.
+**Focus (ADR 0228, amending ADR 0006):** any agent in one place with the same controls; abilities Silt adds to every agent; sandboxing and workspace/org rules; no telemetry and self-hosted data; and, as the foundation, handoff, forks with merge requests, and full history across compaction. The desktop app comes first; running an agent CLI through Silt in a terminal (ADR 0007) still works and is presented as another way in. A feature for one agent should come with a plan for the others. Docs never name other products as comparisons, and user-facing docs (README, ROADMAP.md, `docs/landing.md`, `docs/guide/`, `docs/self-hosting.md`, SECURITY.md, CLI help) never link to or cite ADRs; ADRs belong in `docs/architecture.md`, `docs/contributing.md`, other ADRs and code comments. Live multiplayer comes last.
 
 - How it's built: docs/architecture.md (crate by crate, with the ADR behind each part)
 - How to work on it: docs/contributing.md (building, the gate, tests, dev loops, generated files)
