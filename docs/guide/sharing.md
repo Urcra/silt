@@ -40,7 +40,7 @@ Or use "Make a link" in the Share dialog.
 - **What it shows:** the thread as it goes on, or with `--frozen` as it is now.
 - **Ending it:** revoke a link from the Share dialog at any time. Making the thread private ends its links too.
 - **Turned off:** the org's admins can turn links off for the whole org.
-- **One artifact:** **Share › Read-only link…** on an open artifact makes a link to it alone, at the version you see or following new ones; nothing else of the thread shows. Its page runs sandboxed, as in Silt. To send an artifact without a server, **Share › Download as one HTML file** makes a file that opens in any browser ([ADR 0068](../adr/0068-artifacts.md)).
+- **One artifact:** **Share › Read-only link…** on an open artifact makes a link to it alone, at the version you see or following new ones; nothing else of the thread shows. Its page runs sandboxed, as in Silt. To send an artifact without a server, **Share › Download as one HTML file** makes a file that opens in any browser.
 - **Without the thread:** **Share › Publish to the server** (`silt thread publish <thread> <artifact>`) puts one version on the server for anyone with its link, even from a thread kept on your machine, where the org takes published artifacts ([What reaches the server](../self-hosting.md#what-reaches-the-server)).
 
 ## Projects
@@ -66,5 +66,3 @@ silt thread purge <thread>
 - **Deleting** moves one of your threads to the trash, on every device.
 - **`silt thread trash`** lists what's there, and **restoring** brings a thread back.
 - **Purging** removes a thread for good, keeping only what its forks build on. The server purges threads left in the trash after 30 days, unless its config says otherwise.
-
-The design is in [ADR 0013](../adr/0013-accounts-orgs-and-self-hosting.md), [ADR 0023](../adr/0023-projects.md), [ADR 0027](../adr/0027-read-only-links.md) and [ADR 0172](../adr/0172-a-server-is-one-org.md).

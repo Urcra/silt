@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-10-20
+- Amended by: [ADR 0228](0228-silt-is-a-control-plane-for-coding-agents.md): Silt is a control plane for coding agents
 - Amended by: [ADR 0038](0038-cloud-sessions.md): Recording Claude Code cloud sessions
 
 ## Context
