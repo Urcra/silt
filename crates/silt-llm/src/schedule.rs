@@ -43,6 +43,10 @@ impl Schedule {
         self.loaded.as_ref()
     }
 
+    pub fn loading(&self) -> Option<&ModelId> {
+        self.loading.as_ref()
+    }
+
     /// Whether a ticket is waiting behind a swap or a load.
     pub fn is_waiting(&self, ticket: Ticket) -> bool {
         self.waiting.iter().any(|(waiting, _)| *waiting == ticket)
