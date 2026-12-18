@@ -1,6 +1,16 @@
-import type { DictationEngine, Policy, Preset } from '../api'
+import { accountsOf, findAccount } from '../accounts'
+import type { AccountsView, DictationEngine, Policy, Preset } from '../api'
 import { PRESETS } from '../agentState'
-import { DICTATION_ENGINES, KNOWN_AGENTS, PRESET_LABELS } from '../rules'
+import {
+  DICTATION_ENGINES,
+  KNOWN_AGENTS,
+  PRESET_LABELS,
+  chipTicked,
+  entryName,
+  ruleChips,
+  splitEntry,
+  toggleChip,
+} from '../rules'
 import { Icon, cx } from '../ui'
 import { AgentMark } from './AgentMark'
 
@@ -123,11 +133,31 @@ export function CapText({ cap }: { cap: Preset | null | undefined }) {
   )
 }
 
-/** The agents a rule allows, by their marks; their names are in the tooltip and for a screen reader. */
-export function AgentMarks({ agents }: { agents: string[] | null | undefined }) {
+/**
+ * The agents a rule allows, by their marks; their names are in the tooltip and for a screen reader. Where it names
+ * accounts, or allows every account of an agent with several on this machine, each is a line with its name (ADR 0230).
+ */
+export function AgentMarks({ agents, accounts }: { agents: string[] | null | undefined; accounts?: AccountsView }) {
   if (!agents) return <>Any</>
   if (agents.length === 0) return <>None</>
-  const names = agents.map((key) => KNOWN_AGENTS.find((agent) => agent.key === key)?.name ?? key)
+  const several = (key: string) => accountsOf(accounts, key).length > 1
+  if (agents.some((entry) => splitEntry(entry).account !== undefined || several(entry)))
+    return (
+      <span className="flex flex-col gap-1">
+        {agents.map((entry) => {
+          const { agent, account } = splitEntry(entry)
+          const found = findAccount(accounts, agent, account)
+          const name = entryName(entry, () => found?.label)
+          return (
+            <span key={entry} className="inline-flex items-center gap-1.5">
+              <AgentMark agent={agent} colour={found?.colour} className="h-3.5 w-3.5" />
+              {account === undefined && several(agent) ? `${name} · every account` : name}
+            </span>
+          )
+        })}
+      </span>
+    )
+  const names = agents.map((entry) => entryName(entry))
   return (
     <span role="img" aria-label={names.join(', ')} title={names.join(', ')} className="inline-flex items-center gap-1.5">
       {agents.map((key) => (
@@ -137,48 +167,61 @@ export function AgentMarks({ agents }: { agents: string[] | null | undefined }) 
   )
 }
 
-/** Which of the agents Silt knows a rule allows, as chips with their marks to switch on and off. */
+export const EVERY_ACCOUNT_SAYS = 'With every account of an agent ticked, accounts you add to it later are allowed here too.'
+
+/**
+ * Which of the agents Silt knows a rule allows, as chips with their marks to switch on and off. An agent with several
+ * accounts on this machine has a chip for each (ADR 0230).
+ */
 export function AgentToggles({
   label,
   value,
   onChange,
   refused,
   disabled = false,
+  accounts,
 }: {
   /** Says what each chip allows, before the agent's name: `allows`, or `acme allows`. */
   label: string
   value: string[]
   onChange: (agents: string[]) => void
-  refused?: (key: string) => string | undefined
+  refused?: (key: string, account?: string) => string | undefined
   disabled?: boolean
+  accounts?: AccountsView
 }) {
   return (
     <span className="flex flex-wrap gap-1.5">
-      {KNOWN_AGENTS.map((agent) => {
-        const on = value.includes(agent.key)
-        const why = refused?.(agent.key)
-        return (
-          <button
-            key={agent.key}
-            type="button"
-            role="checkbox"
-            aria-checked={on}
-            aria-label={`${label} ${agent.name}`}
-            title={why}
-            disabled={disabled}
-            onClick={() => onChange(on ? value.filter((kept) => kept !== agent.key) : [...value, agent.key])}
-            className={cx(
-              'inline-flex h-7 items-center gap-1.5 rounded-sm border px-2 text-xs max-md:min-h-11',
-              on ? 'border-accent bg-accent-tint text-fg-1' : 'border-line text-fg-2 enabled:hover:bg-surface-2',
-              why && 'border-dashed text-fg-3',
-              disabled && 'cursor-default opacity-60',
-            )}
-          >
-            <AgentMark agent={agent.key} className={cx('h-3.5 w-3.5', why && 'opacity-50')} />
-            {agent.name}
-            {on && <Icon name="check" className="h-3 w-3 text-accent-fg" />}
-          </button>
-        )
+      {KNOWN_AGENTS.flatMap((agent) => {
+        const names = accountsOf(accounts, agent.key).map((account) => account.name)
+        return ruleChips(agent.key, names).map((chip) => {
+          const { account } = splitEntry(chip)
+          const found = findAccount(accounts, agent.key, account)
+          const on = chipTicked(value, chip)
+          const why = refused?.(agent.key, account)
+          return (
+            <button
+              key={chip}
+              type="button"
+              role="checkbox"
+              aria-checked={on}
+              aria-label={`${label} ${agent.name}${found ? ` · ${found.label}` : ''}`}
+              title={why}
+              disabled={disabled}
+              onClick={() => onChange(toggleChip(value, chip, names))}
+              className={cx(
+                'inline-flex h-7 items-center gap-1.5 rounded-sm border px-2 text-xs max-md:min-h-11',
+                on ? 'border-accent bg-accent-tint text-fg-1' : 'border-line text-fg-2 enabled:hover:bg-surface-2',
+                why && 'border-dashed text-fg-3',
+                disabled && 'cursor-default opacity-60',
+              )}
+            >
+              <AgentMark agent={agent.key} colour={found?.colour} className={cx('h-3.5 w-3.5', why && 'opacity-50')} />
+              {agent.name}
+              {found && <span className="text-fg-2">· {found.label}</span>}
+              {on && <Icon name="check" className="h-3 w-3 text-accent-fg" />}
+            </button>
+          )
+        })
       })}
     </span>
   )

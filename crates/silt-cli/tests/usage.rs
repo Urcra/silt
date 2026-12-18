@@ -124,7 +124,8 @@ fn each_agent_s_plan_usage_is_read_with_its_own_sign_in() {
         ]}},
     })
     .to_string();
-    let agy_home = laptop.agents.join("gemini/antigravity-cli");
+    // agy keeps its files in `~/.gemini`, whatever Gemini CLI's own home is.
+    let agy_home = laptop.agents.parent().expect("the machine's home").join(".gemini").join("antigravity-cli");
     fs::create_dir_all(&agy_home).expect("agy home");
     fs::write(agy_home.join("antigravity-oauth-token"), "{}").expect("agy sign-in");
     laptop.run(&["daemon", "stop"]);

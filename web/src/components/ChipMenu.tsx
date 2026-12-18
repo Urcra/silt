@@ -5,7 +5,7 @@ import { GHOST_CHIP } from './ChipSelect'
 export interface ChipChoice {
   id: string
   name: string
-  description?: string | null
+  description?: ReactNode
   /** Why it can't be picked here; it stays listed, greyed, with this under its name (ADR 0065). */
   refused?: string
   /** Before the name, such as the agent's mark. */
@@ -37,6 +37,7 @@ export function ChipMenu({
   action,
   extra,
   ghost = true,
+  wide = false,
   className,
 }: {
   /** What it picks, for a screen reader; also the trigger's name. */
@@ -56,6 +57,8 @@ export function ChipMenu({
   extra?: { after: string; node: ReactNode }
   /** Borderless until hovered, in the composer's row; else bordered, as in a form. */
   ghost?: boolean
+  /** For choices with longer names, such as an agent's accounts. */
+  wide?: boolean
   className?: string
 }) {
   return (
@@ -72,7 +75,7 @@ export function ChipMenu({
         'aria-expanded:bg-surface-2',
         className,
       )}
-      panelClassName="w-72 p-1"
+      panelClassName={cx(wide ? 'w-80' : 'w-72', 'p-1')}
     >
       {(close) => (
         <ChoiceList

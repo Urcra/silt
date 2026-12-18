@@ -1,0 +1,9 @@
+- **Agent accounts:** one agent signed in more than once, such as your own Antigravity and your employer's, each in a home of its own ([Workspaces](docs/guide/workspaces.md#agent-accounts), [ADR 0230](docs/adr/0230-agent-accounts.md)).
+  - `silt account add agy:acme --label Acme` adds one, Settings › Agent accounts lists them with their sign-in and plan usage, and says which agents you're already signed in to before you add any, and `silt <agent> --account acme` runs on one.
+  - Every workspace may use every account until its rules say otherwise: `silt workspace policy Work --agents agy:acme` allows Acme's alone, and `silt workspace account Work agy:acme` makes it Work's default.
+  - A thread records the account it ran on, resumes and forks on it, and shows it by its icon's colour. Asks, Auto's judge, plan usage, sign-in and Silt's sandbox each go by the account.
+  - A workspace's own `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` or `GEMINI_CLI_HOME` becomes an account in the same folder, its default there, when the daemon first starts with this.
+  - An account can sign in with a model API key, from the keyring or a command, which also gives OpenCode accounts; Settings signs an account in from its row without a thread; each account keeps its own models and effort levels; Copilot's plan usage reads each account's own GitHub sign-in.
+  - An Antigravity account keeps its sign-in in a file in its own home, rather than the OS keyring's one entry every account would share, as on Windows. A Copilot account starts only once it's signed in as itself, as one that isn't would run on your own sign-in.
+  - Antigravity and Gemini CLI find their sessions in a workspace's or an account's home, as the other agents did.
+  - **This changes the sync protocol (version 36): update every machine and the server together.**

@@ -50,7 +50,9 @@ pub mod view;
 /// 34: multi-repo projects, whose threads hold a member's commits in
 /// `GitOp::MemberGenesis`, `MemberCommitted` and `MemberBundle` (ADR 0225).
 /// 35: key-value labels on a thread (`ConvOp::Label`, ADR 0221).
-pub const PROTOCOL: u32 = 35;
+/// 36: the agent account a session runs on (`ConvOp::SessionAccount`,
+/// ADR 0230).
+pub const PROTOCOL: u32 = 36;
 pub const PROTOCOL_HEADER: &str = "silt-protocol";
 pub const GENERATION_HEADER: &str = "silt-generation";
 /// The server's version of its threads, sent with each listing: a listing

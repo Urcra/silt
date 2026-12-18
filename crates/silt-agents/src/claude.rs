@@ -346,6 +346,10 @@ impl Agent for ClaudeCode {
         }
     }
 
+    fn account_env(&self, home: &Path) -> Vec<(&'static str, PathBuf)> {
+        vec![("CLAUDE_CONFIG_DIR", home.to_owned())]
+    }
+
     fn id(&self) -> &'static str {
         AGENT
     }
@@ -940,6 +944,10 @@ fn take_string(block: &mut serde_json::Map<String, Value>, key: &str) -> String 
 pub struct HookInput {
     pub session_id: String,
     pub hook_event_name: String,
+    /// The account the run is on, as `silt hook` read it from the run's
+    /// environment, Silt's own and not the agent's (ADR 0230).
+    #[serde(default)]
+    pub silt_account: Option<String>,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     #[serde(default)]

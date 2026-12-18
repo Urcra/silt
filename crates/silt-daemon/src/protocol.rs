@@ -99,6 +99,7 @@ impl Request {
                 | Request::Projects
                 | Request::Workspaces
                 | Request::Credentials
+                | Request::Accounts
                 | Request::VoiceSettings
                 | Request::DictationPlan { take: false, .. }
                 | Request::Graph { .. }
@@ -1540,6 +1541,10 @@ pub enum Request {
         thread: Option<String>,
         #[serde(default)]
         refresh: bool,
+        /// The account whose plan to read (ADR 0230); the thread's, else
+        /// the one its folder's workspace starts the agent on.
+        #[serde(default)]
+        account: Option<String>,
     },
     /// Aggregated token usage and estimated API costs across threads (ADR 0223).
     UsageOverview {
@@ -1800,10 +1805,43 @@ pub enum Request {
         cwd: Option<PathBuf>,
         agent: String,
         args: Vec<String>,
+        /// The account it runs on (ADR 0230); its session's for a resume,
+        /// else picked by the workspace's rules and defaults.
+        #[serde(default)]
+        account: Option<String>,
     },
     /// Replaces the workspaces with these, as `workspaces.json` keeps them.
     SetWorkspaces {
         workspaces: silt_workspace::Workspaces,
+    },
+    /// The agent accounts on this machine, with where each is used and
+    /// whether it's signed in (ADR 0230).
+    Accounts,
+    /// Replaces the accounts with these, as `accounts.json` keeps them.
+    SetAccounts {
+        accounts: silt_workspace::Accounts,
+    },
+    /// Keeps `secret` in the keyring as account `account`'s key (`agy:acme`),
+    /// or forgets it.
+    SetAccountKey {
+        account: String,
+        secret: Option<String>,
+    },
+    /// Opens a sign-in for account `account` (`agy:acme`) without a thread:
+    /// with `method`, runs it; else offers the ways to sign in, or runs the
+    /// only one.
+    AccountSignIn {
+        account: String,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    /// Types a code from the sign-in's page into account `account`'s sign-in.
+    AccountSignInCode {
+        account: String,
+        code: String,
+    },
+    AccountSignInCancel {
+        account: String,
     },
     /// Puts the project `repo` in a workspace, or back under the match rules
     /// with none.
@@ -3781,6 +3819,10 @@ pub struct StartOptions {
     /// Key-value labels recorded for a new thread immediately via `ConvOp::Label` (ADR 0221).
     #[serde(default)]
     pub labels: Vec<(String, String)>,
+    /// The account the agent runs on (ADR 0230); its thread's session's for
+    /// a thread, else picked by the workspace's rules and defaults.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Machine-readable snapshot of a thread's agent and settled state (ADR 0220).
@@ -3979,6 +4021,10 @@ pub struct AskView {
     pub asked: String,
     pub agent: String,
     pub agent_name: String,
+    /// The account it runs on, where it's another than its agent's
+    /// `default` (ADR 0230).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: AskMode,
@@ -4000,12 +4046,73 @@ pub struct AskView {
 /// An agent another may ask, with what it offers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Askable {
+    /// What `silt_ask` names it by: its registry id, or `agy:acme` for one
+    /// of an agent's accounts where the rules allow more than one (ADR 0230).
     pub id: String,
     pub name: String,
+    /// The account it runs on, where it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Whether that account is signed in here, where Silt can tell; one
+    /// that isn't is refused when asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<bool>,
     pub models: Vec<AgentChoiceItem>,
     pub model: Option<String>,
     pub efforts: Vec<AgentChoiceItem>,
     pub effort: Option<String>,
+}
+
+/// The agent accounts on this machine (ADR 0230): each agent's that has
+/// more than its `default`, and the `default`s beside them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AccountsView {
+    pub accounts: Vec<AccountView>,
+    /// The `default` of each agent with no other account, kept out of
+    /// `accounts` so pickers offer it as the agent alone, and listed so
+    /// Settings can say whether it's signed in.
+    #[serde(default)]
+    pub only_default: Vec<AccountView>,
+    /// The agents an account can be added for, by rules key, with their
+    /// names.
+    pub agents: Vec<(String, String)>,
+    /// Those of them whose accounts can only sign in with a key.
+    pub key_only: Vec<String>,
+    /// Why `accounts.json` can't be read, when it can't.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AccountView {
+    /// Its agent, by rules key, and the agent's name.
+    pub agent: String,
+    pub agent_name: String,
+    pub name: String,
+    pub label: String,
+    pub colour: Option<silt_workspace::Colour>,
+    /// Its home here; for a `default`, wherever the agent's own variables
+    /// point.
+    pub home: String,
+    /// Whether Silt keeps its home, under its data.
+    pub managed: bool,
+    /// Whether it's signed in, where Silt can tell.
+    pub signed_in: Option<bool>,
+    /// Whether its agent's accounts keep their sign-ins apart: `yes`,
+    /// `unchecked` or `no`.
+    pub apart: String,
+    /// The workspaces it's the default in, and those whose rules refuse it.
+    pub default_in: Vec<String>,
+    pub refused_in: Vec<String>,
+    /// Where its key is, for one that signs in with a key: `keyring` or
+    /// `command`.
+    pub api_key: Option<String>,
+    /// The sign-in open for it, run without a thread.
+    pub sign_in: Option<silt_proto::SignInAsked>,
+    /// It as `accounts.json` keeps it, to send back whole; none for a
+    /// `default`. It holds no secret: a key in the keyring stays there.
+    pub stored: Option<silt_workspace::Account>,
 }
 
 /// The workspaces on this machine (ADR 0065).
@@ -4248,6 +4355,18 @@ pub struct AgentChoice {
     /// The commands it offered when it last ran here.
     #[serde(default)]
     pub commands: Vec<AgentCommand>,
+    /// What each of its accounts other than its `default` offered when it
+    /// last ran here, by account (ADR 0230).
+    #[serde(default)]
+    pub accounts: std::collections::BTreeMap<String, AccountOffer>,
+}
+
+/// An account's modes and settings, as it last listed them here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AccountOffer {
+    pub modes: Option<AgentModes>,
+    pub settings: Vec<AgentSetting>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4821,6 +4940,14 @@ mod tests {
             BackendView::decl(&config),
             WorkspaceProject::decl(&config),
             silt_workspace::Workspace::decl(&config),
+            AccountsView::decl(&config),
+            AccountOffer::decl(&config),
+            AccountView::decl(&config),
+            silt_workspace::Account::decl(&config),
+            silt_workspace::Accounts::decl(&config),
+            silt_workspace::Colour::decl(&config),
+            silt_workspace::AccountName::decl(&config),
+            silt_workspace::ApiKey::decl(&config),
             silt_workspace::FolderRule::decl(&config),
             silt_workspace::PluginPolicy::decl(&config),
             silt_workspace::AskPolicy::decl(&config),
