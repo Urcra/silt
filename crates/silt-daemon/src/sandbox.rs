@@ -226,6 +226,14 @@ impl Run<'_> {
 
 /// Writes the run's plan and works out how to start it sandboxed.
 pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
+    prepare_plan(run, false)
+}
+
+pub(crate) fn prepare_local_mcp(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
+    prepare_plan(run, true)
+}
+
+fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool) -> Result<Sandboxed, CoreError> {
     let lookup = |name: &str| {
         run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
     };
@@ -320,20 +328,27 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         for dir in state.hide.iter().chain(&state.own) {
             std::fs::create_dir_all(dir)?;
         }
-        for (index, file) in state.fresh.iter().enumerate() {
-            let own = run.scratch.join(format!("fresh-{index}"));
-            std::fs::write(&own, "")?;
-            paths.fresh.push((file.clone(), own));
-        }
-        for (index, file) in state.copied.iter().enumerate().filter(|(_, file)| file.is_file()) {
-            let own = run.scratch.join(format!("copy-{index}"));
-            std::fs::copy(file, &own)?;
-            paths.fresh.push((file.clone(), own));
+        if run.seatbelt() {
+            // Seatbelt can't mount a scratch file over the person's file.
+            paths.hide.extend(state.fresh);
+            paths.pin_config.extend(state.copied);
+        } else {
+            for (index, file) in state.fresh.iter().enumerate() {
+                let own = run.scratch.join(format!("fresh-{index}"));
+                std::fs::write(&own, "")?;
+                paths.fresh.push((file.clone(), own));
+            }
+            for (index, file) in state.copied.iter().enumerate().filter(|(_, file)| file.is_file()) {
+                let own = run.scratch.join(format!("copy-{index}"));
+                std::fs::copy(file, &own)?;
+                paths.fresh.push((file.clone(), own));
+            }
         }
         paths.other_projects = state.hide;
         paths.own_project = state.own;
     }
     let mut plan = silt_workspace::plan(&paths, run.reach);
+    plan.restrict_seatbelt_reads = restrict_seatbelt_reads && run.seatbelt();
     refused.extend(plan.handed_refused.iter().cloned());
     // What plugins keep for the thread and show its agents, read-only, at
     // `/silt/<plugin>`, such as GitHub's mirrors (ADR 0104). Seatbelt can't
@@ -745,14 +760,20 @@ fn trust(
 /// a private folder of this user's under the temporary directory.
 #[cfg(unix)]
 pub(crate) fn short_socket(scratch: &Path, name: &str) -> std::io::Result<PathBuf> {
+    const LIMIT: usize = 100;
     let path = scratch.join(name);
-    if path.as_os_str().len() <= 100 {
+    if path.as_os_str().len() <= LIMIT {
         return Ok(path);
     }
-    let dir = std::env::temp_dir().join(format!("silt-{}", silt_os::uid()));
-    silt_os::create_private_dir(&dir)?;
     let id = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
-    Ok(dir.join(format!("{}-{name}", &id[..16])))
+    let folder = format!("silt-{}", silt_os::uid());
+    let name = format!("{}.sock", &id[..16]);
+    let mut dir = std::env::temp_dir().join(&folder);
+    if dir.join(&name).as_os_str().len() > LIMIT {
+        dir = Path::new("/tmp").join(folder);
+    }
+    silt_os::make_private_dir(&dir)?;
+    Ok(dir.join(name))
 }
 
 #[cfg(unix)]

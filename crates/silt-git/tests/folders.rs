@@ -143,7 +143,7 @@ fn a_git_directory_naming_another_folder_is_not_taken() {
     let folders = silt_os::canonicalize(&world.folders).expect("canonical");
     let taken = folder_git_dir(&folders, &world.folder);
     git(&folders, &["init", "-q", "--bare", taken.to_str().expect("utf-8")]);
-    git(&taken, &["config", "silt.folder", "/somewhere/else"]);
+    git(&taken, &["--git-dir=.", "config", "silt.folder", "/somewhere/else"]);
     assert!(Repo::discover_in(&world.folder, &folders).is_err());
     assert!(matches!(Repo::init_folder(&world.folder, &folders), Err(GitError::FolderRefused { .. })));
 }

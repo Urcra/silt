@@ -1,0 +1,1 @@
+- On macOS, sandboxed Claude Code runs can no longer write your personal `.claude.json` or read or write your personal prompt history.

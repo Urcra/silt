@@ -93,7 +93,7 @@ The first gate in a fresh clone or worktree builds everything, the `perf` profil
   - **Setup:** `common/mod.rs` gives each machine its own `SILT_HOME` and `CLAUDE_CONFIG_DIR`, with a real server between them.
   - **Agents:** `silt-fake-agent`'s `silt-fake-<agent>` programs stand in for each agent CLI and write that agent's own session format; `common::fake_agent` finds them.
 - **`silt-fake-agent`** is a scripted ACP agent. The `FAKE_*` environment variables tell it what to say and edit.
-- **End-to-end** (`pnpm -C web e2e`, needs `target/debug/silt`) runs Playwright against real daemons and servers. The screen references draw the mocks ([What the web UI mocks](ui-mocks.md)), so build the UI with `VITE_SILT_MOCKS=on pnpm -C web build` first, as the gate does. Each fixture script under `web/e2e` sets up its own temporary `SILT_HOME`s:
+- **End-to-end** (`pnpm -C web exec playwright test --project=e2e`, needs `target/debug/silt`) runs Playwright against real daemons and servers. The screen references draw the mocks ([What the web UI mocks](ui-mocks.md)), so build the UI with `VITE_SILT_MOCKS=on pnpm -C web build` first, as the gate does. On macOS the browser interactions still run, but screenshot comparisons use Linux CI, and the tests that start a virtual desktop or build a plugin in bubblewrap do not run. Each fixture script under `web/e2e` sets up its own temporary `SILT_HOME`s:
   - `fixture.sh`: a thread recorded with `fake-claude.sh`, a fork of it and a merge request;
   - `live-fixture.sh`: a server and two people;
   - `workspaces-fixture.sh`: two servers;

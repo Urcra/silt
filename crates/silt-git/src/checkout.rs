@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use silt_types::GitOid;
 
-use crate::{GitError, Repo, run_git};
+use crate::{GitError, Repo, run_git, run_git_dir};
 
 /// Set in a managed checkout's git config as the last step of making it.
 pub(crate) const READY_KEY: &str = "silt.ready";
@@ -46,7 +46,7 @@ impl Repo {
         // may hold someone's work: checkouts made before the ready mark
         // existed get it rather than being cleared.
         if git_dir.exists() && has_files(&path) {
-            run_git(&git_dir, &["config", READY_KEY, "true"], None)?;
+            run_git_dir(&git_dir, &["config", READY_KEY, "true"])?;
             return Ok(ManagedCheckout { path, git_dir });
         }
         for leftover in [&git_dir, &path] {
@@ -67,13 +67,13 @@ impl Repo {
         if common_dir.join("shallow").exists() {
             fs::copy(common_dir.join("shallow"), git_dir.join("shallow"))?;
         }
-        let config = |key: &str, value: &str| run_git(&git_dir, &["config", key, value], None);
+        let config = |key: &str, value: &str| run_git_dir(&git_dir, &["config", key, value]);
         config("core.alternateRefsCommand", ": \"$@\"")?;
         config("core.worktree", &path.to_string_lossy())?;
         if let Some(origin) = self.remote_url("origin")? {
-            run_git(&git_dir, &["remote", "add", "origin", &origin], None)?;
+            run_git_dir(&git_dir, &["remote", "add", "origin", &origin])?;
         }
-        run_git(&git_dir, &["remote", "add", "local", &common_dir.to_string_lossy()], None)?;
+        run_git_dir(&git_dir, &["remote", "add", "local", &common_dir.to_string_lossy()])?;
         config("remote.local.receivepack", "git -c receive.denyCurrentBranch=updateInstead receive-pack")?;
         let base = base.to_string();
         run_git(&path, &["update-ref", "--no-deref", "HEAD", &base], None)?;
@@ -85,7 +85,7 @@ impl Repo {
     /// Whether the managed checkout `id` was made to the end.
     pub fn managed_checkout_ready(&self, id: &str) -> bool {
         let git_dir = self.managed_git_dir(id);
-        git_dir.exists() && run_git(&git_dir, &["config", "--get", READY_KEY], None).is_ok()
+        git_dir.exists() && run_git_dir(&git_dir, &["config", "--get", READY_KEY]).is_ok()
     }
 
     pub fn managed_git_dir(&self, id: &str) -> PathBuf {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::{GitError, Repo, chat_root, run_git};
+use crate::{GitError, Repo, chat_root, run_git, run_git_dir};
 
 /// The folder a git directory of [`folders_dir`] records, in its own config.
 pub(crate) const FOLDER_KEY: &str = "silt.folder";
@@ -119,12 +119,12 @@ impl Repo {
         let folder_text = folder.to_string_lossy();
         run_git(dir, &["init", "--quiet", "--bare", "--initial-branch=main", "."], None)?;
         for (key, value) in [("core.bare", "false"), ("core.worktree", &*folder_text), (FOLDER_KEY, &*folder_text)] {
-            run_git(dir, &["config", key, value], None)?;
+            run_git_dir(dir, &["config", key, value])?;
         }
         fs::create_dir_all(dir.join("info"))?;
         fs::write(dir.join("info").join("exclude"), EXCLUDES)?;
-        let commit = chat_root(dir)?;
-        run_git(dir, &["update-ref", "refs/heads/main", &commit.to_string()], None)?;
+        let commit = chat_root(&folder, Some(dir))?;
+        run_git_dir(dir, &["update-ref", "refs/heads/main", &commit.to_string()])?;
         fs::rename(making.keep(), &git_dir)?;
         Self::open_folder(&git_dir, &folder)
             .ok_or(GitError::FolderRefused { path: folder, why: "its git directory couldn't be opened once made" })
@@ -156,7 +156,7 @@ impl Repo {
         if self.repo.find_commit(crate::object_id(first)).is_ok() {
             return;
         }
-        if let Err(error) = chat_root(&self.root) {
+        if let Err(error) = chat_root(&self.root, None) {
             tracing::warn!(%error, root = %self.root.display(), "could not carry a folder's first commit into its repository");
         }
     }

@@ -274,7 +274,7 @@ test("a workspace's sandbox reach and its plugins are set in its settings, and a
   await expect(reach.getByLabel('The GPU')).toBeDisabled()
   await sandbox.check()
   const isolation = reach.getByRole('radiogroup', { name: 'Isolation' })
-  await expect(isolation.getByRole('radio', { name: /bubblewrap/ })).toBeChecked()
+  await expect(isolation.getByRole('radio', { name: process.platform === 'darwin' ? /Seatbelt/i : /bubblewrap/ })).toBeChecked()
   await expect(isolation.getByRole('radio', { name: /Virtual machine/ })).toBeDisabled()
   await expect(reach.getByRole('radio', { name: /Full internet/ })).toBeChecked()
   await reach.getByRole('radio', { name: /No network/ }).check()
@@ -399,6 +399,7 @@ test("Settings › Plugins lists the plugins here, and a plugin's page sets what
 test('a plugin from git says when a newer version is out, asks for what it adds, and shows its calls (ADR 0104)', async ({
   page,
 }) => {
+  test.skip(process.platform !== 'linux', 'Building downloaded plugins requires Linux bubblewrap.')
   // Two builds of a third party's plugin, each offline in a sandbox.
   test.setTimeout(240_000)
   const repository = join(fixture.dir, 'probe-repo')
@@ -436,7 +437,9 @@ test('a plugin from git says when a newer version is out, asks for what it adds,
 /** Whether this machine can make Silt's sandbox, which Folders gives folders into. */
 function sandboxed(): boolean {
   try {
-    execFileSync('bwrap', ['--ro-bind', '/', '/', 'true'])
+    if (process.platform === 'darwin')
+      execFileSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'])
+    else execFileSync('bwrap', ['--ro-bind', '/', '/', 'true'])
     return true
   } catch {
     return false
