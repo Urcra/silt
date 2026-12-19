@@ -148,3 +148,12 @@ test('Shift+Tab leaves a suggestion where it is', () => {
   expect(box()).toHaveValue('')
   expect(document.getElementById('prompt-suggestion')).toHaveTextContent('Add a test for it')
 })
+
+test('prompt and suggestion share the touch field size so they stay aligned without zooming on iOS', () => {
+  render(<Draft initial="" suggestion="Add a test for it" />)
+  const suggestion = document.getElementById('prompt-suggestion')
+  expect(box()).toHaveClass('pointer-coarse:text-field')
+  expect(box()).not.toHaveClass('max-md:text-base')
+  expect(suggestion).toHaveClass('pointer-coarse:text-field')
+  expect(suggestion).not.toHaveClass('max-md:text-base')
+})
