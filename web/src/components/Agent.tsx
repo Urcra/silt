@@ -448,7 +448,7 @@ export function SignInCard({
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
         {account?.title ?? agent} needs you to sign in
       </span>
-      {!running && asked.methods.some((m) => m.id === 'silt-copilot-session') ? (
+      {!running && thread !== undefined && asked.methods.some((m) => m.id === 'silt-copilot-session') ? (
         <CopilotChoices key={thread} thread={thread} saved={asked.methods.some((m) => m.id === 'silt-copilot-saved')} />
       ) : !running ? (
         <>
