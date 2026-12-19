@@ -4383,6 +4383,7 @@ mod tests {
                 handle: None,
                 queued: Vec::new(),
                 local_model: None,
+                account: silt_workspace::AccountName::default_account(),
                 session: None,
                 load: None,
                 primer: None,
