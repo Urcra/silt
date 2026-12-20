@@ -106,7 +106,7 @@ fn check_restored(home: &Path, root: &Path, cwd: &Path, parent: &Path, child: &P
     assert_eq!(link, PARENT, "the child now belongs to the restored parent");
     assert_eq!(child_rows[2]["payload"]["cwd"], cwd.to_string_lossy().as_ref());
     assert_eq!(answers(agent, parent), ["The parent delegated the lexer check."]);
-    assert_eq!(answers(agent, child), [format!("{CHILD_ANSWER}{}.", root.join("src/answer.rs").display())]);
+    assert_eq!(answers(agent, child), [format!("{CHILD_ANSWER}{}.", root.join("src").join("answer.rs").display())]);
     let listed = codex::on_disk_in(home);
     assert_eq!(listed.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(), [PARENT], "children are not roots");
     assert_eq!(listed[0].transcript, parent);
