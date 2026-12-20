@@ -151,11 +151,20 @@ test('text and layout set in Settings reach the page, are kept, and reset (ADR 0
   const section = page.getByRole('region', { name: 'Text and layout' })
   const variable = (name: string) =>
     page.evaluate((name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim(), name)
+  const save = async (control: ReturnType<typeof section.getByRole>) => {
+    const [response] = await Promise.all([
+      page.waitForResponse(
+        (response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === '/api/appearance',
+      ),
+      control.click(),
+    ])
+    expect(response.ok()).toBe(true)
+  }
   try {
-    await section.getByRole('button', { name: 'bigger conversation text' }).click()
-    await section.getByRole('button', { name: 'smaller code text' }).click()
-    await section.getByRole('radiogroup', { name: 'density' }).getByRole('radio', { name: 'Compact' }).click()
-    await section.getByRole('radiogroup', { name: 'reduce motion' }).getByRole('radio', { name: 'Always' }).click()
+    await save(section.getByRole('button', { name: 'bigger conversation text' }))
+    await save(section.getByRole('button', { name: 'smaller code text' }))
+    await save(section.getByRole('radiogroup', { name: 'density' }).getByRole('radio', { name: 'Compact' }))
+    await save(section.getByRole('radiogroup', { name: 'reduce motion' }).getByRole('radio', { name: 'Always' }))
     await expect.poll(() => variable('--chat-size')).toBe('14px')
     await expect.poll(() => variable('--code-size')).toBe('11px')
     await expect.poll(() => variable('--row')).toBe('26px')
@@ -168,9 +177,9 @@ test('text and layout set in Settings reach the page, are kept, and reset (ADR 0
     await expect(reply).toHaveCSS('font-size', '14px')
     await open(page, '/settings/text')
     await expect(section.locator('[data-modified]')).toHaveCount(4)
-    await section.getByRole('button', { name: 'reset conversation text' }).click()
+    await save(section.getByRole('button', { name: 'reset conversation text' }))
     await expect.poll(() => variable('--chat-size')).toBe('13px')
-    await section.getByRole('button', { name: 'Reset all' }).click()
+    await save(section.getByRole('button', { name: 'Reset all' }))
     await expect(section.locator('[data-modified]')).toHaveCount(0)
     await expect.poll(() => variable('--code-size')).toBe('12px')
     await expect(page.locator('html')).not.toHaveAttribute('data-motion', 'reduced')

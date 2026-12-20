@@ -290,6 +290,9 @@ pub struct SandboxPlan {
     /// no network of its own to relay it into, as on macOS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_port: Option<u16>,
+    /// On macOS, deny reads outside the system and the plan's mounts.
+    #[serde(default)]
+    pub restrict_seatbelt_reads: bool,
     /// Why each handed credential the sandbox doesn't get was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_refused: Vec<String>,
@@ -521,6 +524,7 @@ pub fn plan(paths: &RunPaths, reach: &Reach) -> SandboxPlan {
         relays: Vec::new(),
         sockets: paths.run_socket.iter().cloned().collect(),
         gateway_port: None,
+        restrict_seatbelt_reads: false,
         handed_refused,
     }
 }

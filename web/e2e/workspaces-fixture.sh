@@ -5,6 +5,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 silt="$root/target/debug/silt"
 work=$(mktemp -d /tmp/silt-workspaces-XXXXXX)
+work=$(cd "$work" && pwd -P)
 # A failure partway leaves nothing running or on disk.
 trap 'status=$?; [ "$status" -eq 0 ] || "$root/web/e2e/abandon.sh" "$work" "$silt"; exit "$status"' EXIT
 free_port() {
@@ -48,7 +49,7 @@ export CLAUDE_CONFIG_DIR="$work/ada/claude"
 # system cargo that isn't rustup's, as Arch's, doesn't take `cargo +<toolchain>`.
 toolchain=$(dirname "$(command -v rustup || command -v cargo)")
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-PATH=$toolchain:$(printf '%s' "$PATH" | tr ':' '\n' | grep -v "^$HOME/" | paste -sd:)
+PATH=$toolchain:$(getconf PATH)
 export HOME="$work/ada/home"
 unset CODEX_HOME GEMINI_CLI_HOME COPILOT_HOME XDG_DATA_HOME XDG_CONFIG_HOME
 mkdir -p "$HOME"

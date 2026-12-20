@@ -226,6 +226,18 @@ impl Run<'_> {
 
 /// Writes the run's plan and works out how to start it sandboxed.
 pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
+    prepare_plan(run, false, None)
+}
+
+pub(crate) fn prepare_agent(run: &Run<'_>, copilot: Option<&str>) -> Result<Sandboxed, CoreError> {
+    prepare_plan(run, false, copilot)
+}
+
+pub(crate) fn prepare_local_mcp(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
+    prepare_plan(run, true, None)
+}
+
+fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool, copilot: Option<&str>) -> Result<Sandboxed, CoreError> {
     let lookup = |name: &str| {
         run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
     };
@@ -320,20 +332,27 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         for dir in state.hide.iter().chain(&state.own) {
             std::fs::create_dir_all(dir)?;
         }
-        for (index, file) in state.fresh.iter().enumerate() {
-            let own = run.scratch.join(format!("fresh-{index}"));
-            std::fs::write(&own, "")?;
-            paths.fresh.push((file.clone(), own));
-        }
-        for (index, file) in state.copied.iter().enumerate().filter(|(_, file)| file.is_file()) {
-            let own = run.scratch.join(format!("copy-{index}"));
-            std::fs::copy(file, &own)?;
-            paths.fresh.push((file.clone(), own));
+        if run.seatbelt() {
+            // Seatbelt can't mount a scratch file over the person's file.
+            paths.hide.extend(state.fresh);
+            paths.pin_config.extend(state.copied);
+        } else {
+            for (index, file) in state.fresh.iter().enumerate() {
+                let own = run.scratch.join(format!("fresh-{index}"));
+                std::fs::write(&own, "")?;
+                paths.fresh.push((file.clone(), own));
+            }
+            for (index, file) in state.copied.iter().enumerate().filter(|(_, file)| file.is_file()) {
+                let own = run.scratch.join(format!("copy-{index}"));
+                std::fs::copy(file, &own)?;
+                paths.fresh.push((file.clone(), own));
+            }
         }
         paths.other_projects = state.hide;
         paths.own_project = state.own;
     }
     let mut plan = silt_workspace::plan(&paths, run.reach);
+    plan.restrict_seatbelt_reads = restrict_seatbelt_reads && run.seatbelt();
     refused.extend(plan.handed_refused.iter().cloned());
     // What plugins keep for the thread and show its agents, read-only, at
     // `/silt/<plugin>`, such as GitHub's mirrors (ADR 0104). Seatbelt can't
@@ -353,7 +372,7 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
             });
         }
     }
-    let Relays { outside, env: mut extra_env, mut missing } = relays(run, &mut plan)?;
+    let Relays { outside, env: mut extra_env, mut missing } = relays(run, &mut plan, copilot)?;
     missing.extend(handed_missing);
     extra_env.extend(devices(run, &mut plan));
     if let Some(own) = &own_config {
@@ -364,6 +383,10 @@ pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
         let tmp = run.scratch.join("tmp");
         std::fs::create_dir_all(&tmp)?;
         extra_env.push(("TMPDIR".to_owned(), tmp.to_string_lossy().into_owned()));
+        if run.agent.is_some_and(|agent| agent.id() == silt_agents::copilot::AGENT) {
+            // Copilot unpacks its runtime before ACP starts, independently of COPILOT_HOME.
+            extra_env.push(("COPILOT_CACHE_HOME".into(), run.scratch.join("copilot-cache").to_string_lossy().into_owned()));
+        }
     }
     let plan_path = run.scratch.join("sandbox.json");
     // What `silt sandbox-run` reads to make the sandbox, read-only inside it;
@@ -525,7 +548,7 @@ struct Relays {
 /// The relays the run's rules give it: to the gateway, and to the ports its
 /// workspace hands it.
 #[cfg(unix)]
-fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relays, CoreError> {
+fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan, copilot: Option<&str>) -> Result<Relays, CoreError> {
     let mut relays = Relays::default();
     // Where GitHub's plugin is on, GitHub is reached through it alone.
     let github = crate::plugins::wasm::github_on(run.data_dir, run.workspace);
@@ -542,8 +565,13 @@ fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relay
         let set = |name: &str| {
             run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
         };
-        let stored = keyring_keys(run.agent, &set);
+        let stored = if copilot.is_some() { Vec::new() } else { keyring_keys(run.agent, &set) };
         let (model_credentials, model_placeholders) = model_keys(run.agent, &|name| {
+            if name == "COPILOT_GITHUB_TOKEN"
+                && let Some(token) = copilot
+            {
+                return Some(token.to_owned());
+            }
             set(name).or_else(|| stored.iter().find(|(variable, _)| *variable == name).map(|(_, key)| key.clone()))
         });
         credentials.extend(model_credentials);
@@ -614,7 +642,7 @@ fn relays(run: &Run<'_>, plan: &mut silt_workspace::SandboxPlan) -> Result<Relay
 }
 
 #[cfg(not(unix))]
-fn relays(_run: &Run<'_>, _plan: &mut silt_workspace::SandboxPlan) -> Result<Relays, CoreError> {
+fn relays(_run: &Run<'_>, _plan: &mut silt_workspace::SandboxPlan, _copilot: Option<&str>) -> Result<Relays, CoreError> {
     Ok(Relays::default())
 }
 
@@ -748,14 +776,20 @@ fn trust(
 /// a private folder of this user's under the temporary directory.
 #[cfg(unix)]
 pub(crate) fn short_socket(scratch: &Path, name: &str) -> std::io::Result<PathBuf> {
+    const LIMIT: usize = 100;
     let path = scratch.join(name);
-    if path.as_os_str().len() <= 100 {
+    if path.as_os_str().len() <= LIMIT {
         return Ok(path);
     }
-    let dir = std::env::temp_dir().join(format!("silt-{}", silt_os::uid()));
-    silt_os::create_private_dir(&dir)?;
     let id = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
-    Ok(dir.join(format!("{}-{name}", &id[..16])))
+    let folder = format!("silt-{}", silt_os::uid());
+    let name = format!("{}.sock", &id[..16]);
+    let mut dir = std::env::temp_dir().join(&folder);
+    if dir.join(&name).as_os_str().len() > LIMIT {
+        dir = Path::new("/tmp").join(folder);
+    }
+    silt_os::make_private_dir(&dir)?;
+    Ok(dir.join(name))
 }
 
 #[cfg(unix)]
@@ -1370,6 +1404,42 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn copilot_session_token_is_not_in_the_seatbelt_plan_or_agent_environment() {
+        let data = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let reach = Reach::of(&silt_workspace::Policy { backend: Some(silt_workspace::Backend::Seatbelt), ..Default::default() });
+        let scratch = data.path().join("runs/session");
+        let run = Run {
+            data_dir: data.path(),
+            thread: "t1",
+            agent: Some(&silt_agents::copilot::Copilot),
+            checkout: checkout.path(),
+            workspace: "work",
+            scratch: &scratch,
+            reach: &reach,
+            token: "t",
+            env: vec![],
+            read_only: vec![],
+            given: vec![("COPILOT_CACHE_HOME".into(), "/outside".into())],
+            gateway_credentials: None,
+            relayed: vec![],
+        };
+        let secret = "github_pat_synthetic";
+        let sandbox = prepare_agent(&run, Some(secret)).unwrap();
+        let cache = scratch.join("copilot-cache");
+        let caches: Vec<_> =
+            sandbox.env.iter().filter(|(name, _)| name == "COPILOT_CACHE_HOME").map(|(_, v)| Path::new(v)).collect();
+        assert_eq!(caches, [cache.as_path()]);
+        let plan: silt_workspace::SandboxPlan =
+            serde_json::from_slice(&std::fs::read(scratch.join("sandbox.json")).unwrap()).unwrap();
+        assert_eq!(plan.sees(&cache.join("pkg/darwin-arm64")), Some(true));
+        assert!(sandbox.env.iter().all(|(_, value)| !value.contains(secret)));
+        assert!(sandbox.env.iter().any(|(name, value)| name == "COPILOT_GITHUB_TOKEN" && value == placeholder(run.agent)));
+        assert!(!std::fs::read_to_string(scratch.join("sandbox.json")).unwrap().contains(secret));
+        assert!(matches!(sandbox.outside.as_slice(), [Outside::GatewayTcp { .. }]));
+    }
+
     #[test]
     fn under_seatbelt_the_gateway_is_on_the_loopback_behind_a_password() {
         let data = tempfile::tempdir().unwrap();

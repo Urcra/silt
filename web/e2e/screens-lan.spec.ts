@@ -1,7 +1,7 @@
 // Phones on the local network, with no server (ADR 0112): turning it on, the certificate step, pairing a phone
 // that the person allows here, and the phone's own pages, each kept as a screen reference.
 
-import { createServer } from 'node:net'
+import { type Server, createServer } from 'node:net'
 import { type Browser, type Page, chromium, expect, test } from '@playwright/test'
 import { type Fixture, SILT, runFixture, teardown } from './fixture'
 
@@ -11,36 +11,52 @@ let world: Fixture
 let port: number
 let phoneBrowser: Browser
 
-/** A free port with a free one after it: the listener's and the certificate page's. */
-async function freePorts(): Promise<number> {
+/** Holds the LAN ports until the fixture's daemon has chosen its own port. */
+async function reservePorts(): Promise<{ port: number; release: () => Promise<void> }> {
+  const close = (server: Server) => new Promise<void>((resolve) => server.close(() => resolve()))
   const listen = (wanted: number) =>
-    new Promise<number | null>((resolve) => {
+    new Promise<Server | null>((resolve) => {
       const server = createServer()
       server.once('error', () => resolve(null))
-      server.listen(wanted, '0.0.0.0', () => {
-        const address = server.address()
-        server.close(() => resolve(typeof address === 'object' && address ? address.port : null))
-      })
+      server.listen(wanted, '0.0.0.0', () => resolve(server))
     })
   for (;;) {
     const first = await listen(0)
-    if (first && first < 65535 && (await listen(first + 1))) return first
+    if (!first) continue
+    const address = first.address()
+    if (address && typeof address !== 'string' && address.port < 65535) {
+      const second = await listen(address.port + 1)
+      if (second) {
+        return {
+          port: address.port,
+          release: async () => {
+            await Promise.all([close(first), close(second)])
+          },
+        }
+      }
+    }
+    await close(first)
   }
 }
 
 test.beforeAll(async () => {
-  port = await freePorts()
-  world = JSON.parse(
-    runFixture('fixture.sh', {
-      ...process.env,
-      SILT_LAN_PORT: String(port),
-      SILT_LAN_ADDRESSES: '192.168.1.23',
-      SILT_LAN_NAME: NAME,
-      // Whose Silt it is shows on the phone's pages; the same on every machine taking the references.
-      USER: 'ada',
-      USERNAME: 'ada',
-    }) || '{}',
-  ) as Fixture
+  const ports = await reservePorts()
+  port = ports.port
+  try {
+    world = JSON.parse(
+      runFixture('fixture.sh', {
+        ...process.env,
+        SILT_LAN_PORT: String(port),
+        SILT_LAN_ADDRESSES: '192.168.1.23',
+        SILT_LAN_NAME: NAME,
+        // Whose Silt it is shows on the phone's pages; the same on every machine taking the references.
+        USER: 'ada',
+        USERNAME: 'ada',
+      }),
+    ) as Fixture
+  } finally {
+    await ports.release()
+  }
   // The phone reaches the machine's `.local` name on loopback, and skips the certificate warning that installing
   // the machine's authority would make go away.
   phoneBrowser = await chromium.launch({
@@ -51,7 +67,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await phoneBrowser?.close()
-  teardown(SILT, world.work, [world.siltHome])
+  if (world) teardown(SILT, world.work, [world.siltHome])
 })
 
 const VARIANTS = [
@@ -113,6 +129,7 @@ test('a phone pairs with this machine over the network, once allowed here', asyn
   })
   const onPhone = await phone.newPage()
   await onPhone.goto(`http://127.0.0.1:${port + 1}/trust`)
+  await expect(onPhone.getByTestId('fingerprint')).toBeVisible()
   expect((await onPhone.getByTestId('fingerprint').innerText()).replace(/\s+/g, '')).toBe(fingerprint)
   for (const scheme of ['light', 'dark'] as const) {
     await onPhone.emulateMedia({ colorScheme: scheme })

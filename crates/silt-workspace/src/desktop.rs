@@ -82,6 +82,7 @@ pub fn desktop_plan(paths: &DesktopPaths, reach: &Reach) -> SandboxPlan {
         relays: Vec::new(),
         sockets: Vec::new(),
         gateway_port: None,
+        restrict_seatbelt_reads: false,
         handed_refused: Vec::new(),
     }
 }

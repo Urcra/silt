@@ -21,6 +21,75 @@ fn fake_claude() -> PathBuf {
     fake
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_keeps_personal_claude_state_and_git_in_place_while_an_agent_stages_edits() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().join("Users/test");
+    let data = home.join(".local/share/silt");
+    let claude = home.join(".claude");
+    let checkout = home.join("projects/app");
+    fs::create_dir_all(&claude).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    fs::write(home.join("private.txt"), "private").unwrap();
+    let config = claude.join(".claude.json");
+    let history = claude.join("history.jsonl");
+    fs::write(&config, "{}").unwrap();
+    fs::write(&history, "personal").unwrap();
+    let scratch = data.join("runs/test");
+    let reach = silt_workspace::Reach::of(&silt_workspace::Policy {
+        backend: Some(silt_workspace::Backend::Seatbelt),
+        network: Some(silt_workspace::Network::None),
+        ..Default::default()
+    });
+    let run = silt_daemon::sandbox::prepare(&silt_daemon::sandbox::Run {
+        data_dir: &data,
+        thread: "t1",
+        agent: Some(&silt_agents::claude::ClaudeCode),
+        checkout: &checkout,
+        workspace: "default",
+        scratch: &scratch,
+        reach: &reach,
+        token: "test",
+        env: vec![("CLAUDE_CONFIG_DIR".into(), claude.to_string_lossy().into_owned())],
+        given: vec![],
+        read_only: vec![],
+        relayed: vec![],
+        gateway_credentials: None,
+    })
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_silt"))
+        .current_dir(&checkout)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .envs(run.env)
+        .args(["sandbox-run", "--plan"])
+        .arg(scratch.join("sandbox.json"))
+        .args(["--", "/bin/sh", "-ec"])
+        .arg(
+            r#"
+            echo edit > changes.txt
+            git add changes.txt
+            echo '{}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+            if cat "$HOME/private.txt"; then exit 10; fi
+            if cat "$1/history.jsonl"; then exit 11; fi
+            if echo changed >> "$1/history.jsonl"; then exit 12; fi
+            if echo changed > "$1/.claude.json"; then exit 13; fi
+            if /bin/mv .git moved; then exit 14; fi
+            "#,
+        )
+        .arg("agent")
+        .arg(&claude)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read_to_string(config).unwrap(), "{}");
+    assert_eq!(fs::read_to_string(history).unwrap(), "personal");
+    git(&checkout, &["ls-files", "--error-unmatch", "changes.txt"]);
+}
+
 struct Env {
     _dirs: Vec<tempfile::TempDir>,
     silt_home: PathBuf,
@@ -727,6 +796,47 @@ fn start_fake_acp_in(env: &Env, api: &Api, start: &serde_json::Value) -> String 
     fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
     let started = api.ok("POST", "/api/agents/start", Some(start.clone()));
     started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
+    let env = Env::new();
+    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on"]);
+    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    let home = tempfile::tempdir().unwrap();
+    let fake = env.fake.with_file_name("silt-fake-agent");
+    let agent = "github-copilot-cli";
+    let agents = serde_json::json!([{"id":agent,"name":"Fake Copilot","command":fake,
+        "env":{"COPILOT_HOME":home.path(), "COPILOT_GITHUB_TOKEN":""}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).unwrap();
+    let api = Api::open(&env);
+    let start = serde_json::json!({"clone": env.repo, "agent": agent, "prompt": "hello"});
+    let started = api.ok("POST", "/api/agents/start", Some(start));
+    let thread = started.as_str().or_else(|| started["thread"].as_str()).unwrap();
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"].clone();
+    let waiting = || live()["sign_in"]["methods"][0]["id"] == "silt-copilot-github";
+    assert!(eventually(waiting), "{}", live());
+    let path = format!("/api/threads/{thread}/agent/sign-in");
+    assert!(!api.call("POST", &path, Some(serde_json::json!({"method":"silt-copilot-github"}))).0);
+    let local = format!("{path}/copilot");
+    api.ok("POST", &local, Some(serde_json::json!({"method":"github"})));
+    assert!(eventually(|| live()["sign_in"]["running"]["code"] == "WDJB-MJH7"), "{}", live());
+    assert_eq!(live()["sign_in"]["running"]["link"], "https://github.com/login/device");
+    assert!(!api.call("POST", &format!("{path}/code"), Some(serde_json::json!({"code":"unrelated"}))).0);
+    api.ok("POST", &format!("{path}/cancel"), None);
+    assert!(eventually(|| live()["sign_in"]["running"].is_null()));
+    assert!(!api.call("POST", &local, Some(serde_json::json!({"method":"session","token":"bad"}))).0);
+    let secret = "github_pat_synthetic";
+    api.ok("POST", &local, Some(serde_json::json!({"method":"session","token":secret})));
+    let history = settled_history(&api, thread, "Done: hello");
+    assert!(!format!("{history:?}").contains(secret));
+    assert!(!live().to_string().contains(secret));
+    api.ok("POST", &format!("/api/threads/{thread}/agent/stop"), None);
+    assert!(eventually(|| live()["state"] == "stopped"));
+    api.ok("POST", "/api/agents/start", Some(serde_json::json!({"thread":thread,"agent":agent,"prompt":"again"})));
+    assert!(eventually(waiting), "{}", live());
+    assert!(!fs::read_to_string(&api.log).unwrap().contains(secret));
 }
 
 /// An agent whose own sign-in expired waits on a card, not an error
@@ -3632,14 +3742,37 @@ fn a_sandboxed_agent_asks_for_a_folder_and_is_restarted_with_it() {
     settled_history(&api, &thread, &format!("Done: {peek}: nothing there"));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_sandboxed_agent_lists_and_messages_peers_through_the_run_channel() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
+        eprintln!("skipped: this machine can't make Silt's sandbox");
+        return;
+    }
+    let env = Env::new();
+    let api = Api::open(&env);
+    let other = start_fake_acp_in(&env, &api, &serde_json::json!({"clone":env.repo,"agent":"v1","prompt":"Hello"}));
+    settled_history(&api, &other, "Done: Hello");
+    let choice = serde_json::json!({"on":true,"network":"none","devices":"none","gpu":false,"docker":false,"ssh_agent":false});
+    let start = serde_json::json!({"clone":env.repo,"agent":"v1","prompt":"Show me other agents","sandbox":choice});
+    let thread = start_fake_acp_in(&env, &api, &start);
+    let peers = settled_history(&api, &thread, "Done: Show me other agents");
+    let short = &other[other.len() - 12..];
+    assert!(peers.iter().any(|(kind, text)| kind == "tool_result" && text.contains(short)), "{peers:?}");
+    let prompt = format!("Show me delivery to {short}");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text":prompt})));
+    let sent = settled_history(&api, &thread, &format!("Done: {prompt}"));
+    assert!(sent.iter().any(|(kind, text)| kind == "tool_result" && text.contains("Sent to thread")), "{sent:?}");
+}
+
 /// A thread chooses Silt's sandbox for itself from the composer (ADR
 /// 0140): its agent runs sandboxed in a workspace that doesn't ask for it,
 /// the choice is kept for its later runs, and once forgotten the next run
 /// follows the workspace again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_thread_chooses_silts_sandbox_for_itself() {
-    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::Bubblewrap).is_some() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
         eprintln!("skipped: this machine can't make Silt's sandbox");
         return;
     }
