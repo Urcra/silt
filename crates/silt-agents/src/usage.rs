@@ -1,5 +1,5 @@
 //! How much of its plan an agent has used: Claude Code's 5-hour and weekly
-//! limits, Codex's, Copilot's monthly premium requests, and Antigravity's
+//! limits, Codex's, Qudiks' configured plan, Copilot's quotas and Antigravity's
 //! rolling and weekly buckets. Each is read the way the agent's own CLI reads
 //! it, without refreshing a sign-in or reading Antigravity's OAuth tokens
 //! directly (ADR 0095, ADR 0157).
@@ -15,6 +15,7 @@ use serde_json::Value;
 /// Where the answers come from, and the page a person sees all of theirs on.
 const CLAUDE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const QUDIKS_COPILOT_AUTH: &str = "github_copilot_auth.json";
 const COPILOT_URL: &str = "https://api.github.com/copilot_internal/user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,6 +23,8 @@ pub enum Provider {
     Claude,
     Codex,
     Copilot,
+    Qudiks,
+    QudiksCopilot,
     Antigravity,
 }
 
@@ -63,6 +66,8 @@ pub enum UsageError {
     Expired(&'static str),
     #[error("{0}'s usage answer couldn't be read")]
     Unreadable(&'static str),
+    #[error("{0}'s configured provider has no supported plan limits")]
+    Unsupported(&'static str),
     #[error("{0} is too old to report its usage; update it to 1.1.11 or newer")]
     Outdated(&'static str),
 }
@@ -74,6 +79,7 @@ impl Provider {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "copilot" => Some(Self::Copilot),
+            "qudiks" => Some(Self::Qudiks),
             "agy" => Some(Self::Antigravity),
             _ => None,
         }
@@ -84,6 +90,7 @@ impl Provider {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::Copilot => "Copilot",
+            Self::Qudiks | Self::QudiksCopilot => "Qudiks",
             Self::Antigravity => "Antigravity",
         }
     }
@@ -92,8 +99,8 @@ impl Provider {
     pub fn page(self) -> &'static str {
         match self {
             Self::Claude => "https://claude.ai/settings/usage",
-            Self::Codex => "https://chatgpt.com/codex/settings/usage",
-            Self::Copilot => "https://github.com/settings/copilot/features",
+            Self::Codex | Self::Qudiks => "https://chatgpt.com/codex/settings/usage",
+            Self::Copilot | Self::QudiksCopilot => "https://github.com/settings/copilot/features",
             Self::Antigravity => "https://antigravity.google/docs/plans",
         }
     }
@@ -104,6 +111,7 @@ impl Provider {
             Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
             Self::Codex => ("CODEX_HOME", ".codex"),
             Self::Copilot => ("COPILOT_HOME", ".copilot"),
+            Self::Qudiks | Self::QudiksCopilot => ("QUDIKS_HOME", ".qudiks"),
             Self::Antigravity => (crate::antigravity::HOME_VARIABLE, ""),
         }
     }
@@ -111,6 +119,9 @@ impl Provider {
     /// The agent's home for a run in `cwd`, whose workspace may set its own
     /// (ADR 0065), else this machine's. Antigravity's is its `.gemini`.
     pub fn home(self, cwd: Option<&Path>) -> Option<PathBuf> {
+        if matches!(self, Self::Qudiks | Self::QudiksCopilot) {
+            return cwd.map_or_else(crate::qudiks::home, crate::qudiks::home_in);
+        }
         let (variable, dir) = self.home_variable();
         let home = match cwd {
             Some(cwd) => crate::agent_home_in(variable, dir, cwd),
@@ -124,7 +135,31 @@ impl Provider {
     pub fn of_account(self, home: &Path) -> PathBuf {
         match self {
             Self::Antigravity => home.join(".gemini"),
-            Self::Claude | Self::Codex | Self::Copilot => home.to_owned(),
+            Self::Claude | Self::Codex | Self::Copilot | Self::Qudiks | Self::QudiksCopilot => home.to_owned(),
+        }
+    }
+
+    /// Resolve Qudiks' provider before looking in the cache. Both sign-ins
+    /// can be present, and changing providers must switch the limits too.
+    pub fn configured(self, home: &Path) -> Result<Self, UsageError> {
+        if self != Self::Qudiks {
+            return Ok(self);
+        }
+        #[derive(serde::Deserialize)]
+        struct Config {
+            model_provider: Option<String>,
+        }
+        let unsupported = || UsageError::Unsupported(self.agent());
+        let provider = match fs::read_to_string(home.join("config.toml")) {
+            Ok(text) => toml::from_str::<Config>(&text).map_err(|_| unsupported())?.model_provider,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(unsupported()),
+        };
+        match provider.as_deref() {
+            Some("github-copilot") => Ok(Self::QudiksCopilot),
+            None if home.join(QUDIKS_COPILOT_AUTH).is_file() && !home.join("auth.json").is_file() => Ok(Self::QudiksCopilot),
+            Some("openai") | None => Ok(Self::Qudiks),
+            _ => Err(unsupported()),
         }
     }
 
@@ -134,7 +169,8 @@ impl Provider {
     pub fn ask(self, home: &Path, github: Option<&str>, now_ms: i64) -> Result<Ask, UsageError> {
         match self {
             Self::Claude => claude_ask(home, now_ms),
-            Self::Codex => codex_ask(home),
+            Self::Codex | Self::Qudiks => codex_ask(home, self.agent()),
+            Self::QudiksCopilot => qudiks_copilot_ask(home),
             Self::Copilot => {
                 let token = github.ok_or(UsageError::SignedOut(self.agent()))?;
                 Ok(Ask {
@@ -161,8 +197,8 @@ impl Provider {
             serde_json::from_str(body.trim_start_matches('\u{feff}')).map_err(|_| UsageError::Unreadable(self.agent()))?;
         let usage = match self {
             Self::Claude => claude_usage(&value, claude_plan(home)),
-            Self::Codex => codex_usage(&value, now_ms),
-            Self::Copilot => copilot_usage(&value),
+            Self::Codex | Self::Qudiks => codex_usage(&value, now_ms),
+            Self::Copilot | Self::QudiksCopilot => copilot_usage(&value),
             Self::Antigravity => antigravity_usage(&value, now_ms),
         };
         usage.ok_or(UsageError::Unreadable(self.agent()))
@@ -172,8 +208,8 @@ impl Provider {
     /// session as it runs, which stands in when its sign-in can't be used.
     pub fn recorded(self, home: &Path, now_ms: i64) -> Option<PlanUsage> {
         match self {
-            Self::Codex => codex_recorded(home, now_ms),
-            Self::Claude | Self::Copilot | Self::Antigravity => None,
+            Self::Codex | Self::Qudiks => codex_recorded(home, now_ms),
+            Self::Claude | Self::Copilot | Self::QudiksCopilot | Self::Antigravity => None,
         }
     }
 }
@@ -264,8 +300,7 @@ fn claude_listed(limit: &Value) -> Option<UsageLimit> {
     })
 }
 
-fn codex_ask(home: &Path) -> Result<Ask, UsageError> {
-    let agent = Provider::Codex.agent();
+fn codex_ask(home: &Path, agent: &'static str) -> Result<Ask, UsageError> {
     let auth = read_json(&home.join("auth.json")).ok_or(UsageError::SignedOut(agent))?;
     let tokens = auth.get("tokens").filter(|tokens| tokens.is_object());
     let Some(tokens) = tokens else {
@@ -365,6 +400,32 @@ fn codex_recorded_in(rollout: &str, now_ms: i64) -> Option<PlanUsage> {
     })
 }
 
+/// Qudiks keeps its own Copilot account, which can differ from the
+/// machine's GitHub CLI account. Only ask GitHub.com about its own sign-in.
+fn qudiks_copilot_ask(home: &Path) -> Result<Ask, UsageError> {
+    let agent = Provider::QudiksCopilot.agent();
+    let auth = read_json(&home.join(QUDIKS_COPILOT_AUTH)).ok_or(UsageError::SignedOut(agent))?;
+    if auth.get("domain").and_then(Value::as_str) != Some("github.com") {
+        return Err(UsageError::Unsupported(agent));
+    }
+    let token = auth
+        .get("github_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+        .ok_or(UsageError::SignedOut(agent))?;
+    Ok(Ask {
+        url: url_for("SILT_COPILOT_USAGE_URL", COPILOT_URL),
+        headers: vec![
+            ("Authorization".to_owned(), format!("Bearer {token}")),
+            ("Accept".to_owned(), "application/json".to_owned()),
+            ("User-Agent".to_owned(), "GitHubCopilotChat/0.35.0".to_owned()),
+            ("Editor-Version".to_owned(), "vscode/1.107.0".to_owned()),
+            ("Editor-Plugin-Version".to_owned(), "copilot-chat/0.35.0".to_owned()),
+            ("Copilot-Integration-Id".to_owned(), "vscode-chat".to_owned()),
+        ],
+    })
+}
+
 /// A GitHub token for Copilot's usage, without running anything: the
 /// variables Copilot reads, then the sign-in GitHub's Copilot editors keep.
 /// `env` reads a variable; `config_dirs` are where those editors keep theirs.
@@ -407,8 +468,14 @@ fn copilot_usage(value: &Value) -> Option<PlanUsage> {
                 if quota.get("unlimited").and_then(Value::as_bool).unwrap_or(false) {
                     return None;
                 }
-                let remaining = quota.get("percent_remaining")?.as_f64()?;
-                Some(UsageLimit { name: (*name).to_owned(), used_percent: (100.0 - remaining).clamp(0.0, 100.0), resets_at_ms })
+                let credits = quota.get("credits_used").and_then(Value::as_f64);
+                let name = if *key == "premium_interactions" && credits.is_some() { "AI credits" } else { *name };
+                let used = quota.get("percent_remaining").and_then(Value::as_f64).map(|left| 100.0 - left).or_else(|| {
+                    let total = quota.get("entitlement")?.as_f64().filter(|total| *total > 0.0)?;
+                    let used = credits.or_else(|| Some(total - quota.get("remaining")?.as_f64()?))?;
+                    Some(100.0 * used / total)
+                })?;
+                Some(UsageLimit { name: name.to_owned(), used_percent: used.clamp(0.0, 100.0), resets_at_ms })
             })
             .collect();
         return Some(PlanUsage { plan, limits });
@@ -684,7 +751,34 @@ mod tests {
         let day = home.path().join("sessions/2025/11/17");
         fs::create_dir_all(&day).expect("dirs");
         fs::write(day.join("rollout-2025-11-17T11-00-00-0199a213-81c0-7800-8aa1-bbab2a035a53.jsonl"), &rollout).expect("write");
+        let qudiks = Provider::for_agent("qudiks").expect("known agent").configured(home.path()).expect("default");
+        assert_eq!(qudiks.recorded(home.path(), NOW), Some(usage.clone()));
         assert_eq!(Provider::Codex.recorded(home.path(), NOW), Some(usage));
+        fs::write(home.path().join("config.toml"), "model_provider = 'github-copilot'").expect("config");
+        let github = Provider::Qudiks.configured(home.path()).expect("copilot");
+        assert_eq!(github.recorded(home.path(), NOW), None);
+        assert_eq!(github.ask(home.path(), Some("another-account"), NOW), Err(UsageError::SignedOut("Qudiks")));
+    }
+
+    #[test]
+    fn qudiks_only_asks_github_com_with_its_own_github_com_sign_in() {
+        let home = home_with(QUDIKS_COPILOT_AUTH, r#"{"domain":"github.example.org","github_token":"private"}"#);
+        let provider = Provider::Qudiks.configured(home.path()).expect("provider");
+        assert_eq!(provider, Provider::QudiksCopilot);
+        assert_eq!(provider.ask(home.path(), None, NOW), Err(UsageError::Unsupported("Qudiks")));
+        fs::write(home.path().join("config.toml"), "model_provider = 'openai-api'").expect("config");
+        assert_eq!(Provider::Qudiks.configured(home.path()), Err(UsageError::Unsupported("Qudiks")));
+    }
+
+    #[test]
+    fn copilot_uses_remaining_when_no_percentage_or_credit_count_is_given() {
+        let body = serde_json::json!({"quota_snapshots": {
+            "premium_interactions": {"entitlement": 300, "remaining": 240},
+            "chat": {"entitlement": 0, "remaining": 0},
+            "completions": {"unlimited": true, "entitlement": 100, "remaining": 80}
+        }});
+        let usage = copilot_usage(&body).expect("usage");
+        assert_eq!(usage.limits, [UsageLimit { name: "Premium requests".into(), used_percent: 20.0, resets_at_ms: None }]);
     }
 
     #[test]

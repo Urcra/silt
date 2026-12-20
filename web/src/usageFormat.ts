@@ -5,7 +5,7 @@ import { agentKey, agentName } from './rules'
 import type { Workspace } from './workspace'
 
 /** Agents whose plan usage Silt reads, by `agentKey`; others aren't asked (ADR 0095). */
-export const READS_PLAN_USAGE = ['claude', 'codex', 'copilot', 'agy']
+export const READS_PLAN_USAGE = ['claude', 'codex', 'qudiks', 'copilot', 'agy']
 
 export const TOKEN_COLORS = {
   input: 'var(--fg-2)',
