@@ -1,0 +1,1 @@
+- A sandboxed GitHub Copilot keeps the sign-in you chose when Silt restarts it for a folder you granted or an MCP server you added, rather than asking you to sign in again, and a session token is no longer asked for again.
