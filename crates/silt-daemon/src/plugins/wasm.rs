@@ -186,6 +186,7 @@ impl Wasm {
         let rules = in_force(&call.installed, call.policy.as_ref(), &org);
         let decision = decide(action, trusted, &rules, None, prepared.environment.as_deref(), &prepared.fields);
         let decision = with_folder_rules(decision, &prepared.effects, call.policy.as_ref(), &call.data_dir);
+        let decision = with_port_rules(decision, &prepared.effects, call.policy.as_ref(), &call.own_ports);
         let decision = with_org_refusals(decision, &prepared.effects, call.policy.as_ref(), &org);
         Ok(WasmRequest { prepared, decision, context })
     }
@@ -238,6 +239,8 @@ pub(crate) struct CallParts {
     pub(crate) org: Option<String>,
     /// Who the folders the call grants go to, once it's allowed.
     pub(crate) folders: Option<crate::folders::FolderScope>,
+    /// The ports this daemon listens on, never handed to a sandbox.
+    pub(crate) own_ports: Vec<u16>,
 }
 
 impl CallParts {
@@ -303,7 +306,11 @@ fn with_org_refusals(decision: Decision, effects: &[Effect], policy: Option<&Pol
     let Some(policy) = policy else { return decision };
     let why = if policy.plugins.refuse_opaque && effects.iter().any(Effect::is_opaque) {
         Some(format!("{org}'s policy refuses calls Silt can't check"))
-    } else if policy.plugins.refuse_reach && effects.iter().any(|effect| matches!(effect, Effect::Reach { .. })) {
+    } else if policy.plugins.refuse_reach
+        && effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Reach { .. } | Effect::ReachPort { .. } | Effect::ReachLocalServers))
+    {
         Some(format!("{org}'s policy refuses widening an agent's sandbox"))
     } else {
         None
@@ -337,6 +344,43 @@ fn with_folder_rules(mut decision: Decision, effects: &[Effect], policy: Option<
         let Some(policy) = policy else { continue };
         let resolve = |root: &str| silt_os::canonicalize(&silt_workspace::expand_home(root, home.as_deref())).ok();
         let verdict = policy.folder_verdict(Path::new(path), *writable, resolve);
+        let rule = match verdict.answer {
+            FolderAnswer::Allow => Rule::Allow,
+            FolderAnswer::Ask => Rule::Ask,
+            FolderAnswer::Never => Rule::Never,
+        };
+        let combined = if decision.source == RuleSource::Default { rule } else { decision.rule.max(rule) };
+        if combined != decision.rule || decision.source == RuleSource::Default {
+            decision.rule = combined;
+            decision.why = verdict.why;
+            decision.source = RuleSource::Yours;
+        }
+    }
+    decision
+}
+
+/// `decision` with the workspace's port rules applied to each port the call
+/// lets a sandbox reach (ADR 0234), as folder rules are to folders: Silt's
+/// own ports and a never hold whatever the plugin's rules say; otherwise
+/// the port rules answer where only the plugin's default did, and tighten a
+/// rule of the person's.
+fn with_port_rules(mut decision: Decision, effects: &[Effect], policy: Option<&Policy>, own_ports: &[u16]) -> Decision {
+    for effect in effects {
+        let port = match effect {
+            Effect::ReachPort { port } => Some(*port),
+            Effect::ReachLocalServers => None,
+            _ => continue,
+        };
+        if let Some(port) = port.filter(|port| own_ports.contains(port)) {
+            return Decision {
+                rule: Rule::Never,
+                source: RuleSource::BuiltIn,
+                why: format!("Silt itself listens on localhost:{port}: it's never handed over"),
+                ..decision
+            };
+        }
+        let Some(policy) = policy else { continue };
+        let verdict = policy.port_verdict(port);
         let rule = match verdict.answer {
             FolderAnswer::Allow => Rule::Allow,
             FolderAnswer::Ask => Rule::Ask,

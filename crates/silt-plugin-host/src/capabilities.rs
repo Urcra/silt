@@ -127,6 +127,11 @@ pub trait Capabilities: Send + Sync {
         Err(missing("widen a sandbox"))
     }
 
+    /// Lets the agent reach `port` on localhost, or local servers for `None`.
+    fn reach_grant_port(&self, _scope: &Scope, _port: Option<u16>) -> Result<(), String> {
+        Err(missing("widen a sandbox"))
+    }
+
     fn socket_connect(&self, _scope: &Scope, _host: &str, _port: u16) -> Result<Box<dyn Connection>, String> {
         Err(missing("open connections"))
     }
@@ -190,7 +195,7 @@ pub(crate) fn check_effects(manifest: &Manifest, env: &crate::Env, effects: &[Ef
             Effect::GitPush { remote, .. } => {
                 !(has("git") && host_of(remote).is_some_and(|host| declared(manifest, "git", &host)))
             }
-            Effect::Reach { .. } => !has("reach"),
+            Effect::Reach { .. } | Effect::ReachPort { .. } | Effect::ReachLocalServers => !has("reach"),
             Effect::Opaque { channel, .. } => !has(match channel {
                 Channel::Sockets => "sockets",
                 Channel::Ssh => "ssh",

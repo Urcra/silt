@@ -380,4 +380,10 @@ impl Capabilities for DaemonCapabilities {
         let grant = crate::folders::FolderGrant { path: real.to_owned(), writable, scope: to, granted_ms: crate::core::now_ms() };
         crate::folders::record(&self.data_dir, &scope.thread, grant).map_err(|error| error.to_string())
     }
+
+    fn reach_grant_port(&self, scope: &Scope, port: Option<u16>) -> Result<(), String> {
+        let to = self.folders.clone().ok_or("a port is granted only by a call that runs")?;
+        let grant = crate::folders::PortGrant { port, scope: to, granted_ms: crate::core::now_ms() };
+        crate::folders::record_port(&self.data_dir, &scope.thread, grant).map_err(|error| error.to_string())
+    }
 }

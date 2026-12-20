@@ -3823,6 +3823,66 @@ fn a_sandboxed_agent_asks_for_a_folder_and_is_restarted_with_it() {
     settled_history(&api, &thread, &format!("Done: {peek}: nothing there"));
 }
 
+/// An agent in Silt's sandbox asks to reach a port on this machine's
+/// localhost (ADR 0234), as it would a folder: it can't before, the
+/// workspace's port rule allows it, it's restarted with it and goes on, and
+/// then it connects. Another port stays closed. On Linux the port is relayed
+/// into the run's own network; under Seatbelt its profile allows it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_sandboxed_agent_asks_for_a_port_and_is_restarted_with_it() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
+        eprintln!("skipped: this machine can't make Silt's sandbox");
+        return;
+    }
+    let env = Env::new();
+    let database = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let other = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let (port, closed) = (database.local_addr().expect("bound").port(), other.local_addr().expect("bound").port());
+    let rules = format!("{port}:allow");
+    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on", "--ask-ports", &rules]);
+    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    let api = Api::open(&env);
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        env.silt_home.join("agents.json"),
+        serde_json::json!([{"id": "v1", "name": "Fake v1", "command": fake}]).to_string(),
+    )
+    .expect("write agents.json");
+    let connect = format!("Connect {port}");
+    let started =
+        api.ok("POST", "/api/agents/start", Some(serde_json::json!({"clone": env.repo, "agent": "v1", "prompt": connect})));
+    let thread = started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("thread").to_owned());
+    settled_history(&api, &thread, &format!("Done: {connect}: refused"));
+
+    let ask = format!("Port {port}");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": ask})));
+    let told = format!("You can now connect to localhost:{port}.");
+    let mut entries = Vec::new();
+    let restarted = eventually(|| {
+        let history = api.ok("GET", &format!("/api/threads/{thread}/history"), None);
+        entries = history["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| {
+                (entry["kind"].as_str().unwrap_or_default().to_owned(), entry["text"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect();
+        let idle = api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "idle";
+        idle && entries.iter().any(|(kind, text)| kind == "notice" && text.contains(&told) && text.contains("port request"))
+    });
+    assert!(restarted, "never restarted with the port: {entries:?}");
+
+    let sent = api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": connect})));
+    assert!(sent == "sent" || sent == "queued", "{sent}");
+    settled_history(&api, &thread, &format!("Done: {connect}: connected"));
+    let elsewhere = format!("Connect {closed}");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": elsewhere})));
+    settled_history(&api, &thread, &format!("Done: {elsewhere}: refused"));
+    drop((database, other));
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_sandboxed_agent_lists_and_messages_peers_through_the_run_channel() {

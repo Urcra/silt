@@ -82,6 +82,13 @@ function effectLine(effect: Effect): { text: string; checked: boolean } {
       }
     case 'reach':
       return { text: `${effect.path} into the agent's sandbox, ${effect.writable ? 'writable' : 'read-only'}`, checked: true }
+    case 'reach_port':
+      return { text: `localhost:${effect.port} reached from the agent's sandbox`, checked: true }
+    case 'reach_local_servers':
+      return {
+        text: "local servers reached from the agent's sandbox: every port but those running now, well-known services' and Silt's own",
+        checked: true,
+      }
     case 'opaque':
       return { text: effect.what, checked: false }
   }

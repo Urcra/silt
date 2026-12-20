@@ -646,16 +646,25 @@ impl Run<'_> {
         let data = paths::data_dir();
         let run = run_of(&self.held.token);
         let mut start = start;
-        for attempt in 0u32.. {
-            let folders = match &self.held.reach {
-                Some(_) => silt_daemon::folders::still_allowed(
+        let grants = || {
+            (
+                silt_daemon::folders::still_allowed(
                     silt_daemon::folders::granted(&data, self.thread, run.as_deref(), epoch_ms()),
                     self.held.policy.as_ref(),
                     &data,
                 ),
+                silt_daemon::folders::ports_still_allowed(
+                    silt_daemon::folders::granted_ports(&data, self.thread, run.as_deref(), epoch_ms()),
+                    self.held.policy.as_ref(),
+                ),
+            )
+        };
+        for attempt in 0u32.. {
+            let (folders, ports) = match &self.held.reach {
+                Some(_) => grants(),
                 None => Default::default(),
             };
-            let reach = self.held.reach.clone().map(|reach| silt_daemon::folders::widened(reach, &folders));
+            let reach = self.held.reach.clone().map(|reach| silt_daemon::folders::widened(reach, &folders, &ports));
             let Launched { command, served, scratch, handed } =
                 self.command(start.clone(), args, recording, reach.as_ref(), attempt)?;
             let started = epoch_ms();
@@ -670,7 +679,9 @@ impl Run<'_> {
                     return false;
                 }
                 if resumable.is_none() {
-                    eprintln!("\nsilt: other folders were granted to {name}; start it again (`silt resume`) to use them");
+                    eprintln!(
+                        "\nsilt: other folders or ports were granted to {name}; start it again (`silt resume`) to use them"
+                    );
                     return false;
                 }
                 true
@@ -684,13 +695,9 @@ impl Run<'_> {
             drop(scratch);
             drop(handed);
             let Some(id) = resumable.filter(|_| restarted) else { return Ok(status) };
-            let now = silt_daemon::folders::still_allowed(
-                silt_daemon::folders::granted(&data, self.thread, run.as_deref(), epoch_ms()),
-                self.held.policy.as_ref(),
-                &data,
-            );
+            let (now, now_ports) = grants();
             let (added, removed) = silt_daemon::folders::difference(&folders, &now);
-            let note = silt_daemon::folders::resume_note(&added, &removed);
+            let note = silt_daemon::folders::resume_note(&added, &removed, &ports, &now_ports);
             eprintln!("\nsilt: restarting {name} in its sandbox: {note}");
             start = Start::Resume { id, prompt: Some(silt_agents::notice(&note)) };
         }

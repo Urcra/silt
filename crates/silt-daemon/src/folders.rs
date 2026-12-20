@@ -3,7 +3,7 @@
 //! this machine. A grant reaches the agent when its turn ends: Silt starts
 //! its sandbox again with the folder and resumes its session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -33,10 +33,31 @@ pub struct FolderGrant {
     pub granted_ms: i64,
 }
 
+/// A port on this machine's `localhost` granted to a thread's agents, or
+/// local servers when `port` is unset (ADR 0234).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortGrant {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub scope: FolderScope,
+    pub granted_ms: i64,
+}
+
+/// The ports on this machine's `localhost` a run reaches beyond its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ports {
+    pub ports: BTreeSet<u16>,
+    /// Every port but those listening as it starts, well-known services'
+    /// and Silt's own.
+    pub local_servers: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Kept {
     #[serde(default)]
     grants: Vec<FolderGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ports: Vec<PortGrant>,
     /// What the thread's agent reaches changed since it started.
     #[serde(default)]
     pending: bool,
@@ -110,20 +131,57 @@ pub fn revoke(data_dir: &Path, thread: &str, path: &str) -> Result<bool, CoreErr
     Ok(found)
 }
 
+/// Keeps `grant`; the thread's agent gets it at the end of its turn.
+pub fn record_port(data_dir: &Path, thread: &str, grant: PortGrant) -> Result<(), CoreError> {
+    change(data_dir, thread, |kept| {
+        kept.ports.retain(|other| !(other.port == grant.port && other.scope == grant.scope));
+        kept.ports.push(grant);
+        kept.pending = true;
+    })
+}
+
+fn in_force(scope: &FolderScope, run: Option<&str>, now_ms: i64) -> bool {
+    match scope {
+        FolderScope::Run { run: of } => run == Some(of.as_str()),
+        FolderScope::Thread { until_ms } => until_ms.is_none_or(|until| until > now_ms),
+    }
+}
+
 /// The folders granted to the run whose token hashes to `run`, in force at
 /// `now_ms`, each writable if any of its grants is.
 pub fn granted(data_dir: &Path, thread: &str, run: Option<&str>, now_ms: i64) -> BTreeMap<String, bool> {
     let mut folders = BTreeMap::new();
     for grant in read(data_dir, thread).grants {
-        let in_force = match &grant.scope {
-            FolderScope::Run { run: of } => run == Some(of.as_str()),
-            FolderScope::Thread { until_ms } => until_ms.is_none_or(|until| until > now_ms),
-        };
-        if in_force {
+        if in_force(&grant.scope, run, now_ms) {
             *folders.entry(grant.path).or_insert(false) |= grant.writable;
         }
     }
     folders
+}
+
+/// The ports granted to the run whose token hashes to `run`, in force at
+/// `now_ms`.
+pub fn granted_ports(data_dir: &Path, thread: &str, run: Option<&str>, now_ms: i64) -> Ports {
+    let mut granted = Ports::default();
+    for grant in read(data_dir, thread).ports.into_iter().filter(|grant| in_force(&grant.scope, run, now_ms)) {
+        match grant.port {
+            Some(port) => {
+                granted.ports.insert(port);
+            }
+            None => granted.local_servers = true,
+        }
+    }
+    granted
+}
+
+/// `granted` less what the rules in force refuse now: a port an org's rule
+/// made never since it was granted.
+pub fn ports_still_allowed(mut granted: Ports, policy: Option<&silt_workspace::Policy>) -> Ports {
+    let Some(policy) = policy else { return granted };
+    let never = |port| policy.port_verdict(port).answer == silt_workspace::FolderAnswer::Never;
+    granted.ports.retain(|port| !never(Some(*port)));
+    granted.local_servers &= !never(None);
+    granted
 }
 
 /// `granted` less what the rules in force refuse now: a folder an org's
@@ -154,12 +212,18 @@ pub fn grants(data_dir: &Path, thread: &str) -> Vec<FolderGrant> {
     read(data_dir, thread).grants
 }
 
-/// `reach` with the folders granted to the run added: what its sandbox is
-/// made with at a start or a restart.
-pub fn widened(mut reach: Reach, granted: &BTreeMap<String, bool>) -> Reach {
+/// `reach` with the folders and ports granted to the run added: what its
+/// sandbox is made with at a start or a restart.
+pub fn widened(mut reach: Reach, granted: &BTreeMap<String, bool>, ports: &Ports) -> Reach {
     for (path, writable) in granted {
         *reach.paths.entry(path.clone()).or_insert(false) |= *writable;
     }
+    for port in &ports.ports {
+        if !reach.ports.contains(port) {
+            reach.ports.push(*port);
+        }
+    }
+    reach.local_servers |= ports.local_servers;
     reach
 }
 
@@ -196,8 +260,9 @@ pub fn take_restart(data_dir: &Path, thread: &str, started_ms: i64) -> bool {
 }
 
 /// What the agent is told when its session resumes with `added` and
-/// without `removed`; it goes as Silt's [`silt_agents::notice`].
-pub fn resume_note(added: &BTreeMap<String, bool>, removed: &[String]) -> String {
+/// without `removed`, and with the ports `after` rather than `before`; it
+/// goes as Silt's [`silt_agents::notice`].
+pub fn resume_note(added: &BTreeMap<String, bool>, removed: &[String], before: &Ports, after: &Ports) -> String {
     let mut said = Vec::new();
     if !added.is_empty() {
         said.push("It answers your folder request.".to_owned());
@@ -208,6 +273,26 @@ pub fn resume_note(added: &BTreeMap<String, bool>, removed: &[String]) -> String
     }
     for path in removed {
         said.push(format!("{path} was taken back and isn't in your sandbox any more."));
+    }
+    let new_ports: Vec<String> = after.ports.difference(&before.ports).map(|port| format!("localhost:{port}")).collect();
+    if !new_ports.is_empty() || (after.local_servers && !before.local_servers) {
+        said.push("It answers your port request.".to_owned());
+    }
+    if !new_ports.is_empty() {
+        said.push(format!("You can now connect to {}.", new_ports.join(", ")));
+    }
+    if after.local_servers && !before.local_servers {
+        said.push(
+            "You can now connect to servers you start on localhost, but not to those that were already running, \
+             well-known services' or Silt's own. Start the servers you need again: the restart stopped them."
+                .to_owned(),
+        );
+    }
+    for port in before.ports.difference(&after.ports) {
+        said.push(format!("localhost:{port} was taken back."));
+    }
+    if before.local_servers && !after.local_servers {
+        said.push("Local servers were taken back.".to_owned());
     }
     said.push("You were restarted for this; carry on where you left off.".to_owned());
     said.join(" ")
@@ -291,10 +376,48 @@ mod tests {
         let (added, removed) = difference(&before, &after);
         assert_eq!(added.keys().collect::<Vec<_>>(), ["/a", "/c"]);
         assert_eq!(removed, ["/b"]);
-        let note = resume_note(&added, &removed);
+        let none = Ports::default();
+        let note = resume_note(&added, &removed, &none, &none);
         assert!(note.contains("/a is now in your sandbox, read and write") && note.contains("/b was taken back"), "{note}");
+        assert!(!note.contains("port request"), "{note}");
         let told = silt_agents::notice(&note);
         assert!(told.contains("from Silt, not from the user") && told.contains("answers your folder request"), "{told}");
         assert_eq!(silt_agents::Entry::user(told), silt_agents::Entry::Notice { text: note });
+
+        let before = Ports { ports: [6379].into(), local_servers: false };
+        let after = Ports { ports: [5432].into(), local_servers: true };
+        let note = resume_note(&BTreeMap::new(), &[], &before, &after);
+        assert!(note.contains("answers your port request") && note.contains("connect to localhost:5432"), "{note}");
+        assert!(note.contains("Start the servers you need again") && note.contains("localhost:6379 was taken back"), "{note}");
+    }
+
+    fn port(port: Option<u16>, scope: FolderScope) -> PortGrant {
+        PortGrant { port, scope, granted_ms: 1 }
+    }
+
+    #[test]
+    fn ports_are_granted_like_folders_and_widen_the_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        record_port(data, "t1", port(Some(5432), FolderScope::Run { run: "aa".into() })).unwrap();
+        record_port(data, "t1", port(None, FolderScope::Thread { until_ms: Some(100) })).unwrap();
+        assert!(take_pending(data, "t1"), "the agent restarts with them");
+        assert_eq!(granted_ports(data, "t1", Some("aa"), 10), Ports { ports: [5432].into(), local_servers: true });
+        assert_eq!(granted_ports(data, "t1", Some("bb"), 10), Ports { ports: BTreeSet::new(), local_servers: true });
+        assert_eq!(granted_ports(data, "t1", Some("bb"), 100), Ports::default(), "expired");
+        assert!(granted(data, "t1", Some("aa"), 10).is_empty(), "ports aren't folders");
+
+        let org = silt_workspace::Policy {
+            port_rules: vec![silt_workspace::PortRule::parse("local-servers:never").unwrap()],
+            ..silt_workspace::Policy::default()
+        };
+        let mine = silt_workspace::Policy::default().stricter(&org);
+        let left = ports_still_allowed(granted_ports(data, "t1", Some("aa"), 10), Some(&mine));
+        assert_eq!(left, Ports { ports: [5432].into(), local_servers: false }, "a rule made never since drops it");
+
+        let reach = silt_workspace::Reach { ports: vec![8080], ..silt_workspace::Reach::default() };
+        let wide = widened(reach, &BTreeMap::new(), &Ports { ports: [8080, 5432].into(), local_servers: true });
+        assert_eq!(wide.ports, [8080, 5432]);
+        assert!(wide.local_servers);
     }
 }

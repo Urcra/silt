@@ -5141,6 +5141,7 @@ mod tests {
             silt_workspace::AccountName::decl(&config),
             silt_workspace::ApiKey::decl(&config),
             silt_workspace::FolderRule::decl(&config),
+            silt_workspace::PortRule::decl(&config),
             silt_workspace::PluginPolicy::decl(&config),
             silt_workspace::AskPolicy::decl(&config),
             silt_workspace::ResearchPolicy::decl(&config),

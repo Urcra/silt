@@ -1,0 +1,23 @@
+id = "silt.ports"
+name = "Ports"
+version = "1.0.0"
+publisher = "silt"
+description = "Lets an agent in Silt's sandbox ask to reach a port on this machine's localhost, such as a database, or the servers it starts itself."
+license = "AGPL-3.0-only"
+world = "silt:plugin@1"
+build = "shipped"
+
+[[capabilities]]
+kind = "reach"
+reason = "Lets the agent's sandbox reach the ports you grant on this machine's localhost, from its next restart."
+
+[[actions]]
+id = "request"
+label = "Reach a port"
+description = "Lets the agent reach a port on this machine's localhost, or local servers: every port but those already running, well-known services' and Silt's own. The workspace's port rules answer first; a port they don't name is asked."
+kind = "change"
+default = "ask"
+fields = ["port"]
+
+[docs]
+readme = "README.md"
