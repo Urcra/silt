@@ -353,6 +353,16 @@ fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool, copilot: Option<&s
     }
     let mut plan = silt_workspace::plan(&paths, run.reach);
     plan.restrict_seatbelt_reads = restrict_seatbelt_reads && run.seatbelt();
+    if plan.local_servers && run.seatbelt() {
+        match silt_os::listening_tcp_ports() {
+            Ok(listening) => plan.listening = listening,
+            Err(error) => {
+                // Without knowing what's already there, every port would be open to it.
+                tracing::warn!(%error, "couldn't list the ports listening here; the run reaches no local servers");
+                plan.local_servers = false;
+            }
+        }
+    }
     refused.extend(plan.handed_refused.iter().cloned());
     // What plugins keep for the thread and show its agents, read-only, at
     // `/silt/<plugin>`, such as GitHub's mirrors (ADR 0104). Seatbelt can't
@@ -1440,6 +1450,7 @@ mod tests {
         assert!(matches!(sandbox.outside.as_slice(), [Outside::GatewayTcp { .. }]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn under_seatbelt_the_gateway_is_on_the_loopback_behind_a_password() {
         let data = tempfile::tempdir().unwrap();

@@ -293,6 +293,15 @@ pub struct SandboxPlan {
     /// On macOS, deny reads outside the system and the plan's mounts.
     #[serde(default)]
     pub restrict_seatbelt_reads: bool,
+    /// Where the run can't have a loopback of its own, as on macOS: every
+    /// port on this machine's `localhost` but those in `listening` and
+    /// well-known services' ([`Reach::local_servers`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_servers: bool,
+    /// The ports listening on this machine when the run started, which
+    /// `local_servers` leaves closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listening: Vec<u16>,
     /// Why each handed credential the sandbox doesn't get was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_refused: Vec<String>,
@@ -303,7 +312,7 @@ pub(crate) const SYSTEM: [&str; 11] =
     ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix", "/snap"];
 
 /// Toolchains under the home folder, read-only.
-const TOOLCHAINS: [&str; 18] = [
+const TOOLCHAINS: [&str; 19] = [
     ".cargo",
     ".rustup",
     ".nvm",
@@ -319,14 +328,36 @@ const TOOLCHAINS: [&str; 18] = [
     ".local/share/pnpm",
     ".local/share/mise",
     ".local/share/fnm",
+    "Library/pnpm",
     ".gitconfig",
     ".config/git",
     ".config/mise",
 ];
 
-/// Caches builds write to, under the home folder.
-const CACHES: [&str; 8] =
-    [".cache", ".npm", ".cargo/registry", ".cargo/git", "go/pkg", ".pnpm-store", ".local/share/pnpm/store", ".gradle/caches"];
+/// Caches builds write to, under the home folder. On macOS each tool's own
+/// folder in `Library/Caches`, never the whole of it: other apps keep theirs
+/// there, browsers' among them.
+const CACHES: [&str; 19] = [
+    ".cache",
+    ".npm",
+    ".cargo/registry",
+    ".cargo/git",
+    "go/pkg",
+    ".pnpm-store",
+    ".local/share/pnpm/store",
+    ".gradle/caches",
+    "Library/pnpm/store",
+    "Library/Caches/go-build",
+    "Library/Caches/pip",
+    "Library/Caches/pypoetry",
+    "Library/Caches/pnpm",
+    "Library/Caches/Yarn",
+    "Library/Caches/ms-playwright",
+    "Library/Caches/deno",
+    "Library/Caches/node-gyp",
+    "Library/Caches/CocoaPods",
+    "Library/Caches/org.swift.swiftpm",
+];
 
 /// Credentials in the home folder, hidden even when something mounts what
 /// holds them, such as a `PATH` folder the home is in.
@@ -525,6 +556,8 @@ pub fn plan(paths: &RunPaths, reach: &Reach) -> SandboxPlan {
         sockets: paths.run_socket.iter().cloned().collect(),
         gateway_port: None,
         restrict_seatbelt_reads: false,
+        local_servers: reach.local_servers,
+        listening: Vec::new(),
         handed_refused,
     }
 }

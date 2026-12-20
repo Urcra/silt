@@ -1,0 +1,1 @@
+- In Silt's macOS sandbox, build tools can write their own caches in `~/Library/Caches`, such as Go's build cache and pip's, and can create them when they don't exist yet. Other apps' caches there stay out of reach.

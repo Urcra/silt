@@ -61,6 +61,10 @@ pub(crate) struct AcpRun {
     /// What its sandbox reaches and the run's token, when it runs in Silt's
     /// sandbox, for starting it again the same way (ADR 0093).
     pub(crate) sandbox: Option<(silt_workspace::Reach, String, String)>,
+    /// The Copilot sign-in chosen for its sandbox's gateway, which a restart
+    /// for a granted folder or an added MCP server keeps rather than asking
+    /// again. It goes when the agent stops, a session token with it.
+    copilot: Option<sign_in::CopilotAuth>,
     /// Whether its thread had added computer use when it started, which it
     /// keeps until it starts again (ADR 0161).
     pub(crate) computer: bool,
@@ -1138,6 +1142,7 @@ impl Core {
                 account,
                 last_said: String::new(),
                 sandbox: kept,
+                copilot: None,
                 computer: added,
                 folders,
                 token: run_token,
@@ -1369,6 +1374,20 @@ impl Core {
         let me = self.own_user(thread);
         self.send_prompt(thread, &me, text, attachments).await?;
         Ok("sent")
+    }
+
+    /// A first prompt waiting on a sign-in, which may take as long as the
+    /// person is away, goes to the front of the thread's stored queue, so a
+    /// restart of the daemon doesn't lose it. One that plans first or is
+    /// another agent's keeps waiting here, as the queue holds neither.
+    async fn queue_first_waiting(&mut self, thread: ThreadId) -> Result<(), CoreError> {
+        let Some(run) = self.acp.get_mut(&thread) else { return Ok(()) };
+        if !run.first.as_ref().is_some_and(|first| !first.plan && first.author.is_none()) {
+            return Ok(());
+        }
+        let first = run.first.take().expect("checked above");
+        self.enqueue_with(thread, &first.prompt, first.attachments, true).await?;
+        Ok(())
     }
 
     /// Sends the prompt the agent was started with.
@@ -2425,6 +2444,7 @@ impl Core {
             AcpEvent::CopilotSignIn { saved, failed } => {
                 run.state = AgentState::Stopped;
                 run.sign_in = Some(sign_in::SignIn::copilot(saved, failed));
+                self.queue_first_waiting(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Ready {
                 session, loaded, modes, settings, accepts, reports_work, steers, ..
@@ -2541,6 +2561,7 @@ impl Core {
             AcpEvent::Agent(silt_acp::Event::SignIn(methods)) => {
                 let name = run.info.name.clone();
                 self.sign_in_needed(thread, methods).await?;
+                self.queue_first_waiting(thread).await?;
                 let why = format!("{name} needs you to sign in to it on this machine");
                 self.ask_ended_early(thread, why).await;
                 self.research_needs_sign_in(thread);
@@ -2682,6 +2703,24 @@ impl Core {
 
     /// The agent's session is up: a loaded one continues its recording, a
     /// new one starts its own, primed with the thread's conversation.
+    /// The agent's own session, kept as one the thread holds, so the offer to
+    /// import sessions doesn't take it for one never brought in. It goes in
+    /// the imports Silt keeps rather than its sessions, which it captures.
+    async fn hold_native_session(&self, thread: ThreadId, agent_id: &str, native: &str) -> Result<(), CoreError> {
+        let Some(agent) = native_agent(agent_id) else { return Ok(()) };
+        if !silt_agents::is_safe_id(native) {
+            return Ok(());
+        }
+        let record = silt_store::ImportRecord {
+            agent: agent.id().to_owned(),
+            session_id: native.to_owned(),
+            thread,
+            family: self.threads[&thread].family,
+        };
+        self.store.add_import(&record, now_ms()).await?;
+        Ok(())
+    }
+
     async fn acp_ready(&mut self, thread: ThreadId, native: &str, loaded: bool) -> Result<(), CoreError> {
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.ready_once = true;
@@ -2691,6 +2730,7 @@ impl Core {
         let (checkout_id, checkout, agent_id, name) =
             (run.checkout_id, run.checkout.clone(), run.info.id.clone(), run.info.name.clone());
         let earlier = run.load.take().filter(|(_, earlier)| loaded && earlier == native);
+        self.hold_native_session(thread, &agent_id, native).await?;
         if let Some((id, _)) = earlier
             && self.continue_session(&id, checkout_id).await?
         {
@@ -4409,6 +4449,7 @@ mod tests {
                 },
                 last_said: String::new(),
                 sandbox: None,
+                copilot: None,
                 computer: false,
                 folders: std::collections::BTreeMap::new(),
                 token: String::new(),
@@ -4813,6 +4854,36 @@ mod tests {
         let alone = refused(core.acp_start(None, Some(data.path()), "plain", start(None)).await);
         assert!(alone.contains("attached files go with the first prompt"), "{alone}");
         assert!(core.acp.is_empty(), "nothing was started");
+    }
+
+    #[tokio::test]
+    async fn an_acp_threads_own_agent_session_is_held_so_it_isnt_offered_for_import() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let record = ThreadRecord {
+            id: ThreadId(7),
+            family: FamilyId(8),
+            repo_root: Default::default(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        core.threads.insert(record.id, record);
+        let native = "effdd681-d635-45bc-bdf5-09241333420e";
+        core.hold_native_session(ThreadId(7), "github-copilot-cli", native).await.expect("held");
+        core.hold_native_session(ThreadId(7), "plain", "of-an-agent-silt-imports-nothing-from").await.expect("left");
+        core.hold_native_session(ThreadId(7), "github-copilot-cli", "../not-an-id").await.expect("left");
+        let held: Vec<_> = core
+            .store
+            .imports()
+            .await
+            .expect("reads")
+            .into_iter()
+            .map(|import| (import.agent, import.session_id, import.thread, import.family))
+            .collect();
+        assert_eq!(held, [(silt_agents::copilot::AGENT.to_owned(), native.to_owned(), ThreadId(7), FamilyId(8))]);
     }
 
     #[tokio::test]
