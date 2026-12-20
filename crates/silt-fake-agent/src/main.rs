@@ -33,7 +33,9 @@
 //! from it, as Claude's sign-in does, and makes the file when given `good`;
 //! given anything else, it says so and waits, as Claude's does. With
 //! `FAKE_ACP_SIGN_IN_BY_AGENT` too, it lists only a sign-in it runs itself,
-//! which fails as Antigravity's does with no browser to open.
+//! which fails as Antigravity's does with no browser to open. With
+//! `FAKE_ACP_NO_KEYCHAIN` its sign-ins ask to keep the token in plain text,
+//! as Copilot's do without a keychain (see `asks_to_store_in_plain_text`).
 
 mod copilot;
 mod mcp;
@@ -134,6 +136,9 @@ pub(crate) fn sign_in_methods(id: &str) -> serde_json::Value {
 /// link's page shows.
 fn fake_login() -> std::process::ExitCode {
     use std::io::{BufRead, Write};
+    if let Some(answered) = asks_to_store_in_plain_text() {
+        return answered;
+    }
     print!(
         "Opening browser to sign in\u{2026}\r\nIf the browser didn't open, visit: https://example.invalid/oauth?state=fake\r\nPaste code here if prompted > "
     );
@@ -152,8 +157,27 @@ fn fake_login() -> std::process::ExitCode {
     }
 }
 
+/// With `FAKE_ACP_NO_KEYCHAIN` naming a file, the sign-in goes as Copilot's
+/// does where it can't use the system keychain: once authorized it asks to
+/// keep the token in plain text, and writes the answer it gets to the file.
+fn asks_to_store_in_plain_text() -> Option<std::process::ExitCode> {
+    use std::io::{BufRead, Write};
+    let answers = std::env::var_os("FAKE_ACP_NO_KEYCHAIN")?;
+    print!(
+        "To authenticate, visit https://github.com/login/device and enter code WDJB-MJH7\r\nWaiting for authorization...\r\nSystem keychain unavailable. Store token in plaintext config file? (y/N) "
+    );
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    let _ = std::fs::write(answers, answer.trim());
+    Some(std::process::ExitCode::FAILURE)
+}
+
 fn main() -> std::process::ExitCode {
     if std::env::args().skip(1).eq(["login", "--device-code"].map(str::to_owned)) {
+        if let Some(answered) = asks_to_store_in_plain_text() {
+            return answered;
+        }
         println!("Enter WDJB-MJH7 at https://github.com/login/device");
         let _ = std::io::stdin().read_line(&mut String::new());
         return std::process::ExitCode::FAILURE;
