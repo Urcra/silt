@@ -88,6 +88,16 @@ fn each_thread_syncs_with_its_own_server_only() {
     assert_eq!(servers(&asked), [world.oss.url.clone()].into(), "one server, when named");
 }
 
+/// Stops the daemon `silt auth` started in this `SILT_HOME` when the test
+/// ends, passed or failed, before its folder is removed.
+struct StopsDaemon(std::path::PathBuf);
+
+impl Drop for StopsDaemon {
+    fn drop(&mut self) {
+        let _ = common::silt_command().args(["daemon", "stop"]).env("SILT_HOME", &self.0).output();
+    }
+}
+
 /// `silt auth login` with no code waits for the device to be approved in
 /// the browser, then saves the sign-in.
 #[test]
@@ -97,6 +107,7 @@ fn signing_in_by_approving_the_device_in_the_browser() {
     let root = common::temp_root("silt-auth");
     let server = Server::start(&root.path().join("server"));
     let silt_home = root.path().join("silt-home");
+    let _stops = StopsDaemon(silt_home.clone());
     let mut login = common::silt_command()
         .args(["auth", "login", "--server", &server.url, "--no-browser", "--name", "laptop"])
         .env("SILT_HOME", &silt_home)
