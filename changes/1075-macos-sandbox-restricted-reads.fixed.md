@@ -1,0 +1,1 @@
+- In Silt's macOS sandbox, an agent no longer reads files outside your home folder that it wasn't given, such as other volumes, `/Users/Shared` and other projects, so asking for a folder means the same as on Linux. macOS, Apple's developer tools and your toolchains stay readable.
