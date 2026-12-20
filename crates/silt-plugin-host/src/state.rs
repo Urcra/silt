@@ -252,6 +252,18 @@ impl reach::Host for State {
         self.effect(Observed::Reach { path: real.clone(), writable }, false)?;
         self.env.capabilities.reach_grant(&self.env.scope, &real, writable)
     }
+
+    fn grant_port(&mut self, port: u16) -> Result<(), String> {
+        self.granted("reach")?;
+        self.effect(Observed::ReachPort { port }, false)?;
+        self.env.capabilities.reach_grant_port(&self.env.scope, Some(port))
+    }
+
+    fn grant_local_servers(&mut self) -> Result<(), String> {
+        self.granted("reach")?;
+        self.effect(Observed::ReachLocalServers, false)?;
+        self.env.capabilities.reach_grant_port(&self.env.scope, None)
+    }
 }
 
 impl sockets::Host for State {

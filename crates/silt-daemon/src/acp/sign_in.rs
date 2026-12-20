@@ -6,7 +6,6 @@ use silt_acp::registry::{self, AgentCommand};
 use silt_acp::{SignInHow, SignInMethod};
 use silt_agents::sign_in::{Login, LoginEvent, LoginScreen};
 use silt_proto::{AgentState, SignInAsked, SignInChoice, SignInShown};
-use std::collections::BTreeMap;
 
 use silt_types::ThreadId;
 
@@ -605,15 +604,16 @@ impl Core {
         run.state = AgentState::Starting;
         run.queued.clear();
         let isolated = self.research.role(thread).isolated();
-        let folders = match run.sandbox.clone() {
-            Some((_, run_token, workspace)) if !isolated => self.folders_for(thread, &run_token, &workspace),
-            _ => BTreeMap::new(),
+        let (folders, ports) = match run.sandbox.clone() {
+            Some((_, run_token, workspace)) if !isolated => self.grants_for(thread, &run_token, &workspace),
+            _ => Default::default(),
         };
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.folders = folders.clone();
+        run.ports = ports.clone();
         let sandbox = run.sandbox.clone().map(|(reach, run_token, workspace)| super::AcpSandbox {
             copilot,
-            reach: crate::folders::widened(reach, &folders),
+            reach: crate::folders::widened(reach, &folders, &ports),
             token: run_token,
             scratch: super::run_scratch(&self.data_dir, thread, token),
             workspace,
@@ -626,9 +626,10 @@ impl Core {
         self.agent_changed(thread).await;
     }
 
-    /// Restarts the agent in a sandbox with the folders granted to it, at
-    /// the end of a turn in which they changed, telling it what's now there
-    /// once its session resumes (ADR 0102). Answers whether it did.
+    /// Restarts the agent in a sandbox with the folders (ADR 0102) and ports
+    /// (ADR 0234) granted to it, at the end of a turn in which they changed,
+    /// telling it what's now there once its session resumes. Answers whether
+    /// it did.
     pub(super) async fn restart_for_folders(&mut self, thread: ThreadId) -> bool {
         let Some(run) = self.acp.get(&thread) else { return false };
         let Some((_, token, workspace)) = &run.sandbox else { return false };
@@ -639,12 +640,12 @@ impl Core {
         if !asked {
             return false;
         }
-        let now = self.folders_for(thread, token, workspace);
+        let (now, ports) = self.grants_for(thread, token, workspace);
         let (added, removed) = crate::folders::difference(&run.folders, &now);
-        if added.is_empty() && removed.is_empty() {
+        if added.is_empty() && removed.is_empty() && ports == run.ports {
             return false;
         }
-        let note = silt_agents::notice(&crate::folders::resume_note(&added, &removed));
+        let note = silt_agents::notice(&crate::folders::resume_note(&added, &removed, &run.ports, &ports));
         self.restart_agent(thread, None, None).await;
         if let Some(run) = self.acp.get_mut(&thread) {
             run.resume_note = Some(note);

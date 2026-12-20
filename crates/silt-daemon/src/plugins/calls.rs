@@ -724,6 +724,7 @@ impl Core {
             policy: self.workspace_policy(workspace),
             org: self.workspace_org(workspace),
             folders: None,
+            own_ports: self.front.web_port().into_iter().collect(),
         }
     }
 
@@ -842,8 +843,14 @@ impl Core {
         Ok((id, channel))
     }
 
-    /// Makes `folders` the workspace's own, as the person chose on the card.
-    fn add_workspace_folders(&mut self, workspace: &str, folders: &[(String, bool)]) -> Result<(), CoreError> {
+    /// Makes `folders` and `ports` the workspace's own, as the person chose
+    /// on the card: a port `None` is local servers.
+    fn add_workspace_folders(
+        &mut self,
+        workspace: &str,
+        folders: &[(String, bool)],
+        ports: &[Option<u16>],
+    ) -> Result<(), CoreError> {
         let id = silt_workspace::WorkspaceId::new(workspace).map_err(|error| CoreError::Invalid(error.to_string()))?;
         let mut all = self.workspaces();
         let found = all
@@ -855,6 +862,14 @@ impl Core {
             // A workspace names its folders `/`-separated, and leaves out one that isn't.
             let path = if cfg!(windows) { path.replace('\\', "/") } else { path.clone() };
             *found.policy.paths.entry(path).or_insert(false) |= *writable;
+        }
+        for port in ports {
+            match port {
+                Some(port) => {
+                    found.policy.ports.insert(*port);
+                }
+                None => found.policy.local_servers = true,
+            }
         }
         self.set_workspaces(all)
     }
@@ -879,6 +894,15 @@ impl Core {
                 _ => None,
             })
             .collect();
+        let ports: Vec<Option<u16>> = prepared
+            .effects
+            .iter()
+            .filter_map(|effect| match effect {
+                silt_plugin::Effect::ReachPort { port } => Some(Some(*port)),
+                silt_plugin::Effect::ReachLocalServers => Some(None),
+                _ => None,
+            })
+            .collect();
         let mut folder_scope = crate::folders::FolderScope::Run { run: crate::folders::run_id(&call.run_hash) };
         if grant == Some(GrantScope::Always) {
             if request.decision.once {
@@ -898,10 +922,10 @@ impl Core {
                 )?;
             }
         } else if grant == Some(GrantScope::Workspace) {
-            if folders.is_empty() {
-                return Err(CoreError::Invalid("only a folder can be granted always in its workspace".into()));
+            if folders.is_empty() && ports.is_empty() {
+                return Err(CoreError::Invalid("only a folder or a port can be granted always in its workspace".into()));
             }
-            self.add_workspace_folders(&call.workspace, &folders)?;
+            self.add_workspace_folders(&call.workspace, &folders, &ports)?;
             folder_scope = crate::folders::FolderScope::Thread { until_ms: None };
         } else if let Some(scope) = grant {
             if request.decision.once {
@@ -1185,6 +1209,89 @@ mod tests {
         assert!(activity.calls[0].call.id > activity.calls[2].call.id);
         assert!(activity.broken.is_none() && activity.tools.contains(&"files".to_owned()), "{activity:?}");
         assert!(core.plugin_activity("test.nothing").await.is_err());
+    }
+
+    async fn ask_for_port(core: &mut Core, token: &str, input: Value) -> oneshot::Receiver<Response> {
+        let (reply, answer) = oneshot::channel();
+        core.plugin_call(token, "ports_request", input, reply).await;
+        answer
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_asks_for_a_port_and_the_workspaces_rules_answer_first() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let mut core = core(data.path()).await;
+        if installed::find(data.path(), "silt.ports").is_none() {
+            eprintln!("skipped: Silt was built without its plugins");
+            return;
+        }
+        let mut work = silt_workspace::Workspace::new(silt_workspace::WorkspaceId::new("work").expect("an id"), "Work");
+        work.policy.port_rules =
+            ["3000:allow", "6379:never"].iter().map(|rule| silt_workspace::PortRule::parse(rule).expect("a rule")).collect();
+        let mut all = silt_workspace::Workspaces::single(None);
+        all.workspaces.push(work);
+        core.set_workspaces(all).expect("saved");
+        let thread = ThreadId(7).to_string();
+        let this_run = crate::folders::run_of_token("work-run");
+
+        // Allowed by its rule, it's granted to this run without asking.
+        let answer = ask_for_port(&mut core, "work-run", json!({"port": 3000, "reason": "the app's dev server"})).await;
+        let Outcome::Done { output } = outcome(answer.await.expect("answers")) else { panic!("not done") };
+        assert!(output.contains("End your turn") && output.contains("localhost:3000"), "{output}");
+        let granted = crate::folders::granted_ports(data.path(), &thread, Some(&this_run), 1);
+        assert_eq!(granted, crate::folders::Ports { ports: [3000].into(), local_servers: false });
+        assert_eq!(crate::folders::granted_ports(data.path(), &thread, Some("another run"), 1), crate::folders::Ports::default());
+        assert!(crate::folders::take_pending(data.path(), &thread), "the agent restarts with it");
+
+        // Never is never.
+        let answer = ask_for_port(&mut core, "work-run", json!({"port": 6379, "reason": "a cache"})).await;
+        let Outcome::Refused { why } = outcome(answer.await.expect("answers")) else { panic!("not refused") };
+        assert!(why.contains("6379:never"), "{why}");
+
+        // Local servers no rule names are asked; granted always, they're the workspace's own.
+        let waiting = ask_for_port(&mut core, "work-run", json!({"local_servers": true, "reason": "the tests"})).await;
+        let pending = core.approvals_view(None, false).await.expect("approvals");
+        assert_eq!(pending.len(), 1);
+        let card = super::super::wasm::card_text(pending[0].card.as_ref().expect("a card"));
+        assert!(card.contains("local servers") && card.contains("The agent says: the tests"), "{card}");
+        core.approval_answer(pending[0].id, true, &pending[0].hash, Some(GrantScope::Workspace)).await.expect("approves");
+        assert!(matches!(outcome(waiting.await.expect("answers")), Outcome::Done { .. }));
+        let saved = core.workspaces();
+        let work = saved.workspaces.iter().find(|workspace| workspace.id.as_str() == "work").expect("work");
+        assert!(work.policy.local_servers);
+        assert!(crate::folders::granted_ports(data.path(), &thread, Some("a later run"), 1).local_servers);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn silts_own_port_is_never_handed_over() {
+        let data = tempfile::tempdir().expect("temp dir");
+        installed::ensure_shipped(data.path()).expect("shipped");
+        let Some(ports) = installed::find(data.path(), "silt.ports") else {
+            eprintln!("skipped: Silt was built without its plugins");
+            return;
+        };
+        let wasm = Arc::new(super::super::wasm::Wasm::default());
+        let parts = CallParts {
+            data_dir: data.path().to_owned(),
+            installed: ports,
+            tool: "request".into(),
+            thread: ThreadId(7).to_string(),
+            workspace: "work".into(),
+            environment: None,
+            checkout: None,
+            handle: tokio::runtime::Handle::current(),
+            policy: Some(silt_workspace::Policy {
+                port_rules: vec![silt_workspace::PortRule::parse("60290:allow").expect("a rule")],
+                ..silt_workspace::Policy::default()
+            }),
+            org: None,
+            folders: None,
+            own_ports: vec![60290],
+        };
+        let input = json!({"port": 60290, "reason": "the web UI"});
+        let request = tokio::task::spawn_blocking(move || wasm.prepare(&parts, &input)).await.expect("ran").expect("prepared");
+        assert_eq!(request.decision.rule, silt_plugin::Rule::Never, "whatever the rules say");
+        assert!(request.decision.why.contains("Silt itself listens"), "{}", request.decision.why);
     }
 
     async fn ask_for(core: &mut Core, token: &str, path: &std::path::Path, writable: bool) -> oneshot::Receiver<Response> {
@@ -1627,6 +1734,7 @@ mod tests {
             policy: Some(policy),
             org: Some("acme".into()),
             folders: None,
+            own_ports: Vec::new(),
         };
         let prepare = |parts: CallParts, input: Value| {
             let wasm = wasm.clone();

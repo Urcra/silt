@@ -1053,6 +1053,9 @@ enum OrgCommand {
         /// The folders agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; members' own rules only tighten these
         #[arg(long)]
         ask_folders: Option<String>,
+        /// The ports on a machine's localhost agents may ask to reach, comma-separated, each `port:allow|ask|never`, or `local-servers:allow|ask|never`; members' own rules only tighten these
+        #[arg(long)]
+        ask_ports: Option<String>,
         /// A plugin the org installs and keeps on in its workspaces, as `<id>=<git-url>#<commit>`; give it again for each
         #[arg(long)]
         plugin_install: Vec<String>,
@@ -1547,6 +1550,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 expect_handed,
                 no_nested,
                 ask_folders,
+                ask_ports,
                 plugin_install,
                 plugin_allow,
                 plugin_pin,
@@ -1559,6 +1563,7 @@ fn run() -> Result<(), Exn<CliError>> {
                 refuse_screenshot_sync,
             } => {
                 let folders = workspace::folder_rules(ask_folders.as_deref())?;
+                let port_rules = workspace::port_rules(ask_ports.as_deref())?;
                 let plugins = plugin::org_policy(
                     &plugin_install,
                     plugin_allow.as_deref(),
@@ -1597,6 +1602,7 @@ fn run() -> Result<(), Exn<CliError>> {
                     expect_handed: workspace::parse_expected(&expect_handed)?,
                     no_nested,
                     folders,
+                    port_rules,
                     plugins,
                     max_computer: computer,
                     computer_profile: computer_profile.as_deref().map(workspace::parse_computer_profile).transpose()?.flatten(),

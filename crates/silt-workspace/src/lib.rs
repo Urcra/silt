@@ -12,6 +12,7 @@ mod folders;
 mod judge;
 mod plugins;
 mod policy;
+mod ports;
 mod preset;
 mod reach;
 mod record_limit;
@@ -36,6 +37,7 @@ pub use policy::{
     AgentChoice, AgentKey, Broken, KNOWN_AGENTS, ModeMeaning, OrgPolicy, Policy, Refusal, Rules, SandboxSupport, Source,
     agent_key, check_move,
 };
+pub use ports::{LOCAL_SERVERS, PortRule};
 pub use preset::Preset;
 pub use reach::{Backend, Devices, Extra, Network, Reach, SandboxChoice};
 pub use record_limit::{

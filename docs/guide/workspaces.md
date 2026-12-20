@@ -113,6 +113,15 @@ silt workspace policy Work --ask-folders "~/code:ask,~/code/acme:allow:rw,~/code
 
 Nothing changes in the running sandbox. When the agent's turn ends, Silt stops it, starts its sandbox again with the folder at its own path, and resumes its session: in the web UI it's told what's now there and goes on by itself; `silt claude` says so in the terminal and resumes Claude Code. `silt access show <thread>` lists the folders granted, and `silt access unfolder <thread> <path>` takes one back, gone at the end of the agent's next turn. Grants are this machine's: a thread resumed elsewhere starts without them.
 
+### Agents asking for ports
+An agent that needs a server on this machine's `localhost`, such as the app's database or the servers its tests start, asks with Ports, shipped with Silt and on in every workspace, the same way. Its tool, `ports_request`, names a port, or local servers (every port but those already running, well-known services' and Silt's own), and why. The workspace's port rules answer first:
+```bash
+silt workspace policy Work --ask-ports "5432:ask,6379:never,local-servers:allow"
+```
+- Each rule names a port, or `local-servers`, and answers `allow`, `ask` or `never`; a port no rule names is asked. An org's rules (`silt org policy --ask-ports ...`) only tighten yours. Silt never hands over its own web UI's port.
+- Approved always in the workspace (`--grant workspace`), a port is added to `--ports`, and local servers stay granted to its sandboxes.
+- The agent is restarted with it when its turn ends, which stops the servers it had started. [Silt's sandbox](sandbox.md#ports-on-this-machine) says what each grant opens on Linux and macOS.
+
 ### GitHub through its plugin
 The GitHub plugin requires both an enabled workspace and a run inside Silt's sandbox. If `github_repo` is missing, check the shield in the thread's composer. A thread can override the workspace's sandbox setting. Restart the agent after turning the sandbox on.
 
@@ -188,6 +197,7 @@ A sandboxed agent holds no production keys, so it reaches production, test fleet
 | `silt.folders` | asking for more folders (above); on in every workspace |
 | `silt.github` | clones, pushes and GitHub's API (above) |
 | `silt.graphql` | `graphql_query` and `graphql_mutate` to an API you set per environment |
+| `silt.ports` | asking to reach ports on this machine's localhost (above); on in every workspace |
 | `silt.ssh-commands` | `ssh_commands_run`, one command on the hosts you set |
 
 An MCP server's tools come from [MCP servers](plugins.md#mcp-servers) rather than a plugin, whether the agent is sandboxed or not.

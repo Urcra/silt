@@ -514,6 +514,7 @@ Set the org's policy for agents started on members' machines (admins); rules not
 - `--expect-handed <EXPECT_HANDED>`: A credential each member is expected to hand the agent, as `<name>=<what it is and where to get it>`; give it again for each. The secret is never in the policy
 - `--no-nested`: Agents' own sandboxes may not run inside Silt's
 - `--ask-folders <ASK_FOLDERS>`: The folders agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; members' own rules only tighten these
+- `--ask-ports <ASK_PORTS>`: The ports on a machine's localhost agents may ask to reach, comma-separated, each `port:allow|ask|never`, or `local-servers:allow|ask|never`; members' own rules only tighten these
 - `--plugin-install <PLUGIN_INSTALL>`: A plugin the org installs and keeps on in its workspaces, as `<id>=<git-url>#<commit>`; give it again for each
 - `--plugin-allow <PLUGIN_ALLOW>`: The only plugins that may be on, comma-separated: an id, `publisher:<name>` or `git:<url>`
 - `--plugin-pin <PLUGIN_PIN>`: The one version a plugin may run at, as `<id>=<version>`; give it again for each
@@ -671,6 +672,7 @@ Change a workspace's rules; those its org sets apply as well
 - `--ports <PORTS>`: Ports on this machine its sandboxes reach, comma-separated, or `none`
 - `--paths <PATHS>`: More folders for its sandboxes, comma-separated, each read-only or with `:rw` writable, or `none`
 - `--ask-folders <ASK_FOLDERS>`: The folders its agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; or `none`
+- `--ask-ports <ASK_PORTS>`: The ports on this machine's localhost its agents may ask to reach, comma-separated, each `port:allow|ask|never`, or `local-servers:allow|ask|never` for every port but those already running; or `none`
 - `--gpu <GPU>`: Its sandboxes get the GPU: on or off
 - `--docker <DOCKER>`: Its sandboxes get the Docker socket, which is root on this machine: on or off
 - `--ssh-agent <SSH_AGENT>`: Its sandboxes get your SSH agent, which signs as you anywhere: on or off
