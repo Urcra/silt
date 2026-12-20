@@ -1,0 +1,1 @@
+- On macOS, Silt opened from Finder or the Dock finds your agents: it takes `PATH` from your login shell, so agent CLIs installed with Homebrew, nvm or npm are offered, as they are when Silt starts from a terminal.
