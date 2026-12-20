@@ -1,0 +1,1 @@
+- On macOS, `just install` installs the desktop app as Silt.app in ~/Applications, and updating from the app updates it, rather than stopping on WebKitGTK, which macOS doesn't need.
