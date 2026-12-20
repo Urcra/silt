@@ -2703,6 +2703,24 @@ impl Core {
 
     /// The agent's session is up: a loaded one continues its recording, a
     /// new one starts its own, primed with the thread's conversation.
+    /// The agent's own session, kept as one the thread holds, so the offer to
+    /// import sessions doesn't take it for one never brought in. It goes in
+    /// the imports Silt keeps rather than its sessions, which it captures.
+    async fn hold_native_session(&self, thread: ThreadId, agent_id: &str, native: &str) -> Result<(), CoreError> {
+        let Some(agent) = native_agent(agent_id) else { return Ok(()) };
+        if !silt_agents::is_safe_id(native) {
+            return Ok(());
+        }
+        let record = silt_store::ImportRecord {
+            agent: agent.id().to_owned(),
+            session_id: native.to_owned(),
+            thread,
+            family: self.threads[&thread].family,
+        };
+        self.store.add_import(&record, now_ms()).await?;
+        Ok(())
+    }
+
     async fn acp_ready(&mut self, thread: ThreadId, native: &str, loaded: bool) -> Result<(), CoreError> {
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.ready_once = true;
@@ -2712,6 +2730,7 @@ impl Core {
         let (checkout_id, checkout, agent_id, name) =
             (run.checkout_id, run.checkout.clone(), run.info.id.clone(), run.info.name.clone());
         let earlier = run.load.take().filter(|(_, earlier)| loaded && earlier == native);
+        self.hold_native_session(thread, &agent_id, native).await?;
         if let Some((id, _)) = earlier
             && self.continue_session(&id, checkout_id).await?
         {
@@ -4835,6 +4854,36 @@ mod tests {
         let alone = refused(core.acp_start(None, Some(data.path()), "plain", start(None)).await);
         assert!(alone.contains("attached files go with the first prompt"), "{alone}");
         assert!(core.acp.is_empty(), "nothing was started");
+    }
+
+    #[tokio::test]
+    async fn an_acp_threads_own_agent_session_is_held_so_it_isnt_offered_for_import() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let record = ThreadRecord {
+            id: ThreadId(7),
+            family: FamilyId(8),
+            repo_root: Default::default(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        core.threads.insert(record.id, record);
+        let native = "effdd681-d635-45bc-bdf5-09241333420e";
+        core.hold_native_session(ThreadId(7), "github-copilot-cli", native).await.expect("held");
+        core.hold_native_session(ThreadId(7), "plain", "of-an-agent-silt-imports-nothing-from").await.expect("left");
+        core.hold_native_session(ThreadId(7), "github-copilot-cli", "../not-an-id").await.expect("left");
+        let held: Vec<_> = core
+            .store
+            .imports()
+            .await
+            .expect("reads")
+            .into_iter()
+            .map(|import| (import.agent, import.session_id, import.thread, import.family))
+            .collect();
+        assert_eq!(held, [(silt_agents::copilot::AGENT.to_owned(), native.to_owned(), ThreadId(7), FamilyId(8))]);
     }
 
     #[tokio::test]
