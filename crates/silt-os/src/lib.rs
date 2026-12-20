@@ -67,6 +67,15 @@ pub fn raise_open_files() {
     unix::raise_open_files();
 }
 
+/// The TCP ports something on this machine listens on, on any address and
+/// for any user, sorted.
+pub fn listening_tcp_ports() -> io::Result<Vec<u16>> {
+    #[cfg(unix)]
+    return unix::listening_tcp_ports();
+    #[cfg(not(unix))]
+    Ok(Vec::new())
+}
+
 /// Creates `dir` closed to other users. An existing one is left as it is,
 /// since someone else, such as a service's user, may own it on purpose.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
