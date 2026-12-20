@@ -1311,6 +1311,7 @@ struct Continue {
 pub struct CliError(pub String);
 
 fn main() -> std::process::ExitCode {
+    silt_os::login_path::adopt();
     silt_os::memory::configure();
     silt_os::raise_open_files();
     // Windows gives a main thread 1 MiB, which a debug build's commands
