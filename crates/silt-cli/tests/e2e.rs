@@ -802,7 +802,11 @@ fn start_fake_acp_in(env: &Env, api: &Api, start: &serde_json::Value) -> String 
 #[test]
 fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
     let env = Env::new();
-    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on"]);
+    let shared = tempfile::tempdir().unwrap();
+    let lib = silt_os::canonicalize(shared.path()).unwrap().join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    let rules = format!("{}:allow", lib.display());
+    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on", "--ask-folders", &rules]);
     assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
     let home = tempfile::tempdir().unwrap();
     let fake = env.fake.with_file_name("silt-fake-agent");
@@ -832,6 +836,22 @@ fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
     let history = settled_history(&api, thread, "Done: hello");
     assert!(!format!("{history:?}").contains(secret));
     assert!(!live().to_string().contains(secret));
+
+    let ask = format!("Folder {}", lib.display());
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": ask})));
+    let told = format!("{} is now in your sandbox", lib.display());
+    let restarted = eventually(|| {
+        let history = api.ok("GET", &format!("/api/threads/{thread}/history"), None);
+        let noticed = history["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["kind"] == "notice" && entry["text"].as_str().is_some_and(|text| text.contains(&told)));
+        noticed && live()["state"] == "idle"
+    });
+    assert!(restarted, "restarted for the folder, it goes on without asking to sign in again: {}", live());
+    assert!(live()["sign_in"].is_null(), "{}", live());
+
     api.ok("POST", &format!("/api/threads/{thread}/agent/stop"), None);
     assert!(eventually(|| live()["state"] == "stopped"));
     api.ok("POST", "/api/agents/start", Some(serde_json::json!({"thread":thread,"agent":agent,"prompt":"again"})));

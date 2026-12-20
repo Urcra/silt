@@ -61,6 +61,10 @@ pub(crate) struct AcpRun {
     /// What its sandbox reaches and the run's token, when it runs in Silt's
     /// sandbox, for starting it again the same way (ADR 0093).
     pub(crate) sandbox: Option<(silt_workspace::Reach, String, String)>,
+    /// The Copilot sign-in chosen for its sandbox's gateway, which a restart
+    /// for a granted folder or an added MCP server keeps rather than asking
+    /// again. It goes when the agent stops, a session token with it.
+    copilot: Option<sign_in::CopilotAuth>,
     /// Whether its thread had added computer use when it started, which it
     /// keeps until it starts again (ADR 0161).
     pub(crate) computer: bool,
@@ -1138,6 +1142,7 @@ impl Core {
                 account,
                 last_said: String::new(),
                 sandbox: kept,
+                copilot: None,
                 computer: added,
                 folders,
                 token: run_token,
@@ -4409,6 +4414,7 @@ mod tests {
                 },
                 last_said: String::new(),
                 sandbox: None,
+                copilot: None,
                 computer: false,
                 folders: std::collections::BTreeMap::new(),
                 token: String::new(),
