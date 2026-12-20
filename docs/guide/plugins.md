@@ -8,7 +8,7 @@ Silt runs WebAssembly plugins on this machine, outside the agent's sandbox. The 
 An agent outside Silt's sandbox may still use GitHub through Git or the GitHub CLI (`gh`). Those commands use the access available to the agent on the machine. The GitHub plugin's rules apply only to calls through the plugin.
 
 ## Where plugins come from
-- **Shipped with Silt:** Folders, GitHub, GraphQL API and SSH commands. They update with Silt. The Local MCP and Remote MCP plugins became [MCP servers](#mcp-servers): one set up is moved over, with its command, hosts, URL and token, the first time Silt starts.
+- **Shipped with Silt:** Folders, GitHub, GraphQL API, Ports and SSH commands. They update with Silt. The Local MCP and Remote MCP plugins became [MCP servers](#mcp-servers): one set up is moved over, with its command, hosts, URL and token, the first time Silt starts.
 - **Git:** `silt plugin add <git-url>#<tag>`, or Settings › Plugins › Add from git. Silt clones it with your own git sign-in, shows everything it gets before anything of it is built or run, and builds it offline in a sandbox that sees only the repository.
 - **A folder you're writing one in:** `silt plugin dev <folder>`, with `--watch` to build it again on every change ([Writing a plugin](writing-plugins.md)).
 - **Your org:** its policy can install plugins from git at a commit on its members' machines, on and locked in its workspaces ([Workspaces](workspaces.md#an-orgs-plugins)).

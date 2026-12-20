@@ -31,6 +31,15 @@ These are the folders whose changes outlive the run, and so the ones to review:
 - **What plugins give it:** a folder Folders granted writable, and the work area at `/silt/work` where it clones what GitHub's plugin keeps for the thread ([Plugins](plugins.md)).
 - **What the workspace hands over writable**, with `--paths /path:rw`, `--docker on` or `--ssh-agent on`. Docker is root on your machine, and the SSH agent signs as you, so a workspace that hands those over gives up much of the above.
 
+## Ports on this machine
+An agent in the sandbox reaches no server on this machine's `localhost` but the ports its workspace hands it (`--ports`). When it needs one, such as the app's database, or the test and dev servers it starts itself, it asks with Ports' tool, `ports_request`, as it asks for a folder:
+- **One port:** a card names `localhost:<port>` and the agent's reason. Whatever listens there answers the agent, with what it lets anyone on this machine do: a database that trusts local connections gives it all its data.
+- **Local servers:** every port but those listening when the agent starts, well-known services' (databases, queues, search, local models, container engines) and Silt's own. It's for tests and dev servers, including those on random ports. A service you start after the agent did is reachable to it, unless it's a well-known one.
+- **The workspace's rules answer first:** `silt workspace policy <workspace> --ask-ports 5432:ask,6379:never,local-servers:ask`. A port no rule names is asked, and an org's rules only tighten yours. Silt never hands over the port its own web UI listens on.
+- **Then it's restarted with it**, when its turn ends, and its session goes on. The restart stops what it had started, so it should ask before starting the servers it will connect to.
+
+On Linux the agent has a `localhost` of its own, so the servers it starts already answer it and local servers change nothing; a granted port is relayed into its network. On macOS the sandbox shares this machine's `localhost`, so it lets the agent connect only to the ports granted, or to local servers.
+
 ## Starting on a Mac
 In the desktop app, open **Settings → Workspaces**, choose the workspace, and check **Run its agents in Silt's sandbox**. Confirm **Seatbelt** is selected and save the workspace. Start a new thread in a test project. Ask the agent to edit a file and stage it, then stop and restart the agent and check the thread's access settings. Use **No network** for a local agent that doesn't need a connection. For a hosted model, allow its provider through the gateway.
 

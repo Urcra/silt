@@ -107,6 +107,15 @@ interface reach {
 
     /// Widens the agent's sandbox at its next restart; only as approved.
     grant: func(real: string, writable: bool) -> result<_, string>;
+
+    /// Lets the agent's sandbox reach a port on this machine's localhost
+    /// from its next restart; only as approved.
+    grant-port: func(port: u16) -> result<_, string>;
+
+    /// Lets the agent's sandbox reach local servers from its next restart:
+    /// every port on localhost but those listening as it starts,
+    /// well-known services' and Silt's own; only as approved.
+    grant-local-servers: func() -> result<_, string>;
 }
 
 /// TCP to the hosts and ports the manifest names. Silt can't check what's

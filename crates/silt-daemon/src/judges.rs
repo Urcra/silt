@@ -271,7 +271,7 @@ impl Core {
         };
         let token = run.token.clone();
         let sandbox = run.sandbox.as_ref().map(|(reach, token, workspace)| AcpSandbox {
-            reach: crate::folders::widened(reach.clone(), &run.folders),
+            reach: crate::folders::widened(reach.clone(), &run.folders, &run.ports),
             token: token.clone(),
             scratch: judge_scratch(&self.data_dir, thread),
             copilot: None,

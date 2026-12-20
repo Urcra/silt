@@ -10,7 +10,7 @@ pub struct Shipped {
     pub everywhere: bool,
 }
 
-pub const PLUGINS: [Shipped; 4] = [
+pub const PLUGINS: [Shipped; 5] = [
     Shipped {
         manifest: include_str!("../../../plugins/folders/silt-plugin.toml"),
         readme: include_str!("../../../plugins/folders/README.md"),
@@ -28,6 +28,12 @@ pub const PLUGINS: [Shipped; 4] = [
         readme: include_str!("../../../plugins/graphql/README.md"),
         wasm: include_bytes!(concat!(env!("OUT_DIR"), "/graphql.wasm")),
         everywhere: false,
+    },
+    Shipped {
+        manifest: include_str!("../../../plugins/ports/silt-plugin.toml"),
+        readme: include_str!("../../../plugins/ports/README.md"),
+        wasm: include_bytes!(concat!(env!("OUT_DIR"), "/ports.wasm")),
+        everywhere: true,
     },
     Shipped {
         manifest: include_str!("../../../plugins/ssh-commands/silt-plugin.toml"),

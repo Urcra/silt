@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// The packages shipped, by the name of their folder in `plugins/`.
-const SHIPPED: [&str; 4] = ["folders", "github", "graphql", "ssh-commands"];
+const SHIPPED: [&str; 5] = ["folders", "github", "graphql", "ports", "ssh-commands"];
 
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("../../plugins");
