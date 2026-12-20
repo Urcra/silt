@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 mod clone;
+pub mod login_path;
 pub mod memory;
 mod secrets;
 mod wsl;
