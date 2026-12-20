@@ -60,6 +60,13 @@ pub fn make_private_dir(dir: &Path) -> io::Result<()> {
     imp::make_private_dir(dir)
 }
 
+/// macOS starts every process, a daemon serving several agents too, with
+/// room for 256 open files.
+pub fn raise_open_files() {
+    #[cfg(unix)]
+    unix::raise_open_files();
+}
+
 /// Creates `dir` closed to other users. An existing one is left as it is,
 /// since someone else, such as a service's user, may own it on purpose.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
