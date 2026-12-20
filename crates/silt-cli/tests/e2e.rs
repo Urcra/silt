@@ -3667,7 +3667,6 @@ fn an_agent_proposes_an_mcp_server_and_the_person_decides_in_the_chat() {
 /// starts its sandbox again with the folder, read-only, and tells it what's
 /// there. A folder the rules never give stays out.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(target_os = "macos", ignore = "under Seatbelt an agent reads a folder outside home folders before asking (#1075)")]
 #[test]
 fn a_sandboxed_agent_asks_for_a_folder_and_is_restarted_with_it() {
     if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {

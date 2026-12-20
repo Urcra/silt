@@ -63,19 +63,32 @@ const BASE: &str = r#"(version 1)
   (regex #"^/dev/fd/[0-9]+$"))
 "#;
 
+/// What a run reads of the machine where reads are restricted to it and the
+/// plan's mounts (ADR 0234): macOS itself, Apple's developer tools that
+/// `/usr/bin/git` and `cc` hand over to, and the frameworks installers put in
+/// `/Library`.
+const SYSTEM_READS: &str = r#";; dyld reads the root directory itself even when all libraries are in /System.
+(allow file-read-data (literal "/"))
+;; A path through `/var`, `/tmp` or `/etc`, links into `/private`, is refused
+;; unless the link itself can be read, even when what it leads to is mounted.
+(allow file-read-metadata (literal "/var") (literal "/tmp") (literal "/etc"))
+;; `realpath` stats each folder above what it resolves.
+(allow file-read-metadata (literal "/Library") (literal "/Applications") (literal "/private") (literal "/private/var") (literal "/private/var/db"))
+(allow file-read* (subpath "/System") (subpath "/Library/Apple"))
+(allow file-read* (subpath "/Library/Developer") (literal "/private/var/db/xcode_select_link"))
+(allow file-read* (regex #"^/Applications/Xcode[^/]*\.app(/|$)"))
+(allow file-read* (subpath "/Library/Frameworks") (subpath "/Library/Java"))
+(allow file-read* (subpath "/private/var/select") (subpath "/private/var/db/timezone"))
+(allow file-read* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/urandom") (literal "/dev/random"))
+(allow file-read* (literal "/dev/tty") (literal "/dev/ptmx") (literal "/dev/dtracehelper"))
+(allow file-read* (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/[0-9]+$"))
+"#;
+
 /// The profile for `plan`.
 pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
     let mut out = String::from(BASE);
     if plan.restrict_seatbelt_reads {
-        // dyld reads the root directory itself even when all libraries are in /System.
-        // A path through `/var`, `/tmp` or `/etc`, links into `/private`, is refused
-        // unless the link itself can be read, even when what it leads to is mounted.
-        out.push_str(
-            "(allow file-read-data (literal \"/\"))\n\
-             (allow file-read-metadata (literal \"/var\") (literal \"/tmp\") (literal \"/etc\"))\n\
-             (allow file-read* (subpath \"/System\") (subpath \"/Library/Apple\"))\n\
-             (allow file-read* (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n",
-        );
+        out.push_str(SYSTEM_READS);
     } else {
         out.push_str("(allow file-read*)\n");
     }
@@ -238,6 +251,13 @@ mod tests {
             assert_eq!(decides(&profile, "file-read-metadata", link), Some(true), "{link}");
         }
         assert_eq!(decides(&profile, "file-read*", "/var/db/x"), None);
+        assert_eq!(decides(&profile, "file-read*", "/Library/Developer/CommandLineTools/usr/bin/git"), Some(true), "Apple's git");
+        assert_eq!(decides(&profile, "file-read*", "/private/var/select/sh"), Some(true), "what /bin/sh runs");
+        assert_eq!(decides(&profile, "file-read-metadata", "/Library"), Some(true), "realpath's walk");
+        assert_eq!(decides(&profile, "file-read*", "/Library"), None, "but not listed");
+        assert_eq!(decides(&profile, "file-read*", "/Library/Preferences/com.example.plist"), None);
+        assert_eq!(decides(&profile, "file-read*", "/Volumes/Backup/x"), None);
+        assert_eq!(decides(&profile, "file-read*", "/Users/Shared/x"), Some(false));
         assert_eq!(decides(&profile, "file-read*", "/usr/bin/git"), Some(true));
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/src/app/main.rs"), Some(true));
     }
