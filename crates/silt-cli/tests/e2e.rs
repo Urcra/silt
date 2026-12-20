@@ -839,6 +839,40 @@ fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
     assert!(!fs::read_to_string(&api.log).unwrap().contains(secret));
 }
 
+/// Where Copilot can't use the system keychain, as over SSH, its sign-in
+/// asks to keep the token in plain text and waits. Silt answers no for the
+/// person and ends the sign-in, saying why on the card, rather than leave
+/// it waiting on a question the card can't answer.
+#[test]
+fn a_copilot_sign_in_asking_to_keep_its_token_in_plain_text_is_declined_and_explained() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let markers = tempfile::tempdir().expect("temp dir");
+    let (signed_in, answer) = (markers.path().join("signed-in"), markers.path().join("answer"));
+    let agent = "github-copilot-cli";
+    let agents = serde_json::json!([{"id": agent, "name": "Fake Copilot", "command": fake,
+        "env": {"COPILOT_HOME": markers.path().join("home"), "FAKE_ACP_SIGN_IN": signed_in, "FAKE_ACP_NO_KEYCHAIN": answer}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let started =
+        api.ok("POST", "/api/agents/start", Some(serde_json::json!({"clone": env.repo, "agent": agent, "prompt": "hello"})));
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"].clone();
+    assert!(eventually(|| live()["sign_in"]["methods"][0]["id"] == "fake-login"), "{}", live());
+
+    api.ok("POST", &format!("/api/threads/{thread}/agent/sign-in"), Some(serde_json::json!({"method": "fake-login"})));
+    let mut seen = serde_json::Value::Null;
+    let explained = eventually(|| {
+        seen = live();
+        seen["sign_in"]["running"].is_null()
+            && seen["sign_in"]["failed"].as_str().is_some_and(|failed| failed.contains("keychain"))
+    });
+    assert!(explained, "the sign-in ends, saying why: {seen}");
+    assert!(eventually(|| fs::read_to_string(&answer).is_ok_and(|said| said == "N")), "Silt answered no");
+    assert!(!signed_in.exists());
+}
+
 /// An agent whose own sign-in expired waits on a card, not an error
 /// (ADR 0056): its sign-in runs on its machine, the card shows the link and
 /// takes the code from its page, and the agent goes on with what it was

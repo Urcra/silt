@@ -45,6 +45,33 @@ pub(super) fn read_copilot(account: Option<silt_agents::KeyringKey>) -> Option<S
 /// How much of a sign-in's output is kept, from its end.
 const KEPT_OUTPUT: usize = 256 * 1024;
 
+const NO_KEYCHAIN: &str = "Copilot couldn't keep its sign-in in the system keychain, as happens when Silt was started over SSH \
+     or no keyring (Secret Service) runs, and asked to save it in plain text instead. Silt said no. Start Silt from your desktop \
+     session and sign in again, run `copilot login` in a terminal to choose plain text yourself, or run the thread in Silt's \
+     sandbox and use a session token.";
+
+const NO_KEYCHAIN_IN_SANDBOX: &str = "Copilot couldn't use Keychain. Use a session token instead of saving it in plain text.";
+
+/// Copilot asks this when it can't keep its sign-in in the system keychain,
+/// and waits on an answer the card has no way to give.
+fn asks_to_store_in_plain_text(agent: &str, output: &[u8]) -> bool {
+    let copilot = super::native_agent(agent).is_some_and(|agent| agent.id() == silt_agents::copilot::AGENT);
+    let tail = LoginScreen::read(output).tail.to_ascii_lowercase();
+    copilot && (tail.contains("plain text") || tail.contains("plaintext"))
+}
+
+/// Answers no for the person, who never chose to keep a token in plain text.
+fn decline_plain_text(running: &mut Running) {
+    if let Some(mut login) = running.login.take() {
+        let _ = login.type_line("N");
+        // Dropping it kills it: it's given a moment to read the answer and end by itself first.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(login);
+        });
+    }
+}
+
 /// The agent needs signing in: the ways it lists, and the sign-in under way.
 #[derive(Debug, Default)]
 pub(super) struct SignIn {
@@ -482,15 +509,12 @@ impl Core {
         match event {
             LoginEvent::Output(chunk) => {
                 running.took(chunk);
-                if sign_in.copilot_gateway {
-                    let tail = LoginScreen::read(&running.output).tail.to_ascii_lowercase();
-                    if tail.contains("plain text") || tail.contains("plaintext") {
-                        sign_in.running = None;
-                        sign_in.failed =
-                            Some("Copilot couldn't use Keychain. Use a session token instead of saving it in plain text.".into());
-                        self.agent_changed(thread).await;
-                        return;
-                    }
+                if asks_to_store_in_plain_text(&run.info.id, &running.output) {
+                    decline_plain_text(running);
+                    sign_in.running = None;
+                    sign_in.failed = Some(if sign_in.copilot_gateway { NO_KEYCHAIN_IN_SANDBOX } else { NO_KEYCHAIN }.into());
+                    self.agent_changed(thread).await;
+                    return;
                 }
                 self.announce_agent(thread);
             }
@@ -854,7 +878,14 @@ impl Core {
         let name = open.agent.name.clone();
         let Some(running) = open.sign_in.running.as_mut().filter(|running| running.token == token) else { return };
         match event {
-            LoginEvent::Output(chunk) => running.took(chunk),
+            LoginEvent::Output(chunk) => {
+                running.took(chunk);
+                if asks_to_store_in_plain_text(&open.agent.id, &running.output) {
+                    decline_plain_text(running);
+                    open.sign_in.running = None;
+                    open.sign_in.failed = Some(NO_KEYCHAIN.into());
+                }
+            }
             LoginEvent::Exited { success: true } => {
                 let open = self.account_sign_ins.remove(account).expect("checked above");
                 let key = silt_workspace::agent_key(&open.agent.id);
