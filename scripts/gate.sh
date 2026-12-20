@@ -93,6 +93,9 @@ has_voice=false
 [ "$(uname -s)" = Linux ] && [ "${SILT_SKIP_VOICE:-0}" = 0 ] && has_voice=true
 
 if in_part checks; then
+step "names that differ only in case"
+sh scripts/check-case.sh
+
 step "formatting"
 cargo fmt --all -- --check
 if $has_voice; then (cd crates/silt-voice && cargo fmt -- --check); fi
