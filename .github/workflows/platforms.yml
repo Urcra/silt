@@ -104,8 +104,6 @@ jobs:
       # take for one another, which only a build here shows.
       - name: Web UI
         run: |
-          # pnpm runs scripts with cmd.exe on Windows, which can't run build-wasm.sh.
-          if [ "$RUNNER_OS" = Windows ]; then export npm_config_script_shell='C:\Program Files\Git\bin\bash.exe'; fi
           pnpm -C web install --frozen-lockfile
           pnpm -C web build
       - name: Clippy
