@@ -64,10 +64,25 @@ fn each_agent_s_plan_usage_is_read_with_its_own_sign_in() {
                     .into_response()
                 }),
             )
-            .route("/codex", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/codex", get(|headers: HeaderMap| async move {
+                if !signed(&headers, "Bearer qudiks-chatgpt") || headers.get("chatgpt-account-id").is_none_or(|id| id != "qudiks-account") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                axum::Json(json!({
+                    "plan_type": "plus",
+                    "rate_limit": {"primary_window": {"used_percent": 42, "limit_window_seconds": 18000}},
+                })).into_response()
+            }))
             .route(
                 "/copilot",
                 get(|headers: HeaderMap| async move {
+                    if signed(&headers, "Bearer qudiks-github") && headers.contains_key("copilot-integration-id") {
+                        return axum::Json(json!({
+                            "copilot_plan": "business",
+                            "quota_reset_date": "2099-02-01",
+                            "quota_snapshots": {"premium_interactions": {"credits_used": 2500, "entitlement": 20000}},
+                        })).into_response();
+                    }
                     if !signed(&headers, "token gho_copilot") {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
@@ -177,6 +192,46 @@ fn each_agent_s_plan_usage_is_read_with_its_own_sign_in() {
         copilot["limits"],
         json!([{"name": "Premium requests", "used_percent": 25.0, "resets_at_ms": 4_073_587_200_000_i64}])
     );
+
+    // Both of Qudiks' accounts differ from the ones Codex and Copilot use.
+    let home = laptop.agents.join("qudiks");
+    fs::write(home.join("auth.json"), r#"{"tokens":{"access_token":"qudiks-chatgpt","account_id":"qudiks-account"}}"#)
+        .expect("auth");
+    fs::write(home.join("github_copilot_auth.json"), r#"{"domain":"github.com","github_token":"qudiks-github"}"#)
+        .expect("github");
+    let config = home.join("config.toml");
+    fs::write(&config, r#"model_provider = "github-copilot""#).expect("config");
+    let github = laptop.web("GET", "/api/agents/qudiks-acp/usage", None);
+    assert_eq!(github["agent"], "Qudiks");
+    assert_eq!(github["plan"], "Business");
+    assert_eq!(github["page"], copilot["page"]);
+    assert_eq!(github["limits"], json!([{"name": "AI credits", "used_percent": 12.5, "resets_at_ms": 4_073_587_200_000_i64}]));
+
+    // Turning plan usage off hides the cached answer and blocks manual refresh too.
+    let network = |enabled| {
+        laptop.web(
+            "PUT",
+            "/api/network-settings",
+            Some(json!({"offline": false, "update_checks": false, "plan_usage": enabled, "agent_registry": false})),
+        )
+    };
+    network(false);
+    let off = laptop.web("GET", "/api/agents/qudiks-acp/usage?refresh=true", None);
+    assert_eq!(off["limits"], json!([]));
+    assert!(off["unavailable"].as_str().is_some_and(|why| why.contains("Settings › Network")), "{off}");
+    network(true);
+
+    fs::write(&config, r#"model_provider = "openai""#).expect("config");
+    let chatgpt = laptop.web("GET", "/api/agents/qudiks/usage", None);
+    assert_eq!(chatgpt["agent"], "Qudiks");
+    assert_eq!(chatgpt["plan"], "Plus");
+    assert_eq!(chatgpt["page"], codex["page"]);
+    assert_eq!(chatgpt["limits"][0]["used_percent"], 42.0);
+    assert_eq!(chatgpt["recorded"], false);
+
+    fs::write(&config, r#"model_provider = "endpoint""#).expect("config");
+    let local = laptop.web("GET", "/api/agents/qudiks-acp/usage", None);
+    assert_eq!(local["limits"], json!([]));
 
     let agy = laptop.web("GET", "/api/agents/antigravity-acp/usage", None);
     assert_eq!(agy["agent"], "Antigravity");
