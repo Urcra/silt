@@ -40,6 +40,7 @@ use tauri::webview::WebviewBuilder;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri::window::Color;
 use tauri::{AppHandle, LogicalPosition, Manager, Theme, Url, Webview, WebviewUrl, Window};
+use tauri_plugin_deep_link::DeepLinkExt as _;
 
 use crate::backends::{Backend, Target};
 use crate::daemon::{Answer, DesktopError};
@@ -409,10 +410,28 @@ fn main() {
             let learning = machines.clone();
             std::thread::spawn(move || learning.learn_local(&native_silt()));
             let _ = state.backends.set(Arc::new(Backends { fixed, machines }));
+            // macOS hands a `silt://` link over as an Apple Event, at launch
+            // and to a running app alike, never in argv.
+            let opened = state.clone();
+            app.deep_link().on_open_url(move |event| {
+                if let Some(wanted) = link_in(event.urls().into_iter().map(String::from), &opened.known()) {
+                    tracing::info!(
+                        kind = wanted.backend.kind(),
+                        name = wanted.backend.name(),
+                        "a silt:// link opened in the app"
+                    );
+                    *opened.target.lock().expect("lock") = wanted;
+                }
+                if let Some(app) = opened.app.get() {
+                    show(app);
+                }
+            });
             let known = state.known();
-            let asked = link_in(args, &known);
+            let launched_by = app.deep_link().get_current().ok().flatten().unwrap_or_default().into_iter().map(String::from);
+            let asked = link_in(args.into_iter().chain(launched_by), &known);
             let opened_by_link = asked.is_some();
             if let Some(asked) = asked {
+                tracing::info!(kind = asked.backend.kind(), name = asked.backend.name(), "opened by a silt:// link");
                 *state.target.lock().expect("lock") = asked;
             }
             // Opened by itself, the window shows where it last did, not this computer every time.
