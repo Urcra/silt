@@ -3,7 +3,9 @@
 Silt is one binary, `silt`: the CLI, the daemon on each machine, and the server. The desktop app shows its workspace in a window. Install both on each computer you work on, and `silt` alone on a server or a machine you reach over SSH.
 
 ## The desktop app
-There's no stable release yet. The [nightly release](https://github.com/Urcra/silt/releases/tag/nightly) has `main` built each night: the desktop app as an AppImage, deb or rpm on Linux, a dmg for each kind of Mac, and an installer or MSI on Windows, each carrying the `silt` it was built with. It also has `silt` alone for each platform, with `SHA256SUMS`. Nothing in it is signed yet, so macOS and Windows warn the first time. [The desktop app](desktop.md) covers what it does.
+There's no stable release yet. The [nightly release](https://github.com/Urcra/silt/releases/tag/nightly) has `main` built each night: the desktop app as an AppImage, deb or rpm on Linux, a dmg for each kind of Mac, and an installer or MSI on Windows, each carrying the `silt` it was built with. It also has `silt` alone for each platform, with `SHA256SUMS`. Nothing in it is signed by a known developer yet, so macOS and Windows warn the first time. [The desktop app](desktop.md) covers what it does.
+
+On a Mac, open the dmg and drag Silt to Applications before opening it. The first time, macOS says Silt "can't be opened because Apple cannot check it for malicious software": choose OK, then open System Settings › Privacy & Security, where it says Silt was blocked, and choose **Open Anyway**. `silt` from its archive is blocked the same way the first time it runs, and allowed the same way, or with `xattr -d com.apple.quarantine silt`.
 
 ## With Cargo
 Cargo builds `silt` everywhere Rust does, and updates the same way:
