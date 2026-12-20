@@ -93,14 +93,16 @@ pub fn seatbelt_args(plan_path: &Path, command: &[OsString]) -> Result<Vec<OsStr
         serde_json::from_slice(&bytes).or_raise(|| CliError("the sandbox's plan isn't one".into()))?;
     // Seatbelt matches what a path resolves to, such as `/private/tmp`
     // for `/tmp`.
-    for mount in &mut plan.mounts {
-        if let Ok(real) = std::fs::canonicalize(&mount.path) {
-            mount.path = real;
+    plan.cwd = std::fs::canonicalize(&plan.cwd).unwrap_or(plan.cwd);
+    for path in plan.mounts.iter_mut().map(|mount| &mut mount.path).chain(&mut plan.sockets) {
+        if let Ok(real) = std::fs::canonicalize(&*path) {
+            *path = real;
         }
     }
     let home = silt_os::home_dir().map(|home| std::fs::canonicalize(&home).unwrap_or(home));
     let homes = home.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    let profile = silt_workspace::seatbelt_profile(&plan, &silt_workspace::SeatbeltPaths { home, homes });
+    let scratch = plan_path.parent().map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()));
+    let profile = silt_workspace::seatbelt_profile(&plan, &silt_workspace::SeatbeltPaths { home, homes, scratch });
     let path = plan_path.with_file_name("seatbelt.sb");
     std::fs::write(&path, profile).or_raise(|| CliError("cannot write the sandbox's profile".into()))?;
     Ok(silt_os::seatbelt::args(&path, command))

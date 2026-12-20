@@ -5,6 +5,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 silt="${SILT:-$root/target/debug/silt}"
 work=$(mktemp -d /tmp/silt-web-XXXXXX)
+work=$(cd "$work" && pwd -P)
 # A failure partway leaves nothing running or on disk.
 trap 'status=$?; [ "$status" -eq 0 ] || "$root/web/e2e/abandon.sh" "$work" "$silt"; exit "$status"' EXIT
 export SILT_HOME="$work/silt"
@@ -16,6 +17,7 @@ export HOME="$work/home"
 unset CODEX_HOME GEMINI_CLI_HOME COPILOT_HOME XDG_DATA_HOME XDG_CONFIG_HOME
 mkdir -p "$HOME"
 export SILT_CLAUDE_BIN="$root/web/e2e/fake-claude.sh"
+export SILT_COPILOT_BIN="$work/no-copilot"
 export SILT_HOOK="$silt hook"
 mkdir -p "$CLAUDE_CONFIG_DIR" "$work/repo/src"
 cd "$work/repo"

@@ -1097,6 +1097,8 @@ export const api = {
     }),
   /** Signs the thread's agent in by one of the ways it lists; the sign-in runs on the agent's machine (ADR 0056). */
   signIn: (id: string, method: string) => request<string>('POST', `${thread(id)}/agent/sign-in`, { method }),
+  copilotSignIn: (id: string, choice: { method: 'saved' | 'github' } | { method: 'session'; token: string }) =>
+    request<string>('POST', `${thread(id)}/agent/sign-in/copilot`, choice),
   /** Passes a code from the sign-in's page on to the sign-in. */
   signInCode: (id: string, code: string) => request<string>('POST', `${thread(id)}/agent/sign-in/code`, { code }),
   cancelSignIn: (id: string) => request<string>('POST', `${thread(id)}/agent/sign-in/cancel`),

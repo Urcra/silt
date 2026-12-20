@@ -1,6 +1,6 @@
 import type { ThreadSummary } from '../api'
 import { ContextMenu, Icon, Menu } from '../ui'
-import type { RowActions } from './rowActions'
+import type { RowActions } from './useRowActions'
 import { useThreadMenu } from './ThreadMenu'
 
 const DOTS = 'inline-flex items-center rounded-sm p-1 text-fg-2 hover:bg-surface-2 hover:text-fg-1'
