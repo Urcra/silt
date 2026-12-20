@@ -68,8 +68,11 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
     let mut out = String::from(BASE);
     if plan.restrict_seatbelt_reads {
         // dyld reads the root directory itself even when all libraries are in /System.
+        // A path through `/var`, `/tmp` or `/etc`, links into `/private`, is refused
+        // unless the link itself can be read, even when what it leads to is mounted.
         out.push_str(
             "(allow file-read-data (literal \"/\"))\n\
+             (allow file-read-metadata (literal \"/var\") (literal \"/tmp\") (literal \"/etc\"))\n\
              (allow file-read* (subpath \"/System\") (subpath \"/Library/Apple\"))\n\
              (allow file-read* (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n",
         );
@@ -213,6 +216,10 @@ mod tests {
         plan.restrict_seatbelt_reads = true;
         let profile = profile(&plan, &paths);
         assert_eq!(decides(&profile, "file-read*", "/private/tmp/another-process/file"), None);
+        for link in ["/var", "/tmp", "/etc"] {
+            assert_eq!(decides(&profile, "file-read-metadata", link), Some(true), "{link}");
+        }
+        assert_eq!(decides(&profile, "file-read*", "/var/db/x"), None);
         assert_eq!(decides(&profile, "file-read*", "/usr/bin/git"), Some(true));
         assert_eq!(decides(&profile, "file-read*", "/Users/ada/src/app/main.rs"), Some(true));
     }
