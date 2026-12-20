@@ -3747,6 +3747,13 @@ ranges: Array<string>,
  */
 ports: Array<number>, 
 /**
+ * Every port on this machine's `localhost` but those listening when
+ * the run starts, well-known services' and Silt's own, so an agent's
+ * own test and dev servers answer it where it can't have a loopback of
+ * its own, as on macOS (ADR 0234). A run with one needs nothing more.
+ */
+local_servers: boolean, 
+/**
  * Extra folders, and whether each is writable.
  */
 paths: { [key in string]: boolean }, gpu: boolean, docker: boolean, ssh_agent: boolean, 

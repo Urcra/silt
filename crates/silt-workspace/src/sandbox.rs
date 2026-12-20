@@ -293,6 +293,15 @@ pub struct SandboxPlan {
     /// On macOS, deny reads outside the system and the plan's mounts.
     #[serde(default)]
     pub restrict_seatbelt_reads: bool,
+    /// Where the run can't have a loopback of its own, as on macOS: every
+    /// port on this machine's `localhost` but those in `listening` and
+    /// well-known services' ([`Reach::local_servers`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_servers: bool,
+    /// The ports listening on this machine when the run started, which
+    /// `local_servers` leaves closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listening: Vec<u16>,
     /// Why each handed credential the sandbox doesn't get was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_refused: Vec<String>,
@@ -525,6 +534,8 @@ pub fn plan(paths: &RunPaths, reach: &Reach) -> SandboxPlan {
         sockets: paths.run_socket.iter().cloned().collect(),
         gateway_port: None,
         restrict_seatbelt_reads: false,
+        local_servers: reach.local_servers,
+        listening: Vec::new(),
         handed_refused,
     }
 }

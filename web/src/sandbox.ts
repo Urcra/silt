@@ -93,6 +93,7 @@ export function reachOf(policy: Policy): Reach {
     device_nodes: devices === 'named' || devices === 'relayed' ? (policy.device_nodes ?? []) : [],
     ranges: allowed('ranges') ? (policy.ranges ?? []) : [],
     ports: allowed('ports') ? (policy.ports ?? []) : [],
+    local_servers: false,
     paths: allowed('paths') ? (policy.paths ?? {}) : {},
     gpu: Boolean(policy.gpu) && allowed('gpu'),
     docker: Boolean(policy.docker) && allowed('docker'),
