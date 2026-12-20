@@ -1,0 +1,1 @@
+- A new thread's first prompt is kept while its agent waits for you to sign in: it waits in the thread's queue, so a restart of Silt meanwhile no longer loses it.
