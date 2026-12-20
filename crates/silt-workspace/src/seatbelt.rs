@@ -186,6 +186,8 @@ mod tests {
         decided
     }
 
+    // Seatbelt runs only on macOS; elsewhere the plan joins `.git` with the host's separator.
+    #[cfg(unix)]
     #[test]
     fn the_home_is_closed_but_for_what_the_plan_mounts() {
         let (plan, paths) = run();
