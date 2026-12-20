@@ -26,7 +26,7 @@ silt plugin dev .
   - `http`, to the `hosts` it names, or those a setting names (`hosts_from`);
   - `git`, for mirrors of the repositories it works with, and `agent-files`, to show them to the agent read-only;
   - `thread-read`, to read the agent's checkout;
-  - `reach`, to give the agent's sandbox more, as Folders does;
+  - `reach`, to give the agent's sandbox more: a folder, as Folders does, or a port on this machine's localhost, as Ports does;
   - `sockets`, `ssh` and `mcp-process`: TCP to the hosts and ports it names, one command over SSH, and a local MCP server it starts. Silt can't check what these do, so each call that uses one is labelled so, and an org can refuse them.
 - **`[[credentials]]`:** what each is for, the hosts it goes to, how it's sent (`send`), and how to get one (`how`). Silt adds it to the plugin's requests to those hosts; the plugin never sees it. One can be `same_as` another, so a token serves an API and git.
 - **`[[actions]]`:** each a `read` or a `change`, its `default` rule (`allow`, `ask` or `never`), and the `fields` people's rules can match, such as `branch`. `once = true` makes each call approved on its own.

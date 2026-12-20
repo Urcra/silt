@@ -13,7 +13,7 @@
 //! optional box for an answer of one's own, and none required. A prompt saying `Ponder` makes it think for a while between its
 //! edit and a read, `Ponder long` for half a minute. A prompt saying `Later` makes it say more once the prompt was
 //! answered, as an agent going on by itself, without saying it works or
-//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Cloud task: <task>` starts a cloud session with `silt_cloud`, and `Cloud follow-up <call>: <text>` follows one up with `silt_cloud_send`. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Propose server <name> <url>` proposes an MCP server with `silt_mcp_add`, `List servers` names the MCP servers its session has, and `Use tool <name>` makes a call of that name. `Detached` makes it leave a shell running and read
+//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Port <n>` asks to reach a port with Ports' tool, `Ask local servers` asks for local servers, and `Connect <n>` says whether it reaches localhost:<n>. `Cloud task: <task>` starts a cloud session with `silt_cloud`, and `Cloud follow-up <call>: <text>` follows one up with `silt_cloud_send`. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Propose server <name> <url>` proposes an MCP server with `silt_mcp_add`, `List servers` names the MCP servers its session has, and `Use tool <name>` makes a call of that name. `Detached` makes it leave a shell running and read
 //! it once the turn is over, as Copilot does (once `FAKE_GO_ON_WHEN`'s file is there, when set); `Forgotten` leaves a real process,
 //! `silt-fake-agent keep-running <cwd>`, in one it never reads. With `FAKE_ACP_CRASH` set it dies on a prompt; with
 //! `FAKE_ACP_HANG` it never answers at all, as an agent stuck starting.
@@ -33,7 +33,9 @@
 //! from it, as Claude's sign-in does, and makes the file when given `good`;
 //! given anything else, it says so and waits, as Claude's does. With
 //! `FAKE_ACP_SIGN_IN_BY_AGENT` too, it lists only a sign-in it runs itself,
-//! which fails as Antigravity's does with no browser to open.
+//! which fails as Antigravity's does with no browser to open. With
+//! `FAKE_ACP_NO_KEYCHAIN` its sign-ins ask to keep the token in plain text,
+//! as Copilot's do without a keychain (see `asks_to_store_in_plain_text`).
 
 mod copilot;
 mod mcp;
@@ -134,6 +136,9 @@ pub(crate) fn sign_in_methods(id: &str) -> serde_json::Value {
 /// link's page shows.
 fn fake_login() -> std::process::ExitCode {
     use std::io::{BufRead, Write};
+    if let Some(answered) = asks_to_store_in_plain_text() {
+        return answered;
+    }
     print!(
         "Opening browser to sign in\u{2026}\r\nIf the browser didn't open, visit: https://example.invalid/oauth?state=fake\r\nPaste code here if prompted > "
     );
@@ -152,8 +157,27 @@ fn fake_login() -> std::process::ExitCode {
     }
 }
 
+/// With `FAKE_ACP_NO_KEYCHAIN` naming a file, the sign-in goes as Copilot's
+/// does where it can't use the system keychain: once authorized it asks to
+/// keep the token in plain text, and writes the answer it gets to the file.
+fn asks_to_store_in_plain_text() -> Option<std::process::ExitCode> {
+    use std::io::{BufRead, Write};
+    let answers = std::env::var_os("FAKE_ACP_NO_KEYCHAIN")?;
+    print!(
+        "To authenticate, visit https://github.com/login/device and enter code WDJB-MJH7\r\nWaiting for authorization...\r\nSystem keychain unavailable. Store token in plaintext config file? (y/N) "
+    );
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    let _ = std::fs::write(answers, answer.trim());
+    Some(std::process::ExitCode::FAILURE)
+}
+
 fn main() -> std::process::ExitCode {
     if std::env::args().skip(1).eq(["login", "--device-code"].map(str::to_owned)) {
+        if let Some(answered) = asks_to_store_in_plain_text() {
+            return answered;
+        }
         println!("Enter WDJB-MJH7 at https://github.com/login/device");
         let _ = std::io::stdin().read_line(&mut String::new());
         return std::process::ExitCode::FAILURE;
@@ -540,7 +564,7 @@ async fn agent() -> Result<()> {
                         let taken = ToolCallUpdateFields::new().status(ToolCallStatus::Completed).content(content);
                         notify(&worker, &session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("shot-1", taken)))?;
                     }
-                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Ask agent ") || newest(&prompt).contains("Cloud task: ") || newest(&prompt).contains("Cloud follow-up ") || newest(&prompt).contains("Propose server ") {
+                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Port ") || newest(&prompt).contains("Ask local servers") || newest(&prompt).contains("Ask agent ") || newest(&prompt).contains("Cloud task: ") || newest(&prompt).contains("Cloud follow-up ") || newest(&prompt).contains("Propose server ") {
                         show(&worker, &session, &state, &cwd, &prompt).await?;
                     }
                     let mut reply = if allowed { format!("Done: {prompt}") } else { "I was not allowed to edit.".to_owned() };
@@ -551,6 +575,14 @@ async fn agent() -> Result<()> {
                             .unwrap_or_default();
                         names.sort();
                         reply = format!("{reply}: {}", if names.is_empty() { "nothing there".to_owned() } else { names.join(", ") });
+                    }
+                    if let Some(port) =
+                        newest(&prompt).split_once("Connect ").and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u16>().ok())
+                    {
+                        // Whether its sandbox lets it reach a port on localhost (ADR 0234).
+                        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                        let reached = std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3));
+                        reply = format!("{reply}: {}", if reached.is_ok() { "connected" } else { "refused" });
                     }
                     if let Some(tool) = newest(&prompt).split_once("Use tool ").and_then(|(_, rest)| rest.split_whitespace().next()) {
                         let used = ToolCall::new("used-1", tool).kind(ToolKind::Other).raw_input(serde_json::json!({}));
@@ -727,6 +759,12 @@ async fn show(
         ("silt_mcp_add", serde_json::json!({"name": name, "url": url, "why": "To try its tools."}))
     } else if let Some(path) = newest(prompt).split_once("Folder ").and_then(|(_, rest)| rest.split_whitespace().next()) {
         ("folders_request", serde_json::json!({"path": path, "reason": "the app uses it"}))
+    } else if let Some(port) =
+        newest(prompt).split_once("Port ").and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u16>().ok())
+    {
+        ("ports_request", serde_json::json!({"port": port, "reason": "the app's database"}))
+    } else if newest(prompt).contains("Ask local servers") {
+        ("ports_request", serde_json::json!({"local_servers": true, "reason": "the tests start servers"}))
     } else if let Some((_, to)) = newest(prompt).split_once("Show me delivery to ") {
         ("silt_message", serde_json::json!({"to": to.trim(), "text": "Hello from the sandbox"}))
     } else if prompt.contains("Show me other agents") {

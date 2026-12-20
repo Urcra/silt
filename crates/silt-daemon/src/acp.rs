@@ -71,6 +71,8 @@ pub(crate) struct AcpRun {
     /// The folders granted to it that its sandbox was started with
     /// (ADR 0102).
     pub(crate) folders: std::collections::BTreeMap<String, bool>,
+    /// The ports granted to it that its sandbox was started with (ADR 0234).
+    pub(crate) ports: crate::folders::Ports,
     /// The run's token, for its MCP server and its gateway.
     pub(crate) token: String,
     /// The workspace it started in, whose environment it starts with again.
@@ -1121,11 +1123,10 @@ impl Core {
             Some(reach) => self.relayed_for(thread, reach).await?,
             None => Vec::new(),
         };
-        let folders =
-            if isolated { std::collections::BTreeMap::new() } else { self.folders_for(thread, &token, workspace.id.as_str()) };
+        let (folders, ports) = if isolated { Default::default() } else { self.grants_for(thread, &token, workspace.id.as_str()) };
         let sandbox = reach.map(|reach| AcpSandbox {
             copilot: None,
-            reach: crate::folders::widened(reach, &folders),
+            reach: crate::folders::widened(reach, &folders, &ports),
             token,
             scratch: run_scratch(&self.data_dir, thread, run),
             workspace: workspace.id.as_str().to_owned(),
@@ -1145,6 +1146,7 @@ impl Core {
                 copilot: None,
                 computer: added,
                 folders,
+                ports,
                 token: run_token,
                 workspace: workspace.id.clone(),
                 auto: crate::judges::AutoState::default(),
@@ -4061,16 +4063,25 @@ pub(crate) fn send(run: &mut AcpRun, command: Command) {
 /// Finds the agent's command, downloading it if needed, then runs it and
 /// forwards what it does to the daemon's event loop.
 impl Core {
-    /// The folders granted to the run holding `token` that the rules in
-    /// force in `workspace` still allow (ADR 0102).
-    pub(crate) fn folders_for(&self, thread: ThreadId, token: &str, workspace: &str) -> std::collections::BTreeMap<String, bool> {
-        let granted =
-            crate::folders::granted(&self.data_dir, &thread.to_string(), Some(&crate::folders::run_of_token(token)), now_ms());
+    /// The folders (ADR 0102) and ports (ADR 0234) granted to the run holding
+    /// `token` that the rules in force in `workspace` still allow.
+    pub(crate) fn grants_for(
+        &self,
+        thread: ThreadId,
+        token: &str,
+        workspace: &str,
+    ) -> (std::collections::BTreeMap<String, bool>, crate::folders::Ports) {
+        let (thread, run) = (thread.to_string(), crate::folders::run_of_token(token));
+        let folders = crate::folders::granted(&self.data_dir, &thread, Some(&run), now_ms());
+        let ports = crate::folders::granted_ports(&self.data_dir, &thread, Some(&run), now_ms());
         let policy = silt_workspace::WorkspaceId::new(workspace)
             .ok()
             .and_then(|id| self.workspaces().get(&id).cloned())
             .map(|workspace| self.effective_policy(&workspace));
-        crate::folders::still_allowed(granted, policy.as_ref(), &self.data_dir)
+        (
+            crate::folders::still_allowed(folders, policy.as_ref(), &self.data_dir),
+            crate::folders::ports_still_allowed(ports, policy.as_ref()),
+        )
     }
 }
 
@@ -4452,6 +4463,7 @@ mod tests {
                 copilot: None,
                 computer: false,
                 folders: std::collections::BTreeMap::new(),
+                ports: crate::folders::Ports::default(),
                 token: String::new(),
                 workspace: silt_workspace::WorkspaceId::new("test").expect("a workspace id"),
                 auto: crate::judges::AutoState::default(),

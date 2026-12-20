@@ -6,7 +6,6 @@ use silt_acp::registry::{self, AgentCommand};
 use silt_acp::{SignInHow, SignInMethod};
 use silt_agents::sign_in::{Login, LoginEvent, LoginScreen};
 use silt_proto::{AgentState, SignInAsked, SignInChoice, SignInShown};
-use std::collections::BTreeMap;
 
 use silt_types::ThreadId;
 
@@ -45,6 +44,33 @@ pub(super) fn read_copilot(account: Option<silt_agents::KeyringKey>) -> Option<S
 
 /// How much of a sign-in's output is kept, from its end.
 const KEPT_OUTPUT: usize = 256 * 1024;
+
+const NO_KEYCHAIN: &str = "Copilot couldn't keep its sign-in in the system keychain, as happens when Silt was started over SSH \
+     or no keyring (Secret Service) runs, and asked to save it in plain text instead. Silt said no. Start Silt from your desktop \
+     session and sign in again, run `copilot login` in a terminal to choose plain text yourself, or run the thread in Silt's \
+     sandbox and use a session token.";
+
+const NO_KEYCHAIN_IN_SANDBOX: &str = "Copilot couldn't use Keychain. Use a session token instead of saving it in plain text.";
+
+/// Copilot asks this when it can't keep its sign-in in the system keychain,
+/// and waits on an answer the card has no way to give.
+fn asks_to_store_in_plain_text(agent: &str, output: &[u8]) -> bool {
+    let copilot = super::native_agent(agent).is_some_and(|agent| agent.id() == silt_agents::copilot::AGENT);
+    let tail = LoginScreen::read(output).tail.to_ascii_lowercase();
+    copilot && (tail.contains("plain text") || tail.contains("plaintext"))
+}
+
+/// Answers no for the person, who never chose to keep a token in plain text.
+fn decline_plain_text(running: &mut Running) {
+    if let Some(mut login) = running.login.take() {
+        let _ = login.type_line("N");
+        // Dropping it kills it: it's given a moment to read the answer and end by itself first.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(login);
+        });
+    }
+}
 
 /// The agent needs signing in: the ways it lists, and the sign-in under way.
 #[derive(Debug, Default)]
@@ -483,15 +509,12 @@ impl Core {
         match event {
             LoginEvent::Output(chunk) => {
                 running.took(chunk);
-                if sign_in.copilot_gateway {
-                    let tail = LoginScreen::read(&running.output).tail.to_ascii_lowercase();
-                    if tail.contains("plain text") || tail.contains("plaintext") {
-                        sign_in.running = None;
-                        sign_in.failed =
-                            Some("Copilot couldn't use Keychain. Use a session token instead of saving it in plain text.".into());
-                        self.agent_changed(thread).await;
-                        return;
-                    }
+                if asks_to_store_in_plain_text(&run.info.id, &running.output) {
+                    decline_plain_text(running);
+                    sign_in.running = None;
+                    sign_in.failed = Some(if sign_in.copilot_gateway { NO_KEYCHAIN_IN_SANDBOX } else { NO_KEYCHAIN }.into());
+                    self.agent_changed(thread).await;
+                    return;
                 }
                 self.announce_agent(thread);
             }
@@ -610,15 +633,16 @@ impl Core {
         run.state = AgentState::Starting;
         run.queued.clear();
         let isolated = self.research.role(thread).isolated();
-        let folders = match run.sandbox.clone() {
-            Some((_, run_token, workspace)) if !isolated => self.folders_for(thread, &run_token, &workspace),
-            _ => BTreeMap::new(),
+        let (folders, ports) = match run.sandbox.clone() {
+            Some((_, run_token, workspace)) if !isolated => self.grants_for(thread, &run_token, &workspace),
+            _ => Default::default(),
         };
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.folders = folders.clone();
+        run.ports = ports.clone();
         let sandbox = run.sandbox.clone().map(|(reach, run_token, workspace)| super::AcpSandbox {
             copilot,
-            reach: crate::folders::widened(reach, &folders),
+            reach: crate::folders::widened(reach, &folders, &ports),
             token: run_token,
             scratch: super::run_scratch(&self.data_dir, thread, token),
             workspace,
@@ -631,9 +655,10 @@ impl Core {
         self.agent_changed(thread).await;
     }
 
-    /// Restarts the agent in a sandbox with the folders granted to it, at
-    /// the end of a turn in which they changed, telling it what's now there
-    /// once its session resumes (ADR 0102). Answers whether it did.
+    /// Restarts the agent in a sandbox with the folders (ADR 0102) and ports
+    /// (ADR 0234) granted to it, at the end of a turn in which they changed,
+    /// telling it what's now there once its session resumes. Answers whether
+    /// it did.
     pub(super) async fn restart_for_folders(&mut self, thread: ThreadId) -> bool {
         let Some(run) = self.acp.get(&thread) else { return false };
         let Some((_, token, workspace)) = &run.sandbox else { return false };
@@ -644,12 +669,12 @@ impl Core {
         if !asked {
             return false;
         }
-        let now = self.folders_for(thread, token, workspace);
+        let (now, ports) = self.grants_for(thread, token, workspace);
         let (added, removed) = crate::folders::difference(&run.folders, &now);
-        if added.is_empty() && removed.is_empty() {
+        if added.is_empty() && removed.is_empty() && ports == run.ports {
             return false;
         }
-        let note = silt_agents::notice(&crate::folders::resume_note(&added, &removed));
+        let note = silt_agents::notice(&crate::folders::resume_note(&added, &removed, &run.ports, &ports));
         self.restart_agent(thread, None, None).await;
         if let Some(run) = self.acp.get_mut(&thread) {
             run.resume_note = Some(note);
@@ -859,7 +884,14 @@ impl Core {
         let name = open.agent.name.clone();
         let Some(running) = open.sign_in.running.as_mut().filter(|running| running.token == token) else { return };
         match event {
-            LoginEvent::Output(chunk) => running.took(chunk),
+            LoginEvent::Output(chunk) => {
+                running.took(chunk);
+                if asks_to_store_in_plain_text(&open.agent.id, &running.output) {
+                    decline_plain_text(running);
+                    open.sign_in.running = None;
+                    open.sign_in.failed = Some(NO_KEYCHAIN.into());
+                }
+            }
             LoginEvent::Exited { success: true } => {
                 let open = self.account_sign_ins.remove(account).expect("checked above");
                 let key = silt_workspace::agent_key(&open.agent.id);

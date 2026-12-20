@@ -1,0 +1,1 @@
+- A GitHub Copilot sign-in no longer waits forever where Copilot can't use the system keychain, such as when Silt was started over SSH: Silt declines its offer to save the sign-in in plain text and says on the card why it stopped and what to do instead.

@@ -173,6 +173,11 @@ pub struct Policy {
     /// Ports on this machine the sandbox reaches as its own `localhost`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ports: BTreeSet<u16>,
+    /// The sandbox reaches local servers: every port on this machine's
+    /// `localhost` but those listening as it starts, well-known services'
+    /// and Silt's own (ADR 0234).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_servers: bool,
     /// Extra folders for the sandbox, each writable or not.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paths: BTreeMap<String, bool>,
@@ -200,6 +205,14 @@ pub struct Policy {
     /// own, once policies are combined.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_layers: Vec<Vec<crate::FolderRule>>,
+    /// The ports on this machine agents may ask to reach, and how each is
+    /// answered (ADR 0234).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_rules: Vec<crate::PortRule>,
+    /// The port rules of more than one policy, each set judged on its own,
+    /// once policies are combined.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_layers: Vec<Vec<crate::PortRule>>,
     /// What plugins may be on, and how their calls are held (ADR 0104).
     #[serde(default, skip_serializing_if = "crate::PluginPolicy::is_empty")]
     pub plugins: crate::PluginPolicy,
@@ -286,6 +299,7 @@ impl Policy {
     /// Both policies at once: each rule as the stricter of the two sets it.
     pub fn stricter(&self, other: &Self) -> Self {
         let (folders, folder_layers) = self.both_folder_rules(other);
+        let (port_rules, port_layers) = self.both_port_rules(other);
         Self {
             agents: match (&self.agents, &other.agents) {
                 (Some(mine), Some(theirs)) => Some(crate::both_lists(mine, theirs)),
@@ -328,6 +342,7 @@ impl Policy {
             device_nodes: both(&self.device_nodes, &other.device_nodes),
             ranges: both(&self.ranges, &other.ranges),
             ports: both(&self.ports, &other.ports),
+            local_servers: self.local_servers || other.local_servers,
             paths: other.paths.iter().chain(&self.paths).map(|(path, writable)| (path.clone(), *writable)).collect(),
             gpu: self.gpu || other.gpu,
             docker: self.docker || other.docker,
@@ -343,6 +358,8 @@ impl Policy {
             no_nested: self.no_nested || other.no_nested,
             folders,
             folder_layers,
+            port_rules,
+            port_layers,
             plugins: self.plugins.stricter(&other.plugins),
             asks: self.asks.stricter(&other.asks),
             cloud: self.cloud.stricter(&other.cloud),
