@@ -1,0 +1,1 @@
+- On macOS, `silt://` links open where they point in the desktop app, whether it was running or not, rather than only bringing it forward.
