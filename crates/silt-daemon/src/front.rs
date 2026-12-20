@@ -262,6 +262,11 @@ impl FrontDoor {
         self.start_web(None).await
     }
 
+    /// The web UI's port, if it's running.
+    pub(crate) fn web_port(&self) -> Option<u16> {
+        self.0.web.get().map(|web| web.port)
+    }
+
     /// The web UI, started where `kept` says if it isn't yet.
     async fn start_web(&self, kept: Option<crate::web::KeptWeb>) -> Result<&WebInfo, CoreError> {
         let front = &self.0;

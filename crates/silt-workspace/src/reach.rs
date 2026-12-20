@@ -264,7 +264,7 @@ impl Reach {
             },
             ranges: if allowed(Extra::Ranges) { policy.ranges.iter().cloned().collect() } else { Vec::new() },
             ports: if allowed(Extra::Ports) { policy.ports.iter().copied().collect() } else { Vec::new() },
-            local_servers: false,
+            local_servers: policy.local_servers && allowed(Extra::Ports),
             paths: if allowed(Extra::Paths) { policy.paths.clone() } else { BTreeMap::new() },
             gpu: policy.gpu && allowed(Extra::Gpu),
             docker: policy.docker && allowed(Extra::Docker),

@@ -39,6 +39,11 @@ pub enum Effect {
     GitPush { remote: String, reference: String, old: String, new: String },
     /// An agent's sandbox widened.
     Reach { path: String, writable: bool },
+    /// A port on this machine's `localhost` the agent's sandbox reaches.
+    ReachPort { port: u16 },
+    /// Every port on this machine's `localhost` but those listening when
+    /// the agent starts, well-known services' and Silt's own (ADR 0234).
+    ReachLocalServers,
     /// Traffic on a channel Silt can't check, described for the card.
     Opaque { channel: Channel, what: String },
 }
@@ -55,6 +60,8 @@ pub enum Observed {
     Http { method: String, url: String, body_sha256: Option<String> },
     GitPush { remote: String, reference: String, old: String, new: String },
     Reach { path: String, writable: bool },
+    ReachPort { port: u16 },
+    ReachLocalServers,
     Opaque { channel: Channel },
 }
 
@@ -66,6 +73,10 @@ pub enum Refused {
     GitPush { remote: String, reference: String, new: String },
     #[error("widening the sandbox to {path} wasn't what you approved")]
     Reach { path: String },
+    #[error("letting the sandbox reach localhost:{port} wasn't what you approved")]
+    ReachPort { port: u16 },
+    #[error("letting the sandbox reach local servers wasn't what you approved")]
+    ReachLocalServers,
     #[error("the call used {}, which its card didn't say it would", channel.label())]
     Opaque { channel: Channel },
 }
@@ -132,6 +143,14 @@ impl Ledger {
                 let found =
                     self.take(|effect| matches!(effect, Effect::Reach { path: p, writable: w } if p == path && w == writable));
                 if found { Ok(()) } else { Err(Refused::Reach { path: path.clone() }) }
+            }
+            Observed::ReachPort { port } => {
+                let found = self.take(|effect| matches!(effect, Effect::ReachPort { port: p } if p == port));
+                if found { Ok(()) } else { Err(Refused::ReachPort { port: *port }) }
+            }
+            Observed::ReachLocalServers => {
+                let found = self.take(|effect| matches!(effect, Effect::ReachLocalServers));
+                if found { Ok(()) } else { Err(Refused::ReachLocalServers) }
             }
         }
     }
@@ -217,5 +236,15 @@ mod tests {
             ledger.check(&Observed::Opaque { channel: Channel::Sockets }),
             Err(Refused::Opaque { channel: Channel::Sockets })
         );
+    }
+
+    #[test]
+    fn a_port_granted_is_the_one_approved_and_local_servers_only_when_approved() {
+        let mut ledger = Ledger::new(&[Effect::ReachPort { port: 5432 }], false);
+        assert_eq!(ledger.check(&Observed::ReachPort { port: 6379 }), Err(Refused::ReachPort { port: 6379 }));
+        assert_eq!(ledger.check(&Observed::ReachLocalServers), Err(Refused::ReachLocalServers), "one port isn't every port");
+        assert!(ledger.check(&Observed::ReachPort { port: 5432 }).is_ok());
+        assert!(ledger.check(&Observed::ReachPort { port: 5432 }).is_err(), "used up");
+        assert!(Ledger::new(&[Effect::ReachLocalServers], false).check(&Observed::ReachLocalServers).is_ok());
     }
 }

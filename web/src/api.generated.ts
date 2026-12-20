@@ -659,7 +659,7 @@ export type FileChange = { path: string, added: number, removed: number, };
 
 export type Tone = "neutral" | "good" | "warn" | "danger";
 
-export type Effect = { "type": "http", method: string, url: string, body_sha256?: string | null, } | { "type": "git_push", remote: string, reference: string, old: string, new: string, } | { "type": "reach", path: string, writable: boolean, } | { "type": "opaque", channel: EffectChannel, what: string, };
+export type Effect = { "type": "http", method: string, url: string, body_sha256?: string | null, } | { "type": "git_push", remote: string, reference: string, old: string, new: string, } | { "type": "reach", path: string, writable: boolean, } | { "type": "reach_port", port: number, } | { "type": "reach_local_servers" } | { "type": "opaque", channel: EffectChannel, what: string, };
 
 export type EffectChannel = "sockets" | "ssh" | "mcp-process";
 
@@ -3290,6 +3290,12 @@ root: string, answer: FolderAnswer,
  */
 writable: boolean, };
 
+export type PortRule = { 
+/**
+ * The port; local servers when unset.
+ */
+port?: number | null, answer: FolderAnswer, };
+
 export type PluginPolicy = { install?: Array<OrgPlugin>, 
 /**
  * Only these may be on: `publisher:<name>`, `git:<url>`, or a plugin's
@@ -3641,6 +3647,12 @@ ranges?: Array<string>,
  */
 ports?: Array<number>, 
 /**
+ * The sandbox reaches local servers: every port on this machine's
+ * `localhost` but those listening as it starts, well-known services'
+ * and Silt's own (ADR 0234).
+ */
+local_servers?: boolean, 
+/**
  * Extra folders for the sandbox, each writable or not.
  */
 paths?: { [key in string]: boolean }, gpu?: boolean, docker?: boolean, ssh_agent?: boolean, 
@@ -3667,6 +3679,16 @@ folders?: Array<FolderRule>,
  * own, once policies are combined.
  */
 folder_layers?: Array<Array<FolderRule>>, 
+/**
+ * The ports on this machine agents may ask to reach, and how each is
+ * answered (ADR 0234).
+ */
+port_rules?: Array<PortRule>, 
+/**
+ * The port rules of more than one policy, each set judged on its own,
+ * once policies are combined.
+ */
+port_layers?: Array<Array<PortRule>>, 
 /**
  * What plugins may be on, and how their calls are held (ADR 0104).
  */
