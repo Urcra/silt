@@ -1567,17 +1567,30 @@ fn open_in_browser(url: &Url) {
     }
     let url = url.to_string();
     std::thread::spawn(move || {
-        // rundll32 hands the address to the default browser without cmd,
-        // which would split it at its `&`.
-        let mut opener = if cfg!(windows) {
-            let mut opener = Command::new("rundll32");
-            opener.arg("url.dll,FileProtocolHandler");
-            opener
-        } else {
-            Command::new("xdg-open")
-        };
-        let _ = opener.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        browser_openers().iter().any(|opener| {
+            Command::new(opener[0])
+                .args(&opener[1..])
+                .arg(&url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
     });
+}
+
+/// The same openers as `silt_os::browser_openers`, which this app doesn't
+/// link: rundll32 on Windows, `open` on macOS, else `xdg-open` or WSL's
+/// `wslview`.
+fn browser_openers() -> &'static [&'static [&'static str]] {
+    if cfg!(windows) {
+        &[&["rundll32", "url.dll,FileProtocolHandler"]]
+    } else if cfg!(target_os = "macos") {
+        &[&["open"]]
+    } else {
+        &[&["xdg-open"], &["wslview"]]
+    }
 }
 
 /// The error and what caused it, outermost first, as one line.
@@ -1651,6 +1664,15 @@ fn smoke_pages(context: tauri::Context) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_open_with_a_program_the_system_has() {
+        let first = browser_openers()[0][0];
+        let found = env::var_os("PATH").is_some_and(|path| {
+            env::split_paths(&path).any(|dir| dir.join(first).is_file() || dir.join(format!("{first}.exe")).is_file())
+        });
+        assert!(found || !cfg!(any(windows, target_os = "macos")), "{first} is on this system");
+    }
 
     #[test]
     fn the_window_names_every_channel_but_stable() {
