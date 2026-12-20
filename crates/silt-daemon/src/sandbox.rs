@@ -226,18 +226,14 @@ impl Run<'_> {
 
 /// Writes the run's plan and works out how to start it sandboxed.
 pub fn prepare(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
-    prepare_plan(run, false, None)
+    prepare_plan(run, None)
 }
 
 pub(crate) fn prepare_agent(run: &Run<'_>, copilot: Option<&str>) -> Result<Sandboxed, CoreError> {
-    prepare_plan(run, false, copilot)
+    prepare_plan(run, copilot)
 }
 
-pub(crate) fn prepare_local_mcp(run: &Run<'_>) -> Result<Sandboxed, CoreError> {
-    prepare_plan(run, true, None)
-}
-
-fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool, copilot: Option<&str>) -> Result<Sandboxed, CoreError> {
+fn prepare_plan(run: &Run<'_>, copilot: Option<&str>) -> Result<Sandboxed, CoreError> {
     let lookup = |name: &str| {
         run.given.iter().rev().chain(run.env.iter().rev()).find(|(key, _)| key == name).map(|(_, value)| value.clone())
     };
@@ -352,7 +348,8 @@ fn prepare_plan(run: &Run<'_>, restrict_seatbelt_reads: bool, copilot: Option<&s
         paths.own_project = state.own;
     }
     let mut plan = silt_workspace::plan(&paths, run.reach);
-    plan.restrict_seatbelt_reads = restrict_seatbelt_reads && run.seatbelt();
+    // Like the empty root bubblewrap starts from (ADR 0234).
+    plan.restrict_seatbelt_reads = run.seatbelt();
     if plan.local_servers && run.seatbelt() {
         match silt_os::listening_tcp_ports() {
             Ok(listening) => plan.listening = listening,

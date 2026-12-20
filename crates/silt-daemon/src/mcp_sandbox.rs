@@ -101,7 +101,7 @@ pub(crate) fn start(data_dir: &Path, server: &McpServer, program: &str) -> Resul
         .collect();
     let given = server.pass_env.iter().filter_map(|name| std::env::var(name).ok().map(|value| (name.clone(), value))).collect();
     let read_only = crate::sandbox::program_paths(program.as_ref(), &env);
-    let sandboxed = crate::sandbox::prepare_local_mcp(&crate::sandbox::Run {
+    let sandboxed = crate::sandbox::prepare(&crate::sandbox::Run {
         data_dir,
         thread: "",
         agent: None,
