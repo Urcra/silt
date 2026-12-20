@@ -1,0 +1,1 @@
+- The offer to import the agents' sessions found on this machine no longer counts the sessions of threads Silt ran itself, such as a GitHub Copilot thread started from the web UI, which importing would have duplicated.
