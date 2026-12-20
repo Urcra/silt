@@ -101,7 +101,7 @@ pub(crate) fn start(data_dir: &Path, server: &McpServer, program: &str) -> Resul
         .collect();
     let given = server.pass_env.iter().filter_map(|name| std::env::var(name).ok().map(|value| (name.clone(), value))).collect();
     let read_only = crate::sandbox::program_paths(program.as_ref(), &env);
-    let sandboxed = crate::sandbox::prepare(&crate::sandbox::Run {
+    let sandboxed = crate::sandbox::prepare_local_mcp(&crate::sandbox::Run {
         data_dir,
         thread: "",
         agent: None,
@@ -232,13 +232,16 @@ mod tests {
 
         // Given a host, it has a network, the gateway's alone.
         let hosted = McpServer { name: "hosted".into(), hosts: vec!["example.com".into()], ..server.clone() };
-        let gateway = crate::sandbox::GATEWAY_PORT;
         for call in 1..=2 {
-            let input = serde_json::json!({"path": "/nowhere", "host": "127.0.0.1", "port": gateway});
+            let input = serde_json::json!({"path": "/nowhere", "host": "127.0.0.1", "proxy": true});
             let result = clients.call(&hosted, "peek", input).await.expect("called");
             let said = result["content"][0]["text"].as_str().unwrap_or_default();
-            assert!(said.ends_with(&format!("reached 127.0.0.1:{gateway}: yes; call {call}")), "{said}");
+            assert!(said.ends_with(&format!(": yes; call {call}")), "{said}");
         }
+        assert_eq!(
+            peek(&clients, &hosted, &theirs, port).await,
+            format!("read {}: no; reached 127.0.0.1:{port}: no; call 3", theirs.display()),
+        );
 
         // Ended with its client: what its sandbox needed goes too.
         drop(clients);

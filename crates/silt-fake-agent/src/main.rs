@@ -153,6 +153,11 @@ fn fake_login() -> std::process::ExitCode {
 }
 
 fn main() -> std::process::ExitCode {
+    if std::env::args().skip(1).eq(["login", "--device-code"].map(str::to_owned)) {
+        println!("Enter WDJB-MJH7 at https://github.com/login/device");
+        let _ = std::io::stdin().read_line(&mut String::new());
+        return std::process::ExitCode::FAILURE;
+    }
     if std::env::args().any(|arg| arg == "--fake-login") {
         return fake_login();
     }
@@ -722,6 +727,10 @@ async fn show(
         ("silt_mcp_add", serde_json::json!({"name": name, "url": url, "why": "To try its tools."}))
     } else if let Some(path) = newest(prompt).split_once("Folder ").and_then(|(_, rest)| rest.split_whitespace().next()) {
         ("folders_request", serde_json::json!({"path": path, "reason": "the app uses it"}))
+    } else if let Some((_, to)) = newest(prompt).split_once("Show me delivery to ") {
+        ("silt_message", serde_json::json!({"to": to.trim(), "text": "Hello from the sandbox"}))
+    } else if prompt.contains("Show me other agents") {
+        ("silt_agents", serde_json::json!({}))
     } else if prompt.contains("Show me the video") {
         tokio::fs::write(cwd.join("login.webm"), LOGIN_WEBM).await.ok();
         ("silt_show", serde_json::json!({"path": "login.webm", "caption": "Login flow after the redirect"}))

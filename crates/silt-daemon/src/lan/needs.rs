@@ -186,7 +186,7 @@ impl Request {
             // What a sandbox hands over, Docker's root included, is this machine's to give.
             // A take turns speech into a draft's words, for sending.
             Self::DictationPlan { take: true, .. } => SendPrompts,
-            Self::AgentSandbox { .. } => Machine,
+            Self::AgentSandbox { .. } | Self::CopilotSignIn { .. } => Machine,
             // As is a desktop for the agent, which can reach the person's own.
             Self::AgentComputer { .. } => Machine,
             // Only the machine's own UI lets an agent drive its screen.
@@ -409,6 +409,18 @@ mod tests {
 
     fn thread() -> String {
         "535c3cecd5e3".to_owned()
+    }
+
+    #[test]
+    fn copilot_tokens_stay_off_the_socket_and_out_of_logs_and_phone_requests() {
+        let choice = crate::protocol::CopilotSignIn::Session { token: "github_pat_synthetic".into() };
+        let request = Request::CopilotSignIn { thread: thread(), choice };
+        assert!(request.needs().allowed(&Capabilities::ALL).is_err());
+        assert!(!format!("{request:?}").contains("github_pat_synthetic"));
+        assert!(serde_json::to_string(&request).is_err());
+        assert!(
+            serde_json::from_str::<Request>(r#"{"request":"copilot_sign_in","thread":"t","choice":{"method":"saved"}}"#).is_err()
+        );
     }
 
     #[test]

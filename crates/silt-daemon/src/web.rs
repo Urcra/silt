@@ -186,8 +186,10 @@ pub(crate) async fn start(
         room_mux: Arc::default(),
         mr_diffs: Arc::default(),
     };
-    let api =
-        api_routes().layer(middleware::from_fn_with_state(web.clone(), authenticate)).layer(middleware::from_fn(time_request));
+    let api = api_routes()
+        .route("/api/threads/{id}/agent/sign-in/copilot", post(copilot_sign_in))
+        .layer(middleware::from_fn_with_state(web.clone(), authenticate))
+        .layer(middleware::from_fn(time_request));
     let app = api
         .route("/api/exchange", post(exchange))
         // An artifact's frame has an opaque origin and no token; this serves
@@ -3478,6 +3480,14 @@ async fn agent_reply(State(web): State<Web>, Path(thread): Path<String>, Json(bo
 #[derive(Deserialize)]
 struct AgentSignIn {
     method: String,
+}
+
+async fn copilot_sign_in(
+    State(web): State<Web>,
+    Path(thread): Path<String>,
+    Json(choice): Json<crate::protocol::CopilotSignIn>,
+) -> HttpResponse {
+    ask(&web, Request::CopilotSignIn { thread, choice }).await
 }
 
 async fn agent_sign_in(State(web): State<Web>, Path(thread): Path<String>, Json(body): Json<AgentSignIn>) -> HttpResponse {

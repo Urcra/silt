@@ -8,6 +8,8 @@ import { type Page, expect, test } from '@playwright/test'
 import type { ComputerView } from '../src/api'
 import { runFixture, teardown } from './fixture'
 
+test.skip(process.platform !== 'linux', 'The fixture requires a Linux virtual desktop.')
+
 const SILT = process.env.SILT ?? join(import.meta.dirname, '..', '..', 'target', 'debug', 'silt')
 
 let world: { url: string; thread: string; id: string; work: string; window: string }
