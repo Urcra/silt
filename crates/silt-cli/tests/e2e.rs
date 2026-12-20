@@ -839,6 +839,31 @@ fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
     assert!(!fs::read_to_string(&api.log).unwrap().contains(secret));
 }
 
+/// The prompt a thread was started with, waiting while its agent waits to
+/// be signed in, is in the thread's queue, so the daemon restarting
+/// meanwhile doesn't lose it.
+#[test]
+fn a_first_prompt_waiting_on_a_sign_in_outlives_the_daemon() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let markers = tempfile::tempdir().expect("temp dir");
+    let agents = serde_json::json!([{"id": "v1", "name": "Fake v1", "command": fake,
+        "env": {"FAKE_ACP_SIGN_IN": markers.path().join("signed-in")}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let started =
+        api.ok("POST", "/api/agents/start", Some(serde_json::json!({"clone": env.repo, "agent": "v1", "prompt": "hello"})));
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"].clone();
+    assert!(eventually(|| live()["sign_in"]["methods"][0]["id"] == "fake-login"), "{}", live());
+
+    env.silt(&["daemon", "stop"]);
+    let api = Api::open(&env);
+    let queue = api.ok("GET", &format!("/api/threads/{thread}/queue"), None);
+    assert_eq!(queue[0]["text"], "hello", "the prompt waits in the thread's queue: {queue}");
+}
+
 /// An agent whose own sign-in expired waits on a card, not an error
 /// (ADR 0056): its sign-in runs on its machine, the card shows the link and
 /// takes the code from its page, and the agent goes on with what it was
