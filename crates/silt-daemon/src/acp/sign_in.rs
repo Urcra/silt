@@ -14,6 +14,7 @@ use super::{AcpEvent, AcpRun, RunStart, send, spawn_agent};
 use crate::core::{Core, CoreError, Event};
 use crate::protocol::CopilotSignIn;
 
+#[derive(Clone)]
 pub(crate) enum CopilotAuth {
     Saved,
     Session(String),
@@ -600,6 +601,10 @@ impl Core {
         if let Some(handle) = run.handle.take() {
             handle.send(silt_acp::Command::Stop);
         }
+        if copilot.is_some() {
+            run.copilot = copilot;
+        }
+        let copilot = run.copilot.clone();
         let agent = run.info.id.clone();
         let load = self.earlier_session(thread, &agent);
         let mut start = match self.start_again(thread, load.as_ref().map(|(_, native)| native.clone())).await {

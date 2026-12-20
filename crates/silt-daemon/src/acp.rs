@@ -61,6 +61,10 @@ pub(crate) struct AcpRun {
     /// What its sandbox reaches and the run's token, when it runs in Silt's
     /// sandbox, for starting it again the same way (ADR 0093).
     pub(crate) sandbox: Option<(silt_workspace::Reach, String, String)>,
+    /// The Copilot sign-in chosen for its sandbox's gateway, which a restart
+    /// for a granted folder or an added MCP server keeps rather than asking
+    /// again. It goes when the agent stops, a session token with it.
+    copilot: Option<sign_in::CopilotAuth>,
     /// Whether its thread had added computer use when it started, which it
     /// keeps until it starts again (ADR 0161).
     pub(crate) computer: bool,
@@ -1138,6 +1142,7 @@ impl Core {
                 account,
                 last_said: String::new(),
                 sandbox: kept,
+                copilot: None,
                 computer: added,
                 folders,
                 token: run_token,
@@ -1369,6 +1374,20 @@ impl Core {
         let me = self.own_user(thread);
         self.send_prompt(thread, &me, text, attachments).await?;
         Ok("sent")
+    }
+
+    /// A first prompt waiting on a sign-in, which may take as long as the
+    /// person is away, goes to the front of the thread's stored queue, so a
+    /// restart of the daemon doesn't lose it. One that plans first or is
+    /// another agent's keeps waiting here, as the queue holds neither.
+    async fn queue_first_waiting(&mut self, thread: ThreadId) -> Result<(), CoreError> {
+        let Some(run) = self.acp.get_mut(&thread) else { return Ok(()) };
+        if !run.first.as_ref().is_some_and(|first| !first.plan && first.author.is_none()) {
+            return Ok(());
+        }
+        let first = run.first.take().expect("checked above");
+        self.enqueue_with(thread, &first.prompt, first.attachments, true).await?;
+        Ok(())
     }
 
     /// Sends the prompt the agent was started with.
@@ -2425,6 +2444,7 @@ impl Core {
             AcpEvent::CopilotSignIn { saved, failed } => {
                 run.state = AgentState::Stopped;
                 run.sign_in = Some(sign_in::SignIn::copilot(saved, failed));
+                self.queue_first_waiting(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Ready {
                 session, loaded, modes, settings, accepts, reports_work, steers, ..
@@ -2541,6 +2561,7 @@ impl Core {
             AcpEvent::Agent(silt_acp::Event::SignIn(methods)) => {
                 let name = run.info.name.clone();
                 self.sign_in_needed(thread, methods).await?;
+                self.queue_first_waiting(thread).await?;
                 let why = format!("{name} needs you to sign in to it on this machine");
                 self.ask_ended_early(thread, why).await;
                 self.research_needs_sign_in(thread);
@@ -4409,6 +4430,7 @@ mod tests {
                 },
                 last_said: String::new(),
                 sandbox: None,
+                copilot: None,
                 computer: false,
                 folders: std::collections::BTreeMap::new(),
                 token: String::new(),

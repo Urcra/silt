@@ -3,6 +3,9 @@
 
 bin_dir := env("CARGO_INSTALL_ROOT", env("CARGO_HOME", home_directory() / ".cargo")) / "bin"
 data_dir := env("XDG_DATA_HOME", home_directory() / ".local/share")
+mac_apps := home_directory() / "Applications"
+# The release's, in .github/workflows/release.yml.
+tauri_cli := "@tauri-apps/cli@2.12.6"
 
 # The desktop app is its own workspace (ADR 0041). `custom-protocol` is what
 # `tauri build` turns on: the app's own pages are embedded, not a dev server's.
@@ -45,6 +48,8 @@ install-cli: install-cli-bin restart-daemon
 # Install `silt-desktop` beside `silt`, with a launcher entry for the silt:// links.
 # Wayland matches a window to its entry by file name, and the window's app id is
 # the binary's name, so the entry is `silt-desktop.desktop`.
+[linux]
+[windows]
 install-desktop: check-webkit
     cargo install --locked --path crates/silt-desktop --features tauri/custom-protocol
     install -Dm644 crates/silt-desktop/icons/32x32.png "{{data_dir}}/icons/hicolor/32x32/apps/silt.png"
@@ -66,6 +71,16 @@ install-desktop: check-webkit
         > "{{data_dir}}/applications/silt-desktop.desktop"
     -update-desktop-database "{{data_dir}}/applications" 2>/dev/null
 
+# Install Silt.app into ~/Applications. Opened from Finder it has launchd's bare
+# PATH, so the `silt` it runs is the one beside it, linked to `just install`'s.
+[macos]
+install-desktop: check-pnpm
+    cd crates/silt-desktop && npx --yes {{tauri_cli}} build --bundles app
+    mkdir -p "{{mac_apps}}"
+    rm -rf "{{mac_apps}}/Silt.app"
+    cp -R crates/silt-desktop/target/release/bundle/macos/Silt.app "{{mac_apps}}/Silt.app"
+    ln -sf "{{bin_dir}}/silt" "{{mac_apps}}/Silt.app/Contents/MacOS/silt"
+
 # Install `silt-voice` beside `silt`, for dictation in the web UI (ADR 0061)
 install-voice:
     cargo install --locked --path crates/silt-voice
@@ -84,7 +99,7 @@ install-windows: build-web
     scripts/install-windows.sh
 
 # What updating from the app runs (ADR 0100): `install`, with the desktop app
-# only where WebKitGTK is; in WSL, `install-wsl`, building for Windows only
+# on macOS and where WebKitGTK is; in WSL, `install-wsl`, building for Windows only
 # where Silt is installed there
 update:
     #!/usr/bin/env sh
@@ -103,7 +118,7 @@ update:
         fi
         exit 0
     fi
-    if pkg-config --exists webkit2gtk-4.1 2> /dev/null; then
+    if [ "$(uname)" = Darwin ] || pkg-config --exists webkit2gtk-4.1 2> /dev/null; then
         "$just" install-desktop
     else
         echo "Skipped the desktop app, which needs WebKitGTK 4.1 (see docs/contributing.md)" >&2
@@ -117,6 +132,7 @@ uninstall:
     -cargo uninstall silt-voice
     rm -f "{{data_dir}}/applications/silt-desktop.desktop" "{{data_dir}}/applications/silt.desktop"
     for size in 32x32 128x128 256x256 512x512; do rm -f "{{data_dir}}/icons/hicolor/$size/apps/silt.png"; done
+    rm -rf "{{mac_apps}}/Silt.app"
 
 [private]
 check-pnpm:
@@ -124,4 +140,4 @@ check-pnpm:
 
 [private]
 check-webkit:
-    @pkg-config --exists webkit2gtk-4.1 || { echo "The desktop app needs WebKitGTK 4.1 (see docs/contributing.md)" >&2; exit 1; }
+    @[ "$(uname)" = Darwin ] || pkg-config --exists webkit2gtk-4.1 || { echo "The desktop app needs WebKitGTK 4.1 (see docs/contributing.md)" >&2; exit 1; }

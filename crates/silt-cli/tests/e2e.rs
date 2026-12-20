@@ -802,7 +802,11 @@ fn start_fake_acp_in(env: &Env, api: &Api, start: &serde_json::Value) -> String 
 #[test]
 fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
     let env = Env::new();
-    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on"]);
+    let shared = tempfile::tempdir().unwrap();
+    let lib = silt_os::canonicalize(shared.path()).unwrap().join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    let rules = format!("{}:allow", lib.display());
+    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on", "--ask-folders", &rules]);
     assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
     let home = tempfile::tempdir().unwrap();
     let fake = env.fake.with_file_name("silt-fake-agent");
@@ -832,6 +836,23 @@ fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
     let history = settled_history(&api, thread, "Done: hello");
     assert!(!format!("{history:?}").contains(secret));
     assert!(!live().to_string().contains(secret));
+
+    let ask = format!("Folder {}", lib.display());
+    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": ask})));
+    let told = format!("{} is now in your sandbox", lib.display());
+    let mut entries = serde_json::Value::Null;
+    let restarted = eventually(|| {
+        entries = api.ok("GET", &format!("/api/threads/{thread}/history"), None)["entries"].clone();
+        let noticed = entries
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["kind"] == "notice" && entry["text"].as_str().is_some_and(|text| text.contains(&told)));
+        noticed && live()["state"] == "idle"
+    });
+    assert!(restarted, "restarted for the folder, it goes on without asking to sign in again: {} {entries}", live());
+    assert!(live()["sign_in"].is_null(), "{}", live());
+
     api.ok("POST", &format!("/api/threads/{thread}/agent/stop"), None);
     assert!(eventually(|| live()["state"] == "stopped"));
     api.ok("POST", "/api/agents/start", Some(serde_json::json!({"thread":thread,"agent":agent,"prompt":"again"})));
@@ -871,6 +892,31 @@ fn a_copilot_sign_in_asking_to_keep_its_token_in_plain_text_is_declined_and_expl
     assert!(explained, "the sign-in ends, saying why: {seen}");
     assert!(eventually(|| fs::read_to_string(&answer).is_ok_and(|said| said == "N")), "Silt answered no");
     assert!(!signed_in.exists());
+}
+
+/// The prompt a thread was started with, waiting while its agent waits to
+/// be signed in, is in the thread's queue, so the daemon restarting
+/// meanwhile doesn't lose it.
+#[test]
+fn a_first_prompt_waiting_on_a_sign_in_outlives_the_daemon() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let markers = tempfile::tempdir().expect("temp dir");
+    let agents = serde_json::json!([{"id": "v1", "name": "Fake v1", "command": fake,
+        "env": {"FAKE_ACP_SIGN_IN": markers.path().join("signed-in")}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let started =
+        api.ok("POST", "/api/agents/start", Some(serde_json::json!({"clone": env.repo, "agent": "v1", "prompt": "hello"})));
+    let thread =
+        started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("the thread").to_owned());
+    let live = || api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"].clone();
+    assert!(eventually(|| live()["sign_in"]["methods"][0]["id"] == "fake-login"), "{}", live());
+
+    env.silt(&["daemon", "stop"]);
+    let api = Api::open(&env);
+    let queue = api.ok("GET", &format!("/api/threads/{thread}/queue"), None);
+    assert_eq!(queue[0]["text"], "hello", "the prompt waits in the thread's queue: {queue}");
 }
 
 /// An agent whose own sign-in expired waits on a card, not an error

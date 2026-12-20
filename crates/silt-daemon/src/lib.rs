@@ -119,6 +119,8 @@ mod spool;
 pub mod storage;
 mod sync;
 mod sync_once;
+#[cfg(test)]
+mod test_programs;
 pub mod theme;
 mod theme_sync;
 mod thumbnails;
