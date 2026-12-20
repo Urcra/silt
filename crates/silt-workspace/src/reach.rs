@@ -223,6 +223,12 @@ pub struct Reach {
     pub ranges: Vec<String>,
     /// Ports on this machine the sandbox reaches as its own `localhost`.
     pub ports: Vec<u16>,
+    /// Every port on this machine's `localhost` but those listening when
+    /// the run starts, well-known services' and Silt's own, so an agent's
+    /// own test and dev servers answer it where it can't have a loopback of
+    /// its own, as on macOS (ADR 0234). A run with one needs nothing more.
+    #[serde(default)]
+    pub local_servers: bool,
     /// Extra folders, and whether each is writable.
     pub paths: BTreeMap<String, bool>,
     pub gpu: bool,
@@ -258,6 +264,7 @@ impl Reach {
             },
             ranges: if allowed(Extra::Ranges) { policy.ranges.iter().cloned().collect() } else { Vec::new() },
             ports: if allowed(Extra::Ports) { policy.ports.iter().copied().collect() } else { Vec::new() },
+            local_servers: false,
             paths: if allowed(Extra::Paths) { policy.paths.clone() } else { BTreeMap::new() },
             gpu: policy.gpu && allowed(Extra::Gpu),
             docker: policy.docker && allowed(Extra::Docker),
