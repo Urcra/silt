@@ -1,0 +1,1 @@
+- The macOS desktop app from the dmg opens after allowing it once in System Settings › Privacy & Security, instead of macOS calling it damaged; the install guide says how.
