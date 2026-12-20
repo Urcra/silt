@@ -19,13 +19,18 @@ transcript="$dir/$session.jsonl"
 mkdir -p "$dir"
 # The screenshot pasted with the prompt, and the one the agent took.
 fixtures=$(cd "$(dirname "$0")/fixtures" && pwd)
-pasted=$(base64 -w0 "$fixtures/upload-100.png")
-taken=$(base64 -w0 "$fixtures/upload-40.png")
+pasted=$(base64 < "$fixtures/upload-100.png" | tr -d '\n')
+taken=$(base64 < "$fixtures/upload-40.png" | tr -d '\n')
 # Each line is stamped as Claude Code stamps them, on a fixed clock, so the
 # thread's durations ("Thought for 4s", a command's 3s) are the same every run.
 start=1792850520
+system=$(uname -s)
 at() {
-    stamp=$(date -u -d "@$((start + $1))" +%Y-%m-%dT%H:%M:%S.000Z)
+    if [ "$system" = Darwin ]; then
+        stamp=$(date -u -r "$((start + $1))" +%Y-%m-%dT%H:%M:%S.000Z)
+    else
+        stamp=$(date -u -d "@$((start + $1))" +%Y-%m-%dT%H:%M:%S.000Z)
+    fi
 }
 at 0
 say() {

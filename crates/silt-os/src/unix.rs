@@ -143,9 +143,42 @@ pub fn needs_polling(root: &Path) -> bool {
     })
 }
 
+/// macOS refuses a soft limit above `OPEN_MAX` whatever the hard limit says,
+/// and the programs a run starts inherit it, so it stays modest elsewhere too.
+const OPEN_FILES: u64 = 10_240;
+
+pub fn raise_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    if let Some(current) = raised_open_files(limit.current, limit.maximum) {
+        let _ = setrlimit(Resource::Nofile, Rlimit { current: Some(current), maximum: limit.maximum });
+    }
+}
+
+/// The soft limit to raise to, given today's soft and hard limits, where `None` is no limit.
+fn raised_open_files(current: Option<u64>, maximum: Option<u64>) -> Option<u64> {
+    let target = maximum.map_or(OPEN_FILES, |maximum| maximum.min(OPEN_FILES));
+    current.is_some_and(|current| current < target).then_some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_files_limit_rises_to_the_hard_one_and_no_further_than_macos_allows() {
+        assert_eq!(raised_open_files(Some(256), None), Some(OPEN_FILES), "macOS: soft 256, hard unlimited");
+        assert_eq!(raised_open_files(Some(1024), Some(4096)), Some(4096));
+        assert_eq!(raised_open_files(Some(1024), Some(1_048_576)), Some(OPEN_FILES));
+        assert_eq!(raised_open_files(Some(65_536), Some(1_048_576)), None, "never lowered");
+        assert_eq!(raised_open_files(Some(4096), Some(4096)), None);
+        assert_eq!(raised_open_files(None, None), None);
+
+        raise_open_files();
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let expected = limit.maximum.map_or(OPEN_FILES, |maximum| maximum.min(OPEN_FILES));
+        assert!(limit.current.is_none_or(|current| current >= expected), "{limit:?}");
+    }
 
     #[test]
     fn private_directories_are_closed_to_others_and_traps_refused() {

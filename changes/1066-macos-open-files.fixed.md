@@ -1,0 +1,1 @@
+- On macOS, Silt no longer runs out of open files with several agents at work: it starts with room for 10,240 rather than macOS's 256.

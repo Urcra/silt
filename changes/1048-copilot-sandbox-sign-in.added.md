@@ -1,0 +1,3 @@
+- [Sandboxed Copilot threads on macOS](docs/guide/sandbox.md) let you choose a saved sign-in, sign in with GitHub, or use a session token without Keychain access.
+  - Copilot unpacks its runtime in the sandbox's own cache so it can start without write access to your Mac's cache.
+  - Sandboxed agents list and message other agents through the daemon without needing access to Silt's database.

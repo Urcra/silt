@@ -393,7 +393,10 @@ impl DaemonTools {
         request: impl FnOnce() -> Request,
         here: impl FnOnce(&std::path::Path) -> Result<String, silt_daemon::CoreError>,
     ) -> Result<String, String> {
-        if !crate::commands::daemonless_capture() && silt_daemon::holds_lock(&paths::data_dir()) {
+        // The sandbox can reach the run's socket, but not the daemon lock or store.
+        if paths::run_channel().is_some()
+            || (!crate::commands::daemonless_capture() && silt_daemon::holds_lock(&paths::data_dir()))
+        {
             return self.ask(request());
         }
         here(&paths::data_dir()).map_err(|error| silt_daemon::protocol::error_chain(&error))

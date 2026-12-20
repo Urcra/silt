@@ -94,10 +94,10 @@ impl DaemonCapabilities {
 
     /// git, as Silt runs it: none of the person's configuration, no hooks,
     /// no prompts, and `extra` headers only for this command.
-    fn git(&self, directory: Option<&Path>, extra: &[String], args: &[&str]) -> Result<String, String> {
+    fn git(&self, git_dir: Option<&Path>, extra: &[String], args: &[&str]) -> Result<String, String> {
         let mut command = Command::new("git");
-        if let Some(directory) = directory {
-            command.arg("-C").arg(directory);
+        if let Some(git_dir) = git_dir {
+            command.arg("-C").arg(git_dir).arg("--git-dir=.");
         }
         command
             .args([

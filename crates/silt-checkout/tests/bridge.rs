@@ -715,7 +715,7 @@ fn the_same_text_found_twice_names_one_base() {
     let mut other = Bridge::new(ActorId(2), ThreadId(2), BTreeMap::new());
     let same = long(0..100);
     let first = bridge.ingest(&mut family, &mut bases(), "a.txt", Some(Checkout::file(&same)), &Author::User, 0);
-    let second = other.ingest(&mut family, &mut bases(), "a.txt", Some(Checkout::file(&same)), &Author::User, 0);
+    let second = other.ingest(&mut family, &mut bases(), "b.txt", Some(Checkout::file(&same)), &Author::User, 0);
     let (first, second) = (first.expect("ingests"), second.expect("ingests"));
     assert_eq!(first.bases.len(), 1);
     assert_eq!(first.bases, second.bases, "content-addressed, so the store keeps it once");

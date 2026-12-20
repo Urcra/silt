@@ -12,6 +12,35 @@ use silt_types::ThreadId;
 
 use super::{AcpEvent, AcpRun, RunStart, send, spawn_agent};
 use crate::core::{Core, CoreError, Event};
+use crate::protocol::CopilotSignIn;
+
+pub(crate) enum CopilotAuth {
+    Saved,
+    Session(String),
+}
+
+pub(super) fn copilot_gateway(id: &str, reach: &silt_workspace::Reach) -> bool {
+    use silt_workspace::Network;
+    reach.backend == silt_workspace::Backend::Seatbelt
+        && id == registry::COPILOT_AGENT
+        && matches!(reach.network, Network::Gateway | Network::Full)
+}
+
+pub(super) fn copilot_account(lookup: &dyn Fn(&str) -> Option<String>) -> Option<silt_agents::KeyringKey> {
+    super::native_agent(registry::COPILOT_AGENT)?.keyring_keys(&silt_os::home_dir()?, lookup).into_iter().next()
+}
+
+pub(super) fn read_copilot(account: Option<silt_agents::KeyringKey>) -> Option<String> {
+    let account = account?;
+    for user in account.users {
+        match silt_os::keyring_secret(account.service, &user) {
+            Ok(Some(key)) if !key.trim().is_empty() => return Some(key.trim().to_owned()),
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
 
 /// How much of a sign-in's output is kept, from its end.
 const KEPT_OUTPUT: usize = 256 * 1024;
@@ -19,6 +48,7 @@ const KEPT_OUTPUT: usize = 256 * 1024;
 /// The agent needs signing in: the ways it lists, and the sign-in under way.
 #[derive(Debug, Default)]
 pub(super) struct SignIn {
+    copilot_gateway: bool,
     methods: Vec<SignInMethod>,
     running: Option<Running>,
     failed: Option<String>,
@@ -66,6 +96,28 @@ impl Running {
 }
 
 impl SignIn {
+    pub(super) fn copilot(saved: bool, failed: bool) -> Self {
+        let choice = |id: &str, name: &str| SignInMethod {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            how: SignInHow::Terminal { args: vec![], env: vec![] },
+        };
+        let mut methods = Vec::new();
+        if saved {
+            methods.push(choice("silt-copilot-saved", "Use saved sign-in"));
+        }
+        methods.push(choice("silt-copilot-github", "Sign in with GitHub"));
+        methods.push(choice("silt-copilot-session", "Use a session token"));
+        Self {
+            copilot_gateway: true,
+            methods,
+            failed: failed
+                .then(|| "Silt couldn't read the saved sign-in from Keychain. Try again or use a session token.".into()),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn asked(&self, agent_id: &str) -> SignInAsked {
         SignInAsked {
             methods: self
@@ -89,9 +141,9 @@ impl SignIn {
                     method: running.method.clone(),
                     link: screen.link,
                     code: screen.code,
-                    asks_code: (screen.asks_code || browser_code) && !running.code_sent,
+                    asks_code: !self.copilot_gateway && (screen.asks_code || browser_code) && !running.code_sent,
                     code_sent: running.code_sent,
-                    tail: screen.tail,
+                    tail: if self.copilot_gateway { String::new() } else { screen.tail },
                 }
             }),
             failed: self.failed.clone(),
@@ -127,6 +179,18 @@ struct LoginCommand {
     program: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+}
+
+fn copilot_device_login(mut command: AgentCommand) -> LoginCommand {
+    if command.args.last().is_some_and(|arg| arg == "--acp") {
+        command.args.pop();
+    }
+    command.args.extend(["login".to_owned(), "--device-code".to_owned()]);
+    // Otherwise `login` can silently use an unrelated GitHub CLI token.
+    command.env.retain(|(name, _)| {
+        !matches!(name.as_str(), "COPILOT_GITHUB_TOKEN" | "GITHUB_TOKEN" | "GH_TOKEN" | "COPILOT_GH_HOST" | "GH_HOST")
+    });
+    LoginCommand { program: command.program, args: command.args, env: command.env }
 }
 
 fn program_for(agent_id: &str, how: &SignInHow, command: &AgentCommand) -> Option<LoginCommand> {
@@ -222,6 +286,7 @@ impl Core {
     /// once it is.
     pub(super) async fn sign_in_needed(&mut self, thread: ThreadId, methods: Vec<SignInMethod>) -> Result<(), CoreError> {
         self.flush_acp(thread).await?;
+        let isolated = self.research.role(thread).isolated();
         let run = self.acp.get_mut(&thread).expect("caller checked");
         let failed = match &run.sign_in {
             Some(sign_in) if sign_in.by_agent() => Some(format!("{} didn't sign in", run.info.name)),
@@ -237,7 +302,14 @@ impl Core {
         let sandboxed = run.sandbox.is_some();
         let methods = if sandboxed { in_sandbox(&run.info.id, methods) } else { methods };
         let asked_again = sandboxed && asked_again(&self.data_dir, &run.info.id);
-        run.sign_in = Some(SignIn { methods, running: None, failed, sandboxed, asked_again });
+        run.sign_in =
+            Some(if !isolated && run.sandbox.as_ref().is_some_and(|(reach, ..)| copilot_gateway(&run.info.id, reach)) {
+                let mut card = SignIn::copilot(true, false);
+                card.failed = Some("Copilot didn't accept this sign-in. Choose another way to sign in.".into());
+                card
+            } else {
+                SignIn { methods, running: None, failed, sandboxed, asked_again, copilot_gateway: false }
+            });
         run.error = None;
         // So an account can sign in later without a thread (ADR 0230).
         let mut seen = super::read_seen(&self.data_dir).remove(&agent_id).unwrap_or_default();
@@ -256,10 +328,42 @@ impl Core {
         Ok((thread, run))
     }
 
-    /// Signs the thread's agent in by `method`, one of those it listed.
+    pub(crate) async fn copilot_sign_in(&mut self, selector: &str, choice: CopilotSignIn) -> Result<&'static str, CoreError> {
+        let (thread, run) = self.signing_in(selector)?;
+        let card = run.sign_in.as_ref().expect("checked above");
+        if !card.copilot_gateway || card.running.is_some() {
+            return Err(CoreError::Invalid("not waiting for a Copilot sign-in".into()));
+        }
+        let auth = match choice {
+            CopilotSignIn::Github => return self.start_sign_in(selector, "silt-copilot-github", true).await,
+            CopilotSignIn::Saved if card.methods.iter().any(|m| m.id == "silt-copilot-saved") => CopilotAuth::Saved,
+            CopilotSignIn::Saved => return Err(CoreError::Invalid("no saved Copilot sign-in is available".into())),
+            CopilotSignIn::Session { token } => {
+                if !token.starts_with("github_pat_")
+                    || token.len() <= 11
+                    || token.len() > 512
+                    || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err(CoreError::Invalid("Enter a fine-grained GitHub token with Copilot Requests permission.".into()));
+                }
+                CopilotAuth::Session(token)
+            }
+        };
+        run.sign_in = None;
+        self.restart_agent(thread, None, Some(auth)).await;
+        Ok("signing in")
+    }
+
     pub(crate) async fn acp_sign_in(&mut self, selector: &str, method: &str) -> Result<&'static str, CoreError> {
+        self.start_sign_in(selector, method, false).await
+    }
+
+    async fn start_sign_in(&mut self, selector: &str, method: &str, local_copilot: bool) -> Result<&'static str, CoreError> {
         let (thread, run) = self.signing_in(selector)?;
         let sign_in = run.sign_in.as_ref().expect("checked above");
+        if sign_in.copilot_gateway != local_copilot {
+            return Err(CoreError::Invalid("sign in to Copilot on this Mac".into()));
+        }
         if sign_in.running.is_some() {
             return Err(CoreError::Invalid("a sign-in is under way; cancel it first".into()));
         }
@@ -287,11 +391,19 @@ impl Core {
                 typed_at: None,
                 cancelled: false,
             });
-            self.restart_agent(thread, Some(chosen.id)).await;
+            self.restart_agent(thread, Some(chosen.id), None).await;
             return Ok("signing in");
         }
-        let command = registry::command(&info, &self.data_dir).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
-        let LoginCommand { program, args, env } = program_for(&info.id, &chosen.how, &command).expect("a terminal method");
+        let mut command =
+            registry::command(&info, &self.data_dir).await.map_err(|error| CoreError::Invalid(error.to_string()))?;
+        let mut inherited = registry::agent_environment(&info.id, &self.data_dir);
+        inherited.append(&mut command.env);
+        let LoginCommand { program, args, env } = if local_copilot {
+            command.env = std::mem::take(&mut inherited);
+            copilot_device_login(command)
+        } else {
+            program_for(&info.id, &chosen.how, &command).expect("a terminal method")
+        };
         let own = if sandboxed {
             sandbox_env(&self.data_dir, &info.id, Some(account.as_str()))
                 .map_err(|error| CoreError::Invalid(format!("couldn't make the sandbox's folder for {}: {error}", info.name)))?
@@ -299,18 +411,13 @@ impl Core {
             Vec::new()
         };
         let account_env = self.account_env(&info.id, &account)?;
-        let env: Vec<(String, String)> = registry::agent_environment(&info.id, &self.data_dir)
-            .into_iter()
-            .chain(command.env)
-            .chain(env)
-            .chain(account_env)
-            .chain(own)
-            .collect();
+        let env: Vec<(String, String)> = inherited.into_iter().chain(env).chain(account_env).chain(own).collect();
         let (events, run_token) = (self.events.clone(), self.acp[&thread].run);
         let report = move |event| {
             let _ = events.send(Event::Acp { thread, run: run_token, event: AcpEvent::Login { token, event } });
         };
-        let login = Login::start(&program, &args, &env, &cwd, report)
+        let cwd = if local_copilot { &self.data_dir } else { &cwd };
+        let login = Login::start(&program, &args, &env, cwd, report)
             .map_err(|error| CoreError::Invalid(format!("could not run {program}: {error}")))?;
         let run = self.acp.get_mut(&thread).expect("checked above");
         let sign_in = run.sign_in.as_mut().expect("checked above");
@@ -334,7 +441,7 @@ impl Core {
             return Err(CoreError::Invalid("paste the code on one line".into()));
         }
         let (thread, run) = self.signing_in(selector)?;
-        let running = run.sign_in.as_mut().and_then(|sign_in| sign_in.running.as_mut());
+        let running = run.sign_in.as_mut().filter(|card| !card.copilot_gateway).and_then(|sign_in| sign_in.running.as_mut());
         let Some(running) = running.filter(|running| running.login.is_some()) else {
             return Err(CoreError::Invalid("no sign-in is waiting for a code".into()));
         };
@@ -375,21 +482,36 @@ impl Core {
         match event {
             LoginEvent::Output(chunk) => {
                 running.took(chunk);
+                if sign_in.copilot_gateway {
+                    let tail = LoginScreen::read(&running.output).tail.to_ascii_lowercase();
+                    if tail.contains("plain text") || tail.contains("plaintext") {
+                        sign_in.running = None;
+                        sign_in.failed =
+                            Some("Copilot couldn't use Keychain. Use a session token instead of saving it in plain text.".into());
+                        self.agent_changed(thread).await;
+                        return;
+                    }
+                }
                 self.announce_agent(thread);
             }
-            LoginEvent::Exited { success: true } => {
+            LoginEvent::Exited { success: true } if !running.cancelled => {
+                let auth = sign_in.copilot_gateway.then_some(CopilotAuth::Saved);
                 if sign_in.sandboxed
                     && let Some(agent) = super::native_agent(&run.info.id)
                 {
                     crate::sandbox_sign_ins::signed_in_again(&self.data_dir, agent.id());
                 }
                 run.sign_in = None;
-                self.restart_agent(thread, None).await;
+                self.restart_agent(thread, None, auth).await;
                 self.research_signed_in(thread).await;
             }
             LoginEvent::Exited { .. } => {
                 let cancelled = running.cancelled;
-                let last = LoginScreen::read(&running.output).tail.lines().last().map(str::to_owned);
+                let last = if sign_in.copilot_gateway {
+                    None
+                } else {
+                    LoginScreen::read(&running.output).tail.lines().last().map(str::to_owned)
+                };
                 sign_in.running = None;
                 sign_in.failed = (!cancelled).then(|| match last {
                     Some(last) => format!("the sign-in ended without signing {name} in: {last}"),
@@ -441,12 +563,12 @@ impl Core {
             return;
         }
         run.sign_in = None;
-        self.restart_agent(thread, None).await;
+        self.restart_agent(thread, None, None).await;
     }
 
     /// Starts the thread's agent again, loading its session, now that it
     /// signed in, or asking it to sign in by `method` first.
-    async fn restart_agent(&mut self, thread: ThreadId, method: Option<String>) {
+    async fn restart_agent(&mut self, thread: ThreadId, method: Option<String>, copilot: Option<CopilotAuth>) {
         if let Err(error) = self.close_agent_session(thread).await {
             tracing::warn!(%error, "could not close the agent's session");
         }
@@ -490,6 +612,7 @@ impl Core {
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.folders = folders.clone();
         let sandbox = run.sandbox.clone().map(|(reach, run_token, workspace)| super::AcpSandbox {
+            copilot,
             reach: crate::folders::widened(reach, &folders),
             token: run_token,
             scratch: super::run_scratch(&self.data_dir, thread, token),
@@ -522,7 +645,7 @@ impl Core {
             return false;
         }
         let note = silt_agents::notice(&crate::folders::resume_note(&added, &removed));
-        self.restart_agent(thread, None).await;
+        self.restart_agent(thread, None, None).await;
         if let Some(run) = self.acp.get_mut(&thread) {
             run.resume_note = Some(note);
         }
@@ -536,7 +659,7 @@ impl Core {
         if !self.acp.contains_key(&thread) {
             return false;
         }
-        self.restart_agent(thread, None).await;
+        self.restart_agent(thread, None, None).await;
         if let Some(run) = self.acp.get_mut(&thread) {
             run.resume_note = Some(note);
         }
@@ -644,7 +767,14 @@ impl Core {
         let open = AccountSignIn {
             agent: info.clone(),
             account: name.clone(),
-            sign_in: SignIn { methods, running: None, failed: None, sandboxed: false, asked_again: false },
+            sign_in: SignIn {
+                methods,
+                running: None,
+                failed: None,
+                sandboxed: false,
+                asked_again: false,
+                copilot_gateway: false,
+            },
         };
         self.account_sign_ins.insert(account.to_owned(), open);
         if let Some(chosen) = chosen {
@@ -870,6 +1000,18 @@ mod tests {
         assert!(sandbox_env(data.path(), "github-copilot-cli", None).unwrap().is_empty());
         let acme = sandbox_env(data.path(), "claude-acp", Some("acme")).unwrap();
         assert!(acme[0].1.ends_with("claude-code@acme"), "each account signs in for itself: {acme:?}");
+    }
+
+    #[test]
+    fn copilot_device_login_keeps_the_registry_launcher_but_not_acp_or_other_tokens() {
+        let command = AgentCommand {
+            program: "npx".into(),
+            args: vec!["-y".into(), "@github/copilot".into(), "--acp".into()],
+            env: vec![("GH_TOKEN".into(), "unrelated".into()), ("COPILOT_HOME".into(), "/test".into())],
+        };
+        let login = copilot_device_login(command);
+        assert_eq!(login.args, ["-y", "@github/copilot", "login", "--device-code"]);
+        assert_eq!(login.env, [("COPILOT_HOME".into(), "/test".into())]);
     }
 
     #[test]
