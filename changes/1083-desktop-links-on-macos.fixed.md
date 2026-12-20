@@ -1,0 +1,1 @@
+- On macOS, links in the desktop app open in your browser again, such as links in an agent's reply and GitHub's sign-in page for Copilot.

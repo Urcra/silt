@@ -61,6 +61,10 @@ pub(crate) struct AcpRun {
     /// What its sandbox reaches and the run's token, when it runs in Silt's
     /// sandbox, for starting it again the same way (ADR 0093).
     pub(crate) sandbox: Option<(silt_workspace::Reach, String, String)>,
+    /// The Copilot sign-in chosen for its sandbox's gateway, which a restart
+    /// for a granted folder or an added MCP server keeps rather than asking
+    /// again. It goes when the agent stops, a session token with it.
+    copilot: Option<sign_in::CopilotAuth>,
     /// Whether its thread had added computer use when it started, which it
     /// keeps until it starts again (ADR 0161).
     pub(crate) computer: bool,
@@ -190,8 +194,8 @@ pub(crate) struct AcpRun {
     /// Commands left running in the background, by the agent's id for each.
     background: HashMap<String, Background>,
     /// Subagents running, by the call that started each, which may go on
-    /// after the turn, with the agent's id for each where it gave one.
-    subagents: HashMap<String, Option<String>>,
+    /// after the turn.
+    subagents: HashMap<String, Subagent>,
     /// How many commands and subagents the thread list was last told of.
     background_listed: usize,
     /// When its background commands were last looked for among its
@@ -234,6 +238,14 @@ struct Background {
     started: Instant,
     /// What it runs, as the agent gave it.
     command: String,
+}
+
+/// A subagent that is running.
+struct Subagent {
+    /// The agent's id for it, where it gave one.
+    agent: Option<String>,
+    /// The call that started it, if a subagent started it.
+    parent: Option<String>,
 }
 
 /// How long an agent that went on by itself, and won't say when it stops,
@@ -1130,6 +1142,7 @@ impl Core {
                 account,
                 last_said: String::new(),
                 sandbox: kept,
+                copilot: None,
                 computer: added,
                 folders,
                 token: run_token,
@@ -1361,6 +1374,20 @@ impl Core {
         let me = self.own_user(thread);
         self.send_prompt(thread, &me, text, attachments).await?;
         Ok("sent")
+    }
+
+    /// A first prompt waiting on a sign-in, which may take as long as the
+    /// person is away, goes to the front of the thread's stored queue, so a
+    /// restart of the daemon doesn't lose it. One that plans first or is
+    /// another agent's keeps waiting here, as the queue holds neither.
+    async fn queue_first_waiting(&mut self, thread: ThreadId) -> Result<(), CoreError> {
+        let Some(run) = self.acp.get_mut(&thread) else { return Ok(()) };
+        if !run.first.as_ref().is_some_and(|first| !first.plan && first.author.is_none()) {
+            return Ok(());
+        }
+        let first = run.first.take().expect("checked above");
+        self.enqueue_with(thread, &first.prompt, first.attachments, true).await?;
+        Ok(())
     }
 
     /// Sends the prompt the agent was started with.
@@ -2417,6 +2444,7 @@ impl Core {
             AcpEvent::CopilotSignIn { saved, failed } => {
                 run.state = AgentState::Stopped;
                 run.sign_in = Some(sign_in::SignIn::copilot(saved, failed));
+                self.queue_first_waiting(thread).await?;
             }
             AcpEvent::Agent(silt_acp::Event::Ready {
                 session, loaded, modes, settings, accepts, reports_work, steers, ..
@@ -2533,6 +2561,7 @@ impl Core {
             AcpEvent::Agent(silt_acp::Event::SignIn(methods)) => {
                 let name = run.info.name.clone();
                 self.sign_in_needed(thread, methods).await?;
+                self.queue_first_waiting(thread).await?;
                 let why = format!("{name} needs you to sign in to it on this machine");
                 self.ask_ended_early(thread, why).await;
                 self.research_needs_sign_in(thread);
@@ -2674,6 +2703,24 @@ impl Core {
 
     /// The agent's session is up: a loaded one continues its recording, a
     /// new one starts its own, primed with the thread's conversation.
+    /// The agent's own session, kept as one the thread holds, so the offer to
+    /// import sessions doesn't take it for one never brought in. It goes in
+    /// the imports Silt keeps rather than its sessions, which it captures.
+    async fn hold_native_session(&self, thread: ThreadId, agent_id: &str, native: &str) -> Result<(), CoreError> {
+        let Some(agent) = native_agent(agent_id) else { return Ok(()) };
+        if !silt_agents::is_safe_id(native) {
+            return Ok(());
+        }
+        let record = silt_store::ImportRecord {
+            agent: agent.id().to_owned(),
+            session_id: native.to_owned(),
+            thread,
+            family: self.threads[&thread].family,
+        };
+        self.store.add_import(&record, now_ms()).await?;
+        Ok(())
+    }
+
     async fn acp_ready(&mut self, thread: ThreadId, native: &str, loaded: bool) -> Result<(), CoreError> {
         let run = self.acp.get_mut(&thread).expect("caller checked");
         run.ready_once = true;
@@ -2683,6 +2730,7 @@ impl Core {
         let (checkout_id, checkout, agent_id, name) =
             (run.checkout_id, run.checkout.clone(), run.info.id.clone(), run.info.name.clone());
         let earlier = run.load.take().filter(|(_, earlier)| loaded && earlier == native);
+        self.hold_native_session(thread, &agent_id, native).await?;
         if let Some((id, _)) = earlier
             && self.continue_session(&id, checkout_id).await?
         {
@@ -2820,13 +2868,7 @@ impl Core {
                         return Ok(());
                     }
                     track_background(run, &id, &news, None);
-                    if news.kind.as_deref() == Some("subagent") {
-                        if news.status == "running" {
-                            run.subagents.insert(id.clone(), news.id.clone());
-                        } else {
-                            run.subagents.remove(&id);
-                        }
-                    }
+                    track_subagent(&mut run.subagents, &id, &news, None);
                     // Between turns, what ended is what the agent will likely go on about.
                     if news.status != "running" && run.state == AgentState::Idle && !seen_ended {
                         let label = run.labels.get(&id).cloned();
@@ -3077,15 +3119,16 @@ impl Core {
     /// told: Claude's adapter may never say so.
     async fn subagent_ended(&mut self, thread: ThreadId, call: &str, ended: &silt_agents::Task) -> Result<(), CoreError> {
         let Some(run) = self.acp.get_mut(&thread) else { return Ok(()) };
-        let Some(agent) = run.subagents.remove(call) else { return Ok(()) };
+        let Some(ended_sub) = remove_subagent(&mut run.subagents, call) else { return Ok(()) };
         let status = ended.status.as_str();
-        if run.state == AgentState::Idle {
+        if run.state == AgentState::Idle && ended_sub.parent.is_none() {
             let label = run.labels.get(call).cloned();
             run.woke_by.push(self::ended(Some("subagent"), label.as_deref(), status));
         }
         self.flush_acp(thread).await?;
-        let id = agent.unwrap_or_else(|| ended.id.clone());
-        self.record_acp(thread, &acp::task(call, Some(&id), Some("subagent"), status)).await
+        let id = ended_sub.agent.unwrap_or_else(|| ended.id.clone());
+        let record = acp::task(call, Some(&id), Some("subagent"), status);
+        self.record_acp(thread, &placed(record, ended_sub.parent.as_deref())).await
     }
 
     /// Records what a subagent did, inside the call `parent` that started
@@ -3135,6 +3178,7 @@ impl Core {
                         return Ok(());
                     }
                     track_background(run, &id, &news, Some(&parent));
+                    track_subagent(&mut run.subagents, &id, &news, Some(&parent));
                     let record = acp::task(&id, news.id.as_deref(), news.kind.as_deref(), &news.status);
                     self.record_acp(thread, &acp::within(&record, &parent)).await?;
                 }
@@ -3637,14 +3681,49 @@ fn track_background(run: &mut AcpRun, call: &str, news: &silt_acp::TaskNews, par
     });
 }
 
+/// A subagent that is running counts, and one of a subagent's own subagents counts too:
+/// the task list reports them under their parent's scope, so they all land in this one map.
+fn track_subagent(subagents: &mut HashMap<String, Subagent>, call: &str, news: &silt_acp::TaskNews, parent: Option<&str>) {
+    if news.kind.as_deref() != Some("subagent") {
+        return;
+    }
+    if news.status == "running" {
+        subagents.insert(call.to_owned(), Subagent { agent: news.id.clone(), parent: parent.map(str::to_owned) });
+    } else {
+        remove_subagent(subagents, call);
+    }
+}
+
+/// Removes the subagent started by `call` and every subagent it started, directly or through
+/// its own subagents: nothing it left running is still counted once it has ended.
+fn remove_subagent(subagents: &mut HashMap<String, Subagent>, call: &str) -> Option<Subagent> {
+    let removed = subagents.remove(call)?;
+    let mut gone = vec![call.to_owned()];
+    loop {
+        let children: Vec<String> = subagents
+            .iter()
+            .filter(|(_, sub)| sub.parent.as_ref().is_some_and(|parent| gone.contains(parent)))
+            .map(|(child, _)| child.clone())
+            .collect();
+        if children.is_empty() {
+            break;
+        }
+        for child in children {
+            subagents.remove(&child);
+            gone.push(child);
+        }
+    }
+    Some(removed)
+}
+
 /// The call of the running subagent a task notification names, by its call
 /// or by the agent's id for it: a subagent set running again runs under the
 /// call that woke it.
-fn subagent_of(subagents: &HashMap<String, Option<String>>, ended: &silt_agents::Task) -> Option<String> {
+fn subagent_of(subagents: &HashMap<String, Subagent>, ended: &silt_agents::Task) -> Option<String> {
     if let Some(call) = ended.call.as_ref().filter(|call| subagents.contains_key(*call)) {
         return Some(call.clone());
     }
-    subagents.iter().find(|(_, agent)| agent.as_deref() == Some(ended.id.as_str())).map(|(call, _)| call.clone())
+    subagents.iter().find(|(_, sub)| sub.agent.as_deref() == Some(ended.id.as_str())).map(|(call, _)| call.clone())
 }
 
 /// `record` where it belongs: inside the subagent started by `parent`, if one is.
@@ -4349,6 +4428,139 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_subagents_own_subagents_are_counted_too() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let thread = ThreadId(7);
+        core.acp.insert(
+            thread,
+            AcpRun {
+                run: 1,
+                info: AgentInfo {
+                    id: "plain".into(),
+                    name: "Plain agent".into(),
+                    description: String::new(),
+                    distribution: silt_acp::registry::Distribution::default(),
+                    clis: Vec::new(),
+                    unverified: false,
+                },
+                last_said: String::new(),
+                sandbox: None,
+                copilot: None,
+                computer: false,
+                folders: std::collections::BTreeMap::new(),
+                token: String::new(),
+                workspace: silt_workspace::WorkspaceId::new("test").expect("a workspace id"),
+                auto: crate::judges::AutoState::default(),
+                resume_note: None,
+                checkout_id: CheckoutId(1),
+                checkout: data.path().to_path_buf(),
+                handle: None,
+                queued: Vec::new(),
+                local_model: None,
+                account: silt_workspace::AccountName::default_account(),
+                session: None,
+                load: None,
+                primer: None,
+                state: AgentState::Idle,
+                text: String::new(),
+                thought: String::new(),
+                thought_ms: 0,
+                asking: Vec::new(),
+                questions: Vec::new(),
+                waits: lifecycle::Waits::default(),
+                context: None,
+                ready_once: false,
+                error: None,
+                tool_output: HashMap::new(),
+                tool_images: HashMap::new(),
+                steering: None,
+                steers: false,
+                steered: Vec::new(),
+                waiting_steers: Vec::new(),
+                resent_steers: Vec::new(),
+                steer_files: HashMap::new(),
+                tool_kinds: HashMap::new(),
+                tool_said: HashMap::new(),
+                within: None,
+                modes: None,
+                settings: Vec::new(),
+                commands: Vec::new(),
+                suggestion: None,
+                chosen_settings: Vec::new(),
+                planning: false,
+                presents_plans: false,
+                back_to: None,
+                first: None,
+                accepts: Accepts::default(),
+                guiding: None,
+                reports_work: false,
+                own_turn: false,
+                settles: false,
+                said_at: None,
+                said_after: None,
+                status_told_at: None,
+                calls_running: HashSet::new(),
+                edited: std::collections::BTreeSet::new(),
+                labels: HashMap::new(),
+                woke_by: Vec::new(),
+                background: HashMap::new(),
+                subagents: HashMap::from([("call-a".to_owned(), Subagent { agent: Some("agent-a".to_owned()), parent: None })]),
+                background_listed: 0,
+                background_checked: Instant::now(),
+                transcript_read: Instant::now(),
+                stopped_tasks: HashSet::new(),
+                transcript: None,
+                read_ended: HashSet::new(),
+                hush: None,
+                stopped: false,
+                sign_in: None,
+                last_prompt: None,
+                resend: None,
+            },
+        );
+        let nested = |call: &str, agent: &str| Update::ToolUpdate {
+            id: call.to_owned(),
+            status: Some("running".to_owned()),
+            output: None,
+            title: None,
+            input: None,
+            task: Some(Box::new(silt_acp::TaskNews {
+                id: Some(agent.to_owned()),
+                kind: Some("subagent".to_owned()),
+                status: "running".to_owned(),
+            })),
+            images: Vec::new(),
+        };
+        let ended = |id: &str, call: &str| silt_agents::Task {
+            id: id.to_owned(),
+            call: Some(call.to_owned()),
+            kind: None,
+            status: silt_agents::TaskStatus::Completed,
+            side: None,
+            summary: None,
+        };
+
+        core.acp_within(thread, "call-a".to_owned(), nested("call-b", "agent-b")).await.expect("within");
+        let run = &core.acp[&thread];
+        assert_eq!(run.subagents.len(), 2, "a subagent under a subagent counts as well");
+        assert_eq!(run.subagents["call-b"].parent.as_deref(), Some("call-a"));
+
+        core.subagent_ended(thread, "call-b", &ended("agent-b", "call-b")).await.expect("ended");
+        let run = &core.acp[&thread];
+        assert_eq!(run.subagents.len(), 1, "the parent subagent is still running");
+        assert!(run.woke_by.is_empty(), "a nested subagent ending does not wake the main agent");
+
+        core.acp_within(thread, "call-a".to_owned(), nested("call-b", "agent-b")).await.expect("within");
+        core.subagent_ended(thread, "call-a", &ended("agent-a", "call-a")).await.expect("ended");
+        let run = &core.acp[&thread];
+        assert!(run.subagents.is_empty(), "nothing a subagent started stays counted once it ends");
+        assert_eq!(run.woke_by.len(), 1, "the top-level subagent ending is what woke the main agent");
+    }
+
     #[test]
     fn a_local_model_for_claude_goes_in_its_environment_not_its_settings() {
         let mut settings = vec![("model".to_owned(), "local:tiny".to_owned()), ("effort".to_owned(), "high".to_owned())];
@@ -4642,6 +4854,36 @@ mod tests {
         let alone = refused(core.acp_start(None, Some(data.path()), "plain", start(None)).await);
         assert!(alone.contains("attached files go with the first prompt"), "{alone}");
         assert!(core.acp.is_empty(), "nothing was started");
+    }
+
+    #[tokio::test]
+    async fn an_acp_threads_own_agent_session_is_held_so_it_isnt_offered_for_import() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        let record = ThreadRecord {
+            id: ThreadId(7),
+            family: FamilyId(8),
+            repo_root: Default::default(),
+            repo: "example.com/repo".into(),
+            created_ms: 1,
+            owner: String::new(),
+        };
+        core.threads.insert(record.id, record);
+        let native = "effdd681-d635-45bc-bdf5-09241333420e";
+        core.hold_native_session(ThreadId(7), "github-copilot-cli", native).await.expect("held");
+        core.hold_native_session(ThreadId(7), "plain", "of-an-agent-silt-imports-nothing-from").await.expect("left");
+        core.hold_native_session(ThreadId(7), "github-copilot-cli", "../not-an-id").await.expect("left");
+        let held: Vec<_> = core
+            .store
+            .imports()
+            .await
+            .expect("reads")
+            .into_iter()
+            .map(|import| (import.agent, import.session_id, import.thread, import.family))
+            .collect();
+        assert_eq!(held, [(silt_agents::copilot::AGENT.to_owned(), native.to_owned(), ThreadId(7), FamilyId(8))]);
     }
 
     #[tokio::test]

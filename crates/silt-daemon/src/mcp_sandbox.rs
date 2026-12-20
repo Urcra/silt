@@ -139,6 +139,7 @@ pub(crate) fn start(data_dir: &Path, server: &McpServer, program: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_programs::built;
 
     fn local(sandboxed: bool) -> McpServer {
         McpServer { name: "fetch".into(), command: Some("uvx".into()), sandboxed, ..McpServer::default() }
@@ -171,13 +172,6 @@ mod tests {
         }
     }
 
-    /// A program `cargo test --workspace` builds beside the tests.
-    fn built(name: &str) -> Option<PathBuf> {
-        let dir = std::env::current_exe().ok()?.parent()?.parent()?.to_owned();
-        let program = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        program.is_file().then_some(program)
-    }
-
     async fn peek(clients: &crate::mcp_servers::Clients, server: &McpServer, path: &Path, port: u16) -> String {
         let input = serde_json::json!({"path": path.to_string_lossy(), "host": "127.0.0.1", "port": port});
         let result = clients.call(server, "peek", input).await.expect("called");
@@ -186,12 +180,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sandboxed_server_stays_up_and_reaches_only_its_folder_and_hosts() {
-        let (Some(fake_mcp), Some(silt)) = (built("silt-fake-mcp"), built("silt")) else {
-            eprintln!("skipped: build silt and silt-fake-agent first");
-            return;
-        };
+        let (Some(fake_mcp), Some(silt)) = (built("silt-fake-mcp"), built("silt")) else { return };
         if let Some(why) = no_sandbox() {
-            eprintln!("skipped: {why}");
+            crate::test_programs::no_sandbox(&why);
             return;
         }
         let data = tempfile::tempdir().expect("temp dir");

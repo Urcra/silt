@@ -1,0 +1,1 @@
+- A subagent's own subagents count in the thread list alongside it, and stop counting with it when it ends.

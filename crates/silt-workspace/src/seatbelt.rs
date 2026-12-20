@@ -140,6 +140,15 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
     out
 }
 
+/// Services that answer whoever connects on this machine, or trust local
+/// connections, kept closed to a run that may reach local servers even when
+/// they weren't running as it started: databases, queues, search, caches,
+/// local models and container engines.
+const WELL_KNOWN_SERVICES: [u16; 22] = [
+    1433, 1521, 2375, 2376, 3306, 4222, 5432, 5672, 5984, 6379, 6443, 7474, 7687, 8086, 8500, 9042, 9200, 9300, 11211, 11434,
+    15672, 27017,
+];
+
 fn network(plan: &SandboxPlan) -> String {
     let mut out = String::new();
     for socket in &plan.sockets {
@@ -149,8 +158,17 @@ fn network(plan: &SandboxPlan) -> String {
         Network::None => {}
         Network::Gateway | Network::Full => {
             // Its own servers, such as a test's, on its loopback; reaching
-            // this machine's others stays refused.
+            // this machine's others stays refused unless it may reach local
+            // servers, and even then not those that were already there.
             out.push_str("(allow network-bind network-inbound (local ip \"localhost:*\"))\n");
+            if plan.local_servers {
+                out.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+                let closed: std::collections::BTreeSet<u16> =
+                    plan.listening.iter().chain(&WELL_KNOWN_SERVICES).copied().collect();
+                for port in closed {
+                    let _ = writeln!(out, "(deny network-outbound (remote ip \"localhost:{port}\"))");
+                }
+            }
             if let Some(port) = plan.gateway_port {
                 let _ = writeln!(out, "(allow network-outbound (remote ip \"localhost:{port}\"))");
             }
@@ -208,6 +226,8 @@ mod tests {
         decided
     }
 
+    // Seatbelt runs only on macOS; elsewhere the plan joins `.git` with the host's separator.
+    #[cfg(unix)]
     #[test]
     fn the_home_is_closed_but_for_what_the_plan_mounts() {
         let (plan, paths) = run();
@@ -273,6 +293,26 @@ mod tests {
         assert!(super::profile(&host, &paths).contains("(allow network*)"));
         let none = SandboxPlan { network: Network::None, ..plan };
         assert!(!super::profile(&none, &paths).contains("localhost:41234"));
+    }
+
+    #[test]
+    fn local_servers_reach_every_port_but_those_already_there_and_well_known_ones() {
+        let (plan, paths) = run();
+        let any_port = "(allow network-outbound (remote ip \"localhost:*\"))";
+        assert!(!profile(&plan, &paths).contains(any_port), "only where granted");
+        let granted = SandboxPlan { local_servers: true, listening: vec![8080, 41234, 60290], ports: vec![8080], ..plan };
+        let profile = profile(&granted, &paths);
+        let lines: Vec<&str> = profile.lines().collect();
+        let rule = |port: u16| lines.iter().rposition(|line| line.contains(&format!("\"localhost:{port}\"")));
+        let allowed = |port: u16| rule(port).is_some_and(|at| lines[at].starts_with("(allow"));
+        let any = lines.iter().position(|line| *line == any_port).expect("every port");
+        for port in [60290, 5432, 6379, 11434] {
+            assert!(rule(port).is_some_and(|at| at > any) && !allowed(port), "closed: {port}");
+        }
+        assert!(allowed(41234), "the gateway's own port, listening as the run starts");
+        assert!(allowed(8080), "a port granted on its own beats the broad grant's refusal");
+        let none = super::profile(&SandboxPlan { network: Network::None, ..granted }, &paths);
+        assert!(!none.contains(any_port), "no network stays none");
     }
 
     #[test]

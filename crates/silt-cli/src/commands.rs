@@ -1823,30 +1823,7 @@ pub fn open(no_browser: bool) -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
-/// Opens `url` with the desktop's opener. `wslview` opens the Windows
-/// browser from WSL. `open` is only tried on macOS: elsewhere it can be
-/// another program entirely, such as Debian's `openvt`.
-pub fn open_in_browser(url: &str) -> bool {
-    // rundll32 hands the address to Windows' default browser without cmd,
-    // which would split it at its `&`.
-    let openers: &[&[&str]] = if cfg!(windows) {
-        &[&["rundll32", "url.dll,FileProtocolHandler"]]
-    } else if cfg!(target_os = "macos") {
-        &[&["open"]]
-    } else {
-        &[&["xdg-open"], &["wslview"]]
-    };
-    openers.iter().any(|opener| {
-        Command::new(opener[0])
-            .args(&opener[1..])
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
+pub use silt_os::open_in_browser;
 
 /// Uploads the thread's large files held back on this machine, showing
 /// each as it goes, and fails when one is still only here (ADR 0146).

@@ -143,9 +143,106 @@ pub fn needs_polling(root: &Path) -> bool {
     })
 }
 
+/// macOS refuses a soft limit above `OPEN_MAX` whatever the hard limit says,
+/// and the programs a run starts inherit it, so it stays modest elsewhere too.
+const OPEN_FILES: u64 = 10_240;
+
+pub fn raise_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    if let Some(current) = raised_open_files(limit.current, limit.maximum) {
+        let _ = setrlimit(Resource::Nofile, Rlimit { current: Some(current), maximum: limit.maximum });
+    }
+}
+
+/// The soft limit to raise to, given today's soft and hard limits, where `None` is no limit.
+fn raised_open_files(current: Option<u64>, maximum: Option<u64>) -> Option<u64> {
+    let target = maximum.map_or(OPEN_FILES, |maximum| maximum.min(OPEN_FILES));
+    current.is_some_and(|current| current < target).then_some(target)
+}
+
+pub fn listening_tcp_ports() -> io::Result<Vec<u16>> {
+    #[cfg(target_os = "linux")]
+    let mut ports: Vec<u16> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .into_iter()
+        .filter_map(|table| fs::read_to_string(table).ok())
+        .flat_map(|text| listening_in_proc(&text))
+        .collect();
+    #[cfg(not(target_os = "linux"))]
+    let mut ports = {
+        // Not `lsof`: without root it lists only this user's processes.
+        let shown = std::process::Command::new("/usr/sbin/netstat").args(["-anv", "-p", "tcp"]).output()?;
+        listening_in_netstat(&String::from_utf8_lossy(&shown.stdout))
+    };
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
+/// The listening ports in BSD `netstat -an`'s table: a local address's port
+/// follows its last dot, whatever the address.
+#[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code, reason = "macOS and the BSDs read netstat; Linux tests it"))]
+fn listening_in_netstat(table: &str) -> Vec<u16> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split_whitespace().collect();
+            let (proto, local, state) = (columns.first()?, columns.get(3)?, columns.get(5)?);
+            (proto.starts_with("tcp") && *state == "LISTEN").then_some(())?;
+            local.rsplit_once('.')?.1.parse().ok()
+        })
+        .collect()
+}
+
+/// The listening ports in Linux's `/proc/net/tcp` or `tcp6`: state `0A`, the
+/// local address's port in hex after its colon.
+#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code, reason = "Linux reads /proc; the others test it"))]
+fn listening_in_proc(table: &str) -> Vec<u16> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split_whitespace().collect();
+            (*columns.get(3)? == "0A").then_some(())?;
+            u16::from_str_radix(columns.get(1)?.rsplit_once(':')?.1, 16).ok()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_ports_are_read_from_netstat_and_proc() {
+        let netstat = "Active Internet connections (including servers)\n\
+            Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)      rhiwat\n\
+            tcp4       0      0  192.168.10.120.22      192.168.10.110.41418   ESTABLISHED  131072\n\
+            tcp4       0      0  127.0.0.1.50178        *.*                    LISTEN       131072\n\
+            tcp6       0      0  *.22                   *.*                    LISTEN       131072\n\
+            tcp6       0      0  fe80::1%lo0.5432       *.*                    LISTEN       131072\n\
+            udp4       0      0  *.5353                 *.*                                 786896\n";
+        assert_eq!(listening_in_netstat(netstat), [50178, 22, 5432]);
+        let proc = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            \x20  0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1\n\
+            \x20  1: 0100007F:A1B2 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 2\n";
+        assert_eq!(listening_in_proc(proc), [8080]);
+    }
+
+    #[test]
+    fn the_open_files_limit_rises_to_the_hard_one_and_no_further_than_macos_allows() {
+        assert_eq!(raised_open_files(Some(256), None), Some(OPEN_FILES), "macOS: soft 256, hard unlimited");
+        assert_eq!(raised_open_files(Some(1024), Some(4096)), Some(4096));
+        assert_eq!(raised_open_files(Some(1024), Some(1_048_576)), Some(OPEN_FILES));
+        assert_eq!(raised_open_files(Some(65_536), Some(1_048_576)), None, "never lowered");
+        assert_eq!(raised_open_files(Some(4096), Some(4096)), None);
+        assert_eq!(raised_open_files(None, None), None);
+
+        raise_open_files();
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let expected = limit.maximum.map_or(OPEN_FILES, |maximum| maximum.min(OPEN_FILES));
+        assert!(limit.current.is_none_or(|current| current >= expected), "{limit:?}");
+    }
 
     #[test]
     fn private_directories_are_closed_to_others_and_traps_refused() {

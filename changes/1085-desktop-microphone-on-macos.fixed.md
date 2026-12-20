@@ -1,0 +1,1 @@
+- The macOS desktop app asks for the microphone with a reason when you dictate, rather than being refused without a prompt.

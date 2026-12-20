@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 mod clone;
+pub mod login_path;
 pub mod memory;
 mod secrets;
 mod wsl;
@@ -58,6 +59,22 @@ pub use secrets::{keyring_secret, secret, set_secret};
 
 pub fn make_private_dir(dir: &Path) -> io::Result<()> {
     imp::make_private_dir(dir)
+}
+
+/// macOS starts every process, a daemon serving several agents too, with
+/// room for 256 open files.
+pub fn raise_open_files() {
+    #[cfg(unix)]
+    unix::raise_open_files();
+}
+
+/// The TCP ports something on this machine listens on, on any address and
+/// for any user, sorted.
+pub fn listening_tcp_ports() -> io::Result<Vec<u16>> {
+    #[cfg(unix)]
+    return unix::listening_tcp_ports();
+    #[cfg(not(unix))]
+    Ok(Vec::new())
 }
 
 /// Creates `dir` closed to other users. An existing one is left as it is,
@@ -122,6 +139,35 @@ pub fn shell(line: &str) -> std::process::Command {
 }
 
 pub use memory::return_freed_memory;
+
+/// The programs that hand an address to the person's browser, each with
+/// its arguments, tried in turn. rundll32 hands it to Windows' default
+/// browser without cmd, which would split it at its `&`. `wslview` opens
+/// the Windows browser from WSL. `open` is only tried on macOS: elsewhere
+/// it can be another program entirely, such as Debian's `openvt`.
+pub fn browser_openers() -> &'static [&'static [&'static str]] {
+    if cfg!(windows) {
+        &[&["rundll32", "url.dll,FileProtocolHandler"]]
+    } else if cfg!(target_os = "macos") {
+        &[&["open"]]
+    } else {
+        &[&["xdg-open"], &["wslview"]]
+    }
+}
+
+/// Opens `url` in the person's browser, answering whether an opener took it.
+pub fn open_in_browser(url: &str) -> bool {
+    browser_openers().iter().any(|opener| {
+        std::process::Command::new(opener[0])
+            .args(&opener[1..])
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
 
 /// Drops the file's pages from the page cache where the OS lets a process
 /// ask, as Linux does, so the next read is from disk, as after a reboot.
@@ -465,6 +511,15 @@ pub fn needs_polling(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_opener_is_one_the_system_has() {
+        let first = browser_openers()[0][0];
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(which::which(first).is_ok(), "{first} is on this system");
+        }
+        assert!(browser_openers().iter().all(|opener| opener[0] != "open") || cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn a_program_replaced_since_it_started_runs_again_from_where_it_was_installed() {
