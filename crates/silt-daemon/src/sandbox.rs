@@ -1440,6 +1440,7 @@ mod tests {
         assert!(matches!(sandbox.outside.as_slice(), [Outside::GatewayTcp { .. }]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn under_seatbelt_the_gateway_is_on_the_loopback_behind_a_password() {
         let data = tempfile::tempdir().unwrap();
