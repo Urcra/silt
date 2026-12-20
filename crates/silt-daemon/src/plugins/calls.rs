@@ -1044,6 +1044,7 @@ mod tests {
     use silt_types::{ActorId, FamilyId};
 
     use super::*;
+    use crate::test_programs::built;
 
     async fn core(data: &std::path::Path) -> Core {
         let store = Store::open(data).await.expect("opens");
@@ -1503,17 +1504,9 @@ mod tests {
         assert!(!marker.exists(), "nothing of the agent's repo's config ran");
     }
 
-    /// A program `cargo test --workspace` builds beside the tests.
-    fn built(name: &str) -> Option<std::path::PathBuf> {
-        let dir = std::env::current_exe().ok()?.parent()?.parent()?.to_owned();
-        let program = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        program.is_file().then_some(program)
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn tcp_ssh_and_a_local_mcp_server_reach_only_what_the_manifest_names() {
         let (Some(fake_ssh), Some(fake_mcp), Some(silt)) = (built("silt-fake-ssh"), built("silt-fake-mcp"), built("silt")) else {
-            eprintln!("skipped: build silt and silt-fake-agent first");
             return;
         };
         let data = tempfile::tempdir().expect("temp dir");
