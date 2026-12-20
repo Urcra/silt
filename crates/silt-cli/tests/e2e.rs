@@ -840,16 +840,17 @@ fn sandboxed_copilot_waits_for_a_local_sign_in_and_forgets_it_on_stop() {
     let ask = format!("Folder {}", lib.display());
     api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": ask})));
     let told = format!("{} is now in your sandbox", lib.display());
+    let mut entries = serde_json::Value::Null;
     let restarted = eventually(|| {
-        let history = api.ok("GET", &format!("/api/threads/{thread}/history"), None);
-        let noticed = history["entries"]
+        entries = api.ok("GET", &format!("/api/threads/{thread}/history"), None)["entries"].clone();
+        let noticed = entries
             .as_array()
             .expect("entries")
             .iter()
             .any(|entry| entry["kind"] == "notice" && entry["text"].as_str().is_some_and(|text| text.contains(&told)));
         noticed && live()["state"] == "idle"
     });
-    assert!(restarted, "restarted for the folder, it goes on without asking to sign in again: {}", live());
+    assert!(restarted, "restarted for the folder, it goes on without asking to sign in again: {} {entries}", live());
     assert!(live()["sign_in"].is_null(), "{}", live());
 
     api.ok("POST", &format!("/api/threads/{thread}/agent/stop"), None);
