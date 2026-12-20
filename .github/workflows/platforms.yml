@@ -108,9 +108,14 @@ jobs:
           pnpm -C web build
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Tests that run `silt` or a stand-in skip where it isn't built, and a
+      # skip counts as passed, so they're built first and required.
       - name: Tests
         if: ${{ !cancelled() }}
         run: |
+          cargo build --locked -p silt-cli -p silt-fake-agent
+          export SILT_REQUIRE_BUILT=1
+          if [ "$RUNNER_OS" = macOS ]; then export SILT_REQUIRE_SANDBOX=1; fi
           cargo nextest run --locked --profile platforms --workspace --exclude silt-cli
           cargo test --locked --workspace --doc
       # Several machines on a real server, each with its own SILT_HOME, and
