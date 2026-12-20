@@ -9,4 +9,7 @@ node_modules/
 .claude/worktrees/
 /crates/silt-desktop/target
 /crates/silt-desktop/binaries
+# Tauri writes the schema of whichever platform builds; Linux's is the one kept.
+/crates/silt-desktop/gen/schemas/macOS-schema.json
+/crates/silt-desktop/gen/schemas/windows-schema.json
 /crates/silt-voice/target
