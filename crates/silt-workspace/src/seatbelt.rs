@@ -110,8 +110,17 @@ pub fn profile(plan: &SandboxPlan, paths: &SeatbeltPaths) -> String {
         }
     }
     // Git stats its working tree's ancestors and Node does the same for
-    // modules in scratch. Neither needs directory listings or siblings.
-    for parent in plan.cwd.ancestors().skip(1).chain(paths.scratch.iter().flat_map(|dir| dir.ancestors().skip(1))) {
+    // modules in scratch; a tool making its cache, such as pip's in
+    // `~/Library/Caches`, stats the folders above it first. None needs
+    // directory listings or siblings.
+    let shown = plan.mounts.iter().filter(|mount| mount.kind != MountKind::Hide).map(|mount| mount.path.as_path());
+    let parents: std::collections::BTreeSet<&Path> = [plan.cwd.as_path()]
+        .into_iter()
+        .chain(paths.scratch.as_deref())
+        .chain(shown)
+        .flat_map(|path| path.ancestors().skip(1))
+        .collect();
+    for parent in parents {
         let _ = writeln!(out, "(allow file-read-metadata (literal {}))", quoted(parent));
     }
     out.push_str(&network(plan));
@@ -208,6 +217,15 @@ mod tests {
         assert_eq!(decides(&profile, "file-read*", "/usr/bin/git"), Some(true));
         assert_eq!(decides(&profile, "file-write*", "/usr/bin/git"), Some(false));
         assert_eq!(decides(&profile, "file-write*", "/Applications/x"), None, "denied by default");
+        assert_eq!(decides(&profile, "file-write*", "/Users/ada/Library/Caches/pip/http/x"), Some(true), "macOS's own caches");
+        assert_eq!(decides(&profile, "file-write*", "/Users/ada/Library/Caches/go-build/00/x"), Some(true));
+        assert_eq!(decides(&profile, "file-read-metadata", "/Users/ada/Library/Caches"), Some(true), "made by the tool");
+        assert_eq!(decides(&profile, "file-read*", "/Users/ada/Library/Caches"), Some(false), "but not listed");
+        assert_eq!(
+            decides(&profile, "file-read*", "/Users/ada/Library/Caches/com.apple.Safari/x"),
+            Some(false),
+            "others' caches"
+        );
     }
 
     #[test]
