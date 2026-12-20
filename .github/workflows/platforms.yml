@@ -45,7 +45,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  # The tests don't need the web UI, and building it needs Node.js and pnpm.
+  # The Web UI step builds it once; silt-web's build script then embeds it.
   SILT_SKIP_WEB_BUILD: "1"
   # Most arm64 jobs that get a runner at all get it within 10 minutes; the
   # ones that don't are dropped by GitHub after about 25.
@@ -92,6 +92,20 @@ jobs:
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      # Linux's file systems keep names apart that macOS's and Windows'
+      # take for one another, which only a build here shows.
+      - name: Web UI
+        run: |
+          pnpm -C web install --frozen-lockfile
+          pnpm -C web build
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
