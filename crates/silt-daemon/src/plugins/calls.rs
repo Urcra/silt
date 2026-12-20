@@ -1584,7 +1584,7 @@ mod tests {
         let elsewhere = ask("probe_local_ssh", json!({"host": "evil.example.com", "command": "uptime"})).await;
         assert!(!matches!(elsewhere, Outcome::Done { .. }), "an undeclared host: {elsewhere:?}");
 
-        if crate::sandbox::unavailable(silt_workspace::Backend::Bubblewrap).is_some() {
+        if crate::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
             eprintln!("skipped the MCP server: this machine can't make Silt's sandbox");
             return;
         }

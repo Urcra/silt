@@ -3712,10 +3712,11 @@ fn an_agent_proposes_an_mcp_server_and_the_person_decides_in_the_chat() {
 /// rules allow (ADR 0102): it doesn't see it until its turn ends, when Silt
 /// starts its sandbox again with the folder, read-only, and tells it what's
 /// there. A folder the rules never give stays out.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(target_os = "macos", ignore = "under Seatbelt an agent reads a folder outside home folders before asking (#1075)")]
 #[test]
 fn a_sandboxed_agent_asks_for_a_folder_and_is_restarted_with_it() {
-    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::Bubblewrap).is_some() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
         eprintln!("skipped: this machine can't make Silt's sandbox");
         return;
     }
@@ -3875,10 +3876,10 @@ fn a_thread_chooses_silts_sandbox_for_itself() {
 /// The same from a terminal: `silt claude` stops the agent once the turn
 /// that was granted a folder ends, and starts it again in a sandbox with
 /// the folder, resuming its session (ADR 0102).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_terminals_sandboxed_agent_is_restarted_with_the_folder_it_was_granted() {
-    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::Bubblewrap).is_some() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
         eprintln!("skipped: this machine can't make Silt's sandbox");
         return;
     }
@@ -3912,10 +3913,10 @@ fn a_terminals_sandboxed_agent_is_restarted_with_the_folder_it_was_granted() {
 /// A credential handed to the agent (ADR 0170) is in its sandbox at its
 /// path for the run, and gone after; the person's own keys beside it in
 /// `~/.ssh` aren't, nor is a handed credential the workspace refuses.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_handed_key_is_in_the_sandbox_and_the_persons_own_are_not() {
-    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::Bubblewrap).is_some() {
+    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
         eprintln!("skipped: this machine can't make Silt's sandbox");
         return;
     }
@@ -3956,7 +3957,16 @@ fn a_handed_key_is_in_the_sandbox_and_the_persons_own_are_not() {
         assert_eq!(fs::read_to_string(env.repo.join("read-seen")).expect("read"), expect, "{said}");
         said
     };
-    run("lab-key\nPort 1022\nunreadable");
+    if cfg!(target_os = "macos") {
+        // Seatbelt can't show a file under another name, so it isn't handed yet; the person's own key stays closed all the same.
+        let said = run("unreadable\nunreadable\nunreadable");
+        assert!(
+            said.contains("lab-ssh isn't handed to the agent: macOS's sandbox can't show a file under another name"),
+            "{said}"
+        );
+    } else {
+        run("lab-key\nPort 1022\nunreadable");
+    }
     assert!(!key.exists(), "never written in the person's home");
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let copies = runtime.into_iter().flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten()).filter(|entry| {
