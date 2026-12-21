@@ -1,0 +1,2 @@
+- Usage prices agents' turns over ACP that were recorded with a model picker's choice, such as `opus`, as the model that choice stands for, and prices a turn recorded with no model as the model its thread was set to, rather than leaving them unpriced.
+- Antigravity's models are priced when it names them with their tier and thinking level, such as `gemini-4-hydrogen-tiered-high`.

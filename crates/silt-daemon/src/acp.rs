@@ -3576,6 +3576,32 @@ pub(crate) fn seen_model_name(data_dir: &Path, agent: &str, model: &str) -> Opti
     setting.choices.into_iter().find(|choice| choice.id == model).map(|choice| choice.name)
 }
 
+/// The model setting of each agent, as last seen here: its id, and the
+/// model each of its choices stands for.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SeenModels {
+    pub(crate) setting: String,
+    pub(crate) named: HashMap<String, String>,
+}
+
+pub(crate) fn seen_models(data_dir: &Path) -> HashMap<String, SeenModels> {
+    read_seen(data_dir)
+        .into_iter()
+        .filter_map(|(agent, seen)| {
+            let setting = seen.settings.into_iter().find(|setting| is_model(&setting.category, &setting.id))?;
+            let named = setting
+                .choices
+                .into_iter()
+                .map(|choice| {
+                    let choice = silt_acp::Choice { id: choice.id, name: choice.name, description: choice.description };
+                    (choice.id.clone(), model_named_by(&choice.id, Some(&choice)))
+                })
+                .collect();
+            Some((agent, SeenModels { setting: setting.id, named }))
+        })
+        .collect()
+}
+
 /// What an agent takes attached to a prompt, as kept beside its modes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Takes {

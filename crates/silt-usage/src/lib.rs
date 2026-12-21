@@ -40,6 +40,10 @@ mod tests {
         }
         assert!(book.lookup("openai/gpt-5.4-codex-2026-03-01").is_some());
         assert!(book.lookup("google/gemini-3.1-pro").is_some());
+        for agy in ["gemini-4-hydrogen-tiered-high", "gemini-4-neon-high", "gemini-4-carbon-tiered"] {
+            assert!(book.lookup(agy).is_some(), "{agy}");
+        }
+        assert_eq!(book.lookup("gemini-4-hydrogen-tiered-high").map(|(_, _, key)| key).as_deref(), Some("gemini-4-hydrogen"));
     }
 
     #[test]
