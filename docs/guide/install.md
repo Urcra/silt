@@ -22,6 +22,8 @@ In a clone of the repository, `just install` builds and installs `silt`, the des
 ## Updating
 After updating, `silt daemon restart` starts the new daemon, once agents the app started finish their turns, or at once with `--now`. Settings › Daemons does the same from the app, and says when a daemon still runs a build that was installed over. Update every machine and the server together when the changelog says the protocol changed.
 
+You can also ask an agent running in Silt to schedule a restart. The agent calls `silt_schedule_restart` and continues its turn. The daemon restarts when every active turn on this machine finishes. An agent waiting for an answer or approval keeps the restart on hold. Choose **Manage restart** in the banner, then **Don’t restart** to cancel.
+
 A nightly build says when a newer nightly is out: the sidebar shows **Update**, and Settings › Updates lists the new commits and links to the downloads.
 
 A build from your own clone is a dev build. By default it follows `main`. When an update is available, choose **Update** in the sidebar or run `silt update`. Silt fast-forwards the installed checkout and runs `just update` there. It leaves the checkout alone if you switched branches, edited tracked files or have commits missing from the source. Run `silt update --check` to check without installing.

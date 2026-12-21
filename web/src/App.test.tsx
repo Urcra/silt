@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, expect, test, vi } from 'vitest'
 import App from './App'
 import type { ThreadSummary } from './api'
+import { bus } from './bus'
 import type { Backend } from './desktop'
 import { legacyPath } from './legacy'
 import { projectName, projects } from './projects'
@@ -11,6 +12,25 @@ afterEach(() => {
   cleanup()
   queryClient.clear()
   vi.unstubAllGlobals()
+})
+
+test('a scheduled restart is visible outside settings until the daemon clears it', async () => {
+  const listen = vi.spyOn(bus, 'listen')
+  let waiting = true
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => Response.json(path === '/api/daemon' ? { restart_waiting: waiting } : [])),
+  )
+  render(<App />)
+  const manage = await screen.findByRole('link', { name: 'Manage restart' })
+  expect(manage).toHaveAttribute('href', '/settings/daemons')
+  expect(screen.getByText(/Silt will restart when all agents finish/)).toBeInTheDocument()
+  waiting = false
+  act(() => {
+    for (const [listener] of listen.mock.calls) listener({ event: 'daemon_restart' })
+  })
+  listen.mockRestore()
+  await waitFor(() => expect(manage).not.toBeInTheDocument())
 })
 
 test('lists threads from the daemon', async () => {

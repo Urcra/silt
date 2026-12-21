@@ -98,13 +98,14 @@ version. silt_artifact_read gives back a version's source, to revise it after a 
 /// The tools that change something beyond the session: a message another
 /// agent then hears (ADR 0090), asking another agent (ADR 0120), and asking
 /// the person to allow a call Auto refused (ADR 0132), and proposing an
-/// MCP server (ADR 0224), and settling the thread (ADR 0220).
+/// MCP server (ADR 0224), settling the thread (ADR 0220) and scheduling a restart.
 pub const WRITING_TOOLS: &[&str] = &[
     "silt_message",
     "silt_ask",
     "silt_ask_stop",
     "silt_ask_take",
     "silt_escalate",
+    "silt_schedule_restart",
     "silt_research",
     "silt_cloud",
     "silt_cloud_send",
@@ -148,6 +149,7 @@ pub const SHOW_TOOLS: &[&str] = &[
     "silt_artifact_sheet",
     "silt_artifact_room",
     "silt_escalate",
+    "silt_schedule_restart",
 ];
 
 /// What Deep Research gives a session (ADR 0164): nothing unless the person
@@ -224,6 +226,12 @@ pub fn tools(shows: bool) -> Value {
 
 fn show_tools() -> Vec<Value> {
     vec![
+        json!({
+            "name": "silt_schedule_restart",
+            "description": "When the user asks to restart Silt, schedule this machine's daemon to restart on the installed build after all active turns finish, including yours. Returns immediately. Finish your turn without waiting for the restart. The user can cancel it in Silt.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": false}
+        }),
         json!({
             "name": "silt_escalate",
             "description": "Ask the person to allow a call Silt's Auto check refused, when it's needed for what they asked. Name the call exactly as the refusal named it, and say why it's needed; they see both with Auto's reason, and answer. Allowed, the same call goes through once when you make it again. This waits up to 50 seconds; after that their answer comes to you later as a message from Silt.",

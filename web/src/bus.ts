@@ -502,6 +502,9 @@ export function useBusInvalidation() {
       case 'mcp_proposals':
         refetch(keys.mcpProposals(event.thread))
         break
+      case 'daemon_restart':
+        refetch(keys.daemon)
+        break
       case 'status':
         refetch(keys.status)
         break

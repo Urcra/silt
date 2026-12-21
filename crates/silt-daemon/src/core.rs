@@ -1438,6 +1438,11 @@ impl Core {
                 let _ = reply.send(answer);
                 return;
             }
+            if let Request::DaemonRestart { now: false } = *asking {
+                let answer = self.schedule_agent_restart(&token).await;
+                let _ = reply.send(to_response(answer));
+                return;
+            }
             if let Request::ThreadSettle { settled } = *asking {
                 let answer = match self.run_thread(&token).await {
                     Ok(thread) => self
@@ -5634,6 +5639,17 @@ impl Core {
         self.front.told(working, self.clones.values().cloned());
     }
 
+    async fn schedule_agent_restart(&self, token: &str) -> Result<(), CoreError> {
+        let (thread, _, _) = self.run_of(token).await?;
+        if !self.acp.get(&thread).is_some_and(|run| run.token == token && run.working()) {
+            return Err(CoreError::Invalid("only an active agent can schedule a restart".into()));
+        }
+        if self.preset(thread) == crate::protocol::Preset::Plan {
+            return Err(CoreError::Invalid("an agent in Plan mode cannot schedule a restart".into()));
+        }
+        self.front.schedule_agent_restart()
+    }
+
     /// Hands a restart asked for while agents worked to `silt daemon
     /// restart` once none does. That stops this daemon and starts the new
     /// one, or asks again if an agent started meanwhile.
@@ -5757,6 +5773,26 @@ mod tests {
 
     fn reset_peak() {
         let _ = std::fs::write("/proc/self/clear_refs", "5");
+    }
+
+    #[tokio::test]
+    async fn a_scoped_restart_requires_an_active_run_and_never_takes_a_program_or_forces_a_restart() {
+        let data = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(data.path()).await.expect("opens");
+        let (events, _inbox) = mpsc::unbounded_channel();
+        let mut core = Core::load(store, ActorId(1), data.path(), events).await.expect("loads");
+        core.store.add_run_token(blake3::hash(b"old").as_bytes(), ThreadId(7), "default", None, false, 1).await.expect("token");
+        for asking in [
+            Request::DaemonRestart { now: false },
+            Request::DaemonRestart { now: true },
+            Request::RestartWhenIdle { exe: "/other".into() },
+            Request::DaemonRestartCancel,
+        ] {
+            let (reply, answer) = oneshot::channel();
+            core.request(Request::Scoped { token: "old".into(), asking: Box::new(asking) }, reply).await;
+            assert!(matches!(answer.await, Ok(Response::Error { .. })));
+            assert!(!core.front.restart_wanted());
+        }
     }
 
     #[tokio::test]

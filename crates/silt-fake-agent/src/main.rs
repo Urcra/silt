@@ -444,14 +444,20 @@ async fn agent() -> Result<()> {
                         state.lock().expect("lock").said.entry(session.to_string()).or_default().extend([(true, prompt), (false, reply)]);
                         return responder.respond(PromptResponse::new(StopReason::EndTurn));
                     }
-                    if newest(&prompt).contains("Settle now") {
+                    let restart = newest(&prompt).contains("Schedule restart");
+                    if restart || newest(&prompt).contains("Settle now") {
+                        let (tool, action) = if restart {
+                            ("silt_schedule_restart", "Restart")
+                        } else {
+                            ("silt_settle", "Settled")
+                        };
                         let servers = state.lock().expect("lock").mcp.get(&session.to_string()).cloned().unwrap_or_default();
                         let place = cwd.clone();
-                        let answer = tokio::task::spawn_blocking(move || mcp::call(&servers, &place, "silt_settle", serde_json::json!({})))
+                        let answer = tokio::task::spawn_blocking(move || mcp::call(&servers, &place, tool, serde_json::json!({})))
                             .await
                             .unwrap_or_else(|error| Err(error.to_string()))
                             .unwrap_or_else(|error| format!("failed: {error}"));
-                        let reply = format!("Settled: {answer}");
+                        let reply = format!("{action}: {answer}");
                         notify(&worker, &session, SessionUpdate::AgentMessageChunk(text(reply.clone())))?;
                         state.lock().expect("lock").said.entry(session.to_string()).or_default().extend([(true, prompt), (false, reply)]);
                         return responder.respond(PromptResponse::new(StopReason::EndTurn));

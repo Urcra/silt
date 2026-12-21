@@ -351,6 +351,47 @@ fn thread_labels_filter_in_log_search_and_sync_across_devices() {
 }
 
 #[test]
+fn an_agent_schedules_a_restart_that_waits_for_another_thread() {
+    let world = world();
+    let laptop = &world.laptop;
+    let start = |prompt: &str, preset: &str| {
+        let started = laptop.web(
+            "POST",
+            "/api/agents/start",
+            Some(serde_json::json!({"clone": laptop.repo, "agent": "v1", "prompt": prompt, "preset": preset})),
+        );
+        started.as_str().or_else(|| started["thread"].as_str()).expect("thread").to_owned()
+    };
+    let other = start("add acp", "ask_for_everything");
+    let other_live = || laptop.web("GET", &format!("/api/threads/{other}/live"), None);
+    assert!(eventually(|| other_live()["agent"]["state"] == "awaiting_permission"));
+    let pid = || common::daemon_serving(&laptop.stdout(&["daemon", "status"]));
+    let before = pid();
+    let requester = start("Schedule restart", "full_access");
+    let view = || laptop.web("GET", "/api/daemon", None);
+    assert!(
+        eventually(|| {
+            let daemon = view();
+            daemon["restart_waiting"] == true && daemon["working"] == 1
+        }),
+        "{}",
+        laptop.daemon_log()
+    );
+    assert_eq!(pid(), before);
+    assert!(laptop.stdout(&["show", &requester]).contains("Restart scheduled"));
+
+    let permission = other_live()["agent"]["permissions"][0]["id"].clone();
+    laptop.web(
+        "POST",
+        &format!("/api/threads/{other}/agent/answer"),
+        Some(serde_json::json!({"id": permission, "option": "allow"})),
+    );
+    assert!(eventually(|| pid() != before), "{}", laptop.daemon_log());
+    assert!(eventually(|| view()["restart_waiting"] == false));
+    assert!(laptop.stdout(&["show", &other]).contains("Done: add acp"));
+}
+
+#[test]
 fn supervised_daemon_exits_cleanly_once_idle_instead_of_spawning_detached() {
     let root = common::temp_root("silt-supervised");
     let silt_home = root.path().join("home");

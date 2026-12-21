@@ -4684,6 +4684,8 @@ pub enum BusEvent {
     /// What `/api/status` answers changed: a server signed in to or out of,
     /// how syncing goes, a recovery (#716).
     Status,
+    /// A restart was scheduled, cancelled or handed off.
+    DaemonRestart,
     /// The workspaces, or which project is in which, changed.
     Workspaces,
     /// The plugins installed, their settings or their updates changed.
@@ -4744,6 +4746,7 @@ impl BusEvent {
             | Self::Research
             | Self::Approvals
             | Self::Status
+            | Self::DaemonRestart
             | Self::Workspaces
             | Self::Plugins
             | Self::McpServers

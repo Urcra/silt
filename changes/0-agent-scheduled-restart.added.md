@@ -1,0 +1,1 @@
+- Agents can [schedule a daemon restart](docs/guide/install.md#updating) after all active turns finish. A banner shows the pending restart and links to the controls to cancel it.
