@@ -1309,6 +1309,7 @@ impl Core {
             core.history_rows = Some(rows);
             let usage = crate::usage_rows::UsageRows::start(core.store.clone());
             core.log.tell_grown(usage.grew_sender()).await;
+            crate::logged_usage::start(usage.clone(), core.store.clone());
             core.usage_rows = Some(usage);
         }
         Ok(core)

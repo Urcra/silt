@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use crate::core::CoreError;
 
 /// Format version of `usage_rows`; rows written in another format are rebuilt.
-pub(crate) const USAGE_ROWS_FORMAT: i64 = 2;
+pub(crate) const USAGE_ROWS_FORMAT: i64 = 3;
 
 /// Deltas taken in per transaction so SQLite write locks stay brief.
 const BATCH: i64 = 1000;
@@ -32,23 +32,32 @@ const BEHIND_AFTER: Duration = Duration::from_secs(3);
 struct SavedUsageState {
     transcripts: SavedTranscripts,
     acp_agents: HashMap<String, String>,
+    #[serde(default)]
+    natives: HashMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
 struct UsageReading {
     transcripts: Transcripts,
     acp_agents: HashMap<String, String>,
+    /// Each ACP session's ids in its agent's own log, for importing what
+    /// that log says it took (ADR 0235).
+    natives: HashMap<String, Vec<String>>,
 }
 
 impl UsageReading {
     fn restored(bytes: &[u8]) -> Option<Self> {
         let saved: SavedUsageState = serde_json::from_slice(bytes).ok()?;
         let transcripts = Transcripts::restored(saved.transcripts)?;
-        Some(Self { transcripts, acp_agents: saved.acp_agents })
+        Some(Self { transcripts, acp_agents: saved.acp_agents, natives: saved.natives })
     }
 
     fn saved(&self) -> Option<Vec<u8>> {
-        let saved = SavedUsageState { transcripts: self.transcripts.saved()?, acp_agents: self.acp_agents.clone() };
+        let saved = SavedUsageState {
+            transcripts: self.transcripts.saved()?,
+            acp_agents: self.acp_agents.clone(),
+            natives: self.natives.clone(),
+        };
         serde_json::to_vec(&saved).ok()
     }
 
@@ -57,10 +66,14 @@ impl UsageReading {
             return;
         };
         if session.agent == silt_agents::acp::AGENT
-            && let Some((agent_id, _)) = silt_agents::acp::session_of(line)
+            && let Some((agent_id, native)) = silt_agents::acp::session_of(line)
             && !agent_id.is_empty()
         {
             self.acp_agents.insert(session.id.clone(), agent_id);
+            let natives = self.natives.entry(session.id.clone()).or_default();
+            if !native.is_empty() && !natives.contains(&native) {
+                natives.push(native);
+            }
         }
         let file_side = match file {
             SessionFile::Main => None,
@@ -285,6 +298,13 @@ pub(crate) async fn catch_up_all_in(store: &Store) -> Result<usize, CoreError> {
         }
     }
     Ok(updated)
+}
+
+/// Each ACP session of `family` with its ids in its agent's own log, as
+/// far as its usage rows have been taken in.
+pub(crate) async fn natives_in(store: &Store, family: FamilyId) -> Result<HashMap<String, Vec<String>>, CoreError> {
+    let saved = store.usage_family(family).await?.filter(|saved| saved.format == USAGE_ROWS_FORMAT);
+    Ok(saved.and_then(|saved| UsageReading::restored(saved.state.as_deref()?)).map(|reading| reading.natives).unwrap_or_default())
 }
 
 async fn catch_up_family_unlocked(store: &Store, family: FamilyId) -> Result<i64, CoreError> {

@@ -123,6 +123,43 @@ fn transcript_in(config: &Path, cwd: &Path, session: &str) -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
+/// The transcript of session `session` in whichever of this machine's
+/// Claude Code homes holds it: the process's, a workspace's or an
+/// account's (ADR 0230).
+pub fn transcript_anywhere(cwd: &Path, session: &str) -> Option<PathBuf> {
+    crate::agent_homes("CLAUDE_CONFIG_DIR", ".claude").iter().find_map(|home| transcript_in(home, cwd, session))
+}
+
+/// The transcripts of the subagents of the session whose transcript is
+/// `transcript`, each with the subagent's id.
+pub fn subagent_transcripts(transcript: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(files) = fs::read_dir(transcript.with_extension("").join("subagents")) else {
+        return Vec::new();
+    };
+    files
+        .flatten()
+        .filter_map(|file| {
+            let path = file.path();
+            let id = path.file_name()?.to_str()?.strip_prefix("agent-")?.strip_suffix(".jsonl")?.to_owned();
+            crate::is_safe_id(&id).then_some((id, path))
+        })
+        .collect()
+}
+
+/// The subagents `lines` of a Claude Code transcript started: each one's
+/// id, with the tool call that started it.
+pub fn subagents_started(lines: &str) -> std::collections::HashMap<String, String> {
+    lines
+        .lines()
+        .filter(|line| line.contains("\"agentId\""))
+        .flat_map(normalize)
+        .filter_map(|entry| match entry {
+            Entry::Task(Task { id, call: Some(call), kind: Some(TaskKind::Subagent), .. }) => Some((id, call)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The background tasks and subagents that `lines` of a Claude Code
 /// transcript report ended, each once, with how they ended and the call
 /// that started it.
@@ -1162,6 +1199,50 @@ mod tests {
         let settings: Value = serde_json::from_str(&settings).unwrap();
         assert_eq!(settings, json!({"hooks": {}, "autoMemoryDirectory": "/c/projects/-clone/memory"}));
         assert_eq!(with_memory(r#"{"hooks":{}}"#, None), r#"{"hooks":{}}"#);
+    }
+
+    #[test]
+    fn each_call_is_read_once_with_when_it_was_written_and_subagents_with_their_calls() {
+        let assistant = |id: &str, ts: &str, model: &str, block: &str| {
+            json!({"type": "assistant", "timestamp": ts, "requestId": "req", "message": {"id": id, "role": "assistant", "model": model,
+                "content": [{"type": "text", "text": block}],
+                "usage": {"input_tokens": 3, "cache_read_input_tokens": 40_000, "cache_creation_input_tokens": 500, "output_tokens": 20}}})
+            .to_string()
+        };
+        let lines = [
+            assistant("msg_1", "2026-12-02T10:00:00.000Z", "claude-fable-5-2", "first block"),
+            assistant("msg_1", "2026-12-02T10:00:01.000Z", "claude-fable-5-2", "second block"),
+            assistant("msg_2", "2026-12-02T10:05:00.000Z", "<synthetic>", "no call"),
+            assistant("msg_3", "2026-12-02T10:06:00.000Z", "claude-opus-5-5", "later"),
+        ]
+        .join("\n");
+        let read: Vec<(i64, String, Option<String>, u64)> = crate::calls_in(AGENT, &lines)
+            .into_iter()
+            .map(|call| match call.usage {
+                Entry::Usage { message, model, cache_read, .. } => (call.time_ms, message, model, cache_read),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let at = |ts: &str| crate::time::parse_timestamp(ts).expect("time");
+        assert_eq!(
+            read,
+            [
+                (at("2026-12-02T10:00:01.000Z"), "msg_1:req".to_owned(), Some("claude-fable-5-2".to_owned()), 40_000),
+                (at("2026-12-02T10:06:00.000Z"), "msg_3:req".to_owned(), Some("claude-opus-5-5".to_owned()), 40_000),
+            ]
+        );
+
+        let launched = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_7","type":"tool_result","content":[{"type":"text","text":"done"}]}]},"toolUseResult":{"status":"completed","agentId":"a1b2"}}"#;
+        assert_eq!(subagents_started(launched), [("a1b2".to_owned(), "toolu_7".to_owned())].into());
+
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("s1.jsonl");
+        std::fs::create_dir_all(dir.path().join("s1").join("subagents")).unwrap();
+        for name in ["agent-a1b2.jsonl", "agent-a1b2.meta.json", "notes.txt"] {
+            std::fs::write(dir.path().join("s1").join("subagents").join(name), "").unwrap();
+        }
+        let found: Vec<String> = subagent_transcripts(&transcript).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(found, ["a1b2"]);
     }
 
     #[test]
