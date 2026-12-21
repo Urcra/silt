@@ -61,6 +61,12 @@ mkdir -p "$dir"
 say '{"type":"ai-title","aiTitle":"Add a farewell","sessionId":"x"}'
 say "{\"type\":\"user\",\"cwd\":\"$(pwd)\",\"sessionId\":\"$session\",\"message\":{\"role\":\"user\",\"content\":\"Please add a farewell line to main\"}}"
 hook UserPromptSubmit toolu_1
+if [ "${FAKE_SKILLS:-}" = 1 ]; then
+    say '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"skill","name":"mcp__silt__silt_use_skill","input":{"name":"review"}}]}}'
+    say '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"skill","content":"Review the patch."}]}}'
+    say '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":".agents/skills/check-style/SKILL.md"}}]}}'
+    say '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"read","content":"Check the formatting."}]}}'
+fi
 say '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Edit","input":{"file_path":"src/main.rs"}}]}}'
 hook PreToolUse toolu_1
 printf 'fn farewell() {}\n' >> src/main.rs

@@ -1,0 +1,1 @@
+- [Settings › Skills](docs/guide/agents.md#skills-and-rules) lists the skills Silt finds, shows each source file and lets you turn a skill off on this machine. A thread’s Details tab lists the skills its agents loaded and the skill files they read.

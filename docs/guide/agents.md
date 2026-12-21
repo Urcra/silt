@@ -119,6 +119,12 @@ Silt hands each agent your repository's skills and rules, as far as the agent do
   - Skills marked user-invocable show as slash commands, through MCP prompts.
 - **Rules** come from the repository's first rules file: `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `GEMINI.md`, `.rules`, `.cursorrules`, `.windsurfrules`, `.clinerules` or `.github/copilot-instructions.md`. Nested `AGENTS.md` files on the way to the working directory, and `~/.agents/AGENTS.md`, are added too.
 
+In **Settings › Skills** on this machine, choose a local project to include its skills. Silt also lists your personal skills and the built-in skills it offers in web sessions. Search by name, description or path. Select a skill to read its `SKILL.md` and compare copies in priority order. A thread working in a different checkout can have different files.
+
+Turning off a name stops Silt from offering any copy of it across projects on this machine. This leaves the files in place. An agent can still discover them independently or keep instructions it already loaded.
+
+**Thread › Details › Skills** counts successful skill loads and reads of `SKILL.md` recorded in the thread, including subagents. A file read shows the folder name. Agents can use skills without reporting a tool call, so the list can be incomplete.
+
 ## Preparing a checkout
 A managed checkout, from `silt resume`, `silt fork` or `--isolated`, starts with only what git has. Two files in the repository set it up, with `.silt/` in place of `.agents/` taking precedence:
 - **`.agents/linked`** lists git-ignored paths, such as `node_modules` or `.env`, to share between the clone and its checkouts. The shared copy is kept in Silt's data dir, and is seeded once from the clone.

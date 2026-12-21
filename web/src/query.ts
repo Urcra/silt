@@ -148,6 +148,8 @@ export const keys = {
   status: ['status'] as const,
   update: ['update'] as const,
   daemon: ['daemon'] as const,
+  skills: ['skills'] as const,
+  threadSkills: (id: string) => ['thread', id, 'skills'] as const,
   chatSettings: ['chat-settings'] as const,
   // Under `threads`, which the bus refreshes when workspaces or org policies change.
   workspaces: ['threads', 'workspaces'] as const,

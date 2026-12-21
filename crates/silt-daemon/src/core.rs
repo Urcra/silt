@@ -2245,6 +2245,14 @@ impl Core {
             Request::DictationPlan { thread, workspace, take: _ } => {
                 to_response(self.dictation_plan(thread.as_deref(), workspace.as_deref()))
             }
+            Request::Skills { repo, source } => return answer_later(reply, self.skills(repo, source)),
+            Request::SetSkill { name, enabled } => {
+                to_response(crate::skills::set_enabled(&self.data_dir, name, enabled).map(|()| "saved"))
+            }
+            Request::ThreadSkills { thread } => to_response(self.find_thread(&thread).map(|id| {
+                let entries = self.history_entries(id);
+                crate::skills::used(entries.iter().map(|(_, entry)| entry))
+            })),
             Request::ChatSettings => to_response(Ok::<_, CoreError>(crate::chats::settings(&self.data_dir))),
             Request::SetChatSettings { settings } => {
                 to_response(crate::chats::save_settings(&self.data_dir, &settings).map(|()| "chat settings saved"))

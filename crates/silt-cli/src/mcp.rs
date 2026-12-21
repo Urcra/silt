@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use exn::{Exn, ResultExt};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use silt_agents::conventions::{self, Skill};
+#[cfg(test)]
+use silt_agents::conventions;
+use silt_agents::conventions::Skill;
 use silt_daemon::protocol::{
     ArtifactGuide, ArtifactPut, ArtifactRead, AskCheckout, AskInput, AskState, AskView, Askable, CloudApproval, CloudCallKind,
     CloudCallState, CloudCallView, CloudInput, DesignSource, FileTouch, HistoryHit, HistoryPage, InFlight, NewArtifact, Request,
@@ -413,7 +415,7 @@ impl DaemonTools {
     fn skills(&self) -> Vec<Skill> {
         let home = silt_os::home_dir();
         let builtin = self.shows.then(|| silt_agents::builtin::builtin_skills_root(&paths::data_dir()).ok()).flatten();
-        conventions::discover_skills_with(&self.checkout, home.as_deref(), builtin.as_deref())
+        silt_daemon::skills::enabled(&paths::data_dir(), &self.checkout, home.as_deref(), builtin.as_deref())
     }
 
     /// Tells Silt the thread is making or changing a design system, so the

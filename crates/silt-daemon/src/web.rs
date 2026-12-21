@@ -367,6 +367,8 @@ fn api_routes() -> Router<Web> {
         .route("/api/large-scans/ignore", post(ignore_large_scan))
         .route("/api/large-scans/dismiss", post(dismiss_large_scan))
         .route("/api/large-scans/warn-again", post(warn_again))
+        .route("/api/skills", get(skills).put(set_skill))
+        .route("/api/threads/{id}/skills", get(thread_skills))
         .route("/api/chats/settings", get(chat_settings).put(set_chat_settings))
         .route("/api/models", get(models))
         .route("/api/models/pull", post(model_pull))
@@ -2904,6 +2906,30 @@ async fn daemon_restart_cancel(State(web): State<Web>) -> HttpResponse {
 
 async fn model_remove(State(web): State<Web>, Path(id): Path<String>) -> HttpResponse {
     ask(&web, Request::ModelRemove { model: id }).await
+}
+
+#[derive(Deserialize)]
+struct SkillQuery {
+    repo: Option<String>,
+    source: Option<String>,
+}
+
+async fn skills(State(web): State<Web>, Query(query): Query<SkillQuery>) -> HttpResponse {
+    ask(&web, Request::Skills { repo: query.repo, source: query.source }).await
+}
+
+#[derive(Deserialize)]
+struct SkillChange {
+    name: String,
+    enabled: bool,
+}
+
+async fn set_skill(State(web): State<Web>, Json(change): Json<SkillChange>) -> HttpResponse {
+    ask(&web, Request::SetSkill { name: change.name, enabled: change.enabled }).await
+}
+
+async fn thread_skills(State(web): State<Web>, Path(thread): Path<String>) -> HttpResponse {
+    ask(&web, Request::ThreadSkills { thread }).await
 }
 
 async fn chat_settings(State(web): State<Web>) -> HttpResponse {

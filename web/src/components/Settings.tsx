@@ -5,7 +5,7 @@ import { DEFAULT_PRESETS } from '../agentState'
 import { PermissionChip } from './AgentPickers'
 import { api, type ChatSettings } from '../api'
 import { keys, message } from '../query'
-import { hosted, serverName } from '../served'
+import { hosted, onLan, serverName } from '../served'
 import { Button, Dot, EmptyState, Input, cx, toast } from '../ui'
 import { Devices } from './Devices'
 import { inDesktop } from '../desktop'
@@ -28,6 +28,7 @@ import { StorageSettings } from './Storage'
 import { LogsSettings } from './Logs'
 import { WorkspacesSettings } from './Workspaces'
 import { AgentAccountsSettings } from './AgentAccounts'
+import { SkillsSettings } from './SkillsSettings'
 import { PluginsSettings } from './Plugins'
 import { AutoSettings } from './AutoSettings'
 import { ResearchSettings } from './ResearchSettings'
@@ -39,6 +40,7 @@ const GROUPS: { label: string; sections: { id: string; label: string }[] }[] = [
     sections: [
       ...(hosted() ? [] : [{ id: 'workspaces', label: 'Workspaces' }]),
       ...(hosted() ? [] : [{ id: 'plugins', label: 'Plugins' }]),
+      ...(hosted() || onLan() ? [] : [{ id: 'skills', label: 'Skills' }]),
       ...(hosted() ? [] : [{ id: 'auto', label: 'Auto' }]),
       ...(hosted() ? [] : [{ id: 'research', label: 'Research' }]),
       { id: 'projects', label: 'Projects' },
@@ -269,6 +271,7 @@ export function Settings() {
     workspaces: <WorkspacesSettings />,
     'agent-accounts': <AgentAccountsSettings />,
     plugins: <PluginsSettings />,
+    skills: <SkillsSettings />,
     auto: <AutoSettings />,
     research: <ResearchSettings />,
     appearance: <Appearance />,

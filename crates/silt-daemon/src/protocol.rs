@@ -291,6 +291,17 @@ pub enum Request {
         #[serde(default)]
         take: bool,
     },
+    Skills {
+        repo: Option<String>,
+        source: Option<String>,
+    },
+    SetSkill {
+        name: String,
+        enabled: bool,
+    },
+    ThreadSkills {
+        thread: String,
+    },
     ChatSettings,
     SetChatSettings {
         settings: ChatSettings,
@@ -4376,6 +4387,30 @@ pub struct WorkspaceProject {
     pub why: silt_workspace::Why,
 }
 
+/// A copy of a skill, including those hidden by a higher priority source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SkillView {
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+    pub path: String,
+    pub model_invocable: bool,
+    pub user_invocable: bool,
+    pub enabled: bool,
+    // Only returned for the requested file.
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SkillUse {
+    pub name: String,
+    pub agent: Option<String>,
+    pub loads: usize,
+    pub reads: usize,
+}
+
 /// This machine's settings for chats.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -5102,6 +5137,8 @@ mod tests {
             ShowLine::decl(&config),
             silt_proto::Snooze::decl(&config),
             StartOptions::decl(&config),
+            SkillView::decl(&config),
+            SkillUse::decl(&config),
             ChatSettings::decl(&config),
             StorageView::decl(&config),
             IgnorePlace::decl(&config),

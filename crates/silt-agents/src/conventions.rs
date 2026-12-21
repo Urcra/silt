@@ -10,8 +10,15 @@ use std::path::{Path, PathBuf};
 /// convention, the user's personal skills, then those built into Silt when
 /// `builtin` gives their folder.
 pub fn skill_roots(checkout: &Path, home: Option<&Path>, builtin: Option<&Path>) -> Vec<(SkillScope, PathBuf)> {
-    let mut roots =
-        vec![(SkillScope::Silt, checkout.join(".silt/skills")), (SkillScope::Project, checkout.join(".agents/skills"))];
+    roots_for(Some(checkout), home, builtin)
+}
+
+fn roots_for(checkout: Option<&Path>, home: Option<&Path>, builtin: Option<&Path>) -> Vec<(SkillScope, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Some(checkout) = checkout {
+        roots.push((SkillScope::Silt, checkout.join(".silt/skills")));
+        roots.push((SkillScope::Project, checkout.join(".agents/skills")));
+    }
     if let Some(home) = home {
         roots.push((SkillScope::Personal, home.join(".agents/skills")));
     }
@@ -59,8 +66,16 @@ pub fn discover_skills(checkout: &Path, home: Option<&Path>) -> Vec<Skill> {
 
 /// [`discover_skills`], with the built-in skills in `builtin` last.
 pub fn discover_skills_with(checkout: &Path, home: Option<&Path>, builtin: Option<&Path>) -> Vec<Skill> {
-    let mut skills: BTreeMap<String, Skill> = BTreeMap::new();
-    for (scope, root) in skill_roots(checkout, home, builtin) {
+    let mut skills = skill_candidates(Some(checkout), home, builtin);
+    skills.dedup_by(|a, b| a.name == b.name);
+    skills
+}
+
+/// All copies, ordered by name and then precedence, so the settings can show
+/// which file wins. Without a checkout only the machine's skills apply.
+pub fn skill_candidates(checkout: Option<&Path>, home: Option<&Path>, builtin: Option<&Path>) -> Vec<Skill> {
+    let mut skills = Vec::new();
+    for (scope, root) in roots_for(checkout, home, builtin) {
         let mut found = Vec::new();
         find_skill_files(&root, 0, &mut found);
         found.sort();
@@ -68,10 +83,11 @@ pub fn discover_skills_with(checkout: &Path, home: Option<&Path>, builtin: Optio
             let Some(skill) = read_skill(&file, scope) else {
                 continue;
             };
-            skills.entry(skill.name.clone()).or_insert(skill);
+            skills.push(skill);
         }
     }
-    skills.into_values().collect()
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
 }
 
 const MAX_DEPTH: usize = 6;
