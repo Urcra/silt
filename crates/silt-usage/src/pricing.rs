@@ -395,9 +395,10 @@ fn candidate_keys(normalized: &str) -> Vec<String> {
     };
     push(normalized.to_owned());
 
-    // Strip trailing `-fast` / `-latest` / `-thinking` / `-high` / `-low` / `-medium` / `-xhigh`.
+    // Antigravity names a model with its tier and thinking level, as
+    // `gemini-4-hydrogen-tiered-high`.
     let mut base = normalized.to_owned();
-    for suffix in ["-fast", "-thinking", "-high", "-medium", "-low", "-xhigh", "-max"] {
+    for suffix in ["-fast", "-thinking", "-high", "-medium", "-low", "-xhigh", "-max", "-tiered"] {
         if let Some(stripped) = base.strip_suffix(suffix) {
             push(stripped.to_owned());
             base = stripped.to_owned();
