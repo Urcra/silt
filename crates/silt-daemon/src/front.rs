@@ -175,12 +175,28 @@ impl FrontDoor {
     }
 
     pub(crate) fn restart_when_idle(&self, exe: PathBuf) {
-        *self.0.restart_when_idle.lock().unwrap_or_else(PoisonError::into_inner) = Some(exe);
+        let previous = self.0.restart_when_idle.lock().unwrap_or_else(PoisonError::into_inner).replace(exe);
+        if previous.is_none() {
+            let _ = self.bus().send(BusEvent::DaemonRestart);
+        }
+    }
+
+    /// An agent can only queue the installed program. Keep any restart
+    /// already requested by the user or an update.
+    pub(crate) fn schedule_agent_restart(&self) -> Result<(), CoreError> {
+        let mut pending = self.0.restart_when_idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.is_none() {
+            *pending = Some(self.restart_exe()?);
+            let _ = self.bus().send(BusEvent::DaemonRestart);
+        }
+        Ok(())
     }
 
     /// The program to restart on, if one was asked for; asked for no longer.
     pub(crate) fn take_restart(&self) -> Option<PathBuf> {
-        self.0.restart_when_idle.lock().unwrap_or_else(PoisonError::into_inner).take()
+        let exe = self.0.restart_when_idle.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let _ = self.bus().send(BusEvent::DaemonRestart);
+        Some(exe)
     }
 
     pub(crate) fn restart_wanted(&self) -> bool {
@@ -209,15 +225,17 @@ impl FrontDoor {
         with_installed(view).await
     }
 
+    fn restart_exe(&self) -> Result<PathBuf, CoreError> {
+        self.exe().map(Path::to_owned).ok_or_else(|| {
+            CoreError::Invalid("this daemon doesn't know where its program is; `silt daemon restart` restarts it".into())
+        })
+    }
+
     /// Restarts the whole daemon from Settings › Daemons, on the program it
     /// started from as installed now: `silt daemon restart --now` stops
     /// both its sides and starts the next daemon.
     pub(crate) fn daemon_restart(&self, now: bool) -> Result<(), CoreError> {
-        let Some(exe) = self.exe().map(Path::to_owned) else {
-            return Err(CoreError::Invalid(
-                "this daemon doesn't know where its program is; `silt daemon restart` restarts it".into(),
-            ));
-        };
+        let exe = self.restart_exe()?;
         match restart_plan(now, self.build().working) {
             RestartPlan::WhenIdle => self.restart_when_idle(exe),
             RestartPlan::Now => {
@@ -520,6 +538,25 @@ mod tests {
         asked(front, Request::RestartWhenIdle { exe: PathBuf::from("/new/silt") }).await;
         assert_eq!(front.take_restart(), Some(PathBuf::from("/new/silt")));
         assert!(!front.restart_wanted(), "asked for once");
+    }
+
+    #[tokio::test]
+    async fn an_agent_queues_one_restart_and_preserves_a_requested_build() {
+        let Unanswered { front, .. } = &unanswered().await;
+        let mut events = front.bus().subscribe();
+        front.schedule_agent_restart().expect("schedule");
+        front.schedule_agent_restart().expect("already scheduled");
+        assert_eq!(events.try_recv(), Ok(BusEvent::DaemonRestart));
+        assert!(events.is_empty());
+        assert_eq!(front.take_restart(), std::env::current_exe().ok());
+        assert_eq!(events.try_recv(), Ok(BusEvent::DaemonRestart));
+
+        front.restart_when_idle("/new/silt".into());
+        front.schedule_agent_restart().expect("keep the requested build");
+        assert_eq!(front.take_restart(), Some("/new/silt".into()));
+        front.schedule_agent_restart().expect("schedule again");
+        front.cancel_restart();
+        assert!(!front.restart_wanted());
     }
 
     #[tokio::test]

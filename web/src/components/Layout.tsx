@@ -9,7 +9,7 @@ import { useNotifier } from '../notifier'
 import { keys } from '../query'
 import { MainScroll } from '../scroll'
 import { Drawer } from '../shell'
-import { hosted } from '../served'
+import { hosted, onLan } from '../served'
 import { useActions } from '../shortcuts'
 import { useTextActions, useTextSync } from '../text'
 import { THEMES, useAppearance, useThemeSync } from '../theme'
@@ -129,6 +129,27 @@ function TabBar() {
   )
 }
 
+/** The daemon announces changes to the restart queue to every open window. */
+function ScheduledRestart() {
+  const { data } = useQuery({ queryKey: keys.daemon, queryFn: api.daemon, retry: false })
+  if (!data?.restart_waiting) return null
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-2 border-b border-line-subtle bg-accent-tint px-4 py-2 text-xs">
+      <Icon name="reload" className="size-4 shrink-0 text-accent-fg" />
+      <span className="flex-1">Silt will restart when all agents finish their turns.</span>
+      {!onLan() && (
+        <Link
+          to="/settings/$section"
+          params={{ section: 'daemons' }}
+          className="shrink-0 font-medium text-accent-fg hover:underline"
+        >
+          Manage restart
+        </Link>
+      )}
+    </div>
+  )
+}
+
 /** Only while the connection to the daemon or server is down. */
 function Reconnecting() {
   const connected = useBusConnected()
@@ -202,16 +223,19 @@ export function Layout() {
             className="fixed inset-0 z-20 bg-backdrop md:hidden"
           />
         )}
-        <main ref={scroll} inert={sidebarShown || undefined} className="relative flex min-w-0 flex-1 flex-col overflow-y-auto">
-          <Reconnecting />
-          <ErrorBoundary>
-            <MainScroll.Provider value={scroll}>
-              <Drawer.Provider value={{ open: sidebarShown, toggle: () => setSidebarShown(!sidebarShown) }}>
-                {unpaired ? <LanUnpaired /> : <Outlet />}
-              </Drawer.Provider>
-            </MainScroll.Provider>
-          </ErrorBoundary>
-        </main>
+        <div inert={sidebarShown || undefined} className="flex min-w-0 flex-1 flex-col">
+          {!hosted() && !unpaired && path !== '/settings/daemons' && <ScheduledRestart />}
+          <main ref={scroll} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <Reconnecting />
+            <ErrorBoundary>
+              <MainScroll.Provider value={scroll}>
+                <Drawer.Provider value={{ open: sidebarShown, toggle: () => setSidebarShown(!sidebarShown) }}>
+                  {unpaired ? <LanUnpaired /> : <Outlet />}
+                </Drawer.Provider>
+              </MainScroll.Provider>
+            </ErrorBoundary>
+          </main>
+        </div>
       </div>
       <TabBar />
       <Palette />

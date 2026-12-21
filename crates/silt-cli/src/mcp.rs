@@ -1086,6 +1086,12 @@ machine. Pass `design_system` to choose one, or `none` to keep the page's own st
                 self.ask_within(Request::Escalate { thread: self.thread.clone(), call, why }, ASK_TIMEOUT)
             }
             silt_mcp::MCP_ADD => self.propose_server(arguments),
+            "silt_schedule_restart" => {
+                let token = self.token.clone().ok_or("only a Silt-managed agent can schedule a restart")?;
+                let asking = Box::new(Request::DaemonRestart { now: false });
+                ask_daemon::<()>(&Request::Scoped { token, asking })?;
+                Ok("Restart scheduled. Silt will restart after all active turns finish, including yours.".into())
+            }
             "silt_settle" => {
                 if self.token.is_none() {
                     return Err("silt_settle is only available to a Silt-started agent run".into());

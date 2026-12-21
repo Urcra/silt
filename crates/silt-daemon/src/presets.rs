@@ -41,7 +41,7 @@ pub(crate) fn computer_tool_kind(name: &str) -> &'static str {
 /// a command (ADR 0120), and taking its changes an edit.
 pub(crate) fn silt_tool_kind(name: &str) -> Option<&'static str> {
     match name {
-        "silt_ask" | "silt_research" | "silt_cloud" | "silt_cloud_send" => Some("execute"),
+        "silt_ask" | "silt_research" | "silt_cloud" | "silt_cloud_send" | "silt_schedule_restart" => Some("execute"),
         "silt_ask_take" => Some("edit"),
         "silt_ask_stop"
         | "silt_ask_wait"
