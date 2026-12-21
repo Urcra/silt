@@ -1,0 +1,1 @@
+- An agent that takes over a thread starts with the person's earlier messages, not only the end of a long run, with more of the conversation over ACP and each tool call once, so it needn't read the whole history first. `silt_history_read` no longer repeats a call an agent said more of.

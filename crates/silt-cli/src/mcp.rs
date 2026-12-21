@@ -1710,6 +1710,14 @@ fn render_page(page: &HistoryPage) -> String {
         }
         _ => out.push_str(" No entries in this range.\n"),
     }
+    // An ACP agent announces a call and then says more of it, each its own
+    // entry: an earlier one points to the last instead of repeating it.
+    let mut last_said: std::collections::HashMap<(Option<&str>, &str), usize> = std::collections::HashMap::new();
+    for entry in &page.entries {
+        if let Some(tool) = entry.tool.as_ref().filter(|tool| entry.kind == "tool_call" && !tool.id.is_empty()) {
+            last_said.insert((entry.side.as_deref(), tool.id.as_str()), entry.index);
+        }
+    }
     for entry in &page.entries {
         let origin = match entry.origin.as_str() {
             "own" => String::new(),
@@ -1718,9 +1726,16 @@ fn render_page(page: &HistoryPage) -> String {
         // An agent must not take a rewound turn as part of the conversation (ADR 0029).
         let rewound = if entry.rewound { " (rewound by a revert, no longer part of the conversation)" } else { "" };
         let side = entry.side.as_deref().map(|side| format!(" (in subagent {side})")).unwrap_or_default();
-        let text = match &entry.task {
-            Some(task) => task_line(task),
-            None => clipped(entry.text.trim()),
+        let again = entry
+            .tool
+            .as_ref()
+            .filter(|_| entry.kind == "tool_call")
+            .and_then(|tool| last_said.get(&(entry.side.as_deref(), tool.id.as_str())))
+            .filter(|last| **last != entry.index);
+        let text = match (&entry.task, again) {
+            (Some(task), _) => task_line(task),
+            (None, Some(last)) => format!("(the same call as [{last}])"),
+            (None, None) => clipped(entry.text.trim()),
         };
         let _ = writeln!(out, "[{}] {}{origin}{side}{rewound}: {text}", entry.index, entry.kind);
     }
@@ -1890,6 +1905,23 @@ pub fn serve_page_tools(file: &std::path::Path) -> Result<(), Exn<CliError>> {
 mod tests {
     use super::*;
     use silt_daemon::protocol::{DesignComponentView, DesignSystemView};
+
+    #[test]
+    fn a_call_said_again_on_the_page_points_to_its_last_saying() {
+        let call = |index: usize, text: &str| {
+            serde_json::json!({"index": index, "thread": "t", "origin": "own", "kind": "tool_call", "text": text, "time_ms": 0,
+                "tool": {"id": "c1", "name": "Terminal", "kind": "execute", "subject": null, "detail": null, "subagent": null, "questions": []}})
+        };
+        let page: HistoryPage = serde_json::from_value(serde_json::json!({
+            "thread": "t", "total": 3,
+            "entries": [call(0, "Terminal {}"), call(1, "ls {\"command\":\"ls\"}"),
+                {"index": 2, "thread": "t", "origin": "own", "kind": "tool_result", "text": "a.txt", "time_ms": 0}]
+        }))
+        .expect("a page");
+        let text = render_page(&page);
+        assert!(text.contains("[0] tool_call: (the same call as [1])"), "{text}");
+        assert!(text.contains("[1] tool_call: ls {\"command\":\"ls\"}") && text.contains("[2] tool_result: a.txt"), "{text}");
+    }
 
     #[test]
     fn an_asset_is_a_picture_or_a_pdf_within_the_checkout() {
