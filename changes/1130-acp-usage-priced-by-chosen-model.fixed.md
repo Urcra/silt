@@ -1,0 +1,1 @@
+- Usage prices agents' turns over ACP that were recorded with a model picker's choice, such as `opus`, as the model that choice stands for, and prices a turn recorded with no model as the model its thread was set to, rather than leaving them unpriced.
