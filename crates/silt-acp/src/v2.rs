@@ -646,7 +646,7 @@ impl Reading {
         child.ended = false;
         child.end_told = false;
         child.parent.get_or_insert(sender);
-        let call = message.message_id.to_string();
+        let call = call_id(&message.message_id.to_string());
         child.call = Some(call.clone());
         let input = serde_json::json!({"title": child.title, "role": child.role, "prompt": text});
         self.calls.insert(call.clone());
@@ -895,6 +895,25 @@ impl Reading {
 
 /// `events` as recorded inside the call `parent` that started the subagent
 /// they're of, or as they are where they're the agent's own.
+/// The id a subagent's call is recorded by, from the message that started
+/// it. Silt keeps a subagent's work under its call's id, which becomes a
+/// file name, so only letters, digits, `_` and `-` are kept (ADR 0016):
+/// Codex's adapter names the message `call_…:to:<thread>`.
+fn call_id(message: &str) -> String {
+    const LONGEST: usize = 128;
+    let mut id: String =
+        message.chars().map(|char| if char.is_ascii_alphanumeric() || char == '_' || char == '-' { char } else { '_' }).collect();
+    if id.len() > LONGEST {
+        id = id.split_off(id.len() - LONGEST);
+    }
+    if id.is_empty() {
+        id.push('m');
+    } else if id.starts_with('-') {
+        id.replace_range(..1, "m");
+    }
+    id
+}
+
 fn inside(parent: Option<String>, events: Vec<Event>) -> Vec<Event> {
     let Some(parent) = parent else { return events };
     events
@@ -1244,6 +1263,35 @@ mod tests {
         );
         assert!(
             matches!(&reported[..], [Event::Update(Update::ToolUpdate { id, status: Some(status), output: Some(output), .. })] if id == "toolu_A" && status == "completed" && output == "SUB_OK")
+        );
+    }
+
+    /// Codex's adapter (2.16.1) starting a subagent, as recorded: the
+    /// message that starts it is `call_…:to:<thread>`, a `:` Silt can't keep
+    /// a subagent's work under.
+    #[test]
+    fn a_codex_subagent_s_work_is_kept_under_a_call_id_silt_can_file() {
+        let (mut reading, s) = reading();
+        let child = SessionId::new("s1:subagent:01a29911-b88b");
+        read(&mut reading, &s, serde_json::json!({"sessionUpdate": "subagent_update", "sessionId": "s1:subagent:01a29911-b88b"}));
+        let started = read(
+            &mut reading,
+            &s,
+            serde_json::json!({"sessionUpdate": "session_message", "messageId": "call_1cc2:to:01a29911-b88b", "senderSessionId": "s1", "recipientSessionId": "s1:subagent:01a29911-b88b"}),
+        );
+        assert_eq!(
+            task_of(&started[1]),
+            Some(("call_1cc2_to_01a29911-b88b", Some("s1:subagent:01a29911-b88b"), Some("subagent"), "running"))
+        );
+        let ran = read(
+            &mut reading,
+            &child,
+            serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "exec-1", "name": "exec", "rawInput": {"command": "wc -l README.md"}, "status": "pending", "title": "wc -l README.md", "kind": "execute"}),
+        );
+        assert!(
+            !ran.is_empty()
+                && ran.iter().all(|event| matches!(event, Event::Update(Update::Within { parent, .. }) if parent == "call_1cc2_to_01a29911-b88b")),
+            "{ran:?}"
         );
     }
 

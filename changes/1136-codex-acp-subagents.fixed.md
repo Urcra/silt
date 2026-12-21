@@ -1,0 +1,1 @@
+- Codex's subagents now show when it runs over ACP: Silt starts `codex-acp` 2.16.1, and a subagent's work is kept inside the call that started it.
