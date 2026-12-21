@@ -147,7 +147,9 @@ impl PricedModels {
         }
     }
 
-    fn model_of(&self, row: &UsageRow) -> Option<String> {
+    /// A choice resolved to a name, `Opus 5.5`, reads as the model it's
+    /// priced as, so it adds up with the rows that named that model.
+    fn model_of(&self, row: &UsageRow, prices: &PriceBook) -> Option<String> {
         let seen = self.seen.get(&row.agent);
         // A subagent may run on another model than the one the thread chose.
         let chosen = || {
@@ -158,12 +160,15 @@ impl PricedModels {
             self.runs.get(&row.thread)?.get(setting).cloned()
         };
         let model = row.model.clone().or_else(chosen)?;
-        Some(seen.and_then(|seen| seen.named.get(&model)).cloned().unwrap_or(model))
+        let Some(named) = seen.and_then(|seen| seen.named.get(&model)).filter(|named| **named != model) else {
+            return Some(model);
+        };
+        Some(prices.lookup(named).map_or_else(|| named.clone(), |(_, _, key)| key))
     }
 }
 
-fn to_usage_record(row: UsageRow, meta: &ThreadMeta, models: &PricedModels) -> UsageRecord {
-    let model = models.model_of(&row);
+fn to_usage_record(row: UsageRow, meta: &ThreadMeta, models: &PricedModels, prices: &PriceBook) -> UsageRecord {
+    let model = models.model_of(&row, prices);
     UsageRecord {
         thread_id: row.thread.to_string(),
         family_id: meta.family.to_string(),
@@ -248,7 +253,7 @@ impl Core {
                 .into_iter()
                 .filter_map(|row| {
                     let info = meta.get(&row.thread)?;
-                    info.matches_workspace(params.workspace.as_deref()).then(|| to_usage_record(row, info, &models))
+                    info.matches_workspace(params.workspace.as_deref()).then(|| to_usage_record(row, info, &models, &prices))
                 })
                 .collect();
             let query = Query {
@@ -293,7 +298,7 @@ impl Core {
             let rows = store.usage_rows_for_family(family).await?;
             let records: Vec<UsageRecord> = rows
                 .into_iter()
-                .filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info, &models)))
+                .filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info, &models, &prices)))
                 .collect();
             Ok(silt_usage::summarize_thread(&records, &id.to_string(), &family.to_string(), &prices))
         })
@@ -340,8 +345,10 @@ async fn build_prices_view(
     let prices = price_book(&data_dir, overrides.clone());
     let models = PricedModels::load(&store, &data_dir).await;
     let rows = store.usage_rows(None, None).await?;
-    let records: Vec<UsageRecord> =
-        rows.into_iter().filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info, &models))).collect();
+    let records: Vec<UsageRecord> = rows
+        .into_iter()
+        .filter_map(|row| meta.get(&row.thread).map(|info| to_usage_record(row, info, &models, &prices)))
+        .collect();
     let unpriced = silt_usage::unpriced_models(&records, &prices);
     Ok(UsagePricesView {
         snapshot: prices.snapshot().to_owned(),
@@ -407,13 +414,13 @@ mod tests {
             is_local: false,
         };
 
-        assert_eq!(models.model_of(&row(other, "", Some("opus"))).as_deref(), Some("Opus 5.5"));
-        assert_eq!(models.model_of(&row(chosen, "", None)).as_deref(), Some("Opus 5.5"));
-        assert_eq!(models.model_of(&row(other, "", Some("claude-haiku-5-5"))).as_deref(), Some("claude-haiku-5-5"));
-        assert_eq!(models.model_of(&row(chosen, "explore", None)), None, "a subagent may run on another model");
-        assert_eq!(models.model_of(&row(other, "", None)), None);
-
         let prices = PriceBook::default();
-        assert!(prices.lookup("Opus 5.5").is_some_and(|(_, _, key)| key == "claude-opus-5-5"));
+        let model_of = |row: UsageRow| models.model_of(&row, &prices);
+        assert_eq!(model_of(row(other, "", Some("opus"))).as_deref(), Some("claude-opus-5-5"), "as the rows naming it");
+        assert_eq!(model_of(row(chosen, "", None)).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(model_of(row(other, "", Some("claude-haiku-5-5"))).as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(model_of(row(other, "", Some("claude-opus-4-8"))).as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(model_of(row(chosen, "explore", None)), None, "a subagent may run on another model");
+        assert_eq!(model_of(row(other, "", None)), None);
     }
 }
