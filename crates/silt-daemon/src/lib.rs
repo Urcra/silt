@@ -67,6 +67,7 @@ mod loading;
 mod local_web;
 pub mod log_files;
 mod log_hub;
+mod logged_usage;
 mod mcp_admin;
 pub mod mcp_from_plugins;
 pub mod mcp_import;

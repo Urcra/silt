@@ -171,7 +171,9 @@ impl Store {
                      output_tokens = MAX(usage_rows.output_tokens, excluded.output_tokens),
                      reasoning_tokens = MAX(usage_rows.reasoning_tokens, excluded.reasoning_tokens),
                      cost_micros = COALESCE(excluded.cost_micros, usage_rows.cost_micros),
-                     is_local = MAX(usage_rows.is_local, excluded.is_local)",
+                     is_local = MAX(usage_rows.is_local, excluded.is_local)
+                 WHERE NOT EXISTS (SELECT 1 FROM usage_imported i
+                     WHERE i.thread_id = excluded.thread_id AND i.message_key = excluded.message_key)",
             )
             .bind(id_bytes(row.thread.0))
             .bind(&row.message_key)
@@ -214,6 +216,63 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps `rows`, read from an agent's own log, in place of the usage
+    /// rows of the same keys, now and after any rebuild (ADR 0235).
+    pub async fn put_usage_imported(&self, rows: &[UsageRow]) -> Result<(), StoreError> {
+        let mut tx = self.write_transaction().await?;
+        for row in rows {
+            sqlx::query(
+                "INSERT OR REPLACE INTO usage_imported (
+                     thread_id, message_key, family_id, side, time_ms, agent, model,
+                     input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                     output_tokens, reasoning_tokens
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id_bytes(row.thread.0))
+            .bind(&row.message_key)
+            .bind(id_bytes(row.family.0))
+            .bind(&row.side)
+            .bind(row.time_ms)
+            .bind(&row.agent)
+            .bind(row.model.as_deref())
+            .bind(u64_to_i64(row.input_tokens))
+            .bind(u64_to_i64(row.cache_read_tokens))
+            .bind(u64_to_i64(row.cache_write_tokens))
+            .bind(u64_to_i64(row.cache_write_1h_tokens))
+            .bind(u64_to_i64(row.output_tokens))
+            .bind(u64_to_i64(row.reasoning_tokens))
+            .execute(&mut *tx)
+            .await?;
+            apply_imported_in(&mut tx, Imported::Row(row.thread, &row.message_key)).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The keys of the rows [`Self::put_usage_imported`] kept for agent `agent`.
+    pub async fn usage_imported_keys(&self, agent: &str) -> Result<Vec<(ThreadId, String)>, StoreError> {
+        let rows: Vec<(Vec<u8>, String)> = sqlx::query_as("SELECT thread_id, message_key FROM usage_imported WHERE agent = ?")
+            .bind(agent)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(|(thread, key)| Ok((ThreadId(id_from(&thread)?), key))).collect()
+    }
+
+    /// When each session of agent `agent` started here.
+    pub async fn sessions_started(&self, agent: &str) -> Result<Vec<(String, i64)>, StoreError> {
+        Ok(sqlx::query_as("SELECT session_id, created_ms FROM sessions WHERE agent = ?")
+            .bind(agent)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// The usage rows of agent `agent`'s own side, without subagents'.
+    pub async fn usage_rows_of_agent(&self, agent: &str) -> Result<Vec<UsageRow>, StoreError> {
+        let rows: Vec<UsageRowRead> =
+            sqlx::query_as(select_usage!("WHERE agent = ? AND side = ''")).bind(agent).fetch_all(&self.pool).await?;
+        rows.into_iter().map(decode_row).collect()
+    }
+
     /// Reads usage rows optionally bounded by `[since_ms, until_ms]`.
     pub async fn usage_rows(&self, since_ms: Option<i64>, until_ms: Option<i64>) -> Result<Vec<UsageRow>, StoreError> {
         let rows: Vec<UsageRowRead> = match (since_ms, until_ms) {
@@ -246,17 +305,110 @@ impl Store {
     }
 }
 
-/// Forgets a family's usage rows when its delta log is replaced or cleared.
+/// Forgets a family's usage rows when its delta log is replaced or cleared,
+/// keeping those imported, which no delta gives again.
 pub(crate) async fn forget_family_in(connection: &mut sqlx::SqliteConnection, family: FamilyId) -> Result<(), StoreError> {
-    let family = id_bytes(family.0);
-    sqlx::query("DELETE FROM usage_rows WHERE family_id = ?").bind(&family).execute(&mut *connection).await?;
-    sqlx::query("DELETE FROM usage_families WHERE family_id = ?").bind(&family).execute(&mut *connection).await?;
-    Ok(())
+    let key = id_bytes(family.0);
+    sqlx::query("DELETE FROM usage_rows WHERE family_id = ?").bind(&key).execute(&mut *connection).await?;
+    sqlx::query("DELETE FROM usage_families WHERE family_id = ?").bind(&key).execute(&mut *connection).await?;
+    apply_imported_in(connection, Imported::Family(family)).await
 }
 
 /// Forgets a single thread's usage rows when the thread is removed.
 pub(crate) async fn forget_thread_in(connection: &mut sqlx::SqliteConnection, thread: ThreadId) -> Result<(), StoreError> {
     let thread = id_bytes(thread.0);
     sqlx::query("DELETE FROM usage_rows WHERE thread_id = ?").bind(&thread).execute(&mut *connection).await?;
+    sqlx::query("DELETE FROM usage_imported WHERE thread_id = ?").bind(&thread).execute(&mut *connection).await?;
     Ok(())
+}
+
+enum Imported<'a> {
+    Row(ThreadId, &'a str),
+    Family(FamilyId),
+}
+
+macro_rules! apply_imported {
+    ($filter:literal) => {
+        concat!(
+            "INSERT INTO usage_rows (
+                 thread_id, message_key, family_id, side, time_ms, agent, model,
+                 input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                 output_tokens, reasoning_tokens, cost_micros, is_local
+             )
+             SELECT thread_id, message_key, family_id, side, time_ms, agent, model,
+                 input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                 output_tokens, reasoning_tokens, NULL, 0
+             FROM usage_imported WHERE ",
+            $filter,
+            " ON CONFLICT (thread_id, message_key) DO UPDATE SET
+                 side = excluded.side, time_ms = excluded.time_ms, agent = excluded.agent, model = excluded.model,
+                 input_tokens = excluded.input_tokens, cache_read_tokens = excluded.cache_read_tokens,
+                 cache_write_tokens = excluded.cache_write_tokens, cache_write_1h_tokens = excluded.cache_write_1h_tokens,
+                 output_tokens = excluded.output_tokens, reasoning_tokens = excluded.reasoning_tokens,
+                 cost_micros = NULL, is_local = 0"
+        )
+    };
+}
+
+async fn apply_imported_in(connection: &mut sqlx::SqliteConnection, which: Imported<'_>) -> Result<(), StoreError> {
+    let query = match which {
+        Imported::Row(thread, key) => {
+            sqlx::query(apply_imported!("thread_id = ? AND message_key = ?")).bind(id_bytes(thread.0)).bind(key.to_owned())
+        }
+        Imported::Family(family) => sqlx::query(apply_imported!("family_id = ?")).bind(id_bytes(family.0)),
+    };
+    query.execute(&mut *connection).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(key: &str, input: u64, cache_read: u64, model: Option<&str>) -> UsageRow {
+        UsageRow {
+            thread: ThreadId(1),
+            message_key: key.into(),
+            family: FamilyId(2),
+            side: String::new(),
+            time_ms: 10,
+            agent: "claude-acp".into(),
+            model: model.map(str::to_owned),
+            input_tokens: input,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            output_tokens: 5,
+            reasoning_tokens: 0,
+            cost_micros: None,
+            is_local: false,
+        }
+    }
+
+    fn batch(rows: Vec<UsageRow>) -> UsageBatch {
+        UsageBatch { through: 0, state: None, rows }
+    }
+
+    #[tokio::test]
+    async fn an_imported_row_takes_a_turn_s_place_and_outlives_a_rebuild() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open(dir.path()).await.expect("opens");
+        let turn = row("s::t1", 900, 0, None);
+        store.put_usage_batch(FamilyId(2), 1, &batch(vec![turn.clone(), row("s::t2", 7, 0, None)])).await.expect("batch");
+
+        let imported = row("s::t1", 60, 2_000_000, Some("claude-opus-5-5"));
+        store.put_usage_imported(std::slice::from_ref(&imported)).await.expect("imports");
+        let read = |rows: Vec<UsageRow>, key: &str| rows.into_iter().find(|row| row.message_key == key).expect("row");
+        assert_eq!(read(store.usage_rows_for_family(FamilyId(2)).await.unwrap(), "s::t1"), imported, "replaced, not merged");
+
+        store.put_usage_batch(FamilyId(2), 1, &batch(vec![turn.clone()])).await.expect("again");
+        assert_eq!(read(store.usage_rows_for_family(FamilyId(2)).await.unwrap(), "s::t1"), imported, "the turn's own stays out");
+
+        store.forget_usage_rows(FamilyId(2)).await.expect("forgets");
+        let kept = store.usage_rows_for_family(FamilyId(2)).await.unwrap();
+        assert_eq!(kept, std::slice::from_ref(&imported), "a rebuild starts from the imported rows");
+        store.put_usage_batch(FamilyId(2), 1, &batch(vec![turn])).await.expect("rebuilt");
+        assert_eq!(read(store.usage_rows_for_family(FamilyId(2)).await.unwrap(), "s::t1"), imported);
+        assert_eq!(store.usage_imported_keys("claude-acp").await.unwrap(), [(ThreadId(1), "s::t1".to_owned())]);
+    }
 }
