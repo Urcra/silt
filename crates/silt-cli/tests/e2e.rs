@@ -1323,6 +1323,37 @@ fn the_commands_an_agent_offers_reach_the_web_ui_and_are_kept_for_new_threads() 
     assert_eq!((kept("v1"), kept("v2")), (vec!["count".to_owned(), "compact".to_owned()], vec!["count".to_owned()]), "{choices}");
 }
 
+/// An agent seen lately, but run another way now, as after its CLI's
+/// update, is asked again what it offers: the picker shows what was seen
+/// until it answers, then what it answered.
+#[test]
+fn an_agent_run_another_way_than_it_was_seen_is_asked_again_what_it_offers() {
+    let env = Env::new();
+    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
+    let agents = serde_json::json!([{"id": "v2", "name": "Fake v2", "command": fake, "env": {"FAKE_ACP_V2": "1"}}]);
+    fs::write(env.silt_home.join("agents.json"), agents.to_string()).expect("write agents.json");
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_millis();
+    let model = serde_json::json!({"id": "model", "name": "Model", "category": "model", "current": "old",
+        "choices": [{"id": "old", "name": "Old"}]});
+    let seen = serde_json::json!({"v2": {"modes": null, "settings": [model], "seen_ms": now_ms, "source": "an older build"}});
+    fs::write(env.silt_home.join("agents-seen.json"), seen.to_string()).expect("write agents-seen.json");
+    let api = Api::open(&env);
+    let models = || {
+        let choices = api.ok("GET", "/api/agents", None);
+        let v2 = choices["agents"].as_array().expect("agents").iter().find(|choice| choice["id"] == "v2").cloned();
+        let settings = v2.unwrap_or_default()["settings"].clone();
+        let model = settings.as_array().into_iter().flatten().find(|setting| setting["id"] == "model").cloned();
+        let choices = model.unwrap_or_default()["choices"].clone();
+        choices.as_array().into_iter().flatten().filter_map(|choice| choice["id"].as_str().map(str::to_owned)).collect::<Vec<_>>()
+    };
+    assert_eq!(models(), ["old"], "what was seen shows until the agent answers");
+    assert!(eventually(|| models() == ["fast", "smart"]), "{:?}", models());
+    let kept: serde_json::Value =
+        serde_json::from_slice(&fs::read(env.silt_home.join("agents-seen.json")).expect("agents seen")).expect("json");
+    let source = kept["v2"]["source"].as_str().unwrap_or_default();
+    assert!(source.starts_with("Acp ") && source.contains("silt-fake-agent"), "{kept}");
+}
+
 /// The prompt Claude's adapter predicts once a turn ends reaches the web UI
 /// for the composer to offer, and the next prompt spends it.
 #[test]
