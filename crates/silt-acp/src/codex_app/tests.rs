@@ -184,3 +184,42 @@ async fn a_new_context_window_resumes_the_thread_with_it_before_the_next_turn() 
     commands.send(Command::Prompt { text: "again".into(), attachments: Vec::new() }).expect("sent");
     codex.asked("turn/start").await;
 }
+
+#[tokio::test]
+async fn a_cancel_ends_the_command_its_turn_left_running_and_an_interrupt_keeps_it() {
+    let (mut codex, commands, mut events, _ready, _thread) = opened().await;
+    let command = |id: &str, process: &str| {
+        json!({"type": "commandExecution", "id": id, "command": "/bin/bash -lc 'sleep 90'", "cwd": "/work",
+            "processId": process, "status": "inProgress", "commandActions": [], "aggregatedOutput": null})
+    };
+    for (turn, cancels) in [("u1", true), ("u2", false)] {
+        commands.send(Command::Prompt { text: "sleep".into(), attachments: Vec::new() }).expect("sent");
+        codex.answer("turn/start", json!({"turn": {"id": turn}})).await;
+        assert!(matches!(next(&mut events).await, Event::Working));
+        let (item, process) = if cancels { ("exec-1", "6912") } else { ("exec-2", "7001") };
+        codex
+            .say(json!({"method": "item/started", "params": {"threadId": "t1", "turnId": turn, "item": command(item, process)}}));
+        assert!(matches!(next(&mut events).await, Event::Update(Update::ToolCall { .. })));
+
+        commands.send(if cancels { Command::Cancel } else { Command::Interrupt }).expect("sent");
+        let (id, _) = codex.asked("turn/interrupt").await;
+        codex.say(
+            json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": turn, "status": "interrupted"}}}),
+        );
+        codex.say(json!({"id": id, "result": {}}));
+        let Event::Update(Update::ToolUpdate { status, task, .. }) = next(&mut events).await else { panic!("the command's end") };
+        assert!(matches!(next(&mut events).await, Event::TurnEnded { reason: StopReason::Cancelled }));
+        if cancels {
+            assert_eq!((status.as_deref(), task), (Some("failed"), None), "stopped, not in the background");
+            let listed = json!({"data": [{"itemId": "exec-1", "processId": "6912", "command": "sleep 90", "cwd": "/work"}]});
+            codex.answer("thread/backgroundTerminals/list", listed).await;
+            let ended = codex.answer("thread/backgroundTerminals/terminate", json!({"terminated": true})).await;
+            assert_eq!(ended, json!({"threadId": "t1", "processId": "6912"}));
+        } else {
+            assert_eq!(task.map(|news| (news.kind, news.status)), Some((Some("background".to_owned()), "running".to_owned())));
+        }
+    }
+    // The interrupt ended nothing: the next request is the next turn.
+    commands.send(Command::Prompt { text: "again".into(), attachments: Vec::new() }).expect("sent");
+    codex.asked("turn/start").await;
+}

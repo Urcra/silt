@@ -46,6 +46,9 @@ pub(super) struct Reading {
     running: HashMap<String, (String, Option<String>)>,
     /// Commands a turn left running in the background, by their calls.
     background: HashMap<String, String>,
+    /// Commands a cancel is ending, which end with their turn rather than
+    /// go on in the background.
+    stopping: HashSet<String>,
     /// The subagents, by their threads.
     children: HashMap<String, Child>,
     /// What threads not announced yet said, in order.
@@ -272,6 +275,8 @@ impl Reading {
                 if !completed {
                     let process = item.get("processId").and_then(Value::as_str).map(str::to_owned);
                     self.running.insert(call, (thread.to_owned(), process));
+                } else if self.stopping.remove(&call) && !self.running.contains_key(&call) {
+                    // Already ended as stopped, with its turn.
                 } else if let Some(task) = self.background.remove(&call) {
                     self.running.remove(&call);
                     events.push(background(&call, &task, status));
@@ -545,8 +550,24 @@ impl Reading {
         }
     }
 
+    /// The commands still running in a turn, the thread's or its
+    /// subagents', which a cancel ends: each by its thread, call and
+    /// Codex's id for its process. They end with their turns, as stopped.
+    pub(super) fn stop_running(&mut self) -> Vec<(String, String, Option<String>)> {
+        let mut stopping: Vec<(String, String, Option<String>)> = self
+            .running
+            .iter()
+            .filter(|(call, _)| !self.background.contains_key(*call))
+            .map(|(call, (thread, process))| (thread.clone(), call.clone(), process.clone()))
+            .collect();
+        stopping.sort();
+        self.stopping.extend(stopping.iter().map(|(_, call, _)| call.clone()));
+        stopping
+    }
+
     /// The commands `thread` left running as its turn ended, which go on
     /// in the background: Codex doesn't stop them when it interrupts a turn.
+    /// Those a cancel ends end with it.
     fn left_running(&mut self, thread: &str) -> Vec<Event> {
         let mut left: Vec<(String, Option<String>)> = self
             .running
@@ -558,6 +579,11 @@ impl Reading {
         let events = left
             .into_iter()
             .map(|(call, process)| {
+                if self.stopping.contains(&call) {
+                    self.running.remove(&call);
+                    let output = self.printed.remove(&call).unwrap_or_else(|| "Stopped".to_owned());
+                    return ended(&call, "failed", Some(output), Vec::new());
+                }
                 let task = process.unwrap_or_else(|| call.clone());
                 self.background.insert(call.clone(), task.clone());
                 let news = TaskNews { id: Some(task), kind: Some("background".to_owned()), status: "running".to_owned() };
@@ -917,6 +943,28 @@ mod tests {
             })
             .collect();
         assert_eq!(words, ["Looking", " around"]);
+    }
+
+    #[test]
+    fn a_command_a_cancel_ends_ends_with_its_turn_as_stopped() {
+        let mut reading = Reading::default();
+        reading.begin("t", "/work", "m");
+        let command = json!({"type": "commandExecution", "id": "exec-4", "command": "/bin/bash -lc 'sleep 90'", "cwd": "/work",
+            "processId": "6912", "status": "inProgress", "commandActions": [], "aggregatedOutput": null});
+        reading.notification("turn/started", &json!({"threadId": "t", "turn": {"id": "u"}}));
+        reading.notification("item/started", &json!({"threadId": "t", "item": command}));
+        assert_eq!(reading.stop_running(), [("t".to_owned(), "exec-4".to_owned(), Some("6912".to_owned()))]);
+        let ended =
+            reading.notification("turn/completed", &json!({"threadId": "t", "turn": {"id": "u", "status": "interrupted"}}));
+        let calls: Vec<&Update> = updates(&ended);
+        assert!(
+            matches!(calls.as_slice(), [Update::ToolUpdate { id, status: Some(status), task: None, .. }] if id == "exec-4" && status == "failed"),
+            "stopped, not left in the background: {calls:#?}"
+        );
+        let mut done = command;
+        done["status"] = json!("failed");
+        assert!(reading.notification("item/completed", &json!({"threadId": "t", "item": done})).is_empty(), "it ended once");
+        assert!(reading.stop_running().is_empty());
     }
 
     #[test]

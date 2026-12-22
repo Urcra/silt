@@ -411,6 +411,8 @@ async fn session<W: AsyncWrite + Unpin>(shared: Shared, writer: Writer<W>, incom
                 // As the ACP host does: nothing asked stays open once the turn ends,
                 // as the daemon forgets it then.
                 link.refuse_waiting().await?;
+                // Taken before the interrupt, whose turn may end while it's answered.
+                let stopping = if command == Command::Cancel { link.reading.stop_running() } else { Vec::new() };
                 if let Some(turn) = link.reading.turn().map(str::to_owned)
                     && let Err(refusal) = link.call("turn/interrupt", json!({"threadId": thread, "turnId": turn})).await?
                 {
@@ -422,6 +424,7 @@ async fn session<W: AsyncWrite + Unpin>(shared: Shared, writer: Writer<W>, incom
                         let _ = link.call("turn/interrupt", json!({"threadId": child, "turnId": turn})).await?;
                     }
                 }
+                end_commands(&mut link, &stopping).await?;
             }
             Some(Command::Answer { id, option }) => {
                 if let Some(waiting) = link.waiting.remove(&id) {
@@ -453,6 +456,42 @@ fn set<W: AsyncWrite + Unpin>(link: &mut Link<W>, choices: &mut Choices, id: &st
         value.clone_into(&mut link.reading.model);
     }
     link.tell([Event::Settings(choices.settings())]);
+}
+
+/// Ends the commands a cancelled turn left running, each `(thread, call,
+/// process)`: Codex keeps a command running past the turn it interrupts, as
+/// a background terminal of its thread.
+async fn end_commands<W: AsyncWrite + Unpin>(
+    link: &mut Link<W>,
+    stopping: &[(String, String, Option<String>)],
+) -> Result<(), HostError> {
+    let mut threads: Vec<&str> = stopping.iter().map(|(thread, _, _)| thread.as_str()).collect();
+    threads.dedup();
+    for thread in threads {
+        let calls: Vec<&(String, String, Option<String>)> = stopping.iter().filter(|(of, _, _)| of == thread).collect();
+        // The terminals Codex lists name the item each runs; the item's own
+        // process id stands in where it lists none.
+        let listed = link.call("thread/backgroundTerminals/list", json!({"threadId": thread})).await?;
+        let terminals = listed.ok().and_then(|listed| listed.get("data").and_then(Value::as_array).cloned()).unwrap_or_default();
+        let mut processes: Vec<String> = calls
+            .iter()
+            .filter_map(|(_, call, process)| {
+                let listed = terminals
+                    .iter()
+                    .find(|terminal| terminal.get("itemId").and_then(Value::as_str).is_some_and(|item| call_id(item) == *call));
+                listed.and_then(|terminal| terminal.get("processId")?.as_str().map(str::to_owned)).or_else(|| process.clone())
+            })
+            .collect();
+        processes.dedup();
+        for process in processes {
+            let ended =
+                link.call("thread/backgroundTerminals/terminate", json!({"threadId": thread, "processId": process})).await?;
+            if let Err(refusal) = ended {
+                tracing::warn!(%process, why = %refusal.message(), "Codex didn't end a command its cancelled turn left running");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resumes the thread with the context window chosen: Codex reads a
