@@ -9,8 +9,12 @@ use serde_json::Value;
 /// The text of `tool`'s answer from the session's server named `silt`, or
 /// why it failed.
 pub(crate) fn call(servers: &[McpServer], cwd: &Path, tool: &str, arguments: Value) -> Result<String, String> {
+    call_named(servers, "silt", cwd, tool, arguments)
+}
+
+pub(crate) fn call_named(servers: &[McpServer], name: &str, cwd: &Path, tool: &str, arguments: Value) -> Result<String, String> {
     let in_session = servers.iter().find_map(|server| match server {
-        McpServer::Stdio(stdio) if stdio.name == "silt" => Some(stdio),
+        McpServer::Stdio(stdio) if stdio.name == name => Some(stdio),
         _ => None,
     });
     let server = match in_session {
@@ -19,7 +23,7 @@ pub(crate) fn call(servers: &[McpServer], cwd: &Path, tool: &str, arguments: Val
             args: server.args.clone(),
             env: server.env.iter().map(|variable| (variable.name.clone(), variable.value.clone())).collect(),
         },
-        None => on_command_line().ok_or("the session has no silt MCP server")?,
+        None => on_command_line(name).ok_or_else(|| format!("the session has no {name} MCP server"))?,
     };
     silt_fake_agent::call_tool(&server.command, &server.args, &server.env, cwd, tool, arguments)
 }
@@ -31,15 +35,15 @@ struct Server {
 }
 
 /// Silt's server as Copilot is given it: on its command line, not in the session.
-fn on_command_line() -> Option<Server> {
+fn on_command_line(name: &str) -> Option<Server> {
     let config = std::env::args().skip_while(|arg| arg != "--additional-mcp-config").nth(1)?;
     let config: Value = serde_json::from_str(&config).ok()?;
-    let silt = &config["mcpServers"]["silt"];
+    let server = &config["mcpServers"][name];
     let strings = |value: &Value| value.as_str().map(str::to_owned);
     Some(Server {
-        command: strings(&silt["command"])?,
-        args: silt["args"].as_array()?.iter().filter_map(strings).collect(),
-        env: silt["env"]
+        command: strings(&server["command"])?,
+        args: server["args"].as_array()?.iter().filter_map(strings).collect(),
+        env: server["env"]
             .as_object()
             .map(|env| env.iter().filter_map(|(name, value)| Some((name.clone(), strings(value)?))).collect())
             .unwrap_or_default(),
