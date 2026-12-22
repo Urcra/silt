@@ -1,0 +1,1 @@
+- A Copilot subagent's own subagents are recorded inside the call that started them, rather than as the main agent's work and words.

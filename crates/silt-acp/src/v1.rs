@@ -1,7 +1,7 @@
 //! A session with an agent that speaks ACP v1, as Copilot does: a prompt's
 //! turn ends when its request is answered.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -505,8 +505,9 @@ struct Following {
     unread: HashMap<String, String>,
     /// Subagent calls still running, oldest first.
     subagents: Vec<Subagent>,
-    /// The calls of subagents that ended, which a message may wake.
-    idle: HashSet<String>,
+    /// The calls of subagents that ended, which a message may wake, each
+    /// with the call of the subagent that started it, if one did.
+    idle: HashMap<String, Option<String>>,
 }
 
 #[derive(Debug)]
@@ -518,6 +519,9 @@ struct Subagent {
     waited: bool,
     /// A session event said it started, so one says when it ends.
     announced: bool,
+    /// The call of the subagent that started it, when a subagent did rather
+    /// than the agent itself: its news goes inside that call.
+    parent: Option<String>,
 }
 
 impl Subagent {
@@ -538,22 +542,21 @@ impl Following {
                     subagent.announced = true;
                     return Vec::new();
                 }
-                if !self.idle.remove(&call) {
+                let Some(parent) = self.idle.remove(&call) else {
                     return Vec::new();
-                }
-                let started = news(&call, &call, "subagent", "running");
-                self.subagents.push(Subagent { call, agent: Some(agent), waited: false, announced: true });
+                };
+                let started = inside(parent.as_deref(), news(&call, &call, "subagent", "running"));
+                self.subagents.push(Subagent { call, agent: Some(agent), waited: false, announced: true, parent });
                 vec![started]
             }
             SessionEvent::SubagentEnded { call, status } => {
-                let running = self.subagents.len();
-                self.subagents.retain(|subagent| subagent.call != call);
-                if self.subagents.len() == running {
+                let Some(at) = self.subagents.iter().position(|subagent| subagent.call == call) else {
                     return Vec::new();
-                }
-                let ended = news(&call, &call, "subagent", status);
-                self.idle.insert(call);
-                vec![ended]
+                };
+                let ended = self.subagents.remove(at);
+                let news = inside(ended.parent.as_deref(), news(&call, &call, "subagent", status));
+                self.idle.insert(call, ended.parent);
+                vec![news]
             }
             SessionEvent::ShellEnded { shell, code } => self.shell_ended(&shell, code),
             SessionEvent::Idle => vec![Event::Settled],
@@ -586,34 +589,50 @@ impl Following {
                 Some(at) => Some(at),
                 None => self.subagents.iter().position(|subagent| subagent.agent.is_none()),
             };
-            return match subagent {
-                Some(at) => {
-                    self.subagents[at].agent = Some(agent);
-                    vec![within(&self.subagents[at].call, event)]
-                }
-                None => vec![event],
-            };
+            let Some(at) = subagent else { return vec![event] };
+            self.subagents[at].agent = Some(agent);
+            let parent = self.subagents[at].call.clone();
+            // A subagent may start subagents of its own: their work goes
+            // inside the call that started them, within their parent's.
+            let mut events = vec![within(&parent, event.clone())];
+            if let Some(nested) = started_subagent(&event) {
+                let (call, waited) = nested;
+                events.push(within(&parent, news(&call, &call, "subagent", "running")));
+                self.subagents.push(Subagent { call, agent: None, waited, announced: false, parent: Some(parent) });
+            } else if let Some((call, status)) = ended_call(&event)
+                && let Some(at) = self.subagents.iter().position(|subagent| subagent.call == call && subagent.parent.is_some())
+                && self.subagents[at].ends_with_its_call()
+            {
+                self.subagents.remove(at);
+                events.push(within(&parent, news(&call, &call, "subagent", &status)));
+                self.idle.insert(call, Some(parent));
+            }
+            return events;
+        }
+        if let Some((call, waited)) = started_subagent(&event) {
+            let started = news(&call, &call, "subagent", "running");
+            self.subagents.push(Subagent { call, agent: None, waited, announced: false, parent: None });
+            return vec![event, started];
         }
         match &event {
-            Event::Update(Update::ToolCall { id, input: Some(input), .. }) if input.get("agent_type").is_some() => {
-                let waited = input.get("mode").and_then(Value::as_str) != Some("background");
-                self.subagents.push(Subagent { call: id.clone(), agent: None, waited, announced: false });
-                let started = news(id, id, "subagent", "running");
-                vec![event, started]
-            }
+            // The agent waits on a subagent it started itself, not on one a
+            // subagent started.
             Event::Update(Update::AgentText(_) | Update::Thought(_)) => {
-                match self.subagents.iter().rev().find(|subagent| subagent.waited) {
+                match self.subagents.iter().rev().find(|subagent| subagent.waited && subagent.parent.is_none()) {
                     Some(subagent) => vec![within(&subagent.call, event)],
                     None => vec![event],
                 }
             }
             Event::Update(Update::ToolUpdate { id, status: Some(status), task: None, .. })
                 if matches!(status.as_str(), "completed" | "failed")
-                    && self.subagents.iter().any(|subagent| subagent.call == *id && subagent.ends_with_its_call()) =>
+                    && self
+                        .subagents
+                        .iter()
+                        .any(|subagent| subagent.call == *id && subagent.parent.is_none() && subagent.ends_with_its_call()) =>
             {
                 self.subagents.retain(|subagent| subagent.call != *id);
                 let ended = news(id, id, "subagent", status);
-                self.idle.insert(id.clone());
+                self.idle.insert(id.clone(), None);
                 vec![event, ended]
             }
             _ => self.follow_detached(event),
@@ -670,6 +689,37 @@ impl Following {
         let mut ended = self.shell_ended(&shell, Some(code.unwrap_or(1)));
         ended.push(event);
         ended
+    }
+}
+
+/// The subagent a call starts, and whether the caller waits for it, when
+/// `event` announces such a call.
+fn started_subagent(event: &Event) -> Option<(String, bool)> {
+    match event {
+        Event::Update(Update::ToolCall { id, input: Some(input), .. }) if input.get("agent_type").is_some() => {
+            Some((id.clone(), input.get("mode").and_then(Value::as_str) != Some("background")))
+        }
+        _ => None,
+    }
+}
+
+/// The call `event` says ended, and how.
+fn ended_call(event: &Event) -> Option<(String, String)> {
+    match event {
+        Event::Update(Update::ToolUpdate { id, status: Some(status), task: None, .. })
+            if matches!(status.as_str(), "completed" | "failed") =>
+        {
+            Some((id.clone(), status.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// `event`, inside the call `call` when there is one.
+fn inside(call: Option<&str>, event: Event) -> Event {
+    match call {
+        Some(call) => within(call, event),
+        None => event,
     }
 }
 
@@ -1015,6 +1065,48 @@ mod tests {
         assert_eq!(task_news(&following.told(woken)[0]), Some(("toolu_alpha", "subagent", "running")));
         let unknown = told(json!({"type": "subagent.started", "agentId": "x", "data": {"toolCallId": "toolu_nested"}}));
         assert!(following.told(unknown).is_empty(), "a call Silt never saw start a subagent");
+    }
+
+    /// Copilot (1.0.126) running a subagent that runs one of its own, as
+    /// recorded: the nested one's call is tagged with its parent's id, and
+    /// its own work and words with its own.
+    #[test]
+    fn a_subagent_s_own_subagent_is_kept_inside_the_call_that_started_it() {
+        let mut following = Following::default();
+        let update = |json: Value| event_of(serde_json::from_value(json).expect("an update")).expect("an event");
+        let told = |json: Value| crate::copilot::session_event(&json).expect("an event followed");
+        let (agent, call) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "toolu_parent", "title": "Build", "kind": "other", "status": "pending", "rawInput": {"agent_type": "general-purpose", "mode": "background", "prompt": "Build it"}}),
+        );
+        following.follow(agent, call);
+        let started = told(json!({"type": "subagent.started", "agentId": "f1c6", "data": {"toolCallId": "toolu_parent"}}));
+        assert!(following.told(started).is_empty());
+        let (agent, nested) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "toolu_nested", "title": "Review", "kind": "other", "status": "pending", "rawInput": {"agent_type": "code-review", "mode": "sync", "prompt": "Review it"}, "_meta": {"github.com/copilot": {"agentId": "f1c6"}}}),
+        );
+        let opened = following.follow(agent, nested);
+        assert!(matches!(&opened[0], Event::Update(Update::Within { parent, .. }) if parent == "toolu_parent"));
+        assert!(matches!(&opened[1], Event::Update(Update::Within { parent, update }) if parent == "toolu_parent"
+                && task_news(&Event::Update((**update).clone())) == Some(("toolu_nested", "subagent", "running"))));
+        let started = told(json!({"type": "subagent.started", "agentId": "ed7f", "data": {"toolCallId": "toolu_nested"}}));
+        assert!(following.told(started).is_empty());
+        let (agent, found) = update(
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "I found two issues."}, "_meta": {"github.com/copilot": {"agentId": "ed7f"}}}),
+        );
+        assert!(
+            matches!(&following.follow(agent, found)[..], [Event::Update(Update::Within { parent, .. })] if parent == "toolu_nested"),
+            "not the agent's own words"
+        );
+        let (agent, own) =
+            update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Waiting."}}));
+        assert!(
+            matches!(&following.follow(agent, own)[..], [Event::Update(Update::AgentText(_))]),
+            "the agent doesn't wait on a subagent's subagent"
+        );
+        let completed = told(json!({"type": "subagent.completed", "agentId": "ed7f", "data": {"toolCallId": "toolu_nested"}}));
+        let ended = following.told(completed);
+        assert!(matches!(&ended[..], [Event::Update(Update::Within { parent, update })] if parent == "toolu_parent"
+                && task_news(&Event::Update((**update).clone())) == Some(("toolu_nested", "subagent", "completed"))));
     }
 
     /// Copilot (1.0.126) waiting on a subagent, as recorded: its event says
