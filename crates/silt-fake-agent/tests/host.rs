@@ -548,3 +548,34 @@ async fn copilot_s_detached_shell_ends_when_its_event_says_so() {
     );
     agent.send(Command::Stop);
 }
+
+#[tokio::test]
+async fn the_agent_calls_the_named_mcp_server() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut start_options = options(dir.path(), Vec::new());
+    start_options.servers.push((
+        "recorder".into(),
+        silt_acp::McpStart { command: env!("CARGO_BIN_EXE_silt-fake-mcp").into(), args: Vec::new(), env: Vec::new() },
+    ));
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let agent = start(start_options, sender);
+    assert!(matches!(next(&mut events).await, Event::Ready { .. }));
+    for (request, expected) in [
+        (r#"Call MCP recorder peek {"path":"src/main.rs"}"#, "read src/main.rs: yes"),
+        ("Call MCP missing peek {}", "the session has no missing MCP server"),
+    ] {
+        assert!(agent.send(prompt(request)));
+        let mut answer = String::new();
+        loop {
+            match next(&mut events).await {
+                Event::Permission(permission) => {
+                    agent.send(Command::Answer { id: permission.id, option: Some("allow".into()) });
+                }
+                Event::Update(Update::AgentText(text)) => answer.push_str(&text),
+                Event::TurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(answer.contains(expected), "{answer}");
+    }
+}

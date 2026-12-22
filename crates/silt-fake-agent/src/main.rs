@@ -13,7 +13,7 @@
 //! optional box for an answer of one's own, and none required. A prompt saying `Ponder` makes it think for a while between its
 //! edit and a read, `Ponder long` for half a minute. A prompt saying `Later` makes it say more once the prompt was
 //! answered, as an agent going on by itself, without saying it works or
-//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Port <n>` asks to reach a port with Ports' tool, `Ask local servers` asks for local servers, and `Connect <n>` says whether it reaches localhost:<n>. `Cloud task: <task>` starts a cloud session with `silt_cloud`, and `Cloud follow-up <call>: <text>` follows one up with `silt_cloud_send`. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Propose server <name> <url>` proposes an MCP server with `silt_mcp_add`, `List servers` names the MCP servers its session has, and `Use tool <name>` makes a call of that name. `Detached` makes it leave a shell running and read
+//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Port <n>` asks to reach a port with Ports' tool, `Ask local servers` asks for local servers, and `Connect <n>` says whether it reaches localhost:<n>. `Cloud task: <task>` starts a cloud session with `silt_cloud`, and `Cloud follow-up <call>: <text>` follows one up with `silt_cloud_send`. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Propose server <name> <url>` proposes an MCP server with `silt_mcp_add`, `List servers` names the MCP servers its session has, `Use tool <name>` reports a tool call, and `Call MCP <server> <tool> <json>` invokes a named server. `Detached` makes it leave a shell running and read
 //! it once the turn is over, as Copilot does (once `FAKE_GO_ON_WHEN`'s file is there, when set); `Forgotten` leaves a real process,
 //! `silt-fake-agent keep-running <cwd>`, in one it never reads. With `FAKE_ACP_CRASH` set it dies on a prompt; with
 //! `FAKE_ACP_HANG` it never answers at all, as an agent stuck starting.
@@ -589,6 +589,19 @@ async fn agent() -> Result<()> {
                         notify(&worker, &session, SessionUpdate::ToolCall(used))?;
                         let done = ToolCallUpdateFields::new().status(ToolCallStatus::Completed).raw_output(serde_json::json!("used"));
                         notify(&worker, &session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("used-1", done)))?;
+                    }
+                    if let Some((_, request)) = newest(&prompt).split_once("Call MCP ") {
+                        let servers = state.lock().expect("lock").mcp.get(&session.to_string()).cloned().unwrap_or_default();
+                        let place = cwd.clone();
+                        let request = request.trim().to_owned();
+                        let answer = tokio::task::spawn_blocking(move || {
+                            let mut parts = request.splitn(3, ' ');
+                            let name = parts.next().unwrap_or_default();
+                            let tool = parts.next().ok_or("missing MCP tool")?;
+                            let arguments = serde_json::from_str(parts.next().unwrap_or("{}")).map_err(|error| error.to_string())?;
+                            mcp::call_named(&servers, name, &place, tool, arguments)
+                        }).await.unwrap_or_else(|error| Err(error.to_string()));
+                        reply = answer.unwrap_or_else(|error| format!("MCP call failed: {error}"));
                     }
                     if newest(&prompt).contains("List servers") {
                         // The MCP servers its session was given (ADR 0224).
