@@ -2,6 +2,20 @@
 
 Use `silt-client` from a trusted process under the daemon user's account. Supply an explicit socket or Silt data directory in services and tests. The default endpoint follows Silt's platform discovery. Connecting never starts a daemon. The standalone [observer](examples/inspect/src/main.rs) subscribes before taking its first snapshot.
 
+## Release requirements
+
+| Priority | Requirement | Acceptance criterion |
+| --- | --- | --- |
+| Critical | Durable, idempotent operation receipts | Drop the reply to a create or prompt and reconnect with the same operation ID. Identical input may recover the receipt but must never create a second thread or deliver a second repair. Conflicting input must be rejected. An unfinished reservation may remain unknown after a crash. |
+| Critical | Dispatch binding before the first tool call | Even when the prompt receipt is delayed, the first MCP call that can act on an assignment must carry authenticated context matching the persisted workspace, thread, public run and dispatch IDs. The receiver must hold or reject a call it cannot verify. |
+| High | Explicit delivery outcomes | Distinguish known acceptance, rejection before acceptance and unknown delivery. Only a confirmed pre-delivery refusal that permits an alternative under workspace policy is eligible for provider fallback. An owner wait, operation conflict or unknown outcome requires reconciliation or owner action. |
+| High | Event stream recovery | Disconnect the observer, change thread state and reconnect. The scheduler must resubscribe before reading a fresh authoritative snapshot and recover the change even if its event was lost. Duplicate events must be harmless. |
+| Medium | Separate provider allowance, token usage and context occupancy | A consumer can read provider windows for the thread’s sign-in, cumulative thread and family accounting, and current context occupancy and capacity independently. Missing context stays unknown, and unpriced tokens remain visible. |
+
+The SDK uses the existing same-user daemon socket. MCP caller authentication and disclosure are independently reviewable. The joint acceptance test must exercise a real first tool call while the SDK reply is withheld. The SDK's lost-reply test verifies receipt recovery and live dispatch lookup. First-call ordering still needs the MCP integration test.
+
+## Connect from Rust
+
 In an external Cargo project, set the dependency to the repository and the full commit containing the SDK. Replace the revision placeholder with the tested SHA.
 
 ```toml
