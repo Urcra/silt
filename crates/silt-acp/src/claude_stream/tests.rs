@@ -85,7 +85,7 @@ fn a_session_offers_the_adapter_s_modes_and_settings_and_changes_them_over_contr
     assert_eq!(models, ["default", "opus", "fable", "sonnet", "haiku"]);
     let Some(Event::Commands(commands)) = ready.get(2) else { panic!("commands: {ready:?}") };
     let names: Vec<&str> = commands.iter().map(|command| command.name.as_str()).collect();
-    assert_eq!(names, ["compact", "engineering:code-review", "context"], "terminal-bound ones are left out");
+    assert_eq!(names, ["compact", "engineering:code-review", "context", "mcp"], "`clear` is left out, as the adapter does");
 
     let asked = sent(&session.command(Command::SetMode("plan".into())));
     assert_eq!(asked[0]["request"], json!({"subtype": "set_permission_mode", "mode": "plan"}));
@@ -102,6 +102,54 @@ fn a_session_offers_the_adapter_s_modes_and_settings_and_changes_them_over_contr
     assert_eq!(asked[0]["request"], json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": null}}));
     let refused = events(session.command(Command::SetSetting { id: "model".into(), value: "gpt".into() }));
     assert!(matches!(&refused[..], [Event::Refused(_)]));
+}
+
+/// A custom command, `/compact` and `/context`, run one after another, as
+/// Claude Code runs them over stream-json: each is Claude Code's to run.
+#[test]
+fn slash_commands_run_as_claude_code_s_own() {
+    let mut session = session();
+    // Its `init` says which commands work only in its own terminal.
+    let init = json!({"type": "system", "subtype": "init", "terminal_slash_commands": ["context"]});
+    let listed = events(session.read(&init));
+    let Some(Event::Commands(commands)) = listed.last() else { panic!("listed again: {listed:?}") };
+    let names: Vec<&str> = commands.iter().map(|command| command.name.as_str()).collect();
+    assert_eq!(names, ["compact", "engineering:code-review", "mcp"]);
+
+    let mcp = sent(&prompt(&mut session, "/mcp:silt:design-system tokens"));
+    assert_eq!(
+        mcp[0]["message"]["content"][0]["text"], "/silt:design-system (MCP) tokens",
+        "an MCP prompt by the name Claude Code gives it"
+    );
+    let sent = sent(&prompt(&mut session, "/hello Ada"));
+    assert_eq!(sent[0]["message"]["content"][0]["text"], "/hello Ada", "Claude Code runs it, not Silt");
+
+    let said = read_all(&mut session, include_str!("fixtures/slash.jsonl"));
+    let text: String = updates(&said)
+        .into_iter()
+        .filter_map(|update| match update {
+            Update::AgentText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text, "HELLO Ada## Context Usage\n\n**Model:** claude-haiku-5-5  \n**Tokens:** 27.1k / 1m (3%)",
+        "the command's answer and /context's output, not the compaction's summary"
+    );
+    let ended = said.iter().filter(|event| matches!(event, Event::TurnEnded { reason: StopReason::EndTurn })).count();
+    assert_eq!(ended, 3);
+    let contexts: Vec<u64> = said
+        .iter()
+        .filter_map(|event| match event {
+            Event::Context { used, .. } => Some(*used),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        contexts,
+        [32_557, 10_068, 10_068, 10_068],
+        "/hello's turn, the compaction's and its turn's, then /context's, whose synthetic message used none"
+    );
 }
 
 #[test]
