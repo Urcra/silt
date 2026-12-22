@@ -82,7 +82,7 @@ function useWorkspaces(): {
   groups: Group[]
   waiting: (shown: Workspace) => number
   current: Choice
-  servers: { url: string; user: string; sync_error: string | null }[]
+  servers: { url: string; user: string; sync_error: string | null; paused_ms: number | null }[]
 } {
   const now = useNow()
   const workspace = useWorkspace()
@@ -93,6 +93,8 @@ function useWorkspaces(): {
       queryKey: [...keys.org, 'of', server.url],
       queryFn: () => api.org(server.url),
       retry: false,
+      // A paused server is asked nothing (ADR 0237).
+      enabled: server.paused_ms == null,
     })),
   })
   const threads = useQuery({ queryKey: keys.threads, queryFn: api.threads })
@@ -349,8 +351,8 @@ export function WorkspaceSwitcher() {
                       <span className="truncate font-mono text-2xs text-fg-2">on {serverName(server.url)}</span>
                     </span>
                     <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs text-fg-2">
-                      <Dot tone={server.sync_error ? 'danger' : 'ok'} />
-                      {server.sync_error ? 'offline' : 'synced'}
+                      <Dot tone={server.paused_ms != null ? 'idle' : server.sync_error ? 'danger' : 'ok'} />
+                      {server.paused_ms != null ? 'paused' : server.sync_error ? 'offline' : 'synced'}
                     </span>
                   </div>
                 ))}

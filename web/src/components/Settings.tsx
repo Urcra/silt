@@ -3,10 +3,12 @@ import { Link, useParams } from '@tanstack/react-router'
 import { type ReactNode, useState } from 'react'
 import { DEFAULT_PRESETS } from '../agentState'
 import { PermissionChip } from './AgentPickers'
-import { api, type ChatSettings } from '../api'
+import { api, type ChatSettings, type SignIn, type Workspace } from '../api'
 import { keys, message } from '../query'
+import { agoWithSuffix } from '../time'
+import { useNow } from '../now'
 import { hosted, serverName } from '../served'
-import { Button, Dot, EmptyState, Input, cx, toast } from '../ui'
+import { Button, Dot, EmptyState, Input, Tag, cx, toast } from '../ui'
 import { Devices } from './Devices'
 import { inDesktop } from '../desktop'
 import { MachinesSettings } from './Machines'
@@ -95,6 +97,7 @@ function useGroups(): typeof GROUPS {
 /** The servers this machine syncs with, and how to add one (ADR 0032). */
 function Sync() {
   const status = useQuery({ queryKey: keys.status, queryFn: api.status, enabled: !hosted() })
+  const workspaces = useQuery({ queryKey: keys.workspaces, queryFn: api.workspaces, enabled: !hosted() })
   const servers = status.data?.servers ?? []
   return (
     <section aria-label="Sync" className="flex flex-col gap-3">
@@ -108,26 +111,91 @@ function Sync() {
       {servers.length > 0 && (
         <ul className="overflow-hidden rounded-md border border-line bg-elevated">
           {servers.map((server) => (
-            <li
+            <ServerRow
               key={server.url}
-              className="flex flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-3 text-sm last:border-b-0"
-            >
-              <Dot tone={status.data?.sync_error ? 'danger' : 'ok'} />
-              <span className="font-medium">{serverName(server.url)}</span>
-              <span className="font-mono text-2xs text-fg-2">
-                {server.name} · signed in as {server.user}
-              </span>
-            </li>
+              server={server}
+              bound={(workspaces.data?.workspaces ?? [])
+                .map((shown) => shown.workspace)
+                .filter((workspace) => workspace.server?.url === server.url)}
+            />
           ))}
         </ul>
       )}
-      {status.data?.sync_error && <p className="text-xs text-danger">{status.data.sync_error}</p>}
       <p className="text-xs text-fg-2">
         Another server: <code className="font-mono">silt auth login --server &lt;url&gt;</code>. Threads kept only on this machine
-        go to a server with <code className="font-mono">silt send</code>.
+        go to a server with <code className="font-mono">silt send</code>. A paused server keeps your sign-in;{' '}
+        <code className="font-mono">silt auth pause</code> and <code className="font-mono">silt auth resume</code> do the same in
+        a terminal.
       </p>
     </section>
   )
+}
+
+/** One server signed in to: how its sync goes, and Pause or Resume (ADR 0237). */
+function ServerRow({ server, bound }: { server: SignIn; bound: Workspace[] }) {
+  const queries = useQueryClient()
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState<string>()
+  const now = useNow()
+  const paused = server.paused_ms != null
+  const toggle = () => {
+    setBusy(true)
+    setFailed(undefined)
+    api.pauseServer(server.url, !paused).then(
+      () => {
+        setBusy(false)
+        void queries.invalidateQueries({ queryKey: keys.status })
+        void queries.invalidateQueries({ queryKey: keys.threads })
+      },
+      (failure: unknown) => {
+        setBusy(false)
+        setFailed(`Couldn't ${paused ? 'resume' : 'pause'} it: ${message(failure)}`)
+      },
+    )
+  }
+  const org = bound.find((workspace) => workspace.org)
+  const threads = server.threads === 1 ? 'Its thread keeps' : `Its ${server.threads} threads keep`
+  const why = failed
+    ? failed
+    : paused
+      ? `Silt sends it nothing and asks it nothing. ${server.threads > 0 ? `${threads} recording here and catch up` : 'Threads keep recording here and sync'} when you resume.${org ? ` ${org.name}'s rules still apply.` : ''}`
+      : server.sync_error
+        ? `${sentence(server.sync_error)}. Pause it to stop trying until that's fixed.`
+        : null
+  const failing = Boolean(failed || (!paused && server.sync_error))
+  return (
+    <li className="flex flex-col gap-1.5 border-b border-line-subtle px-4 py-3 text-sm last:border-b-0">
+      <div className="flex flex-wrap items-center gap-2">
+        <Dot tone={paused ? 'idle' : server.sync_error ? 'danger' : 'ok'} />
+        <span className="font-medium">{serverName(server.url)}</span>
+        <span className="font-mono text-2xs text-fg-2">
+          {[server.name, `signed in as ${server.user}`, ...bound.map((workspace) => workspace.name)].join(' · ')}
+        </span>
+        {paused && <Tag>paused</Tag>}
+        <span className="ml-auto flex items-center gap-2">
+          <span className={cx('text-xs', !paused && server.sync_error ? 'text-danger' : 'text-fg-2')}>
+            {paused ? `paused ${agoWithSuffix(server.paused_ms!, now)}` : server.sync_error ? "can't sync" : 'syncing'}
+          </span>
+          <Button
+            size="sm"
+            variant={paused ? 'primary' : 'secondary'}
+            icon={paused ? 'play' : 'pause'}
+            disabled={busy}
+            aria-label={`${paused ? 'Resume' : 'Pause'} ${serverName(server.url)}`}
+            onClick={toggle}
+          >
+            {busy ? (paused ? 'Resuming…' : 'Pausing…') : paused ? 'Resume' : 'Pause'}
+          </Button>
+        </span>
+      </div>
+      {why && <p className={cx('pl-4 text-xs', failing ? 'text-danger' : 'text-fg-2')}>{why}</p>}
+    </li>
+  )
+}
+
+/** An error as the daemon says it, as a sentence's start. */
+function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
 /** Where this machine keeps chats' folders, and what a new chat may do without asking (ADR 0059). */

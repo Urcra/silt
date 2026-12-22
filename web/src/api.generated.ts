@@ -1255,7 +1255,16 @@ export type SignIn = { url: string, user: string, device: string,
 /**
  * This device's name there.
  */
-name: string, sync_error: string | null, };
+name: string, sync_error: string | null, 
+/**
+ * When the person paused it, if they did: nothing goes to it or comes
+ * from it until they resume it (ADR 0237).
+ */
+paused_ms: number | null, 
+/**
+ * The threads here that sync with it.
+ */
+threads: number, };
 
 export type DeviceAgent = { thread: string, title: string | null, agent: string, 
 /**

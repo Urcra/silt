@@ -352,6 +352,13 @@ pub struct SignIn {
     pub name: String,
     #[serde(default)]
     pub sync_error: Option<String>,
+    /// When the person paused it, if they did: nothing goes to it or comes
+    /// from it until they resume it (ADR 0237).
+    #[serde(default)]
+    pub paused_ms: Option<i64>,
+    /// The threads here that sync with it.
+    #[serde(default)]
+    pub threads: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

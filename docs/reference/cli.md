@@ -246,6 +246,18 @@ Sign this machine out of a server
 
 - `--server <SERVER>`: The server to sign out of; defaults to the first signed in to
 
+### `silt auth pause`
+
+Stop syncing with a server until it's resumed, keeping the sign-in: its threads keep recording here and catch up once it's resumed
+
+- `--server <SERVER>`: The server to pause; defaults to the first signed in to
+
+### `silt auth resume`
+
+Sync with a paused server again
+
+- `--server <SERVER>`: The server to resume; defaults to the first signed in to
+
 ### `silt auth status`
 
 Show which servers this machine syncs with

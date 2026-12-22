@@ -32,7 +32,7 @@ const START_TRIES: u32 = 3;
 /// Writes of the state while output streams, at most this often.
 const WRITE_EVERY: Duration = Duration::from_millis(250);
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 

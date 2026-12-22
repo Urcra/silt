@@ -88,6 +88,39 @@ fn each_thread_syncs_with_its_own_server_only() {
     assert_eq!(servers(&asked), [world.oss.url.clone()].into(), "one server, when named");
 }
 
+/// A paused server hears nothing from this machine, which keeps its
+/// sign-in, and catches up once it's resumed (ADR 0237).
+#[test]
+fn a_paused_server_gets_nothing_until_it_is_resumed() {
+    let world = world();
+    let laptop = &world.laptop;
+    let before = record(laptop);
+    assert!(eventually(|| threads(&world.work_peer).contains(&before)), "the work server has the thread");
+
+    laptop.silt(&["auth", "pause", "--server", &world.work.url]);
+    let status = laptop.stdout(&["auth", "status"]);
+    assert!(status.contains(&format!("paused {} as", world.work.url)), "{status}");
+    let during = record(laptop);
+    let shown = laptop.web("GET", "/api/status", None);
+    let work = shown["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|server| server["url"] == world.work.url.as_str())
+        .expect("the paused server is still listed")
+        .clone();
+    assert!(work["paused_ms"].is_i64(), "{work}");
+    assert!(work["threads"].as_u64().is_some_and(|threads| threads >= 2), "both threads, and its memory: {work}");
+
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!threads(&world.work_peer).contains(&during), "the paused server never heard of it");
+    assert!(!threads(&world.oss_peer).contains(&during), "nor did it go to the other server instead");
+
+    laptop.web("POST", "/api/servers/pause", Some(serde_json::json!({"server": world.work.url, "paused": false})));
+    assert!(eventually(|| threads(&world.work_peer).contains(&during)), "it catches up once resumed");
+    assert!(!laptop.stdout(&["auth", "status"]).contains("paused "), "and is synced with again");
+}
+
 /// Stops the daemon `silt auth` started in this `SILT_HOME` when the test
 /// ends, passed or failed, before its folder is removed.
 struct StopsDaemon(std::path::PathBuf);

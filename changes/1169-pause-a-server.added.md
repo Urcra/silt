@@ -1,0 +1,1 @@
+- Pause a server without signing out of it, under Settings › Devices and sync or with `silt auth pause` and `silt auth resume` ([Pausing a server](docs/guide/servers.md#pausing-a-server)). Silt then sends it nothing and asks it nothing; its threads keep recording on this machine and catch up once it's resumed. Each server there also says how its own sync goes.

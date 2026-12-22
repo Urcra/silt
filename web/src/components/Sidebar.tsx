@@ -879,8 +879,10 @@ function MachineFooter({
   const status = useQuery({ queryKey: keys.status, queryFn: api.status, enabled: !hosted() })
   const running = threads.filter((thread) => !backendOf(thread) && inProgress(thread)).length
   const waiting = threads.filter((thread) => !backendOf(thread) && thread.location === 'here' && needsYou(thread)).length
-  const signIn = status.data?.servers?.[0]
-  const sync = status.data?.sync_error
+  // A paused server isn't failing: it's counted apart (ADR 0237).
+  const live = (status.data?.servers ?? []).filter((server) => server.paused_ms == null)
+  const sync = live.find((server) => server.sync_error)?.sync_error ?? status.data?.sync_error
+  const paused = (status.data?.servers?.length ?? 0) - live.length
   const { backends, current } = useBackends()
   const switching = backends.find((backend) => backend.switching)
   const shownName = backends.find((backend) => backend.id === current)?.label ?? 'This computer'
@@ -898,7 +900,11 @@ function MachineFooter({
       : `${connected} connected · showing ${shownName}`
     : null
   // With no server signed in to, there's no sync to speak of.
-  const said = [sync ? 'Sync failing' : signIn ? 'Synced' : null, running > 0 ? `${running} running` : 'nothing running']
+  const said = [
+    sync ? 'Sync failing' : live.length > 0 ? 'Synced' : null,
+    paused > 0 ? `${paused} paused` : null,
+    running > 0 ? `${running} running` : 'nothing running',
+  ]
     .filter(Boolean)
     .join(' · ')
   return (

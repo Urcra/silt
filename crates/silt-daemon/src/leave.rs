@@ -51,12 +51,14 @@ fn heard(result: &Result<(), RemoteError>) -> bool {
 impl Core {
     /// Leaves the org of `server`, the default server when `None`.
     pub(crate) async fn leave_org(&mut self, server: Option<String>) -> Result<String, CoreError> {
-        let config = match &server {
-            Some(url) => self.remotes.iter().find(|remote| remote.config.url == url.trim_end_matches('/')),
-            None => self.default_remote(),
-        }
-        .map(|remote| remote.config.clone())
-        .ok_or_else(|| CoreError::Invalid("not signed in to that server; `silt auth status` lists them".into()))?;
+        // Leaving needs no pause lifted: the server hears of it once it's reached.
+        let url = server.as_deref().map(|url| url.trim_end_matches('/')).or(self.default_server.as_deref());
+        let config = url
+            .and_then(|url| {
+                self.remotes.iter().map(|remote| &remote.config).find(|config| config.url == url).or_else(|| self.paused_at(url))
+            })
+            .cloned()
+            .ok_or_else(|| CoreError::Invalid("not signed in to that server; `silt auth status` lists them".into()))?;
         let left_ms = now_ms();
         let name = self.workspaces().org_workspace(&config.url).map(|workspace| workspace.name.clone());
         let mut leaves = pending(&self.data_dir);
@@ -83,7 +85,7 @@ impl Core {
             }
         }
         remote::forget_sign_in(&self.data_dir, server).map_err(|error| CoreError::Invalid(error.to_string()))?;
-        self.remotes.retain(|remote| remote.config.url != server);
+        self.load_servers();
         self.org_syncs.remove(server);
         self.last_listings.remove(server);
         self.listed_versions.remove(server);
