@@ -1057,7 +1057,7 @@ impl Core {
             copy_chat_files(&from, &checkout.join(to))?;
         }
         let primer = continues.and_then(|chat| {
-            self.primer(chat).map(|transcript| {
+            self.primer(chat, &info.id).map(|transcript| {
                 format!("This thread continues chat {} in this project. The chat so far:\n\n{transcript}", chat.short())
             })
         });
@@ -2743,7 +2743,7 @@ impl Core {
         let primer = if self.asks.asked_in(thread).is_some() || self.research.is_isolated_thread(thread) {
             None
         } else {
-            self.primer(thread)
+            self.primer(thread, &agent_id)
         };
         let id = uuid::Uuid::now_v7().simple().to_string();
         self.register_session(NewSession {

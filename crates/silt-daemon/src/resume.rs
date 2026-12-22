@@ -448,12 +448,13 @@ impl Core {
         Ok(())
     }
 
-    /// The thread's conversation so far, rendered for a new session to
-    /// start from, if it has one.
-    pub(crate) fn primer(&self, thread: ThreadId) -> Option<String> {
+    /// The thread's conversation so far, rendered for a new session of
+    /// `agent` to start from, if it has one.
+    pub(crate) fn primer(&self, thread: ThreadId, agent: &str) -> Option<String> {
         let family = self.families.get(&self.threads.get(&thread)?.family)?;
         let entries = conversation(&kept_history(family, thread));
-        (!entries.is_empty()).then(|| render_transcript(&entries, &thread.to_string(), "an earlier agent", PRIMED_BUDGET))
+        let budget = if agent == silt_acp::registry::LOCAL_AGENT { PRIMED_BUDGET } else { ACP_PRIMED_BUDGET };
+        (!entries.is_empty()).then(|| render_transcript(&entries, &thread.to_string(), "an earlier agent", budget))
     }
 
     /// Pulls everything the server has for the family that this machine
@@ -1121,6 +1122,13 @@ pub(crate) struct Restored {
 /// The prompt is one command-line argument, which Linux caps at 128 KiB, and
 /// a character takes up to four bytes.
 const PRIMED_BUDGET: usize = 24_000;
+
+/// Longest rendered transcript an ACP agent's first prompt carries, in
+/// characters, about 25k tokens: a prompt over ACP isn't a command-line
+/// argument, and an agent given only the end of a long run goes on to read
+/// the rest one page at a time. Silt's own `local` agent keeps
+/// [`PRIMED_BUDGET`], as its model's context may be small.
+const ACP_PRIMED_BUDGET: usize = 96_000;
 
 /// The thread's history a resumed session continues: neither upstream
 /// progress nor the turns a revert rewound.
