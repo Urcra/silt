@@ -1075,6 +1075,9 @@ export const api = {
   interruptTurn: (id: string) => request<string>('POST', `${thread(id)}/agent/interrupt`),
   /** Ends a command the agent left running in the background, by the call that started it. */
   stopTask: (id: string, call: string) => request<string>('POST', `${thread(id)}/agent/tasks/${encodeURIComponent(call)}/stop`),
+  /** Stops counting a subagent or a command left in the background as running, by the call that started it; stops nothing. */
+  ignoreTask: (id: string, call: string) =>
+    request<string>('POST', `${thread(id)}/agent/tasks/${encodeURIComponent(call)}/ignore`),
   answer: (id: string, permission: number, option: string | null) =>
     request<string>('POST', `${thread(id)}/agent/answer`, {
       id: permission,

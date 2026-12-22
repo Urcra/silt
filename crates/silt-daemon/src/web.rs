@@ -425,6 +425,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/threads/{id}/agent/cancel", post(agent_cancel))
         .route("/api/threads/{id}/agent/interrupt", post(agent_interrupt))
         .route("/api/threads/{id}/agent/tasks/{call}/stop", post(agent_stop_task))
+        .route("/api/threads/{id}/agent/tasks/{call}/ignore", post(agent_ignore_task))
         .route("/api/threads/{id}/agent/answer", post(agent_answer))
         .route("/api/threads/{id}/agent/reply", post(agent_reply))
         .route("/api/threads/{id}/agent/escalation", post(agent_escalation))
@@ -3420,6 +3421,10 @@ async fn agent_interrupt(State(web): State<Web>, Path(thread): Path<String>) -> 
 
 async fn agent_stop_task(State(web): State<Web>, Path((thread, call)): Path<(String, String)>) -> HttpResponse {
     ask(&web, Request::AcpStopTask { thread, call }).await
+}
+
+async fn agent_ignore_task(State(web): State<Web>, Path((thread, call)): Path<(String, String)>) -> HttpResponse {
+    ask(&web, Request::AcpIgnoreTask { thread, call }).await
 }
 
 #[derive(Deserialize)]

@@ -2042,6 +2042,7 @@ function ThreadFileLinks({
 const NO_PEOPLE: Presence[] = []
 const NO_TURNS: TurnInfo[] = []
 const NO_PLAN_CALLS: ReadonlySet<string> = new Set()
+const NO_CALLS: ReadonlySet<string> = new Set()
 const NO_COMMENTS: CommentView[] = []
 
 /** The thread's tasks, the same object until the entries they're read from change: those held, after the news of tasks
@@ -2534,12 +2535,33 @@ function ThreadBody({
   )
   // The background commands Stop ends: only while the agent that started them runs here.
   const stoppableCalls = agent?.stoppable
+  // Ignoring is recorded by the daemon of the machine that has the thread, whether its agent runs or not.
+  const ignores = !hosted() && summary?.location === 'here' && !summary.machine
+  const [ignoring, setIgnoring] = useState<{ thread: string; calls: ReadonlySet<string> }>({ thread, calls: new Set() })
+  const ignoringCalls = ignoring.thread === thread ? ignoring.calls : NO_CALLS
   const stoppable = useMemo<Stoppable>(
     () => ({
       calls: new Set(stoppableCalls ?? []),
       stop: (call) => void api.stopTask(thread, call).catch((failure: unknown) => toast(message(failure), 'danger')),
+      ignore: ignores
+        ? (call) => {
+            const asked = (change: (calls: Set<string>) => void) =>
+              setIgnoring((now) => {
+                const calls = new Set(now.thread === thread ? now.calls : [])
+                change(calls)
+                return { thread, calls }
+              })
+            asked((calls) => calls.add(call))
+            // Until the history says it's ignored, it reads as being ignored: the request answers before that comes.
+            void api.ignoreTask(thread, call).catch((failure: unknown) => {
+              asked((calls) => calls.delete(call))
+              toast(`Couldn't ignore it: ${message(failure)}`, 'danger')
+            })
+          }
+        : null,
+      ignoring: ignoringCalls,
     }),
-    [stoppableCalls, thread],
+    [stoppableCalls, thread, ignores, ignoringCalls],
   )
   // A running task's line names it as its card does.
   const calls = useMemo(() => callsById(entries), [entries])

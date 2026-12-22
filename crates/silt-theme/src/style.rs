@@ -58,6 +58,7 @@ pub const ICON_NAMES: &[&str] = &[
     "link",
     "comment",
     "eye",
+    "eyeOff",
     "revert",
     "selector",
     "settings",
