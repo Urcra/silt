@@ -80,6 +80,25 @@ pub(crate) fn needed(error: &impl serde::Serialize) -> bool {
     serde_json::to_value(error).ok().and_then(|error| error.get("code")?.as_i64()) == Some(AUTH_REQUIRED)
 }
 
+/// How Claude Code's CLI at `program` signs in, run in a terminal, for a
+/// session Silt drives directly (ADR 0236): the ways its adapter offers.
+pub(crate) fn claude_cli(program: &str) -> Vec<SignInMethod> {
+    let login = |id: &str, name: &str, description: &str, flag: &str| SignInMethod {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: Some(description.to_owned()),
+        how: SignInHow::Program {
+            program: program.to_owned(),
+            args: ["auth", "login", flag].map(str::to_owned).to_vec(),
+            env: Vec::new(),
+        },
+    };
+    vec![
+        login("claude-ai-login", "Claude Subscription", "Use Claude subscription", "--claudeai"),
+        login("console-login", "Anthropic Console", "Use Anthropic Console (API usage billing)", "--console"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

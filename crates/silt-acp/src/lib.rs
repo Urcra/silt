@@ -30,22 +30,31 @@ pub const CLAUDE_TOOLS_OFF: &[&str] = &["Artifact", "ArtifactData", "ArtifactCom
 /// `instructions` to Claude Code's own prompt. `start.deny_read` goes in
 /// as deny rules for its tools, and for its own sandbox when that runs.
 fn session_meta(start: &Start) -> serde_json::Map<String, serde_json::Value> {
-    let (memory, instructions) = (start.memory.as_deref(), start.instructions.as_deref());
     let mut meta = serde_json::json!({"claudeCode": {"options": {"disallowedTools": CLAUDE_TOOLS_OFF}}});
-    if let Some(memory) = memory {
-        meta["claudeCode"]["options"]["settings"]["autoMemoryDirectory"] = serde_json::json!(memory.to_string_lossy());
+    if let Some(settings) = claude_settings(start) {
+        meta["claudeCode"]["options"]["settings"] = settings;
+    }
+    if let Some(instructions) = &start.instructions {
+        meta["systemPrompt"] = serde_json::json!({"append": instructions});
+    }
+    meta.as_object().cloned().unwrap_or_default()
+}
+
+/// Claude Code's flag settings for a session Silt starts, if it needs any:
+/// where it keeps its memory, and `start.deny_read` as deny rules for its
+/// tools and its own sandbox.
+fn claude_settings(start: &Start) -> Option<serde_json::Value> {
+    let mut settings = serde_json::json!({});
+    if let Some(memory) = &start.memory {
+        settings["autoMemoryDirectory"] = serde_json::json!(memory.to_string_lossy());
     }
     if !start.deny_read.is_empty() {
         let paths: Vec<String> = start.deny_read.iter().map(|path| path.to_string_lossy().replace('\\', "/")).collect();
         let rules: Vec<String> = paths.iter().flat_map(|path| ["Read", "Edit"].map(|tool| format!("{tool}(/{path})"))).collect();
-        let settings = &mut meta["claudeCode"]["options"]["settings"];
         settings["permissions"]["deny"] = serde_json::json!(rules);
         settings["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(paths);
     }
-    if let Some(instructions) = instructions {
-        meta["systemPrompt"] = serde_json::json!({"append": instructions});
-    }
-    meta.as_object().cloned().unwrap_or_default()
+    settings.as_object().is_some_and(|settings| !settings.is_empty()).then_some(settings)
 }
 
 pub use host::{

@@ -452,6 +452,10 @@ pub enum HostError {
     /// it can't read, or answered a request with an error.
     #[error("the agent broke off the session: {0}")]
     Driver(String),
+    /// A direct driver's turn failed, in the agent's own words, such as its
+    /// model's API refusing the request.
+    #[error("{0}")]
+    Turn(String),
 }
 
 #[derive(Debug, Clone)]
@@ -548,11 +552,16 @@ pub enum Milestone {
 pub struct AgentHandle {
     commands: mpsc::UnboundedSender<Command>,
     stop: Arc<watch::Sender<bool>>,
-    /// The agent's process, once started.
-    pid: Arc<std::sync::OnceLock<u32>>,
+    /// The agent's process, once started: the one running now, as a direct
+    /// driver may start it again.
+    pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl AgentHandle {
+    fn running(&self) -> Option<u32> {
+        *self.pid.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Whether the agent is still there to take it.
     pub fn send(&self, command: Command) -> bool {
         // Commands are read once the session is ready; a stop is heard
@@ -568,7 +577,7 @@ impl AgentHandle {
     /// oldest. Answers how many processes it ended, none when nothing of the
     /// agent's runs it. It reads the machine's processes, so it blocks.
     pub fn stop_command(&self, command: &str, nth: usize) -> std::io::Result<usize> {
-        let Some(agent) = self.pid.get().copied() else {
+        let Some(agent) = self.running() else {
             return Ok(0);
         };
         let ended = crate::processes::running(&silt_os::processes()?, agent, command, nth);
@@ -583,7 +592,7 @@ impl AgentHandle {
     /// it. Before the agent started, all are taken to run. It reads the
     /// machine's processes, so it blocks.
     pub fn commands_running(&self, commands: &[String]) -> std::io::Result<Vec<bool>> {
-        let Some(agent) = self.pid.get().copied() else {
+        let Some(agent) = self.running() else {
             return Ok(vec![true; commands.len()]);
         };
         let processes = silt_os::processes()?;
@@ -593,7 +602,7 @@ impl AgentHandle {
     /// Ends the agent and everything it started at once, for when nothing
     /// will be left to hear it end, as the daemon exits. It blocks.
     pub fn end_now(&self) {
-        if let Some(agent) = self.pid.get().copied() {
+        if let Some(agent) = self.running() {
             end_tree(agent);
         }
     }
@@ -629,7 +638,7 @@ const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 fn start_within(start: Start, events: mpsc::UnboundedSender<Event>, wait: std::time::Duration) -> AgentHandle {
     let (commands, receiver) = mpsc::unbounded_channel();
     let (stop, stopped) = watch::channel(false);
-    let pid = Arc::new(std::sync::OnceLock::new());
+    let pid = Arc::new(Mutex::new(None));
     let started = pid.clone();
     // Everything goes through one channel, so the end comes after what came before it.
     let (told, mut telling) = mpsc::unbounded_channel();
@@ -712,14 +721,48 @@ type Outgoing = Pin<Box<dyn AsyncWrite + Send>>;
 type Incoming = Pin<Box<dyn AsyncRead + Send>>;
 
 async fn run(
-    start: Start,
+    mut start: Start,
     events: mpsc::UnboundedSender<Event>,
     commands: mpsc::UnboundedReceiver<Command>,
     mut stopped: watch::Receiver<bool>,
-    pid: Arc<std::sync::OnceLock<u32>>,
+    pid: Arc<Mutex<Option<u32>>>,
     mut opened: watch::Receiver<bool>,
     wait: std::time::Duration,
 ) -> Result<(), HostError> {
+    let commands = Arc::new(Mutex::new(Some(commands)));
+    loop {
+        let resuming = start.driver == Driver::ClaudeStreamJson && start.load.is_some();
+        let (result, stderr) =
+            match spawned(start.clone(), events.clone(), commands.clone(), &mut stopped, pid.clone(), &mut opened, wait).await {
+                Ok(ended) => ended,
+                Err(error) => (Err(error), String::new()),
+            };
+        // Claude Code can't resume a session made on another machine, and
+        // says so only by ending: it starts again on a new one, which the
+        // daemon primes as it does any session not loaded.
+        let said = match &result {
+            Err(error) => format!("{error}\n{stderr}"),
+            Ok(()) => stderr,
+        };
+        if resuming && !*stopped.borrow() && crate::claude_stream::not_resumed(&said) {
+            start = crate::claude_stream::fresh(start);
+            continue;
+        }
+        return result;
+    }
+}
+
+/// One run of the agent's process: how its session ended, and the end of
+/// what it wrote to stderr; an error if it didn't start.
+async fn spawned(
+    start: Start,
+    events: mpsc::UnboundedSender<Event>,
+    commands: Arc<Mutex<Option<mpsc::UnboundedReceiver<Command>>>>,
+    stopped: &mut watch::Receiver<bool>,
+    pid: Arc<Mutex<Option<u32>>>,
+    opened: &mut watch::Receiver<bool>,
+    wait: std::time::Duration,
+) -> Result<(Result<(), HostError>, String), HostError> {
     let mut command = tokio::process::Command::new(silt_os::program_in(&start.program, &start.env));
     // Its own process group, so stopping it stops what it started too,
     // such as the agent `npx` runs.
@@ -729,6 +772,14 @@ async fn run(
         // Only what the daemon chose to pass: see `registry::agent_environment`.
         .env_clear()
         .envs(start.env.iter().map(|(key, value)| (key, value)))
+        .envs(
+            match start.driver {
+                Driver::ClaudeStreamJson => &crate::claude_stream::ENV[..],
+                Driver::Acp | Driver::CodexAppServer => &[],
+            }
+            .iter()
+            .copied(),
+        )
         .current_dir(&start.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -737,8 +788,8 @@ async fn run(
         .spawn()
         .map_err(|source| HostError::Spawn { program: start.program.clone(), source })?;
     let group = child.id();
-    if let Some(group) = group {
-        let _ = pid.set(group);
+    if group.is_some() {
+        *pid.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = group;
     }
     let told = events.clone();
     let _ = told.send(Event::Milestone(Milestone::Spawned { pid: group }));
@@ -747,7 +798,7 @@ async fn run(
     let stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let driver = start.driver;
-    let shared = Shared { start, events, commands: Arc::new(Mutex::new(Some(commands))) };
+    let shared = Shared { start, events, commands };
     let session: Pin<Box<dyn std::future::Future<Output = Result<(), HostError>> + Send>> = match driver {
         Driver::Acp => Box::pin(acp(shared, stdin, stdout)),
         Driver::CodexAppServer => Box::pin(crate::codex_app::serve(shared, stdin, stdout)),
@@ -784,8 +835,8 @@ async fn run(
         let _ = tokio::time::timeout(STDERR_DRAINED, passing).await;
     }
     let stderr = tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).text();
-    let _ = told.send(Event::Milestone(Milestone::Ended { exited, stderr }));
-    result
+    let _ = told.send(Event::Milestone(Milestone::Ended { exited, stderr: stderr.clone() }));
+    Ok((result, stderr))
 }
 
 /// The session with an agent that speaks ACP.
