@@ -71,7 +71,14 @@ function Device({ device, lanPhone }: { device: DeviceView; lanPhone?: LanPhone 
             .map((capability) => capability.label.toLowerCase())
             .join(', ') || 'only read',
         ],
-        ['Reaches', 'on this network'],
+        [
+          'Reaches',
+          lanPhone.tailscale_node
+            ? lanPhone.tailscale_user
+              ? `Tailscale (${lanPhone.tailscale_user})`
+              : 'Tailscale'
+            : 'on this network',
+        ],
         ['Notifies', lanPhone.notifies ? 'on' : 'off: open Silt on it and allow notifications'],
         [
           'Last seen',

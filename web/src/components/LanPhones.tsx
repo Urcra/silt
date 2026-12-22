@@ -4,7 +4,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useState } from 'react'
-import { api, type Capabilities, type LanAsk, type LanView } from '../api'
+import { api, type Capabilities, type LanAsk, type LanScope, type LanView } from '../api'
 import { useNow } from '../now'
 import { notificationsAllowed, pushable, subscribeToPush, workerRefused } from '../notifier'
 import { keys, message } from '../query'
@@ -99,22 +99,76 @@ function Steps({ current, skipped = false }: { current: 1 | 2; skipped?: boolean
 }
 
 function Address({ view }: { view: LanView }) {
+  const showLan = view.scope !== 'tailscale'
+  const showTailscale = view.tailscale && view.scope !== 'lan' && view.tailscale.url
+  const rows: [string, ReactNode][] = []
+  if (showTailscale && view.tailscale?.url) {
+    rows.push([
+      'Tailscale',
+      <span key="tailscale" data-volatile>
+        {view.tailscale.url.replace(/^https:\/\//, '')}
+        {view.tailscale.https_ready ? ' · trusted HTTPS' : ''}
+      </span>,
+    ])
+  }
+  if (showLan) {
+    rows.push(['Address', <span key="address" data-volatile>{`${view.host}:${view.port}`}</span>])
+    if (view.addresses.length > 0) {
+      rows.push([
+        'Also at',
+        <span key="also" data-volatile>
+          {view.addresses.map((address) => `${address}:${view.port}`).join(', ')}
+        </span>,
+      ])
+    }
+  }
+  return <KeyValue rows={rows} />
+}
+
+const SCOPES: { id: LanScope; label: string }[] = [
+  { id: 'both', label: 'Wi-Fi & Tailscale' },
+  { id: 'tailscale', label: 'Tailscale only' },
+  { id: 'lan', label: 'Wi-Fi only' },
+]
+
+function TailscaleControls({ view, onChanged }: { view: LanView; onChanged: (view: LanView) => void }) {
+  const ts = view.tailscale
+  if (!ts) return null
+  const configure = (change: { scope?: LanScope; tailscale_auto_allow?: boolean }) =>
+    api.lanConfigure(change).then(onChanged, (failure: unknown) => toast(message(failure), 'danger'))
   return (
-    <KeyValue
-      rows={[
-        ['Address', <span key="address" data-volatile>{`${view.host}:${view.port}`}</span>],
-        ...(view.addresses.length > 0
-          ? ([
-              [
-                'Also at',
-                <span key="also" data-volatile>
-                  {view.addresses.map((address) => `${address}:${view.port}`).join(', ')}
-                </span>,
-              ],
-            ] as [string, ReactNode][])
-          : []),
-      ]}
-    />
+    <div className="flex flex-col gap-2.5 rounded-md border border-line-subtle bg-surface-1 p-3 text-xs">
+      <div className="flex flex-col gap-1.5">
+        <span className="font-mono text-2xs tracking-[0.06em] text-fg-2 uppercase">Reachable over</span>
+        <div role="group" aria-label="network scope" className="flex flex-wrap gap-1.5">
+          {SCOPES.map((option) => (
+            <Chip key={option.id} selected={view.scope === option.id} onClick={() => void configure({ scope: option.id })}>
+              {option.label}
+            </Chip>
+          ))}
+        </div>
+      </div>
+      {view.scope !== 'lan' && (
+        <>
+          <label className="flex items-start gap-2 max-md:min-h-11">
+            <input
+              type="checkbox"
+              checked={view.tailscale_auto_allow}
+              className="mt-0.5 accent-[var(--accent)]"
+              onChange={(event) => void configure({ tailscale_auto_allow: event.target.checked })}
+            />
+            <span className="leading-normal">
+              Auto-allow my Tailscale devices
+              {ts.self_login && <span className="text-fg-2"> ({ts.self_login})</span>}
+              <span className="block text-2xs text-fg-2">
+                Personal devices on your account get default phone access without a code. Revoked devices stay blocked.
+              </span>
+            </span>
+          </label>
+          {!ts.https_ready && ts.cert_hint && <p className="text-2xs leading-normal text-fg-2">{ts.cert_hint}</p>}
+        </>
+      )}
+    </div>
   )
 }
 
@@ -141,6 +195,7 @@ export function AskCard({ ask, onAnswered }: { ask: LanAsk; onAnswered: (view: L
         rows={[
           ['Phone', ask.phone],
           ['From', ask.from],
+          ...(ask.tailscale_user ? ([['Tailscale', ask.tailscale_user]] as [string, ReactNode][]) : []),
           [
             'Code',
             <span key="code" data-volatile>
@@ -326,6 +381,8 @@ function Trust({
   )
 }
 
+type PairTarget = 'tailscale' | 'local' | 'address'
+
 function Pair({
   view,
   without,
@@ -338,20 +395,60 @@ function Pair({
   onChanged: (view: LanView) => void
 }) {
   const now = useNow(1000)
-  const [byAddress, setByAddress] = useState(false)
+  const tsAvailable = Boolean(view.pairing?.tailscale_url && view.pairing?.tailscale_qr_svg)
+  const tsTrusted = Boolean(tsAvailable && view.tailscale?.https_ready)
+  const defaultTarget: PairTarget = tsTrusted || (tsAvailable && view.scope === 'tailscale') ? 'tailscale' : 'local'
+  const [target, setTarget] = useState<PairTarget>(defaultTarget)
   const pairing = view.pairing
   if (!pairing) return <Skeleton className="h-40" />
   const left = Math.max(0, Math.round((Number(pairing.expires_ms) - now) / 1000))
-  const address = byAddress && pairing.address_url && pairing.address_qr_svg
-  const url = address ? pairing.address_url! : pairing.url
+  const effectiveTarget: PairTarget =
+    target === 'tailscale' && !tsAvailable
+      ? 'local'
+      : target === 'address' && !(pairing.address_url && pairing.address_qr_svg)
+        ? 'local'
+        : target
+  const url =
+    effectiveTarget === 'tailscale' ? pairing.tailscale_url! : effectiveTarget === 'address' ? pairing.address_url! : pairing.url
+  const qr =
+    effectiveTarget === 'tailscale'
+      ? pairing.tailscale_qr_svg!
+      : effectiveTarget === 'address'
+        ? pairing.address_qr_svg!
+        : pairing.qr_svg
+  const usingTrustedTailscale = effectiveTarget === 'tailscale' && tsTrusted
+  const byAddress = effectiveTarget === 'address'
   const repair = (capabilities: Capabilities) =>
     api.lanPair(capabilities).then(onChanged, (failure: unknown) => toast(message(failure), 'danger'))
   return (
     <>
       <Address view={view} />
-      <Steps current={2} skipped={without} />
+      {!usingTrustedTailscale && <Steps current={2} skipped={without} />}
+      {tsAvailable && (
+        <div role="group" aria-label="pair over" className="flex flex-wrap gap-1.5">
+          <Chip selected={effectiveTarget === 'tailscale'} onClick={() => setTarget('tailscale')}>
+            Tailscale{tsTrusted ? ' (recommended)' : ''}
+          </Chip>
+          {view.scope !== 'tailscale' && (
+            <Chip selected={effectiveTarget === 'local'} onClick={() => setTarget('local')}>
+              Local Wi-Fi
+            </Chip>
+          )}
+          {view.scope !== 'tailscale' && pairing.address_url && (
+            <Chip selected={effectiveTarget === 'address'} onClick={() => setTarget('address')}>
+              IP address
+            </Chip>
+          )}
+        </div>
+      )}
+      {usingTrustedTailscale && (
+        <p className="text-xs leading-normal text-fg-2">
+          Trusted HTTPS via Tailscale — no certificate to install. Works over local Wi-Fi at home and away, and recognizes this
+          phone across browsers and the Home Screen app.
+        </p>
+      )}
       <div className="flex flex-wrap items-start gap-4">
-        <Qr svg={address ? pairing.address_qr_svg! : pairing.qr_svg} label="QR code to pair a phone" />
+        <Qr svg={qr} label="QR code to pair a phone" />
         <ol className="flex flex-[1_1_180px] list-decimal flex-col gap-1 pl-4 text-xs leading-normal">
           <li>
             Scan with the phone’s camera, or open{' '}
@@ -360,7 +457,7 @@ function Pair({
             </span>{' '}
             and type the code.
           </li>
-          {without && (
+          {without && !usingTrustedTailscale && (
             <li>
               The phone warns that the connection isn’t private. On an iPhone, choose <b className="font-medium">Show Details</b>,
               then <b className="font-medium">visit this website</b>. On Android, choose <b className="font-medium">Advanced</b>,
@@ -382,8 +479,9 @@ function Pair({
             New code
           </Button>
         ) : (
+          !tsAvailable &&
           pairing.address_url && (
-            <Button variant="ghost" size="sm" className="ml-auto" onClick={() => setByAddress(!byAddress)}>
+            <Button variant="ghost" size="sm" className="ml-auto" onClick={() => setTarget(byAddress ? 'local' : 'address')}>
               {byAddress ? 'Use the name instead' : 'Use the address instead'}
             </Button>
           )
@@ -394,7 +492,7 @@ function Pair({
           An address can change when the router restarts; the phone would then need pairing again. The name doesn’t.
         </p>
       )}
-      {without && view.fingerprint && (
+      {without && !usingTrustedTailscale && view.fingerprint && (
         <details className="group/check text-xs">
           <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11 [&::-webkit-details-marker]:hidden">
             <Icon name="chevronRight" className="h-3 w-3 transition-transform group-open/check:rotate-90" />
@@ -453,7 +551,17 @@ function Pair({
   )
 }
 
-function Summary({ view, onPair, onTrust }: { view: LanView; onPair: () => void; onTrust: () => void }) {
+function Summary({
+  view,
+  onPair,
+  onTrust,
+  onChanged,
+}: {
+  view: LanView
+  onPair: () => void
+  onTrust: () => void
+  onChanged: (view: LanView) => void
+}) {
   const queries = useQueryClient()
   const forget = () =>
     api.lanForget().then(
@@ -466,42 +574,50 @@ function Summary({ view, onPair, onTrust }: { view: LanView; onPair: () => void;
   const renews = view.renews_ms
     ? new Date(Number(view.renews_ms)).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
     : null
+  const tsActive = Boolean(view.tailscale && view.scope !== 'lan')
   return (
     <>
       <Address view={view} />
-      <KeyValue
-        rows={[
-          [
-            'Certificate',
-            <span key="certificate" data-volatile>
-              {view.fingerprint
-                ? `${view.fingerprint
-                    .replace(/ /g, '')
-                    .slice(0, 16)
-                    .replace(/(.{4})/g, '$1 ')}…`
-                : '—'}
-            </span>,
-          ],
-          ...(renews
-            ? ([
-                [
-                  'Renews',
-                  <span key="renews" data-volatile>
-                    by itself, {renews}
-                  </span>,
-                ],
-              ] as [string, ReactNode][])
-            : []),
-        ]}
-      />
+      <TailscaleControls view={view} onChanged={onChanged} />
+      {view.scope !== 'tailscale' && (
+        <KeyValue
+          rows={[
+            [
+              'Certificate',
+              <span key="certificate" data-volatile>
+                {view.fingerprint
+                  ? `${view.fingerprint
+                      .replace(/ /g, '')
+                      .slice(0, 16)
+                      .replace(/(.{4})/g, '$1 ')}…`
+                  : '—'}
+              </span>,
+            ],
+            ...(renews
+              ? ([
+                  [
+                    'Renews',
+                    <span key="renews" data-volatile>
+                      by itself, {renews}
+                    </span>,
+                  ],
+                ] as [string, ReactNode][])
+              : []),
+          ]}
+        />
+      )}
       <p className="text-xs text-fg-2">
-        Phones reach {view.machine} only while they’re on this network. Away from it, they wait until they’re back.
+        {tsActive
+          ? `Phones reach ${view.machine} over Tailscale anywhere${view.scope === 'both' ? ', or on local Wi-Fi' : ''}.`
+          : `Phones reach ${view.machine} only while they’re on this network. Away from it, they wait until they’re back.`}
       </p>
       <div className="flex flex-wrap gap-2">
         <Button onClick={onPair}>Pair a phone</Button>
-        <Button variant="ghost" onClick={onTrust}>
-          Show the certificate step
-        </Button>
+        {view.scope !== 'tailscale' && (
+          <Button variant="ghost" onClick={onTrust}>
+            Show the certificate step
+          </Button>
+        )}
       </div>
       <details className="group/more text-xs">
         <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-fg-2 hover:text-fg-1 max-md:min-h-11 [&::-webkit-details-marker]:hidden">
@@ -533,7 +649,21 @@ export function LanCard() {
     mutationFn: (on: boolean) => api.lanTurn(on),
     onSuccess: (view) => {
       changed(view)
-      setStep(view.state === 'on' && view.phones.length === 0 ? 'trust' : 'summary')
+      if (view.state === 'on' && view.phones.length === 0) {
+        if (view.tailscale?.https_ready && view.scope !== 'lan') {
+          void api.lanPair(view.pairing?.capabilities ?? PHONE).then(
+            (paired) => {
+              changed(paired)
+              setStep('pair')
+            },
+            () => setStep('summary'),
+          )
+        } else {
+          setStep('trust')
+        }
+      } else {
+        setStep('summary')
+      }
     },
     onError: (failure: unknown) => toast(message(failure), 'danger'),
   })
@@ -653,13 +783,28 @@ export function LanCard() {
           <p>{view.machine} isn’t on a local network.</p>
           <p className="mt-1 text-xs">Connect it to Wi-Fi or Ethernet. It turns on by itself once it has an address.</p>
         </Banner>
-        <Summary view={view} onPair={() => void pair()} onTrust={() => setStep('trust')} />
+        <Summary view={view} onPair={() => void pair()} onTrust={() => setStep('trust')} onChanged={changed} />
       </>
     )
   else if (step === 'trust') body = <Trust view={view} without={without} onWithout={setWithout} onNext={() => void pair()} />
   else if (step === 'pair' && view.pairing)
-    body = <Pair view={view} without={without} onBack={() => setStep('trust')} onChanged={changed} />
-  else body = <Summary view={view} onPair={() => setStep('trust')} onTrust={() => setStep('trust')} />
+    body = (
+      <Pair
+        view={view}
+        without={without}
+        onBack={() => setStep(view.tailscale?.https_ready && view.scope !== 'lan' ? 'summary' : 'trust')}
+        onChanged={changed}
+      />
+    )
+  else
+    body = (
+      <Summary
+        view={view}
+        onPair={() => (view.tailscale?.https_ready && view.scope !== 'lan' ? void pair() : setStep('trust'))}
+        onTrust={() => setStep('trust')}
+        onChanged={changed}
+      />
+    )
   return (
     <section aria-label="phones on this network" className="flex flex-col gap-3 rounded-md border border-line bg-elevated p-4">
       {head}
@@ -727,6 +872,31 @@ export function LanAskPrompt() {
 
 const DISMISSED = 'silt-lan-notify-dismissed'
 
+/** Sends the machine's LAN/Tailscale URLs to the service worker for offline switching. */
+function syncOfflineMeta(me: {
+  machine: string
+  via: 'lan' | 'tailscale'
+  lan_url: string | null
+  tailscale_url: string | null
+}) {
+  if (!('serviceWorker' in navigator)) return
+  const payload = {
+    type: 'silt-lan-meta',
+    meta: {
+      machine: me.machine,
+      via: me.via,
+      lan_url: me.lan_url,
+      tailscale_url: me.tailscale_url,
+    },
+  }
+  void navigator.serviceWorker.ready
+    .then((registration) => {
+      registration.active?.postMessage(payload)
+      navigator.serviceWorker.controller?.postMessage(payload)
+    })
+    .catch(() => undefined)
+}
+
 /** On a phone paired over the network: asks to turn notifications on, once, until it's on or put off. */
 export function LanNotifyBanner() {
   const me = useLanMe()
@@ -737,50 +907,101 @@ export function LanNotifyBanner() {
       return false
     }
   })
+  const [switching, setSwitching] = useState(false)
   const [on, setOn] = useState(false)
   const [refused, setRefused] = useState(false)
   useEffect(() => {
     if (onLan()) void workerRefused().then(setRefused)
   }, [])
-  if (!onLan() || !me.data || me.data.notifies || on || dismissed) return null
-  if (refused) return <NotifyNeedsCertificate machine={me.data.machine} onDismiss={() => setDismissed(dismiss())} />
-  if (notificationsAllowed()) return null
-  const installable = !pushable()
-  return (
+  useEffect(() => {
+    if (onLan() && me.data) syncOfflineMeta(me.data)
+  }, [me.data])
+  if (!onLan() || !me.data) return null
+
+  const switchTo = (target: 'lan' | 'tailscale') => {
+    setSwitching(true)
+    void api.lanSwitch(target).then(
+      ({ url }) => {
+        window.location.href = url
+      },
+      (failure: unknown) => {
+        setSwitching(false)
+        toast(message(failure), 'danger')
+      },
+    )
+  }
+
+  const offerTailscaleUpgrade = me.data.via === 'lan' && Boolean(me.data.tailscale_url) && me.data.tailscale_https
+  const switchBanner = offerTailscaleUpgrade ? (
     <section
-      aria-label="notifications"
+      aria-label="switch to tailscale"
       className="mx-4 mt-3 flex flex-col gap-2 rounded-md border border-line bg-elevated p-3 text-sm"
     >
       <div className="flex items-center gap-2">
-        <Icon name="bell" className="h-4 w-4 text-accent-fg" />
-        <span className="font-medium">Hear when an agent needs you</span>
+        <Icon name="phone" className="h-4 w-4 text-accent-fg" />
+        <span className="font-medium">Use Tailscale instead</span>
       </div>
       <p className="text-xs text-fg-2">
-        {installable
-          ? 'Add Silt to your Home Screen first: Share › Add to Home Screen. Then open it from there to turn notifications on.'
-          : `${me.data.machine} notifies this phone when an agent waits on a permission or a plan, or stops with an error, while it’s on this network.`}
+        {me.data.machine} has trusted HTTPS on Tailscale. Switch once to stay connected at home and away without installing a
+        certificate.
       </p>
       <div className="flex gap-2">
-        {!installable && (
-          <Button
-            variant="primary"
-            onClick={() =>
-              void Notification.requestPermission()
-                .then(() => subscribeToPush())
-                .then(
-                  () => setOn(notificationsAllowed()),
-                  (failure: unknown) => toast(message(failure), 'danger'),
-                )
-            }
-          >
-            Turn on notifications
-          </Button>
-        )}
-        <Button variant="ghost" onClick={() => setDismissed(dismiss())}>
-          Not now
+        <Button variant="primary" disabled={switching} onClick={() => switchTo('tailscale')}>
+          {switching ? 'Switching…' : 'Switch to Tailscale'}
         </Button>
       </div>
     </section>
+  ) : null
+
+  if (me.data.notifies || on || dismissed) return switchBanner
+  if (refused) {
+    return (
+      <>
+        {switchBanner}
+        <NotifyNeedsCertificate machine={me.data.machine} onDismiss={() => setDismissed(dismiss())} />
+      </>
+    )
+  }
+  if (notificationsAllowed()) return switchBanner
+  const installable = !pushable()
+  return (
+    <>
+      {switchBanner}
+      <section
+        aria-label="notifications"
+        className="mx-4 mt-3 flex flex-col gap-2 rounded-md border border-line bg-elevated p-3 text-sm"
+      >
+        <div className="flex items-center gap-2">
+          <Icon name="bell" className="h-4 w-4 text-accent-fg" />
+          <span className="font-medium">Hear when an agent needs you</span>
+        </div>
+        <p className="text-xs text-fg-2">
+          {installable
+            ? 'Add Silt to your Home Screen first: Share › Add to Home Screen. Then open it from there to turn notifications on.'
+            : `${me.data.machine} notifies this phone when an agent waits on a permission or a plan, or stops with an error, while it’s on ${me.data.via === 'tailscale' ? 'Tailscale or this network' : 'this network'}.`}
+        </p>
+        <div className="flex gap-2">
+          {!installable && (
+            <Button
+              variant="primary"
+              onClick={() =>
+                void Notification.requestPermission()
+                  .then(() => subscribeToPush())
+                  .then(
+                    () => setOn(notificationsAllowed()),
+                    (failure: unknown) => toast(message(failure), 'danger'),
+                  )
+              }
+            >
+              Turn on notifications
+            </Button>
+          )}
+          <Button variant="ghost" onClick={() => setDismissed(dismiss())}>
+            Not now
+          </Button>
+        </div>
+      </section>
+    </>
   )
 }
 

@@ -7087,6 +7087,7 @@ dependencies = [
  "png",
  "postcard",
  "qrcode",
+ "rcgen",
  "rpassword",
  "rusqlite",
  "rustix",

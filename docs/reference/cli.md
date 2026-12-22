@@ -396,7 +396,9 @@ Phones on your local network, with no server: answer agents and review from the 
 
 ### `silt lan on`
 
-Let phones on this network reach this machine, over HTTPS with a certificate of its own
+Let phones on this network (or Tailscale) reach this machine over HTTPS
+
+- `--scope <SCOPE>`: Which networks to listen for: both, lan or tailscale
 
 ### `silt lan off`
 
@@ -405,6 +407,13 @@ Stop letting phones on this network reach this machine
 ### `silt lan status`
 
 Whether phones can reach this machine, where, and which are paired
+
+### `silt lan set`
+
+Change which networks phones may use, or Tailscale device auto-allow
+
+- `--scope <SCOPE>`: Which networks to accept: both, lan or tailscale
+- `--tailscale-auto-allow <TAILSCALE_AUTO_ALLOW>`: Automatically allow personal devices on your own Tailscale account: on or off
 
 ### `silt lan pair`
 

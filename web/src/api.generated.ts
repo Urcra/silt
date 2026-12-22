@@ -27,6 +27,19 @@ export type LanView = { state: LanState,
  */
 error: string | null, 
 /**
+ * Which networks phones may reach this machine over.
+ */
+scope: LanScope, 
+/**
+ * Whether personal devices on this machine's own Tailscale account get
+ * default phone access without manual pairing.
+ */
+tailscale_auto_allow: boolean, 
+/**
+ * Live Tailscale status on this machine, when Tailscale is running.
+ */
+tailscale: LanTailscale | null, 
+/**
  * This machine, as people name it.
  */
 machine: string, 
@@ -58,6 +71,34 @@ firewall: string | null, asks: Array<LanAsk>, phones: Array<LanPhone>, pairing: 
 
 export type LanState = "off" | "on" | "no_network" | "port_taken" | "failed";
 
+export type LanScope = "both" | "lan" | "tailscale";
+
+export type LanTailscale = { 
+/**
+ * MagicDNS name, e.g. `workstation.tail1234.ts.net`.
+ */
+dns_name: string | null, 
+/**
+ * This machine's Tailscale IPs (`100.x.y.z`, `fd7a:...`).
+ */
+ips: Array<string>, 
+/**
+ * Best URL to reach this machine over Tailscale.
+ */
+url: string | null, 
+/**
+ * Whether a real Let's Encrypt certificate from `tailscale cert` is active.
+ */
+https_ready: boolean, 
+/**
+ * Actionable setup hint when Tailscale HTTPS isn't active yet.
+ */
+cert_hint: string | null, 
+/**
+ * This machine's own Tailscale user login, e.g. `ada@example.com`.
+ */
+self_login: string | null, };
+
 export type LanAsk = { id: string, 
 /**
  * What its browser says it is: `iPhone · Safari 19`.
@@ -70,13 +111,25 @@ from: string,
 /**
  * The code it opened, as shown.
  */
-code: string, capabilities: Capabilities, made_ms: number, };
+code: string, capabilities: Capabilities, made_ms: number, 
+/**
+ * Tailscale user login when the phone asked over Tailscale.
+ */
+tailscale_user: string | null, };
 
 export type LanPhone = { id: string, name: string, capabilities: Capabilities, created_ms: number, last_seen_ms: number, online: boolean, 
 /**
  * Whether it gets pushes.
  */
-notifies: boolean, };
+notifies: boolean, 
+/**
+ * Bound Tailscale Node StableID, when recognized over Tailscale.
+ */
+tailscale_node: string | null, 
+/**
+ * Owning Tailscale user login, when recognized over Tailscale.
+ */
+tailscale_user: string | null, };
 
 export type LanPairing = { 
 /**
@@ -90,7 +143,11 @@ url: string, qr_svg: string,
 /**
  * The same by address, for a network that doesn't pass `.local` names.
  */
-address_url: string | null, address_qr_svg: string | null, capabilities: Capabilities, expires_ms: number, };
+address_url: string | null, address_qr_svg: string | null, 
+/**
+ * The same over Tailscale (MagicDNS with real HTTPS, or Tailscale IP).
+ */
+tailscale_url: string | null, tailscale_qr_svg: string | null, capabilities: Capabilities, expires_ms: number, };
 
 export type Subscription = { endpoint: string, keys: SubscriptionKeys, };
 

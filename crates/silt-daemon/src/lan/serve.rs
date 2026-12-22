@@ -3,7 +3,7 @@
 //! run each in a task of their own, so a slow one holds up no other.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -12,7 +12,9 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use super::LanScope;
 use super::certs::Current;
+use super::tailscale::is_tailscale_ip;
 
 /// How long a phone has to finish its TLS handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -22,6 +24,11 @@ const READY: usize = 64;
 /// Listens on every interface, IPv4, at `port`.
 pub(crate) async fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await
+}
+
+/// Listens on a specific address and port (such as a Tailscale IPv6 address).
+pub(crate) async fn bind_ip(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind(SocketAddr::new(ip, port)).await
 }
 
 /// Whether a connection from `address` can come from the network the phones
@@ -38,8 +45,21 @@ pub(crate) fn nearby(address: IpAddr) -> bool {
     }
 }
 
-/// A listener that takes only connections from [`nearby`] addresses.
-pub(crate) struct Nearby(pub(crate) TcpListener);
+/// Whether a connection from `address` is allowed under `scope`.
+pub(crate) fn allowed_for_scope(address: IpAddr, scope: LanScope) -> bool {
+    let canonical = address.to_canonical();
+    match scope {
+        LanScope::Both => nearby(canonical),
+        LanScope::Lan => nearby(canonical) && !is_tailscale_ip(canonical),
+        LanScope::Tailscale => is_tailscale_ip(canonical) || canonical.is_loopback(),
+    }
+}
+
+/// A listener that takes only connections permitted by the current [`LanScope`].
+pub(crate) struct Nearby {
+    listener: TcpListener,
+    scope: Arc<RwLock<LanScope>>,
+}
 
 impl axum::serve::Listener for Nearby {
     type Io = TcpStream;
@@ -47,38 +67,42 @@ impl axum::serve::Listener for Nearby {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (stream, peer) = axum::serve::Listener::accept(&mut self.0).await;
-            if nearby(peer.ip()) {
+            let (stream, peer) = axum::serve::Listener::accept(&mut self.listener).await;
+            let scope = *self.scope.read().expect("lock");
+            if allowed_for_scope(peer.ip(), scope) {
                 return (stream, peer);
             }
-            tracing::debug!(%peer, "dropped a connection from outside the local network");
+            tracing::debug!(%peer, ?scope, "dropped a connection outside the allowed network scope");
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
+        self.listener.local_addr()
     }
 }
 
-/// Where a phone's connection comes from, for the person deciding on it.
+/// Where a phone's connection came from, and which local interface received it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Peer(pub(crate) SocketAddr);
+pub(crate) struct Peer {
+    pub(crate) remote: SocketAddr,
+    pub(crate) local: SocketAddr,
+}
 
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Handshaken>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, Handshaken>) -> Self {
-        Self(*stream.remote_addr())
+        *stream.remote_addr()
     }
 }
 
 /// Connections whose handshake is done, for axum to serve.
 pub(crate) struct Handshaken {
-    ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    ready: mpsc::Receiver<(TlsStream<TcpStream>, Peer)>,
     local: SocketAddr,
 }
 
 impl axum::serve::Listener for Handshaken {
     type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
+    type Addr = Peer;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.ready.recv().await {
@@ -89,12 +113,17 @@ impl axum::serve::Listener for Handshaken {
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.local)
+        Ok(Peer { remote: self.local, local: self.local })
     }
 }
 
-/// Serves `app` over TLS with the current certificate.
-pub(crate) fn secure(listener: TcpListener, current: Arc<Current>, app: Router) -> tokio::task::AbortHandle {
+/// Serves `app` over TLS with the current certificate(s).
+pub(crate) fn secure(
+    listener: TcpListener,
+    current: Arc<Current>,
+    scope: Arc<RwLock<LanScope>>,
+    app: Router,
+) -> tokio::task::AbortHandle {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .map(|builder| builder.with_no_client_auth().with_cert_resolver(current));
@@ -112,15 +141,18 @@ pub(crate) fn secure(listener: TcpListener, current: Arc<Current>, app: Router) 
     tokio::spawn(async move {
         let accepting = async {
             loop {
-                let Ok((stream, peer)) = listener.accept().await else {
+                let Ok((stream, remote)) = listener.accept().await else {
                     // Out of files, say: let some close rather than spin.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
-                if !nearby(peer.ip()) {
-                    tracing::debug!(%peer, "dropped a connection from outside the local network");
+                let current_scope = *scope.read().expect("lock");
+                if !allowed_for_scope(remote.ip(), current_scope) {
+                    tracing::debug!(%remote, ?current_scope, "dropped a connection outside the allowed network scope");
                     continue;
                 }
+                let local_addr = stream.local_addr().unwrap_or(local);
+                let peer = Peer { remote, local: local_addr };
                 let (acceptor, sender) = (acceptor.clone(), sender.clone());
                 tokio::spawn(async move {
                     if let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
@@ -143,9 +175,9 @@ pub(crate) fn secure(listener: TcpListener, current: Arc<Current>, app: Router) 
 }
 
 /// Serves `app` over plain HTTP.
-pub(crate) fn plain(listener: TcpListener, app: Router) -> tokio::task::AbortHandle {
+pub(crate) fn plain(listener: TcpListener, scope: Arc<RwLock<LanScope>>, app: Router) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
-        if let Err(error) = axum::serve(Nearby(listener), app).await {
+        if let Err(error) = axum::serve(Nearby { listener, scope }, app).await {
             tracing::warn!(%error, "the certificate's page stopped");
         }
     })
@@ -154,7 +186,7 @@ pub(crate) fn plain(listener: TcpListener, app: Router) -> tokio::task::AbortHan
 
 #[cfg(test)]
 mod tests {
-    use super::nearby;
+    use super::{LanScope, allowed_for_scope, nearby};
 
     #[test]
     fn only_the_local_network_is_nearby() {
@@ -167,6 +199,7 @@ mod tests {
             "127.0.0.1",
             "::1",
             "fd12::1",
+            "fd7a:115c:a1e0::1",
             "fe80::1",
             "::ffff:192.168.1.40",
         ] {
@@ -175,5 +208,30 @@ mod tests {
         for address in ["8.8.8.8", "93.184.215.14", "100.128.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
             assert!(!nearby(address.parse().expect("address")), "{address}");
         }
+    }
+
+    #[test]
+    fn scope_filters_lan_and_tailscale_peers() {
+        let lan = "192.168.1.40".parse().unwrap();
+        let ts_v4 = "100.101.102.103".parse().unwrap();
+        let ts_v6 = "fd7a:115c:a1e0::42".parse().unwrap();
+        let public = "93.184.215.14".parse().unwrap();
+        let loopback = "127.0.0.1".parse().unwrap();
+
+        assert!(allowed_for_scope(lan, LanScope::Both));
+        assert!(allowed_for_scope(ts_v4, LanScope::Both));
+        assert!(allowed_for_scope(ts_v6, LanScope::Both));
+        assert!(!allowed_for_scope(public, LanScope::Both));
+
+        assert!(allowed_for_scope(lan, LanScope::Lan));
+        assert!(!allowed_for_scope(ts_v4, LanScope::Lan));
+        assert!(!allowed_for_scope(ts_v6, LanScope::Lan));
+        assert!(allowed_for_scope(loopback, LanScope::Lan));
+
+        assert!(!allowed_for_scope(lan, LanScope::Tailscale));
+        assert!(allowed_for_scope(ts_v4, LanScope::Tailscale));
+        assert!(allowed_for_scope(ts_v6, LanScope::Tailscale));
+        assert!(allowed_for_scope(loopback, LanScope::Tailscale));
+        assert!(!allowed_for_scope(public, LanScope::Tailscale));
     }
 }

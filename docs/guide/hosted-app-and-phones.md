@@ -57,6 +57,19 @@ If the phone can't open the page:
 
 `SILT_LAN_PORT` picks another port and `SILT_LAN_NAME` another machine name. **Start over** under the card signs every phone out and makes a new certificate and `.local` name. Several people on one network each pair with their own machine; to share threads between people, use a server.
 
+### Reaching your machine over Tailscale
+When Tailscale is running on your machine, `silt lan on` detects it automatically and listens over Tailscale on the same port (`7419`, IPv4 and Tailscale IPv6) alongside local Wi-Fi:
+
+- **Trusted HTTPS with no custom certificate.** If [Tailscale HTTPS Certificates](https://tailscale.com/kb/1153/enabling-https) are enabled in your tailnet's DNS settings, Silt fetches a Let's Encrypt certificate via `tailscale cert` for `https://<machine>.<tailnet>.ts.net:7419` and serves it alongside the local Wi-Fi certificate using TLS SNI. Your phone trusts it automatically with no profile install, so Add to Home Screen and Web Push notifications work right away. On Linux, run `sudo tailscale set --operator=$USER` once so Silt can fetch certificates without `sudo`. Without Tailscale HTTPS enabled, Silt falls back to your machine's `100.x.y.z` Tailscale IP with Silt's own certificate.
+- **One Home Screen app at home and away.** Installing Silt to your phone's Home Screen from the `.ts.net` address keeps one origin everywhere: at home Tailscale routes peer-to-peer directly over local Wi-Fi, and away it routes over Tailscale. If an installed PWA's origin can't be reached (for example, you left home Wi-Fi while on `.local` or turned Tailscale off), Silt's service worker shows an offline fallback link to open the other address, and paired phones can switch between Wi-Fi and Tailscale without re-approving.
+- **No re-pairing across Safari, Home Screen app and other browsers.** Once a phone pairs over Tailscale, Silt binds it to its WireGuard-verified Tailscale node ID (`tailscale whois`). Adding Silt to your Home Screen or opening another browser on that same phone recognizes it automatically under the same device entry and capabilities.
+- **Reachability scope and auto-allow.** Choose **Wi-Fi & Tailscale**, **Tailscale only** (recommended on untrusted Wi-Fi — drops local LAN peers and turns off mDNS), or **Wi-Fi only**, and optionally turn on **Auto-allow my Tailscale devices** (admits personal devices signed into your own Tailscale account with default phone capabilities; revoked devices stay blocked):
+
+```sh
+silt lan set --scope tailscale
+silt lan set --tailscale-auto-allow on
+```
+
 ## Phones through your server
 The hosted app installs to a phone's home screen: open it in the phone's browser and add it from the browser's menu. On a phone it has a tab bar along the bottom, and the list of threads starts with what needs you, answerable in place. Merge requests show their files and diff, and take Seen ticks.
 

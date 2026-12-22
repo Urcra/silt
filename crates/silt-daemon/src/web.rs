@@ -224,6 +224,7 @@ impl WebInfo {
         api_routes()
             .route("/api/lan/me", get(lan_me))
             .route("/api/lan/push", post(lan_push).delete(lan_unpush))
+            .route("/api/lan/switch", post(lan_switch))
             .layer(middleware::from_fn_with_state(web.clone(), phone_authenticate))
             .route("/vendor/{host}/{*path}", get(vendor_file))
             .route("/theme-fonts/{id}/{file}", get(theme_font))
@@ -511,7 +512,7 @@ fn api_routes() -> Router<Web> {
         .route("/api/voice/key", put(set_voice_key))
         .route("/api/local-web", get(local_web_settings).put(set_local_web_settings))
         .route("/api/local-web/key", put(set_local_web_key))
-        .route("/api/lan", get(lan_status).put(lan_turn))
+        .route("/api/lan", get(lan_status).put(lan_turn).patch(lan_configure))
         .route("/api/lan/pair", post(lan_pair))
         .route("/api/lan/asks/{id}", post(lan_answer))
         .route("/api/lan/phones/{id}", axum::routing::patch(lan_phone_change))
@@ -4281,10 +4282,21 @@ async fn phone_authenticate(State(web): State<Web>, mut request: HttpRequest, ne
     let unpaired = || {
         (StatusCode::UNAUTHORIZED, Json(json!({"error": "pair this phone again from Devices on the machine"}))).into_response()
     };
-    let Some(token) = crate::lan::routes::cookie(request.headers(), crate::lan::routes::SESSION_COOKIE) else {
+    let peer = request.extensions().get::<axum::extract::ConnectInfo<crate::lan::serve::Peer>>().map(|info| info.0);
+    let caller = if let Some(token) = crate::lan::routes::cookie(request.headers(), crate::lan::routes::SESSION_COOKIE)
+        && let Some(caller) = lan.phone_by_token(&token)
+    {
+        if let Some(peer) = peer {
+            lan.bind_tailscale_node(&caller.phone, peer).await;
+        }
+        caller
+    } else if let Some(peer) = peer
+        && let Some(caller) = lan.phone_by_tailscale(peer).await
+    {
+        caller
+    } else {
         return unpaired();
     };
-    let Some(caller) = lan.phone_by_token(&token) else { return unpaired() };
     let reads = matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     if !reads {
         let headers = request.headers();
@@ -4299,9 +4311,30 @@ async fn phone_authenticate(State(web): State<Web>, mut request: HttpRequest, ne
     crate::lan::CALLER.scope(caller, next.run(request)).await
 }
 
-/// Which phone this is, what it may do, and the key its pushes come with.
-async fn lan_me(State(web): State<Web>, axum::Extension(caller): axum::Extension<crate::lan::Caller>) -> HttpResponse {
+/// Which phone this is, what it may do, the key its pushes come with, and the
+/// LAN/Tailscale URLs available for switching.
+async fn lan_me(
+    State(web): State<Web>,
+    headers: axum::http::HeaderMap,
+    axum::Extension(caller): axum::Extension<crate::lan::Caller>,
+) -> HttpResponse {
     let Some(lan) = web.lan else { return StatusCode::NOT_FOUND.into_response() };
+    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or_default();
+    let lan_url = lan.lan_origin();
+    let tailscale = lan.tailscale_origin();
+    let via = if tailscale.as_ref().is_some_and(|(url, _)| url.trim_start_matches("https://").eq_ignore_ascii_case(host))
+        || lan.is_trusted_tailscale_host(host)
+        || host
+            .rsplit_once(':')
+            .map_or(host, |(h, _)| h)
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(crate::lan::tailscale::is_tailscale_ip)
+    {
+        "tailscale"
+    } else {
+        "lan"
+    };
     let phones = lan.phones.read().expect("lock");
     let phone = phones.phones.iter().find(|phone| phone.id == caller.phone);
     Json(json!({
@@ -4309,10 +4342,31 @@ async fn lan_me(State(web): State<Web>, axum::Extension(caller): axum::Extension
         "name": phone.map(|phone| phone.name.clone()),
         "machine": lan.machine,
         "capabilities": caller.capabilities,
-        "notifies": phone.is_some_and(|phone| phone.push.is_some()),
+        "notifies": phone.is_some_and(crate::lan::phones::Phone::has_push),
         "push_key": lan.push.public_key(),
+        "via": via,
+        "lan_url": lan_url,
+        "tailscale_url": tailscale.as_ref().map(|(url, _)| url.clone()),
+        "tailscale_https": tailscale.is_some_and(|(_, https)| https),
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct LanSwitch {
+    target: String,
+}
+
+async fn lan_switch(
+    State(web): State<Web>,
+    axum::Extension(caller): axum::Extension<crate::lan::Caller>,
+    Json(body): Json<LanSwitch>,
+) -> HttpResponse {
+    let Some(lan) = web.lan else { return StatusCode::NOT_FOUND.into_response() };
+    match lan.issue_switch_url(&caller.phone, &body.target) {
+        Ok(url) => Json(json!({ "url": url })).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
 }
 
 async fn lan_push(
@@ -4338,6 +4392,18 @@ struct LanTurn {
 
 async fn lan_turn(State(web): State<Web>, Json(body): Json<LanTurn>) -> HttpResponse {
     ask(&web, Request::LanTurn { on: body.on }).await
+}
+
+#[derive(Deserialize)]
+struct LanConfigure {
+    #[serde(default)]
+    scope: Option<crate::lan::LanScope>,
+    #[serde(default)]
+    tailscale_auto_allow: Option<bool>,
+}
+
+async fn lan_configure(State(web): State<Web>, Json(body): Json<LanConfigure>) -> HttpResponse {
+    ask(&web, Request::LanConfigure { scope: body.scope, tailscale_auto_allow: body.tailscale_auto_allow }).await
 }
 
 #[derive(Deserialize)]

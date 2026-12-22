@@ -1619,9 +1619,22 @@ pub fn inbox(all: bool) -> Result<(), Exn<CliError>> {
     Ok(())
 }
 
-pub fn lan_turn(on: bool) -> Result<(), Exn<CliError>> {
+pub fn lan_turn(on: bool, scope: Option<silt_daemon::lan::LanScope>) -> Result<(), Exn<CliError>> {
     ensure_daemon()?;
+    if let Some(scope) = scope {
+        call::<silt_daemon::lan::LanView>(&Request::LanConfigure { scope: Some(scope), tailscale_auto_allow: None })?;
+    }
     let view: silt_daemon::lan::LanView = call(&Request::LanTurn { on })?;
+    print!("{}", render::safe(&render::lan(&view)));
+    Ok(())
+}
+
+pub fn lan_set(scope: Option<silt_daemon::lan::LanScope>, tailscale_auto_allow: Option<bool>) -> Result<(), Exn<CliError>> {
+    if scope.is_none() && tailscale_auto_allow.is_none() {
+        return Err(fail("pass --scope or --tailscale-auto-allow"));
+    }
+    ensure_daemon()?;
+    let view: silt_daemon::lan::LanView = call(&Request::LanConfigure { scope, tailscale_auto_allow })?;
     print!("{}", render::safe(&render::lan(&view)));
     Ok(())
 }
@@ -1649,20 +1662,39 @@ pub fn lan_pair(prompts: bool) -> Result<(), Exn<CliError>> {
     let Some(pairing) = view.pairing.as_ref() else {
         return Err(fail("phones on this network are off; turn them on with `silt lan on`"));
     };
-    if let Some(trust) = &view.trust_url {
-        println!("First time on this phone? Open {trust} on it to trust {}.", render::safe(&view.machine));
-        if let Some(fingerprint) = &view.fingerprint {
-            println!("It should show the fingerprint {fingerprint}\n");
+    let ts_trusted = view.tailscale.as_ref().is_some_and(|ts| ts.https_ready) && pairing.tailscale_url.is_some();
+    if let Some(ts_url) = &pairing.tailscale_url
+        && ts_trusted
+    {
+        println!("Over Tailscale (trusted HTTPS, no certificate needed):");
+        println!("{}", render::qr(ts_url));
+        println!(
+            "Scan with the phone's camera, or open {} and type {}.",
+            ts_url.rsplit_once('/').map_or(ts_url.as_str(), |(base, _)| base),
+            pairing.code
+        );
+        if view.scope != silt_daemon::lan::LanScope::Tailscale {
+            println!("On local Wi-Fi: {}", pairing.url);
         }
-    }
-    println!("{}", render::qr(&pairing.url));
-    println!(
-        "Scan with the phone's camera, or open {} and type {}.",
-        pairing.url.rsplit_once('/').map_or(pairing.url.as_str(), |(base, _)| base),
-        pairing.code
-    );
-    if let Some(address) = &pairing.address_url {
-        println!("If the phone can't open it, use the address: {address}");
+    } else {
+        if let Some(trust) = &view.trust_url {
+            println!("First time on this phone? Open {trust} on it to trust {}.", render::safe(&view.machine));
+            if let Some(fingerprint) = &view.fingerprint {
+                println!("It should show the fingerprint {fingerprint}\n");
+            }
+        }
+        println!("{}", render::qr(&pairing.url));
+        println!(
+            "Scan with the phone's camera, or open {} and type {}.",
+            pairing.url.rsplit_once('/').map_or(pairing.url.as_str(), |(base, _)| base),
+            pairing.code
+        );
+        if let Some(ts_url) = &pairing.tailscale_url {
+            println!("Over Tailscale: {ts_url}");
+        }
+        if let Some(address) = &pairing.address_url {
+            println!("If the phone can't open it, use the address: {address}");
+        }
     }
     println!("Waiting for the phone (the code works for 10 minutes)…");
     let stdin = std::io::stdin();
@@ -1670,10 +1702,12 @@ pub fn lan_pair(prompts: bool) -> Result<(), Exn<CliError>> {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let view: silt_daemon::lan::LanView = call(&Request::LanStatus)?;
         if let Some(ask) = view.asks.first() {
+            let who = match &ask.tailscale_user {
+                Some(user) => format!("{} ({}, Tailscale: {user})", render::safe(&ask.phone), render::safe(&ask.from)),
+                None => format!("{} from {}", render::safe(&ask.phone), render::safe(&ask.from)),
+            };
             print!(
-                "{} from {} asks to pair, showing code {}. Allow it only if it's your phone, in your hand. Allow? [y/N] ",
-                render::safe(&ask.phone),
-                render::safe(&ask.from),
+                "{who} asks to pair, showing code {}. Allow it only if it's your phone, in your hand. Allow? [y/N] ",
                 ask.code
             );
             std::io::stdout().flush().map_err(|error| fail(error.to_string()))?;
