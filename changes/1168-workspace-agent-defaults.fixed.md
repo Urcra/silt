@@ -1,0 +1,1 @@
+- Settings › Workspaces: the model, effort and mode row opens on the default agent, or on one whose defaults are set, and says when it isn't the agent new threads start with.

@@ -71,6 +71,7 @@ mod meta_tests {
             memory: memory.map(Into::into),
             instructions: instructions.map(str::to_owned),
             deny_read: Vec::new(),
+            v1_only: false,
         }
     }
 

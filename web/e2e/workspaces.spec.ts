@@ -184,6 +184,11 @@ test("a workspace's defaults pick the agent's model, and the project picker move
   await settings.getByRole('tab', { name: /Personal/ }).click()
   await settings.getByLabel('agent whose defaults to set').selectOption({ label: 'Fake agent' })
   await settings.getByLabel('default model for Fake agent').selectOption({ label: 'Smart' })
+  // Its model is not which agent new threads start with: the row says where that's chosen.
+  const elsewhere = "Only Fake agent's own. New threads start with the project's agent, else the first installed"
+  await expect(settings.getByText(elsewhere)).toBeVisible()
+  await settings.getByLabel('default agent').selectOption({ label: 'Fake agent' })
+  await expect(settings.getByText(elsewhere)).toHaveCount(0)
   await settings.getByRole('button', { name: 'Save workspaces' }).click()
   await expect(page.getByText('Workspaces saved')).toBeVisible()
 

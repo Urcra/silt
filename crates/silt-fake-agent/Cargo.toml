@@ -19,7 +19,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = "1.0.229"
 serde_json = "1.0.154"
 silt-os = { path = "../silt-os" }
-tokio = { version = "1.54.0", features = ["macros", "rt-multi-thread", "time", "fs", "process", "net"] }
+tokio = { version = "1.54.0", features = ["macros", "rt-multi-thread", "time", "fs", "process", "net", "io-std", "io-util"] }
 uuid = { version = "1.28.0", features = ["v4"] }
 
 [dev-dependencies]

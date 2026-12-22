@@ -36,8 +36,11 @@
 //! which fails as Antigravity's does with no browser to open. With
 //! `FAKE_ACP_NO_KEYCHAIN` its sign-ins ask to keep the token in plain text,
 //! as Copilot's do without a keychain (see `asks_to_store_in_plain_text`).
+//! With `FAKE_ACP_ECHOES_VERSION` it answers `initialize` with the version
+//! asked for, still in v1's shape, as Antigravity's adapter does.
 
 mod copilot;
+mod echoes;
 mod mcp;
 mod steering;
 mod v2;
@@ -212,7 +215,7 @@ async fn agent() -> Result<()> {
     let prompted = state.clone();
     let moded = state.clone();
     let configured = state.clone();
-    Agent
+    let agent = Agent
         .v1()
         .name("silt-fake-agent")
         .on_receive_notification(
@@ -700,9 +703,8 @@ async fn agent() -> Result<()> {
                 }
             },
             agent_client_protocol::on_receive_request!(),
-        )
-        .connect_to(Stdio::new())
-        .await
+        );
+    if echoes::on() { agent.connect_to(echoes::stdio()).await } else { agent.connect_to(Stdio::new()).await }
 }
 
 /// A six-second screen recording, and a 3200 by 1800 chart, for `Show me

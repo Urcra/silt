@@ -1,0 +1,1 @@
+- Antigravity starts again in the app: Silt asks its adapter for the protocol it really speaks, instead of failing with "missing field `info`".
