@@ -505,9 +505,16 @@ struct Following {
     unread: HashMap<String, String>,
     /// Subagent calls still running, oldest first.
     subagents: Vec<Subagent>,
-    /// The calls of subagents that ended, which a message may wake, each
-    /// with the call of the subagent that started it, if one did.
-    idle: HashMap<String, Option<String>>,
+    /// The calls of subagents that ended, which a message may wake.
+    idle: HashMap<String, Ended>,
+}
+
+/// A subagent that ended: the call of the subagent that started it, if one
+/// did, and the id its updates were tagged with.
+#[derive(Debug, Default)]
+struct Ended {
+    parent: Option<String>,
+    agent: Option<String>,
 }
 
 #[derive(Debug)]
@@ -542,7 +549,7 @@ impl Following {
                     subagent.announced = true;
                     return Vec::new();
                 }
-                let Some(parent) = self.idle.remove(&call) else {
+                let Some(Ended { parent, .. }) = self.idle.remove(&call) else {
                     return Vec::new();
                 };
                 let started = inside(parent.as_deref(), news(&call, &call, "subagent", "running"));
@@ -555,7 +562,16 @@ impl Following {
                 };
                 let ended = self.subagents.remove(at);
                 let news = inside(ended.parent.as_deref(), news(&call, &call, "subagent", status));
-                self.idle.insert(call, ended.parent);
+                self.idle.insert(call, Ended { parent: ended.parent, agent: ended.agent });
+                vec![news]
+            }
+            SessionEvent::SubagentIdle { agent } => {
+                let Some(at) = self.subagents.iter().position(|subagent| subagent.agent.as_deref() == Some(&agent)) else {
+                    return Vec::new();
+                };
+                let ended = self.subagents.remove(at);
+                let news = inside(ended.parent.as_deref(), news(&ended.call, &ended.call, "subagent", "completed"));
+                self.idle.insert(ended.call, Ended { parent: ended.parent, agent: ended.agent });
                 vec![news]
             }
             SessionEvent::ShellEnded { shell, code } => self.shell_ended(&shell, code),
@@ -585,16 +601,37 @@ impl Following {
     fn follow(&mut self, agent: Option<String>, event: Event) -> Vec<Event> {
         if let Some(agent) = agent {
             // The first update of a subagent comes after the call that started it.
+            let mut woken = Vec::new();
             let subagent = match self.subagents.iter().position(|subagent| subagent.agent.as_deref() == Some(&agent)) {
                 Some(at) => Some(at),
-                None => self.subagents.iter().position(|subagent| subagent.agent.is_none()),
+                // A message woke a subagent that ended: Copilot tells no start
+                // of the run, only its updates, tagged as before.
+                None => {
+                    match self.idle.iter().find(|(_, ended)| ended.agent.as_deref() == Some(&agent)).map(|(call, _)| call.clone())
+                    {
+                        Some(call) => {
+                            let ended = self.idle.remove(&call).unwrap_or_default();
+                            woken.push(inside(ended.parent.as_deref(), news(&call, &call, "subagent", "running")));
+                            self.subagents.push(Subagent {
+                                call,
+                                agent: Some(agent.clone()),
+                                waited: false,
+                                announced: true,
+                                parent: ended.parent,
+                            });
+                            Some(self.subagents.len() - 1)
+                        }
+                        None => self.subagents.iter().position(|subagent| subagent.agent.is_none()),
+                    }
+                }
             };
             let Some(at) = subagent else { return vec![event] };
             self.subagents[at].agent = Some(agent);
             let parent = self.subagents[at].call.clone();
             // A subagent may start subagents of its own: their work goes
             // inside the call that started them, within their parent's.
-            let mut events = vec![within(&parent, event.clone())];
+            let mut events = woken;
+            events.push(within(&parent, event.clone()));
             if let Some(nested) = started_subagent(&event) {
                 let (call, waited) = nested;
                 events.push(within(&parent, news(&call, &call, "subagent", "running")));
@@ -605,7 +642,7 @@ impl Following {
             {
                 self.subagents.remove(at);
                 events.push(within(&parent, news(&call, &call, "subagent", &status)));
-                self.idle.insert(call, Some(parent));
+                self.idle.insert(call, Ended { parent: Some(parent), agent: None });
             }
             return events;
         }
@@ -630,9 +667,11 @@ impl Following {
                         .iter()
                         .any(|subagent| subagent.call == *id && subagent.parent.is_none() && subagent.ends_with_its_call()) =>
             {
+                let agent =
+                    self.subagents.iter().find(|subagent| subagent.call == *id).and_then(|subagent| subagent.agent.clone());
                 self.subagents.retain(|subagent| subagent.call != *id);
                 let ended = news(id, id, "subagent", status);
-                self.idle.insert(id.clone(), None);
+                self.idle.insert(id.clone(), Ended { parent: None, agent });
                 vec![event, ended]
             }
             _ => self.follow_detached(event),
@@ -1107,6 +1146,34 @@ mod tests {
         let ended = following.told(completed);
         assert!(matches!(&ended[..], [Event::Update(Update::Within { parent, update })] if parent == "toolu_parent"
                 && task_news(&Event::Update((**update).clone())) == Some(("toolu_nested", "subagent", "completed"))));
+    }
+
+    /// Copilot (1.0.126), as recorded: a message to a subagent that ended
+    /// wakes it with no event saying it started; its updates come tagged as
+    /// before, and a notice that it went idle ends the run.
+    #[test]
+    fn a_subagent_a_message_wakes_runs_again_inside_its_call_until_it_goes_idle() {
+        let mut following = Following::default();
+        let update = |json: Value| event_of(serde_json::from_value(json).expect("an update")).expect("an event");
+        let told = |json: Value| crate::copilot::session_event(&json).expect("an event followed");
+        let (agent, call) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "toolu_driver", "title": "Build", "kind": "other", "status": "pending", "rawInput": {"agent_type": "general-purpose", "mode": "background", "prompt": "Build it"}}),
+        );
+        following.follow(agent, call);
+        following.told(told(json!({"type": "subagent.started", "agentId": "f1c6", "data": {"toolCallId": "toolu_driver"}})));
+        following.told(told(json!({"type": "subagent.completed", "agentId": "f1c6", "data": {"toolCallId": "toolu_driver"}})));
+        let (agent, ran) = update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "fix-1", "title": "cargo test", "kind": "execute", "status": "pending", "rawInput": {"command": "cargo test"}, "_meta": {"github.com/copilot": {"agentId": "f1c6"}}}),
+        );
+        let woken = following.follow(agent, ran);
+        assert_eq!(task_news(&woken[0]), Some(("toolu_driver", "subagent", "running")), "{woken:?}");
+        assert!(matches!(&woken[1], Event::Update(Update::Within { parent, .. }) if parent == "toolu_driver"));
+        let idle = told(
+            json!({"type": "system.notification", "data": {"content": "Agent idle", "kind": {"type": "agent_idle", "agentId": "f1c6"}}}),
+        );
+        let ended = following.told(idle.clone());
+        assert_eq!(task_news(&ended[0]), Some(("toolu_driver", "subagent", "completed")));
+        assert!(following.told(idle).is_empty(), "it ends once");
     }
 
     /// Copilot (1.0.126) waiting on a subagent, as recorded: its event says
