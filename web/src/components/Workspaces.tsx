@@ -917,8 +917,13 @@ function AgentDefaultsRows({
   onChange: (next: Record<string, AgentDefaults>) => void
 }) {
   const [picked, setPicked] = useState<string>()
-  const agent = agents.find((candidate) => candidate.id === (picked ?? preferred)) ?? agents[0]
+  // Opening on an agent with nothing set while another has some reads as if that one were chosen.
+  const agent =
+    agents.find((candidate) => candidate.id === (picked ?? preferred)) ??
+    agents.find((candidate) => value[candidate.id]) ??
+    agents[0]
   if (!agent) return null
+  const starting = agents.find((candidate) => candidate.id === preferred)
   const modes = permissionModes(agent.modes?.available) ? agent.modes!.available : []
   const settings = startSettings(agent.settings, agent.modes?.available)
   const chosen = value[agent.id] ?? {}
@@ -933,7 +938,7 @@ function AgentDefaultsRows({
   return (
     <>
       <div className={ROW}>
-        <span>Model, effort and mode</span>
+        <span>Model, effort and mode for</span>
         <div className="flex flex-col gap-1">
           <Select aria-label="agent whose defaults to set" value={agent.id} onChange={(event) => setPicked(event.target.value)}>
             {agents.map((candidate) => (
@@ -943,6 +948,12 @@ function AgentDefaultsRows({
               </option>
             ))}
           </Select>
+          {agent.id !== preferred && (
+            <span className={SUB}>
+              Only {agent.name}'s own. New threads start with{' '}
+              {starting ? starting.name : "the project's agent, else the first installed"}: choose which under Agent, above.
+            </span>
+          )}
           {settings.length === 0 && modes.length === 0 && (
             <span className={SUB}>{agent.name} lists its models and modes the first time it runs here.</span>
           )}
