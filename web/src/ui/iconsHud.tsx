@@ -74,6 +74,8 @@ export const HUD_PATHS = {
   comment: <path d="M2 3h12v7.5H8L5 13.5v-3H2z" />,
   // Tactical optical scanner
   eye: <path d="M1.5 8 4.5 4h7l3 4-3 4h-7zM8 6 10 8l-2 2-2-2z" />,
+  // The eye, struck through
+  eyeOff: <path d="M1.5 8 4.5 4h5.5M14.5 8l-3 4H6M6.6 9.4 6 8l2-2M2.5 13.5l11-11" />,
   revert: <path d="M5.5 3 2.5 6l3 3M2.5 6h8.5l2.5 2.5v2L11 13H6.5" />,
   selector: <path d="M4.5 6 8 2.5 11.5 6M4.5 10 8 13.5 11.5 10" />,
   // Hexagonal gear nut

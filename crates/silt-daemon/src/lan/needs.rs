@@ -196,6 +196,7 @@ impl Request {
             Self::AcpStart { .. }
             | Self::AcpStop { .. }
             | Self::AcpStopTask { .. }
+            | Self::AcpIgnoreTask { .. }
             | Self::AcpMode { .. }
             | Self::AcpSetting { .. }
             | Self::AgentPreset { .. }

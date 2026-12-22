@@ -577,7 +577,9 @@ pub struct TaskView {
     pub call: Option<String>,
     /// `subagent` or `background`, when this news says.
     pub kind: Option<String>,
-    /// `running`, `completed`, `failed` or `stopped`.
+    /// `running`, `completed`, `failed`, `stopped`, or `ignored` when the
+    /// person had Silt stop counting it as running, which stopped nothing.
+    /// A reader takes a status it doesn't know as `running`.
     pub status: String,
     /// A subagent's transcript, by the name its entries' `side` gives.
     pub side: Option<String>,

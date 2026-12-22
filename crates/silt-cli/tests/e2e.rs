@@ -1587,6 +1587,40 @@ fn a_command_left_running_that_ended_unheard_is_marked_stopped_when_stopped() {
     assert_eq!(listed_background(&api, &thread), 0, "{live}");
 }
 
+/// A subagent and a command left running are ignored from the web UI, as
+/// when Silt has their state wrong: neither is stopped, neither counts as
+/// running any more, and the agent's later news of them is no news.
+#[test]
+fn a_subagent_and_a_command_left_running_are_ignored_without_stopping_them() {
+    let env = Env::new();
+    let api = Api::open(&env);
+    let thread = start_fake_acp(&env, &api, "v2", "add acp Keep Aside");
+    settled_history(&api, &thread, "Done: add acp Keep Aside");
+    assert!(eventually(|| kept(&env).len() == 1), "the command runs");
+    assert_eq!(listed_background(&api, &thread), 2, "both still run");
+    let (refused, said) = api.call("POST", &format!("/api/threads/{thread}/agent/tasks/run-1/ignore"), None);
+    assert!(!refused && said["error"].as_str().is_some_and(|error| error.contains("isn't running")), "{said}");
+
+    for call in ["keep-1", "aside-1"] {
+        api.ok("POST", &format!("/api/threads/{thread}/agent/tasks/{call}/ignore"), None);
+        assert_eq!(task_news(&api, &thread, call), ["running", "ignored"], "{call}");
+    }
+    let live = api.ok("GET", &format!("/api/threads/{thread}/live"), None);
+    assert_eq!(live["agent"]["stoppable"], serde_json::json!([]), "{live}");
+    assert_eq!(listed_background(&api, &thread), 0, "{live}");
+    assert_eq!(kept(&env).len(), 1, "nothing was stopped");
+
+    for pid in kept(&env) {
+        silt_os::kill(pid).expect("ends");
+    }
+    let went_on = eventually(|| history_entries(&api, &thread).iter().any(|entry| entry["text"] == "The kept command ended."));
+    assert!(went_on, "the agent went on about the command's end");
+    assert_eq!(task_news(&api, &thread, "keep-1"), ["running", "ignored"], "its end is no news");
+    api.ok("POST", &format!("/api/threads/{thread}/agent/stop"), None);
+    assert!(eventually(|| api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "stopped"));
+    assert_eq!(task_news(&api, &thread, "aside-1"), ["running", "ignored"], "it isn't stopped with the agent");
+}
+
 /// ACP has no update for a compaction: Silt reads it in Claude Code's
 /// transcript and records it, with its summary, so the thread shows it.
 #[test]

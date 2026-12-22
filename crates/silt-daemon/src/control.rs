@@ -601,6 +601,10 @@ impl Core {
                 let thread = self.find_thread(thread).ok()?;
                 return self.elsewhere_of(thread).map(|_| Elsewhere::Refuse("stop it from the machine running the agent"));
             }
+            Request::AcpIgnoreTask { thread, .. } => {
+                let thread = self.find_thread(thread).ok()?;
+                return self.elsewhere_of(thread).map(|_| Elsewhere::Refuse("ignore it from the machine running the agent"));
+            }
             Request::AcpCancel { thread } => (thread, RemoteCommand::Cancel),
             Request::AcpInterrupt { thread } => (thread, RemoteCommand::Interrupt),
             Request::AcpAnswer { thread, id, option } => (thread, RemoteCommand::Answer { id: *id, option: option.clone() }),

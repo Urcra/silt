@@ -118,6 +118,9 @@ const PATHS = {
       <circle cx="8" cy="8" r="2" />
     </>
   ),
+  eyeOff: (
+    <path d="M1.5 8S4 3.5 8 3.5c1.3 0 2.4.4 3.3 1M14.5 8S12 12.5 8 12.5c-1.3 0-2.4-.4-3.3-1M6.6 9.4a2 2 0 0 0 2.8-2.8M2.5 13.5l11-11" />
+  ),
   revert: <path d="M5.5 3 2.5 6l3 3M2.5 6H10a3.5 3.5 0 0 1 0 7H7" />,
   selector: <path d="M5 6l3-3 3 3M5 10l3 3 3-3" />,
   // A cog, not rays: drawn as rays it read as the sun, the theme's icon.

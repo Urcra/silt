@@ -65,6 +65,18 @@ test('a background command runs until its news says it ended, and news never und
   expect(running(tasksOf(entries.slice(0, 2))).map((task) => task.call)).toEqual(['b1'])
 })
 
+test('an ignored task no longer runs, and nothing the agent says of it after counts', () => {
+  const entries = [
+    call(0, 'b1', 'Bash', 'execute', 'npm run dev'),
+    news(1, { id: 'bg', call: 'b1', kind: 'background' }),
+    news(2, { id: 'bg', call: 'b1', kind: 'background', status: 'ignored' }),
+    news(3, { id: 'bg', status: 'completed' }),
+  ]
+  const tasks = tasksOf(entries)
+  expect(tasks.byCall.get('b1')).toMatchObject({ status: 'ignored', ended_ms: 2000 })
+  expect(running(tasks)).toEqual([])
+})
+
 test('tasks may run only while their session does', () => {
   expect(mayRun(0, true, QUIET_MS * 2)).toBe(true)
   expect(mayRun(QUIET_MS, false, QUIET_MS + 1000)).toBe(true)

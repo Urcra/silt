@@ -298,8 +298,36 @@ pub fn task(call: &str, id: Option<&str>, kind: Option<&str>, status: &str) -> S
 /// ran it is gone and took it along: each as its news was recorded, within
 /// the subagent that started it where one did.
 pub fn left_running<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut order: Vec<(Option<String>, String)> = Vec::new();
-    let mut tasks: std::collections::HashMap<(Option<String>, String), (Value, Value, bool)> = std::collections::HashMap::new();
+    tasks_told(lines).into_iter().filter(|told| told.running).map(|told| told.record(TaskStatus::Stopped)).collect()
+}
+
+/// The record that has Silt stop counting the work the call `call` left
+/// running as running, while nothing stops it: with the agent's id and kind
+/// for it as `lines` last told them, within the subagent that started it
+/// where one did. None when `lines` don't have it running.
+pub fn ignored<'a>(lines: impl IntoIterator<Item = &'a str>, call: &str) -> Option<String> {
+    tasks_told(lines).into_iter().find(|told| told.running && told.call == call).map(|told| told.record(TaskStatus::Ignored))
+}
+
+/// What `lines` said of a task, folded.
+struct Told {
+    parent: Option<String>,
+    call: String,
+    id: Value,
+    kind: Value,
+    running: bool,
+}
+
+impl Told {
+    fn record(&self, status: TaskStatus) -> String {
+        let record = task(&self.call, self.id.as_str(), self.kind.as_str(), status.as_str());
+        self.parent.as_deref().map_or_else(|| record.clone(), |parent| within(&record, parent))
+    }
+}
+
+/// Each task's news in `lines`, in the order it was first told.
+fn tasks_told<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Told> {
+    let mut told: Vec<Told> = Vec::new();
     for line in lines {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -310,28 +338,25 @@ pub fn left_running<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String>
         let Some(call) = record["call"].as_str() else {
             continue;
         };
-        let key = (record["parent"].as_str().map(str::to_owned), call.to_owned());
+        let parent = record["parent"].as_str().map(str::to_owned);
         let running = TaskStatus::parse(record["status"].as_str().unwrap_or_default()) == TaskStatus::Running;
-        match tasks.get_mut(&key) {
-            // News that it runs never undoes its end.
-            Some((_, _, still)) => *still &= running,
+        match told.iter_mut().find(|known| known.call == call && known.parent == parent) {
+            Some(known) => {
+                // News that it runs never undoes its end.
+                known.running &= running;
+                if !record["id"].is_null() {
+                    known.id = record["id"].clone();
+                }
+                if !record["kind"].is_null() {
+                    known.kind = record["kind"].clone();
+                }
+            }
             None => {
-                order.push(key.clone());
-                tasks.insert(key, (record["id"].clone(), record["kind"].clone(), running));
+                told.push(Told { parent, call: call.to_owned(), id: record["id"].clone(), kind: record["kind"].clone(), running })
             }
         }
     }
-    order
-        .into_iter()
-        .filter_map(|key| {
-            let (id, kind, running) = &tasks[&key];
-            let (parent, call) = &key;
-            running.then(|| {
-                let record = task(call, id.as_str(), kind.as_str(), TaskStatus::Stopped.as_str());
-                parent.as_deref().map_or_else(|| record.clone(), |parent| within(&record, parent))
-            })
-        })
-        .collect()
+    told
 }
 
 /// A subagent's call as an ACP v2 agent labels it. Calls recorded before
@@ -713,6 +738,28 @@ mod tests {
             ]
         );
         assert!(left_running(lines.iter().chain(&stopped).map(String::as_str)).is_empty());
+    }
+
+    #[test]
+    fn only_work_still_running_is_ignored_where_its_news_was_recorded() {
+        let lines = [
+            task("b1", None, Some("background"), "running"),
+            task("b1", Some("bash-1"), None, "running"),
+            task("a1", None, Some("subagent"), "running"),
+            within(&task("b3", Some("bash-3"), Some("background"), "running"), "a1"),
+            task("b4", Some("bash-4"), Some("background"), "completed"),
+        ];
+        let ignore = |call| ignored(lines.iter().map(String::as_str), call);
+        assert_eq!(ignore("b1"), Some(task("b1", Some("bash-1"), Some("background"), "ignored")), "as last told");
+        assert_eq!(ignore("b3"), Some(within(&task("b3", Some("bash-3"), Some("background"), "ignored"), "a1")));
+        assert_eq!(ignore("b4"), None, "it ended");
+        assert_eq!(ignore("b9"), None, "never told");
+        let once = ignore("a1").expect("runs");
+        let later = task("a1", None, Some("subagent"), "running");
+        let after = [once.as_str(), later.as_str()];
+        let lines = lines.iter().map(String::as_str).chain(after);
+        assert_eq!(left_running(lines.clone()).len(), 2, "what it ignored isn't stopped with the rest");
+        assert_eq!(ignored(lines, "a1"), None, "news that it runs doesn't undo it");
     }
 
     #[test]
