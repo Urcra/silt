@@ -1,0 +1,269 @@
+diff --git a/crates/silt-daemon/src/digest.rs b/crates/silt-daemon/src/digest.rs
+index f6a5f2b7..52a9e22c 100644
+--- a/crates/silt-daemon/src/digest.rs
++++ b/crates/silt-daemon/src/digest.rs
+@@ -27,6 +27,12 @@ pub(crate) struct Digest {
+     pub(crate) threads: HashMap<ThreadId, ThreadDigest>,
+     pub(crate) requests: Vec<(MergeRequest, MrSummary)>,
+     pub(crate) graph: Vec<GraphRow>,
++    /// Read from a digest that no longer says what the store holds, in
++    /// another format or older, which the views answer from while it's
++    /// taken again: the first start after an update took every family's,
++    /// which on Windows left the app empty for many minutes (#1017).
++    #[serde(skip)]
++    pub(crate) provisional: bool,
+ }
+ 
+ #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+@@ -72,6 +78,16 @@ impl Digest {
+         }
+         serde_json::from_slice(&stored.data).ok()
+     }
++
++    fn decode_provisional(stored: &StoredDigest) -> Option<Self> {
++        let digest: Self = serde_json::from_slice(&stored.data).ok()?;
++        Some(Self { provisional: true, ..digest })
++    }
++
++    /// When a thread of the family was last used, as far as the digest says.
++    fn last_used(&self) -> Option<i64> {
++        self.threads.values().filter_map(|thread| thread.summary.last_ms()).max()
++    }
+ }
+ 
+ impl Core {
+@@ -83,6 +99,9 @@ impl Core {
+         if !self.families.is_loaded(&family) {
+             return Some(digest);
+         }
++        if digest.provisional {
++            return None;
++        }
+         let held = match self.families.loaded(&family) {
+             Some(held) => held.log_len(),
+             None => self.families.loaded_raw(&family).map_or(0, Vec::len),
+@@ -146,6 +165,7 @@ impl Core {
+             threads,
+             requests: if projected.is_some() { self.requests_in(family) } else { Vec::new() },
+             graph: if projected.is_some() { self.graph_in(family) } else { Vec::new() },
++            provisional: false,
+         }
+     }
+ 
+@@ -168,6 +188,14 @@ impl Core {
+     /// again is the agent's side's.
+     pub(crate) async fn read_current_digests(&mut self, families: &HashSet<FamilyId>) -> Result<Vec<FamilyId>, CoreError> {
+         let stored = self.store.digests().await?;
++        Ok(self.hold_current_digests(families, &stored).await)
++    }
++
++    async fn hold_current_digests(
++        &mut self,
++        families: &HashSet<FamilyId>,
++        stored: &HashMap<FamilyId, StoredDigest>,
++    ) -> Vec<FamilyId> {
+         let mut stale = Vec::new();
+         for family in families {
+             let position = self.log.position(*family).await.unwrap_or(-1);
+@@ -179,26 +207,52 @@ impl Core {
+                 None => stale.push(*family),
+             }
+         }
+-        Ok(stale)
++        stale
+     }
+ 
+     /// Reads the stored digests of `families`, and queues taking again those
+     /// that don't say what the store holds now: in another format, or older
+     /// than what was stored since, as by a hook while the daemon was down.
+-    /// They're taken a family at a time between other events, so the first
+-    /// start after an update, which takes every one, answers meanwhile.
++    /// They're taken a family at a time between other events, the families
++    /// used last first. Until then the views answer from such a digest as it
++    /// was, and only a family with none at all holds requests up.
+     pub(crate) async fn read_digests(&mut self, families: &HashSet<FamilyId>) -> Result<(), CoreError> {
+-        let mut stale = self.read_current_digests(families).await?;
+-        stale.sort();
+-        self.stale_digests = stale;
++        let stored = self.store.digests().await?;
++        let stale = self.hold_current_digests(families, &stored).await;
++        for family in &stale {
++            if let Some(digest) = stored.get(family).and_then(Digest::decode_provisional) {
++                self.digests.insert(*family, digest);
++            }
++        }
++        self.stale_digests = self.used_last_at_the_end(stale);
+         self.place_older_digests();
+         if !self.stale_digests.is_empty() {
+-            tracing::info!(stale = self.stale_digests.len(), "taking stale digests; requests wait for them");
++            let without = self.stale_digests.iter().filter(|family| !self.digests.contains_key(family)).count();
++            tracing::info!(
++                stale = self.stale_digests.len(),
++                without,
++                "taking stale digests; requests wait only for families without one"
++            );
+             let _ = self.events.send(Event::Digests);
+         }
+         Ok(())
+     }
+ 
++    /// `families` in the order they were last used, by what their digests
++    /// say or else when their threads were made, so popping takes the
++    /// families someone works in first.
++    fn used_last_at_the_end(&self, families: Vec<FamilyId>) -> Vec<FamilyId> {
++        let made = self.threads.values().map(|record| (record.family, record.created_ms));
++        let used = self.digests.iter().filter_map(|(family, digest)| Some((*family, digest.last_used()?)));
++        by_last_use(families, made.chain(used))
++    }
++
++    /// Whether a stale digest has none to answer from meanwhile, which the
++    /// views wait for rather than load every such family and hold them all.
++    pub(crate) fn digests_missing(&self) -> bool {
++        self.stale_digests.iter().any(|family| !self.digests.contains_key(family))
++    }
++
+     /// Takes the next stale digest, its family loaded for it and let go of
+     /// again unless in use, and queues the one after.
+     pub(crate) async fn take_stale_digest(&mut self) {
+@@ -209,8 +263,11 @@ impl Core {
+             self.digests_taken();
+         } else {
+             let _ = self.events.send(Event::Digests);
++            if !self.digests_missing() {
++                self.release_digest_waiters();
++            }
+         }
+-        if self.digested(family).is_some() {
++        if self.digested(family).is_some_and(|digest| !digest.provisional) {
+             return;
+         }
+         let held = self.families.is_loaded(&family);
+@@ -227,3 +284,28 @@ impl Core {
+         }
+     }
+ }
++
++/// `families` by the last of the times `uses` gives each, earliest first.
++fn by_last_use(mut families: Vec<FamilyId>, uses: impl IntoIterator<Item = (FamilyId, i64)>) -> Vec<FamilyId> {
++    let mut last: HashMap<FamilyId, i64> = HashMap::new();
++    for (family, at) in uses {
++        let last = last.entry(family).or_insert(at);
++        *last = (*last).max(at);
++    }
++    families.sort_by_key(|family| (last.get(family).copied().unwrap_or(i64::MIN), *family));
++    families
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn stale_digests_are_taken_the_families_used_last_first() {
++        let (old, busy, unknown, new) = (FamilyId(1), FamilyId(2), FamilyId(3), FamilyId(4));
++        let uses = [(old, 10), (busy, 5), (busy, 90), (new, 50)];
++        let mut ordered = by_last_use(vec![new, unknown, busy, old], uses);
++        assert_eq!(ordered.pop(), Some(busy), "its last use is the latest, though its first isn't");
++        assert_eq!(ordered, [unknown, old, new], "one with no time goes last");
++    }
++}
+diff --git a/crates/silt-daemon/src/loading.rs b/crates/silt-daemon/src/loading.rs
+index c39bdeed..0f1465dd 100644
+--- a/crates/silt-daemon/src/loading.rs
++++ b/crates/silt-daemon/src/loading.rs
+@@ -63,7 +63,7 @@ impl Core {
+             }
+             // Views across families would load every family without a digest
+             // and hold them all; they wait for the digests instead.
+-            Event::Request(..) if !self.stale_digests.is_empty() => {
++            Event::Request(..) if self.digests_missing() => {
+                 self.waiting.1.push(event);
+                 return None;
+             }
+@@ -95,10 +95,10 @@ impl Core {
+     }
+ 
+     /// The thread whose history the request reads, and whether it asks for
+-    /// it cut, as a page of the web UI carries it. Not while the digests are
+-    /// taken, which every request waits for.
++    /// it cut, as a page of the web UI carries it. Not while a family has no
++    /// digest, which every request waits for.
+     fn history_asked(&self, event: &Event) -> Option<(ThreadId, bool)> {
+-        if !self.stale_digests.is_empty() {
++        if self.digests_missing() {
+             return None;
+         }
+         let (thread, cut) = match event {
+@@ -292,6 +292,12 @@ impl Core {
+     /// Lets the requests that waited for the stale digests go on.
+     pub(crate) fn digests_taken(&mut self) {
+         tracing::info!(waited = self.waiting.1.len(), "stale digests taken; the requests that waited go on");
++        self.release_digest_waiters();
++    }
++
++    /// Lets the requests that waited for the families without a digest go
++    /// on, once each has one, provisional or taken.
++    pub(crate) fn release_digest_waiters(&mut self) {
+         for event in std::mem::take(&mut self.waiting.1) {
+             self.send_on(event);
+         }
+diff --git a/crates/silt-daemon/src/memory.rs b/crates/silt-daemon/src/memory.rs
+index 1dba0e02..3516cbda 100644
+--- a/crates/silt-daemon/src/memory.rs
++++ b/crates/silt-daemon/src/memory.rs
+@@ -1980,6 +1980,32 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn a_digest_in_an_older_format_answers_the_views_while_it_is_taken_again() {
++        let (data, _repo, store) = store_with_thread().await;
++        let (mut core, _inbox) = loaded_core(store.clone(), data.path()).await;
++        let position = store.position(FAMILY).await.expect("reads").expect("stored");
++        core.keep_digest(FAMILY, position).await.expect("keeps");
++        drop(core);
++        let kept = store.digests().await.expect("reads").remove(&FAMILY).expect("kept");
++        let older = silt_store::StoredDigest { format: crate::digest::DIGEST_FORMAT - 1, ..kept };
++        store.put_digest(FAMILY, &older).await.expect("stores");
++
++        let (events, _inbox) = mpsc::unbounded_channel();
++        let mut core = Core::load(store.clone(), ActorId(1), data.path(), events).await.expect("loads");
++        assert_eq!(core.stale_digests, [FAMILY], "taken again in this build's format");
++        let (reply, _answer) = oneshot::channel();
++        assert!(core.unless_loading(Event::Request(Request::Threads, reply)).is_some(), "answered from it meanwhile");
++        assert!(core.thread_summaries().iter().any(|summary| summary.id == THREAD.to_string()));
++        assert!(!core.families.is_loaded(&FAMILY), "without loading the family");
++
++        core.take_stale_digest().await;
++        assert!(core.stale_digests.is_empty());
++        assert!(core.digests.get(&FAMILY).is_some_and(|digest| !digest.provisional), "taken again");
++        let stored = store.digests().await.expect("reads").remove(&FAMILY).expect("kept");
++        assert_eq!(stored.format, crate::digest::DIGEST_FORMAT);
++    }
++
+     #[tokio::test]
+     async fn a_daemon_ended_without_shutdown_starts_with_the_digests_it_kept_meanwhile() {
+         let (data, _repo, store) = store_with_thread().await;
+diff --git a/crates/silt-daemon/src/search.rs b/crates/silt-daemon/src/search.rs
+index c82edde3..e91514de 100644
+--- a/crates/silt-daemon/src/search.rs
++++ b/crates/silt-daemon/src/search.rs
+@@ -539,7 +539,7 @@ impl Core {
+         let unplaced: Vec<(FamilyId, Vec<ThreadId>)> = self
+             .digests
+             .iter()
+-            .filter(|(family, _)| !self.families().is_loaded(family))
++            .filter(|(family, digest)| !digest.provisional && !self.families().is_loaded(family))
+             .filter_map(|(family, digest)| {
+                 let threads: Vec<ThreadId> = digest
+                     .threads
+@@ -589,7 +589,8 @@ impl Core {
+             if self.families().is_loaded(&family) {
+                 continue;
+             }
+-            let Some(digest) = self.digests.get_mut(&family).filter(|digest| digest.log_len == version) else {
++            let Some(digest) = self.digests.get_mut(&family).filter(|digest| !digest.provisional && digest.log_len == version)
++            else {
+                 continue;
+             };
+             let mut changed = false;

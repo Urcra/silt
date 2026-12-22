@@ -5,6 +5,8 @@ import { lineDiff } from '../src/lineDiff'
 export interface Changed {
   before: string | null
   after: string | null
+  /** Its change as git wrote it, for a file the demo has only the changed lines of. */
+  patch?: string
 }
 
 export type Files = Record<string, Changed>
@@ -18,7 +20,8 @@ interface Line {
   now: number
 }
 
-function linesOf({ before, after }: Changed): Line[] {
+function linesOf({ before, after, patch }: Changed): Line[] {
+  if (patch !== undefined) return patchLines(patch)
   const text = (side: string | null) => (side ?? '').replace(/\n$/, '')
   const one = (side: string | null, mark: '+' | '-') =>
     side === null
@@ -43,6 +46,14 @@ function linesOf({ before, after }: Changed): Line[] {
   })
 }
 
+/** A patch's changed lines, for their counts; what's drawn is the patch itself. */
+function patchLines(patch: string): Line[] {
+  const body = patch.slice(patch.indexOf('\n@@') + 1).split('\n')
+  return body.flatMap((line) =>
+    line[0] === '+' || line[0] === '-' ? [{ mark: line[0], text: line.slice(1), old: 0, now: 0 }] : [],
+  )
+}
+
 function hunksOf(lines: Line[]): Line[][] {
   const hunks: Line[][] = []
   let last = -Infinity
@@ -57,6 +68,7 @@ function hunksOf(lines: Line[]): Line[][] {
 }
 
 function fileDiff(path: string, changed: Changed): string {
+  if (changed.patch !== undefined) return changed.patch
   const head = [
     `diff --git a/${path} b/${path}`,
     `--- ${changed.before === null ? '/dev/null' : `a/${path}`}`,
@@ -75,7 +87,7 @@ function fileDiff(path: string, changed: Changed): string {
 
 const changedOnly = (files: Files) =>
   Object.entries(files)
-    .filter(([, changed]) => changed.before !== changed.after)
+    .filter(([, changed]) => changed.patch !== undefined || changed.before !== changed.after)
     .sort(([a], [b]) => a.localeCompare(b))
 
 /** The files' changes as `git diff` writes them, or one file's. */

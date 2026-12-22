@@ -32,6 +32,47 @@ export function usage(message: string, model: string, input: number, cacheRead: 
   return entry('usage', '', { usage: view })
 }
 
+/** The turn's plan, as the agent keeps it. */
+export const planned = (id: string, steps: [string, 'completed' | 'in_progress' | 'pending'][]): Draft => ({
+  ...called({ id, name: 'TodoWrite', kind: 'other', subject: '', input: {} }),
+  plan: steps.map(([text, status]) => ({ text, status })),
+})
+
+/** A question with choices, and what the person picked. */
+export function questioned(
+  id: string,
+  header: string,
+  question: string,
+  options: [string, string][],
+  picked: string,
+): [Draft, Draft] {
+  const view = { header, question, multi_select: false, options: options.map(([label, description]) => ({ label, description })) }
+  return [
+    entry('tool_call', `AskUserQuestion ${JSON.stringify({ questions: [view] })}`, {
+      tool: { id, name: 'AskUserQuestion', kind: 'question', subject: question, detail: null, subagent: null, questions: [view] },
+    }),
+    entry('tool_result', picked, {
+      outcome: { call: id, failed: false, exit_code: null, answers: [{ question, answer: picked }] },
+    }),
+  ]
+}
+
+/** A subagent's run: the call, its own entries, and its report. */
+export function delegated(id: string, title: string, prompt: string, own: Draft[], report: string): Draft[] {
+  const side = `agent-${id}`
+  const news = (status: string) =>
+    entry('task', '', { task: { id: side, call: id, kind: 'subagent', status, side, summary: null } })
+  return [
+    entry('tool_call', `Agent ${JSON.stringify({ description: title, prompt })}`, {
+      tool: { id, name: 'Agent', kind: 'subagent', subject: title, detail: null, subagent: 'Explore', questions: [] },
+    }),
+    news('running'),
+    ...[prompted(prompt), ...own, said(report)].map((draft) => ({ ...draft, side })),
+    answered(id, report),
+    news('completed'),
+  ]
+}
+
 interface Call {
   id: string
   name: string

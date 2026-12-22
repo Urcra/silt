@@ -1,9 +1,21 @@
 // What the demo's agents do when someone answers or prompts them: the same events a real turn sends, from a script.
 
-import type { EscalationAsked, PermissionAsked, Preset } from '../src/api.generated'
+import type { ApprovalView, EscalationAsked, PermissionAsked, Preset } from '../src/api.generated'
+import type { Files } from './diff'
+import { DIGESTS, making, under } from './patches'
 import * as s from './script'
+import { PULL, PUSH } from './silt'
 
-export type Step = { wait?: number } & ({ draft: s.Draft } | { file: string; after: string } | { ask: PermissionAsked })
+export type Step = { wait?: number } & (
+  | { draft: s.Draft }
+  | { file: string; after: string }
+  | { ask: PermissionAsked }
+  | { approve: ApprovalView }
+  /** Files as they stand from here on, by their patches. */
+  | { patch: Files }
+  /** What a running command prints before it ends. */
+  | { prints: string; text: string }
+)
 
 const step = (draft: s.Draft, wait?: number): Step => ({ draft, wait })
 
@@ -16,7 +28,6 @@ test upload::survives_a_503 ... ok
 test result: ok. 41 passed; 0 failed`
 
 const CHECK = 'cargo test --quiet'
-export const PUSH = 'git push origin HEAD:main'
 
 const asked = (call: string): PermissionAsked => ({
   id: Date.now(),
@@ -52,62 +63,93 @@ export function afterPermission({ title, tool_call }: PermissionAsked, allowed: 
   ]
 }
 
-/** The rest of the opening thread, once the person decided on the port its agent asked for. */
-export function afterPort(call: string, allowed: boolean): Step[] {
+/** The rest of the opening thread, once the person decided on the push, then on the pull request. */
+export function afterApproval(tool: string, allowed: boolean): Step[] {
+  const pushing = tool === PUSH.tool
   if (!allowed)
     return [
-      step(s.answered(call, 'The person refused this.', 1), 300),
+      step(s.answered(pushing ? 'd3' : 'd4', 'The person refused this.', 1), 300),
       step(
         s.said(
-          "Then I'll leave the test out. The log is clear enough: hold at most 4 connections, or move the backup. Nothing outside this checkout was touched.",
+          pushing
+            ? 'Not pushed. The commit is on `feat/sandbox-ports-by-request` in your checkout, for when you want it out.'
+            : 'The branch is pushed, without a pull request.',
         ),
       ),
     ]
-  const test = 'cargo test --test nightly_backup'
+  if (pushing) {
+    const call = {
+      id: 'd4',
+      name: 'mcp__silt__github_pr_create',
+      kind: 'other' as const,
+      subject: 'a draft in Urcra/silt',
+      input: { repo: 'Urcra/silt', into: 'main', draft: true },
+    }
+    return [
+      step(s.answered('d3', 'Pushed feat/sandbox-ports-by-request, new.', 0), 1600),
+      step(s.called(call), 900),
+      { approve: PULL, wait: 300 },
+    ]
+  }
   return [
-    step(
-      s.answered(call, "localhost:5432 is granted. End your turn now: you're restarted with it, and your session goes on.", 0),
-      300,
-    ),
-    step(s.wrote('g6', 'tests/nightly_backup.rs', BACKUP_TEST), 1200),
-    { file: 'tests/nightly_backup.rs', after: BACKUP_TEST, wait: 100 },
-    step(s.answered('g6', 'File created successfully at: tests/nightly_backup.rs'), 100),
-    step(s.ran('g7', test, 'Run the repro'), 500),
-    step(
-      s.answered(
-        'g7',
-        'test uploads_survive_the_backup ... FAILED\n    no connection left\n\ntest result: FAILED. 0 passed; 1 failed',
-        101,
-      ),
-      1800,
-    ),
+    step(s.answered('d4', 'Opened https://github.com/Urcra/silt/pull/1115 as a draft.', 0), 1500),
+    step(s.usage('m6', 'claude-opus-5-5', 900, 41_000, 260), 100),
     step(
       s.said(
-        'That proves it: with 5 connections the same 503 shows up here. The fix is to hold at most 4 connections during a backup.\n\nAll of this ran in the sandbox, with one port you opened. **Details** lists what the gateway refused.',
+        'The draft is up: [Urcra/silt#1115](https://github.com/Urcra/silt/pull/1115). CI starts once you mark it ready.\n\nOne thing to look at in review: the list of well-known services in `crates/silt-daemon/src/folders.rs`. I left out 8080, as dev servers use it more than anything else.',
       ),
     ),
   ]
 }
 
-const BACKUP_TEST = `use ferry::Pool;
-
-/// The nightly backup leaves the database 5 connections.
-#[tokio::test]
-async fn uploads_survive_the_backup() {
-    let pool = Pool::connect("postgres://localhost:5432/ferry_test").await.unwrap();
-    pool.limit_to(5).await.unwrap();
-    pool.upload_parts(16).await.expect("every part has its connection");
+/** What the agent still at work does while the person looks around. */
+export function digestsGoOn(): Step[] {
+  const edit = (path: string, id: string, wait: number): Step[] => {
+    const [call, result] = making(DIGESTS, path, id)
+    return [step(call, wait), { patch: under(DIGESTS, path), wait: 300 }, step(result, 200)]
+  }
+  const test = 'cargo nextest run -p silt-daemon digest memory'
+  return [
+    step(s.thought('**Provisional digests answer reads only.** Anything that writes still needs the family loaded.'), 4000),
+    ...edit('crates/silt-daemon/src/digest.rs', 'f2', 5000),
+    ...edit('crates/silt-daemon/src/loading.rs', 'f3', 7000),
+    ...edit('crates/silt-daemon/src/memory.rs', 'f4', 8000),
+    step(s.ran('f5', test, 'Run the digest and memory tests'), 5000),
+    { prints: 'f5', text: BUILDING, wait: 1500 },
+    step(
+      s.answered(
+        'f5',
+        `${BUILDING}        FAIL [   0.388s] silt-daemon memory::tests::a_stale_digest_answers_until_its_taken_again\n     Summary [   9.846s] 58 tests run: 57 passed, 1 failed, 644 skipped`,
+        100,
+      ),
+      6000,
+    ),
+    step(s.thought('**Search skips provisional families.** It checks that a digest is current, which these never are.'), 3500),
+    ...edit('crates/silt-daemon/src/search.rs', 'f6', 5000),
+    step(s.ran('f7', test, 'Run them again'), 4000),
+    { prints: 'f7', text: BUILDING, wait: 1500 },
+    step(s.answered('f7', `${BUILDING}     Summary [   9.512s] 58 tests run: 58 passed, 644 skipped`, 0), 7000),
+    step(s.usage('n2', 'claude-opus-5-5', 5200, 132_000, 4800), 100),
+    step(
+      s.said(
+        "The app now shows every thread straight away after an update, from the old digests, while the new ones are taken in the background. The families you used last go first, so what you're working on is current within seconds.\n\nOnly a family that never had a digest still holds requests up. Search had to learn about the old ones too, which a test caught.\n\nI can't time it on Windows from here. The log line now says how many families had none, so the next start there will tell.",
+      ),
+      1500,
+    ),
+  ]
 }
-`
+
+const BUILDING =
+  '   Compiling silt-daemon v0.0.1 (crates/silt-daemon)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 41.20s\n    Starting 58 tests across 1 binary (644 tests skipped)\n'
 
 /** What the agent does once the person said whether a call Auto refused may go through. */
 export function afterEscalation({ call }: EscalationAsked, allowed: boolean): Step[] {
-  if (!allowed) return [step(s.said("Then I'll leave it. The upgrade stays in your checkout, for you to review and push."))]
+  if (!allowed) return [step(s.said('Leaving it open, then. All four checks are green, whenever you want to merge.'))]
   return [
     step(s.auto({ call: `${call}-again`, verdict: 'granted', reason: 'You allowed it once.', judge: null, ms: null }), 200),
-    step(s.ran(`${call}-again`, PUSH, 'Push the upgrade'), 100),
-    step(s.answered(`${call}-again`, 'To github.com:skerry/ferry\n   4be392f..a81c07d  HEAD -> main', 0), 1500),
-    step(s.said('Pushed to `main`, as you allowed. The next push asks you again.')),
+    step(s.ran(`${call}-again`, call, 'Merge the pull request'), 100),
+    step(s.answered(`${call}-again`, '✓ Squashed and merged pull request Urcra/silt#1122', 0), 1500),
+    step(s.said("Merged, as you allowed. Tonight's nightly will have it, and the next merge asks you again.")),
   ]
 }
 
@@ -115,7 +157,7 @@ export function afterEscalation({ call }: EscalationAsked, allowed: boolean): St
 export const talkFor = (agent: string): Step[] => [
   step(
     s.said(
-      `This demo has no model behind it, so ${agent} can't answer that here. In Silt you would get its reply in this place, and could go on from it, fork it, or hand it to another agent.\n\nTo see an agent change code, start a thread in **ferry**.`,
+      `This demo has no model behind it, so ${agent} can't answer that here. In Silt you would get its reply in this place, and could go on from it, fork it, or hand it to another agent.\n\nTo see an agent change code, start a thread in **silt**.`,
     ),
     700,
   ),
@@ -128,7 +170,7 @@ export function turnFor(prompt: string, preset: Preset, agent: string, id: strin
   const begin = [
     step(s.thought('**Reading the project first.** Then the smallest change that does it.'), 600),
     step(s.read(`${id}-1`, 'README.md'), 300),
-    step(s.answered(`${id}-1`, '# ferry\n\nUploads large files in parts, and picks up where it stopped.'), 500),
+    step(s.answered(`${id}-1`, ''), 500),
     step(
       s.said(
         `This demo has no model behind it, so I can't really work on that. Here is what a turn with ${agent} looks like: I'll note what you asked for in a file, then check the project.`,

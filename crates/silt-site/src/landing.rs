@@ -35,11 +35,11 @@ const LOOKS: &[(&str, Look)] = &[
 
 /// The parts of the demo the page offers, by the names `web/demo/main.tsx` knows them by.
 const TOUR: &[(&str, &str)] = &[
-    ("sandbox", "Watch it hit the sandbox"),
+    ("work", "Watch an agent work"),
+    ("sandbox", "Approve what leaves the sandbox"),
     ("auto", "Overrule Auto’s refusal"),
     ("offline", "Go offline"),
     ("rules", "Set a workspace’s rules"),
-    ("new", "Start a thread"),
     ("usage", "Compare what agents cost"),
 ];
 
@@ -159,7 +159,7 @@ fn try_it_section() -> String {
     format!(
         "<div id=\"try\" class=\"wrap try\"><a class=\"skip\" href=\"#features\">Skip the demo</a><div class=\"tour\" role=\"group\" aria-label=\"What to try\">{tour}</div>\
          <div class=\"window\"><iframe src=\"demo/index.html\" title=\"Silt, running in this page\" loading=\"lazy\"></iframe></div>\
-         <p class=\"note\">This is the app itself, on made-up threads, and most of it works. The agents follow a script, no model runs, and nothing you type leaves this page. \
+         <p class=\"note\">This is the app itself. The work on silt in it is real commits, with conversations written around them. No model runs, and nothing you type leaves this page. \
          <a href=\"demo/index.html\" target=\"_blank\" rel=\"noopener\">Open it full size</a></p></div>"
     )
 }

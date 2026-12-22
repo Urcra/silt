@@ -228,7 +228,7 @@ SILT="$PWD/target/perf/silt" pnpm -C web exec playwright test --project=real --n
 `cargo run -p silt-site` builds this site into `target/site`: the landing page, the guide, self-hosting, the reference, these pages, the changelog and the ADRs' index, as static HTML. Each `##` section of `docs/landing.md` is a section of the landing page; `crates/silt-site/src/landing.rs` says which get a figure. It fails when a page links to a doc that isn't there, a changelog entry is misnamed, or two ADRs have one number.
 
 The landing page also has Silt to try, when `pnpm -C web demo` has built it into `web/demo-dist` first; without it, the page leaves its place out. It's the web UI from `web/src/`, unchanged, on a stand-in for the daemon that runs in the page (`web/demo/`):
-- `world.ts` has its made-up threads, projects and workspaces, and `turns.ts` what its agents do when answered or prompted. Both are typed by `api.generated.ts`, so a change to the API that the demo doesn't follow fails `tsc`.
+- `silt.ts` has a week of work on Silt itself: real commits, whose diffs are in `patches/`, with conversations written around them. `world.ts` has the other projects, and `turns.ts` what the agents do when answered or prompted. All of it is typed by `api.generated.ts`, so a change to the API that the demo doesn't follow fails `tsc`.
 - `daemon.ts` answers the API's paths. A path it lacks says so where the UI shows it; built with `--mode development`, it names each in the console.
 
 ## Rust style

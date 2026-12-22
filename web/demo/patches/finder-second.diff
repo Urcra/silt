@@ -1,0 +1,88 @@
+diff --git a/crates/silt-os/src/login_path.rs b/crates/silt-os/src/login_path.rs
+index 8a95971b..8670d759 100644
+--- a/crates/silt-os/src/login_path.rs
++++ b/crates/silt-os/src/login_path.rs
+@@ -1,32 +1,35 @@
+ //! The `PATH` the person's terminal has, for a `silt` started without it.
+ //!
+ //! macOS starts whatever Finder, the Dock or launchd opens with launchd's
+-//! bare `PATH`, so a daemon the desktop app started found none of the agent
+-//! CLIs installed by Homebrew, nvm or npm, and an agent found by its full
+-//! path couldn't run its `#!/usr/bin/env node`. Elsewhere a desktop session
+-//! hands its apps the session's own `PATH`, which isn't bare.
++//! bare `PATH`, and a command run over SSH gets little more, so a daemon
++//! started either way found none of the agent CLIs installed by Homebrew,
++//! nvm or npm, and an agent found by its full path couldn't run its
++//! `#!/usr/bin/env node`. Elsewhere a desktop session hands its apps the
++//! session's own `PATH`.
+ 
+ #[cfg(any(target_os = "macos", test))]
+ use std::ffi::{OsStr, OsString};
+ #[cfg(any(target_os = "macos", test))]
+ use std::path::Path;
+ 
+-/// What launchd gives a process it starts, and nothing more.
++/// Every login shell on macOS runs `path_helper` (`/etc/zprofile`,
++/// `/etc/profile`), whose `/etc/paths` starts with it; launchd's `PATH`, and
++/// a command run over SSH without a login shell, lack it.
+ #[cfg(any(target_os = "macos", test))]
+-const LAUNCHD_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
++const LOGIN_MARK: &str = "/usr/local/bin";
+ 
+ /// Brackets the `PATH` a shell prints, apart from whatever its profile prints.
+ #[cfg(any(target_os = "macos", test))]
+ const MARKER: &str = "__silt_login_path__";
+ 
+ /// Gives this process the login shell's `PATH`, ahead of its own, when its
+-/// own is launchd's bare one. Call it first thing in `main`, before any
+-/// other thread starts: it changes the process's environment.
++/// own didn't come from a login shell. Call it first thing in `main`, before
++/// any other thread starts: it changes the process's environment.
+ pub fn adopt() {
+     #[cfg(target_os = "macos")]
+     {
+         let current = std::env::var_os("PATH").unwrap_or_default();
+-        if !is_bare(&current) {
++        if !lacks_login_path(&current) {
+             return;
+         }
+         let Some(login) = from_shell(std::time::Duration::from_secs(5)) else { return };
+@@ -39,12 +42,9 @@ pub fn adopt() {
+     }
+ }
+ 
+-/// Whether `path` names launchd's directories alone.
+ #[cfg(any(target_os = "macos", test))]
+-fn is_bare(path: &OsStr) -> bool {
+-    std::env::split_paths(path)
+-        .filter(|dir| !dir.as_os_str().is_empty())
+-        .all(|dir| LAUNCHD_PATH.iter().any(|bare| dir == Path::new(bare)))
++fn lacks_login_path(path: &OsStr) -> bool {
++    !std::env::split_paths(path).any(|dir| dir == Path::new(LOGIN_MARK))
+ }
+ 
+ /// The command printing `PATH` between markers, in `shell`'s own syntax:
+@@ -113,12 +113,17 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn only_launchds_own_path_is_bare() {
+-        assert!(is_bare(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")));
+-        assert!(is_bare(OsStr::new("/usr/bin:/bin")));
+-        assert!(is_bare(OsStr::new("")));
+-        assert!(!is_bare(OsStr::new("/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")));
+-        assert!(!is_bare(OsStr::new("/usr/local/bin:/usr/bin:/bin")));
++    fn a_path_without_path_helpers_entries_lacks_the_login_shells() {
++        assert!(lacks_login_path(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")), "launchd's");
++        assert!(
++            lacks_login_path(OsStr::new("/Users/ada/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin")),
++            "over SSH, with a profile's additions"
++        );
++        assert!(lacks_login_path(OsStr::new("")));
++        let terminal =
++            "/Users/ada/.nvm/versions/node/v26/bin:/opt/homebrew/bin:/usr/local/bin:/System/Cryptexes/App/usr/bin:/usr/bin:/bin";
++        assert!(!lacks_login_path(OsStr::new(terminal)));
++        assert!(!lacks_login_path(OsStr::new("/usr/local/bin:/usr/bin:/bin")));
+     }
+ 
+     #[test]

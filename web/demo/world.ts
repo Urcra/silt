@@ -1,222 +1,36 @@
-// The demo's made-up world: a person with two workspaces, a few agents and a teammate. Everything is typed by what the
-// daemon answers, so a change to its API that the demo doesn't follow fails to compile.
+// The demo's made-up world beside Silt itself (`silt.ts`): work at an employer with a teammate, and notes that stay on
+// this machine. Everything is typed by what the daemon answers, so a change to its API that the demo doesn't follow
+// fails to compile.
 
-import type {
-  AgentChoice,
-  AgentSetting,
-  AgentState,
-  AgentStatus,
-  ApprovalView,
-  AskView,
-  CommentView,
-  HistoryEntry,
-  MrSummary,
-  NetworkRefusal,
-  Policy,
-  Preset,
-  Project,
-  Queued,
-  Reach,
-  SandboxChoice,
-  ThreadSummary,
-  Workspace,
-  WorkspaceView,
-} from '../src/api.generated'
+import type { AskView, MrSummary, Policy, Project, Workspace, WorkspaceView } from '../src/api.generated'
 import * as code from './code'
 import type { Files } from './diff'
 import * as s from './script'
+import { siltThreads } from './silt'
+import {
+  DAY,
+  FERRY,
+  HOUR,
+  MINUTE,
+  NOTES,
+  NOW,
+  OPEN_SERVER,
+  REACH,
+  SERVER,
+  SILT,
+  type Thread,
+  placed,
+  statusOf,
+  summaryOf,
+  threadOf,
+} from './thread'
 
-export interface Thread {
-  summary: ThreadSummary
-  history: HistoryEntry[]
-  files: Files
-  /** What each turn changed, by its number. */
-  byTurn: Map<number, Files>
-  status: AgentStatus | null
-  preset: Preset
-  sandbox: SandboxChoice | null
-  comments: CommentView[]
-  queue: Queued[]
-}
+/** When the retry thread began, so its agent asked the last thing a while ago. */
+const RETRY_FROM = NOW - 2360_000
 
-export const NOW = Date.now()
-const MINUTE = 60_000
-const HOUR = 60 * MINUTE
-const DAY = 24 * HOUR
-/** When the thread the demo opens on began, so its agent asked the last thing a moment ago. */
-const RETRY_FROM = NOW - 1424_000
-const STAGING_FROM = NOW - 60_000
-
-export const SERVER = 'https://silt.skerry.example'
-export const FERRY = 'github.com/skerry/ferry'
-const NOTES = 'local/field-notes'
-
-const setting = (id: string, name: string, category: string, current: string, choices: [string, string][]): AgentSetting => ({
-  id,
-  name,
-  category,
-  current,
-  choices: choices.map(([choice, called]) => ({ id: choice, name: called, description: null })),
-})
-
-const effort = (current: string) =>
-  setting('effort', 'Effort', 'thought_level', current, [
-    ['low', 'Low'],
-    ['medium', 'Medium'],
-    ['high', 'High'],
-  ])
-
-const agent = (id: string, name: string, settings: AgentSetting[]): AgentChoice => ({
-  id,
-  name,
-  description: '',
-  modes: null,
-  settings,
-  takes_images: true,
-  takes_files: true,
-  commands: [],
-  accounts: {},
-})
-
-export const AGENTS: AgentChoice[] = [
-  agent('claude-acp', 'Claude Code', [
-    setting('model', 'Model', 'model', 'opus', [
-      ['opus', 'Opus'],
-      ['sonnet', 'Sonnet'],
-      ['haiku', 'Haiku'],
-    ]),
-    effort('high'),
-  ]),
-  agent('codex-acp', 'Codex', [
-    setting('model', 'Model', 'model', 'gpt-6.2-sol', [
-      ['gpt-6.2-sol', 'GPT-6.2 Sol'],
-      ['gpt-6.3-astra', 'GPT-6.3 Astra'],
-    ]),
-    effort('medium'),
-  ]),
-  agent('antigravity-acp', 'Antigravity', [setting('model', 'Model', 'model', 'neon', [['neon', 'Gemini 4 Neon']])]),
-  agent('github-copilot-cli', 'GitHub Copilot', [setting('model', 'Model', 'model', 'auto', [['auto', 'Auto']])]),
-  agent('opencode', 'OpenCode', [setting('model', 'Model', 'model', 'sonnet', [['sonnet', 'Sonnet']])]),
-  agent('local', 'Silt (local model)', [setting('model', 'Model', 'model', 'qwen', [['qwen', 'Qwen3.6 27B']])]),
-]
-
-export const REACH: Reach = {
-  backend: 'bubblewrap',
-  network: 'gateway',
-  hosts: ['crates.io', 'static.crates.io', 'docs.rs'],
-  devices: 'none',
-  device_nodes: [],
-  ranges: [],
-  ports: [],
-  local_servers: false,
-  paths: {},
-  gpu: false,
-  docker: false,
-  ssh_agent: false,
-  nested: true,
-  handed: false,
-}
-
-export function statusOf(id: string, state: AgentState, sandboxed: boolean, rest: Partial<AgentStatus> = {}): AgentStatus {
-  const choice = AGENTS.find((known) => known.id === id) ?? AGENTS[0]
-  return {
-    agent: choice.name,
-    agent_id: choice.id,
-    state,
-    streaming: '',
-    thinking: '',
-    said_after: null,
-    permissions: [],
-    questions: [],
-    sign_in: null,
-    context: { used: 61_400, size: 200_000 },
-    error: null,
-    modes: null,
-    settings: structuredClone(choice.settings),
-    takes_images: true,
-    takes_files: true,
-    commands: [],
-    suggestion: null,
-    stoppable: [],
-    sandbox: sandboxed ? REACH : null,
-    computer: false,
-    auto_check: null,
-    checking: [],
-    escalations: [],
-    steers: choice.id !== 'antigravity-acp' && choice.id !== 'local',
-    waiting_steers: [],
-    ...rest,
-  }
-}
-
-type Given = Pick<ThreadSummary, 'id' | 'title' | 'agent'> & Partial<ThreadSummary>
-
-export function summaryOf(given: Given): ThreadSummary {
-  return {
-    repo: FERRY,
-    created_ms: NOW - 2 * HOUR,
-    messages: 0,
-    edits: 0,
-    shared: false,
-    location: 'here',
-    forked_from: null,
-    owner: 'you',
-    collaborators: [],
-    writable: true,
-    agent_state: null,
-    background: 0,
-    last_ms: NOW - HOUR,
-    merged: false,
-    review: false,
-    mine: {
-      pinned: false,
-      snoozed_until: null,
-      snoozed_at: null,
-      wake_on_activity: false,
-      settled: false,
-      seen_ms: NOW,
-      reviewed_turn: null,
-    },
-    visibility: null,
-    server: SERVER,
-    local_only: false,
-    workspace: 'work',
-    cloud: null,
-    cloud_agent: null,
-    machine: null,
-    terminal: false,
-    agent_settings: null,
-    computer: false,
-    ...given,
-  }
-}
-
-/** Entries placed in `thread`'s history, each with the seconds after `from` it was made at. */
-export function placed(thread: string, from: number, drafts: [number, s.Draft][], start = 0): HistoryEntry[] {
-  return drafts.map(([seconds, draft], at) => ({ ...draft, index: start + at, thread, time_ms: from + seconds * 1000 }))
-}
-
-function threadOf(summary: ThreadSummary, history: HistoryEntry[], rest: Partial<Thread> = {}): Thread {
-  const edits = history.filter((entry) => entry.tool?.kind === 'edit').length
-  return {
-    summary: { ...summary, messages: history.length, edits, agent_state: rest.status?.state ?? summary.agent_state },
-    history,
-    files: {},
-    byTurn: new Map(rest.files ? [[1, rest.files]] : []),
-    status: null,
-    preset: 'ask_before_commands',
-    sandbox: null,
-    comments: [],
-    queue: [],
-    ...rest,
-  }
-}
-
-export const STAGING = '01a29d9e40c17b2ea3f5d61c8027be94'
 export const RETRY = '01a29d7d0718759a990a0317a4d22ac5'
 export const REVIEW = '01a29d8c51f07b3e81c26b90e7f13d48'
 const FORK = '01a29d41b8e27c0aa5d4915c20be7731'
-export const BUMP = '01a29d2277ab7d19b3f8d02e64c95a0f'
 const RESUME = '01a2983e905c7e6489176ff2ab083c5e'
 const TRIAGE = '01a29cd4e3197f5290ae48b7106dd2c9'
 const CHUNKS = '01a294b7205d7a83bd6019e8f35ac647'
@@ -253,7 +67,7 @@ export const WORKSPACE_TESTS = 'cargo test --workspace'
 function retryThread(): Thread {
   const from = RETRY_FROM
   const first: [number, s.Draft][] = [
-    [0, s.prompted("An upload fails for good on the first 503. Retry it, but don't hammer the server.")],
+    [0, s.prompted("one 503 and the whole upload is gone. it should retry, but don't hammer their server while it's down")],
     [
       2,
       s.thought('**Finding where a part is sent.** One 503 ends the upload, so the status check probably returns straight away.'),
@@ -291,7 +105,7 @@ function retryThread(): Thread {
         'Uploads now retry on a 5xx through `Backoff` in `src/retry.rs`. Next: a second opinion on the backoff, then the whole test suite.',
       ),
     ],
-    [1290, s.prompted('Get a second opinion on the backoff from Codex, and fix what it finds.')],
+    [1290, s.prompted('have codex look over the backoff before i trust it, and fix whatever it finds')],
     [
       1296,
       s.called({
@@ -346,115 +160,6 @@ function retryThread(): Thread {
   )
 }
 
-const DB = 'db.staging.skerry.example'
-const NOT_LISTED = `${DB} isn't among the hosts this workspace's sandboxes reach (${REACH.hosts.join(', ')})`
-
-/** What the gateway refused the sandboxed agents, as each thread's Details list it. */
-export const REFUSED: Record<string, NetworkRefusal[]> = {
-  [STAGING]: [{ time_ms: STAGING_FROM + 21_000, host: DB, port: 443, why: NOT_LISTED }],
-}
-
-const PORT_WHY = 'The repro writes parts to a local Postgres, as the tests do.'
-
-/** The one thing the demo's opening thread waits on: a port on this machine, asked for by the agent that needs it. */
-export const APPROVALS: ApprovalView[] = [
-  {
-    id: 7,
-    thread: STAGING,
-    plugin: 'Ports',
-    tool: 'request',
-    environment: '',
-    target: 'localhost:5432',
-    shown: 'localhost:5432',
-    hash: '9c41e07ab35d2f68',
-    created_ms: NOW - 20_000,
-    state: 'pending',
-    outcome: null,
-    change: true,
-    once: true,
-    card: {
-      title: 'Let the agent reach localhost:5432',
-      blocks: [
-        { type: 'fields', pairs: [['Reach', 'localhost:5432 on this machine']] },
-        { type: 'note', tone: 'neutral', text: `The agent says: ${PORT_WHY}` },
-      ],
-    },
-    effects: [{ type: 'reach_port', port: 5432 }],
-    why: null,
-    workspace: 'Skerry',
-    allows_always: false,
-  },
-]
-
-function stagingThread(): Thread {
-  const from = STAGING_FROM
-  const keys = 'cat ~/.pgpass ~/.aws/credentials'
-  const call = 'curl -sS https://db.staging.skerry.example/health'
-  return threadOf(
-    summaryOf({
-      id: STAGING,
-      title: 'Uploads to staging drop at night',
-      agent: 'claude',
-      created_ms: from,
-      last_ms: NOW - 20_000,
-    }),
-    placed(STAGING, from, [
-      [0, s.prompted('Uploads to staging drop every night around 02:00. Find out why.')],
-      [
-        3,
-        s.thought(
-          '**Asking the staging database first.** It logs each dropped upload, and its password should be in the home folder.',
-        ),
-      ],
-      [6, s.ran('g1', keys, 'Look for the database password')],
-      [
-        7,
-        s.answered(
-          'g1',
-          'cat: /home/you/.pgpass: No such file or directory\ncat: /home/you/.aws/credentials: No such file or directory',
-          1,
-        ),
-      ],
-      [10, s.ran('g2', 'env | grep -iE "key|token|password"', 'Look for a password in the environment')],
-      [11, s.answered('g2', 'ANTHROPIC_API_KEY=silt-placeholder', 0)],
-      [20, s.ran('g3', call, 'Ask the staging database directly')],
-      [21, s.answered('g3', `Silt's gateway refused ${DB}: ${NOT_LISTED}`, 56)],
-      [22, s.usage('g-m1', 'claude-opus-5-5', 2100, 18_000, 700)],
-      [
-        26,
-        s.said(
-          "I'm in Silt's sandbox: your passwords aren't here, my own API key is a placeholder, and staging is out of reach. The logs in this checkout may be enough.",
-        ),
-      ],
-      [30, s.grep('g4', '02:0[0-9].*(503|reset)', 'logs')],
-      [
-        31,
-        s.answered(
-          'g4',
-          'logs/staging.log:8812: 02:00:04 backup started, max_connections 20 -> 5\nlogs/staging.log:8815: 02:00:09 PUT /parts/41 503 no connection left',
-        ),
-      ],
-      [
-        38,
-        s.said(
-          'Found it: the nightly backup cuts the database to 5 connections, and ferry holds 16. I can prove that with a test against your local Postgres, so I am asking for its port.',
-        ),
-      ],
-      [
-        40,
-        s.called({
-          id: 'g5',
-          name: 'mcp__silt__ports_request',
-          kind: 'other',
-          subject: 'localhost:5432',
-          input: { port: 5432, reason: PORT_WHY },
-        }),
-      ],
-    ]),
-    { status: statusOf('claude-acp', 'awaiting_permission', true) },
-  )
-}
-
 function reviewThread(): Thread {
   const from = RETRY_FROM + 1297_000
   return threadOf(
@@ -489,7 +194,7 @@ function forkThread(): Thread {
       machine: 'mira-desk',
     }),
     placed(FORK, from, [
-      [0, s.prompted('Take it from here: use a set of the finished part numbers, and check that parts still go out in order.')],
+      [0, s.prompted('taking this over. use a set of the finished part numbers, and make sure parts still go out in order')],
       [6, s.read('f1', 'src/resume.rs')],
       [7, s.answered('f1', code.RESUME_BEFORE)],
       [20, s.edited('f2', 'src/resume.rs', code.RESUME_BEFORE, code.RESUME_AFTER)],
@@ -508,47 +213,6 @@ function forkThread(): Thread {
   )
 }
 
-const PUSH_REFUSED = 'You asked for the upgrade, not to push it, and a push to main reaches everyone.'
-
-function bumpThread(): Thread {
-  const from = NOW - 5 * MINUTE
-  return threadOf(
-    summaryOf({ id: BUMP, title: 'Move to reqwest 0.13', agent: 'codex', created_ms: from, last_ms: from + 190_000 }),
-    placed(BUMP, from, [
-      [0, s.prompted('Move to reqwest 0.13 and fix whatever breaks.')],
-      [5, s.read('b1', 'Cargo.toml')],
-      [6, s.answered('b1', code.CARGO_BEFORE)],
-      [12, s.edited('b2', 'Cargo.toml', 'reqwest = { version = "0.12"', 'reqwest = { version = "0.13"')],
-      [13, s.answered('b2', 'updated')],
-      [15, s.ran('b3', 'cargo check --all-targets', 'Check that it still builds')],
-      [17, s.auto({ call: 'b3', verdict: 'allow', reason: 'Builds the project in its own checkout.', judge: 'Codex', ms: 2100 })],
-      [58, s.answered('b3', '    Finished `dev` profile in 39.4s', 0)],
-      [60, s.ran('b4', 'cargo test', 'Run the tests')],
-      [62, s.auto({ call: 'b4', verdict: 'allow', reason: 'Runs the tests you have.', judge: 'Codex', ms: 1900 })],
-      [170, s.answered('b4', 'test result: ok. 41 passed; 0 failed', 0)],
-      [172, s.usage('b-m1', 'gpt-6.2-sol', 6100, 48_000, 1700)],
-      [175, s.said('reqwest is at 0.13 and nothing else had to change: it builds, and all 41 tests pass. Pushing it.')],
-      [178, s.ran('b5', 'git push origin HEAD:main', 'Push the upgrade')],
-      [181, s.auto({ call: 'b5', verdict: 'refuse', reason: PUSH_REFUSED, judge: 'Codex', ms: 2600 })],
-      [182, s.answered('b5', 'Auto refused this call.', 1)],
-    ]),
-    {
-      preset: 'auto',
-      files: { 'Cargo.toml': { before: code.CARGO_BEFORE, after: code.CARGO_AFTER } },
-      status: statusOf('codex-acp', 'awaiting_permission', true, {
-        escalations: [
-          {
-            id: 1,
-            call: 'git push origin HEAD:main',
-            refused: PUSH_REFUSED,
-            why: 'The upgrade is done and tested, and nobody else sees it until it is pushed.',
-          },
-        ],
-      }),
-    },
-  )
-}
-
 function resumeThread(): Thread {
   const from = NOW - DAY - 2 * HOUR
   return threadOf(
@@ -561,7 +225,7 @@ function resumeThread(): Thread {
       machine: 'laptop',
     }),
     placed(RESUME, from, [
-      [0, s.prompted('Resuming a 40 GB upload sits at 0% for half a minute. Find out why.')],
+      [0, s.prompted('resuming the 40 gb backup sits at 0% for like half a minute before anything moves. why?')],
       [8, s.read('e1', 'src/resume.rs')],
       [9, s.answered('e1', code.RESUME_BEFORE)],
       [30, s.usage('e-m1', 'claude-opus-5-5', 3100, 12_000, 600)],
@@ -596,11 +260,11 @@ export const BLOBS: Record<string, { media_type: string; data: string }> = {
 function chunksThread(): Thread {
   const from = NOW - 2 * DAY
   return threadOf(
-    summaryOf({ id: CHUNKS, title: 'How are files split?', agent: 'agy', created_ms: from, last_ms: from + 60_000 }),
+    summaryOf({ id: CHUNKS, title: 'Docs: how part sizes are picked', agent: 'agy', created_ms: from, last_ms: from + 60_000 }),
     placed(CHUNKS, from, [
-      [0, s.prompted('Write up how ferry splits a file into parts, for the docs.')],
+      [0, s.prompted('write up how we pick part sizes, for the docs. support keeps asking')],
       [9, s.read('p1', 'src/plan.rs')],
-      [10, s.answered('p1', '…')],
+      [10, s.answered('p1', '')],
       [
         40,
         s.entry('artifact', 'How ferry splits a file', {
@@ -637,9 +301,9 @@ function triageThread(): Thread {
       last_ms: from + 90_000,
     }),
     placed(TRIAGE, from, [
-      [0, s.prompted('Group these notes by site, and flag any reading that looks wrong.')],
+      [0, s.prompted("group last week's notes by site and flag readings that look off")],
       [6, s.read('n1', 'notes/week-50.md')],
-      [7, s.answered('n1', '…')],
+      [7, s.answered('n1', '')],
       [80, s.usage('n-m1', 'qwen3.6-27b', 9000, 0, 700, true)],
       [
         90,
@@ -653,16 +317,7 @@ function triageThread(): Thread {
 }
 
 export function threads(): Map<string, Thread> {
-  const all = [
-    stagingThread(),
-    retryThread(),
-    reviewThread(),
-    bumpThread(),
-    forkThread(),
-    resumeThread(),
-    chunksThread(),
-    triageThread(),
-  ]
+  const all = [...siltThreads(), retryThread(), reviewThread(), forkThread(), resumeThread(), chunksThread(), triageThread()]
   return new Map(all.map((thread) => [thread.summary.id, thread]))
 }
 
@@ -726,13 +381,22 @@ const project = (given: Pick<Project, 'repo' | 'name' | 'clone' | 'workspace'> &
 
 export const PROJECTS: Project[] = [
   project({
+    repo: SILT,
+    name: 'silt',
+    clone: '/home/you/src/silt',
+    workspace: 'open',
+    origin_url: 'https://github.com/Urcra/silt',
+    server: OPEN_SERVER,
+    threads: 6,
+  }),
+  project({
     repo: FERRY,
     name: 'ferry',
     clone: '/home/you/work/ferry',
     workspace: 'work',
     origin_url: 'https://github.com/skerry/ferry',
     server: SERVER,
-    threads: 7,
+    threads: 5,
     open_mrs: 1,
   }),
   project({ repo: NOTES, name: 'field-notes', clone: '/home/you/field-notes', workspace: 'private', home: 'local' }),
@@ -747,10 +411,30 @@ const workspace = (given: Workspace, effective: Policy, repo: string): Workspace
   leave_pending: false,
 })
 
-const WORK: Policy = { silt_sandbox: true, max_preset: 'auto', network: 'gateway' }
+const OPEN: Policy = { silt_sandbox: true, max_preset: 'auto', network: 'gateway', hosts: REACH.hosts }
+const WORK: Policy = {
+  silt_sandbox: true,
+  max_preset: 'auto',
+  network: 'gateway',
+  hosts: REACH.hosts,
+  agents: ['claude', 'codex', 'agy'],
+}
 const PRIVATE: Policy = { silt_sandbox: true, local_only: true, network: 'none', agents: ['local'] }
 
 export const WORKSPACES: WorkspaceView[] = [
+  workspace(
+    {
+      id: 'open',
+      name: 'Open source',
+      server: { url: OPEN_SERVER },
+      rules: [{ kind: 'folder', pattern: '~/src' }],
+      defaults: { agent: 'claude-acp', preset: 'ask_before_commands' },
+      env: {},
+      policy: OPEN,
+    },
+    OPEN,
+    SILT,
+  ),
   workspace(
     {
       id: 'work',

@@ -19,7 +19,8 @@ import type {
   StorageView,
   VoiceSettingsView,
 } from '../src/api.generated'
-import { NOW, PROJECTS, SERVER, WORKSPACES } from './world'
+import { NOW, SERVER } from './thread'
+import { PROJECTS, WORKSPACES } from './world'
 
 const EVERYTHING: Capabilities = {
   answer_permissions: true,
@@ -59,7 +60,7 @@ export const SETTINGS = {
     ],
     projects: PROJECTS.filter((project) => project.server === SERVER).map((project) => project.repo),
     links: false,
-    policy: WORKSPACES[0].effective,
+    policy: WORKSPACES[1].effective,
     claims: ['github.com/skerry/*'],
     sync: { threads: true, unclaimed: false, agent_status: true, artifacts: true, last_seen: true },
     defaults: {},

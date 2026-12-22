@@ -3,16 +3,19 @@ import type {
   AccessView,
   ApprovalView,
   CommentView,
+  DiffStatsPage,
   HistoryPage,
   LiveState,
   MrDetails,
   ThreadLink,
   ThreadSummary,
+  TurnInfo,
 } from '../src/api.generated'
 import { parseFiles } from '../src/diffParse'
 import { install } from './daemon'
 import { diffOf, statsOf } from './diff'
-import { BUMP, MR, RETRY, STAGING } from './world'
+import { DIGESTS_THREAD, PORTS_THREAD, SIGN_THREAD } from './silt'
+import { MR, RETRY } from './world'
 
 const ask = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
   const response = await fetch(path, { method, body: body === undefined ? undefined : JSON.stringify(body) })
@@ -88,22 +91,45 @@ test('reverting to a turn puts its files back and marks what came after', async 
 })
 
 test('Auto’s refusal waits for the person, and goes through once they allow it', async () => {
-  const { agent } = await ask<LiveState>('GET', `/api/threads/${BUMP}/live`)
+  const { agent } = await ask<LiveState>('GET', `/api/threads/${SIGN_THREAD}/live`)
   expect(agent?.escalations).toHaveLength(1)
-  await ask('POST', `/api/threads/${BUMP}/agent/escalation`, { escalation: 1, allow: true, words: null })
+  await ask('POST', `/api/threads/${SIGN_THREAD}/agent/escalation`, { escalation: 1, allow: true, words: null })
   await vi.advanceTimersByTimeAsync(10_000)
-  expect((await history(BUMP)).entries.at(-1)?.text).toContain('Pushed to')
+  expect((await history(SIGN_THREAD)).entries.at(-1)?.text).toContain('Merged, as you allowed')
 })
 
-test('the opening thread waits on a port, and goes on once it is approved', async () => {
-  const [asked] = await ask<ApprovalView[]>('GET', `/api/approvals?thread=${STAGING}`)
-  expect(asked.effects).toEqual([{ type: 'reach_port', port: 5432 }])
-  const { refused } = await ask<AccessView>('GET', `/api/threads/${STAGING}/access`)
+test('the opening thread waits to push, then to open its pull request', async () => {
+  const waiting = () => ask<ApprovalView[]>('GET', `/api/approvals?thread=${PORTS_THREAD}`)
+  const answer = async ({ id, hash }: ApprovalView) => {
+    await ask('POST', `/api/approvals/${id}`, { approve: true, hash, grant: null })
+    await vi.advanceTimersByTimeAsync(20_000)
+  }
+  const [push] = await waiting()
+  expect(push.effects[0]).toMatchObject({ type: 'git_push', reference: 'refs/heads/feat/sandbox-ports-by-request' })
+  await answer(push)
+  const [pull] = await waiting()
+  expect(pull.tool).toBe('pr_create')
+  await answer(pull)
+  expect(await waiting()).toEqual([])
+  expect((await history(PORTS_THREAD)).entries.at(-1)?.text).toContain('The draft is up')
+  const { refused } = await ask<AccessView>('GET', `/api/threads/${PORTS_THREAD}/access`)
   expect(refused[0].why).toContain("isn't among the hosts")
-  await ask('POST', `/api/approvals/${asked.id}`, { approve: true, hash: asked.hash, grant: null })
-  await vi.advanceTimersByTimeAsync(20_000)
-  expect((await history(STAGING)).entries.at(-1)?.text).toContain('That proves it')
-  expect(await ask('GET', '/api/approvals')).toEqual([])
+})
+
+test('the agent at work as the page opens finishes by itself, its changes growing as it goes', async () => {
+  await vi.advanceTimersByTimeAsync(120_000)
+  expect((await history(DIGESTS_THREAD)).entries.at(-1)?.text).toContain('straight away after an update')
+  expect(parseFiles(await ask<string>('GET', `/api/threads/${DIGESTS_THREAD}/diff`))).toHaveLength(4)
+})
+
+test('a subagent’s prompt is not a turn of the thread', async () => {
+  const turns = await ask<TurnInfo[]>('GET', `/api/threads/${PORTS_THREAD}/turns`)
+  expect(turns).toHaveLength(4)
+})
+
+test('a real commit’s diff counts as git counts it', async () => {
+  const { totals } = await ask<DiffStatsPage>('GET', `/api/threads/${SIGN_THREAD}/diff/stats`)
+  expect(totals).toMatchObject({ files: 3, added: 5, removed: 1 })
 })
 
 test('approving the merge request brings its change into the thread it was made for', async () => {

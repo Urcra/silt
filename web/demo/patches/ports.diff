@@ -1,0 +1,1669 @@
+diff --git a/changes/1112-ports-by-request.added.md b/changes/1112-ports-by-request.added.md
+new file mode 100644
+index 00000000..3fc22785
+--- /dev/null
++++ b/changes/1112-ports-by-request.added.md
+@@ -0,0 +1 @@
++- An agent in Silt's sandbox can ask to reach a port on this machine's localhost, such as the app's database, or local servers for the test and dev servers it starts itself, with Ports, shipped with Silt and on in every workspace. It asks as it does for a folder: the workspace's rules answer first (`silt workspace policy --ask-ports 5432:ask,local-servers:allow`), or a card asks you, and the agent is restarted with it. Local servers are every port but those already running, well-known services' and Silt's own. [Silt's sandbox](docs/guide/sandbox.md#ports-on-this-machine)
+diff --git a/crates/silt-cli/src/commands.rs b/crates/silt-cli/src/commands.rs
+index 668ccadf..7f4ae5e5 100644
+--- a/crates/silt-cli/src/commands.rs
++++ b/crates/silt-cli/src/commands.rs
+@@ -646,16 +646,25 @@ impl Run<'_> {
+         let data = paths::data_dir();
+         let run = run_of(&self.held.token);
+         let mut start = start;
+-        for attempt in 0u32.. {
+-            let folders = match &self.held.reach {
+-                Some(_) => silt_daemon::folders::still_allowed(
++        let grants = || {
++            (
++                silt_daemon::folders::still_allowed(
+                     silt_daemon::folders::granted(&data, self.thread, run.as_deref(), epoch_ms()),
+                     self.held.policy.as_ref(),
+                     &data,
+                 ),
++                silt_daemon::folders::ports_still_allowed(
++                    silt_daemon::folders::granted_ports(&data, self.thread, run.as_deref(), epoch_ms()),
++                    self.held.policy.as_ref(),
++                ),
++            )
++        };
++        for attempt in 0u32.. {
++            let (folders, ports) = match &self.held.reach {
++                Some(_) => grants(),
+                 None => Default::default(),
+             };
+-            let reach = self.held.reach.clone().map(|reach| silt_daemon::folders::widened(reach, &folders));
++            let reach = self.held.reach.clone().map(|reach| silt_daemon::folders::widened(reach, &folders, &ports));
+             let Launched { command, served, scratch, handed } =
+                 self.command(start.clone(), args, recording, reach.as_ref(), attempt)?;
+             let started = epoch_ms();
+@@ -670,7 +679,9 @@ impl Run<'_> {
+                     return false;
+                 }
+                 if resumable.is_none() {
+-                    eprintln!("\nsilt: other folders were granted to {name}; start it again (`silt resume`) to use them");
++                    eprintln!(
++                        "\nsilt: other folders or ports were granted to {name}; start it again (`silt resume`) to use them"
++                    );
+                     return false;
+                 }
+                 true
+@@ -684,13 +695,9 @@ impl Run<'_> {
+             drop(scratch);
+             drop(handed);
+             let Some(id) = resumable.filter(|_| restarted) else { return Ok(status) };
+-            let now = silt_daemon::folders::still_allowed(
+-                silt_daemon::folders::granted(&data, self.thread, run.as_deref(), epoch_ms()),
+-                self.held.policy.as_ref(),
+-                &data,
+-            );
++            let (now, now_ports) = grants();
+             let (added, removed) = silt_daemon::folders::difference(&folders, &now);
+-            let note = silt_daemon::folders::resume_note(&added, &removed);
++            let note = silt_daemon::folders::resume_note(&added, &removed, &ports, &now_ports);
+             eprintln!("\nsilt: restarting {name} in its sandbox: {note}");
+             start = Start::Resume { id, prompt: Some(silt_agents::notice(&note)) };
+         }
+diff --git a/crates/silt-cli/src/main.rs b/crates/silt-cli/src/main.rs
+index cb9360ae..bd87d9f0 100644
+--- a/crates/silt-cli/src/main.rs
++++ b/crates/silt-cli/src/main.rs
+@@ -1053,6 +1053,9 @@ enum OrgCommand {
+         /// The folders agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; members' own rules only tighten these
+         #[arg(long)]
+         ask_folders: Option<String>,
++        /// The ports on a machine's localhost agents may ask to reach, comma-separated, each `port:allow|ask|never`, or `local-servers:allow|ask|never`; members' own rules only tighten these
++        #[arg(long)]
++        ask_ports: Option<String>,
+         /// A plugin the org installs and keeps on in its workspaces, as `<id>=<git-url>#<commit>`; give it again for each
+         #[arg(long)]
+         plugin_install: Vec<String>,
+@@ -1547,6 +1550,7 @@ fn run() -> Result<(), Exn<CliError>> {
+                 expect_handed,
+                 no_nested,
+                 ask_folders,
++                ask_ports,
+                 plugin_install,
+                 plugin_allow,
+                 plugin_pin,
+@@ -1559,6 +1563,7 @@ fn run() -> Result<(), Exn<CliError>> {
+                 refuse_screenshot_sync,
+             } => {
+                 let folders = workspace::folder_rules(ask_folders.as_deref())?;
++                let port_rules = workspace::port_rules(ask_ports.as_deref())?;
+                 let plugins = plugin::org_policy(
+                     &plugin_install,
+                     plugin_allow.as_deref(),
+@@ -1597,6 +1602,7 @@ fn run() -> Result<(), Exn<CliError>> {
+                     expect_handed: workspace::parse_expected(&expect_handed)?,
+                     no_nested,
+                     folders,
++                    port_rules,
+                     plugins,
+                     max_computer: computer,
+                     computer_profile: computer_profile.as_deref().map(workspace::parse_computer_profile).transpose()?.flatten(),
+diff --git a/crates/silt-cli/src/workspace.rs b/crates/silt-cli/src/workspace.rs
+index a501ebf2..08642ec7 100644
+--- a/crates/silt-cli/src/workspace.rs
++++ b/crates/silt-cli/src/workspace.rs
+@@ -145,6 +145,9 @@ pub enum WorkspaceCommand {
+         /// The folders its agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; or `none`
+         #[arg(long)]
+         ask_folders: Option<String>,
++        /// The ports on this machine's localhost its agents may ask to reach, comma-separated, each `port:allow|ask|never`, or `local-servers:allow|ask|never` for every port but those already running; or `none`
++        #[arg(long)]
++        ask_ports: Option<String>,
+         /// Its sandboxes get the GPU: on or off
+         #[arg(long, value_parser = crate::admin::parse_on_off)]
+         gpu: Option<bool>,
+@@ -368,6 +371,7 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
+             ports,
+             paths,
+             ask_folders,
++            ask_ports,
+             gpu,
+             docker,
+             ssh_agent,
+@@ -439,6 +443,9 @@ fn edit(all: &mut Workspaces, change: WorkspaceCommand) -> Result<String, Exn<Cl
+             if ask_folders.is_some() {
+                 policy.folders = folder_rules(ask_folders.as_deref())?;
+             }
++            if ask_ports.is_some() {
++                policy.port_rules = port_rules(ask_ports.as_deref())?;
++            }
+             for (setting, value) in [(&mut policy.gpu, gpu), (&mut policy.docker, docker), (&mut policy.ssh_agent, ssh_agent)] {
+                 if let Some(value) = value {
+                     *setting = value;
+@@ -588,6 +595,11 @@ pub(crate) fn folder_rules(text: Option<&str>) -> Result<Vec<silt_workspace::Fol
+     entries(text.unwrap_or("")).map(|entry| silt_workspace::FolderRule::parse(&entry).map_err(fail)).collect()
+ }
+ 
++/// Port rules as `--ask-ports` takes them; none when not given.
++pub(crate) fn port_rules(text: Option<&str>) -> Result<Vec<silt_workspace::PortRule>, Exn<CliError>> {
++    entries(text.unwrap_or("")).map(|entry| silt_workspace::PortRule::parse(&entry).map_err(fail)).collect()
++}
++
+ fn expand_home(path: &str) -> String {
+     match (path.strip_prefix("~/"), silt_os::home_dir()) {
+         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+diff --git a/crates/silt-cli/tests/e2e.rs b/crates/silt-cli/tests/e2e.rs
+index d5e72836..4ad40166 100644
+--- a/crates/silt-cli/tests/e2e.rs
++++ b/crates/silt-cli/tests/e2e.rs
+@@ -3742,6 +3742,66 @@ fn a_sandboxed_agent_asks_for_a_folder_and_is_restarted_with_it() {
+     settled_history(&api, &thread, &format!("Done: {peek}: nothing there"));
+ }
+ 
++/// An agent in Silt's sandbox asks to reach a port on this machine's
++/// localhost (ADR 0234), as it would a folder: it can't before, the
++/// workspace's port rule allows it, it's restarted with it and goes on, and
++/// then it connects. Another port stays closed. On Linux the port is relayed
++/// into the run's own network; under Seatbelt its profile allows it.
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[test]
++fn a_sandboxed_agent_asks_for_a_port_and_is_restarted_with_it() {
++    if silt_daemon::sandbox::unavailable(silt_workspace::Backend::default()).is_some() {
++        eprintln!("skipped: this machine can't make Silt's sandbox");
++        return;
++    }
++    let env = Env::new();
++    let database = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
++    let other = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
++    let (port, closed) = (database.local_addr().expect("bound").port(), other.local_addr().expect("bound").port());
++    let rules = format!("{port}:allow");
++    let set = env.silt(&["workspace", "policy", "Default", "--silt-sandbox", "on", "--ask-ports", &rules]);
++    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
++    let api = Api::open(&env);
++    let fake = env.fake.with_file_name(format!("silt-fake-agent{}", std::env::consts::EXE_SUFFIX));
++    fs::write(
++        env.silt_home.join("agents.json"),
++        serde_json::json!([{"id": "v1", "name": "Fake v1", "command": fake}]).to_string(),
++    )
++    .expect("write agents.json");
++    let connect = format!("Connect {port}");
++    let started =
++        api.ok("POST", "/api/agents/start", Some(serde_json::json!({"clone": env.repo, "agent": "v1", "prompt": connect})));
++    let thread = started.as_str().map(str::to_owned).unwrap_or_else(|| started["thread"].as_str().expect("thread").to_owned());
++    settled_history(&api, &thread, &format!("Done: {connect}: refused"));
++
++    let ask = format!("Port {port}");
++    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": ask})));
++    let told = format!("You can now connect to localhost:{port}.");
++    let mut entries = Vec::new();
++    let restarted = eventually(|| {
++        let history = api.ok("GET", &format!("/api/threads/{thread}/history"), None);
++        entries = history["entries"]
++            .as_array()
++            .expect("entries")
++            .iter()
++            .map(|entry| {
++                (entry["kind"].as_str().unwrap_or_default().to_owned(), entry["text"].as_str().unwrap_or_default().to_owned())
++            })
++            .collect();
++        let idle = api.ok("GET", &format!("/api/threads/{thread}/live"), None)["agent"]["state"] == "idle";
++        idle && entries.iter().any(|(kind, text)| kind == "notice" && text.contains(&told) && text.contains("port request"))
++    });
++    assert!(restarted, "never restarted with the port: {entries:?}");
++
++    let sent = api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": connect})));
++    assert!(sent == "sent" || sent == "queued", "{sent}");
++    settled_history(&api, &thread, &format!("Done: {connect}: connected"));
++    let elsewhere = format!("Connect {closed}");
++    api.ok("POST", &format!("/api/threads/{thread}/agent/prompt"), Some(serde_json::json!({"text": elsewhere})));
++    settled_history(&api, &thread, &format!("Done: {elsewhere}: refused"));
++    drop((database, other));
++}
++
+ #[cfg(any(target_os = "linux", target_os = "macos"))]
+ #[test]
+ fn a_sandboxed_agent_lists_and_messages_peers_through_the_run_channel() {
+diff --git a/crates/silt-daemon/src/acp.rs b/crates/silt-daemon/src/acp.rs
+index 1e9a708b..50f46cbc 100644
+--- a/crates/silt-daemon/src/acp.rs
++++ b/crates/silt-daemon/src/acp.rs
+@@ -67,6 +67,8 @@ pub(crate) struct AcpRun {
+     /// The folders granted to it that its sandbox was started with
+     /// (ADR 0102).
+     pub(crate) folders: std::collections::BTreeMap<String, bool>,
++    /// The ports granted to it that its sandbox was started with (ADR 0234).
++    pub(crate) ports: crate::folders::Ports,
+     /// The run's token, for its MCP server and its gateway.
+     pub(crate) token: String,
+     /// The workspace it started in, whose environment it starts with again.
+@@ -1117,11 +1119,10 @@ impl Core {
+             Some(reach) => self.relayed_for(thread, reach).await?,
+             None => Vec::new(),
+         };
+-        let folders =
+-            if isolated { std::collections::BTreeMap::new() } else { self.folders_for(thread, &token, workspace.id.as_str()) };
++        let (folders, ports) = if isolated { Default::default() } else { self.grants_for(thread, &token, workspace.id.as_str()) };
+         let sandbox = reach.map(|reach| AcpSandbox {
+             copilot: None,
+-            reach: crate::folders::widened(reach, &folders),
++            reach: crate::folders::widened(reach, &folders, &ports),
+             token,
+             scratch: run_scratch(&self.data_dir, thread, run),
+             workspace: workspace.id.as_str().to_owned(),
+@@ -1140,6 +1141,7 @@ impl Core {
+                 sandbox: kept,
+                 computer: added,
+                 folders,
++                ports,
+                 token: run_token,
+                 workspace: workspace.id.clone(),
+                 auto: crate::judges::AutoState::default(),
+@@ -4021,16 +4023,25 @@ pub(crate) fn send(run: &mut AcpRun, command: Command) {
+ /// Finds the agent's command, downloading it if needed, then runs it and
+ /// forwards what it does to the daemon's event loop.
+ impl Core {
+-    /// The folders granted to the run holding `token` that the rules in
+-    /// force in `workspace` still allow (ADR 0102).
+-    pub(crate) fn folders_for(&self, thread: ThreadId, token: &str, workspace: &str) -> std::collections::BTreeMap<String, bool> {
+-        let granted =
+-            crate::folders::granted(&self.data_dir, &thread.to_string(), Some(&crate::folders::run_of_token(token)), now_ms());
++    /// The folders (ADR 0102) and ports (ADR 0234) granted to the run holding
++    /// `token` that the rules in force in `workspace` still allow.
++    pub(crate) fn grants_for(
++        &self,
++        thread: ThreadId,
++        token: &str,
++        workspace: &str,
++    ) -> (std::collections::BTreeMap<String, bool>, crate::folders::Ports) {
++        let (thread, run) = (thread.to_string(), crate::folders::run_of_token(token));
++        let folders = crate::folders::granted(&self.data_dir, &thread, Some(&run), now_ms());
++        let ports = crate::folders::granted_ports(&self.data_dir, &thread, Some(&run), now_ms());
+         let policy = silt_workspace::WorkspaceId::new(workspace)
+             .ok()
+             .and_then(|id| self.workspaces().get(&id).cloned())
+             .map(|workspace| self.effective_policy(&workspace));
+-        crate::folders::still_allowed(granted, policy.as_ref(), &self.data_dir)
++        (
++            crate::folders::still_allowed(folders, policy.as_ref(), &self.data_dir),
++            crate::folders::ports_still_allowed(ports, policy.as_ref()),
++        )
+     }
+ }
+ 
+@@ -4411,6 +4422,7 @@ mod tests {
+                 sandbox: None,
+                 computer: false,
+                 folders: std::collections::BTreeMap::new(),
++                ports: crate::folders::Ports::default(),
+                 token: String::new(),
+                 workspace: silt_workspace::WorkspaceId::new("test").expect("a workspace id"),
+                 auto: crate::judges::AutoState::default(),
+diff --git a/crates/silt-daemon/src/acp/sign_in.rs b/crates/silt-daemon/src/acp/sign_in.rs
+index a5e5e2df..41b7cdd1 100644
+--- a/crates/silt-daemon/src/acp/sign_in.rs
++++ b/crates/silt-daemon/src/acp/sign_in.rs
+@@ -6,7 +6,6 @@ use silt_acp::registry::{self, AgentCommand};
+ use silt_acp::{SignInHow, SignInMethod};
+ use silt_agents::sign_in::{Login, LoginEvent, LoginScreen};
+ use silt_proto::{AgentState, SignInAsked, SignInChoice, SignInShown};
+-use std::collections::BTreeMap;
+ 
+ use silt_types::ThreadId;
+ 
+@@ -605,15 +604,16 @@ impl Core {
+         run.state = AgentState::Starting;
+         run.queued.clear();
+         let isolated = self.research.role(thread).isolated();
+-        let folders = match run.sandbox.clone() {
+-            Some((_, run_token, workspace)) if !isolated => self.folders_for(thread, &run_token, &workspace),
+-            _ => BTreeMap::new(),
++        let (folders, ports) = match run.sandbox.clone() {
++            Some((_, run_token, workspace)) if !isolated => self.grants_for(thread, &run_token, &workspace),
++            _ => Default::default(),
+         };
+         let run = self.acp.get_mut(&thread).expect("caller checked");
+         run.folders = folders.clone();
++        run.ports = ports.clone();
+         let sandbox = run.sandbox.clone().map(|(reach, run_token, workspace)| super::AcpSandbox {
+             copilot,
+-            reach: crate::folders::widened(reach, &folders),
++            reach: crate::folders::widened(reach, &folders, &ports),
+             token: run_token,
+             scratch: super::run_scratch(&self.data_dir, thread, token),
+             workspace,
+@@ -626,9 +626,10 @@ impl Core {
+         self.agent_changed(thread).await;
+     }
+ 
+-    /// Restarts the agent in a sandbox with the folders granted to it, at
+-    /// the end of a turn in which they changed, telling it what's now there
+-    /// once its session resumes (ADR 0102). Answers whether it did.
++    /// Restarts the agent in a sandbox with the folders (ADR 0102) and ports
++    /// (ADR 0234) granted to it, at the end of a turn in which they changed,
++    /// telling it what's now there once its session resumes. Answers whether
++    /// it did.
+     pub(super) async fn restart_for_folders(&mut self, thread: ThreadId) -> bool {
+         let Some(run) = self.acp.get(&thread) else { return false };
+         let Some((_, token, workspace)) = &run.sandbox else { return false };
+@@ -639,12 +640,12 @@ impl Core {
+         if !asked {
+             return false;
+         }
+-        let now = self.folders_for(thread, token, workspace);
++        let (now, ports) = self.grants_for(thread, token, workspace);
+         let (added, removed) = crate::folders::difference(&run.folders, &now);
+-        if added.is_empty() && removed.is_empty() {
++        if added.is_empty() && removed.is_empty() && ports == run.ports {
+             return false;
+         }
+-        let note = silt_agents::notice(&crate::folders::resume_note(&added, &removed));
++        let note = silt_agents::notice(&crate::folders::resume_note(&added, &removed, &run.ports, &ports));
+         self.restart_agent(thread, None, None).await;
+         if let Some(run) = self.acp.get_mut(&thread) {
+             run.resume_note = Some(note);
+diff --git a/crates/silt-daemon/src/folders.rs b/crates/silt-daemon/src/folders.rs
+index c24e1cd6..4df8e9e6 100644
+--- a/crates/silt-daemon/src/folders.rs
++++ b/crates/silt-daemon/src/folders.rs
+@@ -3,7 +3,7 @@
+ //! this machine. A grant reaches the agent when its turn ends: Silt starts
+ //! its sandbox again with the folder and resumes its session.
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::path::{Path, PathBuf};
+ 
+ use serde::{Deserialize, Serialize};
+@@ -33,10 +33,31 @@ pub struct FolderGrant {
+     pub granted_ms: i64,
+ }
+ 
++/// A port on this machine's `localhost` granted to a thread's agents, or
++/// local servers when `port` is unset (ADR 0234).
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct PortGrant {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub port: Option<u16>,
++    pub scope: FolderScope,
++    pub granted_ms: i64,
++}
++
++/// The ports on this machine's `localhost` a run reaches beyond its own.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Ports {
++    pub ports: BTreeSet<u16>,
++    /// Every port but those listening as it starts, well-known services'
++    /// and Silt's own.
++    pub local_servers: bool,
++}
++
+ #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+ struct Kept {
+     #[serde(default)]
+     grants: Vec<FolderGrant>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    ports: Vec<PortGrant>,
+     /// What the thread's agent reaches changed since it started.
+     #[serde(default)]
+     pending: bool,
+@@ -110,22 +131,59 @@ pub fn revoke(data_dir: &Path, thread: &str, path: &str) -> Result<bool, CoreErr
+     Ok(found)
+ }
+ 
++/// Keeps `grant`; the thread's agent gets it at the end of its turn.
++pub fn record_port(data_dir: &Path, thread: &str, grant: PortGrant) -> Result<(), CoreError> {
++    change(data_dir, thread, |kept| {
++        kept.ports.retain(|other| !(other.port == grant.port && other.scope == grant.scope));
++        kept.ports.push(grant);
++        kept.pending = true;
++    })
++}
++
++fn in_force(scope: &FolderScope, run: Option<&str>, now_ms: i64) -> bool {
++    match scope {
++        FolderScope::Run { run: of } => run == Some(of.as_str()),
++        FolderScope::Thread { until_ms } => until_ms.is_none_or(|until| until > now_ms),
++    }
++}
++
+ /// The folders granted to the run whose token hashes to `run`, in force at
+ /// `now_ms`, each writable if any of its grants is.
+ pub fn granted(data_dir: &Path, thread: &str, run: Option<&str>, now_ms: i64) -> BTreeMap<String, bool> {
+     let mut folders = BTreeMap::new();
+     for grant in read(data_dir, thread).grants {
+-        let in_force = match &grant.scope {
+-            FolderScope::Run { run: of } => run == Some(of.as_str()),
+-            FolderScope::Thread { until_ms } => until_ms.is_none_or(|until| until > now_ms),
+-        };
+-        if in_force {
++        if in_force(&grant.scope, run, now_ms) {
+             *folders.entry(grant.path).or_insert(false) |= grant.writable;
+         }
+     }
+     folders
+ }
+ 
++/// The ports granted to the run whose token hashes to `run`, in force at
++/// `now_ms`.
++pub fn granted_ports(data_dir: &Path, thread: &str, run: Option<&str>, now_ms: i64) -> Ports {
++    let mut granted = Ports::default();
++    for grant in read(data_dir, thread).ports.into_iter().filter(|grant| in_force(&grant.scope, run, now_ms)) {
++        match grant.port {
++            Some(port) => {
++                granted.ports.insert(port);
++            }
++            None => granted.local_servers = true,
++        }
++    }
++    granted
++}
++
++/// `granted` less what the rules in force refuse now: a port an org's rule
++/// made never since it was granted.
++pub fn ports_still_allowed(mut granted: Ports, policy: Option<&silt_workspace::Policy>) -> Ports {
++    let Some(policy) = policy else { return granted };
++    let never = |port| policy.port_verdict(port).answer == silt_workspace::FolderAnswer::Never;
++    granted.ports.retain(|port| !never(Some(*port)));
++    granted.local_servers &= !never(None);
++    granted
++}
++
+ /// `granted` less what the rules in force refuse now: a folder an org's
+ /// rule made never since it was granted, or one Silt won't hand over.
+ pub fn still_allowed(
+@@ -154,12 +212,18 @@ pub fn grants(data_dir: &Path, thread: &str) -> Vec<FolderGrant> {
+     read(data_dir, thread).grants
+ }
+ 
+-/// `reach` with the folders granted to the run added: what its sandbox is
+-/// made with at a start or a restart.
+-pub fn widened(mut reach: Reach, granted: &BTreeMap<String, bool>) -> Reach {
++/// `reach` with the folders and ports granted to the run added: what its
++/// sandbox is made with at a start or a restart.
++pub fn widened(mut reach: Reach, granted: &BTreeMap<String, bool>, ports: &Ports) -> Reach {
+     for (path, writable) in granted {
+         *reach.paths.entry(path.clone()).or_insert(false) |= *writable;
+     }
++    for port in &ports.ports {
++        if !reach.ports.contains(port) {
++            reach.ports.push(*port);
++        }
++    }
++    reach.local_servers |= ports.local_servers;
+     reach
+ }
+ 
+@@ -196,8 +260,9 @@ pub fn take_restart(data_dir: &Path, thread: &str, started_ms: i64) -> bool {
+ }
+ 
+ /// What the agent is told when its session resumes with `added` and
+-/// without `removed`; it goes as Silt's [`silt_agents::notice`].
+-pub fn resume_note(added: &BTreeMap<String, bool>, removed: &[String]) -> String {
++/// without `removed`, and with the ports `after` rather than `before`; it
++/// goes as Silt's [`silt_agents::notice`].
++pub fn resume_note(added: &BTreeMap<String, bool>, removed: &[String], before: &Ports, after: &Ports) -> String {
+     let mut said = Vec::new();
+     if !added.is_empty() {
+         said.push("It answers your folder request.".to_owned());
+@@ -209,6 +274,26 @@ pub fn resume_note(added: &BTreeMap<String, bool>, removed: &[String]) -> String
+     for path in removed {
+         said.push(format!("{path} was taken back and isn't in your sandbox any more."));
+     }
++    let new_ports: Vec<String> = after.ports.difference(&before.ports).map(|port| format!("localhost:{port}")).collect();
++    if !new_ports.is_empty() || (after.local_servers && !before.local_servers) {
++        said.push("It answers your port request.".to_owned());
++    }
++    if !new_ports.is_empty() {
++        said.push(format!("You can now connect to {}.", new_ports.join(", ")));
++    }
++    if after.local_servers && !before.local_servers {
++        said.push(
++            "You can now connect to servers you start on localhost, but not to those that were already running, \
++             well-known services' or Silt's own. Start the servers you need again: the restart stopped them."
++                .to_owned(),
++        );
++    }
++    for port in before.ports.difference(&after.ports) {
++        said.push(format!("localhost:{port} was taken back."));
++    }
++    if before.local_servers && !after.local_servers {
++        said.push("Local servers were taken back.".to_owned());
++    }
+     said.push("You were restarted for this; carry on where you left off.".to_owned());
+     said.join(" ")
+ }
+@@ -291,10 +376,48 @@ mod tests {
+         let (added, removed) = difference(&before, &after);
+         assert_eq!(added.keys().collect::<Vec<_>>(), ["/a", "/c"]);
+         assert_eq!(removed, ["/b"]);
+-        let note = resume_note(&added, &removed);
++        let none = Ports::default();
++        let note = resume_note(&added, &removed, &none, &none);
+         assert!(note.contains("/a is now in your sandbox, read and write") && note.contains("/b was taken back"), "{note}");
++        assert!(!note.contains("port request"), "{note}");
+         let told = silt_agents::notice(&note);
+         assert!(told.contains("from Silt, not from the user") && told.contains("answers your folder request"), "{told}");
+         assert_eq!(silt_agents::Entry::user(told), silt_agents::Entry::Notice { text: note });
++
++        let before = Ports { ports: [6379].into(), local_servers: false };
++        let after = Ports { ports: [5432].into(), local_servers: true };
++        let note = resume_note(&BTreeMap::new(), &[], &before, &after);
++        assert!(note.contains("answers your port request") && note.contains("connect to localhost:5432"), "{note}");
++        assert!(note.contains("Start the servers you need again") && note.contains("localhost:6379 was taken back"), "{note}");
++    }
++
++    fn port(port: Option<u16>, scope: FolderScope) -> PortGrant {
++        PortGrant { port, scope, granted_ms: 1 }
++    }
++
++    #[test]
++    fn ports_are_granted_like_folders_and_widen_the_sandbox() {
++        let dir = tempfile::tempdir().unwrap();
++        let data = dir.path();
++        record_port(data, "t1", port(Some(5432), FolderScope::Run { run: "aa".into() })).unwrap();
++        record_port(data, "t1", port(None, FolderScope::Thread { until_ms: Some(100) })).unwrap();
++        assert!(take_pending(data, "t1"), "the agent restarts with them");
++        assert_eq!(granted_ports(data, "t1", Some("aa"), 10), Ports { ports: [5432].into(), local_servers: true });
++        assert_eq!(granted_ports(data, "t1", Some("bb"), 10), Ports { ports: BTreeSet::new(), local_servers: true });
++        assert_eq!(granted_ports(data, "t1", Some("bb"), 100), Ports::default(), "expired");
++        assert!(granted(data, "t1", Some("aa"), 10).is_empty(), "ports aren't folders");
++
++        let org = silt_workspace::Policy {
++            port_rules: vec![silt_workspace::PortRule::parse("local-servers:never").unwrap()],
++            ..silt_workspace::Policy::default()
++        };
++        let mine = silt_workspace::Policy::default().stricter(&org);
++        let left = ports_still_allowed(granted_ports(data, "t1", Some("aa"), 10), Some(&mine));
++        assert_eq!(left, Ports { ports: [5432].into(), local_servers: false }, "a rule made never since drops it");
++
++        let reach = silt_workspace::Reach { ports: vec![8080], ..silt_workspace::Reach::default() };
++        let wide = widened(reach, &BTreeMap::new(), &Ports { ports: [8080, 5432].into(), local_servers: true });
++        assert_eq!(wide.ports, [8080, 5432]);
++        assert!(wide.local_servers);
+     }
+ }
+diff --git a/crates/silt-daemon/src/front.rs b/crates/silt-daemon/src/front.rs
+index 758975f6..42ed2a1f 100644
+--- a/crates/silt-daemon/src/front.rs
++++ b/crates/silt-daemon/src/front.rs
+@@ -262,6 +262,11 @@ impl FrontDoor {
+         self.start_web(None).await
+     }
+ 
++    /// The web UI's port, if it's running.
++    pub(crate) fn web_port(&self) -> Option<u16> {
++        self.0.web.get().map(|web| web.port)
++    }
++
+     /// The web UI, started where `kept` says if it isn't yet.
+     async fn start_web(&self, kept: Option<crate::web::KeptWeb>) -> Result<&WebInfo, CoreError> {
+         let front = &self.0;
+diff --git a/crates/silt-daemon/src/judges.rs b/crates/silt-daemon/src/judges.rs
+index 70399724..28a5f1ac 100644
+--- a/crates/silt-daemon/src/judges.rs
++++ b/crates/silt-daemon/src/judges.rs
+@@ -271,7 +271,7 @@ impl Core {
+         };
+         let token = run.token.clone();
+         let sandbox = run.sandbox.as_ref().map(|(reach, token, workspace)| AcpSandbox {
+-            reach: crate::folders::widened(reach.clone(), &run.folders),
++            reach: crate::folders::widened(reach.clone(), &run.folders, &run.ports),
+             token: token.clone(),
+             scratch: judge_scratch(&self.data_dir, thread),
+             copilot: None,
+diff --git a/crates/silt-daemon/src/plugins/calls.rs b/crates/silt-daemon/src/plugins/calls.rs
+index 3dc2a56c..9a329798 100644
+--- a/crates/silt-daemon/src/plugins/calls.rs
++++ b/crates/silt-daemon/src/plugins/calls.rs
+@@ -724,6 +724,7 @@ impl Core {
+             policy: self.workspace_policy(workspace),
+             org: self.workspace_org(workspace),
+             folders: None,
++            own_ports: self.front.web_port().into_iter().collect(),
+         }
+     }
+ 
+@@ -842,8 +843,14 @@ impl Core {
+         Ok((id, channel))
+     }
+ 
+-    /// Makes `folders` the workspace's own, as the person chose on the card.
+-    fn add_workspace_folders(&mut self, workspace: &str, folders: &[(String, bool)]) -> Result<(), CoreError> {
++    /// Makes `folders` and `ports` the workspace's own, as the person chose
++    /// on the card: a port `None` is local servers.
++    fn add_workspace_folders(
++        &mut self,
++        workspace: &str,
++        folders: &[(String, bool)],
++        ports: &[Option<u16>],
++    ) -> Result<(), CoreError> {
+         let id = silt_workspace::WorkspaceId::new(workspace).map_err(|error| CoreError::Invalid(error.to_string()))?;
+         let mut all = self.workspaces();
+         let found = all
+@@ -856,6 +863,14 @@ impl Core {
+             let path = if cfg!(windows) { path.replace('\\', "/") } else { path.clone() };
+             *found.policy.paths.entry(path).or_insert(false) |= *writable;
+         }
++        for port in ports {
++            match port {
++                Some(port) => {
++                    found.policy.ports.insert(*port);
++                }
++                None => found.policy.local_servers = true,
++            }
++        }
+         self.set_workspaces(all)
+     }
+ 
+@@ -879,6 +894,15 @@ impl Core {
+                 _ => None,
+             })
+             .collect();
++        let ports: Vec<Option<u16>> = prepared
++            .effects
++            .iter()
++            .filter_map(|effect| match effect {
++                silt_plugin::Effect::ReachPort { port } => Some(Some(*port)),
++                silt_plugin::Effect::ReachLocalServers => Some(None),
++                _ => None,
++            })
++            .collect();
+         let mut folder_scope = crate::folders::FolderScope::Run { run: crate::folders::run_id(&call.run_hash) };
+         if grant == Some(GrantScope::Always) {
+             if request.decision.once {
+@@ -898,10 +922,10 @@ impl Core {
+                 )?;
+             }
+         } else if grant == Some(GrantScope::Workspace) {
+-            if folders.is_empty() {
+-                return Err(CoreError::Invalid("only a folder can be granted always in its workspace".into()));
++            if folders.is_empty() && ports.is_empty() {
++                return Err(CoreError::Invalid("only a folder or a port can be granted always in its workspace".into()));
+             }
+-            self.add_workspace_folders(&call.workspace, &folders)?;
++            self.add_workspace_folders(&call.workspace, &folders, &ports)?;
+             folder_scope = crate::folders::FolderScope::Thread { until_ms: None };
+         } else if let Some(scope) = grant {
+             if request.decision.once {
+@@ -1187,6 +1211,89 @@ mod tests {
+         assert!(core.plugin_activity("test.nothing").await.is_err());
+     }
+ 
++    async fn ask_for_port(core: &mut Core, token: &str, input: Value) -> oneshot::Receiver<Response> {
++        let (reply, answer) = oneshot::channel();
++        core.plugin_call(token, "ports_request", input, reply).await;
++        answer
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn an_agent_asks_for_a_port_and_the_workspaces_rules_answer_first() {
++        let data = tempfile::tempdir().expect("temp dir");
++        let mut core = core(data.path()).await;
++        if installed::find(data.path(), "silt.ports").is_none() {
++            eprintln!("skipped: Silt was built without its plugins");
++            return;
++        }
++        let mut work = silt_workspace::Workspace::new(silt_workspace::WorkspaceId::new("work").expect("an id"), "Work");
++        work.policy.port_rules =
++            ["3000:allow", "6379:never"].iter().map(|rule| silt_workspace::PortRule::parse(rule).expect("a rule")).collect();
++        let mut all = silt_workspace::Workspaces::single(None);
++        all.workspaces.push(work);
++        core.set_workspaces(all).expect("saved");
++        let thread = ThreadId(7).to_string();
++        let this_run = crate::folders::run_of_token("work-run");
++
++        // Allowed by its rule, it's granted to this run without asking.
++        let answer = ask_for_port(&mut core, "work-run", json!({"port": 3000, "reason": "the app's dev server"})).await;
++        let Outcome::Done { output } = outcome(answer.await.expect("answers")) else { panic!("not done") };
++        assert!(output.contains("End your turn") && output.contains("localhost:3000"), "{output}");
++        let granted = crate::folders::granted_ports(data.path(), &thread, Some(&this_run), 1);
++        assert_eq!(granted, crate::folders::Ports { ports: [3000].into(), local_servers: false });
++        assert_eq!(crate::folders::granted_ports(data.path(), &thread, Some("another run"), 1), crate::folders::Ports::default());
++        assert!(crate::folders::take_pending(data.path(), &thread), "the agent restarts with it");
++
++        // Never is never.
++        let answer = ask_for_port(&mut core, "work-run", json!({"port": 6379, "reason": "a cache"})).await;
++        let Outcome::Refused { why } = outcome(answer.await.expect("answers")) else { panic!("not refused") };
++        assert!(why.contains("6379:never"), "{why}");
++
++        // Local servers no rule names are asked; granted always, they're the workspace's own.
++        let waiting = ask_for_port(&mut core, "work-run", json!({"local_servers": true, "reason": "the tests"})).await;
++        let pending = core.approvals_view(None, false).await.expect("approvals");
++        assert_eq!(pending.len(), 1);
++        let card = super::super::wasm::card_text(pending[0].card.as_ref().expect("a card"));
++        assert!(card.contains("local servers") && card.contains("The agent says: the tests"), "{card}");
++        core.approval_answer(pending[0].id, true, &pending[0].hash, Some(GrantScope::Workspace)).await.expect("approves");
++        assert!(matches!(outcome(waiting.await.expect("answers")), Outcome::Done { .. }));
++        let saved = core.workspaces();
++        let work = saved.workspaces.iter().find(|workspace| workspace.id.as_str() == "work").expect("work");
++        assert!(work.policy.local_servers);
++        assert!(crate::folders::granted_ports(data.path(), &thread, Some("a later run"), 1).local_servers);
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn silts_own_port_is_never_handed_over() {
++        let data = tempfile::tempdir().expect("temp dir");
++        installed::ensure_shipped(data.path()).expect("shipped");
++        let Some(ports) = installed::find(data.path(), "silt.ports") else {
++            eprintln!("skipped: Silt was built without its plugins");
++            return;
++        };
++        let wasm = Arc::new(super::super::wasm::Wasm::default());
++        let parts = CallParts {
++            data_dir: data.path().to_owned(),
++            installed: ports,
++            tool: "request".into(),
++            thread: ThreadId(7).to_string(),
++            workspace: "work".into(),
++            environment: None,
++            checkout: None,
++            handle: tokio::runtime::Handle::current(),
++            policy: Some(silt_workspace::Policy {
++                port_rules: vec![silt_workspace::PortRule::parse("60290:allow").expect("a rule")],
++                ..silt_workspace::Policy::default()
++            }),
++            org: None,
++            folders: None,
++            own_ports: vec![60290],
++        };
++        let input = json!({"port": 60290, "reason": "the web UI"});
++        let request = tokio::task::spawn_blocking(move || wasm.prepare(&parts, &input)).await.expect("ran").expect("prepared");
++        assert_eq!(request.decision.rule, silt_plugin::Rule::Never, "whatever the rules say");
++        assert!(request.decision.why.contains("Silt itself listens"), "{}", request.decision.why);
++    }
++
+     async fn ask_for(core: &mut Core, token: &str, path: &std::path::Path, writable: bool) -> oneshot::Receiver<Response> {
+         let (reply, answer) = oneshot::channel();
+         let input = json!({"path": path.to_string_lossy(), "writable": writable, "reason": "the app uses it"});
+@@ -1627,6 +1734,7 @@ mod tests {
+             policy: Some(policy),
+             org: Some("acme".into()),
+             folders: None,
++            own_ports: Vec::new(),
+         };
+         let prepare = |parts: CallParts, input: Value| {
+             let wasm = wasm.clone();
+diff --git a/crates/silt-daemon/src/plugins/capabilities.rs b/crates/silt-daemon/src/plugins/capabilities.rs
+index bacac18c..e793c467 100644
+--- a/crates/silt-daemon/src/plugins/capabilities.rs
++++ b/crates/silt-daemon/src/plugins/capabilities.rs
+@@ -380,4 +380,10 @@ impl Capabilities for DaemonCapabilities {
+         let grant = crate::folders::FolderGrant { path: real.to_owned(), writable, scope: to, granted_ms: crate::core::now_ms() };
+         crate::folders::record(&self.data_dir, &scope.thread, grant).map_err(|error| error.to_string())
+     }
++
++    fn reach_grant_port(&self, scope: &Scope, port: Option<u16>) -> Result<(), String> {
++        let to = self.folders.clone().ok_or("a port is granted only by a call that runs")?;
++        let grant = crate::folders::PortGrant { port, scope: to, granted_ms: crate::core::now_ms() };
++        crate::folders::record_port(&self.data_dir, &scope.thread, grant).map_err(|error| error.to_string())
++    }
+ }
+diff --git a/crates/silt-daemon/src/plugins/wasm.rs b/crates/silt-daemon/src/plugins/wasm.rs
+index 48fff4e2..3b1d7e8a 100644
+--- a/crates/silt-daemon/src/plugins/wasm.rs
++++ b/crates/silt-daemon/src/plugins/wasm.rs
+@@ -186,6 +186,7 @@ impl Wasm {
+         let rules = in_force(&call.installed, call.policy.as_ref(), &org);
+         let decision = decide(action, trusted, &rules, None, prepared.environment.as_deref(), &prepared.fields);
+         let decision = with_folder_rules(decision, &prepared.effects, call.policy.as_ref(), &call.data_dir);
++        let decision = with_port_rules(decision, &prepared.effects, call.policy.as_ref(), &call.own_ports);
+         let decision = with_org_refusals(decision, &prepared.effects, call.policy.as_ref(), &org);
+         Ok(WasmRequest { prepared, decision, context })
+     }
+@@ -238,6 +239,8 @@ pub(crate) struct CallParts {
+     pub(crate) org: Option<String>,
+     /// Who the folders the call grants go to, once it's allowed.
+     pub(crate) folders: Option<crate::folders::FolderScope>,
++    /// The ports this daemon listens on, never handed to a sandbox.
++    pub(crate) own_ports: Vec<u16>,
+ }
+ 
+ impl CallParts {
+@@ -303,7 +306,11 @@ fn with_org_refusals(decision: Decision, effects: &[Effect], policy: Option<&Pol
+     let Some(policy) = policy else { return decision };
+     let why = if policy.plugins.refuse_opaque && effects.iter().any(Effect::is_opaque) {
+         Some(format!("{org}'s policy refuses calls Silt can't check"))
+-    } else if policy.plugins.refuse_reach && effects.iter().any(|effect| matches!(effect, Effect::Reach { .. })) {
++    } else if policy.plugins.refuse_reach
++        && effects
++            .iter()
++            .any(|effect| matches!(effect, Effect::Reach { .. } | Effect::ReachPort { .. } | Effect::ReachLocalServers))
++    {
+         Some(format!("{org}'s policy refuses widening an agent's sandbox"))
+     } else {
+         None
+@@ -352,6 +359,43 @@ fn with_folder_rules(mut decision: Decision, effects: &[Effect], policy: Option<
+     decision
+ }
+ 
++/// `decision` with the workspace's port rules applied to each port the call
++/// lets a sandbox reach (ADR 0234), as folder rules are to folders: Silt's
++/// own ports and a never hold whatever the plugin's rules say; otherwise
++/// the port rules answer where only the plugin's default did, and tighten a
++/// rule of the person's.
++fn with_port_rules(mut decision: Decision, effects: &[Effect], policy: Option<&Policy>, own_ports: &[u16]) -> Decision {
++    for effect in effects {
++        let port = match effect {
++            Effect::ReachPort { port } => Some(*port),
++            Effect::ReachLocalServers => None,
++            _ => continue,
++        };
++        if let Some(port) = port.filter(|port| own_ports.contains(port)) {
++            return Decision {
++                rule: Rule::Never,
++                source: RuleSource::BuiltIn,
++                why: format!("Silt itself listens on localhost:{port}: it's never handed over"),
++                ..decision
++            };
++        }
++        let Some(policy) = policy else { continue };
++        let verdict = policy.port_verdict(port);
++        let rule = match verdict.answer {
++            FolderAnswer::Allow => Rule::Allow,
++            FolderAnswer::Ask => Rule::Ask,
++            FolderAnswer::Never => Rule::Never,
++        };
++        let combined = if decision.source == RuleSource::Default { rule } else { decision.rule.max(rule) };
++        if combined != decision.rule || decision.source == RuleSource::Default {
++            decision.rule = combined;
++            decision.why = verdict.why;
++            decision.source = RuleSource::Yours;
++        }
++    }
++    decision
++}
++
+ /// A card as text, for the terminal and for agents told what waits.
+ pub(crate) fn card_text(card: &Card) -> String {
+     let card = card.shown();
+diff --git a/crates/silt-daemon/src/protocol.rs b/crates/silt-daemon/src/protocol.rs
+index 32a36238..d1982df1 100644
+--- a/crates/silt-daemon/src/protocol.rs
++++ b/crates/silt-daemon/src/protocol.rs
+@@ -5141,6 +5141,7 @@ mod tests {
+             silt_workspace::AccountName::decl(&config),
+             silt_workspace::ApiKey::decl(&config),
+             silt_workspace::FolderRule::decl(&config),
++            silt_workspace::PortRule::decl(&config),
+             silt_workspace::PluginPolicy::decl(&config),
+             silt_workspace::AskPolicy::decl(&config),
+             silt_workspace::ResearchPolicy::decl(&config),
+diff --git a/crates/silt-fake-agent/src/main.rs b/crates/silt-fake-agent/src/main.rs
+index 9adf5f1d..aadfda97 100644
+--- a/crates/silt-fake-agent/src/main.rs
++++ b/crates/silt-fake-agent/src/main.rs
+@@ -13,7 +13,7 @@
+ //! optional box for an answer of one's own, and none required. A prompt saying `Ponder` makes it think for a while between its
+ //! edit and a read, `Ponder long` for half a minute. A prompt saying `Later` makes it say more once the prompt was
+ //! answered, as an agent going on by itself, without saying it works or
+-//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Cloud task: <task>` starts a cloud session with `silt_cloud`, and `Cloud follow-up <call>: <text>` follows one up with `silt_cloud_send`. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Propose server <name> <url>` proposes an MCP server with `silt_mcp_add`, `List servers` names the MCP servers its session has, and `Use tool <name>` makes a call of that name. `Detached` makes it leave a shell running and read
++//! stops, as v1 can't. `Show me`, `Guide` and `Artifact` call Silt's own tools (see `show`); `Folder <path>` asks for a folder with Folders' tool, and `Look in <path>` says what it sees there. `Port <n>` asks to reach a port with Ports' tool, `Ask local servers` asks for local servers, and `Connect <n>` says whether it reaches localhost:<n>. `Cloud task: <task>` starts a cloud session with `silt_cloud`, and `Cloud follow-up <call>: <text>` follows one up with `silt_cloud_send`. `Ask agent <id>: <prompt>` asks another agent with `silt_ask`, working in its own checkout when the prompt says `own checkout`, and not waiting when it says `no wait`. `Propose server <name> <url>` proposes an MCP server with `silt_mcp_add`, `List servers` names the MCP servers its session has, and `Use tool <name>` makes a call of that name. `Detached` makes it leave a shell running and read
+ //! it once the turn is over, as Copilot does (once `FAKE_GO_ON_WHEN`'s file is there, when set); `Forgotten` leaves a real process,
+ //! `silt-fake-agent keep-running <cwd>`, in one it never reads. With `FAKE_ACP_CRASH` set it dies on a prompt; with
+ //! `FAKE_ACP_HANG` it never answers at all, as an agent stuck starting.
+@@ -540,7 +540,7 @@ async fn agent() -> Result<()> {
+                         let taken = ToolCallUpdateFields::new().status(ToolCallStatus::Completed).content(content);
+                         notify(&worker, &session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("shot-1", taken)))?;
+                     }
+-                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Ask agent ") || newest(&prompt).contains("Cloud task: ") || newest(&prompt).contains("Cloud follow-up ") || newest(&prompt).contains("Propose server ") {
++                    if prompt.contains("Show me") || prompt.contains("Artifact") || prompt.contains("Guide") || prompt.contains("Read back") || prompt.contains("Read asset") || prompt.contains("Room say") || prompt.contains("Doc edit") || prompt.contains("Sheet set") || prompt.contains("Sheet grow") || newest(&prompt).contains("Folder ") || newest(&prompt).contains("Port ") || newest(&prompt).contains("Ask local servers") || newest(&prompt).contains("Ask agent ") || newest(&prompt).contains("Cloud task: ") || newest(&prompt).contains("Cloud follow-up ") || newest(&prompt).contains("Propose server ") {
+                         show(&worker, &session, &state, &cwd, &prompt).await?;
+                     }
+                     let mut reply = if allowed { format!("Done: {prompt}") } else { "I was not allowed to edit.".to_owned() };
+@@ -552,6 +552,14 @@ async fn agent() -> Result<()> {
+                         names.sort();
+                         reply = format!("{reply}: {}", if names.is_empty() { "nothing there".to_owned() } else { names.join(", ") });
+                     }
++                    if let Some(port) =
++                        newest(&prompt).split_once("Connect ").and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u16>().ok())
++                    {
++                        // Whether its sandbox lets it reach a port on localhost (ADR 0234).
++                        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
++                        let reached = std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3));
++                        reply = format!("{reply}: {}", if reached.is_ok() { "connected" } else { "refused" });
++                    }
+                     if let Some(tool) = newest(&prompt).split_once("Use tool ").and_then(|(_, rest)| rest.split_whitespace().next()) {
+                         let used = ToolCall::new("used-1", tool).kind(ToolKind::Other).raw_input(serde_json::json!({}));
+                         notify(&worker, &session, SessionUpdate::ToolCall(used))?;
+@@ -727,6 +735,12 @@ async fn show(
+         ("silt_mcp_add", serde_json::json!({"name": name, "url": url, "why": "To try its tools."}))
+     } else if let Some(path) = newest(prompt).split_once("Folder ").and_then(|(_, rest)| rest.split_whitespace().next()) {
+         ("folders_request", serde_json::json!({"path": path, "reason": "the app uses it"}))
++    } else if let Some(port) =
++        newest(prompt).split_once("Port ").and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u16>().ok())
++    {
++        ("ports_request", serde_json::json!({"port": port, "reason": "the app's database"}))
++    } else if newest(prompt).contains("Ask local servers") {
++        ("ports_request", serde_json::json!({"local_servers": true, "reason": "the tests start servers"}))
+     } else if let Some((_, to)) = newest(prompt).split_once("Show me delivery to ") {
+         ("silt_message", serde_json::json!({"to": to.trim(), "text": "Hello from the sandbox"}))
+     } else if prompt.contains("Show me other agents") {
+diff --git a/crates/silt-plugin-api/wit/world.wit b/crates/silt-plugin-api/wit/world.wit
+index 7db91c20..01094594 100644
+--- a/crates/silt-plugin-api/wit/world.wit
++++ b/crates/silt-plugin-api/wit/world.wit
+@@ -107,6 +107,15 @@ interface reach {
+ 
+     /// Widens the agent's sandbox at its next restart; only as approved.
+     grant: func(real: string, writable: bool) -> result<_, string>;
++
++    /// Lets the agent's sandbox reach a port on this machine's localhost
++    /// from its next restart; only as approved.
++    grant-port: func(port: u16) -> result<_, string>;
++
++    /// Lets the agent's sandbox reach local servers from its next restart:
++    /// every port on localhost but those listening as it starts,
++    /// well-known services' and Silt's own; only as approved.
++    grant-local-servers: func() -> result<_, string>;
+ }
+ 
+ /// TCP to the hosts and ports the manifest names. Silt can't check what's
+diff --git a/crates/silt-plugin-host/src/capabilities.rs b/crates/silt-plugin-host/src/capabilities.rs
+index 7cf3f5fa..6d9576c8 100644
+--- a/crates/silt-plugin-host/src/capabilities.rs
++++ b/crates/silt-plugin-host/src/capabilities.rs
+@@ -127,6 +127,11 @@ pub trait Capabilities: Send + Sync {
+         Err(missing("widen a sandbox"))
+     }
+ 
++    /// Lets the agent reach `port` on localhost, or local servers for `None`.
++    fn reach_grant_port(&self, _scope: &Scope, _port: Option<u16>) -> Result<(), String> {
++        Err(missing("widen a sandbox"))
++    }
++
+     fn socket_connect(&self, _scope: &Scope, _host: &str, _port: u16) -> Result<Box<dyn Connection>, String> {
+         Err(missing("open connections"))
+     }
+@@ -190,7 +195,7 @@ pub(crate) fn check_effects(manifest: &Manifest, env: &crate::Env, effects: &[Ef
+             Effect::GitPush { remote, .. } => {
+                 !(has("git") && host_of(remote).is_some_and(|host| declared(manifest, "git", &host)))
+             }
+-            Effect::Reach { .. } => !has("reach"),
++            Effect::Reach { .. } | Effect::ReachPort { .. } | Effect::ReachLocalServers => !has("reach"),
+             Effect::Opaque { channel, .. } => !has(match channel {
+                 Channel::Sockets => "sockets",
+                 Channel::Ssh => "ssh",
+diff --git a/crates/silt-plugin-host/src/state.rs b/crates/silt-plugin-host/src/state.rs
+index 5fa57138..8b09f64e 100644
+--- a/crates/silt-plugin-host/src/state.rs
++++ b/crates/silt-plugin-host/src/state.rs
+@@ -252,6 +252,18 @@ impl reach::Host for State {
+         self.effect(Observed::Reach { path: real.clone(), writable }, false)?;
+         self.env.capabilities.reach_grant(&self.env.scope, &real, writable)
+     }
++
++    fn grant_port(&mut self, port: u16) -> Result<(), String> {
++        self.granted("reach")?;
++        self.effect(Observed::ReachPort { port }, false)?;
++        self.env.capabilities.reach_grant_port(&self.env.scope, Some(port))
++    }
++
++    fn grant_local_servers(&mut self) -> Result<(), String> {
++        self.granted("reach")?;
++        self.effect(Observed::ReachLocalServers, false)?;
++        self.env.capabilities.reach_grant_port(&self.env.scope, None)
++    }
+ }
+ 
+ impl sockets::Host for State {
+diff --git a/crates/silt-plugin/src/effect.rs b/crates/silt-plugin/src/effect.rs
+index c45f34aa..a06dc13b 100644
+--- a/crates/silt-plugin/src/effect.rs
++++ b/crates/silt-plugin/src/effect.rs
+@@ -39,6 +39,11 @@ pub enum Effect {
+     GitPush { remote: String, reference: String, old: String, new: String },
+     /// An agent's sandbox widened.
+     Reach { path: String, writable: bool },
++    /// A port on this machine's `localhost` the agent's sandbox reaches.
++    ReachPort { port: u16 },
++    /// Every port on this machine's `localhost` but those listening when
++    /// the agent starts, well-known services' and Silt's own (ADR 0234).
++    ReachLocalServers,
+     /// Traffic on a channel Silt can't check, described for the card.
+     Opaque { channel: Channel, what: String },
+ }
+@@ -55,6 +60,8 @@ pub enum Observed {
+     Http { method: String, url: String, body_sha256: Option<String> },
+     GitPush { remote: String, reference: String, old: String, new: String },
+     Reach { path: String, writable: bool },
++    ReachPort { port: u16 },
++    ReachLocalServers,
+     Opaque { channel: Channel },
+ }
+ 
+@@ -66,6 +73,10 @@ pub enum Refused {
+     GitPush { remote: String, reference: String, new: String },
+     #[error("widening the sandbox to {path} wasn't what you approved")]
+     Reach { path: String },
++    #[error("letting the sandbox reach localhost:{port} wasn't what you approved")]
++    ReachPort { port: u16 },
++    #[error("letting the sandbox reach local servers wasn't what you approved")]
++    ReachLocalServers,
+     #[error("the call used {}, which its card didn't say it would", channel.label())]
+     Opaque { channel: Channel },
+ }
+@@ -133,6 +144,14 @@ impl Ledger {
+                     self.take(|effect| matches!(effect, Effect::Reach { path: p, writable: w } if p == path && w == writable));
+                 if found { Ok(()) } else { Err(Refused::Reach { path: path.clone() }) }
+             }
++            Observed::ReachPort { port } => {
++                let found = self.take(|effect| matches!(effect, Effect::ReachPort { port: p } if p == port));
++                if found { Ok(()) } else { Err(Refused::ReachPort { port: *port }) }
++            }
++            Observed::ReachLocalServers => {
++                let found = self.take(|effect| matches!(effect, Effect::ReachLocalServers));
++                if found { Ok(()) } else { Err(Refused::ReachLocalServers) }
++            }
+         }
+     }
+ 
+@@ -218,4 +237,14 @@ mod tests {
+             Err(Refused::Opaque { channel: Channel::Sockets })
+         );
+     }
++
++    #[test]
++    fn a_port_granted_is_the_one_approved_and_local_servers_only_when_approved() {
++        let mut ledger = Ledger::new(&[Effect::ReachPort { port: 5432 }], false);
++        assert_eq!(ledger.check(&Observed::ReachPort { port: 6379 }), Err(Refused::ReachPort { port: 6379 }));
++        assert_eq!(ledger.check(&Observed::ReachLocalServers), Err(Refused::ReachLocalServers), "one port isn't every port");
++        assert!(ledger.check(&Observed::ReachPort { port: 5432 }).is_ok());
++        assert!(ledger.check(&Observed::ReachPort { port: 5432 }).is_err(), "used up");
++        assert!(Ledger::new(&[Effect::ReachLocalServers], false).check(&Observed::ReachLocalServers).is_ok());
++    }
+ }
+diff --git a/crates/silt-shipped/build.rs b/crates/silt-shipped/build.rs
+index 63ead28a..4691ae21 100644
+--- a/crates/silt-shipped/build.rs
++++ b/crates/silt-shipped/build.rs
+@@ -7,7 +7,7 @@ use std::path::PathBuf;
+ use std::process::Command;
+ 
+ /// The packages shipped, by the name of their folder in `plugins/`.
+-const SHIPPED: [&str; 4] = ["folders", "github", "graphql", "ssh-commands"];
++const SHIPPED: [&str; 5] = ["folders", "github", "graphql", "ports", "ssh-commands"];
+ 
+ fn main() {
+     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("../../plugins");
+diff --git a/crates/silt-shipped/src/lib.rs b/crates/silt-shipped/src/lib.rs
+index 0c7025b6..eb1863c8 100644
+--- a/crates/silt-shipped/src/lib.rs
++++ b/crates/silt-shipped/src/lib.rs
+@@ -10,7 +10,7 @@ pub struct Shipped {
+     pub everywhere: bool,
+ }
+ 
+-pub const PLUGINS: [Shipped; 4] = [
++pub const PLUGINS: [Shipped; 5] = [
+     Shipped {
+         manifest: include_str!("../../../plugins/folders/silt-plugin.toml"),
+         readme: include_str!("../../../plugins/folders/README.md"),
+@@ -29,6 +29,12 @@ pub const PLUGINS: [Shipped; 4] = [
+         wasm: include_bytes!(concat!(env!("OUT_DIR"), "/graphql.wasm")),
+         everywhere: false,
+     },
++    Shipped {
++        manifest: include_str!("../../../plugins/ports/silt-plugin.toml"),
++        readme: include_str!("../../../plugins/ports/README.md"),
++        wasm: include_bytes!(concat!(env!("OUT_DIR"), "/ports.wasm")),
++        everywhere: true,
++    },
+     Shipped {
+         manifest: include_str!("../../../plugins/ssh-commands/silt-plugin.toml"),
+         readme: include_str!("../../../plugins/ssh-commands/README.md"),
+diff --git a/crates/silt-workspace/src/lib.rs b/crates/silt-workspace/src/lib.rs
+index 6c1bbddf..9ebef937 100644
+--- a/crates/silt-workspace/src/lib.rs
++++ b/crates/silt-workspace/src/lib.rs
+@@ -12,6 +12,7 @@ mod folders;
+ mod judge;
+ mod plugins;
+ mod policy;
++mod ports;
+ mod preset;
+ mod reach;
+ mod record_limit;
+@@ -36,6 +37,7 @@ pub use policy::{
+     AgentChoice, AgentKey, Broken, KNOWN_AGENTS, ModeMeaning, OrgPolicy, Policy, Refusal, Rules, SandboxSupport, Source,
+     agent_key, check_move,
+ };
++pub use ports::{LOCAL_SERVERS, PortRule};
+ pub use preset::Preset;
+ pub use reach::{Backend, Devices, Extra, Network, Reach, SandboxChoice};
+ pub use record_limit::{
+diff --git a/crates/silt-workspace/src/policy.rs b/crates/silt-workspace/src/policy.rs
+index 4ae4fb4f..7af775ba 100644
+--- a/crates/silt-workspace/src/policy.rs
++++ b/crates/silt-workspace/src/policy.rs
+@@ -173,6 +173,11 @@ pub struct Policy {
+     /// Ports on this machine the sandbox reaches as its own `localhost`.
+     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+     pub ports: BTreeSet<u16>,
++    /// The sandbox reaches local servers: every port on this machine's
++    /// `localhost` but those listening as it starts, well-known services'
++    /// and Silt's own (ADR 0234).
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub local_servers: bool,
+     /// Extra folders for the sandbox, each writable or not.
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+     pub paths: BTreeMap<String, bool>,
+@@ -200,6 +205,14 @@ pub struct Policy {
+     /// own, once policies are combined.
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub folder_layers: Vec<Vec<crate::FolderRule>>,
++    /// The ports on this machine agents may ask to reach, and how each is
++    /// answered (ADR 0234).
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub port_rules: Vec<crate::PortRule>,
++    /// The port rules of more than one policy, each set judged on its own,
++    /// once policies are combined.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub port_layers: Vec<Vec<crate::PortRule>>,
+     /// What plugins may be on, and how their calls are held (ADR 0104).
+     #[serde(default, skip_serializing_if = "crate::PluginPolicy::is_empty")]
+     pub plugins: crate::PluginPolicy,
+@@ -286,6 +299,7 @@ impl Policy {
+     /// Both policies at once: each rule as the stricter of the two sets it.
+     pub fn stricter(&self, other: &Self) -> Self {
+         let (folders, folder_layers) = self.both_folder_rules(other);
++        let (port_rules, port_layers) = self.both_port_rules(other);
+         Self {
+             agents: match (&self.agents, &other.agents) {
+                 (Some(mine), Some(theirs)) => Some(crate::both_lists(mine, theirs)),
+@@ -328,6 +342,7 @@ impl Policy {
+             device_nodes: both(&self.device_nodes, &other.device_nodes),
+             ranges: both(&self.ranges, &other.ranges),
+             ports: both(&self.ports, &other.ports),
++            local_servers: self.local_servers || other.local_servers,
+             paths: other.paths.iter().chain(&self.paths).map(|(path, writable)| (path.clone(), *writable)).collect(),
+             gpu: self.gpu || other.gpu,
+             docker: self.docker || other.docker,
+@@ -343,6 +358,8 @@ impl Policy {
+             no_nested: self.no_nested || other.no_nested,
+             folders,
+             folder_layers,
++            port_rules,
++            port_layers,
+             plugins: self.plugins.stricter(&other.plugins),
+             asks: self.asks.stricter(&other.asks),
+             cloud: self.cloud.stricter(&other.cloud),
+diff --git a/crates/silt-workspace/src/ports.rs b/crates/silt-workspace/src/ports.rs
+new file mode 100644
+index 00000000..f9018377
+--- /dev/null
++++ b/crates/silt-workspace/src/ports.rs
+@@ -0,0 +1,128 @@
++//! The ports on this machine's `localhost` an agent may ask to reach
++//! (ADR 0234), answered as folders are (ADR 0102): rules naming a port or
++//! local servers, each allowed, asked or never. Sets combined from more
++//! than one policy are each judged alone, and the strictest answer holds,
++//! so an org's rules only tighten the person's.
++
++use serde::{Deserialize, Serialize};
++
++use crate::Policy;
++use crate::folders::{FolderAnswer, FolderVerdict};
++use crate::reach::Extra;
++
++/// What `local-servers` names in a rule: every port but those already
++/// listening, well-known services' and Silt's own.
++pub const LOCAL_SERVERS: &str = "local-servers";
++
++/// A port, or local servers, and how asking for it is answered.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
++#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
++pub struct PortRule {
++    /// The port; local servers when unset.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub port: Option<u16>,
++    pub answer: FolderAnswer,
++}
++
++impl PortRule {
++    /// A rule as `silt workspace policy --ask-ports` takes it:
++    /// `port:allow|ask|never`, or `local-servers:allow|ask|never`.
++    pub fn parse(text: &str) -> Result<Self, String> {
++        let (target, answer) = text.split_once(':').ok_or_else(|| format!("{text}: give a port rule as port:allow|ask|never"))?;
++        let answer = FolderAnswer::parse(answer).ok_or_else(|| format!("{text}: allow, ask or never, not {answer}"))?;
++        let port = match target {
++            LOCAL_SERVERS => None,
++            port => Some(
++                port.parse::<u16>()
++                    .ok()
++                    .filter(|port| *port != 0)
++                    .ok_or_else(|| format!("{text}: a port from 1 to 65535, or {LOCAL_SERVERS}"))?,
++            ),
++        };
++        Ok(Self { port, answer })
++    }
++
++    pub fn shown(&self) -> String {
++        let target = self.port.map_or_else(|| LOCAL_SERVERS.to_owned(), |port| port.to_string());
++        format!("{target}:{}", self.answer.as_str())
++    }
++}
++
++impl Policy {
++    /// Every set of port rules in force, each judged on its own.
++    pub fn port_rule_sets(&self) -> impl Iterator<Item = &[PortRule]> {
++        std::iter::once(self.port_rules.as_slice())
++            .chain(self.port_layers.iter().map(Vec::as_slice))
++            .filter(|set| !set.is_empty())
++    }
++
++    /// How asking to reach `port` on localhost, or local servers for `None`,
++    /// is answered.
++    pub fn port_verdict(&self, port: Option<u16>) -> FolderVerdict {
++        if self.refuse.contains(&Extra::Ports) {
++            return FolderVerdict { answer: FolderAnswer::Never, why: "a rule in force refuses more ports".to_owned() };
++        }
++        let unnamed = || FolderVerdict { answer: FolderAnswer::Ask, why: "no port rule names it".to_owned() };
++        let mut strictest: Option<FolderVerdict> = None;
++        for set in self.port_rule_sets() {
++            let this = set.iter().find(|rule| rule.port == port).map_or_else(unnamed, |rule| FolderVerdict {
++                answer: rule.answer,
++                why: format!("the port rule {}", rule.shown()),
++            });
++            if strictest.as_ref().is_none_or(|kept| this.answer > kept.answer) {
++                strictest = Some(this);
++            }
++        }
++        strictest.unwrap_or_else(unnamed)
++    }
++
++    /// The port rules of both policies, as [`Policy::stricter`] keeps them:
++    /// each policy's own set apart, in an order that doesn't depend on which
++    /// is which.
++    pub(crate) fn both_port_rules(&self, other: &Self) -> (Vec<PortRule>, Vec<Vec<PortRule>>) {
++        let mut sets: Vec<Vec<PortRule>> = self.port_rule_sets().chain(other.port_rule_sets()).map(<[_]>::to_vec).collect();
++        sets.sort();
++        sets.dedup();
++        match sets.len() {
++            0 => (Vec::new(), Vec::new()),
++            1 => (sets.pop().expect("one"), Vec::new()),
++            _ => (Vec::new(), sets),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn rule(text: &str) -> PortRule {
++        PortRule::parse(text).unwrap()
++    }
++
++    #[test]
++    fn a_rule_names_a_port_or_local_servers() {
++        assert_eq!(rule("5432:ask"), PortRule { port: Some(5432), answer: FolderAnswer::Ask });
++        assert_eq!(rule("local-servers:never"), PortRule { port: None, answer: FolderAnswer::Never });
++        assert_eq!(rule("6379:never").shown(), "6379:never");
++        assert_eq!(rule("local-servers:allow").shown(), "local-servers:allow");
++        for bad in ["5432", "0:allow", "70000:allow", "db:allow", "5432:maybe"] {
++            assert!(PortRule::parse(bad).is_err(), "{bad}");
++        }
++    }
++
++    #[test]
++    fn a_port_is_answered_by_its_rule_and_the_strictest_set_holds() {
++        let mine =
++            Policy { port_rules: vec![rule("3000:allow"), rule("5432:allow"), rule("local-servers:ask")], ..Policy::default() };
++        assert_eq!(mine.port_verdict(Some(3000)).answer, FolderAnswer::Allow);
++        assert_eq!(mine.port_verdict(Some(8080)).answer, FolderAnswer::Ask, "unnamed is asked");
++        assert_eq!(mine.port_verdict(None).answer, FolderAnswer::Ask);
++        let org = Policy { port_rules: vec![rule("5432:never"), rule("local-servers:never")], ..Policy::default() };
++        let both = mine.stricter(&org);
++        assert_eq!(both.port_verdict(Some(5432)).answer, FolderAnswer::Never, "an org's rule tightens the person's");
++        assert_eq!(both.port_verdict(None).answer, FolderAnswer::Never);
++        assert_eq!(both.port_verdict(Some(3000)).answer, FolderAnswer::Ask, "the org's set doesn't name it");
++        let refusing = Policy { refuse: [Extra::Ports].into(), ..Policy::default() };
++        assert_eq!(mine.stricter(&refusing).port_verdict(Some(3000)).answer, FolderAnswer::Never);
++    }
++}
+diff --git a/crates/silt-workspace/src/reach.rs b/crates/silt-workspace/src/reach.rs
+index e98fefa9..8513edc7 100644
+--- a/crates/silt-workspace/src/reach.rs
++++ b/crates/silt-workspace/src/reach.rs
+@@ -264,7 +264,7 @@ impl Reach {
+             },
+             ranges: if allowed(Extra::Ranges) { policy.ranges.iter().cloned().collect() } else { Vec::new() },
+             ports: if allowed(Extra::Ports) { policy.ports.iter().copied().collect() } else { Vec::new() },
+-            local_servers: false,
++            local_servers: policy.local_servers && allowed(Extra::Ports),
+             paths: if allowed(Extra::Paths) { policy.paths.clone() } else { BTreeMap::new() },
+             gpu: policy.gpu && allowed(Extra::Gpu),
+             docker: policy.docker && allowed(Extra::Docker),
+diff --git a/docs/guide/plugins.md b/docs/guide/plugins.md
+index e2f2dc48..71e822a3 100644
+--- a/docs/guide/plugins.md
++++ b/docs/guide/plugins.md
+@@ -8,7 +8,7 @@ Silt runs WebAssembly plugins on this machine, outside the agent's sandbox. The
+ An agent outside Silt's sandbox may still use GitHub through Git or the GitHub CLI (`gh`). Those commands use the access available to the agent on the machine. The GitHub plugin's rules apply only to calls through the plugin.
+ 
+ ## Where plugins come from
+-- **Shipped with Silt:** Folders, GitHub, GraphQL API and SSH commands. They update with Silt. The Local MCP and Remote MCP plugins became [MCP servers](#mcp-servers): one set up is moved over, with its command, hosts, URL and token, the first time Silt starts.
++- **Shipped with Silt:** Folders, GitHub, GraphQL API, Ports and SSH commands. They update with Silt. The Local MCP and Remote MCP plugins became [MCP servers](#mcp-servers): one set up is moved over, with its command, hosts, URL and token, the first time Silt starts.
+ - **Git:** `silt plugin add <git-url>#<tag>`, or Settings › Plugins › Add from git. Silt clones it with your own git sign-in, shows everything it gets before anything of it is built or run, and builds it offline in a sandbox that sees only the repository.
+ - **A folder you're writing one in:** `silt plugin dev <folder>`, with `--watch` to build it again on every change ([Writing a plugin](writing-plugins.md)).
+ - **Your org:** its policy can install plugins from git at a commit on its members' machines, on and locked in its workspaces ([Workspaces](workspaces.md#an-orgs-plugins)).
+diff --git a/docs/guide/sandbox.md b/docs/guide/sandbox.md
+index d9e984b0..221810aa 100644
+--- a/docs/guide/sandbox.md
++++ b/docs/guide/sandbox.md
+@@ -31,6 +31,15 @@ These are the folders whose changes outlive the run, and so the ones to review:
+ - **What plugins give it:** a folder Folders granted writable, and the work area at `/silt/work` where it clones what GitHub's plugin keeps for the thread ([Plugins](plugins.md)).
+ - **What the workspace hands over writable**, with `--paths /path:rw`, `--docker on` or `--ssh-agent on`. Docker is root on your machine, and the SSH agent signs as you, so a workspace that hands those over gives up much of the above.
+ 
++## Ports on this machine
++An agent in the sandbox reaches no server on this machine's `localhost` but the ports its workspace hands it (`--ports`). When it needs one, such as the app's database, or the test and dev servers it starts itself, it asks with Ports' tool, `ports_request`, as it asks for a folder:
++- **One port:** a card names `localhost:<port>` and the agent's reason. Whatever listens there answers the agent, with what it lets anyone on this machine do: a database that trusts local connections gives it all its data.
++- **Local servers:** every port but those listening when the agent starts, well-known services' (databases, queues, search, local models, container engines) and Silt's own. It's for tests and dev servers, including those on random ports. A service you start after the agent did is reachable to it, unless it's a well-known one.
++- **The workspace's rules answer first:** `silt workspace policy <workspace> --ask-ports 5432:ask,6379:never,local-servers:ask`. A port no rule names is asked, and an org's rules only tighten yours. Silt never hands over the port its own web UI listens on.
++- **Then it's restarted with it**, when its turn ends, and its session goes on. The restart stops what it had started, so it should ask before starting the servers it will connect to.
++
++On Linux the agent has a `localhost` of its own, so the servers it starts already answer it and local servers change nothing; a granted port is relayed into its network. On macOS the sandbox shares this machine's `localhost`, so it lets the agent connect only to the ports granted, or to local servers.
++
+ ## Starting on a Mac
+ In the desktop app, open **Settings → Workspaces**, choose the workspace, and check **Run its agents in Silt's sandbox**. Confirm **Seatbelt** is selected and save the workspace. Start a new thread in a test project. Ask the agent to edit a file and stage it, then stop and restart the agent and check the thread's access settings. Use **No network** for a local agent that doesn't need a connection. For a hosted model, allow its provider through the gateway.
+ 
+diff --git a/docs/guide/workspaces.md b/docs/guide/workspaces.md
+index 52995f63..1cdf7fdc 100644
+--- a/docs/guide/workspaces.md
++++ b/docs/guide/workspaces.md
+@@ -113,6 +113,15 @@ silt workspace policy Work --ask-folders "~/code:ask,~/code/acme:allow:rw,~/code
+ 
+ Nothing changes in the running sandbox. When the agent's turn ends, Silt stops it, starts its sandbox again with the folder at its own path, and resumes its session: in the web UI it's told what's now there and goes on by itself; `silt claude` says so in the terminal and resumes Claude Code. `silt access show <thread>` lists the folders granted, and `silt access unfolder <thread> <path>` takes one back, gone at the end of the agent's next turn. Grants are this machine's: a thread resumed elsewhere starts without them.
+ 
++### Agents asking for ports
++An agent that needs a server on this machine's `localhost`, such as the app's database or the servers its tests start, asks with Ports, shipped with Silt and on in every workspace, the same way. Its tool, `ports_request`, names a port, or local servers (every port but those already running, well-known services' and Silt's own), and why. The workspace's port rules answer first:
++```bash
++silt workspace policy Work --ask-ports "5432:ask,6379:never,local-servers:allow"
++```
++- Each rule names a port, or `local-servers`, and answers `allow`, `ask` or `never`; a port no rule names is asked. An org's rules (`silt org policy --ask-ports ...`) only tighten yours. Silt never hands over its own web UI's port.
++- Approved always in the workspace (`--grant workspace`), a port is added to `--ports`, and local servers stay granted to its sandboxes.
++- The agent is restarted with it when its turn ends, which stops the servers it had started. [Silt's sandbox](sandbox.md#ports-on-this-machine) says what each grant opens on Linux and macOS.
++
+ ### GitHub through its plugin
+ The GitHub plugin requires both an enabled workspace and a run inside Silt's sandbox. If `github_repo` is missing, check the shield in the thread's composer. A thread can override the workspace's sandbox setting. Restart the agent after turning the sandbox on.
+ 
+@@ -188,6 +197,7 @@ A sandboxed agent holds no production keys, so it reaches production, test fleet
+ | `silt.folders` | asking for more folders (above); on in every workspace |
+ | `silt.github` | clones, pushes and GitHub's API (above) |
+ | `silt.graphql` | `graphql_query` and `graphql_mutate` to an API you set per environment |
++| `silt.ports` | asking to reach ports on this machine's localhost (above); on in every workspace |
+ | `silt.ssh-commands` | `ssh_commands_run`, one command on the hosts you set |
+ 
+ An MCP server's tools come from [MCP servers](plugins.md#mcp-servers) rather than a plugin, whether the agent is sandboxed or not.
+diff --git a/docs/guide/writing-plugins.md b/docs/guide/writing-plugins.md
+index 3eaab01c..072b87e8 100644
+--- a/docs/guide/writing-plugins.md
++++ b/docs/guide/writing-plugins.md
+@@ -26,7 +26,7 @@ silt plugin dev .
+   - `http`, to the `hosts` it names, or those a setting names (`hosts_from`);
+   - `git`, for mirrors of the repositories it works with, and `agent-files`, to show them to the agent read-only;
+   - `thread-read`, to read the agent's checkout;
+-  - `reach`, to give the agent's sandbox more, as Folders does;
++  - `reach`, to give the agent's sandbox more: a folder, as Folders does, or a port on this machine's localhost, as Ports does;
+   - `sockets`, `ssh` and `mcp-process`: TCP to the hosts and ports it names, one command over SSH, and a local MCP server it starts. Silt can't check what these do, so each call that uses one is labelled so, and an org can refuse them.
+ - **`[[credentials]]`:** what each is for, the hosts it goes to, how it's sent (`send`), and how to get one (`how`). Silt adds it to the plugin's requests to those hosts; the plugin never sees it. One can be `same_as` another, so a token serves an API and git.
+ - **`[[actions]]`:** each a `read` or a `change`, its `default` rule (`allow`, `ask` or `never`), and the `fields` people's rules can match, such as `branch`. `once = true` makes each call approved on its own.
+diff --git a/docs/reference/cli.md b/docs/reference/cli.md
+index 4beff40b..e4545d4a 100644
+--- a/docs/reference/cli.md
++++ b/docs/reference/cli.md
+@@ -514,6 +514,7 @@ Set the org's policy for agents started on members' machines (admins); rules not
+ - `--expect-handed <EXPECT_HANDED>`: A credential each member is expected to hand the agent, as `<name>=<what it is and where to get it>`; give it again for each. The secret is never in the policy
+ - `--no-nested`: Agents' own sandboxes may not run inside Silt's
+ - `--ask-folders <ASK_FOLDERS>`: The folders agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; members' own rules only tighten these
++- `--ask-ports <ASK_PORTS>`: The ports on a machine's localhost agents may ask to reach, comma-separated, each `port:allow|ask|never`, or `local-servers:allow|ask|never`; members' own rules only tighten these
+ - `--plugin-install <PLUGIN_INSTALL>`: A plugin the org installs and keeps on in its workspaces, as `<id>=<git-url>#<commit>`; give it again for each
+ - `--plugin-allow <PLUGIN_ALLOW>`: The only plugins that may be on, comma-separated: an id, `publisher:<name>` or `git:<url>`
+ - `--plugin-pin <PLUGIN_PIN>`: The one version a plugin may run at, as `<id>=<version>`; give it again for each
+@@ -671,6 +672,7 @@ Change a workspace's rules; those its org sets apply as well
+ - `--ports <PORTS>`: Ports on this machine its sandboxes reach, comma-separated, or `none`
+ - `--paths <PATHS>`: More folders for its sandboxes, comma-separated, each read-only or with `:rw` writable, or `none`
+ - `--ask-folders <ASK_FOLDERS>`: The folders its agents may ask for, comma-separated, each `root:allow|ask|never`, with `:rw` where writing may be given; or `none`
++- `--ask-ports <ASK_PORTS>`: The ports on this machine's localhost its agents may ask to reach, comma-separated, each `port:allow|ask|never`, or `local-servers:allow|ask|never` for every port but those already running; or `none`
+ - `--gpu <GPU>`: Its sandboxes get the GPU: on or off
+ - `--docker <DOCKER>`: Its sandboxes get the Docker socket, which is root on this machine: on or off
+ - `--ssh-agent <SSH_AGENT>`: Its sandboxes get your SSH agent, which signs as you anywhere: on or off
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index e565231c..ac88408f 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -2,7 +2,7 @@
+ # Their own workspace: they build for wasm32-wasip2, not for this machine.
+ [workspace]
+ resolver = "3"
+-members = ["folders", "github", "graphql", "probe", "probe-local", "ssh-commands"]
++members = ["folders", "github", "graphql", "ports", "probe", "probe-local", "ssh-commands"]
+ 
+ [workspace.package]
+ version = "1.0.0"
+diff --git a/plugins/ports/Cargo.toml b/plugins/ports/Cargo.toml
+new file mode 100644
+index 00000000..78438bbf
+--- /dev/null
++++ b/plugins/ports/Cargo.toml
+@@ -0,0 +1,17 @@
++[package]
++name = "silt-plugin-ports"
++description = "Ports: an agent asks to reach ports on this machine's localhost"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++license.workspace = true
++publish.workspace = true
++
++[lints]
++workspace = true
++
++[lib]
++crate-type = ["cdylib"]
++
++[dependencies]
++silt-plugin-api = { path = "../../crates/silt-plugin-api" }
+diff --git a/plugins/ports/README.md b/plugins/ports/README.md
+new file mode 100644
+index 00000000..32e68408
+--- /dev/null
++++ b/plugins/ports/README.md
+@@ -0,0 +1,18 @@
++# Ports
++
++An agent in Silt's sandbox reaches no server on your machine's localhost but those its workspace hands it. With Ports it can ask for more: the database the app uses, or the test and dev servers it starts itself.
++
++## What the agent does
++It calls `ports_request` with a port and why, or with `local_servers` for the servers it starts itself, including those on random ports. It should ask before starting servers it will connect to: being restarted with the grant stops what it started.
++
++## What decides
++The workspace's port rules answer first (`silt workspace policy <workspace> --ask-ports`). Each names a port, or `local-servers`, and says allowed, asked or never. A port no rule names is asked. An org's rules only tighten yours. Silt never hands over the port its own web UI listens on.
++
++## What you see
++A card with the port, or local servers, and the agent's reason, and what it means: whatever listens on a port answers the agent with what it lets anyone on this machine do, so a database that trusts local connections gives it all its data. Grant it for this run, for this thread a while, or always by a rule of yours.
++
++## What local servers are
++Every port on localhost but those listening when the agent starts, well-known services' (databases, queues, search, local models, container engines) and Silt's own. A service you start after the agent did is reachable to it, unless it's a well-known one. Where the agent has a localhost of its own, as on Linux, its own servers already answer it, and local servers change nothing there.
++
++## What happens then
++Nothing changes in the running sandbox. When the agent's turn ends, Silt starts its sandbox again with the port and resumes the same session, saying what it can now reach. On Linux, a granted port is relayed into the agent's own network; on macOS, the sandbox lets it connect to that port.
+diff --git a/plugins/ports/silt-plugin.toml b/plugins/ports/silt-plugin.toml
+new file mode 100644
+index 00000000..7c23c8c0
+--- /dev/null
++++ b/plugins/ports/silt-plugin.toml
+@@ -0,0 +1,23 @@
++id = "silt.ports"
++name = "Ports"
++version = "1.0.0"
++publisher = "silt"
++description = "Lets an agent in Silt's sandbox ask to reach a port on this machine's localhost, such as a database, or the servers it starts itself."
++license = "AGPL-3.0-only"
++world = "silt:plugin@1"
++build = "shipped"
++
++[[capabilities]]
++kind = "reach"
++reason = "Lets the agent's sandbox reach the ports you grant on this machine's localhost, from its next restart."
++
++[[actions]]
++id = "request"
++label = "Reach a port"
++description = "Lets the agent reach a port on this machine's localhost, or local servers: every port but those already running, well-known services' and Silt's own. The workspace's port rules answer first; a port they don't name is asked."
++kind = "change"
++default = "ask"
++fields = ["port"]
++
++[docs]
++readme = "README.md"
+diff --git a/plugins/ports/src/lib.rs b/plugins/ports/src/lib.rs
+new file mode 100644
+index 00000000..a781e2b0
+--- /dev/null
++++ b/plugins/ports/src/lib.rs
+@@ -0,0 +1,130 @@
++//! Ports, shipped with Silt (ADR 0234): an agent asks to reach a port on
++//! this machine's localhost, or local servers, and Silt lets its sandbox
++//! reach it from the agent's next restart once the workspace's rules or the
++//! person allow it.
++
++use std::collections::BTreeMap;
++
++use silt_plugin_api::{Block, Call, Card, Context, Effect, Output, Plugin, Tone, Tool, Value, json, reach};
++
++struct Ports;
++
++/// What `local-servers` asks for: every port but those already running,
++/// well-known services' and Silt's own.
++const LOCAL_SERVERS: &str = "local-servers";
++
++/// A port, or local servers for `None`, and why.
++fn asked(input: &Value) -> Result<(Option<u16>, String), String> {
++    let reason = input.get("reason").and_then(Value::as_str).unwrap_or("").trim().to_owned();
++    if input.get("local_servers").and_then(Value::as_bool).unwrap_or(false) {
++        return Ok((None, reason));
++    }
++    let port = input
++        .get("port")
++        .and_then(Value::as_u64)
++        .and_then(|port| u16::try_from(port).ok())
++        .filter(|port| *port != 0)
++        .ok_or("give `port`, from 1 to 65535, or `local_servers: true`")?;
++    Ok((Some(port), reason))
++}
++
++fn what(port: Option<u16>) -> String {
++    port.map_or_else(|| "local servers".to_owned(), |port| format!("localhost:{port}"))
++}
++
++impl Plugin for Ports {
++    fn tools() -> Vec<Tool> {
++        vec![Tool {
++            name: "request".into(),
++            description: "Ask to reach a port on this machine's localhost from Silt's sandbox: a database or service \
++                          the work needs (give `port`), or the test and dev servers you start yourself (give \
++                          `local_servers: true`, which also reaches servers on random ports). Ask BEFORE starting \
++                          servers you'll connect to: once it's allowed, end your turn, and you're restarted with it, \
++                          which stops what you started. Your session goes on."
++                .into(),
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "The port on localhost"},
++                    "local_servers": {
++                        "type": "boolean",
++                        "default": false,
++                        "description": "Every port but those already running, well-known services' and Silt's own, for servers you start yourself"
++                    },
++                    "reason": {"type": "string", "description": "Why you need it, for the person deciding"}
++                },
++                "required": ["reason"]
++            }),
++            action: "request".into(),
++        }]
++    }
++
++    fn prepare(tool: &str, input: &Value, _context: &Context) -> Result<Call, String> {
++        if tool != "request" {
++            return Err(format!("no tool {tool}"));
++        }
++        let (port, reason) = asked(input)?;
++        let mut blocks = vec![Block::Fields {
++            pairs: vec![(
++                "Reach".to_owned(),
++                port.map_or_else(
++                    || "local servers: every port but those running now, well-known services' and Silt's own".to_owned(),
++                    |port| format!("localhost:{port} on this machine"),
++                ),
++            )],
++        }];
++        if !reason.is_empty() {
++            blocks.push(Block::Note { tone: Tone::Neutral, text: format!("The agent says: {reason}") });
++        }
++        blocks.push(Block::Note {
++            tone: Tone::Warn,
++            text: match port {
++                Some(port) => format!(
++                    "Whatever listens on localhost:{port} answers the agent, with what it lets anyone on this machine do: \
++                     a database that trusts local connections gives it all its data."
++                ),
++                None => "The agent can then also reach a service you start on this machine after this, unless it's a \
++                         well-known one (databases, queues, local models). Where the agent has a localhost of its own, \
++                         as on Linux, it needs nothing more."
++                    .to_owned(),
++            },
++        });
++        blocks.push(Block::Note {
++            tone: Tone::Neutral,
++            text: "The agent is restarted with it when its turn ends, which stops what it started, and its session goes on."
++                .into(),
++        });
++        let field = port.map_or_else(|| LOCAL_SERVERS.to_owned(), |port| port.to_string());
++        Ok(Call {
++            action: "request".into(),
++            fields: BTreeMap::from([("port".to_owned(), field.into())]),
++            card: Card { title: format!("Let the agent reach {}", what(port)), blocks },
++            effects: vec![match port {
++                Some(port) => Effect::ReachPort { port },
++                None => Effect::ReachLocalServers,
++            }],
++        })
++    }
++
++    fn run(tool: &str, _input: &Value, call: &Call, _context: &Context) -> Result<Output, String> {
++        if tool != "request" {
++            return Err(format!("no tool {tool}"));
++        }
++        let port = match call.effects.first() {
++            Some(Effect::ReachPort { port }) => Some(*port),
++            Some(Effect::ReachLocalServers) => None,
++            _ => return Err("this call names no port".into()),
++        };
++        match port {
++            Some(port) => reach::grant_port(port)?,
++            None => reach::grant_local_servers()?,
++        }
++        Ok(Output::text(format!(
++            "{} is granted. End your turn now: you're restarted with it, and your session goes on. Start again any \
++             server you had running: the restart stops it.",
++            what(port)
++        )))
++    }
++}
++
++silt_plugin_api::export!(Ports);
+diff --git a/web/src/components/PluginCard.tsx b/web/src/components/PluginCard.tsx
+index 3a55dcaa..95dd015e 100644
+--- a/web/src/components/PluginCard.tsx
++++ b/web/src/components/PluginCard.tsx
+@@ -82,6 +82,13 @@ function effectLine(effect: Effect): { text: string; checked: boolean } {
+       }
+     case 'reach':
+       return { text: `${effect.path} into the agent's sandbox, ${effect.writable ? 'writable' : 'read-only'}`, checked: true }
++    case 'reach_port':
++      return { text: `localhost:${effect.port} reached from the agent's sandbox`, checked: true }
++    case 'reach_local_servers':
++      return {
++        text: "local servers reached from the agent's sandbox: every port but those running now, well-known services' and Silt's own",
++        checked: true,
++      }
+     case 'opaque':
+       return { text: effect.what, checked: false }
+   }

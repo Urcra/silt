@@ -103,22 +103,3 @@ pub fn missing(parts: &[Part], receipts: &[Receipt]) -> Vec<Part> {
     parts.iter().filter(|part| !done.contains(&part.number)).cloned().collect()
 }
 `
-
-export const CARGO_BEFORE = `[package]
-name = "ferry"
-version = "0.8.2"
-edition = "2024"
-
-[dependencies]
-http = "1"
-reqwest = { version = "0.12", features = ["json"] }
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "time"] }
-`
-
-export const CARGO_AFTER = CARGO_BEFORE.replace('reqwest = { version = "0.12"', 'reqwest = { version = "0.13"')
-
-export const README = `# ferry
-
-Uploads large files in parts, and picks up where it stopped.
-`

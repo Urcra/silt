@@ -5,6 +5,7 @@ import type {
   AgentChoices,
   AgentStatus,
   AgentUsage,
+  ApprovalView,
   ArtifactListed,
   BusEvent,
   CommentView,
@@ -32,14 +33,16 @@ import type {
 import { DEFAULT_APPEARANCE } from '../src/theme'
 import { type Files, diffOf, statsOf } from './diff'
 import { SETTINGS } from './settings'
-import { type Step, afterEscalation, afterPermission, afterPort, talkFor, turnFor } from './turns'
+import { type Step, afterApproval, afterEscalation, afterPermission, digestsGoOn, talkFor, turnFor } from './turns'
 import { entry, prompted } from './script'
 import { ofOneThread, overview } from './usage'
+import { COMMITS, DIGESTS_THREAD, PUSH, REFUSED } from './silt'
+import * as base from './thread'
+import type { Thread } from './thread'
 import * as world from './world'
-import type { Thread } from './world'
 
 const threads = world.threads()
-let approvals = [...world.APPROVALS]
+let approvals: ApprovalView[] = [PUSH]
 let merges = structuredClone(world.MRS)
 const seenInMr = new Set<string>()
 let appearance = DEFAULT_APPEARANCE
@@ -92,6 +95,9 @@ class DemoSocket extends EventTarget {
 }
 
 // ---- Turns
+
+/** The projects with code for a turn to change. */
+const CODE = new Set([base.SILT, base.FERRY])
 
 /** What stops the turn a thread's agent is in. */
 const running = new Map<string, AbortController>()
@@ -155,7 +161,26 @@ async function play(thread: Thread, steps: Step[]) {
     for (const step of steps) {
       await pause(step.wait ?? 500, stopper.signal)
       if ('file' in step) write(thread, step.file, step.after)
-      else if ('ask' in step) {
+      else if ('patch' in step) {
+        thread.files = { ...thread.files, ...step.patch }
+        const turn = turnsOf(thread).length
+        thread.byTurn.set(turn, { ...thread.byTurn.get(turn), ...step.patch })
+      } else if ('prints' in step) {
+        tell({
+          event: 'agent_text',
+          thread: id,
+          kind: 'tool',
+          text: step.text,
+          tool_use_id: step.prints,
+          restart: true,
+          after: null,
+        })
+      } else if ('approve' in step) {
+        approvals = [...approvals, { ...step.approve, created_ms: Date.now() }]
+        changeStatus(thread, { state: 'awaiting_permission' })
+        tell({ event: 'approvals' })
+        return
+      } else if ('ask' in step) {
         changeStatus(thread, { state: 'awaiting_permission', permissions: [step.ask] })
         return
       } else {
@@ -173,11 +198,11 @@ async function play(thread: Thread, steps: Step[]) {
 }
 
 function prompt(thread: Thread, text: string) {
-  thread.status ??= world.statusOf(agentIdOf(thread.summary.agent), 'idle', true)
+  thread.status ??= base.statusOf(agentIdOf(thread.summary.agent), 'idle', true)
   record(thread, prompted(text))
   const { agent } = thread.status
   // A chat has no project, and the notes no tests to run.
-  const steps = thread.summary.repo === world.FERRY ? turnFor(text, thread.preset, agent, `d${++made}`) : talkFor(agent)
+  const steps = CODE.has(thread.summary.repo) ? turnFor(text, thread.preset, agent, `d${++made}`) : talkFor(agent)
   void play(thread, steps)
 }
 
@@ -213,7 +238,7 @@ function threadAt(id: string): Thread {
 
 function turnsOf(thread: Thread): TurnInfo[] {
   return thread.history
-    .filter((entry) => entry.kind === 'user')
+    .filter((entry) => entry.kind === 'user' && !entry.side)
     .map((entry, at) => ({ number: at + 1, entry: entry.index, prompt: entry.text }))
 }
 
@@ -260,7 +285,7 @@ function start(body: Partial<StartOptions> & { agent: string; thread?: string; c
   const { agent } = body
   if (body.thread) {
     const thread = threadAt(body.thread)
-    thread.status = world.statusOf(agent, 'idle', true)
+    thread.status = base.statusOf(agent, 'idle', true)
     if (body.preset) thread.preset = body.preset
     thread.summary = { ...thread.summary, agent: commandOf(agent) }
     changeStatus(thread, {})
@@ -270,7 +295,7 @@ function start(body: Partial<StartOptions> & { agent: string; thread?: string; c
   const id = newId()
   const project = world.PROJECTS.find((known) => known.clone === body.clone)
   const said = body.prompt?.trim().split('\n')[0] ?? ''
-  const summary = world.summaryOf({
+  const summary = base.summaryOf({
     id,
     title: said ? (said.length > 60 ? `${said.slice(0, 59)}…` : said) : null,
     agent: commandOf(agent),
@@ -285,7 +310,7 @@ function start(body: Partial<StartOptions> & { agent: string; thread?: string; c
     history: [],
     files: {},
     byTurn: new Map(),
-    status: world.statusOf(agent, 'idle', true),
+    status: base.statusOf(agent, 'idle', true),
     preset: body.preset ?? 'ask_before_commands',
     sandbox: null,
     comments: [],
@@ -369,9 +394,12 @@ function decide(id: string, status: string) {
 }
 
 const status: DaemonStatus = {
-  server: world.SERVER,
+  server: base.SERVER,
   device: 'workstation',
-  servers: [{ url: world.SERVER, user: 'you', device: 'workstation', name: 'Skerry', sync_error: null }],
+  servers: [
+    { url: base.OPEN_SERVER, user: 'you', device: 'workstation', name: 'Home', sync_error: null },
+    { url: base.SERVER, user: 'you', device: 'workstation', name: 'Skerry', sync_error: null },
+  ],
   sync_error: null,
   threads: threads.size,
   diverged: [],
@@ -414,7 +442,7 @@ const UPDATE: UpdateView = {
   build: { version: 'demo', channel: 'nightly', commit: null, branch: null, dirty: false, source: null },
   update_source: null,
   availability: { kind: 'up_to_date' },
-  checked_ms: world.NOW,
+  checked_ms: base.NOW,
   checking: false,
   run: null,
   output: [],
@@ -438,9 +466,9 @@ const NO_COMPUTER: ComputerView = {
 function limits(id: string): AgentUsage {
   const used: Record<string, number> = { 'claude-acp': 34, 'codex-acp': 21, 'antigravity-acp': 9 }
   return {
-    agent: world.AGENTS.find((agent) => agent.id === id)?.name ?? id,
+    agent: base.AGENTS.find((agent) => agent.id === id)?.name ?? id,
     plan: null,
-    limits: id in used ? [{ name: 'This week', used_percent: used[id], resets_at_ms: world.NOW + 3 * 24 * 3600_000 }] : [],
+    limits: id in used ? [{ name: 'This week', used_percent: used[id], resets_at_ms: base.NOW + 3 * 24 * 3600_000 }] : [],
     page: '',
     unavailable: id in used ? null : 'It has no plan to show here.',
     recorded: false,
@@ -498,11 +526,20 @@ function makeLink(thread: Thread, body: Body): ThreadLink {
     expires_ms: Date.now() + Number(body.days ?? 7) * 24 * 3600_000,
     frozen: body.frozen === true,
     revoked: false,
-    url: `${world.SERVER}/r/demo-link-${made}`,
+    url: `${base.SERVER}/r/demo-link-${made}`,
     artifact: null,
   }
   links.set(id, [...(links.get(id) ?? []), link])
   return link
+}
+
+/** What turns changed together: each file from before the first that did to after the last. */
+function through(byTurn: Map<number, Files>): Files {
+  const files: Files = {}
+  for (const [, changed] of [...byTurn].sort(([a], [b]) => a - b))
+    for (const [path, file] of Object.entries(changed))
+      files[path] = { ...file, before: files[path] ? files[path].before : file.before }
+  return files
 }
 
 function revert(thread: Thread, turn: number): Reverted {
@@ -510,13 +547,10 @@ function revert(thread: Thread, turn: number): Reverted {
   stop(thread, 'idle')
   const from = turnsOf(thread)[turn]?.entry ?? thread.history.length
   thread.history = thread.history.map((entry) => (entry.index >= from ? { ...entry, rewound: true } : entry))
-  const undone = [...thread.byTurn].filter(([number]) => number > turn).sort(([a], [b]) => b - a)
+  const undone = [...thread.byTurn].filter(([number]) => number > turn)
   const files = [...new Set(undone.flatMap(([, changed]) => Object.keys(changed)))]
-  for (const [number, changed] of undone) {
-    for (const [path, { before }] of Object.entries(changed))
-      thread.files = { ...thread.files, [path]: { before: thread.files[path]?.before ?? null, after: before } }
-    thread.byTurn.delete(number)
-  }
+  for (const [number] of undone) thread.byTurn.delete(number)
+  thread.files = through(thread.byTurn)
   tell({ event: 'lagged' })
   return { thread: id, turn, files, unrestored: [] }
 }
@@ -544,7 +578,7 @@ const ROUTES: Record<string, Answer> = {
   'GET /api/asks': () => world.ASKS,
   'GET /api/agents': () =>
     ({
-      agents: world.AGENTS,
+      agents: base.AGENTS,
       clones: world.PROJECTS.map(({ repo, clone }) => ({ repo, path: clone ?? '' })),
       cloud_agents: [],
     }) satisfies AgentChoices,
@@ -618,7 +652,7 @@ const ROUTES: Record<string, Answer> = {
     if (!asked) throw new Refused(404, 'nothing waits')
     approvals = approvals.filter((known) => known !== asked)
     const thread = threadAt(asked.thread)
-    void play(thread, afterPort('g5', body.approve === true))
+    void play(thread, afterApproval(asked.tool, body.approve === true))
     tell({ event: 'approvals' })
     return 'answered'
   },
@@ -639,7 +673,7 @@ const ROUTES: Record<string, Answer> = {
   'GET /api/threads/:/comments': ofThread((thread) => thread.comments),
   'POST /api/threads/:/comments': ofThread(comment),
   'GET /api/threads/:/queue': ofThread((thread) => thread.queue),
-  'GET /api/threads/:/commits': none,
+  'GET /api/threads/:/commits': ofThread(({ summary }) => COMMITS[summary.id] ?? []),
   'GET /api/threads/:/links': ({ ids }) => links.get(ids[0]) ?? [],
   'POST /api/threads/:/links': ofThread(makeLink),
   'POST /api/threads/:/visibility': ofThread((thread, body) => {
@@ -675,7 +709,7 @@ const ROUTES: Record<string, Answer> = {
   'GET /api/threads/:/access': ofThread(({ summary }) => ({
     calls: [],
     grants: [],
-    refused: world.REFUSED[summary.id] ?? [],
+    refused: REFUSED[summary.id] ?? [],
     devices: [],
     folders: [],
     handed: [],
@@ -685,7 +719,9 @@ const ROUTES: Record<string, Answer> = {
   'GET /api/threads/:/diff/stats': ofThread((thread, _, query) => statsOf(filesOf(thread, query), query.get('filter') ?? '')),
   'GET /api/threads/:/files/at': ofThread((thread, _, query) => {
     const path = query.get('path') ?? ''
-    return { path, at: 'now', text: thread.files[path]?.after ?? null }
+    const text = thread.files[path]?.after
+    if (text === null || text === undefined) throw new Refused(404, "The demo has this file's changed lines, not all of it.")
+    return { path, at: 'now', text }
   }),
   'GET /api/threads/:/artifacts/:': ({ ids }) => {
     const blob = world.BLOBS[ids[1]]
@@ -853,4 +889,5 @@ export function install() {
     return new Response(JSON.stringify(data), { status: code, headers: { 'Content-Type': 'application/json' } })
   }
   window.WebSocket = DemoSocket as unknown as typeof WebSocket
+  void play(threadAt(DIGESTS_THREAD), digestsGoOn())
 }
