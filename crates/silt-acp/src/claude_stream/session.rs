@@ -35,10 +35,11 @@ const MODES: [(&str, &str); 5] = [
     ("bypassPermissions", "Bypass permissions"),
 ];
 
-/// Commands that work only in Claude Code's own terminal, or that Silt does
-/// itself, as its adapter leaves them out.
-const NOT_OFFERED: [&str; 9] =
-    ["clear", "cost", "keybindings-help", "login", "logout", "mcp", "output-style:new", "release-notes", "todos"];
+/// Commands Claude Code offers that its adapter leaves out, as they need its
+/// own terminal or would leave the thread behind, as `clear` would. Those
+/// its `init` marks terminal-bound are left out too.
+const NOT_OFFERED: [&str; 8] =
+    ["clear", "cost", "keybindings-help", "login", "logout", "output-style:new", "release-notes", "todos"];
 
 /// A control request Silt sent, by what it asked.
 #[derive(Debug)]
@@ -129,6 +130,10 @@ pub(super) struct Session {
     steers: HashMap<String, (String, bool)>,
     /// The context the last of the agent's own requests used, and its model.
     context: Option<(String, u64)>,
+    /// The commands Claude Code last listed, and those its `init` says work
+    /// only in its own terminal.
+    listed: Value,
+    terminal: Vec<String>,
     /// Each model's context window, as results say it.
     windows: HashMap<String, u64>,
 }
@@ -163,6 +168,8 @@ impl Session {
             steers: HashMap::new(),
             context: None,
             windows: HashMap::new(),
+            listed: Value::Null,
+            terminal: Vec::new(),
         };
         let initialize =
             session.ask(Asked::Initialize, json!({"subtype": "initialize", "hooks": null, "forwardSubagentText": true}));
@@ -376,7 +383,8 @@ impl Session {
             answer.get("current_permission_mode").and_then(Value::as_str).map_or_else(|| "default".to_owned(), own_mode);
         self.modes = Modes { current, available };
         self.settings = settings(&self.modes, &models);
-        let commands = commands(answer.get("commands"));
+        self.listed = answer.get("commands").cloned().unwrap_or_default();
+        let commands = commands(&self.listed, &self.terminal);
         vec![
             event(Event::Milestone(crate::Milestone::Initialized)),
             event(Event::Ready {
@@ -480,14 +488,40 @@ impl Session {
     fn system(&mut self, message: &Value) -> Vec<Out> {
         let text = |key: &str| message.get(key).and_then(Value::as_str);
         match text("subtype").unwrap_or_default() {
-            "init" | "status" => text("permissionMode").map(|mode| self.mode_now(&own_mode(mode))).unwrap_or_default(),
+            "init" => {
+                let mut out = text("permissionMode").map(|mode| self.mode_now(&own_mode(mode))).unwrap_or_default();
+                let terminal: Vec<String> = message
+                    .get("terminal_slash_commands")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if terminal != self.terminal {
+                    self.terminal = terminal;
+                    out.push(event(Event::Commands(commands(&self.listed, &self.terminal))));
+                }
+                out
+            }
+            "status" => text("permissionMode").map(|mode| self.mode_now(&own_mode(mode))).unwrap_or_default(),
+            "compact_boundary" => {
+                let after = message.get("compact_metadata").and_then(|meta| meta.get("post_tokens")).and_then(Value::as_u64);
+                let (Some(after), Some((model, used))) = (after, self.context.as_mut()) else { return Vec::new() };
+                *used = after;
+                let size = window_of(&self.windows, model).unwrap_or(DEFAULT_WINDOW);
+                vec![event(Event::Context { used: after, size, speed: None })]
+            }
             "session_state_changed" => match text("state") {
                 Some("running") => self.new_work(),
                 // A turn that ended with no result, such as one a command ran.
                 Some("idle") if self.working && !self.resulted => self.end(StopReason::EndTurn, Vec::new()),
                 _ => Vec::new(),
             },
-            "commands_changed" => vec![event(Event::Commands(commands(message.get("commands"))))],
+            "commands_changed" => {
+                self.listed = message.get("commands").cloned().unwrap_or_default();
+                vec![event(Event::Commands(commands(&self.listed, &self.terminal)))]
+            }
             "task_started" => {
                 let (Some(task), Some(call)) = (text("task_id"), text("tool_use_id")) else { return Vec::new() };
                 let kind = if text("task_type") == Some("local_agent") { "subagent" } else { "background" };
@@ -648,11 +682,13 @@ impl Session {
                 // Claude Code's own words for a failed request, which its result says again.
                 return out;
             }
-            if let Some(usage) = body.get("usage") {
+            // A local command's output, such as `/context`'s, comes from a
+            // `<synthetic>` model that used no context.
+            let model = body.get("model").and_then(Value::as_str).filter(|model| !model.starts_with('<'));
+            if let (Some(usage), Some(model)) = (body.get("usage"), model) {
                 let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
                 let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"].map(count);
-                let model = body.get("model").and_then(Value::as_str).unwrap_or_default().to_owned();
-                self.context = Some((model, used.iter().sum()));
+                self.context = Some((model.to_owned(), used.iter().sum()));
             }
         }
         let message_id = body.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -964,7 +1000,7 @@ fn answered_input(input: &Value, questions: &[(String, bool)], answers: Option<V
 fn content(text: &str, attachments: &[Attachment]) -> Value {
     use base64::Engine as _;
     let encode = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
-    let mut blocks = vec![json!({"type": "text", "text": text})];
+    let mut blocks = vec![json!({"type": "text", "text": mcp_prompt(text).unwrap_or_else(|| text.to_owned())})];
     let mut context = Vec::new();
     for attachment in attachments.iter().filter(|attachment| ACCEPTS.inline(attachment)) {
         let name = &attachment.name;
@@ -985,6 +1021,21 @@ fn content(text: &str, attachments: &[Attachment]) -> Value {
     }
     blocks.extend(context);
     Value::Array(blocks)
+}
+
+/// A prompt that runs an MCP server's prompt as Silt lists it,
+/// `/mcp:<server>:<prompt> …`, as Claude Code names it: `/<server>:<prompt> (MCP) …`.
+fn mcp_prompt(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("/mcp:")?;
+    let (command, args) = rest.split_once(char::is_whitespace).map_or((rest, None), |(command, args)| (command, Some(args)));
+    let (server, prompt) = command.split_once(':')?;
+    if server.is_empty() || prompt.is_empty() {
+        return None;
+    }
+    Some(match args {
+        Some(args) => format!("/{server}:{prompt} (MCP) {args}"),
+        None => format!("/{server}:{prompt} (MCP)"),
+    })
 }
 
 /// The settings Claude Code's session offers, by the ids its adapter gives
@@ -1056,15 +1107,17 @@ fn effort_name(level: &str) -> String {
     }
 }
 
-/// The commands Claude Code offers that a prompt in Silt can run.
-fn commands(listed: Option<&Value>) -> Vec<SlashCommand> {
+/// The commands Claude Code offers that a prompt in Silt can run, each
+/// once, by a name with no spaces.
+fn commands(listed: &Value, terminal: &[String]) -> Vec<SlashCommand> {
+    let mut named = std::collections::HashSet::new();
     listed
-        .and_then(Value::as_array)
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(|command| {
             let name = command.get("name")?.as_str()?;
-            if NOT_OFFERED.contains(&name) {
+            if NOT_OFFERED.contains(&name) || terminal.iter().any(|bound| bound == name) {
                 return None;
             }
             let hint = match command.get("argumentHint") {
@@ -1076,6 +1129,9 @@ fn commands(listed: Option<&Value>) -> Vec<SlashCommand> {
                 Some(prompt) => format!("mcp:{prompt}"),
                 None => name.to_owned(),
             };
+            if name.contains(char::is_whitespace) || !named.insert(name.clone()) {
+                return None;
+            }
             Some(SlashCommand {
                 name,
                 description: command.get("description").and_then(Value::as_str).unwrap_or_default().to_owned(),
